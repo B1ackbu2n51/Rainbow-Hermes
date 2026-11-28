@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-all]
+  pull_request:
+
+jobs:
+  rust-and-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            liblzma-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run UI controller tests
+        run: node crates/hermes-desktop/tests/ui_controllers_test.mjs
+
+      - name: Check Rust workspace
+        run: cargo check --workspace --exclude hermes-installer
