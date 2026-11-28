@@ -183,9 +183,7 @@ impl AgentLoop {
             )
             .unwrap()
         });
-        if cmd.contains(['\n', '\r', '\0', '>', '<', ';', '|', '&', '`'])
-            || cmd.contains("$(")
-            || cmd.contains("${")
+        if cmd.contains(['\n', '\r', '\0', '>', '<', ';', '|', '&', '`', '*', '?', '[', '%', '$'])
         {
             return false;
         }
@@ -238,6 +236,43 @@ impl AgentLoop {
                         || a == "--ext-diff"
                         || a == "--textconv"
                     {
+                        return false;
+                    }
+                }
+            }
+        } else if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("grep")) {
+            let mut prev_dir_flag = false;
+            for arg in tokens.iter().skip(1) {
+                let a = arg.to_ascii_lowercase();
+                if prev_dir_flag {
+                    if a == "recurse" {
+                        return false;
+                    }
+                    prev_dir_flag = false;
+                    continue;
+                }
+                if a == "-d" || a == "--directories" {
+                    prev_dir_flag = true;
+                    continue;
+                }
+                if a == "--recursive"
+                    || a == "--dereference-recursive"
+                    || a.starts_with("--directories=recurse")
+                {
+                    return false;
+                }
+                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    if arg[1..].chars().any(|c| c == 'r' || c == 'R') {
+                        return false;
+                    }
+                }
+            }
+        } else if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("findstr")) {
+            for arg in tokens.iter().skip(1) {
+                if arg.starts_with('/') || arg.starts_with('-') {
+                    let flag_part = arg[1..].split(':').next().unwrap_or("");
+                    let lower = flag_part.to_ascii_lowercase();
+                    if lower.contains('s') || lower.contains('f') || lower.contains('g') {
                         return false;
                     }
                 }

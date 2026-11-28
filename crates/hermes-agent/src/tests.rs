@@ -3589,6 +3589,50 @@ fn agent_core_max_tokens_safe_preview_and_readonly_shell() {
 }
 
 #[test]
+fn check_read_only_blocks_globs_vars_and_recursive_search() {
+    // Globs & Variablen-Expansion dürfen in manual mode nicht still als read-only laufen
+    for blocked in [
+        "cat ~/.s*/id_rsa",
+        "cat .e*",
+        "cat [a-z].env",
+        r"cat %APPDATA%\Microsoft\Credentials\x",
+        r"cat $env:APPDATA\x",
+        "cat $HOME/.ssh/id_rsa",
+        "grep -r BEGIN ~",
+        "grep -R API_KEY .",
+        "grep -rn secret .",
+        "grep --recursive foo .",
+        "grep -d recurse foo .",
+        "findstr /s password *",
+        "findstr /si token .",
+        "findstr -s secret .",
+        r"findstr /f:targets.txt secret",
+    ] {
+        assert!(
+            !AgentLoop::check_read_only(blocked),
+            "muss in check_read_only abgelehnt werden: {}",
+            blocked
+        );
+    }
+
+    for allowed in [
+        "git status",
+        "git diff src/main.rs",
+        "ls -la",
+        "cat README.md",
+        "grep TODO README.md",
+        "findstr TODO README.md",
+        "dir",
+    ] {
+        assert!(
+            AgentLoop::check_read_only(allowed),
+            "legitimer Read-Only-Befehl muss erlaubt bleiben: {}",
+            allowed
+        );
+    }
+}
+
+#[test]
 fn turn_runtime_bg_jobs_and_cancel_clarify() {
     use crate::turn_runtime::{
         CLARIFY_PENDING, PendingClarify, clarify_lock, clear_session_bg_job, track_session_bg_job,

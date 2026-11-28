@@ -8,6 +8,7 @@ crates/hermes-desktop/gen/
 /crates/hermes-installer/payload/
 /crates/hermes-installer/payload-linux/
 _audit/
+_harness_audit/
 _junk_*/
 graphify-out/cache/
 graphify-out/.graphify_*

@@ -25,8 +25,10 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     r"*\.gnupg\*",
     ".env",
     r"*\.env",
+    "*.env",
     ".env.*",
     r"*\.env.*",
+    "*.env.*",
     r"*\AppData\Local\Google\Chrome\User Data*",
     r"*\AppData\Local\Microsoft\Edge\User Data*",
     r"*\AppData\Roaming\Mozilla\Firefox\Profiles*",
@@ -378,26 +380,47 @@ impl GuardrailConfig {
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .unwrap_or_else(|_| r"C:\Users\user".to_string());
+        let home_trimmed = home.trim_end_matches(['/', '\\']);
+        let appdata = std::env::var("APPDATA")
+            .unwrap_or_else(|_| format!(r"{}\AppData\Roaming", home_trimmed));
+        let localappdata = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| format!(r"{}\AppData\Local", home_trimmed));
+        let xdg_config = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| format!(r"{}\.config", home_trimmed));
+
+        static RE_HOME_VAR: std::sync::LazyLock<Option<regex::Regex>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:%userprofile%|\$env:userprofile|\$home|%home%|\$env:home)").ok()
+            });
+        static RE_APPDATA_VAR: std::sync::LazyLock<Option<regex::Regex>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:%appdata%|\$env:appdata)").ok()
+            });
+        static RE_LOCALAPPDATA_VAR: std::sync::LazyLock<Option<regex::Regex>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:%localappdata%|\$env:localappdata)").ok()
+            });
+        static RE_XDG_CONFIG_VAR: std::sync::LazyLock<Option<regex::Regex>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)\$xdg_config_home").ok()
+            });
+
         let expand_aliases = |raw: &str| -> String {
             let mut s = raw.to_string();
-            for pat in ["%USERPROFILE%", "%userprofile%", "$env:USERPROFILE", "$env:userprofile", "$HOME"] {
-                if s.contains(pat) {
-                    s = s.replace(pat, &home);
-                }
+            if let Some(re) = RE_HOME_VAR.as_ref() {
+                s = re.replace_all(&s, regex::NoExpand(&home)).into_owned();
             }
-            // Case-insensitive fallback for mixed-case %UserProfile% / $Env:UserProfile
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("%userprofile%") {
-                if let Ok(re) = regex::Regex::new(r"(?i)%userprofile%") {
-                    s = re.replace_all(&s, home.as_str()).to_string();
-                }
-            } else if lower.contains("$env:userprofile")
-                && let Ok(re) = regex::Regex::new(r"(?i)\$env:userprofile")
-            {
-                s = re.replace_all(&s, home.as_str()).to_string();
+            if let Some(re) = RE_APPDATA_VAR.as_ref() {
+                s = re.replace_all(&s, regex::NoExpand(&appdata)).into_owned();
+            }
+            if let Some(re) = RE_LOCALAPPDATA_VAR.as_ref() {
+                s = re.replace_all(&s, regex::NoExpand(&localappdata)).into_owned();
+            }
+            if let Some(re) = RE_XDG_CONFIG_VAR.as_ref() {
+                s = re.replace_all(&s, regex::NoExpand(&xdg_config)).into_owned();
             }
             if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix(r"~\")) {
-                s = format!("{}\\{}", home.trim_end_matches(['/', '\\']), rest);
+                s = format!("{}\\{}", home_trimmed, rest);
             } else if s == "~" {
                 s = home.clone();
             }
@@ -1096,6 +1119,24 @@ mod tests {
         let blocked = g.path_blocked(&nested_new.to_string_lossy());
         let _ = std::fs::remove_dir_all(&base);
         assert!(blocked);
+    }
+
+    #[test]
+    fn default_blocked_paths_block_prefixed_env_and_appdata_vars() {
+        let g = GuardrailConfig::from_configs(&HashMap::new());
+        assert!(g.path_blocked("prod.env"));
+        assert!(g.path_blocked("secrets.env"));
+        assert!(g.path_blocked(r"C:\proj\prod.env"));
+        assert!(g.path_blocked(r"C:\proj\staging.env.local"));
+        assert!(!g.path_blocked("prod.env.example"));
+        assert!(!g.path_blocked("src/dotenv.rs"));
+
+        assert!(g.command_blocked_path_reason("cat prod.env").is_some());
+        assert!(g.command_blocked_path_reason("type secrets.env").is_some());
+        assert!(g.command_blocked_path_reason(r"cat %APPDATA%\Microsoft\Credentials\cred").is_some());
+        assert!(g.command_blocked_path_reason(r"type $env:APPDATA\Microsoft\Protect\masterkey").is_some());
+        assert!(g.command_blocked_path_reason(r"cat %LOCALAPPDATA%\rusty-hermes\vault\k").is_some());
+        assert!(g.command_blocked_path_reason(r#"cat "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Login Data""#).is_some());
     }
 
 }
