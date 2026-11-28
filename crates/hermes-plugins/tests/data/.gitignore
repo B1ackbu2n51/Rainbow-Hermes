@@ -1,0 +1,6 @@
+# Python bytecode from running the real plugins in tests
+__pycache__/
+*.pyc
+
+# Test-scoped virtualenvs (built on demand; see tests/real_plugins_e2e.rs)
+.venv*/

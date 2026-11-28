@@ -1,0 +1,681 @@
+use crate::{AgentLoop, RunToolSelection};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+impl AgentLoop {
+    /// Werkzeugdefinitionen für OpenAI-kompatible Funktionsaufrufe
+    pub fn get_tools_schema() -> Vec<Value> {
+        let mut tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "terminal_exec",
+                    "description": "Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus (kein äußeres `powershell -Command \"...\"` nötig), um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": {
+                                "type": "string",
+                                "description": "Der direkt auszuführende PowerShell-Befehl ohne äußeren powershell-Wrapper (z. B. '(Get-ChildItem -Path G:\\med -File).Count' oder 'dir G:\\med')"
+                            },
+                            "background": {
+                                "type": "boolean",
+                                "description": "true: Befehl im Hintergrund starten (liefert Job-ID; nur für Daemons/Endlos-Prozesse — bei Befehlen unter 60s wie 15s-Captures bevorzugt background=false nutzen oder direkt danach process_manage(action=wait) aufrufen)"
+                            }
+                        },
+                        "required": ["cmd"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "process_manage",
+                    "description": "Verwaltet Hintergrund-Jobs (gestartet mit terminal_exec background=true). Aktionen: list, poll (Status + neue Ausgabe), wait (blockiert bis fertig oder Timeout), kill, log (komplette Ausgabe).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "poll", "wait", "kill", "log"],
+                                "description": "Die durchzuführende Aktion"
+                            },
+                            "id": {
+                                "type": "string",
+                                "description": "Job-ID (z. B. 'job_1a2b3c4d'), erforderlich für poll/wait/kill/log"
+                            },
+                            "timeout_secs": {
+                                "type": "integer",
+                                "description": "Maximale Wartezeit in Sekunden, nur für action=wait (Standard 60, max. 300)"
+                            }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "fs_list",
+                    "description": "Listet Dateien und Verzeichnisse in einem lokalen Pfad auf.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Der Verzeichnispfad (z. B. 'G:\\med' oder 'C:\\AI')"
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "fs_read",
+                    "description": "Liest den Textinhalt einer lokalen Datei. Optional paginiert mit offset (1-basierte Startzeile) und limit (max. Zeilen, Standard 2000).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Pfad zur Datei"
+                            },
+                            "offset": {
+                                "type": "integer",
+                                "description": "Startzeile, 1-basiert (Standard: 1)"
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximale Anzahl Zeilen (Standard: 2000)"
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "fs_write",
+                    "description": "Schreibt oder modifiziert eine lokale Datei.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "git_status",
+                    "description": "Zeigt den aktuellen Git-Status (geänderte, hinzugefügte oder ungetrackte Dateien) eines Repositories an.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Pfad zum Git-Repository (Standard: '.')"
+                            }
+                        }
+                    }
+                }
+            }),
+            // WP-1.2: Upstream-format schema (tools/todo_tool.py) — see hermes_tools::tool_schemas.
+            json!({
+                "type": "function",
+                "function": hermes_tools::tool_schemas::todo_list_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "search_files",
+                    "description": "Sucht in Dateien: target=content (Regex-Suche im Dateiinhalt, optional mit file_glob-Filter) oder target=files (Dateinamen-Glob wie *.rs). Überspringt Build-/Junk-Verzeichnisse.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {
+                                "type": "string",
+                                "description": "Regex (target=content) oder Dateiname-Glob (target=files, z. B. '*.rs')"
+                            },
+                            "target": {
+                                "type": "string",
+                                "enum": ["content", "files"],
+                                "description": "Suchmodus: 'content' = Dateiinhalte, 'files' = Dateinamen"
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": "Basisverzeichnis (Standard '.')"
+                            },
+                            "file_glob": {
+                                "type": "string",
+                                "description": "Optional: nur Dateien mit passendem Namen durchsuchen (z. B. '*.py'), nur bei target=content"
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximale Trefferzahl (Standard 50)"
+                            }
+                        },
+                        "required": ["pattern", "target"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "patch",
+                    "description": "Findet und ersetzt Text in einer Datei (fuzzy: Whitespace-Toleranz). old_string muss eindeutig sein, sonst Fehler — dann mehr Kontext liefern. Für komplette Neuschreibungen fs_write nutzen.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Pfad der zu ändernden Datei"
+                            },
+                            "old_string": {
+                                "type": "string",
+                                "description": "Der exakte (oder whitespace-normalisierte) Text, der ersetzt werden soll"
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "Der ersetzende Text"
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "true: alle Vorkommen ersetzen (Standard false = genau 1 erwartet)"
+                            }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Sucht im Web und liefert Titel, URLs und Kurzbeschreibungen der Treffer.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Die Suchanfrage"
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximale Trefferzahl (Standard 5, max. 20)"
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "web_extract",
+                    "description": "Ruft eine Web-Seite ab und liefert den Inhalt als lesbaren Text (HTML wird konvertiert). Für PDF-Links ebenfalls nutzbar.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Die abzurufende URL"
+                            },
+                            "char_limit": {
+                                "type": "integer",
+                                "description": "Maximale Zeichenanzahl (Standard 15000)"
+                            }
+                        },
+                        "required": ["url"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "execute_code",
+                    "description": "Führt Python-Code in einem persistenten Kernel aus (Zustand wie Variablen und Imports bleibt zwischen Aufrufen erhalten). Für Berechnungen, Datenverarbeitung und mehrzeilige Logik. Mit reset=true startet der Kernel frisch.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Der auszuführende Python-Code"
+                            },
+                            "reset": {
+                                "type": "boolean",
+                                "description": "true: Kernel vorher zurücksetzen (frischer Interpreter, Zustand verworfen)"
+                            }
+                        },
+                        "required": ["code"]
+                    }
+                }
+            }),
+            // WP-1.2: Upstream-format schema (tools/session_search_tool.py) — see hermes_tools::tool_schemas.
+            json!({
+                "type": "function",
+                "function": hermes_tools::tool_schemas::session_search_schema()
+            }),
+            // Built-in persistent memory tool (`MEMORY.md` / `USER.md`).
+            json!({
+                "type": "function",
+                "function": hermes_tools::memory_schema()
+            }),
+            // On-Demand Skill-Katalog & Skill-Loader (ersetzt blindes Lesen per fs_read und emittiert skill_loaded)
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "skills_list",
+                    "description": "Listet aktive, installierte Skills mit Beschreibung und Pfad auf (optional gefiltert nach query).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Optionaler Suchbegriff (Name oder Beschreibung)"
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "skill_view",
+                    "description": "Lädt die vollständige SKILL.md-Anleitung eines aktiven Skills gezielt in den Kontext und markiert den Skill als geladen.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Exakter oder eindeutiger Name des Skills (z. B. 'skill-creator')"
+                            }
+                        },
+                        "required": ["name"]
+                    }
+                }
+            }),
+            // WP-1.2: Desktop Projects (upstream tools/project_tools.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::tool_schemas::desktop_project_schema()
+            }),
+            // WP-1.2: Connector management — local registry scope (upstream tools/connectors/tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::tool_schemas::manage_connections_schema()
+            }),
+            // ── WP-1.3a: Tools Batch B — Upstream-format schemas from the hermes-tools modules ──
+            // Vision (upstream tools/vision_tools.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::vision::vision_analyze_schema()
+            }),
+            // Image generation (upstream tools/image_generation_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::image_generation::image_generate_schema()
+            }),
+            // Video generation (upstream tools/video_generation_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::video_generation::video_generate_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::video_generation::xai_video_edit_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::video_generation::xai_video_extend_schema()
+            }),
+            // Text-to-speech (upstream tools/tts_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::tts::text_to_speech_schema()
+            }),
+            // X (Twitter) search via xAI Responses API (upstream tools/x_search_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::x_search::x_search_schema()
+            }),
+            // Desktop control via cua-driver (upstream tools/computer_use_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::computer_use::computer_use_schema()
+            }),
+            // Discord bot tools (upstream tools/discord_tool.py) — core + admin.
+            json!({
+                "type": "function",
+                "function": hermes_tools::discord::discord_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::discord::discord_admin_schema()
+            }),
+            // Feishu/Lark document + drive comment tools (upstream feishu_doc_tool.py / feishu_drive_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::feishu::feishu_doc_read_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::feishu::feishu_drive_list_comments_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::feishu::feishu_drive_list_replies_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::feishu::feishu_drive_reply_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::feishu::feishu_drive_add_comment_schema()
+            }),
+            // Yuanbao platform tools (upstream tools/yuanbao_tools.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::yuanbao::yb_query_group_info_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::yuanbao::yb_query_group_members_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::yuanbao::yb_send_dm_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::yuanbao::yb_search_sticker_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::yuanbao::yb_send_sticker_schema()
+            }),
+            // Desktop GUI affordances (upstream tools/desktop_ui.py + preview/drive/tour/tip/theme tools).
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::desktop_preview_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::drive_preview_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::read_terminal_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::set_theme_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::annotate_preview_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::read_window_below_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::focus_pane_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::show_tip_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::gui_tour_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": hermes_tools::desktop_ui::close_terminal_schema()
+            }),
+            // ── WP-1.3b (run B): Browser tool suite — Upstream-format schemas (upstream canonical names) ──
+            // browser_exec: headless Chrome via CDP, action dispatch (fork variant of upstream's Python-over-CDP tool).
+            json!({
+                "type": "function",
+                "function": hermes_tools::browser::browser_exec_schema()
+            }),
+            // browser_cdp: raw CDP escape hatch (upstream tools/browser_cdp_tool.py, single-session variant).
+            json!({
+                "type": "function",
+                "function": hermes_tools::browser::browser_cdp_schema()
+            }),
+            // browser_dialog: accept/dismiss native JS dialogs (upstream tools/browser_dialog_tool.py).
+            json!({
+                "type": "function",
+                "function": hermes_tools::browser::browser_dialog_schema()
+            }),
+            // browser_vault: fill stored credentials from hermes-auth into the current page (upstream tools/browser_vault_tool.py, pool-backed variant).
+            json!({
+                "type": "function",
+                "function": hermes_tools::browser::browser_vault_schema()
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "clarify",
+                    "description": "Stellt dem Nutzer 1-5 strukturierte Fragen (Multiple-Choice oder Open-Ended) und wartet auf die Antwort. choices: max. 4 Labels pro Frage (die erste wird als empfohlen markiert); multi_select=true erlaubt mehrere Antworten; ohne choices = Freitext-Frage.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "questions": {
+                                "type": "array",
+                                "description": "1-5 Fragen. Jede: {question (Pflicht), choices? (max. 4 Strings, erste = empfohlen), multi_select? (bool)}",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "question": {"type": "string"},
+                                        "choices": {"type": "array", "items": {"type": "string"}},
+                                        "multi_select": {"type": "boolean"}
+                                    },
+                                    "required": ["question"]
+                                }
+                            }
+                        },
+                        "required": ["questions"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "delegate_task",
+                    "description": "Delegiert eine unabhängige Teilaufgabe an einen Hintergrund-Subagenten (eigene Agent-Instanz + eigene Session). Optional wait=true bei spawn oder action=wait wartet direkt auf das Ergebnis; ohne wait läuft der Subagent asynchron und ein Follow-up-Turn liefert das Ergebnis nach Turn-Ende automatisch. Liste mit action=list, Abbruch mit action=stop.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "description": "spawn (Default) | status | wait | list | stop"},
+                            "goal": {"type": "string", "description": "Selbstständige, vollständige Aufgabenbeschreibung für den Subagenten (Pflicht bei spawn)."},
+                            "context": {"type": "string", "description": "Hintergrund, den der Subagent braucht: Pfade, Fehlermeldungen, Constraints, erwartetes Ausgabeformat."},
+                            "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix (z. B. 'lesen', 'analyse', 'coding', 'review')."},
+                            "profile": {"type": "string", "description": "Optionales Ziel-Profil für diesen Subagenten (überschreibt Matrix-Zuordnung; z. B. 'default' oder ein angelegtes Profil)."},
+                            "id": {"type": "string", "description": "Delegation-ID (für status/wait/stop)."},
+                            "wait": {"type": "boolean", "description": "Optional bei spawn: wartet synchron bis zu wait_seconds auf das Subagent-Ergebnis."},
+                            "wait_seconds": {"type": "integer", "description": "Wartezeit in Sekunden für action=wait oder spawn mit wait=true (1-300, Default 60)."}
+                        }
+                    }
+                }
+            }),
+            // Phase 3: Chat-Plattform-Tools (Telegram/Discord/Slack)
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "send_message",
+                    "description": "Sendet eine Nachricht an eine aktive Chat-Plattform (telegram, discord oder slack). Nutze es, um den Nutzer proaktiv in seinem Chat zu informieren. Liefert die plattformspezifische Message-ID zurück.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "platform": {"type": "string", "description": "Ziel-Plattform: telegram, discord oder slack"},
+                            "chat_id": {"type": "string", "description": "Ziel-Chat-ID auf der Plattform (z. B. Telegram-Chat-ID)"},
+                            "content": {"type": "string", "description": "Nachrichtentext"}
+                        },
+                        "required": ["platform", "chat_id", "content"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "react_to_message",
+                    "description": "Setzt eine Emoji-Reaction auf eine Nachricht einer aktiven Chat-Plattform (z. B. 👍, ✅). Nicht alle Plattformen unterstützen Reactions.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "platform": {"type": "string", "description": "Ziel-Plattform: telegram, discord oder slack"},
+                            "message_id": {"type": "string", "description": "ID der Ziel-Nachricht (z. B. aus send_message)"},
+                            "chat_id": {"type": "string", "description": "Chat-/Channel-ID, in dem die Nachricht liegt (von discord und slack benötigt)"},
+                            "emoji": {"type": "string", "description": "Emoji als Reaction (z. B. 👍)"}
+                        },
+                        "required": ["platform", "message_id", "emoji"]
+                    }
+                }
+            }),
+        ];
+        // ── WP-1.4: Kanban tool suite — Upstream-format schemas (upstream canonical names) ──
+        for s in hermes_tools::all_kanban_tool_schemas() {
+            tools.push(json!({ "type": "function", "function": s }));
+        }
+        tools
+    }
+
+    /// Assembles the per-run tool list from config (M-07 + WP-1.1).
+    ///
+    /// M-07: the `toolset.*` toggles filter the static schema — unchanged behavior.
+    /// WP-1.1: an optional configured Upstream-Toolset (config key `toolset`, env override
+    /// RUSTY_HERMES_TOOLSET) adds a set-membership layer ON TOP of the toggles: only tools
+    /// whose canonical upstream name is in the resolved list survive (see
+    /// [`hermes_tools::toolsets::fork_tool_upstream_name`]). No toolset configured → exactly
+    /// the pre-WP-1.1 behavior (toggles only), so the default run is byte-for-byte unchanged.
+    pub fn select_run_tools(configs: &HashMap<String, String>) -> Result<RunToolSelection> {
+        // M-07: Toolset-Toggles aus den Einstellungen werden jetzt wirksam (früher nur UI-Deko)
+        let ts_enabled = |key: &str| {
+            let id = key.strip_prefix("toolset.").unwrap_or(key);
+            hermes_tools::toolsets::is_toolset_toggle_enabled(configs, id)
+        };
+        let allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
+            .iter()
+            .filter(|t| match t["function"]["name"].as_str() {
+                Some("terminal_exec") => ts_enabled("toolset.terminal"),
+                Some("git_status") => ts_enabled("toolset.git"),
+                // Phase 1: neue Kern-Tools (config-gated, Default an)
+                Some("todo_list") => ts_enabled("toolset.todos"),
+                Some("search_files") => ts_enabled("toolset.search"),
+                Some("patch") => ts_enabled("toolset.edit"),
+                Some("web_search") | Some("web_extract") => ts_enabled("toolset.web"),
+                Some("process_manage") => ts_enabled("toolset.process"),
+                Some("execute_code") => ts_enabled("toolset.code"),
+                Some("session_search") => ts_enabled("toolset.session_search"),
+                Some("memory") => {
+                    ts_enabled("toolset.memory")
+                        && configs
+                            .get("memory.memory_enabled")
+                            .map(|v| v != "false" && v != "0")
+                            .unwrap_or(true)
+                }
+                Some("skills_list") | Some("skill_view") => ts_enabled("toolset.skills"),
+                // WP-1.2: Desktop Projects + Connectors (config-gated, Default an)
+                Some("desktop_project") => ts_enabled("toolset.project"),
+                Some("manage_connections") => ts_enabled("toolset.connections"),
+                // WP-1.3a: Tools Batch B (config-gated per family, Default an)
+                Some("vision_analyze") => ts_enabled("toolset.vision"),
+                Some("image_generate") => ts_enabled("toolset.image_gen"),
+                Some("video_generate") | Some("xai_video_edit") | Some("xai_video_extend") => {
+                    ts_enabled("toolset.video_gen")
+                }
+                Some("text_to_speech") => ts_enabled("toolset.tts"),
+                Some("x_search") => ts_enabled("toolset.x_search"),
+                Some("computer_use") => ts_enabled("toolset.computer_use"),
+                Some("discord") | Some("discord_admin") => ts_enabled("toolset.discord"),
+                Some("feishu_doc_read")
+                | Some("feishu_drive_list_comments")
+                | Some("feishu_drive_list_comment_replies")
+                | Some("feishu_drive_reply_comment")
+                | Some("feishu_drive_add_comment") => ts_enabled("toolset.feishu"),
+                Some("yb_query_group_info")
+                | Some("yb_query_group_members")
+                | Some("yb_send_dm")
+                | Some("yb_search_sticker")
+                | Some("yb_send_sticker") => ts_enabled("toolset.yuanbao"),
+                // WP-1.3a: Desktop GUI affordances (GUI sessions only; Default an)
+                Some("desktop_preview")
+                | Some("drive_preview")
+                | Some("read_terminal")
+                | Some("set_theme")
+                | Some("annotate_preview")
+                | Some("read_window_below")
+                | Some("focus_pane")
+                | Some("show_tip")
+                | Some("gui_tour")
+                | Some("close_terminal") => ts_enabled("toolset.desktop_ui"),
+                Some("clarify") => ts_enabled("toolset.clarify"),
+                // WP-1.3b (run B): Browser tool suite (config-gated, Default an)
+                Some("browser_exec")
+                | Some("browser_cdp")
+                | Some("browser_dialog")
+                | Some("browser_vault") => ts_enabled("toolset.browser"),
+                // Phase 2.7: Subagent-Delegation (Default an)
+                Some("delegate_task") => ts_enabled("toolset.delegation"),
+                // Phase 3: Chat-Plattform-Tools (Default an; nur wirksam, wenn Plattformen aktiv sind)
+                Some("send_message") | Some("react_to_message") => ts_enabled("toolset.platform"),
+                // WP-1.4: Kanban tool suite (config-gated, Default an)
+                Some("kanban_show")
+                | Some("kanban_list")
+                | Some("kanban_complete")
+                | Some("kanban_block")
+                | Some("kanban_request_review")
+                | Some("kanban_request_changes")
+                | Some("kanban_heartbeat")
+                | Some("kanban_comment")
+                | Some("kanban_create")
+                | Some("kanban_link")
+                | Some("kanban_unblock")
+                | Some("kanban_attach")
+                | Some("kanban_attach_url")
+                | Some("kanban_attachments")
+                | Some("kanban_schedule") => ts_enabled("toolset.kanban"),
+                _ => ts_enabled("toolset.filesystem"), // fs_list / fs_read / fs_write
+            })
+            .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect();
+
+        // WP-1.1: Set-Memberschaft als zusätzliche Filter-Ebene (nur wenn ein Toolset konfiguriert ist).
+        let resolved_set = match hermes_tools::toolsets::configured_toolset(configs) {
+            Some(name) => Some(hermes_tools::toolsets::resolve_toolset(&name)?),
+            None => None,
+        };
+
+        let tools = Self::get_tools_schema()
+            .into_iter()
+            .filter(|t| {
+                let name = t["function"]["name"].as_str().unwrap_or("");
+                if !allowed_tools.contains(name) {
+                    return false;
+                }
+                match &resolved_set {
+                    Some(list) => hermes_tools::toolsets::fork_tool_in_resolved_set(list, name),
+                    None => true, // Default: unverändertes Verhalten (nur M-07-Toggles)
+                }
+            })
+            .collect();
+
+        Ok(RunToolSelection {
+            tools,
+            allowed_tools,
+        })
+    }
+
+}

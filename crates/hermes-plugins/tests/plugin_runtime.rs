@@ -1,0 +1,632 @@
+//! WP-2.2 lifecycle matrix — synthetic test-script plugins (no real plugin needed).
+//!
+//! Covers, per kind family: load handshake surface, hook/tool calls through the Rust trait API,
+//! unload; plus crash recovery with the manager's restart policy and two-plugin concurrent
+//! isolation (one OS process per plugin, no cross-talk).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
+use hermes_plugins::providers::{
+    BridgeContextEngine, BridgeDelegationProvider, BridgeImageGenProvider, BridgeMemoryProvider,
+    BridgeModelProvider, ContextEngine, DelegationProvider, ImageGenProvider, MemoryProvider,
+    ModelProvider,
+};
+use hermes_plugins::runtime::{BridgeError, PluginManager, ShimConfig};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Handshake budget for tests: Python startup can exceed defaults on a busy machine.
+const HANDSHAKE_HEADROOM: Duration = Duration::from_secs(60);
+
+fn write_plugin(tmp: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let plugin_dir = tmp.join(name);
+    std::fs::create_dir_all(&plugin_dir).expect("create temp plugin dir");
+    for (file_name, content) in files {
+        std::fs::write(plugin_dir.join(file_name), content).expect("write plugin file");
+    }
+    plugin_dir
+}
+
+fn general_plugin_source() -> &'static str {
+    r##"
+import time
+
+def register(ctx):
+    def echo(**kw):
+        return {"got": kw}
+    def slow_echo(marker=""):
+        time.sleep(2)  # longer than the per-call budget used by the timeout test (1s)
+        return marker or "slow"
+    def boom(**_kw):
+        import os
+        os._exit(3)  # kill the bridge before it can respond
+
+    ctx.register_hook("echo", echo)
+    ctx.register_hook("slow_echo", lambda **kw: slow_echo(kw.get("marker", "")))
+    ctx.register_hook("boom", boom)
+
+    def add(a=0, b=0):
+        return a + b
+    ctx.register_tool("add", "test", {"name": "add", "description": "adds two numbers"}, add)
+    ctx.register_cli_command(name="tiny-cmd")
+"##
+}
+
+fn memory_plugin_source() -> &'static str {
+    r##"
+import json
+
+from agent.memory_provider import MemoryProvider
+
+
+class P(MemoryProvider):
+    @property
+    def name(self):
+        return "synmem"
+
+    def is_available(self):
+        return True
+
+    def initialize(self, session_id, **kw):
+        self.home = kw.get("hermes_home", "")
+        self.session = session_id
+
+    def system_prompt_block(self):
+        marker = chr(35)  # '#' without a quote-hash sequence in this Rust source
+        return f"{marker} SynMem active" if getattr(self, "home", "") else ""
+
+    def prefetch(self, query, *, session_id=""):
+        return f"recall:{query}"
+
+    def sync_turn(self, user_content, assistant_content, **kw):
+        self.last = (user_content, assistant_content)
+
+    def get_tool_schemas(self):
+        return [{"name": "synmem_remember", "description": "store a fact",
+                 "parameters": {"type": "object"}}]
+
+    def handle_tool_call(self, tool_name, args, **kw):
+        if tool_name == "synmem_remember":
+            self.stored = args.get("content", "")
+            return json.dumps({"stored": self.stored})
+        raise ValueError(f"unknown tool {tool_name}")
+
+    def shutdown(self):
+        self.closed = True
+
+    def is_closed(self):
+        return getattr(self, "closed", False)
+
+
+def register(ctx):
+    ctx.register_memory_provider(P())
+"##
+}
+
+fn model_plugin_source() -> &'static str {
+    r##"
+from providers import register_provider
+from providers.base import ProviderProfile
+
+register_provider(ProviderProfile(name="synmodel", display_name="Syn Model",
+                                   api_mode="chat_completions", env_vars=("SYN_KEY",)))
+"##
+}
+
+fn context_engine_plugin_source() -> &'static str {
+    r##"
+from agent.context_engine import ContextEngine
+
+
+class E(ContextEngine):
+    @property
+    def name(self):
+        return "synengine"
+
+    def update_from_response(self, usage):
+        self.last_prompt_tokens = int(usage.get("prompt_tokens", 0))
+
+    def should_compress(self, prompt_tokens=None):
+        tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
+        return tokens > 100
+
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
+        return list(messages)[:2]
+
+
+def register(ctx):
+    ctx.register_context_engine(E())
+"##
+}
+
+fn image_gen_plugin_source() -> &'static str {
+    r##"
+from agent.image_gen_provider import ImageGenProvider, success_response
+
+
+class I(ImageGenProvider):
+    @property
+    def name(self):
+        return "synimg"
+
+    def capabilities(self):
+        return {"modalities": ["text"], "max_reference_images": 1}
+
+    def generate(self, prompt, aspect_ratio="landscape", **kw):
+        return success_response(image=f"data:image/png;base64,syn-{len(prompt)}", model="syn-model",
+                                prompt=prompt, aspect_ratio=aspect_ratio, provider=self.name)
+
+
+def register(ctx):
+    ctx.register_image_gen_provider(I())
+"##
+}
+
+fn delegation_plugin_source() -> &'static str {
+    r##"
+from agent.delegation_provider import DelegationProvider
+
+
+class D(DelegationProvider):
+    @property
+    def name(self):
+        return "synroute"
+
+    def route_task(self, task, config):
+        return {"model": f"child-{task.get('index', 0)}", "label": str(task.get("goal", ""))[:20]}
+
+
+def register(ctx):
+    ctx.register_delegation_provider(D())
+"##
+}
+
+fn adapter_source() -> &'static str {
+    r##"
+class SmsAdapter:
+    def __init__(self, config=None):
+        self.config = config or {}
+
+
+def create_adapter(config=None):
+    return SmsAdapter(config)
+"##
+}
+
+// 1. general: load surface (hooks/tools/cli), hook + tool roundtrip, capabilities, unload.
+#[tokio::test]
+async fn lifecycle_general_load_hook_tool_unload() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "tiny",
+        &[("__init__.py", general_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    let info = runtime.info().await;
+    assert_eq!(info["name"], "tiny");
+    let hooks: Vec<String> = info["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        hooks.contains(&"echo".to_string()) && hooks.contains(&"boom".to_string()),
+        "hooks: {hooks:?}"
+    );
+    let tools: Vec<String> = info["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tools, vec!["add".to_string()]);
+    assert_eq!(info["cli_commands"][0], "tiny-cmd");
+
+    let result = runtime.call_hook("echo", &json!({"x": 42})).await?;
+    assert_eq!(result, json!({"got": {"x": 42}}));
+
+    let tools_list = runtime.list_tools().await?;
+    assert_eq!(tools_list.len(), 1);
+    assert_eq!(tools_list[0]["name"], "add");
+
+    let tool_result = runtime.call_tool("add", &json!({"a": 2, "b": 3})).await?;
+    assert_eq!(tool_result, json!(5));
+
+    // Unknown hook -> structured plugin error, bridge stays alive.
+    let err = runtime.call_hook("nope", &json!({})).await.unwrap_err();
+    match err {
+        BridgeError::PluginError { message, .. } => {
+            assert!(message.contains("unknown hook"), "{message}")
+        }
+        other => panic!("expected PluginError, got: {other:?}"),
+    }
+    assert!(runtime.is_alive().await);
+
+    let caps = runtime.capabilities().await?;
+    assert_eq!(caps["kind"], "general");
+    assert_eq!(caps["loaded"], true);
+
+    // Unload clears state in-process; the process stays alive but refuses calls.
+    runtime.unload().await?;
+    let err = runtime.call_hook("echo", &json!({})).await.unwrap_err();
+    match err {
+        BridgeError::PluginError { message, .. } => {
+            assert!(message.contains("no plugin loaded"), "{message}")
+        }
+        other => panic!("expected PluginError after unload, got: {other:?}"),
+    }
+    Ok(())
+}
+
+// 2. memory-provider through the Rust trait API (initialize -> prompt block -> prefetch ->
+//    sync_turn -> tool dispatch -> shutdown).
+#[tokio::test]
+async fn lifecycle_memory_provider_trait_api() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "synmem",
+        &[("__init__.py", memory_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "memory-provider")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+    assert_eq!(runtime.info().await["provider_name"], "synmem");
+
+    let provider = BridgeMemoryProvider::new(runtime);
+    assert_eq!(provider.name(), "synmem");
+    assert!(provider.is_available().await?);
+
+    provider.initialize("session-1", tmp.path()).await?;
+    assert_eq!(provider.system_prompt_block().await?, "# SynMem active");
+    assert_eq!(
+        provider.prefetch("what did we decide?").await?,
+        "recall:what did we decide?"
+    );
+    provider
+        .sync_turn("user said hi", "assistant replied")
+        .await?;
+
+    let schemas = provider.get_tool_schemas().await?;
+    assert_eq!(schemas.len(), 1);
+    assert_eq!(schemas[0]["name"], "synmem_remember");
+
+    let tool_result = provider
+        .call_tool("synmem_remember", &json!({"content": "remember this"}))
+        .await?;
+    let parsed: Value = serde_json::from_str(&tool_result)?;
+    assert_eq!(parsed["stored"], "remember this");
+
+    provider.shutdown().await?;
+    let closed = provider
+        .runtime()
+        .call_hook("is_closed", &json!({}))
+        .await?;
+    assert_eq!(
+        closed,
+        json!(true),
+        "shutdown must have run on the instance"
+    );
+    Ok(())
+}
+
+// 3. model-provider: profile captured at import time, exposed through the trait API.
+#[tokio::test]
+async fn lifecycle_model_provider_profile() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "synmodel",
+        &[("__init__.py", model_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "model-provider")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    let provider = BridgeModelProvider::new(runtime);
+    let profile = provider.profile().await?;
+    assert_eq!(profile.name, "synmodel");
+    assert_eq!(profile.display_name, "Syn Model");
+    assert_eq!(profile.api_mode, "chat_completions");
+    assert_eq!(profile.env_vars, vec!["SYN_KEY".to_string()]);
+    Ok(())
+}
+
+// 4. context-engine: usage tracking -> compression decision -> compress through the trait API.
+#[tokio::test]
+async fn lifecycle_context_engine_trait_api() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "synengine",
+        &[("__init__.py", context_engine_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "context-engine")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+    assert_eq!(runtime.info().await["provider_name"], "synengine");
+
+    let engine = BridgeContextEngine::new(runtime);
+    assert!(
+        !engine.should_compress(None).await?,
+        "fresh engine must not compress"
+    );
+
+    engine
+        .update_from_response(
+            &json!({"prompt_tokens": 150, "completion_tokens": 10, "total_tokens": 160}),
+        )
+        .await?;
+    assert!(
+        engine.should_compress(None).await?,
+        "usage above threshold must trigger compression"
+    );
+    assert!(
+        !engine.should_compress(Some(50)).await?,
+        "explicit low token count overrides"
+    );
+
+    let messages = json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]);
+    let compacted = engine.compress(&messages, None, true).await?;
+    assert_eq!(
+        compacted.as_array().unwrap().len(),
+        2,
+        "engine keeps the first two messages"
+    );
+    Ok(())
+}
+
+// 5. image-gen: capabilities + generate through the trait API (uniform response dict).
+#[tokio::test]
+async fn lifecycle_image_gen_trait_api() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "synimg",
+        &[("__init__.py", image_gen_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "image-gen")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    let provider = BridgeImageGenProvider::new(runtime);
+    let caps = provider.capabilities().await?;
+    assert_eq!(caps["modalities"][0], "text");
+
+    let response = provider
+        .generate("a lighthouse at dusk", "square", &json!({}))
+        .await?;
+    assert_eq!(response["success"], json!(true));
+    assert!(
+        response["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,syn-")
+    );
+    assert_eq!(response["aspect_ratio"], "square");
+    assert_eq!(response["provider"], "synimg");
+    Ok(())
+}
+
+// 6. delegation: route_task through the trait API returns a route dict.
+#[tokio::test]
+async fn lifecycle_delegation_trait_api() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "synroute",
+        &[("__init__.py", delegation_plugin_source())],
+    );
+
+    let config = ShimConfig::new(&plugin_dir, "delegation")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    let provider = BridgeDelegationProvider::new(runtime);
+    assert_eq!(provider.name(), "synroute");
+    let route = provider
+        .route_task(
+            &json!({"goal": "summarize the docs", "index": 1}),
+            &json!({}),
+        )
+        .await?;
+    assert_eq!(route["model"], "child-1");
+    assert_eq!(route["label"], "summarize the docs");
+    Ok(())
+}
+
+// 7. platform-adapter: module introspection surface (parity with the WP-0.3 spike).
+#[tokio::test]
+async fn lifecycle_platform_adapter_introspection() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(tmp.path(), "sms", &[("adapter.py", adapter_source())]);
+
+    let config = ShimConfig::new(&plugin_dir, "platform-adapter")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    let info = runtime.info().await;
+    assert_eq!(info["name"], "sms");
+    let classes: Vec<String> = info["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let functions: Vec<String> = info["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        classes.contains(&"SmsAdapter".to_string()),
+        "classes: {classes:?}"
+    );
+    assert!(
+        functions.contains(&"create_adapter".to_string()),
+        "functions: {functions:?}"
+    );
+    Ok(())
+}
+
+// 8. crash recovery: a self-killing hook yields a clean structured error; the manager respawns
+//    within its budget (service recovers) and stops once the budget is exhausted.
+#[tokio::test]
+async fn crash_recovery_respawns_within_budget() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "tiny",
+        &[("__init__.py", general_plugin_source())],
+    );
+
+    let manager = PluginManager::with_max_respawns(2);
+    let config = ShimConfig::new(&plugin_dir, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    manager.spawn_plugin("tiny", config).await?;
+
+    // First crash: clean structured error (the internal retry re-crashes on the same hook).
+    let err = manager
+        .call_hook("tiny", "boom", &json!({}))
+        .await
+        .unwrap_err();
+    match &err {
+        BridgeError::Crashed { reason } => assert!(reason.contains("exit status 3"), "{reason}"),
+        other => panic!("expected Crashed, got: {other:?}"),
+    }
+
+    // Second call triggers the respawn (budget 2): service recovers.
+    let result = manager.call_hook("tiny", "echo", &json!({"x": 1})).await?;
+    assert_eq!(result["got"]["x"], json!(1));
+
+    // Third crash exhausts the budget: clean error, and no further respawn happens.
+    let err = manager
+        .call_hook("tiny", "boom", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BridgeError::Crashed { .. }), "{err:?}");
+    let err = manager
+        .call_hook("tiny", "echo", &json!({ "x": 2 }))
+        .await
+        .unwrap_err();
+    match err {
+        // Fail-fast: the dead runtime reports a clean structured crash error.
+        BridgeError::Crashed { .. } => assert!(err.to_string().contains("died"), "{err}"),
+        other => panic!("expected fail-fast Crashed, got: {other:?}"),
+    }
+
+    // A manual respawn with the same config works — the plugin itself is fine.
+    let fresh = hermes_plugins::runtime::PluginRuntime::spawn(
+        &ShimConfig::new(&plugin_dir, "general")
+            .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10)),
+    )
+    .await?;
+    assert_eq!(
+        fresh.call_hook("echo", &json!({"x": 3})).await?["got"]["x"],
+        json!(3)
+    );
+    Ok(())
+}
+
+// 9. per-call timeout: a slow hook exceeds the call budget -> Timeout error, runtime marked dead.
+#[tokio::test]
+async fn per_call_timeout_is_clean_error() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "tiny",
+        &[("__init__.py", general_plugin_source())],
+    );
+
+    // slow_echo sleeps 2s in the plugin; give it a 1s per-call budget (the handshake keeps its own).
+    let config = ShimConfig::new(&plugin_dir, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(1));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    // A fast call proves the budget is per-call, not global.
+    assert_eq!(
+        runtime.call_hook("echo", &json!({})).await?["got"],
+        json!({})
+    );
+
+    let err = runtime
+        .call_hook("slow_echo", &json!({"marker": "late"}))
+        .await
+        .unwrap_err();
+    match err {
+        BridgeError::Timeout { method, .. } => assert_eq!(method, "call_hook"),
+        other => panic!("expected Timeout, got: {other:?}"),
+    }
+    // After a timeout the pairing is desynced: subsequent calls fail fast.
+    let err = runtime.call_hook("echo", &json!({})).await.unwrap_err();
+    assert!(matches!(err, BridgeError::Crashed { .. }), "{err:?}");
+    Ok(())
+}
+
+// 10. isolation: two plugins run concurrently in separate OS processes with no cross-talk.
+#[tokio::test]
+async fn isolation_two_concurrent_plugins_no_crosstalk() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let dir_a = write_plugin(
+        tmp.path(),
+        "iso_a",
+        &[("__init__.py", general_plugin_source())],
+    );
+    let dir_b = write_plugin(
+        tmp.path(),
+        "iso_b",
+        &[("__init__.py", general_plugin_source())],
+    );
+
+    let manager = PluginManager::new();
+    let config_a = ShimConfig::new(&dir_a, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(15));
+    let config_b = ShimConfig::new(&dir_b, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(15));
+    manager.spawn_plugin("iso_a", config_a).await?;
+    manager.spawn_plugin("iso_b", config_b).await?;
+
+    // Both hooks sleep 0.3s: they overlap in time but must not see each other's state.
+    let payload_a = json!({ "marker": "A" });
+    let payload_b = json!({ "marker": "B" });
+    let (result_a, result_b) = tokio::join!(
+        manager.call_hook("iso_a", "slow_echo", &payload_a),
+        manager.call_hook("iso_b", "slow_echo", &payload_b),
+    );
+    assert_eq!(result_a?, json!("A"));
+    assert_eq!(result_b?, json!("B"));
+
+    // Surfaces are per-process: each plugin sees only its own directory name.
+    let info_a = manager.get("iso_a").await?.info().await;
+    let info_b = manager.get("iso_b").await?.info().await;
+    assert_eq!(info_a["name"], "iso_a");
+    assert_eq!(info_b["name"], "iso_b");
+
+    // A crash in one plugin must not take the other down.
+    let err = manager
+        .call_hook("iso_a", "boom", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BridgeError::Crashed { .. }), "{err:?}");
+    assert_eq!(
+        manager.call_hook("iso_b", "echo", &json!({"x": 9})).await?["got"]["x"],
+        json!(9)
+    );
+
+    let plugins = manager.list_plugins().await;
+    assert_eq!(plugins, vec!["iso_a".to_string(), "iso_b".to_string()]);
+    Ok(())
+}

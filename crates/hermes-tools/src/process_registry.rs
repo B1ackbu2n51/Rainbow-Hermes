@@ -1,0 +1,343 @@
+//! Phase 1: Prozess-Registry für Hintergrund-Jobs (Tool `process_manage`).
+//!
+//! - [`PROCESS_REGISTRY`]: globale Registry (LazyLock), geteilt über den Agenten-Laufzeitraum.
+//! - Jobs werden wie `terminal_exec` gestartet (Windows: powershell, sonst bash), laufen aber
+//!   im Hintergrund; stdout/stderr fließen in einen Ring-Buffer (256 KB pro Job).
+//! - Exit-Status wird lazy geerntet (`try_wait`) — kein Watcher-Task nötig.
+
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+/// Ring-Buffer-Grenze pro Job (Bytes).
+const OUTPUT_CAP: usize = 256 * 1024;
+
+pub static PROCESS_REGISTRY: LazyLock<Arc<ProcessRegistry>> = LazyLock::new(|| {
+    Arc::new(ProcessRegistry {
+        jobs: Mutex::new(HashMap::new()),
+        on_close: Mutex::new(None),
+    })
+});
+
+static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Desktop-Gateway-Sink (upstream `process_registry.on_close`): drops a read-only terminal tab
+/// without killing the process. `(session_or_none, process_id)` — the session may already be
+/// finished or pruned; the tab can still linger and be closed.
+pub type OnCloseFn = Arc<dyn Fn(Option<&JobInfo>, &str) -> Result<(), String> + Send + Sync>;
+
+/// Status eines Hintergrund-Jobs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobStatus {
+    Running,
+    Exited(i32),
+    Killed,
+}
+
+impl JobStatus {
+    pub fn label(&self) -> String {
+        match self {
+            JobStatus::Running => "running".to_string(),
+            JobStatus::Exited(code) => format!("exited (code {})", code),
+            JobStatus::Killed => "killed".to_string(),
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !matches!(self, JobStatus::Running)
+    }
+}
+
+/// Öffentliche Info eines Jobs.
+#[derive(Debug, Clone)]
+pub struct JobInfo {
+    pub id: String,
+    pub cmd: String,
+    /// Unix-Timestamp (Sekunden) des Starts.
+    pub started_at: f64,
+    pub status: JobStatus,
+}
+
+struct ManagedJob {
+    info: JobInfo,
+    output: Vec<u8>,
+    /// Cursor für `poll()`: neue Ausgabe seit letztem Abruf.
+    read_pos: usize,
+    child: Option<tokio::process::Child>,
+}
+
+pub struct ProcessRegistry {
+    jobs: Mutex<HashMap<String, ManagedJob>>,
+    /// Desktop-Gateway-Sink für `request_close_terminal` (None = kein Desktop-UI verbunden).
+    on_close: Mutex<Option<OnCloseFn>>,
+}
+
+impl ProcessRegistry {
+    /// Installiert (oder mit `None` entfernt) den `on_close`-Sink — das Äquivalent zu
+    /// upstreams `process_registry.on_close`, das der Desktop-Gateway verdrahtet.
+    pub fn set_on_close(&self, sink: Option<OnCloseFn>) {
+        *self.on_close.lock() = sink;
+    }
+
+    /// Upstream `request_close_terminal`: fragt die Desktop-UI um das Schließen der read-only
+    /// Terminal-Tabs an — killt den Prozess NICHT (Output bleibt gepuffert, Tab reopenbar).
+    /// Fehler, wenn kein UI-Sink verdrahtet ist; ein fehlender Session-Eintrag ist KEIN Fehler.
+    pub fn request_close_terminal(&self, session_id: &str) -> serde_json::Value {
+        let sink = self.on_close.lock().clone();
+        let Some(sink) = sink else {
+            return serde_json::json!({
+                "status": "error",
+                "error": "close_terminal is only available in the Hermes desktop app."
+            });
+        };
+        // Session (falls vorhanden) Klonen und Lock freigeben, bevor der Sink aufgerufen wird.
+        let job = self.refresh(session_id);
+        match sink(job.as_ref(), session_id) {
+            Ok(()) => serde_json::json!({
+                "status": "ok",
+                "closed": session_id,
+                "note": "Closed the read-only terminal tab. The process was not killed; its output remains available and the user can reopen the tab from the status stack."
+            }),
+            Err(e) => serde_json::json!({ "status": "error", "error": e }),
+        }
+    }
+
+    /// Startet einen Hintergrund-Job (gleiche Shell wie `terminal_exec`) und liefert seine Info.
+    /// Alle Methoden der Registry operieren auf dem geteilten globalen Registry-Zustand;
+    /// `&self` dient nur der Aufruf-Ergonomie über Deref (`PROCESS_REGISTRY.spawn(...)`).
+    pub fn spawn(&self, cmd: &str, working_dir: Option<&str>) -> anyhow::Result<JobInfo> {
+        let ps_script;
+        let mut c = if cfg!(target_os = "windows") {
+            ps_script = crate::ToolExecutor::build_powershell_utf8_script(cmd);
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.args(["-c", cmd]);
+            c
+        };
+        if let Some(dir) = working_dir {
+            c.current_dir(dir);
+        }
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = c
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let id = format!(
+            "job_{:08x}",
+            JOB_COUNTER.fetch_add(1, Ordering::Relaxed) ^ (now as u64).wrapping_mul(2654435761)
+        );
+
+        let info = JobInfo {
+            id: id.clone(),
+            cmd: cmd.to_string(),
+            started_at: now,
+            status: JobStatus::Running,
+        };
+
+        PROCESS_REGISTRY.jobs.lock().insert(
+            id.clone(),
+            ManagedJob {
+                info: info.clone(),
+                output: Vec::new(),
+                read_pos: 0,
+                child: Some(child),
+            },
+        );
+
+        // Output-Capture (stdout + stderr → Ring-Buffer)
+        if let Some(pipe) = stdout_pipe {
+            Self::spawn_reader(id.clone(), pipe);
+        }
+        if let Some(pipe) = stderr_pipe {
+            Self::spawn_reader(id, pipe);
+        }
+        Ok(info)
+    }
+
+    /// Startet einen Reader-Task, der Pipe-Ausgabe in den Ring-Buffer schreibt (stdout + stderr).
+    fn spawn_reader<R: tokio::io::AsyncRead + std::marker::Unpin + Send + 'static>(
+        id: String,
+        mut pipe: R,
+    ) {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => Self::append_output(&id, &buf[..n]),
+                }
+            }
+        });
+    }
+
+    fn append_output(id: &str, chunk: &[u8]) {
+        let mut jobs = PROCESS_REGISTRY.jobs.lock();
+        if let Some(job) = jobs.get_mut(id) {
+            job.output.extend_from_slice(chunk);
+            if job.output.len() > OUTPUT_CAP {
+                let excess = job.output.len() - OUTPUT_CAP;
+                job.output.drain(..excess);
+                job.read_pos = job.read_pos.saturating_sub(excess);
+            }
+        }
+    }
+
+    /// Erntet den Exit-Status (falls fertig) und liefert die Job-Info.
+    fn refresh(&self, id: &str) -> Option<JobInfo> {
+        let mut jobs = self.jobs.lock();
+        let job = jobs.get_mut(id)?;
+        if let Some(child) = job.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+        }
+        Some(job.info.clone())
+    }
+
+    /// Listet alle Jobs (älteste zuerst) und erntet Exit-Statuses.
+    pub fn list(&self) -> Vec<JobInfo> {
+        let mut jobs = self.jobs.lock();
+        for job in jobs.values_mut() {
+            if let Some(child) = job.child.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+            }
+        }
+        let mut infos: Vec<JobInfo> = jobs.values().map(|j| j.info.clone()).collect();
+        drop(jobs);
+        infos.sort_by(|a, b| {
+            a.started_at
+                .partial_cmp(&b.started_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        infos
+    }
+
+    /// Liefert Status + neue Ausgabe seit dem letzten `poll` (Cursor wird vorgerückt).
+    pub fn poll(&self, id: &str) -> Option<(JobInfo, String)> {
+        let mut jobs = self.jobs.lock();
+        let job = jobs.get_mut(id)?;
+        if let Some(child) = job.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+        }
+        let info = job.info.clone();
+        let new_output = String::from_utf8_lossy(&job.output[job.read_pos..]).to_string();
+        job.read_pos = job.output.len();
+        Some((info, new_output))
+    }
+
+    /// Wartet bis der Job fertig ist oder `timeout_secs` abgelaufen sind.
+    /// Liefert (Info, timed_out).
+    pub async fn wait(&self, id: &str, timeout_secs: u64) -> Option<(JobInfo, bool)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        loop {
+            {
+                let info = self.refresh(id)?;
+                if info.status.is_finished() {
+                    return Some((info, false));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let info = self.refresh(id)?;
+                return Some((info, true));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Tötet einen laufenden Job. Liefert true bei Erfolg.
+    pub async fn kill(&self, id: &str) -> bool {
+        // Child aus der Map nehmen (nicht Clone-able), dann killen
+        let child = self.jobs.lock().get_mut(id).and_then(|j| j.child.take());
+        if let Some(mut child) = child {
+            let ok = child.kill().await.is_ok();
+            if ok && let Some(job) = self.jobs.lock().get_mut(id) {
+                job.info.status = JobStatus::Killed;
+            }
+            return ok;
+        }
+        false
+    }
+
+    /// Kompletter Output-Buffer des Jobs (lossy UTF-8).
+    pub fn log(&self, id: &str) -> Option<String> {
+        let jobs = self.jobs.lock();
+        Some(String::from_utf8_lossy(&jobs.get(id)?.output).to_string())
+    }
+
+    /// Entfernt einen Job aus der Registry (z. B. nach Abschluss + Abruf).
+    pub fn remove(&self, id: &str) -> bool {
+        self.jobs.lock().remove(id).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_spawn_poll_wait() {
+        let info = PROCESS_REGISTRY
+            .spawn("echo hermes_bg_test_123", None)
+            .unwrap();
+        assert_eq!(info.status, JobStatus::Running);
+
+        // Warten bis fertig (max. 10s)
+        let (final_info, timed_out) = PROCESS_REGISTRY.wait(&info.id, 10).await.unwrap();
+        assert!(!timed_out);
+        assert!(final_info.status.is_finished());
+
+        let (polled, output) = PROCESS_REGISTRY.poll(&info.id).unwrap();
+        assert!(
+            output.contains("hermes_bg_test_123"),
+            "Output war: {:?}",
+            output
+        );
+        assert!(polled.status.is_finished());
+
+        // Zweites poll liefert keine neue Ausgabe mehr
+        let (_, again) = PROCESS_REGISTRY.poll(&info.id).unwrap();
+        assert!(!again.contains("hermes_bg_test_123"));
+
+        // kill eines nicht existierenden Jobs → false
+        assert!(!PROCESS_REGISTRY.kill("job_nicht_da").await);
+
+        // Cleanup
+        PROCESS_REGISTRY.remove(&info.id);
+    }
+
+    #[tokio::test]
+    async fn test_kill_running_job() {
+        let cmd = if cfg!(target_os = "windows") {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let info = PROCESS_REGISTRY.spawn(cmd, None).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        assert!(PROCESS_REGISTRY.kill(&info.id).await);
+        let (polled, _) = PROCESS_REGISTRY.poll(&info.id).unwrap();
+        assert_eq!(polled.status, JobStatus::Killed);
+
+        PROCESS_REGISTRY.remove(&info.id);
+    }
+}

@@ -1,0 +1,24 @@
+manifest_version: 1
+
+name: ghidra
+description: 'Ghidra 12.2 Binary Analysis & Decompilation: PE, ELF, Mach-O, Pseudo-C Decompile, Symbol & String Extraction.'
+source: https://ghidra-sre.org
+
+transport:
+  type: stdio
+  command: python
+  args:
+    - optional-mcps/ghidra/ghidra_mcp_server.py
+  env:
+    GHIDRA_INSTALL_DIR: ${GHIDRA_INSTALL_DIR}
+
+auth:
+  type: none
+
+suggest:
+  keywords:
+    - ghidra
+    - decompile
+    - reverse engineering
+    - binary
+    - disasm

@@ -1,0 +1,504 @@
+//! Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + Yolo-Mode + Approval-Wait via Event-Bus.
+//!
+//! Port der Kernlogik aus dem Original (`tools/approval*.py`):
+//! - **Pattern-Klassifikation**: Tool-Calls werden in `Safe` / `Mutating` / `Dangerous` eingeordnet;
+//!   destruktive Terminal-Patterns (rm -rf /, DROP TABLE, git push --force, …) sind immer `Dangerous`.
+//! - **Approval-Wait**: Bei Bedarf blockiert der Agent auf eine menschliche Entscheidung
+//!   (`approve` / `deny` / `approve_pattern`) über den Event-Bus — analog zum Clarify-Muster.
+//! - **Yolo-Mode**: Session-/Config-basierter Bypass, der alle Approval-Checks überspringt.
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+/// Default-Wartezeit auf die Nutzerentscheidung in Sekunden (config: `security.approval_timeout`).
+pub const APPROVAL_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    /// Nur lesen — keine Freigabe nötig.
+    Safe,
+    /// Ändert Dateien/Prozesse/Konfiguration — im Modus „immer" blockiert.
+    Mutating,
+    /// Destruktives Pattern — interaktive Freigabe erforderlich (Modus „smart").
+    Dangerous,
+}
+
+impl RiskLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RiskLevel::Safe => "safe",
+            RiskLevel::Mutating => "mutating",
+            RiskLevel::Dangerous => "dangerous",
+        }
+    }
+}
+
+/// true, wenn der Terminal-Befehl ein destruktives Pattern enthält.
+/// WP-0.1: Single Source of Truth ist `hermes_tools::guardrails::is_destructive_command`.
+pub fn is_dangerous_command(cmd: &str) -> bool {
+    hermes_tools::guardrails::is_destructive_command(cmd)
+}
+
+/// Ordnet einen Tool-Call in eine Risikostufe ein (Pattern-Klassifikation).
+pub fn classify_risk(
+    tool_name: &str,
+    args: &Value,
+    is_read_only_cmd: impl Fn(&str) -> bool,
+) -> RiskLevel {
+    match tool_name {
+        // Reine Lese-/Such-Tools
+        "fs_read" | "search_files" | "session_search" | "web_search" | "web_extract" => {
+            RiskLevel::Safe
+        }
+        // Datei-Mutationen & Computer/UI/Messenger-Eingriffe
+        "fs_write"
+        | "patch"
+        | "computer_use"
+        | "send_message"
+        | "react_to_message"
+        | "browser_vault"
+        | "discord_admin" => RiskLevel::Mutating,
+        // Code-Ausführung kann das Dateisystem ändern
+        "execute_code" => RiskLevel::Mutating,
+        // Prozess-Steuerung (kill/close verändert Zustand)
+        "process_manage" => {
+            let action = args["action"].as_str().unwrap_or("list");
+            match action {
+                "poll" | "log" | "wait" | "list" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
+        // Terminal: read-only-Check + Dangerous-Patterns
+        "terminal_exec" => {
+            let cmd = args["cmd"]
+                .as_str()
+                .or_else(|| args["command"].as_str())
+                .unwrap_or("");
+            if is_dangerous_command(cmd) {
+                RiskLevel::Dangerous
+            } else if is_read_only_cmd(cmd) {
+                RiskLevel::Safe
+            } else {
+                RiskLevel::Mutating
+            }
+        }
+        // Alles andere (todo_list, clarify, …): keine Dateisystem-Mutation
+        _ => RiskLevel::Safe,
+    }
+}
+
+// ── Approval-Wait-Registry (Muster wie Clarify) ────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+    /// Freigibt dieses Pattern für die Session (Auto-Approve bei Wiederholung).
+    ApprovePattern,
+}
+
+impl ApprovalDecision {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" | "once" => Some(ApprovalDecision::Approve),
+            "deny" | "reject" => Some(ApprovalDecision::Deny),
+            "approve_pattern" | "session" | "always" => Some(ApprovalDecision::ApprovePattern),
+            _ => None,
+        }
+    }
+}
+
+struct PendingApproval {
+    session_id: String,
+    tool_name: String,
+    input_summary: String,
+    risk: RiskLevel,
+    details: Option<Value>,
+    tx: tokio::sync::oneshot::Sender<ApprovalDecision>,
+}
+
+static APPROVAL_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, PendingApproval>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Pro Session freigegebene Patterns (in-memory; Original persistiert sie pro Session-DB).
+static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashSet<String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn approval_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pattern-Key für die Auto-Approve-Memory (Tool + normalisierter Eingabe-Prefix).
+pub fn pattern_key(tool_name: &str, input_summary: &str) -> String {
+    let prefix: String = input_summary.chars().take(80).collect();
+    format!("{}::{}", tool_name, prefix)
+}
+
+/// true, wenn das Pattern für die Session bereits freigegeben wurde.
+pub fn is_pattern_approved(session_id: &str, key: &str) -> bool {
+    approval_lock(&APPROVED_PATTERNS)
+        .get(session_id)
+        .map(|s| s.contains(key))
+        .unwrap_or(false)
+}
+
+/// Merkt sich ein freigegebenes Pattern für die Session.
+pub fn remember_pattern(session_id: &str, key: String) {
+    approval_lock(&APPROVED_PATTERNS)
+        .entry(session_id.to_string())
+        .or_default()
+        .insert(key);
+}
+
+/// Entfernt ein einzelnes freigegebenes Pattern aus dem Session-Cache (z. B. nach Widerruf in der UI).
+pub fn forget_pattern(session_id: &str, key: &str) {
+    let mut guard = approval_lock(&APPROVED_PATTERNS);
+    if let Some(set) = guard.get_mut(session_id) {
+        set.remove(key);
+        if set.is_empty() {
+            guard.remove(session_id);
+        }
+    }
+}
+
+/// Löscht gecachte Patterns einer Session oder global aller Sessions.
+pub fn clear_session_patterns(session_id: Option<&str>) {
+    let mut guard = approval_lock(&APPROVED_PATTERNS);
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        guard.remove(sid);
+    } else {
+        guard.clear();
+    }
+}
+
+/// Lädt persistierte `(session_id, pattern_key)`-Einträge aus SQLite in den In-Memory-Cache.
+pub fn hydrate_patterns(entries: &[(String, String)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut guard = approval_lock(&APPROVED_PATTERNS);
+    for (sid, key) in entries {
+        guard
+            .entry(sid.clone())
+            .or_default()
+            .insert(key.clone());
+    }
+}
+
+/// Alle ausstehenden Approval-Anfragen (für `GET /api/approvals/pending`).
+pub fn pending_approvals() -> Vec<Value> {
+    let guard = approval_lock(&APPROVAL_PENDING);
+    guard
+        .iter()
+        .map(|(id, p)| {
+            json!({
+                "id": id,
+                "session_id": p.session_id,
+                "tool_name": p.tool_name,
+                "input_summary": p.input_summary,
+                "risk_level": p.risk.as_str(),
+                "details": p.details,
+            })
+        })
+        .collect()
+}
+
+/// Beantwortet eine ausstehende Approval-Anfrage. `false` = unbekannt/abgelaufen.
+pub fn answer_approval(id: &str, decision: ApprovalDecision) -> bool {
+    let entry = approval_lock(&APPROVAL_PENDING).remove(id);
+    match entry {
+        Some(e) => e.tx.send(decision).is_ok(),
+        None => false,
+    }
+}
+
+/// Session-gefilterte ausstehende Approval-Anfragen (für OpenRPC `approval.pending` & `open_requests`).
+pub fn pending_approvals_for_session(session_id: &str) -> Vec<Value> {
+    let guard = approval_lock(&APPROVAL_PENDING);
+    guard
+        .iter()
+        .filter(|(_, p)| session_id.is_empty() || p.session_id == session_id)
+        .map(|(id, p)| {
+            json!({
+                "id": id,
+                "request_id": id,
+                "session_id": p.session_id,
+                "tool_name": p.tool_name,
+                "input_summary": p.input_summary,
+                "risk_level": p.risk.as_str(),
+                "details": p.details,
+            })
+        })
+        .collect()
+}
+
+/// Beantwortet gezielt eine oder alle Approvals (OpenRPC `approval.respond`-Semantik).
+pub fn respond_approvals(
+    session_id: Option<&str>,
+    request_id: Option<&str>,
+    decision: ApprovalDecision,
+    all: bool,
+) -> usize {
+    if let Some(req_id) = request_id.filter(|s| !s.trim().is_empty()) {
+        return usize::from(answer_approval(req_id, decision));
+    }
+    let sid = session_id.unwrap_or("").trim();
+    let mut guard = approval_lock(&APPROVAL_PENDING);
+    let ids: Vec<String> = guard
+        .iter()
+        .filter(|(_, p)| sid.is_empty() || p.session_id == sid)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let targets: Vec<String> = if all {
+        ids
+    } else {
+        ids.into_iter().take(1).collect()
+    };
+    let mut resolved = 0usize;
+    for id in targets {
+        if let Some(entry) = guard.remove(&id)
+            && entry.tx.send(decision).is_ok()
+        {
+            resolved += 1;
+        }
+    }
+    resolved
+}
+
+/// Storniert eine ausstehende Approval-Anfrage (→ Deny).
+pub fn cancel_approval(id: &str) -> bool {
+    answer_approval(id, ApprovalDecision::Deny)
+}
+
+/// Wartet auf die menschliche Entscheidung und emittiert `approval_pending` über den
+/// Agent-Event-Hook. `None` = Timeout (wird vom Caller als Ablehnung behandelt).
+pub async fn request_approval(
+    session_id: &str,
+    tool_name: &str,
+    input_summary: &str,
+    risk: RiskLevel,
+    timeout_secs: u64,
+) -> Option<ApprovalDecision> {
+    request_approval_with_details(
+        session_id,
+        tool_name,
+        input_summary,
+        risk,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+/// Erweiterte Approval-Anfrage mit strukturierten UI-Details (z. B. Diff-/Datei-/Befehlsvorschau).
+pub async fn request_approval_with_details(
+    session_id: &str,
+    tool_name: &str,
+    input_summary: &str,
+    risk: RiskLevel,
+    timeout_secs: u64,
+    details: Option<Value>,
+) -> Option<ApprovalDecision> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
+
+    {
+        let mut guard = approval_lock(&APPROVAL_PENDING);
+        guard.insert(
+            id.clone(),
+            PendingApproval {
+                session_id: session_id.to_string(),
+                tool_name: tool_name.to_string(),
+                input_summary: input_summary.to_string(),
+                risk,
+                details: details.clone(),
+                tx,
+            },
+        );
+    }
+
+    // Event an Gateway/UI (Hook wird im Gateway an den WS-Broadcast verdrahtet)
+    super::emit_agent_event(json!({
+        "type": "approval_pending",
+        "id": id,
+        "session_id": session_id,
+        "tool_name": tool_name,
+        "input_summary": input_summary,
+        "risk_level": risk.as_str(),
+        "details": details,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    }));
+
+    tokio::select! {
+        // Sender dropped (z. B. Turn-Abort) → res.ok() = None → als Deny behandeln
+        res = rx => res.ok(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+            approval_lock(&APPROVAL_PENDING).remove(&id);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ro(_cmd: &str) -> bool {
+        false // Tests nutzen explizite read-only=false, außer wo geprüft
+    }
+
+    #[test]
+    fn test_classify_safe_tools() {
+        assert_eq!(classify_risk("fs_read", &json!({}), ro), RiskLevel::Safe);
+        assert_eq!(
+            classify_risk("search_files", &json!({}), ro),
+            RiskLevel::Safe
+        );
+        assert_eq!(classify_risk("web_search", &json!({}), ro), RiskLevel::Safe);
+    }
+
+    #[test]
+    fn test_classify_mutating_tools() {
+        assert_eq!(
+            classify_risk("fs_write", &json!({"path": "a.txt"}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(classify_risk("patch", &json!({}), ro), RiskLevel::Mutating);
+        assert_eq!(
+            classify_risk("execute_code", &json!({}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(
+            classify_risk("process_manage", &json!({"action": "kill"}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(
+            classify_risk("process_manage", &json!({"action": "poll"}), ro),
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            classify_risk("computer_use", &json!({"action": "click"}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(
+            classify_risk("send_message", &json!({"platform": "telegram"}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(
+            classify_risk("browser_vault", &json!({"action": "fill"}), ro),
+            RiskLevel::Mutating
+        );
+        assert_eq!(
+            classify_risk("discord_admin", &json!({"action": "ban"}), ro),
+            RiskLevel::Mutating
+        );
+    }
+
+    #[test]
+    fn test_classify_terminal_read_only() {
+        let is_ro = |cmd: &str| cmd.starts_with("ls ") || cmd.starts_with("git status");
+        assert_eq!(
+            classify_risk("terminal_exec", &json!({"cmd": "ls -la"}), is_ro),
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            classify_risk("terminal_exec", &json!({"cmd": "cargo build"}), is_ro),
+            RiskLevel::Mutating
+        );
+    }
+
+    #[test]
+    fn test_dangerous_patterns() {
+        let cases = [
+            ("rm -rf /", true),
+            ("rm -rf ~", true),
+            ("DROP TABLE users;", true),
+            ("git push --force origin main", true),
+            ("git reset --hard HEAD~1", true),
+            ("mkfs.ext4 /dev/sda1", true),
+            ("dd if=/dev/zero of=/dev/sda", true),
+            (":(){ :|:& };:", true),
+            ("shutdown now", true),
+            ("cargo build --release", false),
+            ("git push origin main", false),
+            ("rm file.txt", false),
+        ];
+        for (cmd, expected) in cases {
+            assert_eq!(
+                is_dangerous_command(cmd),
+                expected,
+                "Pattern-Fehler für: {}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_pattern_key_and_memory() {
+        let key = pattern_key("terminal_exec", "rm -rf /tmp/test");
+        assert!(!is_pattern_approved("sess1", &key));
+        remember_pattern("sess1", key.clone());
+        assert!(is_pattern_approved("sess1", &key));
+        assert!(
+            !is_pattern_approved("sess2", &key),
+            "Memory ist pro Session getrennt"
+        );
+    }
+
+    #[test]
+    fn test_answer_unknown_approval() {
+        assert!(!answer_approval("unknown-id", ApprovalDecision::Approve));
+    }
+
+    #[test]
+    fn test_openrpc_choice_aliases_and_batch_respond() {
+        assert_eq!(ApprovalDecision::parse("once"), Some(ApprovalDecision::Approve));
+        assert_eq!(ApprovalDecision::parse("session"), Some(ApprovalDecision::ApprovePattern));
+        assert_eq!(ApprovalDecision::parse("ALWAYS"), Some(ApprovalDecision::ApprovePattern));
+        assert_eq!(ApprovalDecision::parse("deny"), Some(ApprovalDecision::Deny));
+        assert_eq!(ApprovalDecision::parse("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn test_pending_approval_serializes_details() {
+        let task = tokio::spawn(request_approval_with_details(
+            "sess-det",
+            "patch",
+            "patch src/main.rs",
+            RiskLevel::Mutating,
+            5,
+            Some(json!({
+                "kind": "diff",
+                "path": "src/main.rs",
+                "diff": "--- src/main.rs\n-old\n+new"
+            })),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let list = pending_approvals_for_session("sess-det");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["details"]["kind"], "diff");
+        assert_eq!(list[0]["details"]["path"], "src/main.rs");
+        let id = list[0]["id"].as_str().unwrap().to_string();
+        assert!(answer_approval(&id, ApprovalDecision::Approve));
+        assert_eq!(task.await.unwrap(), Some(ApprovalDecision::Approve));
+    }
+
+    #[test]
+    fn test_forget_and_clear_approved_patterns() {
+        hydrate_patterns(&[
+            ("s_fg1".to_string(), "terminal_exec::cargo test".to_string()),
+            ("s_fg2".to_string(), "patch::src/lib.rs".to_string()),
+        ]);
+        assert!(is_pattern_approved("s_fg1", "terminal_exec::cargo test"));
+        assert!(is_pattern_approved("s_fg2", "patch::src/lib.rs"));
+
+        forget_pattern("s_fg1", "terminal_exec::cargo test");
+        assert!(!is_pattern_approved("s_fg1", "terminal_exec::cargo test"));
+        assert!(is_pattern_approved("s_fg2", "patch::src/lib.rs"));
+
+        clear_session_patterns(Some("s_fg2"));
+        assert!(!is_pattern_approved("s_fg2", "patch::src/lib.rs"));
+    }
+}

@@ -1,0 +1,750 @@
+use super::{AppState, GatewayServer};
+use axum::{
+    extract::State,
+    response::Json,
+};
+use serde_json::{Value, json};
+use super::types::{PluginActionRequest, PluginConfigSaveRequest};
+
+impl GatewayServer {
+    pub(crate) fn collect_plugin_dirs() -> Vec<std::path::PathBuf> {
+        let mut plugin_dirs = vec![std::path::PathBuf::from("plugins")];
+        if let Ok(v) = std::env::var("HERMES_PLUGINS_DIR") {
+            plugin_dirs.push(std::path::PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
+            plugin_dirs.push(std::path::PathBuf::from(v).join("plugins"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            plugin_dirs.push(std::path::PathBuf::from(local_app).join("rusty-hermes").join("plugins"));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(p) = exe.parent()
+        {
+            plugin_dirs.push(p.join("plugins"));
+        }
+        plugin_dirs
+    }
+
+    pub(super) fn binary_on_path(names: &[&str]) -> bool {
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let cand = dir.join(name);
+                if cand.is_file()
+                    && let Ok(meta) = std::fs::metadata(&cand)
+                    && meta.len() > 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn portable_data_roots() -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd);
+        }
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
+            && !v.trim().is_empty()
+        {
+            roots.push(std::path::PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("LOCALAPPDATA")
+            && !v.trim().is_empty()
+        {
+            roots.push(std::path::PathBuf::from(v).join("rusty-hermes"));
+        }
+        if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+            && !v.trim().is_empty()
+        {
+            roots.push(std::path::PathBuf::from(v).join(".hermes"));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        roots
+    }
+
+    pub(crate) fn ghidra_bridge_ready() -> bool {
+        let roots = Self::portable_data_roots();
+        let has_ghidra = std::env::var("GHIDRA_INSTALL_DIR")
+            .map(|v| std::path::Path::new(v.trim()).is_dir())
+            .unwrap_or(false)
+            || roots.iter().any(|root| {
+                [root.to_path_buf(), root.join("tools")].into_iter().any(|base| {
+                    base.join("ghidra").is_dir()
+                        || std::fs::read_dir(&base)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|e| {
+                                let p = e.path();
+                                p.is_dir()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("ghidra"))
+                            })
+                })
+            });
+        if !has_ghidra {
+            return false;
+        }
+        roots.iter().any(|root| {
+            root.join("optional-mcps")
+                .join("ghidra")
+                .join("ghidra_mcp_server.py")
+                .is_file()
+        })
+    }
+
+    pub(crate) fn graphify_bridge_ready() -> bool {
+        Self::portable_data_roots().iter().any(|root| {
+            root.join("optional-mcps")
+                .join("graphify")
+                .join("graphify_server.py")
+                .is_file()
+        })
+    }
+
+    pub(super) async fn plugins_list_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let running_plugins = state.plugin_runtime.list_plugins().await;
+        let python_available = hermes_plugins::runtime::system_python_available();
+        let docker_available = if cfg!(windows) {
+            Self::binary_on_path(&["docker.exe", "podman.exe"])
+        } else {
+            Self::binary_on_path(&["docker", "podman"])
+        };
+        let ghidra_ready = Self::ghidra_bridge_ready();
+        let graphify_ready = Self::graphify_bridge_ready();
+
+        let mut installed = vec![
+            json!({
+                "id": "timeline-erp-sync",
+                "name": "TimeLine ERP Sync & Source Companion",
+                "version": "1.0.0",
+                "author": "Antigravity & Hermes",
+                "description": "Dedizierte TimeLine V13/V14 Integration für WHO/BO, Custom-Deploy und ZUGFeRD.",
+                "category": "ERP & Business",
+                "enabled": configs.get("plugin.timeline-erp-sync.enabled").map(|v| v == "true").unwrap_or(true),
+                "is_installed": true,
+                "is_builtin": true,
+                "implemented": false,
+                "status": "config-only",
+                "config_schema": {
+                    "erp_version": { "type": "string", "label": "TimeLine ERP Version", "description": "Ziel-Release für WHO/BO-Generierung", "enum": ["V14", "V13"], "default": "V14" },
+                    "server_url": { "type": "string", "label": "TimeLine Server / Service-URL", "description": "REST- oder Service-Endpunkt der TimeLine-Instanz", "default": "http://localhost:8090" },
+                    "zugferd_validation": { "type": "boolean", "label": "ZUGFeRD / XRechnung Validierung", "description": "EN16931 Schema-Checks bei Beleg-Workflows aktivieren", "default": true }
+                }
+            }),
+            json!({
+                "id": "python-repl",
+                "name": "Python REPL Runner",
+                "version": "1.2.0",
+                "author": "Hermes Community",
+                "description": "Ermöglicht mathematische Berechnungen, Datenanalyse und Skriptausführung.",
+                "category": "Developer Tools",
+                "enabled": configs.get("plugin.python-repl.enabled").map(|v| v == "true").unwrap_or(true),
+                "is_installed": true,
+                "is_builtin": true,
+                "bridge_supported": false,
+                "implemented": python_available,
+                "status": if python_available { "rust-native" } else { "requires-python" },
+                "config_schema": {
+                    "python_binary": { "type": "string", "label": "Python-Interpreter", "description": "Befehl oder Pfad zur Python-Laufzeit", "default": "python" },
+                    "timeout_sec": { "type": "number", "label": "Skript-Timeout (Sekunden)", "description": "Maximale Laufzeit pro REPL-Aufruf", "default": 60 },
+                    "allow_network": { "type": "boolean", "label": "Netzwerkzugriff erlauben", "description": "Erlaubt ausgehende HTTP-Anfragen aus Python-Skripten", "default": true }
+                }
+            }),
+            json!({
+                "id": "docker-companion",
+                "name": "Docker & Container Sandbox",
+                "version": "0.9.4",
+                "author": "Hermes Core",
+                "description": "Sandboxing für Code-Ausführung in isolierten Containern.",
+                "category": "Security",
+                "enabled": configs.get("plugin.docker-companion.enabled").map(|v| v == "true").unwrap_or(true),
+                "is_installed": true,
+                "is_builtin": false,
+                "implemented": docker_available,
+                "status": if docker_available { "rust-native" } else { "requires-config" },
+                "config_schema": {
+                    "runtime": { "type": "string", "label": "Container-Runtime", "description": "Verwendete Container-Engine", "enum": ["docker", "podman", "wsl2"], "default": "docker" },
+                    "default_image": { "type": "string", "label": "Standard-Image", "description": "Basis-Container-Image für isolierte Läufe", "default": "python:3.12-slim" },
+                    "auto_remove": { "type": "boolean", "label": "Container automatisch aufräumen (--rm)", "description": "Nach Ausführung Container sofort löschen", "default": true }
+                }
+            }),
+            json!({
+                "id": "local-inference-accelerator",
+                "name": "Local Inference Accelerator (LM Studio & Ollama)",
+                "version": "2.1.0",
+                "author": "Hermes Rust Core",
+                "description": "Hintergrund-Port-Discovery (:1234, :11434, :8000), VRAM-Preload und Qwen-3.5 Streaming Engine.",
+                "category": "AI Runtime",
+                "enabled": configs.get("plugin.local-inference-accelerator.enabled").map(|v| v != "false").unwrap_or(true),
+                "is_installed": true,
+                "is_builtin": true,
+                "implemented": true,
+                "status": "rust-native",
+                "runtime": "rust-native",
+                "capabilities": ["local-discovery", "lm-monitor"],
+                "config_schema": {
+                    "lm_studio_url": { "type": "string", "label": "LM Studio Endpunkt", "description": "OpenAI-kompatible Basis-URL für LM Studio", "default": "http://127.0.0.1:1234/v1" },
+                    "ollama_url": { "type": "string", "label": "Ollama Endpunkt", "description": "Basis-URL für lokalen Ollama-Server", "default": "http://127.0.0.1:11434/v1" },
+                    "auto_discover": { "type": "boolean", "label": "Automatische Port-Discovery", "description": "Lokale Inferenz-Ports (:1234, :11434, :8000) beim Start scannen", "default": true },
+                    "prefer_running_models": { "type": "boolean", "label": "Geladene VRAM-Modelle priorisieren", "description": "Aktuell im Speicher geladene Modelle im Picker ganz oben anzeigen", "default": true },
+                    "vram_poll_interval_sec": { "type": "number", "label": "Monitor-Intervall (Sekunden)", "description": "Aktualisierungsintervall für Modell- und VRAM-Status", "default": 10 }
+                }
+            }),
+        ];
+
+        let marketplace = vec![
+            json!({
+                "id": "sqlite-studio-inspector",
+                "name": "SQLite Studio Inspector",
+                "version": "1.1.0",
+                "author": "Hermes Dev",
+                "description": "Visuelle Tabellen- und Query-Inspektion für session.db und Anwendungsdatenbanken im Side-Tools Panel.",
+                "category": "Database",
+                "is_installed": configs.get("plugin.sqlite-studio-inspector.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": true,
+                "status": "rust-native"
+            }),
+            json!({
+                "id": "github-pr-reviewer",
+                "name": "GitHub Pull Request Reviewer",
+                "version": "2.0.1",
+                "author": "Open Source",
+                "description": "Automatische Code-Reviews, Syntax-Prüfung und Zusammenfassungen für Git PRs und Branches.",
+                "category": "Code Quality",
+                "is_installed": configs.get("plugin.github-pr-reviewer.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": true,
+                "status": "rust-native"
+            }),
+            json!({
+                "id": "conpty-terminal-multiplexer",
+                "name": "ConPTY Split-Screen Multiplexer",
+                "version": "0.8.5",
+                "author": "Windows Shell Enthusiasts",
+                "description": "Erlaubt mehrere gleichzeitige interaktive Terminal-Panels mit Farb-Highlighting und ANSI-Support.",
+                "category": "Terminal",
+                "is_installed": configs.get("plugin.conpty-terminal-multiplexer.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": true,
+                "status": "rust-native"
+            }),
+            json!({
+                "id": "diagram-visualizer-mermaid",
+                "name": "Mermaid & SVG Diagram Live Visualizer",
+                "version": "1.3.2",
+                "author": "Visual Hermes",
+                "description": "Rendert Mermaid-, Architektur- und Flowchart-Diagramme direkt in Chatnachrichten und Artefakten.",
+                "category": "Visualization",
+                "is_installed": configs.get("plugin.diagram-visualizer-mermaid.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": true,
+                "status": "frontend-native"
+            }),
+            json!({
+                "id": "secret-scanner-guard",
+                "name": "Live Secret Scanner & Vault Guard",
+                "version": "1.0.4",
+                "author": "SecOps Team",
+                "description": "Scannt Projekt-Dateien und Terminal-Ausgaben in Echtzeit nach geleakten Passwörtern, Tokens und Schlüsseln.",
+                "category": "Security",
+                "is_installed": configs.get("plugin.secret-scanner-guard.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": true,
+                "status": "rust-native"
+            }),
+            json!({
+                "id": "ghidra-decompiler",
+                "name": "Ghidra 12.2 SRE Binary Decompiler",
+                "version": "12.2.0",
+                "author": "NSA SRE & Hermes Bridge",
+                "description": "Binär-Dekompilierung (EXE, DLL, ELF, Mach-O) in lesbaren C-Pseudocode, String- & Symbol-Extraktion via Ghidra.",
+                "category": "Reverse Engineering",
+                "is_installed": configs.get("plugin.ghidra-decompiler.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": ghidra_ready,
+                "status": if ghidra_ready { "mcp-bridge" } else { "requires-config" }
+            }),
+            json!({
+                "id": "graphify-knowledge-graph",
+                "name": "Graphify Codebase Knowledge Graph",
+                "version": "0.4.0",
+                "author": "Graphify Open Source",
+                "description": "Deterministische AST-Wissensgraphen mit Tree-sitter, Community-Clustering, Call-Paths und Obsidian-Export.",
+                "category": "Architecture",
+                "is_installed": configs.get("plugin.graphify-knowledge-graph.installed").map(|v| v == "true").unwrap_or(false),
+                "implemented": graphify_ready,
+                "status": if graphify_ready { "mcp-bridge" } else { "requires-config" }
+            }),
+        ];
+
+        let plugin_dirs = Self::collect_plugin_dirs();
+
+        // 1. plugin.yaml-Manifeste mit vollständigem Schema via `hermes_plugins` einlesen
+        for p_dir in &plugin_dirs {
+            if !p_dir.exists() {
+                continue;
+            }
+            let discovery = hermes_plugins::manifest::discover_plugins(p_dir);
+            for dp in discovery.plugins {
+                let id = dp.key.clone();
+                if installed.iter().any(|item| item["id"].as_str() == Some(&id)) {
+                    continue;
+                }
+                let enabled = configs
+                    .get(&format!("plugin.{}.enabled", id))
+                    .map(|v| v != "false")
+                    .unwrap_or_else(|| {
+                        matches!(
+                            id.as_str(),
+                            "dashboard_auth/basic"
+                                | "disk-cleanup"
+                                | "model-providers/ai-gateway"
+                                | "timeline-erp-sync"
+                        )
+                    });
+                let saved_settings = configs
+                    .get(&format!("plugin.{}.settings", id))
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                let kind_str = dp.kind().as_str();
+                let hooks: Vec<String> = dp.manifest.effective_provides_hooks().to_vec();
+                let tools = dp.manifest.provides_tools.clone();
+                let is_loaded = running_plugins.iter().any(|r| r == &id);
+                installed.push(json!({
+                    "id": id,
+                    "name": if dp.manifest.label.as_deref().filter(|s| !s.is_empty()).is_some() {
+                        dp.manifest.label.clone().unwrap_or_default()
+                    } else {
+                        dp.manifest.name.clone()
+                    },
+                    "version": if dp.manifest.version.is_empty() { "1.0.0".to_string() } else { dp.manifest.version.clone() },
+                    "author": if dp.manifest.author.is_empty() { "Hermes Ecosystem".to_string() } else { dp.manifest.author.clone() },
+                    "description": if dp.manifest.description.is_empty() { format!("Plugin aus {}", dp.path.display()) } else { dp.manifest.description.clone() },
+                    "category": kind_str,
+                    "kind": kind_str,
+                    "manifest_path": dp.path.to_string_lossy().to_string(),
+                    "config_schema": dp.manifest.config_schema,
+                    "settings": saved_settings,
+                    "hooks": hooks,
+                    "tools": tools,
+                    "requires_env": dp.manifest.requires_env,
+                    "homepage": dp.manifest.homepage,
+                    "license": dp.manifest.license,
+                    "capabilities": dp.manifest.capabilities,
+                    "enabled": enabled,
+                    "is_installed": true,
+                    "is_builtin": false,
+                    "implemented": python_available,
+                    "bridge_supported": true,
+                    "runtime_loaded": is_loaded,
+                    "status": if python_available { "python-bridge" } else { "requires-python" }
+                }));
+            }
+        }
+
+        // 2. Verbleibende Verzeichnisse mit plugin.json oder Python-Modul erfassen
+        for p_dir in &plugin_dirs {
+            if p_dir.exists()
+                && let Ok(entries) = std::fs::read_dir(p_dir)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        if name.starts_with('.') || name == "__pycache__" {
+                            continue;
+                        }
+                        if !installed
+                            .iter()
+                            .any(|item| item["id"].as_str() == Some(&name))
+                        {
+                            let enabled = configs
+                                .get(&format!("plugin.{}.enabled", name))
+                                .map(|v| v != "false")
+                                .unwrap_or_else(|| {
+                                    matches!(
+                                        name.as_str(),
+                                        "dashboard_auth/basic"
+                                            | "disk-cleanup"
+                                            | "model-providers/ai-gateway"
+                                            | "timeline-erp-sync"
+                                    )
+                                });
+                            let saved_settings = configs
+                                .get(&format!("plugin.{}.settings", name))
+                                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                                .unwrap_or_else(|| json!({}));
+                            let mut desc = format!("Installiertes Desktop-Plugin: {}", name);
+                            let mut schema = Value::Null;
+                            let mut version = "1.0.0".to_string();
+                            let manifest_p = p.join("plugin.json");
+                            if manifest_p.exists()
+                                && let Ok(content) = std::fs::read_to_string(&manifest_p)
+                                && let Ok(pj) =
+                                    serde_json::from_str::<serde_json::Value>(&content)
+                            {
+                                if let Some(d) = pj["description"].as_str() {
+                                    desc = d.to_string();
+                                }
+                                if let Some(v) = pj["version"].as_str() {
+                                    version = v.to_string();
+                                }
+                                if !pj["configSchema"].is_null() {
+                                    schema = pj["configSchema"].clone();
+                                } else if !pj["config_schema"].is_null() {
+                                    schema = pj["config_schema"].clone();
+                                }
+                            }
+                            let has_py_entry = p.join("__init__.py").is_file() || p.join("plugin.py").is_file();
+                            let is_loaded = running_plugins.iter().any(|r| r == &name);
+                            let (impl_flag, status_str) = if has_py_entry {
+                                (
+                                    python_available,
+                                    if python_available { "python-bridge" } else { "requires-python" },
+                                )
+                            } else {
+                                (false, "dev")
+                            };
+                            installed.push(json!({
+                                "id": name.clone(),
+                                "name": name.clone().replace(['_', '-'], " "),
+                                "version": version,
+                                "author": "Hermes Ecosystem",
+                                "description": desc,
+                                "category": "Extension",
+                                "config_schema": if schema.is_null() { Value::Null } else { schema },
+                                "settings": saved_settings,
+                                "enabled": enabled,
+                                "is_installed": true,
+                                "is_builtin": false,
+                                "implemented": impl_flag,
+                                "bridge_supported": has_py_entry,
+                                "runtime_loaded": is_loaded,
+                                "status": status_str
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Settings auch auf Built-in/Katalog-Einträgen ergänzen + installierte Marketplace-Einträge spiegeln
+        for item in &mut installed {
+            if let Some(id) = item["id"].as_str().map(str::to_string)
+                && item.get("settings").is_none()
+                && let Some(raw) = configs.get(&format!("plugin.{}.settings", id))
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+            {
+                item["settings"] = parsed;
+            }
+        }
+        for item in &marketplace {
+            if item["is_installed"].as_bool().unwrap_or(false) {
+                let id = item["id"].as_str().unwrap_or("");
+                if !installed.iter().any(|p| p["id"].as_str() == Some(id)) {
+                    let saved_settings = configs
+                        .get(&format!("plugin.{}.settings", id))
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .unwrap_or_else(|| json!({}));
+                    installed.push(json!({
+                        "id": id,
+                        "name": item["name"],
+                        "version": item["version"],
+                        "author": item["author"],
+                        "description": item["description"],
+                        "category": item["category"],
+                        "enabled": configs.get(&format!("plugin.{}.enabled", id)).map(|v| v != "false").unwrap_or(true),
+                        "is_installed": true,
+                        "is_builtin": false,
+                        "implemented": item["implemented"],
+                        "status": item["status"],
+                        "settings": saved_settings
+                    }));
+                }
+            }
+        }
+
+        // Entwickler-Plugins (via POST /api/plugins/dev-load): plugin.json aus dem Manifest-Pfad laden.
+        let dev_entry = configs
+            .get("plugin.dev_manifest")
+            .map(|s| std::path::PathBuf::from(s.as_str()))
+            .filter(|p| p.is_file())
+            .and_then(|mp| {
+                std::fs::read_to_string(mp.as_path())
+                    .ok()
+                    .and_then(|content| {
+                        serde_json::from_str::<serde_json::Value>(&content).ok()
+                    })
+                    .map(|pj| (mp, pj))
+            });
+        if let Some((mp, pj)) = dev_entry {
+            let name = pj["name"].as_str().unwrap_or("dev-plugin").to_string();
+            if !installed
+                .iter()
+                .any(|p| p["id"].as_str() == Some(name.as_str()))
+            {
+                installed.push(json!({
+                    "id": name.clone(),
+                    "name": name,
+                    "version": pj["version"].as_str().unwrap_or("0.1.0"),
+                    "author": "Entwickler (dev-load)",
+                    "description": format!("🔧 Entwickler-Plugin aus Manifest: {}", mp.display()),
+                    "category": "Developer",
+                    "enabled": configs.get(&format!("plugin.{}.enabled", name)).map(|v| v == "true").unwrap_or(true),
+                    "is_installed": true,
+                    "is_builtin": false,
+                    "implemented": false,
+                    "status": "dev"
+                }));
+            }
+        }
+
+        Json(json!({
+            "ok": true,
+            "installed": installed,
+            "marketplace": marketplace
+        }))
+    }
+
+    pub(super) async fn plugins_bridge_load_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let id = req.id.trim().to_string();
+        if id.is_empty() {
+            return Json(json!({ "ok": false, "error": "Plugin-ID fehlt." }));
+        }
+        if let Ok(rt) = state.plugin_runtime.get(&id).await {
+            let info = rt.info().await;
+            let tools = rt.list_tools().await.unwrap_or_default();
+            return Json(json!({ "ok": true, "id": id, "running": true, "info": info, "tools": tools }));
+        }
+
+        let mut found_cfg: Option<hermes_plugins::runtime::ShimConfig> = None;
+        for p_dir in Self::collect_plugin_dirs() {
+            if !p_dir.exists() {
+                continue;
+            }
+            let discovery = hermes_plugins::manifest::discover_plugins(&p_dir);
+            if let Some(dp) = discovery.plugins.into_iter().find(|d| d.key == id) {
+                let plugin_pkg_dir = dp.path.parent().unwrap_or(p_dir.as_path()).to_path_buf();
+                let mut cfg = hermes_plugins::runtime::ShimConfig::new(
+                    plugin_pkg_dir,
+                    dp.kind().as_str(),
+                )
+                .with_extra_sys_path(&p_dir);
+                if let Some(up) = hermes_plugins::runtime::upstream_root() {
+                    cfg = cfg.with_extra_sys_path(up);
+                }
+                if let Ok(home) = std::env::var("RUSTY_HERMES_HOME").or_else(|_| std::env::var("LOCALAPPDATA")) {
+                    cfg = cfg.with_env("HERMES_HOME", home);
+                }
+                found_cfg = Some(cfg);
+                break;
+            }
+        }
+
+        let Some(cfg) = found_cfg else {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Kein Python-Plugin-Manifest (plugin.yaml) für '{}' gefunden.", id)
+            }));
+        };
+
+        if let Err(e) = state.plugin_runtime.spawn_plugin(&id, cfg).await {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Python-Bridge konnte für '{}' nicht gestartet werden: {}", id, e)
+            }));
+        }
+        match state.plugin_runtime.get(&id).await {
+            Ok(rt) => {
+                let info = rt.info().await;
+                let tools = rt.list_tools().await.unwrap_or_default();
+                Json(json!({ "ok": true, "id": id, "running": true, "info": info, "tools": tools }))
+            }
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn plugins_bridge_unload_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let removed = state.plugin_runtime.remove_plugin(req.id.trim()).await;
+        Json(json!({ "ok": true, "id": req.id, "running": false, "stopped": removed }))
+    }
+
+    pub(super) async fn plugins_bridge_probe_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let id = req.id.trim();
+        let python_available = hermes_plugins::runtime::system_python_available();
+        if let Ok(rt) = state.plugin_runtime.get(id).await {
+            let info = rt.info().await;
+            let tools = rt.list_tools().await.unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "id": id,
+                "running": true,
+                "python_available": python_available,
+                "info": info,
+                "tools": tools
+            }))
+        } else {
+            Json(json!({
+                "ok": true,
+                "id": id,
+                "running": false,
+                "python_available": python_available,
+                "info": null,
+                "tools": []
+            }))
+        }
+    }
+
+    pub(super) async fn plugins_install_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let key = format!("plugin.{}.installed", req.id);
+        let _ = state.db.set_config(&key, "true");
+        let enabled_key = format!("plugin.{}.enabled", req.id);
+        let _ = state.db.set_config(&enabled_key, "true");
+
+        Json(json!({
+            "ok": true,
+            "id": req.id,
+            // L-05: Ehrliche Meldung — es wird nur die Konfiguration gesetzt, kein Binary installiert.
+            "message": format!("Plugin-Eintrag '{}' konfiguriert und aktiviert (Konfiguration).", req.id)
+        }))
+    }
+
+    pub(super) async fn plugins_uninstall_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let installed_key = format!("plugin.{}.installed", req.id);
+        let enabled_key = format!("plugin.{}.enabled", req.id);
+        let _ = state.db.set_config(&installed_key, "false");
+        let _ = state.db.set_config(&enabled_key, "false");
+        Json(json!({
+            "ok": true,
+            "id": req.id,
+            "message": format!("Plugin-Eintrag '{}' deaktiviert/deinstalliert.", req.id)
+        }))
+    }
+
+    pub(super) async fn plugins_config_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginConfigSaveRequest>,
+    ) -> Json<serde_json::Value> {
+        let id = req.id.trim();
+        if id.is_empty() {
+            return Json(json!({ "ok": false, "error": "Plugin-ID fehlt." }));
+        }
+        let raw_json = req.settings.to_string();
+        let key = format!("plugin.{}.settings", id);
+        if let Err(e) = state.db.set_config(&key, &raw_json) {
+            return Json(json!({ "ok": false, "error": e.to_string() }));
+        }
+        Json(json!({
+            "ok": true,
+            "id": id,
+            "settings": req.settings,
+            "message": format!("Einstellungen für Plugin '{}' gespeichert.", id)
+        }))
+    }
+
+    /// POST /api/plugins/dev-load {path} — Entwickler-Plugin aus plugin.json registrieren.
+    pub(super) async fn plugins_dev_load_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let manifest_path = std::path::PathBuf::from(&req.id);
+        if !manifest_path.is_file() {
+            return Json(
+                json!({ "ok": false, "error": format!("plugin.json nicht gefunden: {}", req.id) }),
+            );
+        }
+        let content = match std::fs::read_to_string(&manifest_path) {
+            Ok(c) => c,
+            Err(e) => {
+                return Json(
+                    json!({ "ok": false, "error": format!("plugin.json nicht lesbar: {}", e) }),
+                );
+            }
+        };
+        let pj: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                return Json(
+                    json!({ "ok": false, "error": format!("Ungültiges JSON in plugin.json: {}", e) }),
+                );
+            }
+        };
+        let name = match pj["name"].as_str() {
+            Some(n) => n.to_string(),
+            None => manifest_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dev-plugin")
+                .to_string(),
+        };
+        let version = pj["version"].as_str().unwrap_or("0.1.0").to_string();
+        let description = pj["description"].as_str().unwrap_or("").to_string();
+
+        // Manifest-Pfad + Aktivierung in der Konfiguration registrieren.
+        if let Err(e) = state.db.set_config("plugin.dev_manifest", &req.id) {
+            return Json(
+                json!({ "ok": false, "error": format!("Konfiguration konnte nicht gespeichert werden: {}", e) }),
+            );
+        }
+        let enabled_key = format!("plugin.{}.enabled", name);
+        let _ = state.db.set_config(&enabled_key, "true");
+
+        Json(json!({
+            "ok": true,
+            "id": name,
+            "version": version,
+            "description": description,
+            "message": format!("Entwickler-Plugin '{}' (v{}) aus Manifest registriert und aktiviert.", name, version)
+        }))
+    }
+
+    pub(super) async fn plugins_toggle_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PluginActionRequest>,
+    ) -> Json<serde_json::Value> {
+        let enabled = req.enabled.unwrap_or(true);
+        let enabled_key = format!("plugin.{}.enabled", req.id);
+        let _ = state
+            .db
+            .set_config(&enabled_key, if enabled { "true" } else { "false" });
+
+        Json(json!({
+            "ok": true,
+            "id": req.id,
+            "enabled": enabled,
+            "message": format!("Plugin '{}' Status: {}", req.id, if enabled { "Aktiviert" } else { "Deaktiviert" })
+        }))
+    }
+
+}

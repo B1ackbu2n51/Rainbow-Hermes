@@ -1,0 +1,10 @@
+[package]
+name = "hermes-installer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+colored = "3.0"

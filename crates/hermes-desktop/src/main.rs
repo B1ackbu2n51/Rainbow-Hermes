@@ -1,0 +1,322 @@
+use anyhow::Result;
+use hermes_agent::AgentLoop;
+use hermes_gateway::{AppState, GatewayServer, RemoteSessionManager};
+use hermes_state::StateDb;
+use std::sync::Arc;
+
+mod shell;
+
+/// WP-0.1: gateway.port aus den Einstellungen (Default 8808) — ungültige oder ≤0 Werte fallen auf den Default zurück.
+fn preferred_gateway_port(db: &StateDb) -> u16 {
+    db.get_config("gateway.port")
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(8808)
+}
+
+/// WP-8.1: Wie wird die UI bei diesem Start präsentiert?
+#[derive(PartialEq, Eq, Debug)]
+enum UiMode {
+    /// Natives Tauri/WebView2-Fenster (Fallback auf Browser-Fenster, wenn WebView2 fehlt).
+    Window,
+    /// Kein Fenster (RUSTY_HERMES_NO_BROWSER=1 ohne Profil-Re-Exec-Marker — z.B. Smoke-Test/CI).
+    Headless,
+}
+
+/// Reine Logik von decide_ui_mode, entkoppelt von Env (für deterministische Tests).
+fn ui_mode_for(no_browser: bool, is_profile_reexec: bool) -> UiMode {
+    if !no_browser {
+        return UiMode::Window;
+    }
+    // RUSTY_HERMES_NO_BROWSER=1: Beim Profile-Switch-Re-Exec (RUSTY_HERMES_PROFILE gesetzt) öffnet die
+    // neue Instanz ein frisches natives Fenster — das alte Fenster starb mit dem alten Prozess.
+    // Ohne Profil-Marker bleibt der Start headless (Smoke-Test/CI).
+    if is_profile_reexec {
+        UiMode::Window
+    } else {
+        UiMode::Headless
+    }
+}
+
+fn decide_ui_mode() -> UiMode {
+    let no_browser = std::env::var("RUSTY_HERMES_NO_BROWSER").is_ok_and(|v| v == "1");
+    let is_profile_reexec =
+        std::env::var("RUSTY_HERMES_PROFILE").is_ok_and(|p| !p.trim().is_empty());
+    ui_mode_for(no_browser, is_profile_reexec)
+}
+
+/// Hermes Desktop Host:
+/// 1. Startet den nativen Backend-Server (REST API + JSON-RPC)
+/// 2. Liefert die eingebettete Desktop-Benutzeroberfläche aus
+/// 3. WP-8.1: Öffnet ein natives WebView2-Fenster (Tauri v2); ohne WebView2-Runtime fällt es auf
+///    das eigenständige Browser-App-Fenster zurück
+#[tokio::main]
+async fn main() -> Result<()> {
+    println!("==========================================");
+    println!("   ☤ Rusty Hermes Desktop App gestartet   ");
+    println!("==========================================");
+
+    // WP-8.1: Single-Instance — ein zweiter Start fokussiert das bestehende Fenster und beendet sich.
+    // Ausgenommen ist der Profile-Switch-Re-Exec (RUSTY_HERMES_NO_BROWSER=1): dort läuft die alte
+    // Instanz noch kurz mit, während die neue den Port übernimmt.
+    let ui_mode = decide_ui_mode();
+    // WP-8.3b: Deep links (hermes://) — Windows starts this exe with the link as an argument. We
+    // stage it for pickup by the shell watcher (covers both "already running" relay and cold start)
+    // and keep the per-user protocol registration current (idempotent, no admin rights). A second
+    // instance exits via the single-instance path below; its staged link is picked up by the first.
+    if matches!(ui_mode, UiMode::Window) {
+        if let Some(link) = std::env::args().find(|a| a.starts_with("hermes://")) {
+            println!("🔗 Deep-Link erkannt: {link}");
+            shell::stage_deep_link(&link);
+        }
+        shell::register_deep_link_protocol();
+    }
+    let suppress_single_instance = std::env::var("RUSTY_HERMES_NO_BROWSER").is_ok_and(|v| v == "1");
+    let single_instance = if suppress_single_instance {
+        None
+    } else {
+        match shell::acquire_single_instance() {
+            Ok(guard) => Some(guard),
+            Err(()) => {
+                println!("ℹ Hermes läuft bereits — bestehendes Fenster wird fokussiert.");
+                std::process::exit(0);
+            }
+        }
+    };
+
+    let db = match StateDb::open_default() {
+        Ok(db) => Arc::new(db),
+        Err(e) => {
+            eprintln!(
+                "Warnung: Standard-DB konnte nicht geladen werden ({}). Nutze Fallback...",
+                e
+            );
+            // F-08: Fallback-DB liegt absolut unter der gleichen Basis wie die Standard-DB
+            // (%LOCALAPPDATA%\rusty-hermes bzw. ~/.hermes) — zuvor relativer Pfad (CWD-abhängig).
+            let fb = StateDb::default_db_path().with_file_name("hermes_desktop_fallback.db");
+            Arc::new(StateDb::open(&fb)?)
+        }
+    };
+    hermes_gateway::audio_api::install_builtin_audio_providers();
+    hermes_state::runtime_log::init_log_file(
+        StateDb::state_root_dir().join("logs").join("hermes.log"),
+        5 * 1024 * 1024,
+    );
+    let preferred_port = preferred_gateway_port(&db);
+    hermes_state::runtime_log::append_log(
+        "INFO",
+        "desktop",
+        &format!("Hermes Desktop gestartet (Zielport {preferred_port})"),
+    );
+
+    // Stufe 2 (Host-Singleton & Attach): Läuft bereits ein Host-Gateway (z. B. `hermes serve`),
+    // hängt sich Desktop direkt als WebView2-Fenster daran an, statt einen zweiten AgentLoop/Cron-Ticker zu starten.
+    let is_profile_reexec = std::env::var("RUSTY_HERMES_NO_BROWSER").is_ok_and(|v| v == "1")
+        && std::env::var("RUSTY_HERMES_PROFILE").is_ok_and(|p| !p.trim().is_empty());
+    if matches!(ui_mode, UiMode::Window)
+        && !is_profile_reexec
+        && let Some(existing) = GatewayServer::discover_active_gateway(Some(preferred_port)).await
+    {
+        let attach_url = existing.dial_url();
+        println!(
+            "🔗 Hänge an laufendes Host-Gateway an: {} ({}, PID {})",
+            attach_url, existing.purpose, existing.pid
+        );
+        if !shell::webview2_runtime_installed() {
+            let url_clone = attach_url.clone();
+            let _ = tokio::task::spawn_blocking(move || shell::launch_standalone_window(&url_clone))
+                .await;
+        } else {
+            shell::run_native_window(&attach_url, single_instance.as_ref(), None);
+        }
+        return Ok(());
+    }
+
+    let agent = Arc::new(AgentLoop::new(db.clone()));
+    let remote_manager = Arc::new(RemoteSessionManager::new());
+
+    // Phase 4: Aktives Profil anzeigen (RUSTY_HERMES_PROFILE)
+    if let Ok(p) = std::env::var("RUSTY_HERMES_PROFILE")
+        && !p.trim().is_empty()
+        && !p.eq_ignore_ascii_case("default")
+    {
+        println!("✔ Aktives Profil: {}", p);
+    }
+
+    // Phase 4: Beim Profile-Switch-Re-Exec hält die alte Instanz den Port noch kurz —
+    // vor dem Fallback auf einen dynamischen Port kurz retryen.
+    let mut listener = None;
+    for _ in 0..20 {
+        match tokio::net::TcpListener::bind(format!("0.0.0.0:{preferred_port}")).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
+    let listener = match listener {
+        Some(l) => l,
+        None => {
+            println!("ℹ Port {preferred_port} belegt, weiche auf dynamischen Port aus...");
+            tokio::net::TcpListener::bind("0.0.0.0:0").await?
+        }
+    };
+
+    let port = listener.local_addr()?.port();
+    // M-10: Der tatsächliche (ggf. Fallback-)Port wird in den AppState übernommen,
+    // damit LAN-URLs und Remote-Token-Anleitungen die korrekte Adresse zeigen.
+    // F-01: Desktop bindet immer an 0.0.0.0 — ohne gesetztes HERMES_GATEWAY_TOKEN wird ein
+    // zufälliges Session-Token generiert (Loopback bleibt offen, s. token_gate), damit LAN-Geräte
+    // die API nicht unauthentifiziert nutzen können. Token wird angezeigt + in der State-DB persistiert.
+    if std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty()) {
+        let generated = uuid::Uuid::new_v4().simple().to_string();
+        // Edition 2024: set_var ist unsafe — hier sicher (Single-Threaded Startup, vor AppState::new).
+        unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
+        let _ = db.set_config("gateway.token", &generated);
+        println!("🔑 Gateway-Token (LAN-Zugriff): {}", generated);
+        println!(
+            "   Lokale Clients (127.0.0.1) bleiben ohne Token erreichbar. Remote-Geräte: ?token=<Token> oder Bearer-Header."
+        );
+    }
+    let state = AppState::new(agent, db, remote_manager, port);
+    let _ledger_guard = hermes_state::ledger::LedgerGuard::register(port, "0.0.0.0", "desktop", false);
+
+    // WP-8.3b: native attention signal — mirror attention-relevant event-bus frames
+    // (`turn_complete`, `approval_pending`, `clarify_pending`) onto a std channel consumed by the
+    // shell window thread (taskbar flash + Windows 11 Toast notifications).
+    let notify_rx = {
+        let st = state.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        tokio::spawn(async move {
+            let mut bus = st.event_bus.subscribe();
+            loop {
+                match bus.recv().await {
+                    Ok(frame) if frame.contains("turn_complete") || frame.contains("approval_pending") || frame.contains("clarify_pending") => {
+                        if tx.send(frame).is_err() {
+                            break; // shell thread gone → stop mirroring
+                        }
+                    }
+                    Ok(_) => {} // not attention-relevant — keep listening
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // missed frames are acceptable for a notification signal
+                    }
+                    Err(_) => break, // bus closed → gateway gone
+                }
+            }
+        });
+        rx
+    };
+
+    // Kombinierter Router: API + eingebettetes Web-/Desktop-UI kommen direkt aus hermes-gateway
+    let app = GatewayServer::create_router(state);
+
+    let url = format!("http://127.0.0.1:{}", port);
+    println!(
+        "✔ Desktop-Anwendung läuft auf: {} (auf allen Netzwerkschnittstellen Port {})",
+        url, port
+    );
+
+    // WP-8.1: UI-Fenster öffnen — natives WebView2-Fenster (Tauri v2) oder Browser-Fallback.
+    match ui_mode {
+        UiMode::Headless => {
+            println!("ℹ App-Fenster übersprungen (RUSTY_HERMES_NO_BROWSER=1).");
+            GatewayServer::serve_with_listener(listener, app).await?;
+        }
+        UiMode::Window if !shell::webview2_runtime_installed() => {
+            // WebView2-Runtime fehlt → Browser-Fallback, damit die App trotzdem nutzbar ist.
+            println!("⚠ WebView2-Runtime nicht gefunden — Desktop läuft im Browser-Fenster.");
+            println!(
+                "   Für das native Fenster installiere den Microsoft Edge WebView2 Runtime: \
+https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+            );
+            let url_clone = url.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                // F-06: Die synchrone Funktion (enthält blockierende Wartezeiten) läuft im
+                // Blocking-Pool, nicht auf einem Async-Worker der Tokio-Runtime.
+                let _ = tokio::task::spawn_blocking(move || shell::launch_standalone_window(&url_clone))
+                    .await;
+            });
+            GatewayServer::serve_with_listener(listener, app).await?;
+        }
+        UiMode::Window => {
+            // Das Gateway läuft weiter auf der tokio-Runtime, während der Tauri-Event-Loop den
+            // Hauptthread blockiert — HTTP bleibt während des Fensters erreichbar.
+            let serve =
+                tokio::spawn(
+                    async move { GatewayServer::serve_with_listener(listener, app).await },
+                );
+            let normal_exit =
+                shell::run_native_window(&url, single_instance.as_ref(), Some(notify_rx));
+            if !normal_exit {
+                // Browser-Fallback aktiv: Gateway im Vordergrund weiterlaufen lassen.
+                serve.await??;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ── WP-7.1b: unit tests for the extracted pure logic ──────────────────────────────────────────
+
+#[cfg(test)]
+mod wp71b_tests {
+    use super::*;
+
+    /// preferred_gateway_port: Config-Wert (getrimmt) gewinnt, ungültige/≤0 Werte → Default 8808.
+    #[test]
+    fn preferred_gateway_port_parsing() {
+        let db = StateDb::open_in_memory().expect("in-memory DB");
+
+        assert_eq!(
+            preferred_gateway_port(&db),
+            8808,
+            "Default ohne Config-Eintrag"
+        );
+
+        db.set_config("gateway.port", "9123").unwrap();
+        assert_eq!(preferred_gateway_port(&db), 9123);
+
+        db.set_config("gateway.port", "  7777  ").unwrap();
+        assert_eq!(
+            preferred_gateway_port(&db),
+            7777,
+            "Whitespace muss getrimmt werden"
+        );
+
+        db.set_config("gateway.port", "abc").unwrap();
+        assert_eq!(
+            preferred_gateway_port(&db),
+            8808,
+            "nicht-numerisch → Default"
+        );
+
+        db.set_config("gateway.port", "0").unwrap();
+        assert_eq!(
+            preferred_gateway_port(&db),
+            8808,
+            "Port 0 ist ungültig → Default"
+        );
+    }
+
+    /// WP-8.1: decide_ui_mode — Fenster nur bei NO_BROWSER=1 + Profil-Marker (Re-Exec) oder ohne NO_BROWSER.
+    #[test]
+    fn ui_mode_decision() {
+        assert_eq!(ui_mode_for(false, false), UiMode::Window);
+        assert_eq!(ui_mode_for(false, true), UiMode::Window);
+        assert_eq!(
+            ui_mode_for(true, true),
+            UiMode::Window,
+            "Re-Exec öffnet frisches Fenster"
+        );
+        assert_eq!(
+            ui_mode_for(true, false),
+            UiMode::Headless,
+            "NO_BROWSER ohne Profil → headless"
+        );
+    }
+}

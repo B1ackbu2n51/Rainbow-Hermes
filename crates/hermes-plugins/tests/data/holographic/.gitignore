@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+CLAUDE.md
+HANDOFF.md
+plans/

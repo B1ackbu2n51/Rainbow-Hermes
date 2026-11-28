@@ -1,0 +1,63 @@
+[package]
+name = "hermes-gateway"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hermes-types = { path = "../hermes-types" }
+hermes-state = { path = "../hermes-state" }
+hermes-agent = { path = "../hermes-agent" }
+hermes-platforms = { path = "../hermes-platforms" }
+hermes-plugins = { path = "../hermes-plugins" }
+hermes-skills = { path = "../hermes-skills" }
+hermes-tools = { path = "../hermes-tools" }
+hermes-providers = { path = "../hermes-providers" }
+# WP-3.3: provider-OAuth flows write tokens into the credential pool (workspace crate, no new lockfile entries).
+hermes-auth = { path = "../hermes-auth" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+uuid = { workspace = true }
+axum = { version = "0.8", features = ["ws", "json", "macros"] }
+tower-http = { version = "0.6", features = ["cors"] }
+# WP-3.1: audio endpoints — data-URL codec + live vendor fetches (both already in the lockfile).
+base64 = { workspace = true }
+hmac = { workspace = true }
+reqwest = { workspace = true }
+# WP-3.2: local-models download engine — partial-file identity keys (already in the lockfile).
+sha2 = { workspace = true }
+# WP-4.2: MCP security validation layer (IOC + shell-egress patterns) — already locked via hermes-agent/hermes-tools.
+regex = "1.11"
+# WP-8.2a: incremental SSE for `chat/stream` (Stream impl) — same locked 0.3.x as the dev-dep, no new packages.
+futures-util = "0.3"
+rust-embed = "8.5"
+mime_guess = "2.0"
+# WP-8.2b: ConPTY FFI für PTY-Terminals (Windows-only; same locked 0.52.x as hermes-testkit → lockfile gains only a dependency edge).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true }
+reqwest = { workspace = true }
+hermes-testkit = { path = "../hermes-testkit" }
+# WP-3.2: local-models tests — already in Cargo.lock via hermes-testkit, so the lockfile gains
+# no packages (G9).
+tempfile = "3"
+# WP-3.2: in-test mock HF server for the route tests — same locked 0.8.x as the main dep above,
+# so the lockfile gains only a dependency edge, no new package (G9).
+axum = { version = "0.8" }

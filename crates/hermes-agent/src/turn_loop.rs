@@ -1,0 +1,1846 @@
+use crate::attachments::{
+    append_system_block, clean_generated_session_title, extract_think_blocks,
+    is_image_unsupported_error, is_parallel_safe_tool, prepare_attachments_for_turn,
+    push_history_message_with_mode, record_tool_outcome, resolve_tool_call_id,
+    sanitize_tool_call_arguments_json, strip_images_from_api_messages, text_call_to_json,
+};
+use crate::skills_runtime::{
+    format_active_skills_prompt, primary_skills_dir, resolve_active_skills_with_paths,
+};
+use crate::tool_dispatch::{
+    build_step_budget_hint, execute_tool_guarded, is_tool_failure, tool_batch_signature,
+};
+use crate::turn_runtime::{
+    CompSummaryOutcome, TurnGuard, await_or_cancel, emit_agent_event, emit_stream_delta,
+    list_bridged_mcp_tools, register_turn, request_compression_summary,
+};
+use crate::{
+    AgentLoop, ToolCallRecord, TurnOutput, approval, compression, context_mentions, moa,
+    provider_health,
+};
+use anyhow::Result;
+use hermes_providers::InferenceProvider;
+use hermes_tools::ToolExecutor;
+use hermes_types::{Message, Role, ToolCall};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+impl AgentLoop {
+    /// Führt einen Agent-Turn aus (ReAct-Loop). Config kommt aus der State-DB.
+    pub async fn run_turn(&self, session_id: &str, user_prompt: &str) -> Result<TurnOutput> {
+        self.run_turn_with_overrides_and_attachments(
+            session_id,
+            user_prompt,
+            &std::collections::HashMap::new(),
+            &[],
+        )
+        .await
+    }
+
+    /// Führt einen Agent-Turn mit optionalen Bild-/Dateianhängen (Data-URLs / Bild-URLs) aus.
+    pub async fn run_turn_with_attachments(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        attachments: &[hermes_types::Attachment],
+    ) -> Result<TurnOutput> {
+        self.run_turn_with_overrides_and_attachments(
+            session_id,
+            user_prompt,
+            &std::collections::HashMap::new(),
+            attachments,
+        )
+        .await
+    }
+
+    /// Phase 2.7: Turn mit per-Aufruf-Config-Overrides (z. B. Subagent-Modell/-Provider).
+    pub async fn run_turn_with_overrides(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        config_overrides: &std::collections::HashMap<String, String>,
+    ) -> Result<TurnOutput> {
+        self.run_turn_with_overrides_and_attachments(
+            session_id,
+            user_prompt,
+            config_overrides,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn run_turn_with_overrides_and_attachments(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        config_overrides: &std::collections::HashMap<String, String>,
+        attachments: &[hermes_types::Attachment],
+    ) -> Result<TurnOutput> {
+        // Phase 2.4: Aktiven Turn registrieren (Stop/Steering); TurnGuard räumt auf jedem Exit-Pfad auf
+        let (turn_handle, mut steer_rx) = register_turn(session_id);
+        let _turn_guard = TurnGuard(session_id.to_string(), turn_handle.clone());
+
+        // Phase 2.5: MoA-Turn-Erkennung — "/moa <message>" markiert den Turn als Mixture-of-Agents
+        let trimmed_prompt = user_prompt.trim_start();
+        let (moa_requested, effective_prompt): (bool, &str) = if trimmed_prompt == "/moa" {
+            (true, "")
+        } else if let Some(rest) = trimmed_prompt.strip_prefix("/moa ") {
+            (true, rest.trim())
+        } else {
+            (false, user_prompt)
+        };
+
+        let clean_attachments = prepare_attachments_for_turn(&self.db, session_id, attachments);
+        let stored_attachments = if clean_attachments.is_empty() {
+            None
+        } else {
+            Some(clean_attachments.clone())
+        };
+        let title_seed = if !effective_prompt.trim().is_empty() {
+            effective_prompt.to_string()
+        } else if let Some(first_att) = clean_attachments.first() {
+            let icon = if first_att.is_image() { "🖼️" } else { "📎" };
+            let fallback = if first_att.is_image() {
+                "🖼️ Bildanalyse".to_string()
+            } else {
+                "📎 Dateianhang".to_string()
+            };
+            first_att
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("{icon} {n}"))
+                .unwrap_or(fallback)
+        } else {
+            String::new()
+        };
+
+        // 1. Session absichern & User Message persistieren (verhindert verwaiste Messages)
+        let _ = self.db.ensure_session(session_id, "chat", None);
+        let user_msg = Message {
+            reasoning: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::User,
+            content: Some(effective_prompt.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: stored_attachments,
+            timestamp: chrono::Utc::now(),
+        };
+        self.db.append_message(session_id, &user_msg)?;
+        let initial_auto_title = if let Ok(Some(auto_title)) = self
+            .db
+            .set_session_title_if_empty(session_id, &title_seed)
+        {
+            emit_agent_event(json!({
+                "type": "session_title",
+                "session_id": session_id,
+                "title": auto_title,
+            }));
+            Some(auto_title)
+        } else {
+            None
+        };
+
+        // 2. Direkte CLI-Ausführung unterstützen ("exec: ...")
+        if effective_prompt.starts_with("exec:") {
+            let cmd = effective_prompt.trim_start_matches("exec:").trim();
+            let raw_output = ToolExecutor::execute_command(cmd, None).await?;
+            let is_ro = self.is_read_only_shell_command(cmd);
+            // M-02: Exit-Status wird jetzt mit ausgegeben (fehlgeschlagene Befehle sind sichtbar)
+            let response_text = format!(
+                "Befehl ausgeführt (Read-Only: {}, Exit-Code: {}):\n{}",
+                is_ro, raw_output.exit_code, raw_output.output
+            );
+
+            let assistant_msg = Message {
+                reasoning: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                role: Role::Assistant,
+                content: Some(response_text.clone()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            self.db.append_message(session_id, &assistant_msg)?;
+
+            return Ok(TurnOutput {
+                response: response_text,
+                reasoning: Some("Direkte Befehlsausführung über CLI exec: Runner".to_string()),
+                tool_calls: vec![ToolCallRecord {
+                    name: "terminal_exec".to_string(),
+                    input: cmd.to_string(),
+                    output: raw_output.output,
+                }],
+                aborted: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                last_prompt_tokens: 0,
+                api_calls: 0,
+                tps: None,
+                duration_secs: None,
+            });
+        }
+
+        // 3. Konfiguration und Inferenz-Endpoint ermitteln
+        let mut configs = self.db.get_all_configs().unwrap_or_default();
+        // Phase 2.7: Per-Aufruf-Overrides (Subagent-Modell/-Provider) überschreiben die DB-Config
+        for (k, v) in config_overrides {
+            configs.insert(k.clone(), v.clone());
+        }
+        // Phase 2.2: Endpoint-Auflösung (inkl. custom.endpoint.url-Override)
+        let (provider_name, base_url, api_key) = Self::resolve_primary_endpoint(&configs);
+
+        let model = config_overrides
+            .get("model")
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| configs.get("model").filter(|m| !m.trim().is_empty()))
+            .or_else(|| {
+                configs
+                    .get(&format!("sessions.{session_id}.model"))
+                    .filter(|m| !m.trim().is_empty())
+            })
+            .or_else(|| configs.get("model.default").filter(|m| !m.trim().is_empty()))
+            .cloned()
+            .unwrap_or_else(|| "qwen3.5-9b-evil".to_string());
+        let _ = self.db.ensure_session(session_id, "chat", Some(&model));
+        let session_cwd = configs
+            .get("terminal.cwd")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+            .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
+        if let Some(ref cwd) = session_cwd {
+            let _ = self.db.set_session_cwd_if_empty(session_id, cwd);
+        }
+
+        let timeout_secs = Self::resolve_timeout_secs(
+            &configs,
+            &["agent.timeout", "model.timeout", "request_timeout_seconds"],
+            900,
+        );
+
+        // Phase 2.2: Fallback-Kette — Primärmodell + konfigurierte Fallbacks (fallback_providers = "provider:model,model")
+        let mut candidates: Vec<(String, InferenceProvider, String)> = vec![(
+            provider_name.clone(),
+            InferenceProvider::new_with_timeout(base_url.clone(), api_key.clone(), timeout_secs),
+            model.clone(),
+        )];
+        if let Some(fb_raw) = configs
+            .get("fallback_providers")
+            .or_else(|| configs.get("model.fallbacks"))
+        {
+            for entry in fb_raw.split(',') {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                // "provider:model" oder nur "model" (→ Primär-Endpoint)
+                let (fb_provider, fb_model) = match entry.split_once(':') {
+                    Some((p, m)) => (p.trim().to_lowercase(), m.trim()),
+                    None => (provider_name.clone(), entry),
+                };
+                if fb_model.is_empty() {
+                    continue;
+                }
+                // Duplikate überspringen (inkl. Identität mit dem Primärkandidaten)
+                let key = format!("{}|{}", fb_provider, fb_model);
+                if candidates
+                    .iter()
+                    .any(|(p, _, m)| format!("{}|{}", p, m) == key)
+                {
+                    continue;
+                }
+                let (fb_url, fb_key) = Self::resolve_provider_endpoint(&configs, &fb_provider);
+                let fb_api_key = fb_key.filter(|k| !k.trim().is_empty());
+                candidates.push((
+                    fb_provider,
+                    InferenceProvider::new_with_timeout(fb_url, fb_api_key, timeout_secs),
+                    fb_model.to_string(),
+                ));
+            }
+        }
+
+        // M-07 + WP-1.1: Toolset-Toggles und optionales Upstream-Toolset aus den Einstellungen
+        // werden jetzt wirksam (früher nur UI-Deko) — Set-Memberschaft als zusätzliche Filter-Ebene.
+        let selection = Self::select_run_tools(&configs)?;
+        let mut allowed_tools = selection.allowed_tools;
+        let mut tools = selection.tools;
+        if hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "mcp") {
+            for mcp_tool in list_bridged_mcp_tools().await {
+                if let Some(name) = mcp_tool["function"]["name"].as_str()
+                    && allowed_tools.insert(name.to_string())
+                {
+                    tools.push(mcp_tool);
+                }
+            }
+        }
+
+        // M-07: Output-Limit und Freigabemodus aus den Einstellungen werden jetzt wirksam
+        let max_bytes = configs
+            .get("tool_output.max_bytes")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n >= 1024)
+            .unwrap_or(hermes_tools::DEFAULT_MAX_BYTES);
+        let approval_mode = configs
+            .get("security.approval_mode")
+            .or_else(|| configs.get("permissions.approval_mode"))
+            .or_else(|| configs.get("approvals.mode"))
+            .cloned()
+            .unwrap_or_else(|| "smart".to_string());
+        // Phase 2.6: Yolo-Mode + Approval-Wartezeit aus der Config
+        let yolo = configs
+            .get("security.yolo_mode")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let approval_timeout_secs = configs
+            .get("security.approval_timeout")
+            .or_else(|| configs.get("approvals.timeout"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
+        let stagnation_enabled = configs
+            .get("permissions.stagnation_detection")
+            .or_else(|| configs.get("agent.stagnation_detection"))
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let max_recovery_attempts = configs
+            .get("permissions.loop_recovery_attempts")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.min(10))
+            .unwrap_or(3);
+        // WP-0.1: config-gesteuerte Guardrails für die Tool-Ausführung (Permissions/Security/Browser-Einstellungen)
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+
+        // Phase 4: max_tokens parametrisierbar & standardmäßig mit Kontextlänge abgeglichen (max_tokens = Kontextlänge)
+        let max_tokens = Self::resolve_max_tokens(&configs);
+        let temperature = configs
+            .get("agent.temperature")
+            .or_else(|| configs.get("agent.temp"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|t| t.clamp(0.0, 2.0))
+            .or(Some(0.2));
+        let top_p = configs
+            .get("agent.top_p")
+            .or_else(|| configs.get("agent.topp"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|p| *p > 0.0 && *p <= 1.0);
+        let reasoning_effort = configs
+            .get("agent.reasoning_effort")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| configs.get("agent.reasoning").filter(|v| !v.trim().is_empty()))
+            .cloned()
+            .unwrap_or_else(|| "medium".to_string())
+            .to_lowercase();
+        let service_tier = configs
+            .get("agent.service_tier")
+            .and_then(|v| hermes_providers::ServiceTier::from_config_str(v));
+        let kv_affinity_enabled = configs
+            .get("agent.kv_cache_affinity")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let kv_slots = configs
+            .get("agent.kv_slots")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        let mut sid_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in session_id.as_bytes() {
+            sid_hash ^= *b as u64;
+            sid_hash = sid_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let kv_cache_slot = if kv_affinity_enabled && kv_slots > 1 {
+            Some((sid_hash % (kv_slots as u64)) as u32)
+        } else {
+            configs
+                .get("agent.kv_cache_slot")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        };
+        let prompt_cache_key = if kv_affinity_enabled {
+            Some(format!("hermes-{:016x}", sid_hash))
+        } else {
+            None
+        };
+        let inf_options = hermes_providers::InferenceOptions {
+            temperature,
+            top_p,
+            max_tokens: Some(max_tokens),
+            reasoning_effort: hermes_providers::ReasoningEffort::from_config_str(&reasoning_effort),
+            service_tier,
+            prompt_cache_key,
+            kv_cache_slot,
+            cache_prompt: Some(kv_affinity_enabled),
+        };
+        let use_native_images = configs
+            .get("agent.image_input_mode")
+            .map(|v| !v.trim().eq_ignore_ascii_case("text"))
+            .unwrap_or(true);
+        let api_max_retries: usize = configs
+            .get("agent.api_max_retries")
+            .or_else(|| configs.get("api_max_retries"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .min(10);
+
+        // 4. Nachrichten für Inferenz vorbereiten
+        let mut system_prompt = self.get_system_prompt_with_overrides(config_overrides);
+
+        // Aktive Skills erfassen (entdeckte SKILL.md inkl. exaktem Pfad + YAML-Beschreibung)
+        let active_skills = resolve_active_skills_with_paths(&configs);
+        let canonical_skills_dir = primary_skills_dir();
+        if !active_skills.is_empty() {
+            system_prompt.push_str(&format_active_skills_prompt(
+                &canonical_skills_dir,
+                &active_skills,
+            ));
+        }
+
+        // Phase 4: Reasoning-Effort aus der Config → Denktiefe-Steuerung (provider-unabhängig)
+        // reasoning_effort wurde bereits oben aufgelöst und auch in inf_options übergeben
+        match reasoning_effort.as_str() {
+            "none" | "false" | "disabled" => {
+                system_prompt.push_str("\n\nDENKTIEFE: Antworte direkt und knapp; verzichte auf ausführliche Zwischenschritte oder lange Überlegungen.");
+            }
+            "low" | "minimal" => {
+                system_prompt.push_str("\n\nDENKTIEFE: Denke kurz und zügig (wenige Schritte), bevor du antwortest oder Tools aufrufst.");
+            }
+            "high" | "xhigh" | "max" | "ultra" => {
+                system_prompt.push_str("\n\nDENKTIEFE: Denke gründlich und mehrstufig durch (Chain-of-Thought), bevor du antwortest oder Tools aufrufst. Prüfe Annahmen, Alternativen und mögliche Fehlerquellen.");
+            }
+            _ => {} // medium → Standardverhalten des Modells
+        }
+
+        let mut api_messages = Vec::new();
+        api_messages.push(json!({
+            "role": "system",
+            "content": system_prompt
+        }));
+
+        // Phase 2.1: Token-Budget-basierte Kompression (+ optional Micro-Compaction)
+        let mut history_ids = self
+            .db
+            .get_messages_with_ids(session_id)
+            .unwrap_or_default();
+        let mut history_msgs: Vec<Message> = history_ids.iter().map(|(_, m)| m.clone()).collect();
+        let comp_cfg = compression::CompressionConfig::from_configs(&configs);
+        let micro_cfg = compression::MicroCompactionConfig::from_configs(&configs);
+        let context_engine = configs
+            .get("context.engine")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "compressor".to_string());
+
+        // Rollierende Micro-Compaction (Opt-in `compression.micro_compact=true`):
+        // faltet ältere abgeschlossene Exchanges bereits vor dem Batch-Threshold zusammen.
+        let completed_user_turns = history_msgs
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count();
+        if micro_cfg.enabled
+            && context_engine != "off"
+            && context_engine != "none"
+            && context_engine != "default"
+            && completed_user_turns.is_multiple_of(micro_cfg.every_n_turns.max(1))
+            && let Some(mplan) =
+                compression::plan_micro_compaction(&history_msgs, &comp_cfg, &micro_cfg)
+        {
+            let prev_micro = mplan
+                .marker_index
+                .and_then(|i| history_msgs[i].content.as_deref())
+                .map(|c| {
+                    c.trim_start_matches(compression::MICRO_COMPACTION_MARKER)
+                        .trim()
+                        .to_string()
+                });
+            let exchange_slice = &history_msgs[mplan.exchange_start..mplan.exchange_end];
+            let exchange_text = compression::render_turns(exchange_slice);
+            let micro_prompt = if mplan.needs_defrag {
+                compression::build_summary_prompt(None, &format!(
+                    "{}\n\n{}",
+                    prev_micro.as_deref().unwrap_or(""),
+                    exchange_text
+                ))
+            } else {
+                compression::build_summary_prompt(prev_micro.as_deref(), &exchange_text)
+            };
+            let comp_model = configs
+                .get("compression.model")
+                .filter(|m| !m.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| model.clone());
+            let comp_timeout_secs = Self::resolve_timeout_secs(
+                &configs,
+                &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+                120,
+            );
+            let micro_provider = InferenceProvider::new_with_timeout(
+                base_url.clone(),
+                api_key.clone(),
+                comp_timeout_secs,
+            );
+            emit_agent_event(json!({
+                "type": "provider_wait",
+                "session_id": session_id,
+                "message": format!("🗜️ Kontext wird komprimiert ({})…", comp_model),
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+            if let CompSummaryOutcome::Summary(micro_summary) = request_compression_summary(
+                &micro_provider,
+                &comp_model,
+                &model,
+                &micro_prompt,
+                1024,
+                Some(&turn_handle),
+            )
+            .await
+            {
+                let formatted = format!(
+                    "{}{}",
+                    compression::MICRO_COMPACTION_MARKER,
+                    compression::truncate_chars(&micro_summary, 6000)
+                );
+                if let Some(mi) = mplan.marker_index {
+                    let rowid = history_ids[mi].0;
+                    let _ = self.db.update_message_content(rowid, &formatted);
+                } else {
+                    let micro_msg = Message {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: Role::System,
+                        content: Some(formatted),
+                        reasoning: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                        name: None,
+                        attachments: None,
+                        timestamp: chrono::Utc::now(),
+                    };
+                    let _ = self.db.append_message(session_id, &micro_msg);
+                }
+                let absorbed_ids: Vec<i64> = (mplan.exchange_start..mplan.exchange_end)
+                    .map(|i| history_ids[i].0)
+                    .collect();
+                let _ = self.db.deactivate_messages(session_id, &absorbed_ids);
+                emit_agent_event(json!({
+                    "type": "micro_compacted",
+                    "session_id": session_id,
+                    "summarized_messages": absorbed_ids.len(),
+                    "saved_tokens": mplan.saved_tokens,
+                    "defragged": mplan.needs_defrag,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+                history_ids = self
+                    .db
+                    .get_messages_with_ids(session_id)
+                    .unwrap_or_default();
+                history_msgs = history_ids.iter().map(|(_, m)| m.clone()).collect();
+            }
+        }
+
+        if comp_cfg.enabled
+            && context_engine != "off"
+            && context_engine != "none"
+            && !turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            match compression::plan_compression(&history_msgs, &system_prompt, &comp_cfg) {
+                Some(plan) => {
+                    // Vorherige Summary (iteratives Update wie im Original)
+                    let prev_summary = plan
+                        .summary_index
+                        .and_then(|i| history_msgs[i].content.as_deref())
+                        .map(|c| {
+                            c.trim_start_matches(compression::COMPACTION_MARKER)
+                                .trim()
+                                .to_string()
+                        });
+
+                    // Mittelteil rendern (ohne die Summary selbst)
+                    let middle: Vec<Message> = (plan.head_end..plan.tail_start)
+                        .filter(|&i| Some(i) != plan.summary_index)
+                        .map(|i| history_msgs[i].clone())
+                        .collect();
+                    let turns_text = compression::render_turns(&middle);
+
+                    let llm_summary = if context_engine == "default" {
+                        // Sliding-Window / Preview-Modus ohne LLM-Komprimierungsaufruf
+                        None
+                    } else {
+                        // LLM-Zusammenfassung (Kompressions-Modell, Default = Hauptmodell am selben Endpoint)
+                        let comp_model = configs
+                            .get("compression.model")
+                            .filter(|m| !m.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| model.clone());
+                        let prompt =
+                            compression::build_summary_prompt(prev_summary.as_deref(), &turns_text);
+                        let comp_timeout_secs = Self::resolve_timeout_secs(
+                            &configs,
+                            &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+                            180,
+                        );
+                        let comp_provider = InferenceProvider::new_with_timeout(
+                            base_url.clone(),
+                            api_key.clone(),
+                            comp_timeout_secs,
+                        );
+                        emit_agent_event(json!({
+                            "type": "provider_wait",
+                            "session_id": session_id,
+                            "message": format!("🗜️ Kontext wird komprimiert ({})…", comp_model),
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }));
+                        match request_compression_summary(
+                            &comp_provider,
+                            &comp_model,
+                            &model,
+                            &prompt,
+                            4096,
+                            Some(&turn_handle),
+                        )
+                        .await
+                        {
+                            CompSummaryOutcome::Summary(text) => Some(text),
+                            CompSummaryOutcome::Failed(reason) => {
+                                emit_agent_event(json!({
+                                    "type": "compression_failed",
+                                    "session_id": session_id,
+                                    "reason": reason,
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                                None
+                            }
+                            CompSummaryOutcome::Empty | CompSummaryOutcome::Cancelled => None,
+                        }
+                    };
+
+                    match llm_summary {
+                        Some(summary_text) => {
+                            let summary_text = compression::truncate_chars(
+                                &summary_text,
+                                comp_cfg.summary_max_chars,
+                            );
+                            // Persist: bestehende Summary an Ort und Stelle aktualisieren, sonst neu anhängen
+                            if let Some(si) = plan.summary_index {
+                                let rowid = history_ids[si].0;
+                                let _ = self.db.update_message_content(
+                                    rowid,
+                                    &format!("{}{}", compression::COMPACTION_MARKER, summary_text),
+                                );
+                            } else {
+                                let sys_msg = Message {
+                                    reasoning: None,
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    role: Role::System,
+                                    content: Some(format!(
+                                        "{}{}",
+                                        compression::COMPACTION_MARKER,
+                                        summary_text
+                                    )),
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                    name: None,
+                                    attachments: None,
+                                    timestamp: chrono::Utc::now(),
+                                };
+                                let _ = self.db.append_message(session_id, &sys_msg);
+                            }
+                            // Mittelteil weich deaktivieren (bleibt in DB + FTS-Index, nicht mehr aktive History)
+                            let middle_ids: Vec<i64> = (plan.head_end..plan.tail_start)
+                                .filter(|&i| Some(i) != plan.summary_index)
+                                .map(|i| history_ids[i].0)
+                                .collect();
+                            let deactivated = self
+                                .db
+                                .deactivate_messages(session_id, &middle_ids)
+                                .unwrap_or(0);
+
+                            emit_agent_event(json!({
+                                "type": "context_compressed",
+                                "session_id": session_id,
+                                "summarized_messages": middle_ids.len(),
+                                "deactivated": deactivated,
+                                "saved_tokens": plan.middle_tokens,
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
+
+                            // api_messages: Summary direkt in System-Block[0] mergen (kein zweites role:"system" für Jinja-Templates)
+                            append_system_block(&mut api_messages, &format!("{}{}", compression::COMPACTION_MARKER, summary_text));
+                            for (i, msg) in history_msgs.iter().enumerate() {
+                                if Some(i) == plan.summary_index {
+                                    continue;
+                                }
+                                if i < plan.head_end || i >= plan.tail_start {
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                                }
+                            }
+                        }
+                        None => {
+                            // LLM-Fehler → Preview-basierte Fallback-Zusammenfassung (nur für diesen Turn, kein Persist)
+                            let mut summary_lines = Vec::new();
+                            for m in &middle {
+                                if let Some(c) = &m.content {
+                                    // H-01: UTF-8-sichere Vorschau statt harter Byte-Slice (Panic-Fix)
+                                    let preview = Self::safe_preview(c, 120);
+                                    summary_lines.push(format!(
+                                        "{:?}: {}",
+                                        m.role,
+                                        preview.replace('\n', " ")
+                                    ));
+                                }
+                            }
+                            append_system_block(&mut api_messages, &format!(
+                                "[Kontext-Komprimierung aktiv (Fallback: LLM-Zusammenfassung fehlgeschlagen) – Zusammenfassung früherer Gesprächsabschnitte ({} Nachrichten)]:\n{}",
+                                middle.len(),
+                                summary_lines.join("\n")
+                            ));
+                            for (i, msg) in history_msgs.iter().enumerate() {
+                                if Some(i) == plan.summary_index {
+                                    continue;
+                                }
+                                if i < plan.head_end || i >= plan.tail_start {
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // Unterhalb der Token-Schwelle → komplette History (kein 12-Nachrichten-Cap mehr)
+                    for msg in &history_msgs {
+                        push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                    }
+                }
+            }
+        } else {
+            for msg in &history_msgs {
+                push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+            }
+        }
+
+        // Paket 3: Guardrail-geschützte `@`-Kontext-Mentions nur in den laufenden API-Kontext
+        // injizieren (nie die persistierte User-Nachricht in SQLite verändern).
+        let mention_base_dir = configs
+            .get("terminal.cwd")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+        if let Some((mention_block, mention_labels)) =
+            context_mentions::resolve_mentions_block(effective_prompt, &mention_base_dir, &guardrails)
+        {
+            if let Some(last_user) = api_messages
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+            {
+                match &mut last_user["content"] {
+                    Value::String(s) => {
+                        if !s.is_empty() {
+                            s.push_str("\n\n");
+                        }
+                        s.push_str(&mention_block);
+                    }
+                    Value::Array(arr) => {
+                        arr.push(json!({ "type": "text", "text": mention_block }));
+                    }
+                    _ => {}
+                }
+            }
+            emit_agent_event(json!({
+                "type": "context_mentions_resolved",
+                "session_id": session_id,
+                "mentions": mention_labels,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+        }
+
+        // Phase 2.5: MoA-Engine — Parallel-Advisor-Queries für /moa-Turns (oder moa.enabled)
+        let moa_enabled = configs
+            .get("moa.enabled")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        if (moa_requested || moa_enabled)
+            && !effective_prompt.trim().is_empty()
+            && !turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let refs_raw = configs
+                .get("moa.reference_models")
+                .cloned()
+                .unwrap_or_default();
+            let advisors = moa::parse_reference_models(&refs_raw, &provider_name);
+            if !advisors.is_empty() {
+                let layers: usize = configs
+                    .get("moa.layers")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                    .unwrap_or(2);
+
+                emit_agent_event(json!({
+                    "type": "moa_started",
+                    "session_id": session_id,
+                    "advisors": advisors.iter().map(|a| json!({"provider": a.provider_name, "model": a.model})).collect::<Vec<_>>(),
+                    "layers": layers,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+
+                let mut prev_outputs: Option<Vec<(String, String)>> = None;
+                let mut last_results: Vec<(String, Result<String, String>)> = Vec::new();
+                for _layer in 1..=layers {
+                    // Advisor-Kontext: Haupt-System-Prompt wird ersetzt, letzte 12 Nachrichten + Aufgabe
+                    let advisor_msgs = moa::build_advisor_messages(
+                        &api_messages,
+                        effective_prompt.trim(),
+                        12,
+                        prev_outputs.as_deref(),
+                    );
+                    last_results = moa::run_advisor_layer(&advisors, |adv| {
+                        // Endpoint-Auflösung wie bei der Fallback-Kette; Client pro Advisor
+                        let (url, key) =
+                            Self::resolve_provider_endpoint(&configs, &adv.provider_name);
+                        let api_key = key.filter(|k| !k.trim().is_empty());
+                        let model = adv.model.clone();
+                        let msgs = advisor_msgs.clone();
+                        Box::pin(async move {
+                            let client =
+                                InferenceProvider::new_with_timeout(url, api_key, timeout_secs);
+                            client
+                                .chat_completion_typed(&model, &msgs, None, Some(0.3), Some(1500))
+                                .await
+                                .map_err(|e| e.message)
+                        })
+                    })
+                    .await;
+
+                    prev_outputs = Some(
+                        last_results
+                            .iter()
+                            .filter_map(|(l, r)| r.as_ref().ok().map(|t| (l.clone(), t.clone())))
+                            .collect(),
+                    );
+                }
+
+                // Guidance-Block für das Aggregator-Modell (trailing User-Message — nicht persistiert)
+                let guidance = moa::build_guidance_block(&last_results, layers, layers);
+                api_messages.push(json!({ "role": "user", "content": guidance }));
+
+                emit_agent_event(json!({
+                    "type": "moa_completed",
+                    "session_id": session_id,
+                    "ok": last_results.iter().filter(|(_, r)| r.is_ok()).count(),
+                    "failed": last_results.iter().filter(|(_, r)| r.is_err()).count(),
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            } else if moa_requested {
+                // /moa ohne konfigurierte Reference-Modelle → Hinweis statt stiller Ignorierung
+                emit_agent_event(json!({
+                    "type": "moa_skipped",
+                    "session_id": session_id,
+                    "reason": "Keine Reference-Modelle konfiguriert (moa.reference_models)",
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            }
+        }
+
+        let mut tool_records: Vec<ToolCallRecord> = Vec::new();
+        let mut final_response = String::new();
+        let mut accumulated_reasoning = String::new();
+        let mut last_step_reasoning = String::new();
+        let push_reasoning_part = |dst: &mut String, part: &str| {
+            if !dst.is_empty() {
+                dst.push_str("\n\n");
+            }
+            dst.push_str(part);
+        };
+        let mut aborted = false;
+        let turn_started = std::time::Instant::now();
+        let mut total_prompt_tokens: u64 = 0;
+        let mut total_completion_tokens: u64 = 0;
+        let mut last_prompt_tokens: u64 = 0;
+        let mut total_reasoning_tokens: u64 = 0;
+        let mut total_decode_secs: f64 = 0.0;
+        let mut last_provider_tps: Option<f64> = None;
+        let mut usage_recorded_live = false;
+        let mut api_calls: u32 = 0;
+        let mut active_model = model.clone();
+        // Phase 2.7: Tool-Loop-Limit aus den Einstellungen (UI-Feld permissions.max_tool_loops), Default 30 (UI-Parität)
+        let max_steps = configs
+            .get("permissions.max_tool_loops")
+            .or_else(|| configs.get("agent.max_turns"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(30);
+
+        // 5. ReAct Turn Loop (Model -> Tool Execution -> Model -> Answer)
+        // `step == max_steps` ist der finale Zusammenfassungs-Schritt ohne Tools, damit bei
+        // Erreichen von `permissions.max_tool_loops` (oder Stagnation) eine echte Modellantwort entsteht.
+        let mut hit_tool_loop_limit = false;
+        let mut hit_stagnation = false;
+        let mut force_summary_next_step = false;
+        let mut budget_hint_sent = false;
+        let mut loop_guard =
+            crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
+        let mut stagnation_fallback_msg: Option<String> = None;
+        for step in 0..=max_steps {
+            last_step_reasoning.clear();
+            // Phase 2.4: Stop-Anfrage + Out-of-Band-Steering an den Tool-Schritt-Grenzen prüfen
+            if turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                aborted = true;
+                break;
+            }
+            while let Ok(oob) = steer_rx.try_recv() {
+                let oob_text = format!(
+                    "[OUT-OF-BAND USER MESSAGE — direct message from the user, delivered once at this position]\n{}\n[/OUT-OF-BAND USER MESSAGE]",
+                    oob.trim()
+                );
+                api_messages.push(json!({ "role": "user", "content": oob_text }));
+                let steer_msg = Message {
+                    reasoning: None,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: Role::User,
+                    content: Some(oob),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                };
+                self.db.append_message(session_id, &steer_msg).ok();
+            }
+
+            let is_final_summary_step = step == max_steps || force_summary_next_step;
+            // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen)
+            if step > 0
+                && !is_final_summary_step
+                && comp_cfg.enabled
+                && context_engine != "off"
+                && context_engine != "none"
+                && (last_prompt_tokens > comp_cfg.threshold_tokens()
+                    || compression::estimate_api_messages_tokens(&api_messages) > comp_cfg.threshold_tokens())
+                && let Some((head_end, tail_start, turns_text)) =
+                    compression::plan_in_turn_api_compaction(&api_messages, &comp_cfg)
+            {
+                let mut in_turn_comp_cancelled = false;
+                let summary_opt = if context_engine == "default" {
+                    None
+                } else {
+                    let comp_model = configs
+                        .get("compression.model")
+                        .filter(|m| !m.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| active_model.clone());
+                    let prompt = compression::build_summary_prompt(None, &turns_text);
+                    let comp_timeout_secs = Self::resolve_timeout_secs(
+                        &configs,
+                        &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+                        120,
+                    );
+                    let comp_provider = InferenceProvider::new_with_timeout(
+                        base_url.clone(),
+                        api_key.clone(),
+                        comp_timeout_secs,
+                    );
+                    emit_agent_event(json!({
+                        "type": "provider_wait",
+                        "session_id": session_id,
+                        "message": format!("🗜️ Zwischenschritte werden komprimiert ({})…", comp_model),
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                    match request_compression_summary(
+                        &comp_provider,
+                        &comp_model,
+                        &active_model,
+                        &prompt,
+                        2048,
+                        Some(&turn_handle),
+                    )
+                    .await
+                    {
+                        CompSummaryOutcome::Summary(text) => Some(text),
+                        CompSummaryOutcome::Cancelled => {
+                            in_turn_comp_cancelled = true;
+                            None
+                        }
+                        CompSummaryOutcome::Empty | CompSummaryOutcome::Failed(_) => None,
+                    }
+                };
+                if in_turn_comp_cancelled {
+                    aborted = true;
+                    break;
+                }
+                let summarized_count = tail_start.saturating_sub(head_end);
+                let summary_block = match summary_opt {
+                    Some(s) => format!(
+                        "{}{}",
+                        compression::COMPACTION_MARKER,
+                        compression::truncate_chars(&s, comp_cfg.summary_max_chars)
+                    ),
+                    None => format!(
+                        "{}Zwischenschritte komprimiert ({} Nachrichten).\n{}",
+                        compression::COMPACTION_MARKER,
+                        summarized_count,
+                        Self::safe_preview(&turns_text, 1800)
+                    ),
+                };
+                let mut compacted = Vec::with_capacity(head_end + 1 + (api_messages.len() - tail_start));
+                compacted.extend_from_slice(&api_messages[..head_end]);
+                compacted.push(json!({ "role": "user", "content": summary_block }));
+                compacted.extend_from_slice(&api_messages[tail_start..]);
+                let before_tok = compression::estimate_api_messages_tokens(&api_messages);
+                let after_tok = compression::estimate_api_messages_tokens(&compacted);
+                api_messages = compacted;
+                emit_agent_event(json!({
+                    "type": "context_compressed",
+                    "session_id": session_id,
+                    "in_turn": true,
+                    "summarized_messages": summarized_count,
+                    "saved_tokens": before_tok.saturating_sub(after_tok),
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            }
+            if is_final_summary_step && !force_summary_next_step {
+                hit_tool_loop_limit = true;
+                api_messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[SYSTEM: Das maximale Tool-Schritt-Limit ({} Schritte) wurde erreicht. Es stehen keine weiteren Tool-Aufrufe mehr zur Verfügung. Fasse den aktuellen Stand, die bisherigen Ergebnisse und eventuelle offene nächste Schritte klar und hilfreich für den Nutzer zusammen.]",
+                        max_steps
+                    )
+                }));
+            }
+
+            // Adaptive Budget-Warnung 2 Schritte vor Erreichen von `max_steps`
+            if !is_final_summary_step
+                && !budget_hint_sent
+                && let Some(hint) = build_step_budget_hint(step, max_steps)
+            {
+                api_messages.push(json!({ "role": "user", "content": hint }));
+                budget_hint_sent = true;
+            }
+
+            // F-04: Tools werden in jedem regulären Schritt übergeben; nur im finalen
+            // Zusammenfassungs-Schritt (`step == max_steps`) werden sie deaktiviert.
+            let tools_to_pass: Option<&[Value]> = if is_final_summary_step {
+                None
+            } else {
+                Some(&tools[..])
+            };
+
+            // Phase 2.2 + Paket 3: Fallback-Kette + Circuit-Breaker Cooldown + API-Retries
+            // Pro Runde werden gesunde (nicht im Cooldown befindliche) Kandidaten zuerst versucht.
+            let cand_keys: Vec<(String, String)> = candidates
+                .iter()
+                .map(|(p, _, m)| (p.clone(), m.clone()))
+                .collect();
+            let mut call_result: Result<Value, String> = Err(String::new());
+            'retry_rounds: for round in 0..=api_max_retries {
+                let mut only_non_retryable = true;
+                let ordered_indices = provider_health::select_ordered_indices(&cand_keys);
+                for &cand_idx in &ordered_indices {
+                    let (cand_provider_name, cand_provider, cand_model) = &candidates[cand_idx];
+                    let mut vision_retried_for_cand = false;
+                    let mut cand_terminal_err = false;
+                    let mut cand_succeeded = false;
+                    loop {
+                        if turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            aborted = true;
+                            break 'retry_rounds;
+                        }
+                        let sid_content = session_id.to_string();
+                        let sid_reason = session_id.to_string();
+                        let sid_tool = session_id.to_string();
+                        let cand_res = await_or_cancel(
+                            &turn_handle,
+                            cand_provider.chat_completion_stream_with_options(
+                                cand_model,
+                                &api_messages,
+                                tools_to_pass,
+                                inf_options.clone(),
+                                hermes_providers::StreamCallbacks {
+                                    on_content: Some(Box::new(move |chunk: &str| {
+                                        emit_stream_delta("assistant_delta", &sid_content, chunk);
+                                    })),
+                                    on_reasoning: Some(Box::new(move |chunk: &str| {
+                                        emit_stream_delta("reasoning_delta", &sid_reason, chunk);
+                                    })),
+                                    on_tool_start: Some(Box::new(move |idx: usize, id: &str, name: &str| {
+                                        let call_id = if !id.trim().is_empty() {
+                                            id.trim().to_string()
+                                        } else {
+                                            format!("call_stream_{}_{}", step, idx)
+                                        };
+                                        emit_agent_event(json!({
+                                            "type": "tool.generating",
+                                            "session_id": sid_tool,
+                                            "call_id": call_id,
+                                            "name": name,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                    })),
+                                },
+                            ),
+                        )
+                        .await;
+                        let Some(cand_res) = cand_res else {
+                            aborted = true;
+                            break 'retry_rounds;
+                        };
+                        match cand_res {
+                            Ok(v) => {
+                                provider_health::record_success(cand_provider_name, cand_model);
+                                active_model = cand_model.clone();
+                                if *cand_provider_name != provider_name || cand_model.as_str() != model {
+                                    let reason = call_result
+                                        .as_ref()
+                                        .err()
+                                        .cloned()
+                                        .unwrap_or_else(|| "Circuit-Breaker Cooldown aktiv".to_string());
+                                    hermes_state::runtime_log::append_log(
+                                        "WARN",
+                                        "provider",
+                                        &format!(
+                                            "Fallback aktiv: {}:{} (Grund: {})",
+                                            cand_provider_name, cand_model, reason
+                                        ),
+                                    );
+                                    emit_agent_event(json!({
+                                        "type": "model_fallback",
+                                        "session_id": session_id,
+                                        "active_provider": cand_provider_name,
+                                        "active_model": cand_model,
+                                        "reason": reason,
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                }
+                                call_result = Ok(v);
+                                cand_succeeded = true;
+                                break;
+                            }
+                            Err(e) => {
+                                if e.kind == hermes_providers::ProviderErrorKind::BadRequest
+                                    && !vision_retried_for_cand
+                                    && is_image_unsupported_error(&e.message)
+                                {
+                                    let stripped = strip_images_from_api_messages(&mut api_messages, cand_model);
+                                    if stripped > 0 {
+                                        vision_retried_for_cand = true;
+                                        hermes_state::runtime_log::append_log(
+                                            "WARN",
+                                            "vision",
+                                            &format!(
+                                                "Modell '{}' unterstützt keine Bilder ({}) — {} Bild-Anhang/Anhänge als Text-Fallback übersprungen",
+                                                cand_model, e.message, stripped
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "vision_fallback",
+                                            "session_id": session_id,
+                                            "model": cand_model,
+                                            "stripped_images": stripped,
+                                            "reason": e.message,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        continue;
+                                    }
+                                }
+                                if e.kind != hermes_providers::ProviderErrorKind::BadRequest {
+                                    provider_health::record_failure(
+                                        cand_provider_name,
+                                        cand_model,
+                                        &e.message,
+                                    );
+                                }
+                                call_result = Err(format!("{}: {}", cand_provider_name, e.message));
+                                if e.kind == hermes_providers::ProviderErrorKind::BadRequest {
+                                    // Request selbst ungültig — andere Modelle würden gleich scheitern
+                                    cand_terminal_err = true;
+                                    break;
+                                }
+                                if e.kind != hermes_providers::ProviderErrorKind::Auth {
+                                    only_non_retryable = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if cand_succeeded || cand_terminal_err {
+                        break 'retry_rounds;
+                    }
+                }
+                if only_non_retryable
+                    || round >= api_max_retries
+                    || turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                let delay_ms = (400 * (round as u64 + 1)).min(2500);
+                if await_or_cancel(
+                    &turn_handle,
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)),
+                )
+                .await
+                .is_none()
+                {
+                    aborted = true;
+                    break 'retry_rounds;
+                }
+            }
+
+            match call_result {
+                Ok(resp) => {
+                    // Phase 2.4: Stop-Anfrage während der Generierung eingetroffen → jetzt abbrechen
+                    if turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        aborted = true;
+                        break;
+                    }
+                    let choice = resp["choices"].get(0);
+                    if let Some(c) = choice {
+                        let msg = &c["message"];
+                        let content = msg["content"].as_str().unwrap_or("").trim().to_string();
+                        let reasoning_content = msg["reasoning_content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+
+                        if !reasoning_content.is_empty() {
+                            if !accumulated_reasoning.is_empty() {
+                                accumulated_reasoning.push_str("\n\n");
+                            }
+                            accumulated_reasoning.push_str(&reasoning_content);
+                            push_reasoning_part(&mut last_step_reasoning, &reasoning_content);
+                        }
+                        let step_in_tokens = resp["usage"]["prompt_tokens"]
+                            .as_u64()
+                            .or_else(|| resp["usage"]["input_tokens"].as_u64())
+                            .unwrap_or_else(|| {
+                                let chars: usize = api_messages
+                                    .iter()
+                                    .map(|m| {
+                                        let text_chars = match &m["content"] {
+                                            Value::String(s) => s.len(),
+                                            Value::Array(arr) => arr
+                                                .iter()
+                                                .filter_map(|part| part["text"].as_str())
+                                                .map(|s| s.len())
+                                                .sum(),
+                                            _ => 0,
+                                        };
+                                        let tc_chars: usize = m["tool_calls"]
+                                            .as_array()
+                                            .map(|tcs| {
+                                                tcs.iter()
+                                                    .map(|tc| tc.to_string().len())
+                                                    .sum()
+                                            })
+                                            .unwrap_or(0);
+                                        text_chars + tc_chars
+                                    })
+                                    .sum();
+                                ((chars / 4) as u64).max(1)
+                            });
+                        let step_out_tokens = resp["usage"]["completion_tokens"]
+                            .as_u64()
+                            .or_else(|| resp["usage"]["output_tokens"].as_u64())
+                            .unwrap_or_else(|| {
+                                let chars = content.len() + reasoning_content.len();
+                                if chars == 0 { 0 } else { ((chars / 4) as u64).max(1) }
+                            });
+                        total_prompt_tokens = total_prompt_tokens.saturating_add(step_in_tokens);
+                        total_completion_tokens = total_completion_tokens.saturating_add(step_out_tokens);
+                        if step_in_tokens > 0 {
+                            last_prompt_tokens = step_in_tokens;
+                        }
+                        if let Some(sm) = resp.get("_stream_metrics").and_then(|v| v.as_object()) {
+                            if let Some(ds) = sm.get("decode_secs").and_then(|v| v.as_f64()).filter(|v| *v > 0.0) {
+                                total_decode_secs += ds;
+                            }
+                            if let Some(ptps) = sm.get("provider_tps").and_then(|v| v.as_f64()).filter(|v| *v > 0.0) {
+                                last_provider_tps = Some(ptps);
+                            }
+                        } else if let Some(tps_s) = resp["stats"]["tokens_per_second"].as_f64().filter(|v| *v > 0.0) {
+                            last_provider_tps = Some(tps_s);
+                        } else if let Some(tps_t) = resp["timings"]["predicted_per_second"].as_f64().filter(|v| *v > 0.0) {
+                            last_provider_tps = Some(tps_t);
+                        }
+                        api_calls = api_calls.saturating_add(1);
+
+                        // <think> Tags extrahieren
+                        let (extracted_think, cleaned_content) = extract_think_blocks(&content);
+                        if let Some(think) = extracted_think {
+                            if !accumulated_reasoning.is_empty() {
+                                accumulated_reasoning.push_str("\n\n");
+                            }
+                            accumulated_reasoning.push_str(&think);
+                            push_reasoning_part(&mut last_step_reasoning, &think);
+                        }
+
+                        // Tool Calls prüfen (F-03: strukturierte + Text-/XML-Formate — Upstream-Parität)
+                        let step_reasoning_tokens = resp["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                            .as_u64()
+                            .or_else(|| resp["usage"]["reasoning_tokens"].as_u64())
+                            .unwrap_or_else(|| {
+                                if last_step_reasoning.is_empty() {
+                                    0
+                                } else {
+                                    ((last_step_reasoning.len() / 4) as u64).max(1)
+                                }
+                            });
+                        total_reasoning_tokens = total_reasoning_tokens.saturating_add(step_reasoning_tokens);
+                        let step_cache_read = resp["usage"]["cache_read_tokens"]
+                            .as_u64()
+                            .or_else(|| resp["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+                            .or_else(|| resp["usage"]["prompt_cache_hit_tokens"].as_u64())
+                            .or_else(|| resp["usage"]["cache_read_input_tokens"].as_u64())
+                            .unwrap_or(0);
+                        let step_cache_write = resp["usage"]["cache_write_tokens"]
+                            .as_u64()
+                            .or_else(|| resp["usage"]["cache_creation_input_tokens"].as_u64())
+                            .unwrap_or(0);
+                        if step_in_tokens > 0 || step_out_tokens > 0 || step_reasoning_tokens > 0 || step_cache_read > 0 || step_cache_write > 0 {
+                            let _ = self.db.record_session_usage_with_cache(
+                                session_id,
+                                &active_model,
+                                step_in_tokens as i64,
+                                step_out_tokens as i64,
+                                step_in_tokens as i64,
+                                1,
+                                step_reasoning_tokens as i64,
+                                step_cache_read as i64,
+                                step_cache_write as i64,
+                            );
+                            usage_recorded_live = true;
+                            if let Ok((in_tok, out_tok, last_pt, calls)) =
+                                self.db.get_session_token_details(session_id)
+                            {
+                                let (cr_tok, cw_tok) = self.db.get_session_cache_tokens(session_id);
+                                emit_agent_event(json!({
+                                    "type": "session_usage",
+                                    "session_id": session_id,
+                                    "input_tokens": in_tok,
+                                    "output_tokens": out_tok,
+                                    "total_tokens": in_tok.saturating_add(out_tok),
+                                    "last_prompt_tokens": last_pt,
+                                    "cache_read_tokens": cr_tok,
+                                    "cache_write_tokens": cw_tok,
+                                    "api_calls": calls,
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                            }
+                        }
+
+                        let mut tcs: Vec<Value> = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+                        let mut text_plain: Option<String> = None;
+                        if tcs.is_empty() {
+                            // Hermes-kompatible Modelle senden Tool-Calls als Text-Tags
+                            // (<function_calls>/<invoke>, <tool_call name=...>, <tool_use>) statt strukturiert.
+                            let (plain, parsed) =
+                                hermes_tools::tool_call_parser::separate_text_and_calls(&cleaned_content);
+                            for tc in &parsed {
+                                tcs.push(text_call_to_json(tc));
+                            }
+                            if !tcs.is_empty() && !is_final_summary_step {
+                                text_plain = Some(plain);
+                            }
+                        }
+                        if !tcs.is_empty() && !is_final_summary_step {
+                            // Sicherstellen, dass tool_calls[].function.arguments für OpenAI/LM-Studio-Jinja-Templates
+                            // valides JSON ist (sonst wirft LM Studio beim Folgeturn HTTP 500 Internal Server Error).
+                            let api_safe_tcs: Vec<Value> = tcs
+                                .iter()
+                                .map(|tc| {
+                                    let mut c = tc.clone();
+                                    let raw_args = c["function"]["arguments"].as_str().unwrap_or("{}");
+                                    let safe_args = sanitize_tool_call_arguments_json(raw_args);
+                                    if c["function"].is_object() {
+                                        c["function"]["arguments"] = Value::String(safe_args);
+                                    }
+                                    c
+                                })
+                                .collect();
+
+                            // Assistant Message mit tool_calls in Payload einfügen
+                            let assistant_content =
+                                text_plain.clone().unwrap_or_else(|| cleaned_content.clone());
+                            if !assistant_content.trim().is_empty() {
+                                emit_agent_event(json!({
+                                    "type": "message_interim",
+                                    "session_id": session_id,
+                                    "step": step,
+                                    "text": assistant_content.trim(),
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                            }
+                            api_messages.push(json!({
+                                "role": "assistant",
+                                "content": &assistant_content,
+                                "tool_calls": &api_safe_tcs
+                            }));
+
+                            // M-12: Zwischenschritt (Assistant + Tool-Calls) wird mit validiertem JSON persistiert
+                            let tcs_parsed: Option<Vec<ToolCall>> =
+                                serde_json::from_value(Value::Array(api_safe_tcs.clone())).ok();
+                            let mut step_msg = Message {
+                                reasoning: None,
+                                id: uuid::Uuid::new_v4().to_string(),
+                                role: Role::Assistant,
+                                content: Some(assistant_content),
+                                tool_calls: tcs_parsed,
+                                tool_call_id: None,
+                                name: None,
+                                attachments: None,
+                                timestamp: chrono::Utc::now(),
+                            };
+                            step_msg.reasoning = (!last_step_reasoning.is_empty())
+                                .then(|| last_step_reasoning.clone());
+                            self.db.append_message(session_id, &step_msg).ok();
+
+                            // Phase 2.3: Checkpoint-Snapshot vor dem Tool-Batch (config-gated, Default an)
+                            if configs
+                                .get("checkpoints.enabled")
+                                .map(|v| v != "false" && v != "0")
+                                .unwrap_or(true)
+                            {
+                                let _ = self.db.create_checkpoint(
+                                    session_id,
+                                    Some(&format!("pre-tool-step-{}", step)),
+                                    20,
+                                );
+                            }
+
+                            let approval_norm = approval_mode.trim().to_ascii_lowercase();
+                            let is_always_mode = approval_norm.contains("immer")
+                                || matches!(approval_norm.as_str(), "always" | "manual" | "strict");
+                            let allow_parallel_readonly = tcs.len() > 1
+                                && (yolo || guardrails.auto_approve_readonly || !is_always_mode);
+                            let db_snapshot = self.db.current();
+                            let mut step_error_sigs: Vec<String> = Vec::new();
+                            let mut step_had_success = false;
+                            let step_batch_calls: Vec<(String, String, String)> = tcs
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, tc)| {
+                                    (
+                                        resolve_tool_call_id(tc, step, idx),
+                                        tc["function"]["name"]
+                                            .as_str()
+                                            .unwrap_or("(unbenannt)")
+                                            .to_string(),
+                                        tc["function"]["arguments"]
+                                            .as_str()
+                                            .unwrap_or("{}")
+                                            .to_string(),
+                                    )
+                                })
+                                .collect();
+                            let mut tc_idx: usize = 0;
+                            while tc_idx < tcs.len() {
+                                if allow_parallel_readonly
+                                    && tcs[tc_idx]["function"]["name"]
+                                        .as_str()
+                                        .map(is_parallel_safe_tool)
+                                        .unwrap_or(false)
+                                {
+                                    let mut batch_end = tc_idx + 1;
+                                    while batch_end < tcs.len()
+                                        && tcs[batch_end]["function"]["name"]
+                                            .as_str()
+                                            .map(is_parallel_safe_tool)
+                                            .unwrap_or(false)
+                                    {
+                                        batch_end += 1;
+                                    }
+                                    if batch_end - tc_idx >= 2 {
+                                        let mut meta: Vec<(usize, String, String, String)> = Vec::with_capacity(batch_end - tc_idx);
+                                        let mut join_set = tokio::task::JoinSet::new();
+                                        for (offset, tc) in tcs[tc_idx..batch_end].iter().enumerate() {
+                                            let global_idx = tc_idx + offset;
+                                            let call_id = resolve_tool_call_id(tc, step, global_idx);
+                                            let func_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                                            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}").to_string();
+                                            emit_agent_event(json!({
+                                                "type": "tool_call",
+                                                "session_id": session_id,
+                                                "call_id": call_id,
+                                                "name": func_name,
+                                                "args_summary": guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
+                                                "timestamp": chrono::Utc::now().to_rfc3339()
+                                            }));
+                                            meta.push((offset, call_id, func_name.clone(), args_str.clone()));
+                                            let allowed_c = allowed_tools.clone();
+                                            let approval_c = approval_mode.clone();
+                                            let db_c = Arc::clone(&db_snapshot);
+                                            let sid_c = session_id.to_string();
+                                            let guardrails_c = guardrails.clone();
+                                            join_set.spawn(async move {
+                                                let res = execute_tool_guarded(
+                                                    &func_name,
+                                                    &args_str,
+                                                    &allowed_c,
+                                                    max_bytes,
+                                                    &approval_c,
+                                                    &db_c,
+                                                    &sid_c,
+                                                    yolo,
+                                                    approval_timeout_secs,
+                                                    &guardrails_c,
+                                                )
+                                                .await;
+                                                (offset, res)
+                                            });
+                                        }
+                                        let mut completed: Vec<(usize, (String, String))> = vec![(0, (String::new(), String::new())); meta.len()];
+                                        while let Some(joined) = join_set.join_next().await {
+                                            if let Ok((offset, res)) = joined {
+                                                completed[offset] = (offset, res);
+                                            }
+                                        }
+                                        for (offset, call_id, func_name, _) in meta {
+                                            let (input_summary, output) = std::mem::take(&mut completed[offset].1);
+                                            if is_tool_failure(&input_summary, &output) {
+                                                step_error_sigs.push(format!(
+                                                    "{}::{}",
+                                                    func_name,
+                                                    output.chars().take(240).collect::<String>()
+                                                ));
+                                            } else {
+                                                step_had_success = true;
+                                            }
+                                            record_tool_outcome(
+                                                &self.db,
+                                                session_id,
+                                                &call_id,
+                                                &func_name,
+                                                input_summary,
+                                                output,
+                                                &mut tool_records,
+                                                &mut api_messages,
+                                            );
+                                        }
+                                        tc_idx = batch_end;
+                                        continue;
+                                    }
+                                }
+
+                                let tc = &tcs[tc_idx];
+                                let call_id = resolve_tool_call_id(tc, step, tc_idx);
+                                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}").to_string();
+                                let Some(func_name) = tc["function"]["name"].as_str() else {
+                                    let output = "Fehler: Tool-Call ohne Namen — Call verworfen. Bitte function.name setzen.".to_string();
+                                    step_error_sigs.push(format!("(unbenannt)::{}", output));
+                                    tool_records.push(ToolCallRecord {
+                                        name: "(unbenannt)".to_string(),
+                                        input: guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
+                                        output: output.clone(),
+                                    });
+                                    let tool_step = Message {
+                                        reasoning: None,
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        role: Role::Tool,
+                                        content: Some(output.clone()),
+                                        tool_calls: None,
+                                        tool_call_id: Some(call_id.clone()),
+                                        name: None,
+                                        attachments: None,
+                                        timestamp: chrono::Utc::now(),
+                                    };
+                                    self.db.append_message(session_id, &tool_step).ok();
+                                    api_messages.push(json!({
+                                        "role": "tool",
+                                        "tool_call_id": call_id,
+                                        "content": output
+                                    }));
+                                    tc_idx += 1;
+                                    continue;
+                                };
+                                emit_agent_event(json!({
+                                    "type": "tool_call",
+                                    "session_id": session_id,
+                                    "call_id": call_id,
+                                    "name": func_name,
+                                    "args_summary": guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                                let (input_summary, output) = execute_tool_guarded(
+                                    func_name,
+                                    &args_str,
+                                    &allowed_tools,
+                                    max_bytes,
+                                    &approval_mode,
+                                    &self.db.current(),
+                                    session_id,
+                                    yolo,
+                                    approval_timeout_secs,
+                                    &guardrails,
+                                )
+                                .await;
+                                if is_tool_failure(&input_summary, &output) {
+                                    step_error_sigs.push(format!(
+                                        "{}::{}",
+                                        func_name,
+                                        output.chars().take(240).collect::<String>()
+                                    ));
+                                } else {
+                                    step_had_success = true;
+                                }
+                                record_tool_outcome(
+                                    &self.db,
+                                    session_id,
+                                    &call_id,
+                                    func_name,
+                                    input_summary,
+                                    output,
+                                    &mut tool_records,
+                                    &mut api_messages,
+                                );
+                                tc_idx += 1;
+                            }
+
+                            let error_sig = if !step_had_success && !step_error_sigs.is_empty() {
+                                Some(step_error_sigs.join("|"))
+                            } else {
+                                None
+                            };
+                            let call_sig = tool_batch_signature(&step_batch_calls);
+                            match loop_guard.record_step(&call_sig, error_sig.as_deref()) {
+                                crate::loop_guard::LoopAction::Continue => {}
+                                crate::loop_guard::LoopAction::Steer {
+                                    kind,
+                                    attempt,
+                                    max_attempts,
+                                    repeats,
+                                    signature,
+                                    message,
+                                } => {
+                                    emit_agent_event(json!({
+                                        "type": "loop_recovery_steer",
+                                        "session_id": session_id,
+                                        "kind": kind.reason_key(),
+                                        "attempt": attempt,
+                                        "max_attempts": max_attempts,
+                                        "repeats": repeats,
+                                        "signature": signature,
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                    api_messages.push(json!({
+                                        "role": "user",
+                                        "content": message
+                                    }));
+                                }
+                                crate::loop_guard::LoopAction::HardStop {
+                                    kind,
+                                    attempts_exhausted,
+                                    max_attempts,
+                                    repeats,
+                                    signature,
+                                    system_message,
+                                    fallback_response,
+                                } => {
+                                    hit_stagnation = true;
+                                    force_summary_next_step = true;
+                                    stagnation_fallback_msg = Some(fallback_response);
+                                    emit_agent_event(json!({
+                                        "type": "stagnation_detected",
+                                        "session_id": session_id,
+                                        "reason": kind.reason_key(),
+                                        "repeats": repeats,
+                                        "recovery_attempts": attempts_exhausted,
+                                        "max_recovery_attempts": max_attempts,
+                                        "signature": signature,
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                    api_messages.push(json!({
+                                        "role": "user",
+                                        "content": system_message
+                                    }));
+                                }
+                            }
+
+                            // Nächster Schritt im ReAct Loop
+                            continue;
+                        }
+
+                        final_response = cleaned_content;
+                        break;
+                    } else {
+                        final_response = "Modell lieferte keine Antwort.".to_string();
+                        break;
+                    }
+                }
+                Err(err) => {
+                    // Phase 2.2: Alle Kandidaten der Fallback-Kette fehlgeschlagen → informative Diagnose
+                    final_response = format!(
+                        "Inferenz-Server antwortet nicht ({} Kandidat(en) geprüft, letzter Fehler: {})\n\nPrüfe, ob LM Studio oder Ollama aktiv ist, oder konfiguriere einen externen Schlüssel in Einstellungen > Anbieter.",
+                        candidates.len(),
+                        err
+                    );
+                    accumulated_reasoning =
+                        {
+                            let msg = format!("Alle Inferenz-Kandidaten fehlgeschlagen: {}", err);
+                            last_step_reasoning = msg.clone();
+                            msg
+                        };
+                    break;
+                }
+            }
+        }
+
+        // Phase 2.4: Abbruch markieren (Teil-Ergebnis bleibt erhalten) und Event emittieren
+        if aborted {
+            emit_agent_event(json!({
+                "type": "turn_aborted",
+                "session_id": session_id,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+            if final_response.is_empty() {
+                final_response = "⏹ Generierung vom Nutzer gestoppt.".to_string();
+            } else {
+                final_response.push_str("\n\n⏹ (Generierung vom Nutzer gestoppt — Teil-Ergebnis)");
+            }
+        }
+
+        if !aborted && (final_response.is_empty() || final_response == "Aufgabe ausgeführt.") {
+            if hit_stagnation {
+                final_response = stagnation_fallback_msg.unwrap_or_else(|| {
+                    "⛔ Stagnations-Erkennung: Loop erkannt — Ausführung nach Umlenk-Versuchen gestoppt.".to_string()
+                });
+            } else if hit_tool_loop_limit {
+                final_response = format!(
+                    "Maximales Tool-Schritt-Limit ({} Schritte, {} Tool-Aufrufe) erreicht; das Modell hat keine abschließende Zusammenfassung geliefert. Du kannst direkt mit einer Nachfrage fortfahren oder das Limit unter Einstellungen → Berechtigungen (`permissions.max_tool_loops`) erhöhen.",
+                    max_steps,
+                    tool_records.len()
+                );
+            } else if !tool_records.is_empty() {
+                let last_output = tool_records
+                    .last()
+                    .map(|tr| format!("📌 **{}**:\n{}", tr.name, tr.output.trim()))
+                    .unwrap_or_default();
+                final_response = format!("Ergebnis der Werkzeugausführung:\n\n{}", last_output).trim().to_string();
+            } else {
+                final_response = "Aufgabe ausgeführt.".to_string();
+            }
+        }
+
+        // 6. Assistant Response persistieren (inkl. Denkprozess für die 🧠-Visualisierung + Per-Message-Metadaten)
+        let elapsed = turn_started.elapsed().as_secs_f64();
+        let tps = if let Some(ptps) = last_provider_tps {
+            Some((ptps * 10.0).round() / 10.0)
+        } else if total_completion_tokens > 0 && total_decode_secs > 0.05 {
+            Some(((total_completion_tokens as f64 / total_decode_secs) * 10.0).round() / 10.0)
+        } else if total_completion_tokens > 0 && elapsed > 0.05 {
+            Some(((total_completion_tokens as f64 / elapsed) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        let assistant_msg = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::Assistant,
+            content: Some(final_response.clone()),
+            reasoning: if accumulated_reasoning.is_empty() {
+                None
+            } else {
+                if last_step_reasoning.is_empty() { None } else { Some(last_step_reasoning) }
+            },
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
+        let _ = self.db.set_message_meta(
+            assistant_row_id,
+            &hermes_state::MessageMeta {
+                model: (!active_model.trim().is_empty() && active_model != "default")
+                    .then(|| active_model.clone()),
+                prompt_tokens: (total_prompt_tokens > 0).then_some(total_prompt_tokens as i64),
+                completion_tokens: (total_completion_tokens > 0)
+                    .then_some(total_completion_tokens as i64),
+                tps,
+            },
+        );
+        if !usage_recorded_live && (api_calls > 0 || total_prompt_tokens > 0 || total_completion_tokens > 0) {
+            let _ = self.db.record_session_usage_full(
+                session_id,
+                &active_model,
+                total_prompt_tokens as i64,
+                total_completion_tokens as i64,
+                last_prompt_tokens as i64,
+                api_calls as i64,
+                total_reasoning_tokens as i64,
+            );
+        }
+
+        let auto_title_llm = configs
+            .get("session.auto_title_llm")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let title_candidate = candidates.into_iter().next().map(|(_, p, m)| (p, m));
+        if auto_title_llm
+            && !aborted
+            && !final_response.trim().is_empty()
+            && let Some(orig_title) = initial_auto_title
+            && (orig_title.ends_with('…') || orig_title.split_whitespace().count() >= 7 || effective_prompt.contains('\n'))
+            && let Some((cand_provider, cand_model)) = title_candidate
+        {
+            let db_clone = self.db.current();
+            let sid_clone = session_id.to_string();
+            let provider_clone = cand_provider;
+            let model_clone = cand_model;
+            let prompt_snippet: String = effective_prompt.chars().take(400).collect();
+            let resp_snippet: String = final_response.chars().take(400).collect();
+            tokio::spawn(async move {
+                let title_msgs = vec![
+                    json!({"role": "system", "content": "Erstelle einen kurzen, präzisen Chat-Titel (3-6 Wörter, max 48 Zeichen, ohne Anführungszeichen oder Satzpunkt). Antworte NUR mit dem Titel."}),
+                    json!({"role": "user", "content": format!("Anfrage: {}\nAntwort-Auszug: {}", prompt_snippet, resp_snippet)}),
+                ];
+                if let Ok(Ok(res)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    provider_clone.chat_completion(&model_clone, &title_msgs, None, Some(0.2), Some(32)),
+                )
+                .await
+                && let Some(raw) = res["choices"][0]["message"]["content"].as_str()
+                && let Some(refined) = clean_generated_session_title(raw)
+                && refined != orig_title
+                && db_clone.update_session_title_if_matches(&sid_clone, &orig_title, &refined).unwrap_or(false)
+                {
+                    emit_agent_event(json!({
+                        "type": "session_title",
+                        "session_id": sid_clone,
+                        "title": refined,
+                    }));
+                }
+            });
+        }
+
+        crate::memory_extract::spawn_background_memory_extractor(
+            &self.db,
+            session_id,
+            &configs,
+            &base_url,
+            &api_key,
+            &model,
+            effective_prompt,
+            &final_response,
+            aborted,
+            &tool_records,
+        );
+
+        Ok(TurnOutput {
+            response: final_response,
+            reasoning: if accumulated_reasoning.is_empty() {
+                None
+            } else {
+                Some(accumulated_reasoning)
+            },
+            tool_calls: tool_records,
+            aborted,
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_completion_tokens,
+            last_prompt_tokens,
+            api_calls,
+            tps,
+            duration_secs: Some((elapsed * 100.0).round() / 100.0),
+        })
+    }
+}

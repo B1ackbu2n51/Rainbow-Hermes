@@ -1,0 +1,28 @@
+[package]
+name = "hermes-testkit"
+description = "WP-0.4 Test-Harness: Gateway-API rig, CLI golden rig and OpenAI-compatible mock provider (reused by Phases 1-7)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = "0.8"
+hermes-agent = { path = "../hermes-agent" }
+hermes-gateway = { path = "../hermes-gateway" }
+hermes-state = { path = "../hermes-state" }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+
+[dev-dependencies]
+# Path-dev-dep so `cargo test -p hermes-testkit` also builds the CLI binary that
+# cli_golden executes (target/debug/hermes-cli.exe). No new lockfile entries.
+hermes-cli = { path = "../hermes-cli" }
+reqwest = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Used by gateway_rig to terminate the orphaned lm_monitor child processes
+# (powershell GPU sampler / lms log stream) that AppState::new spawns.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }

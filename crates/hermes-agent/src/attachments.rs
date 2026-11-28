@@ -1,0 +1,635 @@
+use crate::ToolCallRecord;
+use crate::compression;
+use crate::turn_runtime::emit_agent_event;
+use hermes_state::SwappedDb;
+use hermes_types::{Message, Role};
+use serde_json::{Value, json};
+
+/// Fügt eine persistierte History-Nachricht in den API-Payload ein.
+/// M-12: tool_call_id, name und tool_calls werden jetzt mit übergeben (OpenAI-konform).
+pub(crate) fn append_system_block(api_messages: &mut Vec<Value>, note: &str) {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(first) = api_messages.first_mut()
+        && first.get("role").and_then(|r| r.as_str()) == Some("system")
+    {
+        let prev = first.get("content").and_then(|c| c.as_str()).unwrap_or("").trim();
+        let merged = if prev.is_empty() { trimmed.to_string() } else { format!("{prev}\n\n{trimmed}") };
+        first["content"] = Value::String(merged);
+    } else {
+        api_messages.insert(0, json!({ "role": "system", "content": trimmed }));
+    }
+}
+
+const MAX_INLINE_TEXT_ATTACHMENT_CHARS: usize = 80_000;
+
+fn is_text_like_attachment(name: Option<&str>, mime: Option<&str>) -> bool {
+    if let Some(m) = mime {
+        let lower = m.trim().to_ascii_lowercase();
+        if lower.starts_with("text/")
+            || lower == "application/json"
+            || lower == "application/xml"
+            || lower == "application/javascript"
+            || lower == "application/typescript"
+            || lower == "application/x-javascript"
+            || lower == "application/yaml"
+            || lower == "application/x-yaml"
+            || lower == "application/toml"
+            || lower == "application/x-toml"
+            || lower == "application/sql"
+            || lower == "application/x-sh"
+            || lower == "application/csv"
+            || lower.ends_with("+json")
+            || lower.ends_with("+xml")
+        {
+            return true;
+        }
+    }
+    if let Some(n) = name {
+        let lower = n.trim().to_ascii_lowercase();
+        return [
+            ".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".log", ".rs", ".py",
+            ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".yaml", ".yml", ".toml", ".ini",
+            ".conf", ".cfg", ".env", ".xml", ".html", ".htm", ".css", ".scss", ".sass", ".sql",
+            ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".svg", ".c", ".cc", ".cpp",
+            ".h", ".hpp", ".cs", ".go", ".java", ".kt", ".kts", ".rb", ".php", ".vue", ".svelte",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    }
+    false
+}
+
+fn sanitize_attachment_segment(raw: &str, fallback: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn write_attachment_bytes_to_disk(
+    db: &SwappedDb,
+    session_id: &str,
+    name: Option<&str>,
+    bytes: &[u8],
+) -> Option<String> {
+    let root = db
+        .current()
+        .profile_file("attachments")
+        .unwrap_or_else(|| std::env::temp_dir().join("hermes-attachments"));
+    let safe_sid = sanitize_attachment_segment(session_id, "default");
+    let dir = root.join(safe_sid);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let safe_name = sanitize_attachment_segment(name.unwrap_or("attachment.bin"), "attachment.bin");
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dest = dir.join(format!("{short_id}_{safe_name}"));
+    if std::fs::write(&dest, bytes).is_ok() {
+        Some(dest.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn prepare_attachments_for_turn(
+    db: &SwappedDb,
+    session_id: &str,
+    raw: &[hermes_types::Attachment],
+) -> Vec<hermes_types::Attachment> {
+    use base64::Engine as _;
+
+    let mut out = Vec::new();
+    for src in raw {
+        let has_data = !src.data_url.trim().is_empty();
+        let has_text = src
+            .text_content
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let has_path = src
+            .local_path
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_data && !has_text && !has_path {
+            continue;
+        }
+        let mut att = src.clone();
+        if att.is_image() {
+            out.push(att);
+            continue;
+        }
+
+        if let Some(txt) = &att.text_content {
+            att.size = att.size.or(Some(txt.len() as u64));
+            if txt.chars().count() > MAX_INLINE_TEXT_ATTACHMENT_CHARS && att.local_path.is_none() {
+                att.local_path =
+                    write_attachment_bytes_to_disk(db, session_id, att.name.as_deref(), txt.as_bytes());
+            }
+            att.data_url.clear();
+            out.push(att);
+            continue;
+        }
+
+        if let Some((meta, b64)) = att
+            .data_url
+            .trim()
+            .strip_prefix("data:")
+            .and_then(|s| s.split_once(";base64,"))
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+        {
+            let meta_mime = meta.split(';').next().map(str::trim).filter(|s| !s.is_empty());
+            if att.mime.is_none() {
+                att.mime = meta_mime.map(str::to_string);
+            }
+            att.size = att.size.or(Some(bytes.len() as u64));
+
+            if is_text_like_attachment(att.name.as_deref(), att.mime.as_deref())
+                && let Ok(decoded_text) = std::str::from_utf8(&bytes)
+            {
+                if decoded_text.chars().count() > MAX_INLINE_TEXT_ATTACHMENT_CHARS
+                    && att.local_path.is_none()
+                {
+                    att.local_path = write_attachment_bytes_to_disk(
+                        db,
+                        session_id,
+                        att.name.as_deref(),
+                        decoded_text.as_bytes(),
+                    );
+                }
+                att.text_content = Some(decoded_text.to_string());
+                att.data_url.clear();
+            } else {
+                if att.local_path.is_none() {
+                    att.local_path = write_attachment_bytes_to_disk(
+                        db,
+                        session_id,
+                        att.name.as_deref(),
+                        &bytes,
+                    );
+                }
+                if att.local_path.is_some() {
+                    att.data_url.clear();
+                }
+            }
+        }
+        out.push(att);
+    }
+    out
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> String {
+    let name = att
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("datei_{}", idx + 1));
+    let mime = att
+        .mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream");
+
+    if let Some(txt) = &att.text_content {
+        let char_count = txt.chars().count();
+        let body = if char_count > MAX_INLINE_TEXT_ATTACHMENT_CHARS {
+            let prefix: String = txt.chars().take(MAX_INLINE_TEXT_ATTACHMENT_CHARS).collect();
+            let path_hint = att
+                .local_path
+                .as_deref()
+                .map(|p| format!(" — vollständige Datei unter: {p}"))
+                .unwrap_or_default();
+            format!("{prefix}\n... [gekürzt nach {MAX_INLINE_TEXT_ATTACHMENT_CHARS} von {char_count} Zeichen{path_hint}]")
+        } else {
+            txt.clone()
+        };
+        return format!("<attachment name=\"{name}\" mime=\"{mime}\">\n{body}\n</attachment>");
+    }
+
+    let size_part = att
+        .size
+        .map(|s| format!(", {}", format_attachment_size(s)))
+        .unwrap_or_default();
+    if let Some(path) = &att.local_path {
+        format!(
+            "[Angehängte Datei: {name} ({mime}{size_part}) | Lokal gespeichert unter: {path} — nutze Tools wie read_file oder terminal_exec (z. B. Python/pdftotext), um den Inhalt auszulesen.]"
+        )
+    } else if !att.data_url.trim().is_empty() {
+        format!(
+            "[Angehängte Datei: {name} ({mime}{size_part}) | Quelle: {}]",
+            att.data_url.trim()
+        )
+    } else {
+        format!("[Angehängte Datei: {name} ({mime}{size_part})]")
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn push_history_message(api_messages: &mut Vec<Value>, msg: &Message) {
+    push_history_message_with_mode(api_messages, msg, true);
+}
+
+pub(crate) fn push_history_message_with_mode(
+    api_messages: &mut Vec<Value>,
+    msg: &Message,
+    use_native_images: bool,
+) {
+    if msg.role == Role::System {
+        let text = msg.content.as_deref().unwrap_or("").trim();
+        if !text.is_empty() {
+            if text.starts_with(compression::COMPACTION_MARKER)
+                || !api_messages.iter().skip(1).any(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+            {
+                append_system_block(api_messages, text);
+            } else {
+                api_messages.push(json!({ "role": "user", "content": format!("[System-Kontext]\n{text}") }));
+            }
+        }
+        return;
+    }
+    let role_str = match msg.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::System => "system",
+        Role::Tool => "tool",
+    };
+    let text = msg.content.clone().unwrap_or_default();
+    let content_val = if msg.role == Role::User {
+        if let Some(atts) = msg.attachments.as_ref().filter(|a| !a.is_empty()) {
+            let mut combined_text = text;
+            let mut image_atts: Vec<&hermes_types::Attachment> = Vec::new();
+            for (idx, att) in atts.iter().enumerate() {
+                if att.is_image() {
+                    if !att.data_url.trim().is_empty() {
+                        image_atts.push(att);
+                    }
+                } else {
+                    let block = format_non_image_attachment(att, idx);
+                    if combined_text.trim().is_empty() {
+                        combined_text = block;
+                    } else {
+                        combined_text.push_str("\n\n");
+                        combined_text.push_str(&block);
+                    }
+                }
+            }
+
+            if image_atts.is_empty() {
+                Value::String(combined_text)
+            } else if use_native_images {
+                let mut parts: Vec<Value> = Vec::with_capacity(image_atts.len() + 1);
+                let prompt_text = if combined_text.trim().is_empty() {
+                    "Bitte beschreibe und analysiere das angehängte Bild."
+                } else {
+                    combined_text.as_str()
+                };
+                parts.push(json!({ "type": "text", "text": prompt_text }));
+                for att in image_atts {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": att.data_url.trim() }
+                    }));
+                }
+                Value::Array(parts)
+            } else {
+                for (idx, att) in image_atts.iter().enumerate() {
+                    let name = att
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Bild {}", idx + 1));
+                    let note = if att.data_url.starts_with("http://") || att.data_url.starts_with("https://") {
+                        format!("[Angehängtes Bild: {name} | URL: {}]", att.data_url.trim())
+                    } else {
+                        format!("[Angehängtes Bild: {name} (Textmodus aktiv — in Einstellungen > Dateianhänge auf 'auto'/'native' stellen für direkte Bildanalyse)]")
+                    };
+                    if combined_text.trim().is_empty() {
+                        combined_text = note;
+                    } else {
+                        combined_text.push('\n');
+                        combined_text.push_str(&note);
+                    }
+                }
+                Value::String(combined_text)
+            }
+        } else {
+            Value::String(text)
+        }
+    } else {
+        Value::String(text)
+    };
+    let mut m = json!({
+        "role": role_str,
+        "content": content_val
+    });
+    if let Some(tc_id) = &msg.tool_call_id {
+        m["tool_call_id"] = Value::String(tc_id.clone());
+    }
+    if let Some(nm) = &msg.name {
+        m["name"] = Value::String(nm.clone());
+    }
+    if let Some(tcs) = &msg.tool_calls {
+        m["tool_calls"] = Value::Array(
+            tcs.iter()
+                .map(|t| {
+                    let safe_args = sanitize_tool_call_arguments_json(&t.function.arguments);
+                    json!({
+                        "id": t.id,
+                        "type": t.call_type,
+                        "function": {"name": t.function.name, "arguments": safe_args}
+                    })
+                })
+                .collect(),
+        );
+    }
+    api_messages.push(m);
+}
+
+/// Garantiert, dass `function.arguments` beim Senden an OpenAI-kompatible Server (insb. LM Studio Jinja `fromjson`)
+/// immer ein syntaktisch gültiges JSON-Objekt ist — auch wenn ein früherer Turn mitten im String abgeschnitten wurde.
+pub(crate) fn sanitize_tool_call_arguments_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && v.is_object()
+    {
+        return trimmed.to_string();
+    }
+    if let Some(repaired) = hermes_tools::tool_call_parser::repair_json_args(trimmed)
+        && repaired.is_object()
+    {
+        return repaired.to_string();
+    }
+    "{}".to_string()
+}
+
+/// Erkennt `BadRequest`-Fehlermeldungen von lokalen oder gehosteten Inferenz-Servern (LM Studio,
+/// llama.cpp, Ollama, vLLM), die anzeigen, dass das aktive Modell keine Bildeingaben unterstützt.
+pub(crate) fn is_image_unsupported_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    const DIRECT: &[&str] = &[
+        "does not support image",
+        "doesn't support image",
+        "not support image",
+        "unsupported image",
+        "does not support vision",
+        "doesn't support vision",
+        "vision is not supported",
+        "not a multimodal",
+        "not multimodal",
+        "missing mmproj",
+        "no mmproj",
+        "image input is not supported",
+        "images are not supported",
+        "without vision",
+        "vision model required",
+    ];
+    if DIRECT.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let mentions_image = [
+        "contain images",
+        "contains images",
+        "image input",
+        "image_url",
+        "multimodal",
+        "mmproj",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let mentions_rejection = [
+        "not support",
+        "unsupported",
+        "does not",
+        "doesn't",
+        "cannot",
+        "only text",
+        "text-only",
+        "vision",
+        "missing",
+        "failed",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    mentions_image && mentions_rejection
+}
+
+/// Entfernt `image_url`/`image`-Teile aus multimodalen Nachrichten in `api_messages` und
+/// ersetzt sie durch einen klaren Text-Platzhalter, sodass reine Textmodelle die Session
+/// ohne `HTTP 400` fortsetzen können. Liefert die Anzahl übersprungener Bilder.
+pub(crate) fn strip_images_from_api_messages(
+    api_messages: &mut [Value],
+    model_name: &str,
+) -> usize {
+    let mut total_stripped = 0usize;
+    for msg in api_messages.iter_mut() {
+        let Some(parts) = msg.get("content").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut stripped_here = 0usize;
+        let mut text_parts: Vec<String> = Vec::new();
+        for part in parts {
+            let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(ptype, "image_url" | "image") {
+                stripped_here += 1;
+            } else if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    text_parts.push(trimmed.to_string());
+                }
+            }
+        }
+        if stripped_here > 0 {
+            let img_label = if stripped_here == 1 {
+                "Bild-Anhang".to_string()
+            } else {
+                format!("{stripped_here} Bild-Anhänge")
+            };
+            let note = format!(
+                "[{img_label} übersprungen — Modell '{model_name}' unterstützt keine direkte Bildverarbeitung]"
+            );
+            text_parts.push(note);
+            msg["content"] = Value::String(text_parts.join("\n"));
+            total_stripped += stripped_here;
+        }
+    }
+    total_stripped
+}
+
+
+pub(crate) fn resolve_tool_call_id(tc: &Value, step: usize, idx: usize) -> String {
+    tc["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("call_stream_{}_{}", step, idx))
+}
+
+pub(crate) fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "web_search"
+            | "web_extract"
+            | "fs_read"
+            | "fs_list"
+            | "search_files"
+            | "git_status"
+            | "session_search"
+            | "manage_connections"
+            | "read_terminal"
+            | "read_window_below"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_tool_outcome(
+    db: &SwappedDb,
+    session_id: &str,
+    call_id: &str,
+    func_name: &str,
+    input_summary: String,
+    output: String,
+    tool_records: &mut Vec<ToolCallRecord>,
+    api_messages: &mut Vec<Value>,
+) {
+    emit_agent_event(json!({
+        "type": "tool_result",
+        "session_id": session_id,
+        "call_id": call_id,
+        "name": func_name,
+        "output_summary": output.chars().take(300).collect::<String>(),
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    }));
+    tool_records.push(ToolCallRecord {
+        name: func_name.to_string(),
+        input: input_summary,
+        output: output.clone(),
+    });
+    let tool_step = Message {
+        reasoning: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        role: Role::Tool,
+        content: Some(output.clone()),
+        tool_calls: None,
+        tool_call_id: Some(call_id.to_string()),
+        name: Some(func_name.to_string()),
+        attachments: None,
+        timestamp: chrono::Utc::now(),
+    };
+    db.append_message(session_id, &tool_step).ok();
+    api_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": output
+    }));
+}
+
+pub fn clean_generated_session_title(raw: &str) -> Option<String> {
+    let (_, cleaned) = extract_think_blocks(raw);
+    let first_line = cleaned.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let stripped = first_line
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_matches('`')
+        .trim_end_matches(['.', ':'])
+        .trim();
+    let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() < 3 {
+        return None;
+    }
+    if collapsed.chars().count() <= 52 {
+        Some(collapsed)
+    } else {
+        let cut: String = collapsed.chars().take(51).collect();
+        Some(format!("{}…", cut.trim_end()))
+    }
+}
+
+
+/// Extrahiert optionale <think>...</think> Blöcke aus Antwort-Strings.
+/// F-01: Robust gegen fehlerhaftes Modell-Output — panikt nie mehr:
+/// - Mehrere Blöcke werden extrahiert (per Zeilenumbruch verbunden)
+/// - Unschlossener öffnender Tag: Rest wird als Denken gewertet und aus dem sichtbaren Text entfernt
+/// - Ungültige Paare (schließender Tag vor/innerhalb des öffnenden) bleiben harmlos;
+///   verwaiste Tags werden zusätzlich aus dem sichtbaren Text entfernt.
+pub(crate) fn extract_think_blocks(content: &str) -> (Option<String>, String) {
+    const OPEN_TAG: &str = "<think>";
+    const CLOSE_TAG: &str = "</think>";
+
+    let mut think_parts: Vec<&str> = Vec::new();
+    let mut remaining: String = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find(OPEN_TAG) {
+        match rest[start..].find(CLOSE_TAG).map(|rel| start + rel) {
+            Some(end) if end >= start + OPEN_TAG.len() => {
+                remaining.push_str(&rest[..start]);
+                think_parts.push(rest[start + OPEN_TAG.len()..end].trim());
+                rest = &rest[end + CLOSE_TAG.len()..];
+            }
+            _ => {
+                // Unschlossen oder ungültig: Rest als Denken werten (F-01)
+                remaining.push_str(&rest[..start]);
+                think_parts.push(rest[start + OPEN_TAG.len()..].trim());
+                rest = "";
+                break;
+            }
+        }
+    }
+    if think_parts.is_empty() {
+        return (None, content.to_string());
+    }
+    let mut cleaned = remaining;
+    cleaned.push_str(rest);
+    // Verwaiste/ungültige Tags aus dem sichtbaren Text entfernen
+    let cleaned = cleaned.replace(OPEN_TAG, "").replace(CLOSE_TAG, "");
+    let think: String = think_parts
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if think.is_empty() {
+        return (None, cleaned.trim().to_string());
+    }
+    (Some(think), cleaned.trim().to_string())
+}
+
+/// F-03: Wandelt einen geparsten Text-Format-Tool-Call in die OpenAI-JSON-Form um,
+/// die der Turn-Loop für strukturierte Calls verwendet (id + function.name/arguments).
+pub(crate) fn text_call_to_json(tc: &hermes_tools::tool_call_parser::ToolCall) -> Value {
+    json!({
+        "id": tc.id,
+        "type": "function",
+        "function": {"name": tc.function.name, "arguments": tc.function.arguments}
+    })
+}
+

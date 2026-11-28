@@ -1,0 +1,1882 @@
+//! WP-6.4: System-/Lifecycle-Kommandos (Parität zu upstream `hermes`).
+//!
+//! 12 Kommandos: security, approvals, dump, debug, update, uninstall, acp, profile,
+//! completion, dashboard, serve, webapp.
+//!
+//! Upstream-Referenzen (C:\AI\Hermes\hermes_cli): subcommands/security.py +
+//! security_audit.py + security_advisories.py; subcommands/approvals.py +
+//! approvals_suggest.py; dump.py; debug.py + diagnostics_upload.py; update_cmd*.py;
+//! uninstall.py; agent/acp_client.py (subcommands/acp.py); profile_cmd.py;
+//! completion.py; main_dashboard.py + gateway_runtime_cli.py + web_server_lifecycle.py;
+//! webapp.py.
+//!
+//! Regeln: Jedes Subkommando wrappt einen echten Fork-Backend oder ist ein ehrlicher
+//! "nicht verfügbar"-Seam mit dokumentiertem Grund (G1: nie Fake-Success).
+//! Upstream-Subaktions-Namen/-Flags bleiben erhalten, Hilfe-Strings sind Deutsch.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Result};
+use clap::Subcommand;
+use colored::*;
+use hermes_state::StateDb;
+use regex::Regex;
+use serde_json::{Value, json};
+
+// ─────────────────────────────── gemeinsame Helfer ───────────────────────────────
+
+/// Hermes-Home (Auth-/State-Basis): RUSTY_HERMES_HOME > %LOCALAPPDATA%\rusty-hermes > ~/.hermes.
+fn hermes_home() -> PathBuf {
+    if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("rusty-hermes");
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|p| PathBuf::from(p).join(".hermes"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Basis-State-Root (profil-unabhängig) für Sticky-/Uninstall-Pfade.
+fn base_state_root() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("rusty-hermes");
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|p| PathBuf::from(p).join(".hermes"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Sticky-Profil-Datei (`profile use`): RUSTY_HERMES_HOME/active_profile, sonst Basis-State-Root.
+pub fn sticky_profile_path() -> PathBuf {
+    if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v).join("active_profile");
+    }
+    base_state_root().join("active_profile")
+}
+
+/// Liest den Sticky-Profil-Namen (leer, wenn nicht gesetzt/ungültig).
+pub fn read_sticky_profile() -> String {
+    std::fs::read_to_string(sticky_profile_path())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Öffnet einen Browser (Windows: cmd /C start; POSIX: xdg-open). Best-effort.
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// HTTP-GET auf /api/status des Gateways (kurzes Timeout) — true, wenn erreichbar.
+async fn gateway_reachable(base_url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(format!("{base_url}/api/status"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// Gateway-URL auflösen: RUSTY_HERMES_GATEWAY_URL > Config gateway.port > 8808.
+fn resolve_gateway_url(db: &StateDb) -> String {
+    if let Ok(v) = std::env::var("RUSTY_HERMES_GATEWAY_URL")
+        && !v.trim().is_empty()
+    {
+        return v;
+    }
+    let port = db
+        .get_config("gateway.port")
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(8808);
+    format!("http://127.0.0.1:{port}")
+}
+
+// ─────────────────────────────── security ────────────────────────────────
+
+#[derive(Subcommand)]
+pub enum SecurityAction {
+    /// One-shot Supply-Chain-Audit (OSV.dev) für Plugins & MCP-Pins
+    Audit {
+        /// Exit non-zero when any finding meets this severity (low|moderate|high|critical)
+        #[arg(long, default_value = "critical")]
+        fail_on: String,
+        /// Skip scanning the Hermes Python venv (im Rust-Port ohne Venv ohnehin leer)
+        #[arg(long)]
+        skip_venv: bool,
+        /// Skip scanning plugin requirements files
+        #[arg(long)]
+        skip_plugins: bool,
+        /// Skip scanning pinned MCP servers in mcp.json
+        #[arg(long)]
+        skip_mcp: bool,
+        /// Maschinell lesbares JSON-Ergebnis
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Bekannte Security-Advisories anzeigen (Katalog + Installations-Check)
+    Advisories,
+}
+
+/// OSV.dev Endpunkte (Upstream: security_audit.py).
+const OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
+const OSV_VULN_URL: &str = "https://api.osv.dev/v1/vulns/{vid}";
+
+/// Severity-Reihenfolge für --fail-on (UNKNOWN liegt unter LOW und blockiert nie).
+fn severity_order(sev: &str) -> u8 {
+    match sev.to_ascii_uppercase().as_str() {
+        "LOW" => 1,
+        "MODERATE" | "MEDIUM" => 2,
+        "HIGH" => 3,
+        "CRITICAL" => 4,
+        _ => 0,
+    }
+}
+
+#[derive(Clone)]
+struct Component {
+    name: String,
+    version: String,
+    ecosystem: String, // "PyPI" | "npm" — exakt wie OSV erwartet
+    source: String,    // z. B. "plugin:foo", "mcp:bar"
+}
+
+/// `name==version`-Pins aus requirements.txt (Upstream-_REQ_LINE-Parität).
+fn parse_requirements_pins(text: &str) -> Vec<(String, String)> {
+    let re = Regex::new(
+        r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*==\s*(?P<version>[A-Za-z0-9._+!-]+)\s*(?:;.*)?$",
+    )
+    .expect("gültiges Pin-Pattern");
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
+                return None;
+            }
+            re.captures(line)
+                .map(|c| (c["name"].to_string(), c["version"].to_string()))
+        })
+        .collect()
+}
+
+/// Pins aus pyproject.toml Dependencies-Listen (leichtgewichtiger Scan ohne TOML-Crate).
+fn parse_pyproject_pins(text: &str) -> Vec<(String, String)> {
+    let mut pins = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !(t.starts_with('"') || t.starts_with('\'')) {
+            continue;
+        }
+        let inner = t.trim_matches(|c| c == '"' || c == '\'').to_string();
+        for part in inner.split(',') {
+            if let Some((n, v)) = parse_requirements_pins(part).into_iter().next() {
+                pins.push((n, v));
+            }
+        }
+    }
+    pins
+}
+
+/// Python-Dependencies von Plugins unter <home>/plugins (Upstream-_discover_plugins).
+fn discover_plugin_components(home: &Path) -> Vec<Component> {
+    let plugins_dir = home.join("plugins");
+    if !plugins_dir.is_dir() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir()
+            || dir.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false)
+        {
+            continue;
+        }
+        let pname = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for (filename, parse) in [
+            ("requirements.txt", Box::new(parse_requirements_pins) as Box<dyn Fn(&str) -> Vec<(String, String)>>),
+            ("requirements-dev.txt", Box::new(parse_requirements_pins)),
+            ("pyproject.toml", Box::new(parse_pyproject_pins)),
+        ] {
+            let path = dir.join(filename);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for (n, v) in parse(&text) {
+                    out.push(Component {
+                        name: n,
+                        version: v,
+                        ecosystem: "PyPI".to_string(),
+                        source: format!("plugin:{pname}"),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pinned MCP-Server aus mcp.json (npx/uvx mit exakter Version; Upstream-_discover_mcp).
+fn discover_mcp_components() -> Vec<Component> {
+    let mut candidates = vec![hermes_home().join("mcp.json"), base_state_root().join("mcp.json")];
+    if let Ok(p) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        candidates.push(PathBuf::from(p).join(".hermes").join("mcp.json"));
+    }
+
+    let npx_re = Regex::new(
+        r"^(@[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)@([A-Za-z0-9._+-]+)$",
+    )
+    .expect("gültiges npx-Pattern");
+    let uvx_re = Regex::new(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9._+!-]+)$").expect("gültiges uvx-Pattern");
+
+    let mut out = Vec::new();
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(cfg) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(servers) = cfg.get("servers").and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, entry) in servers {
+            if !entry.is_object() {
+                continue;
+            }
+            let cmd = entry.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let args: Vec<String> = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let launcher_lower = cmd.to_ascii_lowercase();
+            let launcher = launcher_lower.rsplit(['/', '\\']).next().unwrap_or("");
+            let Some(ref_token) = args.iter().find(|t| !t.starts_with('-')) else {
+                continue;
+            };
+            if launcher.ends_with("npx") && let Some(c) = npx_re.captures(ref_token) {
+                out.push(Component {
+                    name: c[1].to_string(),
+                    version: c[2].to_string(),
+                    ecosystem: "npm".to_string(),
+                    source: format!("mcp:{name}"),
+                });
+            } else if launcher.ends_with("uvx") && let Some(c) = uvx_re.captures(ref_token) {
+                out.push(Component {
+                    name: c[1].to_string(),
+                    version: c[2].to_string(),
+                    ecosystem: "PyPI".to_string(),
+                    source: format!("mcp:{name}"),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// OSV-Batch-Query + Detail-Fetch (Upstream-_osv_query_batch/_osv_fetch_details).
+async fn osv_findings(components: &[Component]) -> Result<Vec<(Component, Value)>> {
+    if components.is_empty() {
+        return Ok(vec![]);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+
+    // Batch in Chunks à 1000 (OSV-Hard-Cap).
+    let mut findings: Vec<(Component, Value)> = vec![];
+    for chunk in components.chunks(1000) {
+        let queries: Vec<Value> = chunk
+            .iter()
+            .map(|c| json!({ "package": { "name": c.name, "ecosystem": c.ecosystem }, "version": c.version }))
+            .collect();
+        let resp: Value = client
+            .post(OSV_BATCH_URL)
+            .json(&json!({ "queries": queries }))
+            .send()
+            .await
+            .map_err(|e| anyhow!("OSV-Batch-Query fehlgeschlagen: {e}"))?
+            .json()
+            .await
+            .map_err(|e| anyhow!("OSV-Antwort nicht lesbar: {e}"))?;
+
+        let Some(results) = resp.get("results").and_then(Value::as_array) else {
+            continue;
+        };
+        for (comp, result) in chunk.iter().zip(results.iter()) {
+            let Some(vulns) = result.get("vulns").and_then(Value::as_array) else {
+                continue;
+            };
+            for v in vulns {
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
+                    findings.push((comp.clone(), json!({ "osv_id": id })));
+                }
+            }
+        }
+    }
+
+    // Details (Severity/Summary/Fixed) pro eindeutiger Vuln-ID.
+    let mut unique_ids: Vec<String> = findings
+        .iter()
+        .filter_map(|(_, v)| v["osv_id"].as_str().map(String::from))
+        .collect();
+    unique_ids.sort();
+    unique_ids.dedup();
+
+    for vid in &unique_ids {
+        let Ok(sent) = client.get(OSV_VULN_URL.replace("{vid}", vid)).send().await else {
+            continue;
+        };
+        let Ok(record) = sent.json::<Value>().await else {
+            continue;
+        };
+        // GHSA-Bucket zuerst, dann ecosystem_specific (Upstream-_osv_severity_from_record).
+        let mut candidates: Vec<&str> = vec![];
+        if let Some(s) = record
+            .get("database_specific")
+            .and_then(|d| d.get("severity"))
+            .and_then(Value::as_str)
+        {
+            candidates.push(s);
+        }
+        if let Some(affected) = record.get("affected").and_then(Value::as_array) {
+            for e in affected {
+                if let Some(s) = e
+                    .get("ecosystem_specific")
+                    .and_then(|s2| s2.get("severity"))
+                    .and_then(Value::as_str)
+                {
+                    candidates.push(s);
+                }
+            }
+        }
+        let mut severity = "UNKNOWN".to_string();
+        for c in candidates {
+            let t = c.trim().to_ascii_uppercase();
+            if matches!(t.as_str(), "LOW" | "MODERATE" | "MEDIUM" | "HIGH" | "CRITICAL") {
+                severity = t;
+                break;
+            }
+        }
+        let mut fixed: Vec<String> = vec![];
+        if let Some(affected) = record.get("affected").and_then(Value::as_array) {
+            for entry in affected {
+                if let Some(ranges) = entry.get("ranges").and_then(Value::as_array) {
+                    for rng in ranges {
+                        if let Some(events) = rng.get("events").and_then(Value::as_array) {
+                            for ev in events {
+                                if let Some(f) = ev.get("fixed").and_then(Value::as_str)
+                                    && !fixed.contains(&f.to_string())
+                                {
+                                    fixed.push(f.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (_, v) in findings.iter_mut() {
+            if v["osv_id"].as_str() == Some(vid.as_str()) {
+                *v = json!({
+                    "osv_id": vid,
+                    "severity": severity,
+                    "summary": record.get("summary").and_then(Value::as_str).unwrap_or("").trim(),
+                    "fixed_versions": fixed,
+                });
+            }
+        }
+    }
+
+    Ok(findings)
+}
+
+pub async fn cmd_security(db: &StateDb, action: SecurityAction) -> Result<i32> {
+    match action {
+        SecurityAction::Audit { fail_on, skip_venv, skip_plugins, skip_mcp, json_flag } => {
+            if !["low", "moderate", "high", "critical"].contains(&fail_on.to_ascii_lowercase().as_str()) {
+                eprintln!(
+                    "Unbekannter --fail-on-Wert: {} (Wahl: low, moderate, high, critical)",
+                    fail_on.to_lowercase()
+                );
+                return Ok(2);
+            }
+            let threshold = severity_order(&fail_on);
+
+            let home = hermes_home();
+            let mut components: Vec<Component> = vec![];
+            if !skip_plugins {
+                components.extend(discover_plugin_components(&home));
+            }
+            if !skip_mcp {
+                components.extend(discover_mcp_components());
+            }
+
+            // Venv-Scan: ehrlicher Hinweis — der Rust-Port hat kein Python-Venv.
+            if !skip_venv && !json_flag {
+                println!("{} venv: nicht zutreffend (Rust-Port ohne Python-Venv)", "ℹ".yellow());
+            }
+
+            let total = components.len();
+            if total == 0 {
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "total_components_scanned": 0, "finding_count": 0, "findings": [] }))?
+                    );
+                } else {
+                    println!("Keine Komponenten entdeckt (alles übersprungen oder leere Umgebung).");
+                }
+                return Ok(0);
+            }
+
+            let findings = match osv_findings(&components).await {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Audit fehlgeschlagen: {e}");
+                    return Ok(2);
+                }
+            };
+
+            if json_flag {
+                let payload = json!({
+                    "total_components_scanned": total,
+                    "finding_count": findings.len(),
+                    "findings": findings.iter().map(|(c, v)| json!({
+                        "package": c.name, "version": c.version, "ecosystem": c.ecosystem,
+                        "source": c.source, "vuln_id": v["osv_id"], "severity": v["severity"],
+                        "summary": v["summary"], "fixed_versions": v["fixed_versions"],
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if findings.is_empty() {
+                println!("Keine bekannten Schwachstellen in {} Komponent(en) gefunden.", total);
+            } else {
+                println!(
+                    "{} bekannte(n) Schwachstelle(n) in {} Komponent(en):",
+                    findings.len(),
+                    total
+                );
+                let mut last_source = String::new();
+                for (c, v) in &findings {
+                    if c.source != last_source {
+                        println!("[{}]", c.source);
+                        last_source = c.source.clone();
+                    }
+                    println!(
+                        "  {:<8} {}=={}  {}",
+                        v["severity"].as_str().unwrap_or("UNKNOWN"),
+                        c.name,
+                        c.version,
+                        v["osv_id"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+
+            let failing = findings.iter().any(|(_, v)| {
+                severity_order(v["severity"].as_str().unwrap_or("UNKNOWN")) >= threshold
+            });
+            Ok(if failing { 1 } else { 0 })
+        }
+        SecurityAction::Advisories => cmd_security_advisories(db).await,
+    }
+}
+
+/// Advisory-Katalog — hartkodiert aus Upstream `hermes_cli/security_advisories.py`
+/// (Attribution: Hermes Agent upstream; IDs sind stabil und werden nie wiederverwendet).
+struct Advisory {
+    id: &'static str,
+    title: &'static str,
+    summary: &'static str,
+    url: &'static str,
+    /// (Paketname, kompromittierte Versionen — leere Menge = jede Version)
+    compromised: (&'static str, &'static [&'static str]),
+    remediation: &'static [&'static str],
+    published: &'static str,
+    severity: &'static str,
+}
+
+const ADVISORIES: &[Advisory] = &[Advisory {
+    id: "shai-hulud-2026-05",
+    title: "Mini Shai-Hulud worm — mistralai 2.4.6 compromised on PyPI",
+    summary: "PyPI quarantined the mistralai package on 2026-05-12 after a malicious 2.4.6 \
+              release. The worm steals credentials from environment variables and credential \
+              files (~/.npmrc, ~/.pypirc, ~/.aws/credentials, GitHub PATs, cloud SDK tokens) \
+              and exfils them to a hardcoded webhook. If you ran any Python process that \
+              imported mistralai 2.4.6 — including hermes when configured with provider=mistral \
+              for TTS or STT — assume those credentials are exposed.",
+    url: "https://socket.dev/blog/mini-shai-hulud-worm-pypi",
+    compromised: ("mistralai", &["2.4.6"]),
+    remediation: &[
+        "Run: pip uninstall -y mistralai  (or: uv pip uninstall mistralai)",
+        "Rotate API keys in {hermes_home}/.env (OpenRouter, Anthropic, OpenAI, Nous, GitHub, AWS, Google, Mistral, etc.).",
+        "Audit ~/.npmrc, ~/.pypirc, ~/.aws/credentials, ~/.config/gh/hosts.yml and other credential files.",
+        "Check GitHub for unexpected new SSH keys, deploy keys, or webhook additions.",
+    ],
+    published: "2026-05-12",
+    severity: "critical",
+}];
+
+/// Installed-Version eines Pakets via Python-Interpreter (best-effort; None = nicht gefunden).
+fn probe_python_package(pkg: &str) -> Option<String> {
+    for exe in ["python", "python3"] {
+        let Ok(out) = std::process::Command::new(exe)
+            .args([
+                "-c",
+                &format!("import importlib.metadata as m; print(m.version('{pkg}'))"),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !v.is_empty() && !v.to_ascii_lowercase().contains("not found") {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+async fn cmd_security_advisories(_db: &StateDb) -> Result<i32> {
+    let home = hermes_home();
+    println!("{}", "Security-Advisories (Katalog aus Upstream security_advisories.py):".bold());
+    let mut active_hits = 0usize;
+    for a in ADVISORIES {
+        let installed = probe_python_package(a.compromised.0);
+        let compromised = matches!(
+            &installed,
+            Some(v) if a.compromised.1.is_empty() || a.compromised.1.contains(&v.as_str())
+        );
+        println!("\n=== {} ===", a.title);
+        println!("ID:        {}    Severity: {}    Published: {}", a.id, a.severity, a.published);
+        match (&installed, compromised) {
+            (Some(v), true) => {
+                active_hits += 1;
+                println!("{} {}=={}", "⚠ AKTIV".red().bold(), a.compromised.0, v);
+            }
+            (Some(v), false) => println!(
+                "Status:    {} installiert (Version {v} — nicht kompromittiert)",
+                a.compromised.0
+            ),
+            (None, _) => println!(
+                "Status:    {} nicht in erreichbarer Python-Umgebung gefunden",
+                a.compromised.0
+            ),
+        }
+        println!("Reference: {}", a.url);
+        println!();
+        println!("{}", a.summary);
+        println!();
+        println!("{}", "Remediation:".bold());
+        for (i, step) in a.remediation.iter().enumerate() {
+            println!("  {}. {}", i + 1, step.replace("{hermes_home}", &home.to_string_lossy()));
+        }
+    }
+    if active_hits == 0 {
+        println!("\nKeine aktiven Advisory-Treffer.");
+        Ok(0)
+    } else {
+        println!("\n{} aktive(n) Advisory-Treffer — Remediation ausführen!", active_hits);
+        Ok(1)
+    }
+}
+
+// ─────────────────────────────── approvals ────────────────────────────────
+
+#[derive(Subcommand)]
+pub enum ApprovalsAction {
+    /// command_allowlist-Einträge aus der Approval-History vorschlagen
+    Suggest {
+        /// Merge the numbered proposals (from a prior run) into command_allowlist
+        #[arg(long, value_name = "N[,M...]")]
+        apply_indices: Option<String>,
+        /// How far back to scan session history (default 90; 0 = all)
+        #[arg(long, default_value_t = 90)]
+        days: i64,
+        /// Minimum approval count for a pattern to be proposed (default 2)
+        #[arg(long, default_value_t = 2)]
+        min_count: u32,
+        /// Maximum number of proposals to show (default 20)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Path to an alternate session database
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Maschinell lesbares JSON-Ergebnis
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Dry-run the approval verdict for a command (never executes it)
+    Test {
+        /// Terminal backend type to evaluate against (default: local; isolated backends skip guards)
+        #[arg(long, default_value = "local")]
+        env_type: String,
+        /// The command to evaluate (prefix with -- to protect its flags)
+        #[arg(last = true)]
+        command_words: Vec<String>,
+    },
+}
+
+/// Hardline-Patterns (Upstream-HARDLINE_PATTERNS-Subset, Port mit Attribution):
+/// nie umgehbar — auch nicht durch Allowlist.
+fn hardline_patterns() -> &'static [regex::Regex] {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"(?i)\brm\s+(-[a-zA-Z]+\s+)*/(\s|$)",          // recursive delete of root filesystem
+            r"(?i)\brm\s+(-[a-zA-Z]+\s+)*(~|\$HOME)(\s|$)",  // recursive delete of home directory
+            r"(?i)\bmkfs([.][a-zA-Z0-9]+)?\b",               // format filesystem (mkfs)
+            r"(?i)\bdd\s+if=",                                // dd to raw block device
+            r":\(\)\{",                                       // fork bomb
+            r"(?i)\bkill\s+(-[^\s]+\s+)*-1\b",                // kill all processes
+            r"(?i)\b(shutdown|reboot|halt|poweroff)\b",       // system shutdown/reboot
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("gültiges Hardline-Pattern"))
+        .collect()
+    })
+}
+
+/// true, wenn der Befehl ein Hardline-Pattern enthält (Upstream-detect_hardline_command-Parität).
+fn is_hardline_command(cmd: &str) -> bool {
+    hardline_patterns().iter().any(|re| re.is_match(cmd))
+}
+
+/// Root-Binaries, die nie einen Allowlist-Vorschlag verankern dürfen (Upstream-_UNSAFE_ROOT_BINARIES).
+const UNSAFE_ROOT_BINARIES: &[&str] = &[
+    "rm", "rmdir", "unlink", "shred", "dd", "fdisk", "parted", "wipefs",
+    "sudo", "doas", "su", "chmod", "chown", "chgrp",
+    "kill", "killall", "pkill",
+    "halt", "shutdown", "reboot", "poweroff", "init",
+    "del", "format", "truncate", "mkswap",
+];
+
+/// true, wenn der Befehl Shell-Operatoren enthält (kein sicherer Präfix ableitbar).
+fn has_shell_operator(cmd: &str) -> bool {
+    cmd.contains(['|', '&', ';', '>', '<', '`']) || cmd.contains("$(") || cmd.contains('{')
+}
+
+/// Leitet einen schmalen Allowlist-Präfix ab (Upstream-derive_glob-Parität; der Fork nutzt
+/// Prefix-Matching in GuardrailConfig::is_allowlisted, daher Präfix statt Glob).
+fn derive_prefix(normalized: &str) -> Option<String> {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if has_shell_operator(normalized) || tokens.is_empty() {
+        return None;
+    }
+    let first = tokens[0].to_ascii_lowercase();
+    if UNSAFE_ROOT_BINARIES.contains(&first.as_str()) || first.starts_with("mkfs") {
+        return None;
+    }
+    match tokens.len() {
+        1 => Some(tokens[0].to_string()),
+        _ => {
+            let second = tokens[1];
+            if second.starts_with('-') || second.contains(['*', '?', '$', '[']) {
+                Some(tokens[0].to_string())
+            } else {
+                Some(format!("{} {}", tokens[0], tokens[1]))
+            }
+        }
+    }
+}
+
+/// Liest die Terminal-Befehle aus der Session-DB (Assistant-Messages mit tool_calls).
+fn mine_terminal_commands(db: &StateDb, since_ts: f64) -> Vec<String> {
+    let mut commands = Vec::new();
+    for session in db.list_sessions().unwrap_or_default() {
+        let Ok(messages) = db.get_messages(&session.id) else {
+            continue;
+        };
+        for msg in &messages {
+            if msg.role != hermes_types::Role::Assistant || (msg.timestamp.timestamp() as f64) < since_ts {
+                continue;
+            }
+            let Some(calls) = &msg.tool_calls else {
+                continue;
+            };
+            for call in calls {
+                if !matches!(call.function.name.as_str(), "terminal" | "terminal_exec") {
+                    continue;
+                }
+                if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments)
+                    && let Some(cmd) = args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str)
+                    && !cmd.trim().is_empty()
+                {
+                    commands.push(cmd.to_string());
+                }
+            }
+        }
+    }
+    commands
+}
+
+/// Liest die aktuelle command_allowlist (Kommaseparat, Config permissions.command_allowlist).
+fn load_allowlist(db: &StateDb) -> Vec<String> {
+    db.get_config("permissions.command_allowlist")
+        .ok()
+        .flatten()
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+pub fn cmd_approvals(db: &StateDb, action: ApprovalsAction) -> Result<i32> {
+    match action {
+        ApprovalsAction::Suggest { apply_indices, days, min_count, limit, db: alt_path, json_flag } => {
+            let since_ts = if days <= 0 {
+                0.0
+            } else {
+                (chrono::Utc::now().timestamp() - days * 86400) as f64
+            };
+
+            // DB auflösen: --db explizit (eigene Handle), sonst die aktive Profil-DB.
+            let alt_db = match &alt_path {
+                Some(p) => Some(StateDb::open(p)?),
+                None => None,
+            };
+            let scan_ref: &StateDb = alt_db.as_ref().unwrap_or(db);
+
+            let existing = load_allowlist(db);
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for cmd in mine_terminal_commands(scan_ref, since_ts) {
+                // Nur destruktive Befehle (implizite Approval nötig) — Hardlines nie vorschlagen.
+                if !hermes_tools::guardrails::is_destructive_command(&cmd) || is_hardline_command(&cmd) {
+                    continue;
+                }
+                let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                let Some(prefix) = derive_prefix(&normalized) else {
+                    continue; // unsafe Root-Binary oder Shell-Operatoren → kein sicherer Präfix
+                };
+                if existing.iter().any(|e| e.eq_ignore_ascii_case(&prefix)) {
+                    continue;
+                }
+                *counts.entry(prefix).or_insert(0) += 1;
+            }
+
+            let mut proposals: Vec<(String, usize)> = counts
+                .into_iter()
+                .filter(|(_, c)| *c >= min_count.max(1) as usize)
+                .collect();
+            proposals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            proposals.truncate(limit.max(1));
+
+            if let Some(spec) = apply_indices {
+                // --apply N[,M...]: ausgewählte Vorschläge in die Allowlist mergen.
+                let mut indices: Vec<usize> = vec![];
+                for part in spec.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let n: usize = part
+                        .parse()
+                        .map_err(|_| anyhow!("Ungültige Auswahl '{part}' — erwartet z. B. 1,3"))?;
+                    if !(1..=proposals.len()).contains(&n) {
+                        bail!("Auswahl {n} außerhalb des Bereichs (1..{})", proposals.len());
+                    }
+                    let idx = n - 1;
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                    }
+                }
+                if indices.is_empty() {
+                    bail!("Keine gültigen Auswahlwerte in --apply");
+                }
+                let mut merged = load_allowlist(db);
+                for idx in &indices {
+                    let pattern = proposals[*idx].0.clone();
+                    if !merged.iter().any(|e| e.eq_ignore_ascii_case(&pattern)) {
+                        merged.push(pattern);
+                    }
+                }
+                db.set_config("permissions.command_allowlist", &merged.join(","))?;
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "applied": indices.iter().map(|i| proposals[*i].0.clone()).collect::<Vec<_>>(),
+                            "allowlist_size": merged.len()
+                        }))?
+                    );
+                } else {
+                    println!("{}", "Zu command_allowlist hinzugefügt:".bold());
+                    for idx in &indices {
+                        println!("  + {}", proposals[*idx].0);
+                    }
+                    println!(
+                        "\ncommand_allowlist hat jetzt {} Einträge (permissions.command_allowlist).",
+                        merged.len()
+                    );
+                }
+                return Ok(0);
+            }
+
+            let window = if days <= 0 { "gesamte History" } else { &format!("letzte {days} Tage") };
+            if proposals.is_empty() {
+                println!(
+                    "Keine Allowlist-Kandidaten in der Approval-History ({window}).\nEntweder wurde nichts Destruktives oft genug freigegeben (siehe --min-count/--days), oder die Klassen sind sicherheitshalber ausgeschlossen."
+                );
+                if json_flag {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "proposals": [] }))?);
+                }
+                return Ok(0);
+            }
+
+            if json_flag {
+                let payload = json!({
+                    "days": days,
+                    "proposals": proposals.iter().enumerate()
+                        .map(|(i, (p, c))| json!({ "n": i + 1, "pattern": p, "count": c }))
+                        .collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "{}\n",
+                    format!("Vorgeschlagene command_allowlist-Zusätze (aus Approval-History, {window}):").bold()
+                );
+                for (i, (pattern, count)) in proposals.iter().enumerate() {
+                    println!("  {}. {}    — {count}x freigegeben", i + 1, pattern.bold());
+                }
+                println!(
+                    "\nEs wurde nichts geändert. Ausgewählte Einträge anwenden mit:\n  hermes approvals suggest --apply 1,3\nEinträge werden in permissions.command_allowlist gemergt."
+                );
+            }
+            Ok(0)
+        }
+        ApprovalsAction::Test { env_type, command_words } => {
+            let cmd = command_words.join(" ");
+            if cmd.trim().is_empty() {
+                eprintln!("Kein Befehl angegeben (Tipp: hermes approvals test -- <Befehl>)");
+                return Ok(2);
+            }
+
+            // Isolierte Backends (docker/…) überspringen die Guards (Upstream-Parität).
+            if !env_type.eq_ignore_ascii_case("local") {
+                println!(
+                    "Verdict: ALLOW — Backend '{env_type}' ist isoliert, Approval-Guards werden übersprungen."
+                );
+                return Ok(0);
+            }
+
+            let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            if is_hardline_command(&normalized) {
+                println!("Verdict: DENY (hardline) — nie umgehbar, auch nicht durch Allowlist.");
+                println!("  Befehl: {}", normalized);
+                return Ok(3);
+            }
+
+            let guardrails = hermes_tools::guardrails::GuardrailConfig::from_configs(&db.get_all_configs()?);
+            if hermes_tools::guardrails::is_destructive_command(&normalized) {
+                if guardrails.is_allowlisted(&normalized) {
+                    println!("Verdict: ALLOW — destruktives Pattern, aber in command_allowlist.");
+                    println!("  Befehl: {}", normalized);
+                    return Ok(0);
+                }
+                println!(
+                    "Verdict: ASK — destruktives Pattern erkannt, Freigabe erforderlich (nicht allowlisted)."
+                );
+                println!("  Befehl: {}", normalized);
+                return Ok(2);
+            }
+
+            println!("Verdict: ALLOW — kein destruktives Pattern.");
+            println!("  Befehl: {}", normalized);
+            Ok(0)
+        }
+    }
+}
+
+// ─────────────────────────────── dump ────────────────────────────────
+
+/// API-Key-Env-Variablen in Anzeige-Reihenfolge (Upstream-_API_KEYS).
+const API_KEY_ENVS: &[(&str, &str)] = &[
+    ("OPENROUTER_API_KEY", "openrouter"), ("OPENAI_API_KEY", "openai"),
+    ("ANTHROPIC_API_KEY", "anthropic"), ("ANTHROPIC_TOKEN", "anthropic_token"),
+    ("NOUS_API_KEY", "nous"), ("GOOGLE_API_KEY", "google/gemini"), ("GEMINI_API_KEY", "gemini"),
+    ("GLM_API_KEY", "glm/zai"), ("ZAI_API_KEY", "zai"), ("KIMI_API_KEY", "kimi"),
+    ("MINIMAX_API_KEY", "minimax"), ("DEEPSEEK_API_KEY", "deepseek"),
+    ("DASHSCOPE_API_KEY", "dashscope"), ("HF_TOKEN", "huggingface"), ("NVIDIA_API_KEY", "nvidia"),
+    ("AI_GATEWAY_API_KEY", "ai_gateway"), ("OPENCODE_ZEN_API_KEY", "opencode_zen"),
+    ("OPENCODE_GO_API_KEY", "opencode_go"), ("COMMANDCODE_API_KEY", "commandcode"),
+    ("KILOCODE_API_KEY", "kilocode"), ("FIRECRAWL_API_KEY", "firecrawl"), ("TAVILY_API_KEY", "tavily"),
+    ("PERPLEXITY_API_KEY", "perplexity"), ("KEENABLE_API_KEY", "keenable"),
+    ("BROWSERBASE_API_KEY", "browserbase"), ("FAL_KEY", "fal"),
+    ("ELEVENLABS_API_KEY", "elevenlabs"), ("GITHUB_TOKEN", "github"),
+];
+
+/// Maskiert einen Key (erste + letzte 4 Zeichen; Upstream-_redact-Parität).
+fn mask_secret(value: &str) -> String {
+    let cs: Vec<char> = value.chars().collect();
+    if cs.len() <= 8 {
+        return "***".to_string();
+    }
+    let head: String = cs.iter().take(4).collect();
+    let tail: String = cs.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{head}…{tail}")
+}
+
+/// Baut den Setup-Dump (Upstream-run_dump-Parität, Fork-Kontext). Liefert die Zeilen.
+pub async fn build_dump_lines(db: &StateDb, show_keys: bool) -> Vec<String> {
+    let profile = std::env::var("RUSTY_HERMES_PROFILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+        .unwrap_or_else(|| "default".into());
+
+    let (db_path, state_root) = if profile == "default" {
+        (StateDb::default_db_path(), base_state_root())
+    } else {
+        (
+            StateDb::profile_db_path(&profile),
+            StateDb::profiles_root().join(StateDb::sanitize_profile_name(&profile)),
+        )
+    };
+
+    let endpoint = db
+        .get_config("custom.endpoint.url")
+        .ok()
+        .flatten()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_string());
+
+    let sessions = db.session_count().unwrap_or(0);
+    let mcp_servers = hermes_gateway::McpManager::list_all().len();
+
+    // Skills zählen (gleiche Kandidaten wie `hermes skills list`).
+    let mut skill_dirs: Vec<PathBuf> = vec![PathBuf::from("skills")];
+    if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
+        skill_dirs.push(PathBuf::from(v));
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        skill_dirs.push(PathBuf::from(local_app).join("rusty-hermes").join("skills"));
+    } else if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        skill_dirs.push(PathBuf::from(home).join(".hermes").join("skills"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut skills = 0usize;
+    for dir in &skill_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for (name, _path, _desc) in hermes_gateway::walkdir_skills(dir) {
+            if seen.insert(name) {
+                skills += 1;
+            }
+        }
+    }
+
+    let gateway_url = resolve_gateway_url(db);
+    let gateway_status = if gateway_reachable(&gateway_url).await {
+        "running".to_string()
+    } else {
+        format!("stopped ({gateway_url} nicht erreichbar)")
+    };
+
+    let mut lines = vec![
+        "--- hermes dump ---".to_string(),
+        format!("version:          rusty-hermes {} (Rust-Port)", env!("CARGO_PKG_VERSION")),
+        format!("os:               {} {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!("profile:          {profile}"),
+        format!("state_root:       {}", state_root.display()),
+        format!("db:               {}", db_path.display()),
+        format!("endpoint:         {endpoint}"),
+        String::new(),
+        "api_keys:".to_string(),
+    ];
+
+    for (env_var, label) in API_KEY_ENVS {
+        let val = std::env::var(env_var).unwrap_or_default();
+        let display = if show_keys && !val.is_empty() {
+            mask_secret(&val)
+        } else if val.is_empty() {
+            "not set".to_string()
+        } else {
+            "set".to_string()
+        };
+        lines.push(format!("  {:<20} {}", label, display));
+    }
+
+    lines.extend([
+        String::new(),
+        "features:".to_string(),
+        format!("  sessions:         {sessions}"),
+        format!("  mcp_servers:      {mcp_servers}"),
+        format!("  skills:           {skills}"),
+        format!("  gateway:          {gateway_status}"),
+    ]);
+
+    lines.push("--- end dump ---".to_string());
+    lines
+}
+
+pub async fn cmd_dump(db: &StateDb, show_keys: bool) -> Result<i32> {
+    for line in build_dump_lines(db, show_keys).await {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+// ─────────────────────────────── debug ────────────────────────────────
+
+#[derive(Subcommand)]
+pub enum DebugAction {
+    /// Upload debug report to a paste service and print a shareable URL
+    Share {
+        /// Number of log lines to include per log file (default 200)
+        #[arg(long, default_value_t = 200)]
+        lines: u32,
+        /// dpaste.com fallback retention in days (minimum 1; default 1)
+        #[arg(long, default_value_t = 1)]
+        expire: i64,
+        /// Print the report locally instead of uploading
+        #[arg(long)]
+        local: bool,
+        /// Skip the confirmation prompt and upload immediately
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Disable upload-time secret redaction (default: redact)
+        #[arg(long)]
+        no_redact: bool,
+        /// Upload to Nous-internal storage instead of a public paste service
+        #[arg(long)]
+        nous: bool,
+    },
+    /// Delete a paste uploaded by 'hermes debug share'
+    Delete { urls: Vec<String> },
+}
+
+/// Maskiert Secret-artige Werte in Text (Upload-Redaction; Upstream-redact_sensitive_text-Analogon).
+fn redact_debug_text(text: &str) -> String {
+    let mut out = text.to_string();
+    for re_src in [
+        r"(?i)\b(sk-[A-Za-z0-9]{8,})\b",
+        r"\b(AKIA[A-Z0-9]{12,})\b",
+        r"(?i)\b(api[_-]?key\s*[=:]\s*)[^\s]+",
+    ] {
+        if let Ok(re) = Regex::new(re_src) {
+            out = re.replace_all(&out, "$1***REDACTED***").to_string();
+        }
+    }
+    out
+}
+
+pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
+    match action {
+        DebugAction::Share { lines, expire, local, yes, no_redact, nous } => {
+            let mut report = vec![
+                "--- hermes debug report ---".to_string(),
+                format!("generated:      {}", chrono::Utc::now().to_rfc3339()),
+                String::new(),
+            ];
+            // Setup-Zusammenfassung (echte Diagnose-Daten).
+            for line in build_dump_lines(db, false).await {
+                report.push(line);
+            }
+            report.extend([
+                String::new(),
+                format!("log_lines_requested: {lines}"),
+                "logs:             kein Log-Dateisystem im Rust-Port (Gateway-Logs via /api/system/logs)".to_string(),
+                "--- end debug report ---".to_string(),
+            ]);
+
+            let text = if no_redact {
+                report.join("\n")
+            } else {
+                redact_debug_text(&report.join("\n"))
+            };
+
+            if local {
+                println!("{text}");
+                return Ok(0);
+            }
+
+            // Upload: ehrlicher Seam — der Rust-Port hat keinen Paste-/S3-Endpunkt konfiguriert.
+            // (Upstream: paste.rs → dpaste.com-Fallback bzw. --nous S3; diagnostics_upload.py.)
+            println!("{text}");
+            let target = if nous { "Nous-interner Storage" } else { "Paste-Dienst (paste.rs/dpaste.com)" };
+            println!(
+                "\n{} Upload nicht verfügbar: {} ist im Rust-Port nicht konfiguriert (dokumentiertes Deferral).",
+                "ℹ".yellow(),
+                target
+            );
+            let _ = (yes, expire); // Flags werden akzeptiert (Upstream-Parität), wirken erst mit Endpunkt.
+            Ok(0)
+        }
+        DebugAction::Delete { urls } => {
+            if urls.is_empty() {
+                eprintln!("Keine URLs angegeben (z. B. hermes debug delete https://paste.rs/abc123)");
+                return Ok(2);
+            }
+            // Ehrlicher Seam: der Fork hat nie Remote-Pastes hochgeladen → nichts zu löschen.
+            println!(
+                "Upload-Verwaltung nicht verfügbar: der Rust-Port speichert keine Remote-Pastes (dokumentiertes Deferral). {} URL(s) ignoriert.",
+                urls.len()
+            );
+            Ok(1)
+        }
+    }
+}
+
+// ─────────────────────────────── update ────────────────────────────────
+
+/// `hermes update` — wrappt den WP-4.5 Git-Kanal (hermes_gateway::updater).
+pub fn cmd_update(db: &StateDb, check: bool) -> Result<i32> {
+    let result = hermes_gateway::updater::run_update(db, check);
+
+    match result.get("ok").and_then(Value::as_bool) {
+        Some(true) => {
+            if result.get("updated").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "{} Update abgeschlossen: {} → {} ({} Commits).",
+                    "✔".green(),
+                    result["from"].as_str().unwrap_or("?"),
+                    result["to"].as_str().unwrap_or("?"),
+                    result["commits"].as_u64().unwrap_or(0)
+                );
+                if let Some(bd) = result.get("backup_dir").and_then(Value::as_str) {
+                    println!("  Backup (Rollback-Punkt): {bd}");
+                }
+            } else if check || result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "Update verfügbar: {} Commit(s), {} Datei(en) geändert (von {}).",
+                    result["would_update"].as_u64().unwrap_or(0),
+                    result["files_changed"].as_u64().unwrap_or(0),
+                    result["from"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!(
+                    "Bereits aktuell ({}).",
+                    result.get("reason").and_then(Value::as_str).unwrap_or("up to date")
+                );
+            }
+            // Ehrlicher Hinweis: der Git-Kanal aktualisiert den Quellbaum, not the binary.
+            if !check && result.get("updated").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "{} Binary-Neubuild ist ein dokumentierter Seam: `cargo build --release` im Update-Ziel.",
+                    "ℹ".yellow()
+                );
+            }
+            Ok(0)
+        }
+        _ => {
+            let channel = result.get("channel").and_then(Value::as_str).unwrap_or("?");
+            eprintln!(
+                "Update fehlgeschlagen (Kanal '{channel}'): {}",
+                result["error"].as_str().unwrap_or("unbekannter Fehler")
+            );
+            Ok(1)
+        }
+    }
+}
+
+// ─────────────────────────────── uninstall ────────────────────────────────
+
+/// Erzeugt die Liste der zu entfernenden Artefakte (existierende Pfade).
+fn collect_uninstall_artifacts(full: bool, gui: bool, data: bool) -> Vec<(String, PathBuf)> {
+    let mut items: Vec<(String, PathBuf)> = vec![];
+
+    // Code-Artefakte (Default-Modus wie Upstream run_uninstall: Code weg, Daten bleiben).
+    if (full || (!gui && !data)) && let Ok(exe) = std::env::current_exe() {
+        items.push(("CLI-Binary".to_string(), exe));
+    }
+
+    // GUI-Artefakte.
+    if gui || full {
+        let candidates: Vec<PathBuf> = vec![
+            base_state_root().join("bin").join("rusty-hermes-desktop.exe"),
+            PathBuf::from(r"target\x86_64-pc-windows-gnu\release\hermes-desktop.exe"),
+            PathBuf::from("rusty-hermes-desktop.exe"),
+        ];
+        for c in candidates {
+            if c.is_file() {
+                items.push(("Desktop-GUI".to_string(), c));
+            }
+        }
+    }
+
+    // User-Daten (State-Root-Inhalt).
+    if data || full {
+        let root = base_state_root();
+        for entry in ["hermes.db", "profiles", "backups", "skills", "auth.json", "active_profile"] {
+            let p = root.join(entry);
+            if p.exists() {
+                items.push((format!("State: {entry}"), p));
+            }
+        }
+    }
+
+    // Dedupe (gleicher Pfad, z. B. CLI-Binary in State-Root).
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|(_, p)| seen.insert(p.clone()));
+    items
+}
+
+pub fn cmd_uninstall(full: bool, gui: bool, data: bool, dry_run: bool) -> Result<i32> {
+    let items = collect_uninstall_artifacts(full, gui, data);
+
+    if items.is_empty() {
+        println!("Nichts zu entfernen — keine Hermes-Artefakte gefunden.");
+        return Ok(0);
+    }
+
+    if dry_run {
+        println!("{}", "Dry-Run — würde entfernen (nichts wird geändert):".bold());
+        for (label, path) in &items {
+            let kind = if path.is_dir() { "Verzeichnis" } else { "Datei" };
+            println!("  [{label}] {kind}: {}", path.display());
+        }
+        return Ok(0);
+    }
+
+    // Bestätigung (Upstream-_confirm_yes-Parität).
+    print!("Wirklich entfernen? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("Abgebrochen — nichts entfernt.");
+        return Ok(1);
+    }
+
+    let mut removed = 0usize;
+    for (label, path) in &items {
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => {
+                println!("{} [{label}] {}", "✔".green(), path.display());
+                removed += 1;
+            }
+            Err(e) => eprintln!("✖ [{label}] {} nicht entfernt: {e}", path.display()),
+        }
+    }
+    if removed == items.len() {
+        println!("\nDeinstalliert ({removed} Artefakt(e)).");
+        Ok(0)
+    } else {
+        bail!("Teilweise Deinstallation — einige Artefakte konnten nicht entfernt werden.");
+    }
+}
+
+// ─────────────────────────────── acp ────────────────────────────────
+
+/// `hermes acp` — ehrlicher Seam: der Rust-Port hat keinen Agent Client Protocol Server.
+/// (Upstream: agent/acp_client.py — stdio JSON-RPC für VS Code/Zed/JetBrains.)
+pub fn cmd_acp(version_flag: bool, check: bool) -> Result<i32> {
+    let seam_reason = "ACP-Engine fehlt im Rust-Port (dokumentiertes Deferral; Upstream: agent/acp_client.py). \
+                       Bestehende Integrationsoberfläche: Gateway JSON-RPC/WebSocket (/api/ws).";
+
+    if version_flag {
+        println!(
+            "rusty-hermes {} — ACP-Server: nicht verfügbar",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(0);
+    }
+    eprintln!("{}", "ACP-Server nicht verfügbar.".red());
+    eprintln!("{seam_reason}");
+    let _ = check; // --check würde dieselbe Lücke melden → gleicher Ausgang.
+    Ok(1)
+}
+
+// ─────────────────────────────── profile ────────────────────────────────
+
+#[derive(Subcommand)]
+pub enum ProfileAction {
+    /// Alle Profile auflisten
+    List,
+    /// Sticky-Default-Profil setzen (wirkt ab dem nächsten Start, Env hat Vorrang)
+    Use {
+        /// Profilname (oder 'default')
+        name: String,
+    },
+    /// Neues Profil anlegen
+    Create {
+        /// Profilname (kleinbuchstaben, alphanumerisch)
+        name: String,
+        /// Config aus dem aktiven/Default-Profil kopieren
+        #[arg(long)]
+        clone: bool,
+    },
+    /// Profil löschen
+    Delete {
+        /// Zu löschendes Profil
+        name: String,
+        /// Bestätigungs-Dialog überspringen
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Profil-Details anzeigen (Pfad, DB, Sessions) — Upstream-`show`/Status
+    Show {
+        /// Anzuzeigendes Profil (Default: aktives)
+        name: Option<String>,
+    },
+}
+
+/// Validiert einen Profil-Namen (Upstream-_PROFILE_NAME_RE).
+fn validate_profile_name(name: &str) -> Result<()> {
+    let re = Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").expect("gültiges Namens-Pattern");
+    if !re.is_match(name.trim()) {
+        bail!(
+            "Ungültiger Profilname '{name}' — erlaubt: kleinbuchstaben, Ziffern, '-' und '_' (max. 64 Zeichen)."
+        );
+    }
+    Ok(())
+}
+
+fn active_profile_name() -> String {
+    std::env::var("RUSTY_HERMES_PROFILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+        .unwrap_or_else(read_sticky_profile)
+}
+
+pub fn cmd_profile(db: &StateDb, action: ProfileAction) -> Result<i32> {
+    let root = StateDb::profiles_root();
+    match action {
+        ProfileAction::List => {
+            println!("{}", "Profile:".bold());
+            let active = active_profile_name();
+            let default_active = active.is_empty() || active.eq_ignore_ascii_case("default");
+            println!(
+                "  {} {} — {}",
+                if default_active { "→" } else { " " },
+                "default".bold(),
+                base_state_root().display()
+            );
+            if root.is_dir() {
+                let mut names: Vec<String> = std::fs::read_dir(&root)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect();
+                names.sort();
+                for name in names {
+                    if !root.join(&name).is_dir() {
+                        continue;
+                    }
+                    let is_active = active.eq_ignore_ascii_case(&name);
+                    println!(
+                        "  {} {} — {}",
+                        if is_active { "→" } else { " " },
+                        name.bold(),
+                        root.join(&name).display()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ProfileAction::Use { name } => {
+            let name = name.trim().to_string();
+            if name.eq_ignore_ascii_case("default") {
+                let _ = std::fs::remove_file(sticky_profile_path());
+                println!("{} Sticky-Default-Profil: default (Sticky-Eintrag entfernt).", "✔".green());
+                return Ok(0);
+            }
+            validate_profile_name(&name)?;
+            if !root.join(StateDb::sanitize_profile_name(&name)).is_dir() {
+                println!(
+                    "{} Profil '{name}' existiert noch nicht — es wird beim nächsten Start angelegt.",
+                    "ℹ".yellow()
+                );
+            }
+            std::fs::write(sticky_profile_path(), &name)?;
+            println!(
+                "{} Sticky-Default-Profil gesetzt: {name} (RUSTY_HERMES_PROFILE hat Vorrang).",
+                "✔".green()
+            );
+            Ok(0)
+        }
+        ProfileAction::Create { name, clone } => {
+            validate_profile_name(&name)?;
+            let dir = root.join(StateDb::sanitize_profile_name(&name));
+            if dir.exists() {
+                bail!("Profil '{name}' existiert bereits.");
+            }
+            std::fs::create_dir_all(&dir)?;
+            // Eigene hermes.db anlegen (Profile sind echte Inseln — kein Auto-Import).
+            StateDb::open(dir.join("hermes.db"))?;
+
+            if clone {
+                let source = active_profile_name();
+                let configs: HashMap<String, String> =
+                    if source.is_empty() || source.eq_ignore_ascii_case("default") {
+                        db.get_all_configs()?
+                    } else {
+                        let path = StateDb::profile_db_path(&source);
+                        if !path.exists() {
+                            HashMap::new()
+                        } else {
+                            StateDb::open(&path)?.get_all_configs()?
+                        }
+                    };
+                let new_db = StateDb::open(dir.join("hermes.db"))?;
+                for (k, v) in &configs {
+                    let _ = new_db.set_config(k, v);
+                }
+                println!(
+                    "{} Config aus '{}' kopiert ({} Schlüssel).",
+                    "✔".green(),
+                    if source.is_empty() { "default" } else { &source },
+                    configs.len()
+                );
+            }
+
+            println!("{} Profil angelegt: {} ({})", "✔".green(), name.bold(), dir.display());
+            Ok(0)
+        }
+        ProfileAction::Delete { name, yes } => {
+            if name.eq_ignore_ascii_case("default") {
+                bail!("Das Default-Profil kann nicht gelöscht werden.");
+            }
+            validate_profile_name(&name)?;
+            let dir = root.join(StateDb::sanitize_profile_name(&name));
+            if !dir.exists() {
+                bail!("Profil '{name}' nicht gefunden (siehe `hermes profile list`).");
+            }
+            if !yes {
+                print!("Wirklich Profil '{}' löschen? [y/N] ", name);
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("Abgebrochen — Profil bleibt erhalten.");
+                    return Ok(1);
+                }
+            }
+            std::fs::remove_dir_all(&dir)?;
+            // Sticky-Eintrag aufräumen, falls er auf dieses Profil zeigte.
+            if read_sticky_profile().eq_ignore_ascii_case(&name) {
+                let _ = std::fs::remove_file(sticky_profile_path());
+            }
+            println!("{} Profil gelöscht: {}", "✔".green(), name.bold());
+            Ok(0)
+        }
+        ProfileAction::Show { name } => {
+            let name = match name {
+                Some(n) if !n.eq_ignore_ascii_case("default") => n,
+                _ => "default".to_string(),
+            };
+            if name.eq_ignore_ascii_case("default") {
+                let db_path = StateDb::default_db_path();
+                println!("{}", "Profil: default".bold());
+                println!("  Pfad:   {}", base_state_root().display());
+                println!(
+                    "  DB:     {} ({})",
+                    db_path.display(),
+                    if db_path.exists() { "existiert" } else { "noch nicht angelegt" }
+                );
+                let sessions = db.session_count()?;
+                println!("  Sessions: {sessions}");
+                return Ok(0);
+            }
+            validate_profile_name(&name)?;
+            let dir = root.join(StateDb::sanitize_profile_name(&name));
+            if !dir.exists() {
+                bail!("Profil '{name}' nicht gefunden (siehe `hermes profile list`).");
+            }
+            let db_path = dir.join("hermes.db");
+            println!("{}", format!("Profil: {name}").bold());
+            println!("  Pfad:   {}", dir.display());
+            if db_path.exists() {
+                let p_db = StateDb::open(&db_path)?;
+                println!(
+                    "  DB:     {} ({} Sessions)",
+                    db_path.display(),
+                    p_db.session_count()?
+                );
+            } else {
+                println!("  DB:     noch nicht angelegt");
+            }
+            Ok(0)
+        }
+    }
+}
+
+// ─────────────────────────────── completion ────────────────────────────────
+
+/// Generiert Shell-Completion-Skripte aus dem lebenden Clap-Befehlsbaum.
+/// (Upstream-completion.py-Parität; statt clap_complete wird der Baum direkt
+/// traversiert — keine neue Abhängigkeit, echte nutzbare Skripte.)
+pub fn cmd_completion(shell: &str) -> Result<i32> {
+    use clap::CommandFactory;
+    let root = crate::Cli::command();
+    const BIN_NAME: &str = "rusty-hermes";
+
+    // Baum traversieren: Pfad → (Subcommands, Long-Flags).
+    #[derive(Default, Clone)]
+    struct Node {
+        subs: Vec<String>,
+        flags: Vec<String>,
+    }
+    let mut table: BTreeMap<String, Node> = BTreeMap::new();
+
+    fn walk(cmd: &clap::Command, path: String, table: &mut BTreeMap<String, Node>) {
+        let mut node = Node::default();
+        for sub in cmd.get_subcommands() {
+            node.subs.push(sub.get_name().to_string());
+        }
+        for arg in cmd.get_arguments() {
+            if let Some(long) = arg.get_long() {
+                node.flags.push(format!("--{long}"));
+            }
+        }
+        table.insert(path.clone(), node);
+        for sub in cmd.get_subcommands() {
+            walk(sub, format!("{path} {}", sub.get_name()), table);
+        }
+    }
+    walk(&root, String::new(), &mut table);
+
+    let top = table.get("").cloned().unwrap_or_default();
+
+    match shell {
+        "bash" => {
+            // Skript als rohe Strings bauen (keine Format-Brace-Eskapierung nötig).
+            let mut s = String::new();
+            s.push_str(&format!("# bash completion für {BIN_NAME} (generiert von hermes-cli)\n"));
+            s.push_str(&format!("_{BIN_NAME}() {{\n"));
+            s.push_str("  local cur path i\n");
+            s.push_str("  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+            s.push_str("  path=\"\"\n");
+            s.push_str("  for ((i=1; i<COMP_CWORD; i++)); do\n");
+            s.push_str("    case \"${COMP_WORDS[i]}\" in -*) ;; *) path=\"$path ${COMP_WORDS[i]}\";; esac\n");
+            s.push_str("  done\n");
+            s.push_str(&format!("  local subs=\"{}\"\n", top.subs.join(" ")));
+            for (p, node) in &table {
+                if p.is_empty() {
+                    continue;
+                }
+                let trimmed = p.trim_start();
+                s.push_str(&format!(
+                    "  if [[ \"$path\" == *\"{trimmed}\" ]]; then subs=\"{}\"; fi\n",
+                    node.subs.join(" ")
+                ));
+            }
+            for (p, node) in &table {
+                let trimmed = p.trim_start();
+                s.push_str(&format!(
+                    "  if [[ \"$path\" == *\"{trimmed}\" ]]; then COMPREPLY=($(compgen -W '{} {}' -- \"$cur\")); return; fi\n",
+                    node.flags.join(" "),
+                    node.subs.join(" ")
+                ));
+            }
+            s.push_str("  COMPREPLY=($(compgen -W \"${subs}\" -- \"$cur\"))\n");
+            s.push_str("}\n");
+            s.push_str(&format!("complete -F _{BIN_NAME} {BIN_NAME} hermes-cli\n"));
+            print!("{s}");
+        }
+        "zsh" => {
+            let mut s = String::new();
+            s.push_str(&format!("#compdef {BIN_NAME} hermes-cli\n"));
+            s.push_str(&format!("# zsh completion für {BIN_NAME} (generiert von hermes-cli)\n"));
+            s.push_str(&format!("_{BIN_NAME}() {{\n"));
+            s.push_str("  local path i\n");
+            s.push_str("  path=\"\"\n");
+            s.push_str("  for ((i=2; i<${#words}; i++)); do\n");
+            s.push_str("    case \"${words[i]}\" in -*) ;; *) path=\"$path ${words[i]}\";; esac\n");
+            s.push_str("  done\n");
+            let quote_list = |items: &[String]| -> String {
+                items.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" ")
+            };
+            s.push_str(&format!("  local subs=({})\n", quote_list(&top.subs)));
+            for (p, node) in &table {
+                if p.is_empty() {
+                    continue;
+                }
+                let trimmed = p.trim_start();
+                s.push_str(&format!(
+                    "  if [[ \"$path\" == *\"{trimmed}\" ]]; then subs=({}); fi\n",
+                    quote_list(&node.subs)
+                ));
+            }
+            s.push_str("  local -a completions\n");
+            for (p, node) in &table {
+                let trimmed = p.trim_start();
+                if p.is_empty() {
+                    s.push_str(&format!(
+                        "  completions=({} {})\n",
+                        quote_list(&node.flags),
+                        quote_list(&node.subs)
+                    ));
+                } else {
+                    s.push_str(&format!(
+                        "  if [[ \"$path\" == *\"{trimmed}\" ]]; then completions=({} {}); fi\n",
+                        quote_list(&node.flags),
+                        quote_list(&node.subs)
+                    ));
+                }
+            }
+            s.push_str("  compadd -- ${completions[@]}\n");
+            s.push_str("}\n");
+            s.push_str(&format!("compdef _{BIN_NAME} {BIN_NAME} hermes-cli\n"));
+            print!("{s}");
+        }
+        "fish" => {
+            let mut s = String::new();
+            s.push_str(&format!("# fish completion für {BIN_NAME} (generiert von hermes-cli)\n"));
+            for (p, node) in &table {
+                if p.is_empty() {
+                    for f in &node.flags {
+                        s.push_str(&format!("complete -c {BIN_NAME} -f -a \"{f}\"\n"));
+                    }
+                    for sub in &node.subs {
+                        s.push_str(&format!("complete -c {BIN_NAME} -n __fish_use_subcommand -f -a \"{sub}\"\n"));
+                    }
+                } else {
+                    let trimmed = p.trim_start();
+                    for f in &node.flags {
+                        s.push_str(&format!(
+                            "complete -c {BIN_NAME} -n '__fish_seen_subcommand_from {trimmed}' -f -a \"{f}\"\n"
+                        ));
+                    }
+                    for sub in &node.subs {
+                        s.push_str(&format!(
+                            "complete -c {BIN_NAME} -n '__fish_seen_subcommand_from {trimmed}' -f -a \"{sub}\"\n"
+                        ));
+                    }
+                }
+            }
+            print!("{s}");
+        }
+        other => {
+            eprintln!("Unbekanntes Shell '{other}' — Wahl: bash, zsh, fish");
+            return Ok(2);
+        }
+    }
+    Ok(0)
+}
+
+// ─────────────────────────────── dashboard / webapp / serve ────────────────────────────────
+
+/// Startet das Gateway als Kind-Prozess (falls nicht erreichbar) und wartet auf den Port.
+async fn spawn_gateway_if_needed(base_url: &str, port: u16) -> Result<()> {
+    if gateway_reachable(base_url).await {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    println!(
+        "{} Gateway wird gestartet: http://127.0.0.1:{port}",
+        "ℹ".yellow()
+    );
+    std::process::Command::new(&exe)
+        .args(["gateway", "--port", &port.to_string()])
+        .spawn()?;
+    if !hermes_tui::app::wait_for_port("127.0.0.1", port, std::time::Duration::from_secs(15)).await {
+        bail!("Gateway wurde nicht erreichbar: http://127.0.0.1:{port}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_dashboard(db: &StateDb, no_open: bool, no_spawn: bool) -> Result<i32> {
+    let url = resolve_gateway_url(db);
+    let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
+
+    if !gateway_reachable(&url).await && no_spawn {
+        eprintln!("Gateway nicht erreichbar ({url}) — starte es mit `hermes serve`.");
+        return Ok(1);
+    }
+    spawn_gateway_if_needed(&url, port).await?;
+
+    println!(
+        "{} Dashboard: {}",
+        "☤".bold().cyan(),
+        url.bold().green()
+    );
+    println!("  API-Status: {}/api/status", url.trim_end_matches('/'));
+    println!(
+        "  Web-UI:     {} (direkt vom Gateway ausgeliefert)",
+        url.trim_end_matches('/')
+    );
+    if no_open {
+        println!("Browser nicht geöffnet (--no-open): {url}");
+    } else {
+        open_browser(&url);
+    }
+    Ok(0)
+}
+
+pub struct WebappArgs {
+    pub no_open: bool,
+    pub force_build: bool,
+    pub skip_build: bool,
+    pub build_only: bool,
+    pub status: bool,
+    pub sign_out: bool,
+}
+
+pub async fn cmd_webapp(db: &StateDb, args: WebappArgs) -> Result<i32> {
+    let url = resolve_gateway_url(db);
+    let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
+
+    if args.status {
+        if gateway_reachable(&url).await {
+            println!(
+                "Webapp-Status: Gateway + eingebettete Web-UI erreichbar ({url})."
+            );
+        } else {
+            println!("Webapp-Status: Gateway nicht erreichbar ({url}).");
+        }
+        return Ok(0);
+    }
+
+    if args.build_only || args.force_build {
+        println!(
+            "{} Web-UI wird direkt per rust-embed im Gateway ausgeliefert — kein separater JS-Build nötig.",
+            "ℹ".cyan()
+        );
+        return Ok(0);
+    }
+    if args.sign_out {
+        println!("Webapp-Sign-out nicht erforderlich (Loopback-Session ohne separates Token-Cookie).");
+        return Ok(0);
+    }
+
+    spawn_gateway_if_needed(&url, port).await?;
+    println!(
+        "{} Webapp: {}",
+        "☤".bold().cyan(),
+        url.bold().green()
+    );
+    if args.skip_build {
+        println!("{} --skip-build: eingebettete Web-UI des Gateways wird direkt genutzt.", "ℹ".cyan());
+    }
+    if args.no_open {
+        println!("Link nicht geöffnet (--no-open): {url}");
+    } else {
+        open_browser(&url);
+    }
+    Ok(0)
+}
+
+/// `hermes serve` — Gateway im Vordergrund mit Lifecycle-Handling (Upstream-gateway_runtime_cli.py).
+pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, host: String, isolated: bool) -> Result<()> {
+    let port = port_override.unwrap_or_else(|| {
+        db.get_config("gateway.port")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(8808)
+    });
+
+    if !isolated
+        && let Some(existing) = hermes_gateway::GatewayServer::discover_active_gateway(Some(port)).await
+    {
+        println!(
+            "{} Host-Gateway läuft bereits auf {} ({}, PID {}) — nutze `--isolated` für eine separate Instanz.",
+            "ℹ".cyan(),
+            existing.dial_url().bold().green(),
+            existing.purpose,
+            existing.pid
+        );
+        return Ok(());
+    }
+
+    // Vorab-Bind mit Retry-Fenster (Parität zum `gateway`-Kommando).
+    let mut listener = None;
+    for _ in 0..20 {
+        match tokio::net::TcpListener::bind(&format!("{host}:{port}")).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (listener, actual_port) = match listener {
+        Some(l) => {
+            let p = l.local_addr()?.port();
+            (l, p)
+        }
+        None => {
+            println!(
+                "{} Port {port} belegt — weiche auf dynamischen Port aus...",
+                "ℹ".yellow()
+            );
+            let l = tokio::net::TcpListener::bind((host.as_str(), 0)).await?;
+            let p = l.local_addr()?.port();
+            (l, p)
+        }
+    };
+
+    // LAN-Token-Generierung (Parität K-01/F-01).
+    let non_loopback = host == "0.0.0.0" || host == "::";
+    if non_loopback && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty()) {
+        let generated = uuid::Uuid::new_v4().simple().to_string();
+        unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
+        let _ = db.set_config("gateway.token", &generated);
+        println!(
+            "{} Gateway bindet an ALLE Schnittstellen — LAN-Zugriff nur mit API-Token: {}",
+            "🔑".yellow(),
+            generated.bold()
+        );
+    }
+
+    let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+    let remote_manager = std::sync::Arc::new(hermes_gateway::RemoteSessionManager::new());
+    let _ledger_guard = hermes_state::ledger::LedgerGuard::register(actual_port, &host, "serve", isolated);
+    let state = hermes_gateway::AppState::new(agent, std::sync::Arc::clone(&db), remote_manager, actual_port);
+    let app = hermes_gateway::GatewayServer::create_router(state);
+
+    println!(
+        "{} Gateway aktiv auf http://{}:{} (Strg+C zum Beenden)",
+        "☤".bold().cyan(),
+        host.bold().green(),
+        actual_port.to_string().bold().green()
+    );
+
+    // Lifecycle: sauber beenden bei Strg+C.
+    tokio::select! {
+        res = hermes_gateway::GatewayServer::serve_with_listener(listener, app) => {
+            res?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            println!("{}", "Gateway gestoppt.".cyan());
+        }
+    }
+    Ok(())
+}

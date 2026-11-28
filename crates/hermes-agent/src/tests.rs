@@ -1,0 +1,3760 @@
+use super::*;
+use crate::attachments::{
+    extract_think_blocks, is_image_unsupported_error, prepare_attachments_for_turn,
+    push_history_message_with_mode, sanitize_tool_call_arguments_json,
+    strip_images_from_api_messages, text_call_to_json,
+};
+use crate::shell_session::{IsolatedCommand, TerminalBackendConfig, build_isolated_terminal_command};
+use crate::skills_runtime::format_active_skills_prompt;
+use crate::tool_dispatch::{
+    build_step_budget_hint, execute_tool, execute_tool_guarded, is_tool_error_output,
+    is_tool_failure, tool_batch_signature,
+};
+use crate::turn_runtime::{TurnGuard, await_or_cancel, unregister_turn_if_same};
+use anyhow::Result;
+use hermes_types::{Message, Role, ToolCall};
+
+// ── F-01: extract_think_blocks robust gegen fehlerhaftes Modell-Output ─────────────
+const T_OPEN: &str = "<think>";
+const T_CLOSE: &str = "</think>";
+
+#[test]
+fn parse_memory_extraction_json_handles_think_blocks_fences_and_caps() {
+    let raw = format!(
+        "{}überlegung{}```json\n{{\n  \"memory\": [\n    \"kurz\",\n    \"- Projekt nutzt Axum auf Port 8808\",\n    \"projekt nutzt axum auf port 8808\",\n    \"SQLite WAL Modus ist aktiv\",\n    \"Dritter valider Fakt über Builds\",\n    \"Vierter Fakt wird abgeschnitten\"\n  ],\n  \"user\": [\n    \"Antworten immer auf Deutsch\",\n    \"Bevorzugt kompakte Diffs\"\n  ]\n}}\n```",
+        T_OPEN, T_CLOSE
+    );
+    let (mem, usr) = parse_memory_extraction_json(&raw);
+    assert_eq!(
+        mem,
+        vec![
+            "Projekt nutzt Axum auf Port 8808",
+            "SQLite WAL Modus ist aktiv",
+            "Dritter valider Fakt über Builds",
+        ]
+    );
+    assert_eq!(
+        usr,
+        vec!["Antworten immer auf Deutsch", "Bevorzugt kompakte Diffs"]
+    );
+}
+
+#[test]
+fn think_block_normal_extraction() {
+    let (t, c) = extract_think_blocks(&format!("Hallo {}überlegung 2+2=4{}Welt", T_OPEN, T_CLOSE));
+    assert_eq!(t.as_deref(), Some("überlegung 2+2=4"));
+    assert_eq!(c, "Hallo Welt");
+}
+
+#[test]
+fn think_block_close_before_open_no_panic() {
+    // F-01-Reproduktor: schließender Tag VOR öffnendem → alter Code panikte (Slice [start+7..end])
+    let out = extract_think_blocks(&format!("{} {}", T_CLOSE, T_OPEN));
+    assert_eq!(out.0, None);
+    assert_eq!(out.1, "");
+}
+
+#[test]
+fn think_block_stray_close_in_prose() {
+    // Verwaister schließender Tag in Fließtext: kein Panic, Tag wird aus Sichtbarem entfernt
+    let out = extract_think_blocks(&format!("x {} y {} z", T_CLOSE, T_OPEN));
+    assert_eq!(out.0.as_deref(), Some("z"));
+    assert!(!out.1.contains(T_CLOSE), "verwaister Tag bleibt sichtbar: {}", out.1);
+    assert_eq!(out.1, "x  y"); // Rest nach ungeschlossenen Tag ist Denken, nicht sichtbarer Text
+}
+
+#[test]
+fn think_block_multiple_and_unclosed() {
+    let s = format!("a {}1 b{} c {}2 d{} e", T_OPEN, T_CLOSE, T_OPEN, T_CLOSE);
+    let (t, c) = extract_think_blocks(&s);
+    assert_eq!(t.as_deref(), Some("1 b\n\n2 d"));
+    assert_eq!(c, "a  c  e");
+
+    let s2 = format!("Hallo {}unvollständig", T_OPEN);
+    let (t2, c2) = extract_think_blocks(&s2);
+    assert_eq!(t2.as_deref(), Some("unvollständig"));
+    assert_eq!(c2, "Hallo");
+}
+
+#[test]
+fn think_block_plain_word_untouched() {
+    // Wort 'think' ohne Tags bleibt unverändert
+    let out = extract_think_blocks("I will think about it to end the task");
+    assert_eq!(out.0, None);
+    assert_eq!(out.1, "I will think about it to end the task");
+}
+
+// ── F-03: Text-/XML-Tool-Calls (Upstream-Parität) ───────────────────────────────────
+#[test]
+fn text_call_to_json_shape() {
+    let calls = hermes_tools::tool_call_parser::parse_tool_calls(
+        "<function_calls>\n<invoke name=\"fs_read\">\n<parameter name=\"path\">/tmp/a.txt</parameter>\n</invoke>\n</function_calls>",
+    )
+    .unwrap();
+    assert_eq!(calls.len(), 1);
+    let v = text_call_to_json(&calls[0]);
+    assert_eq!(v["function"]["name"], "fs_read");
+    assert_eq!(v["type"], "function");
+    assert!(v["id"].is_string());
+    // Round-Trip: JSON-Form deserialisiert in hermes_types::ToolCall (History-Payload)
+    let rt: ToolCall = serde_json::from_value(v).unwrap();
+    assert_eq!(rt.function.name, "fs_read");
+}
+
+/// WP-3.3: Benannte Custom-Endpoints werden aus `providers.<id>.*` aufgelöst
+/// (case-insensitiv, key_env-Slot vor Plaintext-Feld).
+#[test]
+fn test_resolve_custom_endpoint() {
+    let mut configs = std::collections::HashMap::new();
+    configs.insert(
+        "providers.My-Local.base_url".to_string(),
+        "http://127.0.0.1:9/v1/".to_string(),
+    );
+    configs.insert(
+        "providers.My-Local.key_env".to_string(),
+        "HERMES_CUSTOM_MY_LOCAL_API_KEY".to_string(),
+    );
+    configs.insert(
+        "HERMES_CUSTOM_MY_LOCAL_API_KEY".to_string(),
+        "sk-ep".to_string(),
+    );
+
+    // Der Provider-Name kommt lowercased (run_turn normalisiert vor dem Aufruf).
+    let (base, key) =
+        AgentLoop::resolve_custom_endpoint(&configs, "my-local").expect("endpoint resolves");
+    assert_eq!(base, "http://127.0.0.1:9/v1/");
+    assert_eq!(key.as_deref(), Some("sk-ep"));
+
+    // Keine providers.<id>.*-Keys → None (Fallback-Kette bleibt unverändert).
+    let empty = std::collections::HashMap::new();
+    assert!(AgentLoop::resolve_custom_endpoint(&empty, "my-local").is_none());
+
+    // Baseless entry does not resolve.
+    let mut baseless = std::collections::HashMap::new();
+    baseless.insert("providers.x.name".to_string(), "X".to_string());
+    assert!(AgentLoop::resolve_custom_endpoint(&baseless, "x").is_none());
+
+    // Legacy plaintext api_key field is used when no key_env slot exists.
+    let mut legacy = std::collections::HashMap::new();
+    legacy.insert(
+        "providers.x.base_url".to_string(),
+        "http://h/v1".to_string(),
+    );
+    legacy.insert("providers.x.api_key".to_string(), "sk-plain".to_string());
+    assert_eq!(
+        AgentLoop::resolve_custom_endpoint(&legacy, "x")
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("sk-plain")
+    );
+}
+
+#[tokio::test]
+async fn test_agent_read_only_stagnation_detection() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let agent = AgentLoop::new(db);
+
+    assert!(agent.is_read_only_shell_command("git status"));
+    assert!(agent.is_read_only_shell_command("ls -la"));
+    assert!(agent.is_read_only_shell_command("dir"));
+    assert!(agent.is_read_only_shell_command("cat file.txt"));
+
+    // Mutierende Befehle dürfen nicht als Read-Only erkannt werden
+    assert!(!agent.is_read_only_shell_command("echo test > file.txt"));
+    assert!(!agent.is_read_only_shell_command("git commit -m 'fix'"));
+    assert!(!agent.is_read_only_shell_command("rm -rf target"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_agent_run_turn_persists_history() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("session_agent_test", "test", None)?;
+    let agent = AgentLoop::new(db.clone());
+
+    let res = agent
+        .run_turn("session_agent_test", "exec: echo test_ok")
+        .await?;
+    assert!(res.contains("Befehl ausgeführt"));
+
+    let history = db.get_messages("session_agent_test")?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, Role::User);
+    assert_eq!(history[1].role, Role::Assistant);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_session_search_shapes() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("ss_s1", "test", None)?;
+    db.create_session("ss_s2", "test", None)?;
+
+    let mk_msg = |id: &str, role: Role, content: &str| Message {
+        reasoning: None,
+        id: id.to_string(),
+        role,
+        content: Some(content.to_string()),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        attachments: None,
+        timestamp: chrono::Utc::now(),
+    };
+
+    db.append_message(
+        "ss_s1",
+        &mk_msg(
+            "m1",
+            Role::User,
+            "Wie konfiguriere ich den Docker Compose Stack?",
+        ),
+    )?;
+    let anchor_id = db.append_message(
+        "ss_s1",
+        &mk_msg(
+            "m2",
+            Role::Assistant,
+            "Du nutzt docker compose up -d im Projektverzeichnis.",
+        ),
+    )?;
+    db.append_message(
+        "ss_s1",
+        &Message {
+            reasoning: None,
+            id: "m3".to_string(),
+            role: Role::Tool,
+            content: Some("docker compose version 2.24".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: Some("terminal".to_string()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )?;
+
+    db.append_message(
+        "ss_s2",
+        &mk_msg(
+            "m4",
+            Role::User,
+            "Was ist der Plan für die Datenbankmigration?",
+        ),
+    )?;
+    db.append_message(
+        "ss_s2",
+        &mk_msg("m5", Role::Assistant, "Migration läuft über Flyway."),
+    )?;
+
+    let allowed: std::collections::HashSet<String> =
+        ["session_search".to_string()].into_iter().collect();
+
+    // Form 1: Discovery — 'docker' findet nur ss_s1 (WP-1.2: upstream JSON shape)
+    let (name, out) = execute_tool(
+        "session_search",
+        r#"{"query": "docker"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert_eq!(name, "session_search");
+    assert!(out.contains(r#""mode":"discover""#), "Output: {}", out);
+    assert!(out.contains("\"ss_s1\""), "Output: {}", out);
+    assert!(!out.contains("ss_s2"), "Output: {}", out);
+
+    // Rollen-Filter: nur Tool-Output durchsuchen
+    let (_, out) = execute_tool(
+        "session_search",
+        r#"{"query": "compose version", "role_filter": "tool"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out.contains("\"ss_s1\""), "Output: {}", out);
+
+    // Form 2: Scroll um die Anker-Nachricht (WP-1.2: anchor message carries "anchor":true)
+    let (_, out) = execute_tool(
+        "session_search",
+        &format!(
+            r#"{{"session_id": "ss_s1", "around_message_id": {}, "window": 1}}"#,
+            anchor_id
+        ),
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out.contains(r#""mode":"scroll""#), "Output: {}", out);
+    assert!(out.contains(r#""anchor":true"#), "Output: {}", out);
+
+    // Form 3: Ganze Session lesen
+    let (_, out) = execute_tool(
+        "session_search",
+        r#"{"session_id": "ss_s2"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out.contains(r#""mode":"read""#), "Output: {}", out);
+    assert!(
+        out.contains("Migration läuft über Flyway"),
+        "Output: {}",
+        out
+    );
+
+    // Form 4: Letzte Sessions durchsuchen
+    let (_, out) = execute_tool(
+        "session_search",
+        r#"{}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out.contains(r#""mode":"browse""#), "Output: {}", out);
+    assert!(
+        out.contains("\"ss_s1\"") && out.contains("\"ss_s2\""),
+        "Output: {}",
+        out
+    );
+
+    Ok(())
+}
+
+// ── WP-1.3a: Tools Batch B wiring (schema registration + toolset membership) ────────────
+
+/// The 30 canonical upstream tool names exposed by the WP-1.3a hermes-tools modules.
+const WP13A_TOOL_NAMES: [&str; 30] = [
+    "vision_analyze",
+    "image_generate",
+    "video_generate",
+    "xai_video_edit",
+    "xai_video_extend",
+    "text_to_speech",
+    "x_search",
+    "computer_use",
+    "discord",
+    "discord_admin",
+    "feishu_doc_read",
+    "feishu_drive_list_comments",
+    "feishu_drive_list_comment_replies",
+    "feishu_drive_reply_comment",
+    "feishu_drive_add_comment",
+    "yb_query_group_info",
+    "yb_query_group_members",
+    "yb_send_dm",
+    "yb_search_sticker",
+    "yb_send_sticker",
+    "desktop_preview",
+    "drive_preview",
+    "read_terminal",
+    "set_theme",
+    "annotate_preview",
+    "read_window_below",
+    "focus_pane",
+    "show_tip",
+    "gui_tour",
+    "close_terminal",
+];
+
+/// Every WP-1.3a tool is registered in `get_tools_schema()` with an upstream-format schema
+/// (name/description/parameters) and its canonical name resolves in the static toolsets'
+/// membership (`get_all_toolsets` resolved lists).
+#[test]
+fn wp13a_tools_registered_and_in_toolset_membership() {
+    let schemas = AgentLoop::get_tools_schema();
+
+    for tool in WP13A_TOOL_NAMES {
+        let entry = schemas
+            .iter()
+            .find(|t| t["function"]["name"].as_str() == Some(tool))
+            .unwrap_or_else(|| panic!("tool '{tool}' missing from get_tools_schema"));
+        assert_eq!(entry["type"], json!("function"), "wrapper type for {tool}");
+        let f = &entry["function"];
+        assert_eq!(f["name"].as_str(), Some(tool), "schema name for {tool}");
+        assert!(
+            f["description"]
+                .as_str()
+                .map(|d| !d.is_empty())
+                .unwrap_or(false),
+            "non-empty description for {tool}"
+        );
+        assert_eq!(
+            f["parameters"]["type"].as_str(),
+            Some("object"),
+            "parameters.type object for {tool}"
+        );
+    }
+
+    let all = hermes_tools::toolsets::get_all_toolsets();
+    for tool in WP13A_TOOL_NAMES {
+        assert!(
+            all.iter()
+                .any(|info| info.resolved_tools.iter().any(|t| t == tool)),
+            "tool '{tool}' must resolve in at least one static toolset's membership"
+        );
+    }
+}
+
+// ── WP-1.3b (run B): Browser tool suite — registration, gating, dispatch ────────────────
+
+const WP13B_BROWSER_TOOLS: [&str; 4] = [
+    "browser_exec",
+    "browser_cdp",
+    "browser_dialog",
+    "browser_vault",
+];
+
+/// All four browser tools are registered with valid Upstream-format schemas and resolve in
+/// get_all_toolsets() membership (name map passes them through unchanged).
+#[test]
+fn wp13b_browser_tools_registered_and_in_toolset_membership() {
+    let schemas = AgentLoop::get_tools_schema();
+
+    for tool in WP13B_BROWSER_TOOLS {
+        let entry = schemas
+            .iter()
+            .find(|t| t["function"]["name"].as_str() == Some(tool))
+            .unwrap_or_else(|| panic!("tool '{tool}' missing from get_tools_schema"));
+        assert_eq!(entry["type"], json!("function"), "wrapper type for {tool}");
+        let f = &entry["function"];
+        assert_eq!(f["name"].as_str(), Some(tool), "schema name for {tool}");
+        assert!(
+            f["description"]
+                .as_str()
+                .map(|d| !d.is_empty())
+                .unwrap_or(false),
+            "non-empty description for {tool}"
+        );
+        assert_eq!(
+            f["parameters"]["type"].as_str(),
+            Some("object"),
+            "parameters.type object for {tool}"
+        );
+        let props = f["parameters"]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("parameters.properties must be an object for {tool}"));
+        assert!(!props.is_empty(), "non-empty properties for {tool}");
+    }
+
+    let all = hermes_tools::toolsets::get_all_toolsets();
+    for tool in WP13B_BROWSER_TOOLS {
+        assert!(
+            all.iter()
+                .any(|info| info.resolved_tools.iter().any(|t| t == tool)),
+            "tool '{tool}' must resolve in at least one static toolset's membership"
+        );
+    }
+}
+
+/// Gating: default config → all four browser tools enabled (toolset.browser default-on);
+/// toolset.browser=false → all four excluded from both the toggle set and the run schemas.
+#[test]
+fn wp13b_browser_tools_gated_by_toolset_browser() -> Result<()> {
+    // Default: no config keys → ts_enabled defaults to true for every family.
+    let default_configs = std::collections::HashMap::new();
+    let selection = AgentLoop::select_run_tools(&default_configs)?;
+    for tool in WP13B_BROWSER_TOOLS {
+        assert!(
+            selection.allowed_tools.contains(tool),
+            "{tool} must be enabled by default"
+        );
+        assert!(
+            selection
+                .tools
+                .iter()
+                .any(|t| t["function"]["name"].as_str() == Some(tool)),
+            "{tool} missing from default run schemas"
+        );
+    }
+
+    // Disabled: toolset.browser=false removes all four.
+    let mut off_configs = std::collections::HashMap::new();
+    off_configs.insert("toolset.browser".to_string(), "false".to_string());
+    let selection_off = AgentLoop::select_run_tools(&off_configs)?;
+    for tool in WP13B_BROWSER_TOOLS {
+        assert!(
+            !selection_off.allowed_tools.contains(tool),
+            "{tool} must be disabled"
+        );
+        assert!(
+            !selection_off
+                .tools
+                .iter()
+                .any(|t| t["function"]["name"].as_str() == Some(tool)),
+            "{tool} must not appear in run schemas when toolset.browser=false"
+        );
+    }
+    Ok(())
+}
+
+/// Dispatch: the agent's execute_tool arms route to hermes-tools and return clean JSON
+/// errors for no-op inputs (no Chrome launch, no panic).
+#[tokio::test]
+async fn wp13b_browser_dispatch_returns_clean_json_errors() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let session_id = format!("wp13b_dispatch_{}", uuid::Uuid::new_v4().simple());
+    let allowed: std::collections::HashSet<String> =
+        WP13B_BROWSER_TOOLS.iter().map(|s| s.to_string()).collect();
+
+    // Unknown action → German error JSON, no session launch.
+    let (name, out) = execute_tool(
+        "browser_exec",
+        r#"{"action": "teleport"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    assert_eq!(name, "browser_exec");
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], false, "Output: {out}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unbekannte action"),
+        "{out}"
+    );
+
+    // Dialog without an active session → clear German error (never fake success).
+    let (_, out) = execute_tool(
+        "browser_dialog",
+        r#"{"action": "accept", "session": "wp13b-none"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], false, "{out}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Kein Browser-Session aktiv"),
+        "{out}"
+    );
+
+    // Raw CDP without an active session → same clean error.
+    let (_, out) = execute_tool(
+        "browser_cdp",
+        r#"{"method": "Target.getTargets", "session": "wp13b-none"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], false, "{out}");
+
+    // Vault: missing host fails cleanly with validation error, while status reports cleanly.
+    let (_, out) = execute_tool(
+        "browser_vault",
+        r#"{"action": "save_login"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], false, "{out}");
+
+    let (_, status_out) = execute_tool(
+        "browser_vault",
+        r#"{"action": "status"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    let sv: Value = serde_json::from_str(&status_out)?;
+    assert_eq!(sv["success"], true, "{status_out}");
+    assert_eq!(sv["action"], "status", "{status_out}");
+    Ok(())
+}
+
+// ── WP-1.2: Agent-Dispatch → hermes-tools modules (todo_list, session_search, projects, connectors) ──
+
+/// Shared temp state root for the WP-1.2 dispatch tests. All tests set the same value via
+/// RUSTY_HERMES_STATE_ROOT, so parallel execution stays race-free; unique ids keep files apart.
+fn wp12_test_state_root() -> std::path::PathBuf {
+    static ROOT: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
+        let dir =
+            std::env::temp_dir().join(format!("hermes_wp12_agent_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create WP-1.2 temp state root");
+        dir
+    });
+    ROOT.clone()
+}
+
+fn set_wp12_state_root() {
+    unsafe { std::env::set_var("RUSTY_HERMES_STATE_ROOT", wp12_test_state_root()) };
+}
+
+/// todo_list via the agent executor: a write persists to <state_root>/todos/<session>.json and a
+/// follow-up read (fresh store instance) returns the persisted list.
+#[tokio::test]
+async fn wp12_todo_list_dispatch_persists_to_state_root() -> Result<()> {
+    let root = wp12_test_state_root();
+    set_wp12_state_root();
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let session_id = format!("wp12_todos_{}", uuid::Uuid::new_v4().simple());
+    let allowed: std::collections::HashSet<String> =
+        ["todo_list".to_string()].into_iter().collect();
+
+    // Write (replace) a fresh plan through the agent dispatch path.
+    let (_, out) = execute_tool(
+        "todo_list",
+        r#"{"todos": [{"id": "1", "content": "Phase A planen", "status": "in_progress"}, {"id": "2", "content": "Implementieren", "status": "pending"}]}"#,
+        &allowed, 65536, "smart", &db, &session_id, false, 300,
+    ).await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["summary"]["total"], 2, "Output: {}", out);
+
+    // State must be persisted under the temp state root.
+    let file = root.join("todos").join(format!("{}.json", session_id));
+    let raw = std::fs::read_to_string(&file)
+        .map_err(|e| anyhow::anyhow!("todo state missing at {}: {}", file.display(), e))?;
+    assert!(raw.contains("Phase A planen"), "persisted: {}", raw);
+
+    // Read (no todos) with a fresh store instance returns the persisted list.
+    let (_, out2) = execute_tool(
+        "todo_list",
+        r#"{}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        &session_id,
+        false,
+        300,
+    )
+    .await;
+    let v2: Value = serde_json::from_str(&out2)?;
+    assert_eq!(v2["todos"].as_array().unwrap().len(), 2, "Output: {}", out2);
+
+    Ok(())
+}
+
+/// session_search via the agent executor reaches the upstream-format module (JSON mode shapes).
+#[tokio::test]
+async fn wp12_session_search_dispatch_reaches_module() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("wp12_ss_a", "test", None)?;
+    db.append_message(
+        "wp12_ss_a",
+        &Message {
+            reasoning: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::User,
+            content: Some("Quantencomputer Benchmark Ergebnis".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )?;
+    let allowed: std::collections::HashSet<String> =
+        ["session_search".to_string()].into_iter().collect();
+
+    let (_, out) = execute_tool(
+        "session_search",
+        r#"{"query": "Quantencomputer"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out.contains(r#""mode":"discover""#), "Output: {}", out);
+    assert!(out.contains("wp12_ss_a"), "Output: {}", out);
+
+    Ok(())
+}
+
+/// desktop_project via the agent executor: create persists to <state_root>/projects.json and list sees it.
+#[tokio::test]
+async fn wp12_desktop_project_dispatch_persists() -> Result<()> {
+    let root = wp12_test_state_root();
+    set_wp12_state_root();
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let name = format!("WP12 Projekt {}", uuid::Uuid::new_v4().simple());
+    let allowed: std::collections::HashSet<String> =
+        ["desktop_project".to_string()].into_iter().collect();
+
+    let (_, out) = execute_tool(
+        "desktop_project",
+        &format!(
+            r#"{{"action": "create", "name": "{}", "path": "/tmp/wp12-repo"}}"#,
+            name
+        ),
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], true, "Output: {}", out);
+
+    // Persisted under the temp state root and visible via list.
+    let raw =
+        std::fs::read_to_string(root.join("projects.json")).expect("projects.json missing");
+    assert!(raw.contains(&name), "persisted: {}", raw);
+    let (_, out2) = execute_tool(
+        "desktop_project",
+        r#"{"action": "list"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(out2.contains(&name), "Output: {}", out2);
+
+    Ok(())
+}
+
+/// manage_connections via the agent executor: status answers locally and MCP install persists to
+/// <state_root>/connectors.json.
+#[tokio::test]
+async fn wp12_manage_connections_dispatch_persists() -> Result<()> {
+    let root = wp12_test_state_root();
+    set_wp12_state_root();
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let server = format!("wp12-mcp-{}", uuid::Uuid::new_v4().simple());
+    let allowed: std::collections::HashSet<String> =
+        ["manage_connections".to_string()].into_iter().collect();
+
+    // status (empty registry) answers from the local registry.
+    let (_, out_status) = execute_tool(
+        "manage_connections",
+        r#"{"action": "status"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert!(
+        out_status.contains("\"connectors\""),
+        "Output: {}",
+        out_status
+    );
+
+    // MCP install mutates + persists the local registry.
+    let (_, out) = execute_tool(
+        "manage_connections",
+        &format!(
+            r#"{{"action": "install", "connectors": [{{"name": "{}", "mcp": true}}]}}"#,
+            server
+        ),
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["success"], true, "Output: {}", out);
+
+    let raw =
+        std::fs::read_to_string(root.join("connectors.json")).expect("connectors.json missing");
+    assert!(raw.contains(&server), "persisted: {}", raw);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_clarify_answer_flow() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed: std::collections::HashSet<String> =
+        ["clarify".to_string()].into_iter().collect();
+
+    // Ungültige Eingabe → Fehlermeldung, kein Pending-Eintrag
+    let (name, out) = execute_tool(
+        "clarify",
+        r#"{"questions": []}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "current",
+        false,
+        300,
+    )
+    .await;
+    assert_eq!(name, "clarify");
+    assert!(out.contains("non-empty"), "Output: {}", out);
+
+    // Gültige Frage → Pending-Eintrag, dann Antwort aus separatem Task
+    let questions =
+        r#"{"questions": [{"question": "Testfrage?", "choices": ["Alpha", "Beta"]}]}"#;
+    let allowed2 = allowed.clone();
+    let db2 = db.clone();
+    let handle = tokio::spawn(async move {
+        execute_tool(
+            "clarify", questions, &allowed2, 65536, "smart", &db2, "current", false, 300,
+        )
+        .await
+    });
+
+    // Warten bis die Anfrage registriert ist (Polling)
+    let (id, sid) = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if let Some(p) = pending_clarifies()
+            .into_iter()
+            .find(|p| p["questions"][0]["question"] == "Testfrage?")
+        {
+            break (
+                p["id"].as_str().unwrap_or("").to_string(),
+                p["session_id"].as_str().unwrap_or("").to_string(),
+            );
+        }
+    };
+    assert!(!id.is_empty(), "Kein Pending-Eintrag gefunden");
+    assert_eq!(sid, "current");
+
+    // Antwort mit Recommended-Label → wird im Ergebnis gestrippt
+    assert!(answer_clarify(&id, json!({"q0": "Alpha (Recommended)"})));
+    let (name, out) = handle.await.unwrap();
+    assert_eq!(name, "clarify");
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["outcome"], "submitted");
+    assert_eq!(v["responses"][0]["status"], "answered");
+    assert_eq!(v["responses"][0]["user_response"], "Alpha");
+
+    // Unbekannte ID → false, kein Panic
+    assert!(!answer_clarify("unbekannt", json!({})));
+
+    // Cancel-Pfad: zweite Anfrage wird storniert
+    let db3 = db.clone();
+    let handle2 = tokio::spawn(async move {
+        execute_tool(
+            "clarify",
+            r#"{"questions": [{"question": "Cancel-Mi?", "choices": ["x"]}]}"#,
+            &allowed,
+            65536,
+            "smart",
+            &db3,
+            "current",
+            false,
+            300,
+        )
+        .await
+    });
+    let id2 = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if let Some(p) = pending_clarifies()
+            .into_iter()
+            .find(|p| p["questions"][0]["question"] == "Cancel-Mi?")
+        {
+            break p["id"].as_str().unwrap_or("").to_string();
+        }
+    };
+    assert!(cancel_clarify(&id2));
+    let (_, out2) = handle2.await.unwrap();
+    let v2: Value = serde_json::from_str(&out2)?;
+    assert_eq!(v2["outcome"], "cancelled");
+
+    Ok(())
+}
+
+/// Phase 2.6: Dangerous-Pattern im Modus „smart" → Approval-Wait, Approve/Deny/Yolo-Pfade.
+#[tokio::test]
+async fn test_approval_dangerous_flow() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed: std::collections::HashSet<String> =
+        ["terminal_exec".to_string()].into_iter().collect();
+
+    // Approve-Pfad: Dangerous-Command wartet auf Freigabe, wird dann ausgeführt
+    {
+        let db1 = db.clone();
+        let allowed1 = allowed.clone();
+        let handle = tokio::spawn(async move {
+            execute_tool(
+                "terminal_exec",
+                r#"{"cmd": "DROP TABLE users;"}"#,
+                &allowed1,
+                65536,
+                "smart",
+                &db1,
+                "current",
+                false,
+                30,
+            )
+            .await
+        });
+        let mut attempts = 0;
+        let id = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Some(p) = approval::pending_approvals()
+                .into_iter()
+                .find(|p| p["tool_name"] == "terminal_exec")
+            {
+                break p["id"].as_str().unwrap_or("").to_string();
+            }
+            attempts += 1;
+            if attempts > 500 {
+                panic!("Approval-Anfrage wurde nicht registriert (Timeout nach 10 s)");
+            }
+        };
+        assert!(approval::answer_approval(
+            &id,
+            approval::ApprovalDecision::Approve
+        ));
+        let (name, out) = handle.await.unwrap();
+        // terminal_exec liefert als erstes Tupel-Element ein Display-Label ("Befehl: …")
+        assert!(
+            name.starts_with("Befehl: DROP TABLE users;"),
+            "Name: {}",
+            name
+        );
+        assert!(!out.contains("Aktion abgelehnt"), "Output: {}", out);
+    }
+
+    // Deny-Pfad: Ablehnung → Tool-Call wird nicht ausgeführt
+    {
+        let db1 = db.clone();
+        let allowed1 = allowed.clone();
+        let handle = tokio::spawn(async move {
+            execute_tool(
+                "terminal_exec",
+                r#"{"cmd": "DROP TABLE orders;"}"#,
+                &allowed1,
+                65536,
+                "smart",
+                &db1,
+                "current",
+                false,
+                30,
+            )
+            .await
+        });
+        let mut attempts = 0;
+        let id = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Some(p) = approval::pending_approvals()
+                .into_iter()
+                .find(|p| p["tool_name"] == "terminal_exec")
+            {
+                break p["id"].as_str().unwrap_or("").to_string();
+            }
+            attempts += 1;
+            if attempts > 500 {
+                panic!("Approval-Anfrage wurde nicht registriert (Timeout nach 10 s)");
+            }
+        };
+        assert!(approval::answer_approval(
+            &id,
+            approval::ApprovalDecision::Deny
+        ));
+        let (_, out) = handle.await.unwrap();
+        assert!(out.contains("Aktion abgelehnt"), "Output: {}", out);
+    }
+
+    // Yolo-Pfad: „immer"-Modus + mutating Command wird NICHT blockiert (Yolo-Bypass)
+    {
+        let db1 = db.clone();
+        let allowed1 = allowed.clone();
+        let (name, out) = execute_tool(
+            "terminal_exec",
+            r#"{"cmd": "mkdir -p /tmp/yolo_dir_test"}"#,
+            &allowed1,
+            65536,
+            "immer",
+            &db1,
+            "current",
+            true,
+            30,
+        )
+        .await;
+        assert!(
+            name.starts_with("Befehl: mkdir -p /tmp/yolo_dir_test"),
+            "Name: {}",
+            name
+        );
+        assert!(!out.contains("Aktion blockiert"), "Output: {}", out);
+    }
+
+    // Immer-Pfad (ohne Yolo): mutating Command wird hart blockiert
+    {
+        let db1 = db.clone();
+        let allowed1 = allowed.clone();
+        let (_, out) = execute_tool(
+            "terminal_exec",
+            r#"{"cmd": "mkdir -p /tmp/immer_dir_test"}"#,
+            &allowed1,
+            65536,
+            "immer",
+            &db1,
+            "current",
+            false,
+            30,
+        )
+        .await;
+        assert!(out.contains("Aktion blockiert"), "Output: {}", out);
+    }
+
+    Ok(())
+}
+
+/// Serialisiert alle Tests, die den globalen Agent-Event-Hook nutzen — parallele Tests würden
+/// sich sonst gegenseitig den Hook wegnehmen und Event-Assertions flaky scheitern.
+static EVENT_HOOK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Phase 2.5: /moa-Turn — Parallel-Advisor-Queries + Guidance-Injection ins Hauptmodell.
+#[tokio::test]
+async fn test_moa_turn_flow() -> Result<()> {
+    // Mock: erste zwei Antworten = Advisor (parallel), dritte = Finalantwort des Hauptmodells
+    let port = start_mock_provider(vec![
+        (
+            0,
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Advisor-Antwort A"}}]}"#
+                .to_string(),
+        ),
+        (
+            0,
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Advisor-Antwort B"}}]}"#
+                .to_string(),
+        ),
+        (
+            0,
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"MoA-Finalantwort"}}]}"#
+                .to_string(),
+        ),
+    ])
+    .await;
+
+    // MoA-Events über den Agent-Event-Hook sammeln
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let ev_hook = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        ev_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(payload);
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("moa_s1", "test", None)?;
+    db.set_config("model.provider", "lmstudio")?;
+    db.set_config(
+        "LMSTUDIO_BASE_URL",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    db.set_config("model", "main-model")?;
+    db.set_config("moa.reference_models", "local:advisor-a,local:advisor-b")?;
+    db.set_config("moa.layers", "1")?;
+
+    let agent = AgentLoop::new(db.clone());
+    let out = agent
+        .run_turn("moa_s1", "/moa Was ist Mixture of Agents?")
+        .await?;
+
+    // Finalantwort kommt vom Hauptmodell (Aggregator)
+    assert_eq!(out.response, "MoA-Finalantwort");
+
+    // Persistierte User-Message ohne /moa-Präfix
+    let msgs = db.get_messages("moa_s1")?;
+    let user_contents: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert!(
+        user_contents.contains(&"Was ist Mixture of Agents?"),
+        "Persist: {:?}",
+        user_contents
+    );
+
+    // MoA-Events: started (2 Advisor, 1 Layer) + completed (ok=2, failed=0)
+    let evs = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    set_agent_event_hook(None);
+    let started = evs.iter().find(|e| e["type"] == "moa_started");
+    assert!(
+        started.is_some(),
+        "Events: {:?}",
+        evs.iter().map(|e| &e["type"]).collect::<Vec<_>>()
+    );
+    assert_eq!(started.unwrap()["advisors"].as_array().unwrap().len(), 2);
+    assert_eq!(started.unwrap()["layers"], 1);
+    let completed = evs.iter().find(|e| e["type"] == "moa_completed");
+    assert!(completed.is_some());
+    assert_eq!(completed.unwrap()["ok"], 2);
+    assert_eq!(completed.unwrap()["failed"], 0);
+
+    Ok(())
+}
+
+/// Phase 2.5: /moa ohne Reference-Modelle → moa_skipped-Event, Turn läuft normal weiter.
+#[tokio::test]
+async fn test_moa_skipped_without_refs() -> Result<()> {
+    let port = start_mock_provider(vec![(
+        0,
+        200,
+        r#"{"choices":[{"message":{"role":"assistant","content":"Normalantwort"}}]}"#
+            .to_string(),
+    )])
+    .await;
+
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let ev_hook = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        ev_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(payload);
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("moa_s2", "test", None)?;
+    db.set_config("model.provider", "lmstudio")?;
+    db.set_config(
+        "LMSTUDIO_BASE_URL",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    db.set_config("model", "main-model")?;
+
+    let agent = AgentLoop::new(db.clone());
+    let out = agent.run_turn("moa_s2", "/moa Testfrage").await?;
+    assert_eq!(out.response, "Normalantwort");
+
+    let evs = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    set_agent_event_hook(None);
+    let skipped = evs.iter().find(|e| e["type"] == "moa_skipped");
+    assert!(
+        skipped.is_some(),
+        "Events: {:?}",
+        evs.iter().map(|e| &e["type"]).collect::<Vec<_>>()
+    );
+
+    Ok(())
+}
+
+/// Phase 2.7: delegate_task — spawn → Subagent läuft im Hintergrund (Mock-Provider) → completed + Ergebnis.
+#[tokio::test]
+async fn test_delegate_task_flow() -> Result<()> {
+    // Mock: Antworten der Child-Agenten (1x async spawn, 1x wait=true spawn)
+    let port = start_mock_provider(vec![
+        (
+            0,
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Subagent-Ergebnis"}}]}"#
+                .to_string(),
+        ),
+        (
+            0,
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Subagent-Ergebnis"}}]}"#
+                .to_string(),
+        ),
+    ])
+    .await;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    // Supervisor für diesen Test starten (im Gateway läuft er prozessweit)
+    start_delegation_supervisor(SwappedDb::new(db.clone()));
+    db.set_config("model.provider", "lmstudio")?;
+    db.set_config(
+        "LMSTUDIO_BASE_URL",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    db.set_config("model", "main-model")?;
+    // Parent-Session muss existieren (FK auf async_delegations)
+    db.create_session("parent_s1", "test", None)?;
+
+    let allowed: std::collections::HashSet<String> =
+        ["delegate_task".to_string()].into_iter().collect();
+
+    // spawn → sofortige Rückgabe mit Delegation-ID
+    let (name, out) = execute_tool(
+        "delegate_task",
+        r#"{"goal": "Testaufgabe für Subagent"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "parent_s1",
+        false,
+        30,
+    )
+    .await;
+    assert_eq!(name, "delegate_task");
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["status"], "started");
+    let del_id = v["delegation_id"].as_str().unwrap().to_string();
+
+    // Auf Abschluss warten (Polling mit Timeout)
+    let mut attempts = 0;
+    let d = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Some(d) = db
+            .get_delegation(&del_id)?
+            .filter(|d| d.status != "running")
+        {
+            break d;
+        }
+        attempts += 1;
+        if attempts > 200 {
+            panic!("Delegation läuft nach 10 s immer noch");
+        }
+    };
+    assert_eq!(
+        d.status, "completed",
+        "Status: {} Fehler: {:?}",
+        d.status, d.error
+    );
+    assert!(
+        d.result_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("Subagent-Ergebnis")
+    );
+
+    // Live-Transkript liegt in der Child-Session
+    let msgs = db.get_messages(&d.child_session_id)?;
+    assert!(!msgs.is_empty(), "Child-Session ist leer");
+
+    // action=status liefert den Endstatus
+    let (_, out2) = execute_tool(
+        "delegate_task",
+        &format!(r#"{{"action": "status", "id": "{}"}}"#, del_id),
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "parent_s1",
+        false,
+        30,
+    )
+    .await;
+    assert!(out2.contains("completed"), "Output: {}", out2);
+
+    // action=list enthält die Delegation
+    let (_, out3) = execute_tool(
+        "delegate_task",
+        r#"{"action": "list"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "parent_s1",
+        false,
+        30,
+    )
+    .await;
+    assert!(out3.contains(&del_id), "Output: {}", out3);
+
+    // spawn mit wait=true wartet synchron und leert das ungesammelte Tracking für parent_s1
+    let (_, wait_out) = execute_tool(
+        "delegate_task",
+        r#"{"goal": "Synchrones Warten testen", "wait": true, "wait_seconds": 10}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "parent_s1",
+        false,
+        30,
+    )
+    .await;
+    let wv: Value = serde_json::from_str(&wait_out)?;
+    assert_eq!(wv["status"], "completed");
+    assert!(
+        wv["result_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Subagent-Ergebnis")
+    );
+    // Bereits per status / wait=true eingesammelte Delegationen lösen keinen doppelten Watcher aus
+    assert!(
+        take_session_delegations("parent_s1").is_empty(),
+        "Collected status/wait delegations should already be cleared"
+    );
+
+    // Ein rein asynchron gestarteter Subagent ohne status/wait bleibt bis take_session_delegations getrackt
+    let (_, async2_out) = execute_tool(
+        "delegate_task",
+        r#"{"goal": "Uncollected async subagent"}"#,
+        &allowed,
+        65536,
+        "smart",
+        &db,
+        "parent_s1",
+        false,
+        30,
+    )
+    .await;
+    let a2v: Value = serde_json::from_str(&async2_out)?;
+    let async2_id = a2v["delegation_id"].as_str().unwrap().to_string();
+    let tracked = take_session_delegations("parent_s1");
+    assert!(
+        tracked.contains(&async2_id),
+        "Uncollected async delegation must be tracked: {tracked:?}"
+    );
+    assert!(
+        take_session_delegations("parent_s1").is_empty(),
+        "take_session_delegations drains tracked IDs"
+    );
+    // Sauber warten, bis auch async2_id beendet ist (DELEGATION_RUNNING freigeben)
+    for _ in 0..100 {
+        if let Ok(Some(d)) = db.get_delegation(&async2_id)
+            && d.status != "running"
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    Ok(())
+}
+
+/// Minimaler Mock-OpenAI-Provider auf TCP-Ebene (keine extra Dependencies).
+/// `responses`: Vektor von (Delay-in-ms, HTTP-Status, JSON-Antwort); nach Verbrauch → Fallback-Finalantwort.
+async fn start_mock_provider(responses: Vec<(u64, u16, String)>) -> u16 {
+    start_mock_provider_with_content_type("application/json", responses).await
+}
+
+async fn start_mock_provider_with_content_type(
+    content_type: &str,
+    responses: Vec<(u64, u16, String)>,
+) -> u16 {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let content_type = content_type.to_string();
+    let responses = Arc::new(responses);
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (responses, counter, content_type) = (
+                Arc::clone(&responses),
+                Arc::clone(&counter),
+                content_type.clone(),
+            );
+            tokio::spawn(async move {
+                // Request-Header lesen bis \r\n\r\n (Body ist für den Mock irrelevant)
+                let mut data: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 65536];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            data.extend_from_slice(&buf[..n]);
+                            if String::from_utf8_lossy(&data).contains("\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // WP-1.4: Request-Body gemäß Content-Length ablesen, bevor geantwortet wird —
+                // sonst RST Windows-Sockets mit unlesenen Daten (>~64KB) und reqwest meldet
+                // "error sending request" für große Tool-Payloads (WP-1.4 Kanban-Schemas).
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_text = String::from_utf8_lossy(&data[..pos]);
+                    let content_length = header_text
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower.strip_prefix("content-length:").map(str::to_string)
+                        })
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let mut remaining =
+                        content_length.saturating_sub((data.len() - (pos + 4)) as u64);
+                    while remaining > 0 {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => remaining = remaining.saturating_sub(n as u64),
+                        }
+                    }
+                }
+                let idx = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let (delay_ms, status, body) = responses.get(idx).cloned().unwrap_or((
+                    0,
+                    200u16,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"MOCK-FALLBACK"}}]}"#.to_string(),
+                ));
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                let status_line = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "ERROR"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    status_line,
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    port
+}
+
+#[tokio::test]
+async fn test_turn_abort() -> Result<()> {
+    // Provider antwortet erst nach 400 ms (simulierte Generierung)
+    let port = start_mock_provider(vec![(
+        400,
+        200,
+        r#"{"choices":[{"message":{"role":"assistant","content":"Zu spät — abgebrochen"}}]}"#
+            .to_string(),
+    )])
+    .await;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("abort_test", "test", None)?;
+    db.set_config(
+        "custom.endpoint.url",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    let agent = AgentLoop::new(db.clone());
+
+    let handle = tokio::spawn(async move { agent.run_turn("abort_test", "Test").await });
+
+    // Warten bis der Turn registriert ist, dann Stop anfordern (während der "Generierung")
+    loop {
+        if request_abort("abort_test") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let res = handle.await.unwrap()?;
+    assert!(res.aborted, "Turn muss als abgebrochen markiert sein");
+    assert!(
+        res.response.contains("gestoppt"),
+        "Response: {}",
+        res.response
+    );
+
+    // Registry-Eintrag ist aufgeräumt (RAII-TurnGuard)
+    assert!(!request_abort("abort_test"));
+    Ok(())
+}
+
+/// Phase 3: `send_message` / `react_to_message` über die Platform-Sender-Registry.
+#[tokio::test]
+async fn test_platform_tools() -> Result<()> {
+    use crate::platform_registry as pr;
+
+    pr::clear_platform_senders();
+    pr::register_platform_sender(pr::PlatformSender {
+        name: "telegram",
+        send_fn: Arc::new(|chat_id, content| {
+            let chat = chat_id.to_string();
+            let len = content.len();
+            Box::pin(async move { Ok(format!("tg-{}:{}", chat, len)) })
+        }),
+        react_fn: Some(Arc::new(move |_chat_id, message_id, _emoji| {
+            let mid = message_id.to_string();
+            Box::pin(async move {
+                if mid.is_empty() {
+                    Err("message_id fehlt".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        })),
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed: std::collections::HashSet<String> = ["send_message", "react_to_message"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    // send_message → Erfolg mit Message-ID
+    let (name, out) = execute_tool(
+        "send_message",
+        r#"{"platform":"telegram","chat_id":"c1","content":"Hallo"}"#,
+        &allowed,
+        4096,
+        "smart",
+        &db,
+        "sess-1",
+        false,
+        30,
+    )
+    .await;
+    assert_eq!(name, "send_message");
+    assert!(out.contains("tg-c1"), "unexpected: {}", out);
+
+    // react_to_message → Erfolg
+    let (_, out) = execute_tool(
+        "react_to_message",
+        r#"{"platform":"telegram","message_id":"m1","chat_id":"c1","emoji":"👍"}"#,
+        &allowed,
+        4096,
+        "smart",
+        &db,
+        "sess-1",
+        false,
+        30,
+    )
+    .await;
+    assert!(out.contains("gesetzt"), "unexpected: {}", out);
+
+    // Unbekannte Plattform → klare Fehlermeldung mit verfügbaren Plattformen
+    let (_, out) = execute_tool(
+        "send_message",
+        r#"{"platform":"discord","chat_id":"c1","content":"x"}"#,
+        &allowed,
+        4096,
+        "smart",
+        &db,
+        "sess-1",
+        false,
+        30,
+    )
+    .await;
+    assert!(out.contains("nicht aktiv"), "unexpected: {}", out);
+
+    pr::clear_platform_senders();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_turn_steering() -> Result<()> {
+    // Antwort 1: Tool-Call (execute_code mit 1 s Sleep → deterministisches Fenster),
+    // Antwort 2+: Finalantwort.
+    let tool_call_body = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_mock_1","type":"function","function":{"name":"execute_code","arguments":"{\"code\": \"import time; time.sleep(1); print('ok')\"}"}}]}}]}"#;
+    let final_body = r#"{"choices":[{"message":{"role":"assistant","content":"MOCK-FINAL"}}]}"#;
+    let port = start_mock_provider(vec![
+        (0, 200, tool_call_body.to_string()),
+        (0, 200, final_body.to_string()),
+    ])
+    .await;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("steer_test", "test", None)?;
+    db.set_config(
+        "custom.endpoint.url",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    let agent = AgentLoop::new(db.clone());
+
+    let handle = tokio::spawn(async move { agent.run_turn("steer_test", "Test").await });
+
+    // Warten bis der Assistant-Schritt mit Tool-Call persistiert ist (Tool läuft jetzt)
+    loop {
+        let msgs = db.get_messages("steer_test").unwrap_or_default();
+        if msgs
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.tool_calls.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Tool (Python-Sleep) läuft noch → Steering-Nachricht sicher vor dem nächsten Loop-Check einstellbar
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(steer_turn(
+        "steer_test",
+        "Steering-Testnachricht".to_string()
+    ));
+
+    let res = handle.await.unwrap()?;
+    assert!(!res.aborted);
+    assert_eq!(res.response, "MOCK-FINAL");
+
+    // Out-of-Band-Nachricht wurde als User-Message persistiert
+    let msgs = db.get_messages("steer_test")?;
+    assert!(
+        msgs.iter()
+            .any(|m| m.role == Role::User
+                && m.content.as_deref() == Some("Steering-Testnachricht")),
+        "Steering-Nachricht fehlt in der History"
+    );
+    Ok(())
+}
+
+/// Serialisiert Tests, die den globalen Agent-Event-Hook nutzen (Race-Schutz zwischen Tests).
+async fn event_hook_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
+/// Phase 2.2: Fallback-Kette — Primärmodell schlägt mit 503 (Unavailable) fehl →
+/// Fallback-Modell antwortet, `model_fallback`-Event wird emittiert.
+#[tokio::test]
+async fn test_provider_fallback() -> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    // Primär-Endpoint: immer 503; Fallback-Endpoint: Erfolg
+    let port_primary =
+        start_mock_provider(vec![(0, 503, r#"{"error":"overloaded"}"#.to_string())]).await;
+    let port_fallback = start_mock_provider(vec![(
+        0,
+        200,
+        r#"{"choices":[{"message":{"role":"assistant","content":"MOCK-FALLBACK-WIN"}}]}"#
+            .to_string(),
+    )])
+    .await;
+
+    // model_fallback-Events über den Event-Hook erfassen
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        if payload.get("type").and_then(|t| t.as_str()) == Some("model_fallback") {
+            cap_clone.lock().unwrap().push(payload);
+        }
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("fallback_test", "test", None)?;
+    // Primär: lmstudio via custom.endpoint.url → port_primary
+    db.set_config(
+        "custom.endpoint.url",
+        &format!("http://127.0.0.1:{}/v1", port_primary),
+    )?;
+    // Fallback-Kandidat "lmstudio:fallback-model" löst LMSTUDIO_BASE_URL auf → port_fallback
+    db.set_config(
+        "LMSTUDIO_BASE_URL",
+        &format!("http://127.0.0.1:{}/v1", port_fallback),
+    )?;
+    db.set_config("fallback_providers", "lmstudio:fallback-model")?;
+    let agent = AgentLoop::new(db.clone());
+
+    let res = agent.run_turn("fallback_test", "Test").await?;
+    set_agent_event_hook(None);
+
+    assert!(!res.aborted);
+    assert_eq!(res.response, "MOCK-FALLBACK-WIN");
+
+    // model_fallback-Event mit korrektem Kandidaten emittiert
+    let events = captured.lock().unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "genau ein Fallback-Event erwartet: {:?}",
+        events
+    );
+    assert_eq!(events[0]["active_model"], "fallback-model");
+    assert_eq!(events[0]["active_provider"], "lmstudio");
+
+    Ok(())
+}
+
+/// Phase 2.1: Token-Budget-Kompression — LLM-Summary wird persistiert, Mittelteil deaktiviert, Event emittiert.
+#[tokio::test]
+async fn test_context_compression() -> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    // Mock: Aufruf 1 = Kompressions-Summary, Aufruf 2 = Finalantwort
+    let port = start_mock_provider(vec![
+        (0, 200, r###"{"choices":[{"message":{"role":"assistant","content":"## Goal\nTest. ## Completed Actions\n1. SEED history — ok [tool: test]"}}]}"###.to_string()),
+        (0, 200, r#"{"choices":[{"message":{"role":"assistant","content":"MOCK-COMPRESSED-FINAL"}}]}"#.to_string()),
+    ]).await;
+
+    // context_compressed-Events erfassen
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        if payload.get("type").and_then(|t| t.as_str()) == Some("context_compressed") {
+            cap_clone.lock().unwrap().push(payload);
+        }
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("compression_test", "test", None)?;
+    // Kleines Fenster → 30 Nachrichten à ~200 Zeichen überschreiten die Schwelle (50% von 1000 Tokens)
+    db.set_config(
+        "custom.endpoint.url",
+        &format!("http://127.0.0.1:{}/v1", port),
+    )?;
+    db.set_config("compression.context_length", "1000")?;
+
+    // History seeden: 30 User/Assistant-Nachrichten
+    for i in 0..30 {
+        let role = if i % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        db.append_message(
+            "compression_test",
+            &Message {
+                reasoning: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                role,
+                content: Some(format!("Nachricht {}: {}", i, "x".repeat(200))),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )?;
+    }
+
+    let agent = AgentLoop::new(db.clone());
+    let res = agent.run_turn("compression_test", "Test").await?;
+    set_agent_event_hook(None);
+
+    assert!(!res.aborted);
+    assert_eq!(res.response, "MOCK-COMPRESSED-FINAL");
+
+    // Compaction-Summary persistiert (System-Nachricht mit Marker)
+    let msgs = db.get_messages("compression_test")?;
+    let summary_count = msgs
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("[CONTEXT-COMPACTION]")
+        })
+        .count();
+    assert_eq!(summary_count, 1, "genau eine Compaction-Summary erwartet");
+
+    // Mittelteil deaktiviert: alte Nachricht nicht mehr in der aktiven History
+    let old_content = format!("Nachricht 5: {}", "x".repeat(200));
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.content.as_deref() == Some(old_content.as_str())),
+        "Mittelteil-Nachricht muss deaktiviert sein"
+    );
+
+    // context_compressed-Event emittiert
+    let events = captured.lock().unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "genau ein Kompressions-Event erwartet: {:?}",
+        events
+    );
+    assert!(events[0]["summarized_messages"].as_u64().unwrap_or(0) >= 3);
+
+    Ok(())
+}
+
+#[test]
+fn system_prompt_prefers_active_profile_soul_and_memory() {
+    // Eindeutiger Profil-Name; Env ist prozessglobal → Guard räumt garantiert auf.
+    let prof = format!("testprof_{}", std::process::id());
+    let dir = StateDb::profile_db_path(&prof)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    std::fs::create_dir_all(&dir).ok();
+    let marker_soul = format!("TESTPROBE-SOUL-MARKER-{}", prof);
+    let marker_mem = format!("TESTPROBE-MEM-MARKER-{}", prof);
+    std::fs::write(dir.join("SOUL.md"), &marker_soul).unwrap();
+    std::fs::write(dir.join("MEMORY.md"), &marker_mem).unwrap();
+
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("RUSTY_HERMES_PROFILE");
+            }
+            if let Some(p) = StateDb::profile_db_path(&self.0).parent() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+    let _guard = Guard(prof.clone());
+    unsafe {
+        std::env::set_var("RUSTY_HERMES_PROFILE", &prof);
+    }
+
+    let agent = AgentLoop::new(Arc::new(StateDb::open_in_memory().unwrap()));
+    let prompt = agent.get_system_prompt();
+    assert!(
+        prompt.contains(&marker_soul),
+        "Profil-SOUL.md muss Vorrang vor globalen Kandidaten haben"
+    );
+    assert!(
+        prompt.contains(&marker_mem),
+        "Profil-MEMORY.md muss in die Persona injiziert werden"
+    );
+}
+
+#[test]
+fn system_prompt_injects_dependency_freshness_rule_by_default_and_respects_toggle() {
+    let agent = AgentLoop::new(Arc::new(StateDb::open_in_memory().unwrap()));
+    let default_prompt = agent.get_system_prompt();
+    assert!(
+        default_prompt.contains("Dependency-Aktualität & CVE-Hygiene"),
+        "Standard-System-Prompt muss Dependency-Aktualität & CVE-Hygiene enthalten"
+    );
+    assert!(
+        default_prompt.contains("dependency-security-hygiene"),
+        "Standard-System-Prompt muss auf Skill dependency-security-hygiene verweisen"
+    );
+    assert!(
+        default_prompt.contains("niemals ungefragt") && default_prompt.contains("Konsequenzen"),
+        "Standard-System-Prompt muss Auto-Patching verbieten und Konsequenzen-Abwägung fordern"
+    );
+
+    let mut overrides = HashMap::new();
+    overrides.insert("security.enforce_fresh_deps".to_string(), "false".to_string());
+    let disabled_prompt = agent.get_system_prompt_with_overrides(&overrides);
+    assert!(
+        !disabled_prompt.contains("# Dependency-Aktualität & CVE-Hygiene (Pflichtregel)"),
+        "Wenn security.enforce_fresh_deps=false gesetzt ist, darf der Pflichtblock nicht injiziert werden"
+    );
+}
+
+#[test]
+fn system_prompt_loads_user_and_workspace_agents_md() {
+    let base = std::env::temp_dir().join(format!("hermes_ctx_test_{}", std::process::id()));
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let _ = std::fs::write(base.join("USER.md"), "TESTPROBE-GLOBAL-USER-MARKER");
+    let _ = std::fs::write(ws.join("AGENTS.md"), "TESTPROBE-WORKSPACE-AGENTS-MARKER");
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("RUSTY_HERMES_HOME");
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(base.clone());
+    unsafe {
+        std::env::set_var("RUSTY_HERMES_HOME", base.to_string_lossy().as_ref());
+    }
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.set_config("terminal.cwd", ws.to_string_lossy().as_ref()).unwrap();
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    assert!(prompt.contains("TESTPROBE-GLOBAL-USER-MARKER"));
+    assert!(prompt.contains("TESTPROBE-WORKSPACE-AGENTS-MARKER"));
+}
+
+#[test]
+fn system_prompt_loads_profile_soul_agents_user_memory() {
+    let prof = format!("testprof_all_{}_{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let db_path = StateDb::profile_db_path(&prof);
+    let dir = db_path.parent().expect("profile dir").to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+
+    let m_soul = format!("MARKER-SOUL-{}", prof);
+    let m_agents = format!("MARKER-AGENTS-{}", prof);
+    let m_user = format!("MARKER-USER-{}", prof);
+    let m_mem = format!("MARKER-MEMORY-{}", prof);
+    std::fs::write(dir.join("SOUL.md"), &m_soul).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), &m_agents).unwrap();
+    std::fs::write(dir.join("USER.md"), &m_user).unwrap();
+    std::fs::write(dir.join("MEMORY.md"), &m_mem).unwrap();
+
+    let db = Arc::new(StateDb::open_for_profile(&prof, &db_path).unwrap());
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    assert!(prompt.contains(&m_soul), "Profil-SOUL.md fehlt im System-Prompt");
+    assert!(prompt.contains(&m_agents), "Profil-AGENTS.md fehlt im System-Prompt");
+    assert!(prompt.contains(&m_user), "Profil-USER.md fehlt im System-Prompt");
+    assert!(prompt.contains(&m_mem), "Profil-MEMORY.md fehlt im System-Prompt");
+}
+
+#[test]
+fn system_prompt_uses_custom_personality_preset_instruction() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.set_config("display.personality", "Pirat").unwrap();
+    db.set_config(
+        "display.personality_presets",
+        r#"[{"name":"Pirat","prompt":"Sprich knapp wie ein technischer Schiffskapitän."}]"#,
+    )
+    .unwrap();
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    assert!(prompt.contains("Pirat"));
+    assert!(prompt.contains("Sprich knapp wie ein technischer Schiffskapitän."));
+}
+
+#[test]
+fn delegation_matrix_resolves_role_keywords_and_profile_persona() {
+    let rules = vec![
+        DelegationMatrixRule {
+            id: "lesen".to_string(),
+            task: "Lesen & Recherche".to_string(),
+            keywords: "lesen,suche,doku,readme".to_string(),
+            profile: "Blacky-fast".to_string(),
+            model: "qwen-fast".to_string(),
+            toolset: "readonly".to_string(),
+            instructions: "Nur lesen, keine Dateien ändern.".to_string(),
+        },
+        DelegationMatrixRule {
+            id: "analyse".to_string(),
+            task: "Analyse & Architektur".to_string(),
+            keywords: "analyse,architektur,ursache,debug".to_string(),
+            profile: "Blacky_Master".to_string(),
+            model: String::new(),
+            toolset: "readonly".to_string(),
+            instructions: String::new(),
+        },
+    ];
+
+    let by_role = resolve_delegation_matrix_rule(&rules, Some("lesen"), "irgendwas").unwrap();
+    assert_eq!(by_role.profile, "Blacky-fast");
+    assert_eq!(by_role.model, "qwen-fast");
+
+    let by_kw = resolve_delegation_matrix_rule(
+        &rules,
+        None,
+        "Bitte eine tiefe Analyse der Ursache durchführen",
+    )
+    .unwrap();
+    assert_eq!(by_kw.id, "analyse");
+    assert_eq!(by_kw.profile, "Blacky_Master");
+
+    // _delegation.profile lädt die SOUL.md des Ziel-Profils in get_system_prompt_with_overrides
+    let prof = format!(
+        "matrix_prof_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let db_path = StateDb::profile_db_path(&prof);
+    let prof_dir = db_path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&prof_dir).unwrap();
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(prof_dir.clone());
+    let marker = format!("MATRIX-SOUL-{}", prof);
+    std::fs::write(prof_dir.join("SOUL.md"), &marker).unwrap();
+
+    let agent = AgentLoop::new(Arc::new(StateDb::open_in_memory().unwrap()));
+    let mut overrides = HashMap::new();
+    overrides.insert("_delegation.profile".to_string(), prof.clone());
+    let sub_prompt = agent.get_system_prompt_with_overrides(&overrides);
+    assert!(sub_prompt.contains(&marker), "Ziel-Profil SOUL.md fehlt");
+}
+
+// ── WP-1.1: Toolset-Gating (per-run) ────────────────────────────────────────────────
+
+/// Helper: tool names of the selected run tools, in schema order (owned).
+fn select_names(configs: &HashMap<String, String>) -> Vec<String> {
+    AgentLoop::select_run_tools(configs)
+        .expect("tool selection must succeed")
+        .tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Gating default: no toolset configured → lean core list (34 tools); niche families opt-in.
+#[test]
+fn gating_default_no_toolset_keeps_full_list() {
+    let owned = select_names(&HashMap::new());
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        vec![
+            "terminal_exec",
+            "process_manage",
+            "fs_list",
+            "fs_read",
+            "fs_write",
+            "git_status",
+            "todo_list",
+            "search_files",
+            "patch",
+            "web_search",
+            "web_extract",
+            "execute_code",
+            "session_search",
+            "memory",
+            "skills_list",
+            "skill_view",
+            "desktop_project",
+            "manage_connections",
+            "vision_analyze",
+            "desktop_preview",
+            "drive_preview",
+            "read_terminal",
+            "set_theme",
+            "annotate_preview",
+            "read_window_below",
+            "focus_pane",
+            "show_tip",
+            "gui_tour",
+            "close_terminal",
+            "browser_exec",
+            "browser_cdp",
+            "browser_dialog",
+            "browser_vault",
+            "clarify",
+            "delegate_task",
+            "send_message",
+            "react_to_message",
+        ]
+    );
+    assert!(!names.contains(&"kanban_show"));
+    assert!(!names.contains(&"feishu_doc_read"));
+    assert!(!names.contains(&"yb_query_group_info"));
+}
+
+#[test]
+fn gating_full_profile_and_opt_in_toggles_restore_niche_tools() {
+    let mut full_cfg = HashMap::new();
+    full_cfg.insert("toolset.profile".to_string(), "full".to_string());
+    assert_eq!(select_names(&full_cfg).len(), 71);
+
+    let mut kanban_cfg = HashMap::new();
+    kanban_cfg.insert("toolset.kanban".to_string(), "true".to_string());
+    let with_kanban = select_names(&kanban_cfg);
+    assert_eq!(with_kanban.len(), 37 + 15);
+    assert!(with_kanban.iter().any(|n| n == "kanban_show"));
+}
+
+/// Gating default: existing toggles still drop disabled tools cleanly.
+#[test]
+fn gating_default_toggles_only_unchanged() {
+    let mut configs = HashMap::new();
+    configs.insert("toolset.terminal".to_string(), "false".to_string());
+    let owned = select_names(&configs);
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(names.len(), 36, "only terminal_exec must be dropped from core");
+    assert!(!names.contains(&"terminal_exec"));
+}
+
+#[tokio::test]
+async fn test_skills_list_and_skill_view_tools() -> Result<()> {
+    let base = std::env::temp_dir().join(format!(
+        "hermes_skill_tools_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let skill_dir = base.join("skills").join("demo-rust-skill");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-rust-skill\ndescription: Demo skill for Rust tests\n---\n\n# Demo Skill Body\nStep 1: Run cargo test.",
+    )?;
+
+    struct Guard(std::path::PathBuf, Option<std::ffi::OsString>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.1 {
+                    Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                    None => std::env::remove_var("RUSTY_HERMES_HOME"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let old_rh = std::env::var_os("RUSTY_HERMES_HOME");
+    let _guard = Guard(base.clone(), old_rh);
+    unsafe {
+        std::env::set_var("RUSTY_HERMES_HOME", &base);
+    }
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed = AgentLoop::select_run_tools(&HashMap::new())?.allowed_tools;
+    assert!(allowed.contains("skills_list"));
+    assert!(allowed.contains("skill_view"));
+
+    let (t1, out1) = execute_tool(
+        "skills_list",
+        r#"{"query":"demo-rust"}"#,
+        &allowed,
+        16384,
+        "smart",
+        &db,
+        "skill_sess",
+        false,
+        30,
+    )
+    .await;
+    assert_eq!(t1, "skills_list");
+    let v1: Value = serde_json::from_str(&out1)?;
+    assert_eq!(v1["ok"], true);
+    assert!(v1["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "demo-rust-skill"));
+
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured_clone = captured.clone();
+    set_agent_event_hook(Some(Arc::new(move |ev: Value| {
+        if let Ok(mut g) = captured_clone.lock() {
+            g.push(ev);
+        }
+    })));
+    let (t2, out2) = execute_tool(
+        "skill_view",
+        r#"{"name":"demo-rust-skill"}"#,
+        &allowed,
+        16384,
+        "smart",
+        &db,
+        "skill_sess",
+        false,
+        30,
+    )
+    .await;
+    set_agent_event_hook(None);
+
+    assert_eq!(t2, "skill_view: demo-rust-skill");
+    assert!(out2.contains("Demo Skill Body"), "{out2}");
+    let events = captured.lock().unwrap();
+    assert!(
+        events.iter().any(|e| e["type"] == "skill_loaded" && e["name"] == "demo-rust-skill"),
+        "skill_loaded event missing: {:?}",
+        events
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_memory_tool_dispatch_persists_and_injects() -> Result<()> {
+    let base = std::env::temp_dir().join(format!("hermes_mem_tool_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base)?;
+
+    struct Cleanup(std::path::PathBuf, Option<std::ffi::OsString>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.1 {
+                    Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                    None => std::env::remove_var("RUSTY_HERMES_HOME"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let old_rh = std::env::var_os("RUSTY_HERMES_HOME");
+    let _cleanup = Cleanup(base.clone(), old_rh);
+    unsafe {
+        std::env::set_var("RUSTY_HERMES_HOME", base.to_string_lossy().as_ref());
+    }
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed = AgentLoop::select_run_tools(&HashMap::new())?.allowed_tools;
+    assert!(allowed.contains("memory"));
+
+    let (name, out) = execute_tool(
+        "memory",
+        r#"{"action":"add","content":"TESTPROBE-PERSISTENT-MEMORY-FACT"}"#,
+        &allowed,
+        16384,
+        "smart",
+        &db,
+        "mem_sess",
+        false,
+        30,
+    )
+    .await;
+    assert_eq!(name, "memory");
+    let v: Value = serde_json::from_str(&out)?;
+    assert_eq!(v["ok"], true);
+    assert!(base.join("MEMORY.md").is_file());
+
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    assert!(
+        prompt.contains("TESTPROBE-PERSISTENT-MEMORY-FACT"),
+        "Saved memory must be injected into system prompt"
+    );
+    Ok(())
+}
+
+#[test]
+fn format_active_skills_prompt_uses_relative_paths_and_caps_descriptions() {
+    let base = std::path::PathBuf::from(r"C:\Users\test\AppData\Local\rusty-hermes\skills");
+    let long_desc = "Beschreibung ".repeat(20);
+    let skills = vec![
+        (
+            "weather-visualizer".to_string(),
+            Some(long_desc),
+            Some(base.join("weather-visualizer").join("SKILL.md")),
+        ),
+        (
+            "external-skill".to_string(),
+            Some("Kurz".to_string()),
+            Some(std::path::PathBuf::from(r"C:\repo\.agents\skills\ext\SKILL.md")),
+        ),
+    ];
+    let rendered = format_active_skills_prompt(&base, &skills);
+    assert!(rendered.contains("Basis: `C:\\Users\\test\\AppData\\Local\\rusty-hermes\\skills`"));
+    assert!(rendered.contains("[weather-visualizer/SKILL.md]"));
+    assert!(rendered.contains("…"));
+    assert!(rendered.contains(r"[C:\repo\.agents\skills\ext\SKILL.md]"));
+}
+
+#[tokio::test]
+async fn terminal_exec_respects_toolset_toggle_and_configured_cwd() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let tmp_dir = std::env::temp_dir().join(format!("hermes_term_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let cwd_str = tmp_dir.to_string_lossy().to_string();
+    db.set_config("terminal.cwd", &cwd_str)?;
+
+    // 1) Mit deaktiviertem Toolset `toolset.terminal = "false"` wird `terminal_exec` blockiert.
+    let mut disabled_cfg = HashMap::new();
+    disabled_cfg.insert("toolset.terminal".to_string(), "false".to_string());
+    let disabled_sel = AgentLoop::select_run_tools(&disabled_cfg)?;
+    let (_name, blocked_out) = execute_tool(
+        "terminal_exec",
+        r#"{"cmd":"echo blocked"}"#,
+        &disabled_sel.allowed_tools,
+        16384,
+        "smart",
+        &db,
+        "term_disabled",
+        false,
+        5,
+    )
+    .await;
+    assert!(
+        blocked_out.contains("deaktiviert"),
+        "deaktiviertes terminal-Toolset muss blockieren: {blocked_out}"
+    );
+
+    // 2) Mit aktivem Toolset führt `terminal_exec` im konfigurierten `terminal.cwd` aus.
+    let enabled_sel = AgentLoop::select_run_tools(&HashMap::new())?;
+    assert!(enabled_sel.allowed_tools.contains("terminal_exec"));
+    let (_name, ok_out) = execute_tool(
+        "terminal_exec",
+        r#"{"cmd":"pwd"}"#,
+        &enabled_sel.allowed_tools,
+        16384,
+        "smart",
+        &db,
+        "term_enabled",
+        false,
+        5,
+    )
+    .await;
+    let norm_out = ok_out.replace('\\', "/").to_ascii_lowercase();
+    let canon = tmp_dir
+        .canonicalize()
+        .unwrap_or_else(|_| tmp_dir.clone())
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let norm_cwd = canon.trim_start_matches("//?/");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        norm_out.contains(norm_cwd),
+        "terminal_exec sollte im konfigurierten terminal.cwd ({norm_cwd}) laufen: {ok_out}"
+    );
+    Ok(())
+}
+
+/// Gating active: `toolset=file` → exactly the set's tools (fork-mapped), schema order.
+#[test]
+fn gating_active_file_set_filters_to_membership() {
+    let mut configs = HashMap::new();
+    configs.insert("toolset".to_string(), "file".to_string());
+    // file = read_file, write_file, patch, search_files → fork: fs_read, fs_write, patch, search_files
+    let owned = select_names(&configs);
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(names, vec!["fs_read", "fs_write", "search_files", "patch"]);
+}
+
+/// Gating active: set membership intersects the existing per-tool toggles.
+#[test]
+fn gating_active_set_intersects_existing_toggles() {
+    let mut configs = HashMap::new();
+    configs.insert("toolset".to_string(), "file".to_string());
+    configs.insert("toolset.edit".to_string(), "false".to_string());
+    let owned = select_names(&configs);
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(names, vec!["fs_read", "fs_write", "search_files"]);
+}
+
+/// Gating active: `web` set maps to the fork's web tools only.
+#[test]
+fn gating_active_web_set() {
+    let mut configs = HashMap::new();
+    configs.insert("toolset".to_string(), "web".to_string());
+    let owned = select_names(&configs);
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    assert_eq!(names, vec!["web_search", "web_extract"]);
+}
+
+/// Gating active: unknown toolset name → Err naming the set.
+#[test]
+fn gating_unknown_toolset_errors() {
+    let mut configs = HashMap::new();
+    configs.insert("toolset".to_string(), "definitely-not-a-set".to_string());
+    let err = AgentLoop::select_run_tools(&configs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("definitely-not-a-set"),
+        "error must name the set: {err}"
+    );
+}
+
+#[test]
+fn active_skills_default_enabled_and_respect_false_toggle() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!(
+        "hermes-agent-skills-test-{}-{nanos}",
+        std::process::id()
+    ));
+    let alpha_dir = tmp.join("alpha-skill");
+    let beta_dir = tmp.join("beta-skill");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(alpha_dir.join("SKILL.md"), "# Alpha Helper\nHilft sofort.").unwrap();
+    std::fs::write(beta_dir.join("SKILL.md"), "# Beta Helper\nDisabled test.").unwrap();
+
+    let mut configs = HashMap::new();
+    configs.insert("skill.beta-skill.enabled".to_string(), "false".to_string());
+    configs.insert("skill.remote-config-only.enabled".to_string(), "true".to_string());
+
+    let active = resolve_active_skills_from_roots(&configs, std::slice::from_ref(&tmp));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let names: Vec<&str> = active.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["alpha-skill", "remote-config-only"]);
+    assert_eq!(active[0].1.as_deref(), Some("Alpha Helper"));
+}
+
+#[tokio::test]
+async fn streaming_turn_emits_reasoning_delta_and_assistant_delta_separately() -> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+
+    let sse_body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Think A \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<think>Think B</think>Answer!\"}}],\"finish_reason\":\"stop\"}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let port = start_mock_provider_with_content_type("text/event-stream", vec![(0, 200, sse_body)]).await;
+
+    let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        ev_clone.lock().unwrap().push(payload);
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("stream_reason_test", "test", None)?;
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", port))?;
+    let agent = AgentLoop::new(db);
+    let out = agent.run_turn("stream_reason_test", "hello").await?;
+    set_agent_event_hook(None);
+
+    assert_eq!(out.response, "Answer!");
+    assert_eq!(out.reasoning.as_deref(), Some("Think A Think B"));
+
+    let recorded = events.lock().unwrap();
+    let r_deltas: String = recorded
+        .iter()
+        .filter(|e| e["type"] == "reasoning_delta")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    let a_deltas: String = recorded
+        .iter()
+        .filter(|e| e["type"] == "assistant_delta")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(r_deltas, "Think A Think B");
+    assert_eq!(a_deltas, "Answer!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_turn_forwards_temperature_top_p_and_records_session_usage() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+
+    let captured = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let cap_clone = Arc::clone(&captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else { return };
+        let mut buf = Vec::new();
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 || buf.len() > 65536 {
+                return;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len: usize = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf[header_end..buf.len().min(header_end + content_len)]) {
+            *cap_clone.lock().unwrap() = Some(v);
+        }
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Ok\"}}]}
+
+",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"total_tokens\":60}}
+
+",
+            "data: [DONE]
+
+"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
+            sse
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("usage_test_sess", "test", None)?;
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", port))?;
+    db.set_config("agent.temperature", "0.75")?;
+    db.set_config("agent.top_p", "0.9")?;
+    let agent = AgentLoop::new(db.clone());
+    let out = agent.run_turn("usage_test_sess", "hello").await?;
+    set_agent_event_hook(None);
+
+    let sent = captured.lock().unwrap().clone().expect("provider body captured");
+    assert!((sent["temperature"].as_f64().unwrap() - 0.75).abs() < 1e-3);
+    assert!((sent["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-3);
+    assert_eq!(out.prompt_tokens, 42);
+    assert_eq!(out.completion_tokens, 18);
+    assert_eq!(out.last_prompt_tokens, 42);
+    assert_eq!(out.api_calls, 1);
+    assert!(out.duration_secs.is_some());
+    assert_eq!(db.get_session_token_details("usage_test_sess")?, (42, 18, 42, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_mode_accepts_english_manual_and_off_variants() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let allowed: std::collections::HashSet<String> = ["fs_write".to_string()].into_iter().collect();
+    let (_name, out_manual) = execute_tool(
+        "fs_write",
+        r#"{"path":"foo.txt","content":"x"}"#,
+        &allowed,
+        16384,
+        "manual",
+        &db,
+        "s_manual",
+        false,
+        5,
+    )
+    .await;
+    assert!(out_manual.contains("blockiert"), "manual should block mutating: {out_manual}");
+
+    let (_name, out_always) = execute_tool(
+        "fs_write",
+        r#"{"path":"foo.txt","content":"x"}"#,
+        &allowed,
+        16384,
+        "always",
+        &db,
+        "s_always",
+        false,
+        5,
+    )
+    .await;
+    assert!(out_always.contains("blockiert"), "always should block mutating: {out_always}");
+
+    let write_target = std::env::temp_dir().join(format!("hermes_auto_approve_test_{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&write_target);
+    let write_args = serde_json::json!({
+        "path": write_target.to_string_lossy(),
+        "content": "ok"
+    })
+    .to_string();
+    let (_name, out_auto) = execute_tool(
+        "fs_write",
+        &write_args,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s_auto",
+        false,
+        1,
+    )
+    .await;
+    assert!(
+        !out_auto.contains("blockiert") && !out_auto.contains("abgelehnt"),
+        "auto should execute mutating tool without prompt: {out_auto}"
+    );
+    assert_eq!(std::fs::read_to_string(&write_target).unwrap(), "ok");
+    let _ = std::fs::remove_file(&write_target);
+
+    // Truncated tool_call arguments must sanitize to valid JSON object for LM Studio / OpenAI Jinja templates
+    let truncated = r#"{"path":"solingen.html","content":"<!DOCTYPE html><html><body>unclosed"#;
+    let sanitized = sanitize_tool_call_arguments_json(truncated);
+    let parsed: Value = serde_json::from_str(&sanitized).expect("sanitized arguments must be valid JSON");
+    assert!(parsed.is_object());
+
+    // Default: max_tokens syncs with context length (max_tokens = Kontextlänge)
+    let mut cfg_map = std::collections::HashMap::new();
+    cfg_map.insert("compression.context_length".to_string(), "131072".to_string());
+    cfg_map.insert("agent.max_tokens".to_string(), "16384".to_string());
+    assert_eq!(AgentLoop::resolve_max_tokens(&cfg_map), 131072);
+
+    // When parameterized manually (agent.max_tokens_sync_context = false), explicit agent.max_tokens wins
+    cfg_map.insert("agent.max_tokens_sync_context".to_string(), "false".to_string());
+    assert_eq!(AgentLoop::resolve_max_tokens(&cfg_map), 16384);
+
+    // Multi-line YAML frontmatter description extraction (never returns 'name: ...' or '>')
+    let sample_skill = "---\nname: weather-visualizer\ndescription: >\n  Baut bei jeder Wetteranfrage automatisch eine interaktive\n  HTML-Visualisierung und öffnet sie im Preview-Fenster.\n---\n# Weather Visualizer\n";
+    let extracted = extract_skill_description(sample_skill).expect("description extracted");
+    assert!(extracted.starts_with("Baut bei jeder Wetteranfrage"));
+    assert!(extracted.contains("HTML-Visualisierung"));
+}
+
+#[tokio::test]
+async fn oneshot_completion_honors_custom_endpoint_url_and_api_key() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let captured_auth: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let auth_clone = captured_auth.clone();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+        for line in req_text.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("authorization")
+            {
+                *auth_clone.lock().unwrap() = Some(v.trim().to_string());
+            }
+        }
+        let body = r#"{"choices":[{"message":{"content":"Summary ok"}}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("model.provider", "MOCK")?;
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", port))?;
+    db.set_config("CUSTOM_API_KEY", "test-key")?;
+    let out = oneshot_completion(&db, "Summarize this", Some(512)).await?;
+    assert_eq!(out, "Summary ok");
+    assert_eq!(
+        captured_auth.lock().unwrap().as_deref(),
+        Some("Bearer test-key")
+    );
+    Ok(())
+}
+
+#[test]
+fn turn_timeout_ignores_compression_timeout_and_honors_agent_timeout() {
+    let mut cfgs = std::collections::HashMap::new();
+    cfgs.insert("auxiliary.compression.timeout".to_string(), "180".to_string());
+    cfgs.insert("compression.timeout".to_string(), "120".to_string());
+    assert_eq!(
+        AgentLoop::resolve_timeout_secs(
+            &cfgs,
+            &["agent.timeout", "model.timeout", "request_timeout_seconds"],
+            900
+        ),
+        900
+    );
+    assert_eq!(
+        AgentLoop::resolve_timeout_secs(
+            &cfgs,
+            &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+            180
+        ),
+        180
+    );
+    cfgs.insert("agent.timeout".to_string(), "1800".to_string());
+    assert_eq!(
+        AgentLoop::resolve_timeout_secs(
+            &cfgs,
+            &["agent.timeout", "model.timeout", "request_timeout_seconds"],
+            900
+        ),
+        1800
+    );
+}
+
+#[tokio::test]
+async fn run_turn_ensures_missing_session_and_auto_titles_once() -> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+
+    let sse_body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Alles klar!\"}}],\"finish_reason\":\"stop\"}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let port = start_mock_provider_with_content_type("text/event-stream", vec![(0, 200, sse_body)]).await;
+
+    let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        ev_clone.lock().unwrap().push(payload);
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    // Deliberately do NOT call create_session beforehand!
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", port))?;
+    let agent = AgentLoop::new(db.clone());
+    let out = agent.run_turn("missing_sess_42", "Wetter in Solingen morgen?").await?;
+    set_agent_event_hook(None);
+
+    assert_eq!(out.response, "Alles klar!");
+    let summary = db
+        .get_session_summary("missing_sess_42")?
+        .expect("run_turn must ensure missing session");
+    assert_eq!(summary.title.as_deref(), Some("Wetter in Solingen morgen?"));
+    assert!(summary.model.is_some());
+
+    let recorded = events.lock().unwrap();
+    assert!(
+        recorded.iter().any(|e| {
+            e["type"] == "session_title"
+                && e["session_id"] == "missing_sess_42"
+                && e["title"] == "Wetter in Solingen morgen?"
+        }),
+        "expected session_title event in {recorded:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_turn_emits_tool_generating_and_tool_call_with_matching_id() -> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+
+    let sse1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_live_1\",\"function\":{\"name\":\"todo_list\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"action\\\":\\\"list\\\"}\"}}]}}],\"finish_reason\":\"tool_calls\"}\n\n",
+        "data: [DONE]\n\n"
+    ).to_string();
+    let sse2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Erledigt\"}}],\"finish_reason\":\"stop\"}\n\n",
+        "data: [DONE]\n\n"
+    ).to_string();
+    let port = start_mock_provider_with_content_type("text/event-stream", vec![(0, 200, sse1), (0, 200, sse2)]).await;
+
+    let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |payload: Value| {
+        ev_clone.lock().unwrap().push(payload);
+    })));
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", port))?;
+    let agent = AgentLoop::new(db.clone());
+    let out = agent.run_turn("tool_gen_test", "Todos prüfen").await?;
+    set_agent_event_hook(None);
+
+    assert_eq!(out.response, "Erledigt");
+    let rec = events.lock().unwrap();
+    let gen_pos = rec.iter().position(|e| e["type"] == "tool.generating" && e["call_id"] == "call_live_1" && e["name"] == "todo_list");
+    let tc_pos = rec.iter().position(|e| e["type"] == "tool_call" && e["call_id"] == "call_live_1" && e["name"] == "todo_list");
+    assert!(gen_pos.is_some(), "expected tool.generating event: {rec:?}");
+    assert!(tc_pos.is_some(), "expected tool_call event: {rec:?}");
+    assert!(gen_pos.unwrap() < tc_pos.unwrap(), "tool.generating must precede tool_call");
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_readonly_tools_execute_concurrently_and_preserve_order() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target_port = target_listener.local_addr()?.port();
+    let a_clone = active.clone();
+    let m_clone = max_seen.clone();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            let a = a_clone.clone();
+            let m = m_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let cur = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                m.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let label = if req.contains("/first") { "ALPHA-DATA" } else { "BETA-DATA" };
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<p>{label}</p>");
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let tc_json = serde_json::json!([
+        {"id": "call_p1", "type": "function", "function": {"name": "web_extract", "arguments": format!("{{\"url\":\"http://127.0.0.1:{target_port}/first\"}}")}},
+        {"id": "call_p2", "type": "function", "function": {"name": "web_extract", "arguments": format!("{{\"url\":\"http://127.0.0.1:{target_port}/second\"}}")}}
+    ]);
+    let resp1 = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"","tool_calls":tc_json},"finish_reason":"tool_calls"}]}).to_string();
+    let resp2 = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"Fertig parallel"},"finish_reason":"stop"}]}).to_string();
+    let provider_port = start_mock_provider_with_content_type("application/json", vec![(0, 200, resp1), (0, 200, resp2)]).await;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{}/v1", provider_port))?;
+    let agent = AgentLoop::new(db.clone());
+    let out = agent.run_turn("parallel_ro_test", "Lade beide").await?;
+
+    assert_eq!(out.response, "Fertig parallel");
+    assert_eq!(out.tool_calls.len(), 2);
+    assert!(out.tool_calls[0].output.contains("ALPHA-DATA"), "first result order preserved");
+    assert!(out.tool_calls[1].output.contains("BETA-DATA"), "second result order preserved");
+    assert_eq!(max_seen.load(std::sync::atomic::Ordering::SeqCst), 2, "expected concurrent execution of read-only tools");
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_exec_persists_session_cwd_and_env_across_calls() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let base = std::env::temp_dir().join(format!("hermes_shell_state_{}", std::process::id()));
+    let sub = base.join("nested_dir");
+    std::fs::create_dir_all(&sub)?;
+    let allowed: std::collections::HashSet<String> = ["terminal_exec".to_string()].into_iter().collect();
+    let sid = format!("shell_state_{}", std::process::id());
+    db.create_session(&sid, "chat", None)?;
+    db.set_config("terminal.cwd", base.to_string_lossy().as_ref())?;
+
+    let (_, _) = execute_tool(
+        "terminal_exec",
+        r#"{"cmd":"cd nested_dir; $env:HERMES_PERSIST_OK = 'ja42'"}"#,
+        &allowed,
+        16384,
+        "smart",
+        &db,
+        &sid,
+        true,
+        5,
+    ).await;
+
+    let (_, out) = execute_tool(
+        "terminal_exec",
+        r#"{"cmd":"Write-Output ((Get-Location).Path + '|' + $env:HERMES_PERSIST_OK)"}"#,
+        &allowed,
+        16384,
+        "smart",
+        &db,
+        &sid,
+        true,
+        5,
+    ).await;
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(out.to_ascii_lowercase().contains("nested_dir"), "cwd muss persistieren: {out}");
+    assert!(out.contains("|ja42"), "env muss persistieren: {out}");
+    Ok(())
+}
+
+#[test]
+fn clean_generated_session_title_and_manual_rename_guard_work() -> Result<()> {
+    assert_eq!(
+        clean_generated_session_title("<think>hmm</think> \"Roermond Wetterbericht.\""),
+        Some("Roermond Wetterbericht".to_string())
+    );
+    let db = StateDb::open_in_memory()?;
+    db.create_session("s1", "chat", None)?;
+    let orig = db.set_session_title_if_empty("s1", "Lange Frage zum Wetter in Roermond bitte ausführlich")?.unwrap();
+    // Simuliere manuelle Umbenennung durch Nutzer -> Guard darf nicht überschreiben!
+    db.update_session_title("s1", "Mein eigener Titel")?;
+    assert!(!db.update_session_title_if_matches("s1", &orig, "LLM Kurztitel")?);
+    assert_eq!(db.get_session_summary("s1")?.unwrap().title.as_deref(), Some("Mein eigener Titel"));
+    Ok(())
+}
+
+#[test]
+fn system_prompt_includes_current_local_date() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    let year = chrono::Local::now().format("%Y").to_string();
+    assert!(prompt.contains("Aktuelles Datum & Uhrzeit:"), "Datum fehlt im Prompt");
+    assert!(prompt.contains(&year), "Aktuelles Jahr {year} fehlt im Prompt");
+}
+
+#[test]
+fn system_prompt_respects_configured_iana_timezone() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.set_config("timezone", "Asia/Tokyo").unwrap();
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+    assert!(
+        prompt.contains("Asia/Tokyo"),
+        "Konfigurierte IANA-Zeitzone fehlt im Prompt: {prompt}"
+    );
+}
+
+#[test]
+fn push_history_message_with_mode_builds_multimodal_or_text_parts() {
+    let msg = Message {
+        id: "img_1".to_string(),
+        role: Role::User,
+        content: Some("und auf dem".to_string()),
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        attachments: Some(vec![hermes_types::Attachment {
+            name: Some("regal.jpg".to_string()),
+            mime: Some("image/jpeg".to_string()),
+            data_url: "data:image/jpeg;base64,/9j/4AAQ".to_string(),
+            ..Default::default()
+        }]),
+        timestamp: chrono::Utc::now(),
+    };
+
+    let mut native_msgs = Vec::new();
+    push_history_message_with_mode(&mut native_msgs, &msg, true);
+    let content = &native_msgs[0]["content"];
+    assert!(content.is_array(), "native mode must build OpenAI parts array");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "und auf dem");
+    assert_eq!(content[1]["type"], "image_url");
+    assert_eq!(content[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/4AAQ");
+
+    let mut text_msgs = Vec::new();
+    push_history_message_with_mode(&mut text_msgs, &msg, false);
+    let text_content = text_msgs[0]["content"].as_str().expect("text mode uses string");
+    assert!(text_content.contains("und auf dem"));
+    assert!(text_content.contains("regal.jpg"));
+}
+
+#[test]
+fn prepare_attachments_decodes_text_and_writes_binary_to_disk() {
+    use base64::Engine as _;
+    let db = SwappedDb::new(Arc::new(StateDb::open_in_memory().unwrap()));
+    let text_b64 = base64::engine::general_purpose::STANDARD.encode("Hallo Welt\nZeile 2");
+    let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 mock binary");
+
+    let prepared = prepare_attachments_for_turn(
+        &db,
+        "test_att_sess",
+        &[
+            hermes_types::Attachment {
+                name: Some("notes.md".into()),
+                mime: Some("text/markdown".into()),
+                data_url: format!("data:text/markdown;base64,{text_b64}"),
+                ..Default::default()
+            },
+            hermes_types::Attachment {
+                name: Some("report.pdf".into()),
+                mime: Some("application/pdf".into()),
+                data_url: format!("data:application/pdf;base64,{pdf_b64}"),
+                ..Default::default()
+            },
+        ],
+    );
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].text_content.as_deref(), Some("Hallo Welt\nZeile 2"));
+    assert!(prepared[0].data_url.is_empty());
+
+    let pdf_path = prepared[1].local_path.as_deref().expect("binary pdf saved to disk");
+    assert!(std::path::Path::new(pdf_path).exists());
+    let _ = std::fs::remove_file(pdf_path);
+
+    let user_msg = Message {
+        id: "u1".into(),
+        role: Role::User,
+        content: Some("Bitte pruefen".into()),
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        attachments: Some(prepared),
+        timestamp: chrono::Utc::now(),
+    };
+    let mut api_msgs = Vec::new();
+    push_history_message_with_mode(&mut api_msgs, &user_msg, true);
+    let rendered = api_msgs[0]["content"].as_str().expect("non-image attachments keep string content");
+    assert!(rendered.contains("<attachment name=\"notes.md\" mime=\"text/markdown\">"));
+    assert!(rendered.contains("Hallo Welt\nZeile 2"));
+    assert!(rendered.contains("report.pdf"));
+    assert!(rendered.contains("Lokal gespeichert unter:"));
+}
+
+#[tokio::test]
+async fn api_max_retries_controls_transient_inference_retries() -> Result<()> {
+    let err_503 = r#"{"error":{"message":"terminated"}}"#.to_string();
+    let ok_200 = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": "Gerettet nach Retry"}, "finish_reason": "stop"}]
+    })
+    .to_string();
+
+    // Mit agent.api_max_retries = 2: 503 + 503 + 200 -> Erfolg
+    let port_ok = start_mock_provider_with_content_type(
+        "application/json",
+        vec![(0, 503, err_503.clone()), (0, 503, err_503.clone()), (0, 200, ok_200.clone())],
+    )
+    .await;
+    let db1 = Arc::new(StateDb::open_in_memory()?);
+    db1.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{port_ok}/v1"))?;
+    db1.set_config("agent.api_max_retries", "2")?;
+    let out1 = AgentLoop::new(db1).run_turn("retry_ok", "Hallo").await?;
+    assert_eq!(out1.response, "Gerettet nach Retry");
+
+    // Mit agent.api_max_retries = 0: bricht beim ersten 503 sofort ab
+    let port_no = start_mock_provider_with_content_type(
+        "application/json",
+        vec![(0, 503, err_503), (0, 200, ok_200)],
+    )
+    .await;
+    let db0 = Arc::new(StateDb::open_in_memory()?);
+    db0.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{port_no}/v1"))?;
+    db0.set_config("agent.api_max_retries", "0")?;
+    let out0 = AgentLoop::new(db0).run_turn("retry_zero", "Hallo").await?;
+    assert!(out0.response.contains("Inferenz-Server antwortet nicht"), "{}", out0.response);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_personality_and_file_read_max_chars_are_enforced() -> Result<()> {
+    let tmp_dir = std::env::temp_dir().join(format!("hermes_read_cap_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let big_file = tmp_dir.join("big.txt");
+    let content = "A".repeat(2500);
+    std::fs::write(&big_file, &content)?;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("display.personality", "Concise")?;
+    db.set_config("file_read_max_chars", "1000")?;
+
+    let agent = AgentLoop::new(db.clone());
+    let prompt = agent.get_system_prompt();
+    assert!(prompt.contains("Concise"), "personality missing in prompt");
+
+    let allowed: std::collections::HashSet<String> =
+        ["fs_read".to_string()].into_iter().collect();
+    let (_name, out) = execute_tool(
+        "fs_read",
+        &serde_json::json!({ "path": big_file.to_string_lossy() }).to_string(),
+        &allowed,
+        100_000,
+        "smart",
+        &db,
+        "sess-read-cap",
+        true,
+        30,
+    )
+    .await;
+    assert!(out.contains("file_read_max_chars=1000"), "{out}");
+    assert!(out.chars().count() < 1200, "output not capped: {}", out.len());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_tool_guarded_redacts_secrets_and_clips_output() -> Result<()> {
+    let tmp_dir = std::env::temp_dir().join(format!("hermes_redact_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let secret_file = tmp_dir.join("secrets.txt");
+    let payload = format!(
+        "token: sk-secretKey1234567890abcd Bearer eyJhbGciOiJIUzI1NiJ9.payload12345 --password supersecret {}\n",
+        "Z".repeat(2500)
+    );
+    std::fs::write(&secret_file, &payload)?;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("security.redact_secrets", "true")?;
+    db.set_config("permissions.redact_passwords", "true")?;
+    db.set_config("permissions.output_clip_chars", "1050")?;
+
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&db.get_all_configs()?);
+    let allowed: std::collections::HashSet<String> =
+        ["fs_read".to_string()].into_iter().collect();
+
+    let (summary, out) = execute_tool_guarded(
+        "fs_read",
+        &serde_json::json!({ "path": secret_file.to_string_lossy() }).to_string(),
+        &allowed,
+        100_000,
+        "smart",
+        &db,
+        "sess-redact",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+
+    assert!(!summary.contains("sk-secretKey"), "{summary}");
+    assert!(!out.contains("sk-secretKey1234567890abcd"), "{out}");
+    assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9.payload12345"), "{out}");
+    assert!(!out.contains("supersecret"), "{out}");
+    assert!(out.contains("REDACTED"), "{out}");
+    assert!(out.contains("output_clip_chars"), "{out}");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_tool_guarded_blocks_paths_urls_and_terminal_paths() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("permissions.blocked_paths", r"C:\Windows, C:\Users\*\*.ssh")?;
+    db.set_config("permissions.allow_localhost", "false")?;
+    db.set_config("security.allow_private_urls", "false")?;
+
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&db.get_all_configs()?);
+    let allowed: std::collections::HashSet<String> = [
+        "search_files",
+        "git_status",
+        "browser_exec",
+        "terminal_exec",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let (_, out_search) = execute_tool_guarded(
+        "search_files",
+        &serde_json::json!({ "pattern": "foo", "target": "files", "path": r"C:\Windows\System32" }).to_string(),
+        &allowed,
+        50_000,
+        "smart",
+        &db,
+        "sess-blocks",
+        false,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(out_search.contains("gesperrt"), "{out_search}");
+
+    let (_, out_git) = execute_tool_guarded(
+        "git_status",
+        &serde_json::json!({ "path": r"C:\Users\alice\.ssh" }).to_string(),
+        &allowed,
+        50_000,
+        "smart",
+        &db,
+        "sess-blocks",
+        false,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(out_git.contains("gesperrt"), "{out_git}");
+
+    let (_, out_browser) = execute_tool_guarded(
+        "browser_exec",
+        &serde_json::json!({ "action": "navigate", "url": "http://127.0.0.1:8808/api/status" }).to_string(),
+        &allowed,
+        50_000,
+        "smart",
+        &db,
+        "sess-blocks",
+        false,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(out_browser.contains("blockiert"), "{out_browser}");
+
+    let (_, out_term) = execute_tool_guarded(
+        "terminal_exec",
+        &serde_json::json!({ "cmd": r"dir C:\Users\alice\.ssh\id_rsa" }).to_string(),
+        &allowed,
+        50_000,
+        "smart",
+        &db,
+        "sess-blocks",
+        false,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(out_term.contains("blockiert"), "{out_term}");
+    Ok(())
+}
+
+#[test]
+fn stagnation_error_detector_classifies_accurately() {
+    assert!(is_tool_error_output("Fehler: Datei nicht gefunden"));
+    assert!(is_tool_error_output("Befehl blockiert (permissions.prevent_destructive): rm -rf /"));
+    assert!(is_tool_error_output("Pfad ist gesperrt (permissions.blocked_paths): C:\\Windows"));
+    assert!(is_tool_error_output(r#"{"ok":false,"error":"denied"}"#));
+    assert!(is_tool_failure("Befehl: cargo test (Exit-Code: 101)", "error[E0425]"));
+    assert!(!is_tool_failure("Befehl: cargo test (Exit-Code: 0)", "test result: ok. 12 passed"));
+    assert!(!is_tool_error_output("Working tree clean (keine ungespeicherten Änderungen)."));
+}
+
+#[test]
+fn terminal_backend_builder_enforces_docker_and_ssh_without_local_fallback() {
+    let local = build_isolated_terminal_command(
+        "cargo test",
+        "cargo test",
+        &TerminalBackendConfig {
+            backend: "local".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(local, IsolatedCommand::Local("cargo test".into()));
+
+    let docker = build_isolated_terminal_command(
+        "ls -la",
+        "wrapped",
+        &TerminalBackendConfig {
+            backend: "docker".into(),
+            docker_container: Some("hermes-sandbox".into()),
+            docker_workdir: Some("/workspace".into()),
+            docker_shell: Some("bash".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        docker,
+        IsolatedCommand::Direct {
+            program: "docker".into(),
+            argv: vec![
+                "exec".into(),
+                "-i".into(),
+                "-w".into(),
+                "/workspace".into(),
+                "hermes-sandbox".into(),
+                "bash".into(),
+                "-c".into(),
+                "ls -la".into(),
+            ],
+        }
+    );
+
+    let ssh = build_isolated_terminal_command(
+        "uname -a",
+        "wrapped",
+        &TerminalBackendConfig {
+            backend: "ssh".into(),
+            ssh_host: Some("dev@10.0.0.42".into()),
+            ssh_port: Some(2222),
+            ssh_identity_file: Some("C:\\Users\\dev\\.ssh\\id_ed25519".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ssh,
+        IsolatedCommand::Direct {
+            program: "ssh".into(),
+            argv: vec![
+                "-o".into(),
+                "BatchMode=yes".into(),
+                "-o".into(),
+                "ConnectTimeout=10".into(),
+                "-p".into(),
+                "2222".into(),
+                "-i".into(),
+                "C:\\Users\\dev\\.ssh\\id_ed25519".into(),
+                "dev@10.0.0.42".into(),
+                "uname -a".into(),
+            ],
+        }
+    );
+
+    // Missing or injected container/host must fail without local fallback
+    assert!(build_isolated_terminal_command(
+        "echo hi",
+        "echo hi",
+        &TerminalBackendConfig {
+            backend: "docker".into(),
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(build_isolated_terminal_command(
+        "echo hi",
+        "echo hi",
+        &TerminalBackendConfig {
+            backend: "docker".into(),
+            docker_container: Some("--privileged".into()),
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(build_isolated_terminal_command(
+        "echo hi",
+        "echo hi",
+        &TerminalBackendConfig {
+            backend: "ssh".into(),
+            ssh_host: Some("host;rm -rf /".into()),
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(build_isolated_terminal_command(
+        "echo hi",
+        "echo hi",
+        &TerminalBackendConfig {
+            backend: "kubernetes".into(),
+            ..Default::default()
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn adaptive_tool_loop_budget_hint_and_batch_signature() {
+    assert!(build_step_budget_hint(0, 3).is_none());
+    assert!(build_step_budget_hint(1, 4).is_none());
+    let hint = build_step_budget_hint(2, 4).expect("warning 2 steps before max_steps");
+    assert!(hint.contains("Noch 2 Werkzeug-Schritte"));
+    assert!(build_step_budget_hint(3, 4).is_none());
+
+    let sig1 = tool_batch_signature(&[
+        ("c1".into(), "fs_read".into(), r#"{"path":"a.rs"}"#.into()),
+        ("c2".into(), "grep".into(), "  \"pat\"  ".into()),
+    ]);
+    let sig2 = tool_batch_signature(&[
+        ("c9".into(), "fs_read".into(), r#"{"path":"a.rs"}"#.into()),
+        ("c10".into(), "grep".into(), r#""pat""#.into()),
+    ]);
+    assert_eq!(sig1, sig2);
+    assert!(sig1.starts_with("fs_read:{\"path\":\"a.rs\"}|grep:"));
+}
+
+#[test]
+fn test_is_image_unsupported_error_matches_and_ignores_unrelated() {
+    assert!(is_image_unsupported_error(
+        "Inferenzfehler HTTP 400 Bad Request: {\"error\":\"The provided messages contain images, but qwen3.8-27b-gen_002 does not support image input\"}"
+    ));
+    assert!(is_image_unsupported_error("Model is not multimodal / missing mmproj"));
+    assert!(is_image_unsupported_error("Failed to load mmproj model"));
+    assert!(!is_image_unsupported_error("maximum context length exceeded (32768 tokens)"));
+    assert!(!is_image_unsupported_error("invalid json schema in tool arguments"));
+}
+
+#[test]
+fn test_strip_images_from_api_messages_collapses_array_to_string_with_note() {
+    let mut msgs = vec![
+        json!({ "role": "system", "content": "sys" }),
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Siehe Fehler im Screenshot" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,BBB" } }
+            ]
+        }),
+    ];
+    let count = strip_images_from_api_messages(&mut msgs, "qwen3.8-27b-gen_002");
+    assert_eq!(count, 2);
+    let content = msgs[1]["content"].as_str().expect("collapsed to string");
+    assert!(content.contains("Siehe Fehler im Screenshot"));
+    assert!(content.contains("2 Bild-Anhänge übersprungen"));
+    assert!(content.contains("qwen3.8-27b-gen_002"));
+    assert_eq!(strip_images_from_api_messages(&mut msgs, "qwen3.8-27b-gen_002"), 0);
+}
+
+#[tokio::test]
+async fn test_abort_cancels_pending_future_and_blocks_steer() {
+    let sid = "test_abort_notify_steer";
+    let (handle, _rx) = register_turn(sid);
+    let _guard = TurnGuard(sid.to_string(), handle.clone());
+
+    assert!(steer_turn(sid, "mid-turn hint".into()));
+
+    let h2 = handle.clone();
+    let waiter = tokio::spawn(async move {
+        await_or_cancel(&h2, tokio::time::sleep(std::time::Duration::from_secs(30))).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    assert!(request_abort(sid));
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("must wake quickly without 30s wait")
+        .unwrap();
+    assert!(res.is_none());
+    assert!(!steer_turn(sid, "after-abort".into()));
+}
+
+#[test]
+fn test_turn_guard_does_not_unregister_newer_handle() {
+    let sid = "test_turn_guard_arc_eq";
+    let (h1, _rx1) = register_turn(sid);
+    let (h2, _rx2) = register_turn(sid);
+    unregister_turn_if_same(sid, &h1);
+    assert!(steer_turn(sid, "still-active".into()));
+    unregister_turn_if_same(sid, &h2);
+    assert!(!steer_turn(sid, "gone".into()));
+}
+
+#[tokio::test]
+async fn test_mcp_tool_bridge_exposes_and_calls_tools() -> Result<()> {
+    struct McpBridgeGuard;
+    impl Drop for McpBridgeGuard {
+        fn drop(&mut self) {
+            set_mcp_tool_bridge(None);
+        }
+    }
+    let _guard = McpBridgeGuard;
+
+    set_mcp_tool_bridge(Some(McpToolBridge {
+        list_tools: Arc::new(|| {
+            Box::pin(async {
+                vec![json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__demo__ping",
+                        "description": "Demo MCP Ping",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "q": { "type": "string" } }
+                        }
+                    }
+                })]
+            })
+        }),
+        call_tool: Arc::new(|name, args| {
+            Box::pin(async move {
+                Ok(json!({ "called": name, "args": args }).to_string())
+            })
+        }),
+    }));
+
+    let listed = list_bridged_mcp_tools().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["function"]["name"], "mcp__demo__ping");
+
+    let direct = call_bridged_mcp_tool("mcp__demo__ping", json!({ "q": "hi" })).await;
+    assert_eq!(
+        direct.unwrap(),
+        json!({ "called": "mcp__demo__ping", "args": { "q": "hi" } }).to_string()
+    );
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&db.get_all_configs()?);
+    let allowed: std::collections::HashSet<String> =
+        ["mcp__demo__ping".to_string()].into_iter().collect();
+
+    let (tool_name, out) = execute_tool_guarded(
+        "mcp__demo__ping",
+        r#"{"q":"welt"}"#,
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        "sess-mcp-bridge",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert_eq!(tool_name, "mcp__demo__ping");
+    assert!(out.contains(r#""q":"welt""#), "{out}");
+
+    // Ohne Freigabe in allowed_tools greift das Toolset-Gating
+    let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (_tn, blocked) = execute_tool_guarded(
+        "mcp__demo__ping",
+        "{}",
+        &empty,
+        64_000,
+        "smart",
+        &db,
+        "sess-mcp-bridge",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(blocked.contains("deaktiviert"), "{blocked}");
+
+    Ok(())
+}
+
+#[test]
+fn modularized_public_reexports_are_accessible_at_crate_root() {
+    let _timeout = CLARIFY_TIMEOUT_SECS;
+    assert!(!AgentLoop::get_tools_schema().is_empty());
+    assert_eq!(
+        clean_generated_session_title("\"Refactor Plan\"").as_deref(),
+        Some("Refactor Plan")
+    );
+    let (mem, usr) = parse_memory_extraction_json(r#"{"memory":["Fakt A12345"],"user":[]}"#);
+    assert_eq!(mem, vec!["Fakt A12345"]);
+    assert!(usr.is_empty());
+
+    let mut cfgs = HashMap::new();
+    cfgs.insert(
+        "delegation.matrix".to_string(),
+        r#"[{"id":"research","task":"Codebase lesen","keywords":"lesen,analyse","profile":"Analyst"}]"#
+            .to_string(),
+    );
+    let rules = parse_delegation_matrix(&cfgs);
+    assert_eq!(rules.len(), 1);
+    let matched = resolve_delegation_matrix_rule(&rules, Some("research"), "Bitte lesen");
+    assert_eq!(matched.as_ref().map(|r| r.profile.as_str()), Some("Analyst"));
+    assert_eq!(
+        extract_skill_description("---\ndescription: Kurzbeschreibung\n---\nBody").as_deref(),
+        Some("Kurzbeschreibung")
+    );
+    let _ = primary_skills_dir();
+}
+
+#[test]
+fn skill_roots_include_install_exe_dir_without_hardcoded_dev_paths() {
+    let roots = crate::skills_runtime::default_skill_roots();
+    assert!(!roots.is_empty());
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let expected = std::fs::canonicalize(dir.join("skills")).unwrap_or_else(|_| dir.join("skills"));
+        assert!(
+            roots.iter().any(|r| {
+                std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()) == expected
+            }),
+            "expected exe-adjacent skills dir in {roots:?}"
+        );
+    }
+    for r in &roots {
+        let s = r.to_string_lossy().to_ascii_lowercase();
+        for forbidden in [r"c:\ai\ghidra", r"c:\ai\models", r"c:\ai\hermes\", r"c:\ai\lm_monitor"] {
+            assert!(!s.contains(forbidden), "unexpected hardcoded dev path: {s}");
+        }
+    }
+}
+
+#[test]
+fn agent_core_max_tokens_safe_preview_and_readonly_shell() {
+    let mut cfg = HashMap::new();
+    cfg.insert("compression.context_length".to_string(), "16384".to_string());
+    assert_eq!(AgentLoop::resolve_max_tokens(&cfg), 16384);
+
+    cfg.insert("agent.max_tokens_sync_context".to_string(), "false".to_string());
+    cfg.insert("agent.max_tokens".to_string(), "2048".to_string());
+    assert_eq!(AgentLoop::resolve_max_tokens(&cfg), 2048);
+
+    let utf8_sample = "ÄÖÜß🚀🎉_Ende";
+    for limit in 0..=utf8_sample.len() + 2 {
+        let prev = AgentLoop::safe_preview(utf8_sample, limit);
+        assert!(prev.len() <= limit);
+        assert!(utf8_sample.starts_with(prev));
+    }
+
+    assert!(AgentLoop::check_read_only("git status"));
+    assert!(AgentLoop::check_read_only("dir"));
+    assert!(!AgentLoop::check_read_only("rm -rf /tmp/x"));
+    assert!(!AgentLoop::check_read_only("echo hi > out.txt"));
+}
+
+#[test]
+fn turn_runtime_bg_jobs_and_cancel_clarify() {
+    use crate::turn_runtime::{
+        CLARIFY_PENDING, PendingClarify, clarify_lock, clear_session_bg_job, track_session_bg_job,
+    };
+    let sid = format!("sess-bg-{}", uuid::Uuid::new_v4());
+    track_session_bg_job(&sid, "job-1");
+    track_session_bg_job(&sid, "job-1");
+    track_session_bg_job(&sid, "job-2");
+    clear_session_bg_job(&sid, "job-1");
+    assert_eq!(take_session_bg_jobs(&sid), vec!["job-2".to_string()]);
+    assert!(take_session_bg_jobs(&sid).is_empty());
+
+    assert!(!cancel_clarify("clarify-does-not-exist"));
+    let cid = format!("clarify-{}", uuid::Uuid::new_v4());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut map = clarify_lock(&CLARIFY_PENDING);
+        map.insert(
+            cid.clone(),
+            PendingClarify {
+                session_id: sid,
+                questions: Vec::new(),
+                tx,
+            },
+        );
+    }
+    assert!(cancel_clarify(&cid));
+    let (val, outcome) = rx.blocking_recv().expect("cancelled payload");
+    assert_eq!(outcome, "cancelled");
+    assert!(val.is_object());
+}
+
+#[tokio::test]
+async fn memory_extractor_persists_facts_and_emits_event_respecting_toggle() -> Result<()> {
+    let _hook_guard = event_hook_test_lock().await;
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"memory":["Server laeuft auf Port 8808"],"user":["Antwortet bevorzugt kurz auf Deutsch"]}"#
+            }
+        }]
+    })
+    .to_string();
+    let port = start_mock_provider(vec![(0, 200, body)]).await;
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+
+    let prof = format!("mem_ext_{}", uuid::Uuid::new_v4().simple());
+    let prof_dir = std::env::temp_dir().join(&prof);
+    std::fs::create_dir_all(&prof_dir)?;
+    struct Cleanup {
+        prof_dir: std::path::PathBuf,
+        mem_dir: Option<std::path::PathBuf>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            set_agent_event_hook(None);
+            let _ = std::fs::remove_dir_all(&self.prof_dir);
+            if let Some(ref md) = self.mem_dir {
+                let _ = std::fs::remove_dir_all(md);
+            }
+        }
+    }
+    let db = Arc::new(StateDb::open_for_profile(&prof, prof_dir.join("hermes.db"))?);
+    let mem_path = db.profile_file("MEMORY.md").expect("profile MEMORY.md");
+    let user_path = db.profile_file("USER.md").expect("profile USER.md");
+    let _cleanup = Cleanup {
+        prof_dir: prof_dir.clone(),
+        mem_dir: mem_path.parent().map(|p| p.to_path_buf()),
+    };
+    let sw = SwappedDb::new(db.clone());
+    let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    set_agent_event_hook(Some(Arc::new(move |v| {
+        ev_clone.lock().unwrap().push(v);
+    })));
+
+    // 1) Disabled via memory.auto_extract = "false"
+    let mut cfgs = HashMap::new();
+    cfgs.insert("memory.auto_extract".to_string(), "false".to_string());
+    crate::memory_extract::spawn_background_memory_extractor(
+        &sw,
+        "sess-ext-off",
+        &cfgs,
+        &base_url,
+        &None,
+        "mock-model",
+        "Bitte merke dir Port 8808 fuer den Server.",
+        "Verstanden, Port 8808.",
+        false,
+        &[],
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(!mem_path.exists());
+
+    // 2) Enabled: extracts memory + user facts and emits memory_extracted
+    cfgs.insert("memory.auto_extract".to_string(), "true".to_string());
+    crate::memory_extract::spawn_background_memory_extractor(
+        &sw,
+        "sess-ext-on",
+        &cfgs,
+        &base_url,
+        &None,
+        "mock-model",
+        "Bitte merke dir: der Server laeuft auf Port 8808.",
+        "Notiert, der Server laeuft auf Port 8808.",
+        false,
+        &[],
+    );
+
+    let mut found_event = false;
+    for _ in 0..40 {
+        if events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "memory_extracted" && e["session_id"] == "sess-ext-on")
+        {
+            found_event = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(found_event, "expected memory_extracted event");
+    let mem_doc = std::fs::read_to_string(&mem_path)?;
+    let user_doc = std::fs::read_to_string(&user_path)?;
+    assert!(mem_doc.contains("Server laeuft auf Port 8808"), "{mem_doc}");
+    assert!(user_doc.contains("Antwortet bevorzugt kurz auf Deutsch"), "{user_doc}");
+    Ok(())
+}
+
+#[test]
+fn all_registered_tool_schemas_are_unique_well_formed_and_selectable() {
+    let schemas = AgentLoop::get_tools_schema();
+    assert!(schemas.len() >= 60, "expected >=60 tools, got {}", schemas.len());
+    let mut seen = std::collections::HashSet::new();
+    for entry in &schemas {
+        assert_eq!(entry["type"], "function", "{entry}");
+        let name = entry["function"]["name"].as_str().expect("tool name");
+        assert!(!name.trim().is_empty());
+        assert!(seen.insert(name.to_string()), "duplicate tool schema: {name}");
+        assert!(
+            !entry["function"]["description"].as_str().unwrap_or("").trim().is_empty(),
+            "empty description for {name}"
+        );
+        assert_eq!(
+            entry["function"]["parameters"]["type"], "object",
+            "expected object parameters for {name}"
+        );
+    }
+    for core in [
+        "terminal_exec",
+        "fs_list",
+        "fs_read",
+        "fs_write",
+        "patch",
+        "search_files",
+        "memory",
+        "skills_list",
+        "skill_view",
+        "delegate_task",
+        "clarify",
+        "send_message",
+        "react_to_message",
+        "browser_exec",
+        "kanban_list",
+    ] {
+        assert!(seen.contains(core), "missing core tool schema: {core}");
+    }
+
+    let mut full_cfg = HashMap::new();
+    full_cfg.insert("toolset.profile".to_string(), "full".to_string());
+    for k in [
+        "toolset.browser",
+        "toolset.desktop_ui",
+        "toolset.vision",
+        "toolset.image_gen",
+        "toolset.video_gen",
+        "toolset.tts",
+        "toolset.x_search",
+        "toolset.computer_use",
+        "toolset.discord",
+        "toolset.feishu",
+        "toolset.yuanbao",
+        "toolset.kanban",
+        "toolset.platform",
+        "toolset.skills",
+    ] {
+        full_cfg.insert(k.to_string(), "true".to_string());
+    }
+    let selection = AgentLoop::select_run_tools(&full_cfg).expect("select_run_tools");
+    for name in &seen {
+        assert!(
+            selection.allowed_tools.contains(name),
+            "tool {name} not selectable with full toolsets enabled"
+        );
+    }
+}

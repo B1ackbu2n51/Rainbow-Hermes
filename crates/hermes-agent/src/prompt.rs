@@ -1,0 +1,339 @@
+use crate::AgentLoop;
+use crate::delegation_matrix::parse_delegation_matrix;
+use crate::skills_runtime::primary_skills_dir;
+use hermes_state::StateDb;
+use serde_json::Value;
+use std::collections::HashMap;
+
+impl AgentLoop {
+    /// Lädt die System-Persona (SOUL.md, MEMORY.md oder Standard-Prompt)
+    pub fn get_system_prompt(&self) -> String {
+        self.get_system_prompt_with_overrides(&HashMap::new())
+    }
+
+    /// Lädt die System-Persona inkl. optionaler Subagent-Profil-/Config-Overrides (`_delegation.profile`).
+    pub fn get_system_prompt_with_overrides(&self, config_overrides: &HashMap<String, String>) -> String {
+        let target_profile_override = config_overrides
+            .get("_delegation.profile")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let resolve_doc_for_profile = |fname: &str| -> Option<std::path::PathBuf> {
+            if let Some(tp) = target_profile_override {
+                if tp.eq_ignore_ascii_case("default") {
+                    None
+                } else {
+                    Some(
+                        StateDb::profiles_root()
+                            .join(StateDb::sanitize_profile_name(tp))
+                            .join(fname),
+                    )
+                }
+            } else {
+                self.db.current().profile_file(fname)
+            }
+        };
+
+        let read_optional_doc = |path: &std::path::Path, max_bytes: usize| -> Option<String> {
+            let raw = std::fs::read_to_string(path).ok()?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(Self::safe_preview(trimmed, max_bytes).to_string())
+        };
+        let mut home_data_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(rh) = std::env::var("RUSTY_HERMES_HOME")
+            && !rh.trim().is_empty()
+        {
+            home_data_dirs.push(std::path::PathBuf::from(rh.trim()));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+            && !local_app.trim().is_empty()
+        {
+            let p = std::path::PathBuf::from(local_app.trim()).join("rusty-hermes");
+            if !home_data_dirs.contains(&p) {
+                home_data_dirs.push(p);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+            && !home.trim().is_empty()
+        {
+            let p = std::path::PathBuf::from(home.trim()).join(".hermes");
+            if !home_data_dirs.contains(&p) {
+                home_data_dirs.push(p);
+            }
+        }
+
+        let read_nonempty_soul = |path: &std::path::Path| -> Option<String> {
+            let raw = std::fs::read_to_string(path).ok()?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw)
+            }
+        };
+
+        let mut soul = String::new();
+        // 1. Aktives (oder delegiertes) Profil: profiles/<active>/SOUL.md hat Vorrang vor allen globalen Kandidaten.
+        if let Some(p) = resolve_doc_for_profile("SOUL.md")
+            && let Some(content) = read_nonempty_soul(&p)
+        {
+            soul = content;
+        }
+        // 2. Expliziter HERMES_SOUL_PATH-Override.
+        if soul.is_empty()
+            && let Ok(v) = std::env::var("HERMES_SOUL_PATH")
+            && !v.trim().is_empty()
+            && let Some(content) = read_nonempty_soul(std::path::Path::new(v.trim()))
+        {
+            soul = content;
+        }
+        // 3. Vom Benutzer gespeicherte globale SOUL.md (RUSTY_HERMES_HOME -> LOCALAPPDATA -> ~/.hermes)
+        //    hat Vorrang vor mitgelieferten Fallback-Dateien im CWD / Exe-Verzeichnis.
+        if soul.is_empty() {
+            for dir in &home_data_dirs {
+                if let Some(content) = read_nonempty_soul(&dir.join("SOUL.md")) {
+                    soul = content;
+                    break;
+                }
+            }
+        }
+        // 4. Bundled Fallbacks (CWD, Exe-Verzeichnis).
+        if soul.is_empty() {
+            let mut bundled: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("SOUL.md")];
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(p) = exe.parent()
+            {
+                bundled.push(p.join("SOUL.md"));
+            }
+            for c in &bundled {
+                if let Some(content) = read_nonempty_soul(c) {
+                    soul = content;
+                    break;
+                }
+            }
+        }
+
+        if soul.is_empty() {
+            soul = "Du bist Hermes, ein autonomer AI Coding Assistant mit direktem Zugriff auf das Windows-System, Dateisystem und PowerShell. Antworte stets auf Deutsch, präzise und lösungsorientiert. Nutze deine Werkzeuge (terminal_exec, fs_list, fs_read, fs_write), um echte Fakten auf dem System abzufragen und Aufgaben autonom zu lösen.".to_string();
+        }
+
+        let mut cfg_map = self.db.current().get_all_configs().unwrap_or_default();
+        for (k, v) in config_overrides {
+            cfg_map.insert(k.clone(), v.clone());
+        }
+        let memory_enabled = cfg_map
+            .get("memory.memory_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let user_profile_enabled = cfg_map
+            .get("memory.user_profile_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let mem_char_limit: usize = cfg_map
+            .get("memory.memory_char_limit")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 256)
+            .unwrap_or(32_000);
+        if let Some((pname, p_prompt)) = resolve_personality_instruction(&cfg_map) {
+            soul.push_str(&format!(
+                "\n\nPERSÖNLICHKEIT / STIL ({}):\n{}",
+                pname, p_prompt
+            ));
+        }
+
+        // Profil-Gedächtnis: MEMORY.md eines benannten Profils gehört zur Persona.
+        // (Nur bei aktivem benanntem Profil — das Default-Verhalten bleibt unverändert.)
+        if memory_enabled
+            && let Some(p) = resolve_doc_for_profile("MEMORY.md")
+            && p.exists()
+            && let Ok(mem) = std::fs::read_to_string(&p)
+            && !mem.trim().is_empty()
+        {
+            soul.push_str("\n\n# Langzeitgedächtnis (Profil MEMORY.md)\n");
+            soul.push_str(Self::safe_preview(mem.trim(), mem_char_limit));
+        }
+
+        // Stelle sicher, dass die Synthese- und Auskunftsdirektive immer aktiv ist
+        let tool_instruction = "\n\nWICHTIGE HANDLUNGSANWEISUNG:\nWenn du ein Werkzeug (terminal_exec, fs_list, fs_read etc.) ausführst, musst du dem Benutzer das tatsächliche Ergebnis und die ermittelten Fakten (z. B. genaue Dateianzahl, Dateinamen, Verzeichnisinhalte, Befehlsausgaben) immer vollständig, klar und direkt in deiner Antwort auf Deutsch mitteilen. Gib niemals nur 'Aufgabe ausgeführt' oder leere Antworten zurück, sondern präsentiere die gefundenen Daten übersichtlich.";
+        // Globale Persona-/Kontext-Dateien (MEMORY.md falls nicht vom Profil geladen, USER.md, Profil-/Global-/Workspace-AGENTS.md)
+        if memory_enabled && !soul.contains("# Langzeitgedächtnis (Profil MEMORY.md)") {
+            for dir in &home_data_dirs {
+                if let Some(mem) = read_optional_doc(&dir.join("MEMORY.md"), mem_char_limit.min(32_000)) {
+                    soul.push_str("\n\n# Langzeitgedächtnis (MEMORY.md)\n");
+                    soul.push_str(&mem);
+                    break;
+                }
+            }
+        }
+        if user_profile_enabled {
+            if let Some(p) = resolve_doc_for_profile("USER.md")
+                && let Some(user_doc) = read_optional_doc(&p, mem_char_limit.min(32_000))
+            {
+                soul.push_str("\n\n# Benutzerprofil (Profil USER.md)\n");
+                soul.push_str(&user_doc);
+            } else {
+                for dir in &home_data_dirs {
+                    if let Some(user_doc) = read_optional_doc(&dir.join("USER.md"), mem_char_limit.min(32_000)) {
+                        soul.push_str("\n\n# Benutzerprofil (USER.md)\n");
+                        soul.push_str(&user_doc);
+                        break;
+                    }
+                }
+            }
+        }
+        if memory_enabled {
+            soul.push_str("\n\nLANGZEITGEDÄCHTNIS (`memory`-Tool):\nDu besitzt das eingebaute `memory`-Werkzeug (`action: add | replace | remove | list`, `target: memory | user`). Wichtige dauerhafte Fakten, Projekt-Konventionen oder Benutzerpräferenzen kannst du damit sessionübergreifend in `MEMORY.md` bzw. `USER.md` speichern.");
+        }
+
+        let workspace_dir = self
+            .db
+            .current()
+            .get_config("terminal.cwd")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(p) = resolve_doc_for_profile("AGENTS.md")
+            && let Some(doc) = read_optional_doc(&p, 8192)
+        {
+            soul.push_str(&format!("\n\n# Agent-Regeln (Profil AGENTS.md)\n{doc}"));
+        } else {
+            let ws_agents = workspace_dir.as_ref().map(|ws| ws.join("AGENTS.md"));
+            for dir in &home_data_dirs {
+                let cand = dir.join("AGENTS.md");
+                if ws_agents.as_ref().is_some_and(|w| *w == cand) {
+                    continue;
+                }
+                if let Some(doc) = read_optional_doc(&cand, 8192) {
+                    soul.push_str(&format!("\n\n# Agent-Regeln (AGENTS.md)\n{doc}"));
+                    break;
+                }
+            }
+        }
+        if target_profile_override.is_none() {
+            let matrix_rules = parse_delegation_matrix(&cfg_map);
+            if !matrix_rules.is_empty() {
+                soul.push_str("\n\n# Subagenten-Matrix (`delegate_task`)\nNutze bei Delegationen bevorzugt `role` (oder `profile`) passend zur Aufgabe:\n");
+                for r in matrix_rules.iter().take(12) {
+                    let prof_lbl = if r.profile.trim().is_empty() { "aktuell" } else { r.profile.trim() };
+                    let model_lbl = if r.model.trim().is_empty() { String::new() } else { format!(", Modell `{}`", r.model.trim()) };
+                    let ts_lbl = if r.toolset.trim().is_empty() { String::new() } else { format!(", Toolset `{}`", r.toolset.trim()) };
+                    soul.push_str(&format!(
+                        "- **{}** (`role=\"{}\"`): Profil `{}`{}{}\n",
+                        r.task, r.id, prof_lbl, model_lbl, ts_lbl
+                    ));
+                }
+            }
+        }
+        if let Some(ws) = &workspace_dir {
+            for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+                let candidate = ws.join(doc_name);
+                if candidate.is_file()
+                    && let Some(doc) = read_optional_doc(&candidate, 8192)
+                {
+                    soul.push_str(&format!("\n\n# Projekt-Kontext ({doc_name})\n{doc}"));
+                }
+            }
+        }
+
+        soul.push_str(tool_instruction);
+
+        let cwd_dir = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        let home_dir = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| cwd_dir.clone());
+        let scratch_dir = primary_skills_dir()
+            .parent()
+            .map(|p| p.join("scratch"))
+            .unwrap_or_else(|| std::env::temp_dir().join("rusty-hermes-scratch"));
+        let configured_tz = cfg_map
+            .get("timezone")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<chrono_tz::Tz>().ok());
+        let weekday_de_name = |iso_day: &str| match iso_day {
+            "1" => "Montag",
+            "2" => "Dienstag",
+            "3" => "Mittwoch",
+            "4" => "Donnerstag",
+            "5" => "Freitag",
+            "6" => "Samstag",
+            _ => "Sonntag",
+        };
+        let now_str = if let Some(tz) = configured_tz {
+            let dt = chrono::Utc::now().with_timezone(&tz);
+            let wd = weekday_de_name(&dt.format("%u").to_string());
+            format!("{}, {} ({} Uhr, {})", wd, dt.format("%d.%m.%Y"), dt.format("%H:%M"), tz)
+        } else {
+            let local_now = chrono::Local::now();
+            let wd = weekday_de_name(&local_now.format("%u").to_string());
+            format!("{}, {}", wd, local_now.format("%d.%m.%Y (%H:%M Uhr)"))
+        };
+        let runtime_block = format!(
+            "\n\n# Laufzeitumgebung & Arbeitsweise\n\
+            - Aktuelles Datum & Uhrzeit: {now_str}\n\
+            - Betriebssystem: Windows ({os}) | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
+            - `terminal_exec`: Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus — verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).\n\
+            - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
+            - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
+            - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte (Daten abrufen, per Python verarbeiten, HTML/Code schreiben und im Preview prüfen) vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten.",
+            os = std::env::consts::ARCH,
+            home = home_dir,
+            cwd = cwd_dir,
+            now_str = now_str,
+            scratch = scratch_dir.display(),
+        );
+        soul.push_str(&runtime_block);
+
+        let enforce_fresh_deps = cfg_map
+            .get("security.enforce_fresh_deps")
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                !matches!(s.as_str(), "false" | "0" | "off" | "no")
+            })
+            .unwrap_or(true);
+        if enforce_fresh_deps {
+            soul.push_str(
+                "\n\n# Dependency-Aktualität & CVE-Hygiene (Pflichtregel)\n\
+                - **Kein blindes Versions-Raten:** Verlasse dich bei Versionsnummern (Python, Node.js, Rust Crates, npm, PyPI, NuGet, Docker-Images, vendored JS) niemals nur auf Trainingswissen. Prüfe vor neuen Projekten, Installern oder Paket-Pins live die aktuell stabile bzw. Active-LTS-Version.\n\
+                - **Kein automatisches Patchen — immer hinweisen, Konsequenzen abwägen & nachfragen:** Bestehende Dependencies, Lockfiles, Runtimes oder Vendor-Dateien **niemals ungefragt** patchen. Wenn du CVEs oder veraltete Pakete findest (`npm audit`, `pip-audit`, `dotnet list package --vulnerable`, OSV.dev auf `Cargo.lock`), musst du zuerst: (1) transparent darauf hinweisen (Ist-/Zielversion, CVE-IDs, echte CVEs vs. reine `unmaintained`-Hinweise), (2) Konsequenzen & Risiken abwägen (Breaking Changes, Kompatibilität, Risiko ohne Update) und (3) ausdrücklich beim Nutzer nachfragen, bevor etwas aktualisiert wird.\n\
+                - **Keine EOL-Runtimes / ungeprüfte Vendor-Dateien:** Vermeide End-of-Life-Versionen; prüfe bei vendored Libraries Version und Integritäts-Hash. Lade bei Audits oder nach Freigabe für Updates den Skill `dependency-security-hygiene`.",
+            );
+        }
+
+        soul
+    }
+
+}
+
+pub(crate) fn resolve_personality_instruction(cfg_map: &HashMap<String, String>) -> Option<(String, String)> {
+    let selected = cfg_map
+        .get("display.personality")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Hermes");
+    if let Some(raw_presets) = cfg_map.get("display.personality_presets")
+        && let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw_presets)
+    {
+        for entry in arr {
+            let name = entry["name"].as_str().map(str::trim).unwrap_or("");
+            let prompt = entry["prompt"].as_str().map(str::trim).unwrap_or("");
+            if !name.is_empty() && name.eq_ignore_ascii_case(selected) && !prompt.is_empty() {
+                return Some((name.to_string(), prompt.to_string()));
+            }
+        }
+    }
+    if selected.eq_ignore_ascii_case("Hermes") {
+        None
+    } else {
+        Some((
+            selected.to_string(),
+            format!("Antworte im gewünschten Charakterstil '{}'.", selected),
+        ))
+    }
+}

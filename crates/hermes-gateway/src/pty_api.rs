@@ -1,0 +1,920 @@
+//! WP-8.2b — Interaktive PTY-Terminals über WebSocket (Windows, Pipe-/ConPTY-Modus).
+//!
+//! Ersetzt das statische "ConPTY Terminal-Deck" der SPA durch echte, persistente
+//! Shell-Sessions: `GET /api/pty/sessions`, `DELETE /api/pty/sessions/{id}` und
+//! `WS /api/pty/ws?profile=<powershell|cmd|pwsh>[&session_id=<id>]`.
+//!
+//! Wire-Format (xterm.js-kompatibel):
+//! - Client → Server, Text-JSON: `{"type":"input","data":"..."}`,
+//!   `{"type":"resize","cols":N,"rows":M}`, `{"type":"close"}`.
+//! - Client → Server, Binary: rohe Eingabe-Bytes (alternativ zu `input`).
+//! - Server → Client, Text-JSON: `{"type":"ready","session_id","pid","profile"}`,
+//!   `{"type":"exit","code":N}`, `{"type":"error","message"}`.
+//! - Server → Client, Binary: rohe Ausgabe-Bytes (Scrollback-Replay beim Anhängen,
+//!   danach Live-Stream).
+//!
+//! Sessions überleben WS-Trennungen und SPA-Reloads (Registry pro Gateway-Prozess,
+//! max. [`MAX_SESSIONS`] — älteste wird evictet). Auf Nicht-Windows-Plattformen
+//! liefert den Endpunkt einen ehrlichen Fehler statt einer Fake-Konsole.
+//!
+//! Backend-Modus (Windows): Standard = **Pipe-Mode** mit expliziten std-Handles; ConPTY ist
+//! opt-in via `RUSTY_HERMES_PTY_CONPTY=1`. Empirisch nachgewiesen (A/B-Probe, s. `old_dont_use/_audit/pty-conpty-probe.md`):
+//! Auf dem Zielhost-Build bricht die PSEUDOCONSOLE-Attribut-Anbindung still aus — das Kind bekommt
+//! eine Default-Console und die ConPTY-Pipes bleiben trocken; explizite std-Handles liefern dagegen
+//! zuverlässig Output. Pipe-Mode-Deltas (G1): keine lokale Echo/Zeilenbearbeitung durch den
+//! Console-Host, `resize` ist ein No-op (xterm.js toleriert fehlende Resize-Antworten).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::routing::{delete, get};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+/// Max. gleichzeitige PTY-Sessions pro Gateway-Prozess (älteste wird evictet).
+pub const MAX_SESSIONS: usize = 8;
+/// Scrollback-Replay-Puffer pro Session (Bytes) — beim Anhängen an eine laufende
+/// Session wird dieser Puffer vor dem Live-Stream nachgesendet.
+const REPLAY_CAP_BYTES: usize = 512 * 1024;
+
+/// Bekannte Shell-Profile → Startbefehle.
+pub fn profile_command(profile: &str) -> Option<&'static str> {
+    match profile.to_ascii_lowercase().as_str() {
+        "powershell" => Some("powershell.exe -NoLogo"),
+        "cmd" => Some("cmd.exe"),
+        "pwsh" => Some("pwsh.exe"),
+        _ => None,
+    }
+}
+
+fn prepend_dirs_to_process_path(
+    extra_dirs: Vec<std::path::PathBuf>,
+    sep: char,
+    case_insensitive: bool,
+) {
+    if extra_dirs.is_empty() {
+        return;
+    }
+    let norm_entry = |s: &str| -> String {
+        let trimmed = s.trim().trim_end_matches(['\\', '/']);
+        if case_insensitive {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let existing: Vec<String> = current_path
+        .split(sep)
+        .map(norm_entry)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut to_prepend: Vec<String> = Vec::new();
+    let mut seen_new: Vec<String> = Vec::new();
+    for dir in extra_dirs {
+        let dir_str = dir.to_string_lossy().to_string();
+        let norm = norm_entry(&dir_str);
+        if !norm.is_empty() && !existing.contains(&norm) && !seen_new.contains(&norm) {
+            seen_new.push(norm);
+            to_prepend.push(dir_str);
+        }
+    }
+    if !to_prepend.is_empty() {
+        let joined = to_prepend.join(&sep.to_string());
+        let new_path = if current_path.is_empty() {
+            joined
+        } else {
+            format!("{joined}{sep}{current_path}")
+        };
+        // SAFETY: Best-effort PATH-Ergänzung für neue Kindprozesse.
+        unsafe {
+            std::env::set_var("PATH", new_path);
+        }
+    }
+}
+
+/// Stellt sicher, dass der aktuelle Gateway-Prozess (und damit alle gespawnten Konsolen-Sessions
+/// und MCP-Server wie `npx`) installierte Python-3- und Node.js-Umgebungen sowie die Hermes-Binaries
+/// im `PATH` findet, auch wenn sie nachträglich installiert oder benutzerlokal abgelegt wurden.
+#[cfg(windows)]
+pub fn enrich_console_process_path() {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let local_root = std::path::PathBuf::from(&local_app);
+        let hermes_bin = local_root.join("rusty-hermes").join("bin");
+        if hermes_bin.is_dir() {
+            extra_dirs.push(hermes_bin);
+        }
+        let hermes_tools = local_root.join("rusty-hermes").join("tools");
+        let hermes_py = hermes_tools.join("python");
+        if hermes_py.join("python.exe").is_file() {
+            extra_dirs.push(hermes_py.clone());
+            let scripts = hermes_py.join("Scripts");
+            if scripts.is_dir() {
+                extra_dirs.push(scripts);
+            }
+        }
+        let hermes_node = hermes_tools.join("nodejs");
+        if hermes_node.join("node.exe").is_file() {
+            extra_dirs.push(hermes_node);
+        }
+        let local_node = local_root.join("Programs").join("nodejs");
+        if local_node.join("node.exe").is_file() {
+            extra_dirs.push(local_node);
+        }
+        let py_progs = local_root.join("Programs").join("Python");
+        if let Ok(entries) = std::fs::read_dir(&py_progs) {
+            let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                if d.join("python.exe").is_file() {
+                    extra_dirs.push(d.clone());
+                    let scripts = d.join("Scripts");
+                    if scripts.is_dir() {
+                        extra_dirs.push(scripts);
+                    }
+                }
+            }
+        }
+    }
+    for node_dir in [r"C:\Program Files\nodejs", r"C:\Program Files (x86)\nodejs"] {
+        let p = std::path::PathBuf::from(node_dir);
+        if p.join("node.exe").is_file() {
+            extra_dirs.push(p);
+        }
+    }
+    if let Ok(nvm_sym) = std::env::var("NVM_SYMLINK") {
+        let trimmed = nvm_sym.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.join("node.exe").is_file() {
+                extra_dirs.push(p);
+            }
+        }
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let volta_bin = std::path::PathBuf::from(up).join(".volta").join("bin");
+        if volta_bin.join("node.exe").is_file() {
+            extra_dirs.push(volta_bin);
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let npm_global = std::path::PathBuf::from(appdata).join("npm");
+        if npm_global.is_dir() {
+            extra_dirs.push(npm_global);
+        }
+    }
+    for root in [r"C:\Program Files", r"C:\"] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("python3"))
+                    && p.join("python.exe").is_file()
+                {
+                    extra_dirs.push(p.clone());
+                    let scripts = p.join("Scripts");
+                    if scripts.is_dir() {
+                        extra_dirs.push(scripts);
+                    }
+                }
+            }
+        }
+    }
+    prepend_dirs_to_process_path(extra_dirs, ';', true);
+}
+
+#[cfg(not(windows))]
+pub fn enrich_console_process_path() {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = std::path::PathBuf::from(home);
+        let local_bin = home_dir.join(".local").join("bin");
+        if local_bin.is_dir() {
+            extra_dirs.push(local_bin);
+        }
+        let hermes_node = home_dir.join(".hermes").join("tools").join("nodejs").join("bin");
+        if hermes_node.join("node").is_file() {
+            extra_dirs.push(hermes_node);
+        }
+        let volta_bin = home_dir.join(".volta").join("bin");
+        if volta_bin.join("node").is_file() {
+            extra_dirs.push(volta_bin);
+        }
+        let nvm_dir = home_dir.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                let bin = d.join("bin");
+                if bin.join("node").is_file() {
+                    extra_dirs.push(bin);
+                    break;
+                }
+            }
+        }
+    }
+    let usr_local_bin = std::path::PathBuf::from("/usr/local/bin");
+    if usr_local_bin.is_dir() {
+        extra_dirs.push(usr_local_bin);
+    }
+    prepend_dirs_to_process_path(extra_dirs, ':', false);
+}
+
+// ─────────────── Session-Registry (prozessweit) ───────────────
+
+/// Prozessweite Registry aller PTY-Sessions — überlebt WS-Trennungen & SPA-Reloads.
+#[derive(Default)]
+pub struct PtyRegistry {
+    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+}
+
+impl PtyRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fügt eine Session hinzu; evictet die älteste, wenn [`MAX_SESSIONS`] überschritten.
+    pub fn insert(&self, session: Arc<PtySession>) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_SESSIONS && !map.contains_key(&session.id) {
+            // Älteste (niedrigstes created_at) entfernen — f64 → partial_cmp.
+            use std::cmp::Ordering;
+            let oldest_id = map.iter().min_by(|a, b| a.1.created_at.partial_cmp(&b.1.created_at).unwrap_or(Ordering::Equal)).map(|(id, _)| id.clone());
+            if let Some(oldest_id) = oldest_id {
+                let old = map.remove(&oldest_id);
+                drop(map);
+                if let Some(s) = old {
+                    s.kill();
+                }
+                map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        map.insert(session.id.clone(), session);
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
+    pub fn remove(&self, id: &str) -> bool {
+        let removed = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        if let Some(s) = &removed {
+            s.kill();
+        }
+        removed.is_some()
+    }
+
+    /// Liste aller Sessions (für `GET /api/pty/sessions` + SPA-Tab-Restore).
+    pub fn list(&self) -> Vec<Value> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<Value> = map.values().map(|s| s.describe()).collect();
+        out.sort_by(|a, b| a["created_at"].as_f64().unwrap_or(0.0).partial_cmp(&b["created_at"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
+    /// Alle Sessions beenden (Shutdown-Hygiene; wird nicht automatisch aufgerufen).
+    pub fn kill_all(&self) {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            s.kill();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WindowsHandles {
+    h_input_write: isize,
+    h_output_read: isize,
+    /// Wird vom Watcher-Thread nach dem Warten geschlossen (einziger Waiter).
+    h_process: isize,
+    /// HPCON ist ein isize in windows-sys 0.52 — Send/Sync ohne Wrapper.
+    h_pc: isize,
+}
+
+/// Eine interaktive Shell-Session (Windows: ConPTY + Kindprozess).
+pub struct PtySession {
+    pub id: String,
+    pub profile: String,
+    pub pid: u32,
+    pub created_at: f64,
+    /// Exit-Code des Kindprozesses (-1 = läuft noch) — vom Watcher-Thread gesetzt.
+    exit_code: Arc<AtomicI32>,
+    /// Live-Ausgabe-Broadcast (mehrere WS-Clients können sich anhängen).
+    out_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// Exit-Ereignis-Broadcast (einmalig, vom Watcher-Thread gesendet).
+    exit_tx: tokio::sync::broadcast::Sender<i32>,
+    /// Scrollback-Replay-Puffer (capped) für Anhängende Clients.
+    replay: Mutex<Vec<u8>>,
+    /// Windows-Handles; `None` nach Drop-Beginn — Reader/Writer prüfen vor Zugriff.
+    #[cfg(windows)]
+    handles: Mutex<Option<WindowsHandles>>,
+    /// ClosePseudoConsole nur einmal (kill() kann mehrfach aufgerufen werden).
+    #[cfg(windows)]
+    pc_closed: AtomicBool,
+}
+
+impl PtySession {
+    pub fn describe(&self) -> Value {
+        let code = self.exit_code.load(Ordering::Relaxed);
+        json!({
+            "id": self.id,
+            "profile": self.profile,
+            "pid": self.pid,
+            "created_at": self.created_at,
+            "exited": code >= 0,
+            "exit_code": if code >= 0 { Value::from(code) } else { Value::Null },
+        })
+    }
+
+    /// Exit-Code (None = läuft noch).
+    pub fn exit_code(&self) -> Option<i32> {
+        let v = self.exit_code.load(Ordering::Relaxed);
+        if v >= 0 { Some(v) } else { None }
+    }
+
+    /// Live-Ausgabe abonnieren (Broadcast — späte Abonnenten verpassen alte Frames,
+    /// der Replay-Puffer deckt die Lücke beim Anhängen ab).
+    pub fn subscribe_output(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
+        self.out_tx.subscribe()
+    }
+
+    pub fn subscribe_exit(&self) -> tokio::sync::broadcast::Receiver<i32> {
+        self.exit_tx.subscribe()
+    }
+
+    /// Scrollback-Replay-Puffer (Chunked, max. [`REPLAY_CAP_BYTES`]).
+    pub fn replay_chunks(&self, chunk_size: usize) -> Vec<Vec<u8>> {
+        let buf = self.replay.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        buf.chunks(chunk_size).map(|c| c.to_vec()).collect()
+    }
+
+    /// Replay-Puffer befüllen (Reader-Thread + Tests); älteste Bytes fallen raus.
+    fn push_replay(&self, chunk: &[u8]) {
+        let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        replay.extend_from_slice(chunk);
+        if replay.len() > REPLAY_CAP_BYTES {
+            let excess = replay.len() - REPLAY_CAP_BYTES;
+            replay.drain(..excess);
+        }
+    }
+
+    /// Eingabe-Bytes an die Shell schreiben (blockiert → von Async-Contexts via spawn_blocking aufrufen).
+    pub fn write_input(&self, data: &[u8]) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::WriteFile;
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
+            if data.is_empty() {
+                return Ok(());
+            }
+            let mut written: u32 = 0;
+            // SAFETY: gültige Pipe-Handle + validierter Puffer.
+            let ok = unsafe { WriteFile(h.h_input_write, data.as_ptr(), data.len() as u32, &mut written, std::ptr::null_mut()) };
+            if ok == 0 {
+                return Err("Write auf Input-Pipe fehlgeschlagen".into());
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = data;
+            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+        }
+    }
+
+    /// Pseudoconsole auf neue Größe setzen (blockiert, schnell).
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::{COORD, SetConsoleScreenBufferSize, SetConsoleWindowInfo, SMALL_RECT};
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
+            let cols = cols.clamp(1, 500) as i16;
+            let rows = rows.clamp(1, 200) as i16;
+            // SAFETY: gültige Console-Handle (Pipe der Pseudoconsole).
+            unsafe {
+                SetConsoleScreenBufferSize(h.h_output_read, COORD { X: cols, Y: rows });
+                let rect = SMALL_RECT { Left: 0, Top: 0, Right: cols - 1, Bottom: rows - 1 };
+                SetConsoleWindowInfo(h.h_output_read, 1 /* bAbsolute=TRUE */, &rect);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (cols, rows);
+            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+        }
+    }
+
+    /// Kindprozess beenden + Pseudoconsole trennen (idempotent). Pipe-/Process-Handles
+    /// bleiben bis zum Drop der Session offen — Reader/Watcher-Threads dürfen noch darauf warten.
+    pub fn kill(&self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::ClosePseudoConsole;
+            use windows_sys::Win32::System::Threading::TerminateProcess;
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(h) = h {
+                // SAFETY: Handles gehören zu dieser Session.
+                unsafe {
+                    TerminateProcess(h.h_process, 1);
+                }
+                if self.pc_closed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    // SAFETY: PSEUDOCONSOLE-Handle gehört zu dieser Session (Pipe-Mode: h_pc == 0 → Skip).
+                    unsafe {
+                        if h.h_pc != 0 {
+                            ClosePseudoConsole(h.h_pc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Session erzeugen: ConPTY anlegen + Shell spawnen (Windows).
+    pub fn spawn(profile: &str) -> Result<Arc<Self>, String> {
+        let command = profile_command(profile).ok_or_else(|| format!("Unbekanntes PTY-Profil '{profile}'"))?;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+            use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
+            use windows_sys::Win32::System::Pipes::CreatePipe;
+            use windows_sys::Win32::System::Threading::{
+                CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOEXW, UpdateProcThreadAttribute,
+            };
+
+            // Pipes: Input (Parent→Console) + Output (Console→Parent), beide inheritable.
+            let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
+            let mut h_in_read: HANDLE = INVALID_HANDLE_VALUE;
+            let mut h_in_write: HANDLE = INVALID_HANDLE_VALUE;
+            let mut h_out_read: HANDLE = INVALID_HANDLE_VALUE;
+            let mut h_out_write: HANDLE = INVALID_HANDLE_VALUE;
+            // SAFETY: Out-Parameter werden initialisiert.
+            if unsafe { CreatePipe(&mut h_in_read, &mut h_in_write, &sa, 0) } == 0
+                || unsafe { CreatePipe(&mut h_out_read, &mut h_out_write, &sa, 0) } == 0
+            {
+                return Err("CreatePipe für ConPTY fehlgeschlagen".into());
+            }
+
+            // Backend-Auswahl: Standard = Pipe-Mode (explizite std-Handles), ConPTY opt-in via
+            // RUSTY_HERMES_PTY_CONPTY=1. Grund (empirisch nachgewiesen, s. old_dont_use/_audit/pty-conpty-probe.md):
+            // Auf dem Zielhost-Build wird das PSEUDOCONSOLE-Attribut von CreateProcessW still
+            // ignoriert — das Kind bekommt eine Default-Console und die ConPTY-Pipes bleiben trocken;
+            // explizite std-Handles liefern dagegen zuverlässig Output über dieselben Pipes.
+            let use_conpty = std::env::var("RUSTY_HERMES_PTY_CONPTY").ok().as_deref() == Some("1");
+
+            let mut h_pc: HPCON = 0;
+            if use_conpty {
+                // SAFETY: Validierte Pipe-Handles. CreatePseudoConsole liefert HRESULT (S_OK == 0).
+                if unsafe { CreatePseudoConsole(COORD { X: 100, Y: 30 }, h_in_read, h_out_write, 0, &mut h_pc) } != 0 {
+                    return Err("CreatePseudoConsole fehlgeschlagen".into());
+                }
+            }
+
+            // Proc-Thread-Attribute mit PSEUDOCONSOLE (nur ConPTY-Pfad). Der Pipe-Modus nutzt ein
+            // klassisches STARTUPINFOW mit expliziten std-Handles.
+            let mut attr_size: usize = 0;
+            if use_conpty && unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) } != 0 {
+                return Err("InitializeProcThreadAttributeList (Size-Query) fehlgeschlagen".into());
+            }
+            let mut attr_list: Vec<u8> = if use_conpty { vec![0u8; attr_size] } else { Vec::new() };
+            let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+            let mut si_pipe: STARTUPINFOW = unsafe { std::mem::zeroed() };
+            if use_conpty {
+                si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+                // SAFETY: attr_list ist groß genug (Size-Query oben).
+                if unsafe { InitializeProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST, 1, 0, &mut attr_size) } == 0 {
+                    return Err("InitializeProcThreadAttributeList fehlgeschlagen".into());
+                }
+                // WICHTIG: STARTUPINFOEX muss auf die Attribute-Liste zeigen — sonst wird
+                // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE von CreateProcessW ignoriert und das
+                // Kind hängt am echten Console des Parents (kein Output über die ConPTY-Pipes).
+                si_ex.lpAttributeList = attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+                // SAFETY: Attribute-Value zeigt auf h_pc (lebendig bis CreateProcess).
+                if unsafe { UpdateProcThreadAttribute(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, &h_pc as *const _ as *const std::ffi::c_void, std::mem::size_of::<HPCON>(), std::ptr::null_mut(), std::ptr::null()) } == 0 {
+                    return Err("UpdateProcThreadAttribute(PSEUDOCONSOLE) fehlgeschlagen".into());
+                }
+            } else {
+                // Pipe-Mode: Kind liest Eingabe von h_in_read, schreibt Output/stderr nach h_out_write.
+                // WICHTIG: STARTF_USESTDHANDLES — ohne dieses Flag werden explizite hStd*-Werte
+                // von CreateProcessW still ignoriert (Kind erbt Parent-Handles).
+                si_pipe.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                si_pipe.dwFlags = STARTF_USESTDHANDLES;
+                si_pipe.hStdInput = h_in_read;
+                si_pipe.hStdOutput = h_out_write;
+                si_pipe.hStdError = h_out_write;
+            }
+
+            enrich_console_process_path();
+
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            let cmd_wide = format!("{command}\0").encode_utf16().collect::<Vec<u16>>();
+            // SAFETY: Alle Pointer valid; CommandLine wird von CreateProcess kopiert.
+            let created = unsafe {
+                if use_conpty {
+                    CreateProcessW(
+                        std::ptr::null(),
+                        cmd_wide.as_ptr() as *mut u16,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        1, // bInheritHandles — Pipes müssen geerbt werden.
+                        EXTENDED_STARTUPINFO_PRESENT,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        &si_ex as *const STARTUPINFOEXW as *const _,
+                        &mut pi,
+                    )
+                } else {
+                    CreateProcessW(
+                        std::ptr::null(),
+                        cmd_wide.as_ptr() as *mut u16,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        1, // bInheritHandles — Pipes müssen geerbt werden.
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        &si_pipe,
+                        &mut pi,
+                    )
+                }
+            };
+            if created == 0 {
+                // Aufräumen + ehrlicher Fehler (z. B. pwsh nicht installiert).
+                unsafe {
+                    if use_conpty {
+                        DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
+                        ClosePseudoConsole(h_pc);
+                    }
+                    CloseHandle(h_in_read);
+                    CloseHandle(h_in_write);
+                    CloseHandle(h_out_read);
+                    CloseHandle(h_out_write);
+                }
+                return Err(format!("Shell '{command}' konnte nicht gestartet werden (Profil '{profile}')"));
+            }
+
+            unsafe {
+                if use_conpty {
+                    DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
+                }
+                // Parent schließt die Kind-Seiten der Pipes.
+                CloseHandle(h_in_read);
+                CloseHandle(h_out_write);
+            }
+
+            let pid = pi.dwProcessId;
+            let (out_tx, _rx) = tokio::sync::broadcast::channel(4096);
+            let (exit_tx, _rx) = tokio::sync::broadcast::channel(4);
+            let exit_code = Arc::new(AtomicI32::new(-1));
+
+            let session = Arc::new(Self {
+                id: uuid::Uuid::new_v4().to_string(),
+                profile: profile.to_ascii_lowercase(),
+                pid,
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
+                exit_code: Arc::clone(&exit_code),
+                out_tx,
+                exit_tx,
+                replay: Mutex::new(Vec::with_capacity(16 * 1024)),
+                #[cfg(windows)]
+                handles: Mutex::new(Some(WindowsHandles { h_input_write: h_in_write, h_output_read: h_out_read, h_process: pi.hProcess, h_pc })),
+                #[cfg(windows)]
+                pc_closed: AtomicBool::new(false),
+            });
+
+            // Reader-Thread: Output-Pipe → Broadcast + Replay-Puffer.
+            let reader_session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                use windows_sys::Win32::Storage::FileSystem::ReadFile;
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    // Handle pro Iteration holen (Drop kann sie entfernen).
+                    let Some(h) = reader_session.handles.lock().unwrap_or_else(|e| e.into_inner()).clone() else { break };
+                    let mut n: u32 = 0;
+                    // SAFETY: Pipe-Handle + Stack-Puffer.
+                    let ok = unsafe { ReadFile(h.h_output_read, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) };
+                    if ok == 0 || n == 0 {
+                        break; // Pipe geschlossen (Shell beendet) → EOF.
+                    }
+                    let chunk = buf[..n as usize].to_vec();
+                    reader_session.push_replay(&chunk);
+                    // Broadcast: Receiver, die zu langsam sind, laggen — kein Problem für Terminals.
+                    let _ = reader_session.out_tx.send(chunk);
+                }
+            });
+
+            // Watcher-Thread: Prozess-Exit → Exit-Code + Exit-Ereignis; schließt danach
+            // das Process-Handle (einziger Waiter darauf).
+            {
+                let watcher_session = Arc::clone(&session);
+                let h_process = pi.hProcess;
+                std::thread::spawn(move || {
+                    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+                    // SAFETY: Prozess-Handle bleibt bis hierher offen (kein anderer Waiter).
+                    unsafe {
+                        WaitForSingleObject(h_process, INFINITE);
+                        let mut code: u32 = 0;
+                        if GetExitCodeProcess(h_process, &mut code) != 0 {
+                            watcher_session.exit_code.store(code as i32, Ordering::Relaxed);
+                        } else {
+                            watcher_session.exit_code.store(1, Ordering::Relaxed);
+                        }
+                        CloseHandle(h_process);
+                    }
+                    let _ = watcher_session.exit_tx.send(watcher_session.exit_code.load(Ordering::Relaxed));
+                });
+            }
+
+            Ok(session)
+        }
+        #[cfg(not(windows))]
+        {
+            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if let Some(h) = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // h_process wurde vom Watcher-Thread geschlossen (oder ist noch offen,
+                // wenn der Prozess läuft — dann wartet der Watcher weiter auf dem Arc).
+                // SAFETY: Handles gehören zu dieser Session.
+                unsafe {
+                    CloseHandle(h.h_input_write);
+                    CloseHandle(h.h_output_read);
+                }
+            }
+        }
+    }
+}
+
+// ─────────────── HTTP/WS-Handler ───────────────
+
+#[derive(serde::Deserialize)]
+pub struct PtyWsQuery {
+    pub profile: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// GET /api/pty/sessions — alle aktiven PTY-Sessions.
+pub async fn pty_sessions_list(State(state): State<crate::gateway_server::AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "sessions": state.pty_registry.list() }))
+}
+
+/// DELETE /api/pty/sessions/{id} — Session beenden + entfernen.
+pub async fn pty_session_delete(
+    State(state): State<crate::gateway_server::AppState>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    if state.pty_registry.remove(&id) {
+        Json(json!({ "ok": true, "removed": id }))
+    } else {
+        Json(json!({ "ok": false, "error": format!("PTY-Session '{id}' nicht gefunden") }))
+    }
+}
+
+/// WS /api/pty/ws — interaktive PTY-Session (xterm.js).
+pub async fn pty_ws_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<PtyWsQuery>,
+    State(state): State<crate::gateway_server::AppState>,
+) -> impl axum::response::IntoResponse {
+    let registry = Arc::clone(&state.pty_registry);
+    ws.on_upgrade(move |socket| handle_pty_socket(socket, q, registry))
+}
+
+async fn handle_pty_socket(
+    mut socket: WebSocket,
+    q: PtyWsQuery,
+    registry: Arc<PtyRegistry>,
+) {
+    // Session auflösen oder neu erzeugen.
+    let session = match &q.session_id {
+        Some(id) => match registry.get(id) {
+            Some(s) => s,
+            None => {
+                let _ = socket.send(WsMessage::Text(json!({ "type": "error", "message": format!("PTY-Session '{id}' nicht gefunden") }).to_string().into())).await;
+                return;
+            }
+        },
+        None => match PtySession::spawn(q.profile.as_deref().unwrap_or("powershell")) {
+            Ok(s) => {
+                registry.insert(Arc::clone(&s));
+                s
+            }
+            Err(e) => {
+                let _ = socket.send(WsMessage::Text(json!({ "type": "error", "message": e }).to_string().into())).await;
+                return;
+            }
+        },
+    };
+
+    // Ready + Scrollback-Replay (bevor Live-Stream beginnt).
+    let ready = json!({
+        "type": "ready",
+        "session_id": session.id,
+        "pid": session.pid,
+        "profile": session.profile,
+    });
+    if socket.send(WsMessage::Text(ready.to_string().into())).await.is_err() {
+        return;
+    }
+    for chunk in session.replay_chunks(64 * 1024) {
+        if socket.send(WsMessage::Binary(chunk.into())).await.is_err() {
+            return;
+        }
+    }
+
+    let mut out_rx = session.subscribe_output();
+    let mut exit_rx = session.subscribe_exit();
+
+    loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        // Text-JSON: input / resize / close.
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("input") => {
+                                    let data = v.get("data").and_then(Value::as_str).unwrap_or("").to_string();
+                                    let bytes = data.into_bytes();
+                                    let s = Arc::clone(&session);
+                                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await {
+                                        let _ = socket.send(WsMessage::Text(json!({ "type": "error", "message": e }).to_string().into())).await;
+                                    }
+                                }
+                                Some("resize") => {
+                                    let cols = v.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+                                    let rows = v.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+                                    // Resize-Fehler ist nicht fatal (Console kann schon weg sein).
+                                    let _ = session.resize(cols, rows);
+                                }
+                                Some("close") => {
+                                    registry.remove(&session.id);
+                                    let _ = socket.send(WsMessage::Text(json!({ "type": "exit", "code": 0 }).to_string().into())).await;
+                                    break;
+                                }
+                                _ => {} // Unbekannter Typ → ignorieren.
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        // Binary = rohe Eingabe-Bytes (xterm.js-kompatibel).
+                        let s = Arc::clone(&session);
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await {
+                            let _ = socket.send(WsMessage::Text(json!({ "type": "error", "message": e }).to_string().into())).await;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        if socket.send(WsMessage::Pong(p)).await.is_err() { break; }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break, // Client getrennt — Session bleibt leben.
+                    Some(Err(_)) => break,
+                    Some(Ok(_)) => {} // Pong → ignorieren.
+                }
+            }
+            chunk = out_rx.recv() => {
+                match chunk {
+                    Ok(data) => {
+                        if socket.send(WsMessage::Binary(data.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            code = exit_rx.recv() => {
+                match code {
+                    Ok(code) => {
+                        let _ = socket.send(WsMessage::Text(json!({ "type": "exit", "code": code }).to_string().into())).await;
+                        break;
+                    }
+                    Err(_) => continue, // Lagged/Closed → Reader-Thread endet mit Exit.
+                }
+            }
+        }
+    }
+}
+
+pub fn routes() -> Router<crate::gateway_server::AppState> {
+    Router::new()
+        .route("/api/pty/sessions", get(pty_sessions_list))
+        .route("/api/pty/sessions/{id}", delete(pty_session_delete))
+        .route("/api/pty/ws", get(pty_ws_handler))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(id: &str) -> Arc<PtySession> {
+        let (out_tx, _rx) = tokio::sync::broadcast::channel(16);
+        let (exit_tx, _rx2) = tokio::sync::broadcast::channel(4);
+        Arc::new(PtySession {
+            id: id.into(),
+            profile: "cmd".into(),
+            pid: 0,
+            created_at: 1.0,
+            exit_code: Arc::new(AtomicI32::new(-1)),
+            out_tx,
+            exit_tx,
+            replay: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            handles: Mutex::new(None),
+            #[cfg(windows)]
+            pc_closed: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn profile_command_maps_known_profiles() {
+        assert_eq!(profile_command("powershell"), Some("powershell.exe -NoLogo"));
+        assert_eq!(profile_command("CMD"), Some("cmd.exe"));
+        assert_eq!(profile_command("pwsh"), Some("pwsh.exe"));
+        assert_eq!(profile_command("bash"), None);
+    }
+
+    #[test]
+    fn registry_insert_get_remove() {
+        let reg = PtyRegistry::new();
+        let s = test_session("test-1");
+        reg.insert(Arc::clone(&s));
+        assert!(reg.get("test-1").is_some());
+        let list = reg.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "test-1");
+        assert!(!list[0]["exited"].as_bool().unwrap());
+        assert!(reg.remove("test-1"));
+        assert!(!reg.remove("test-1"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_cmd_session_streams_output() {
+        // E2E auf Windows: cmd.exe (Pipe-Modus-Default; ConPTY via RUSTY_HERMES_PTY_CONPTY=1) — "echo hello" muss zurückkommen.
+        let s = PtySession::spawn("cmd").expect("cmd-Session");
+        std::thread::sleep(std::time::Duration::from_millis(800)); // Prompt bereit.
+        let mut rx = s.subscribe_output();
+        s.write_input(b"echo hello\r\n").unwrap();
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // Deadline ZWINGEND: broadcast-recv() ohne Timeout-Slicing würde ewig blockieren,
+        // wenn kein Output ankommt (Deadline-Check im Loop-Header wäre sonst unerreichbar).
+        while !seen.contains("hello") {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv()).await {
+                Ok(Ok(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+                Ok(Err(_)) => break, // Channel getrennt (Reader-Thread beendet).
+                Err(_) => continue,  // Timeout-Slice → Deadline prüfen.
+            }
+        }
+        assert!(seen.contains("hello"), "Output fehlte: {seen:?}");
+        s.kill();
+    }
+
+    #[test]
+    fn replay_buffer_caps_and_chunks() {
+        let s = test_session("replay");
+        s.push_replay(&vec![0x41u8; REPLAY_CAP_BYTES + 1024]);
+        let chunks = s.replay_chunks(1024);
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(total, REPLAY_CAP_BYTES, "Puffer muss auf Cap gekappt sein");
+        assert!(!chunks.is_empty());
+    }
+
+    #[test]
+    fn write_input_without_handles_is_honest_error() {
+        let s = test_session("no-handles");
+        #[cfg(windows)]
+        {
+            assert!(s.write_input(b"x").is_err());
+            assert!(s.resize(80, 24).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = s;
+        }
+    }
+}

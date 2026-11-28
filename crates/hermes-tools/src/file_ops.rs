@@ -1,0 +1,451 @@
+//! Phase 1: Datei-Tools für den Agenten — Parität zum Original-Hermes.
+//!
+//! - [`search_files`]: Content-Suche (Regex) und Dateisuche (Glob), pure Rust (walkdir + regex).
+//! - [`patch_file`]: Fuzzy Find-&-Replace mit Eindeutigkeitsregel (exakt → whitespace-normalisiert).
+
+use anyhow::{Context, Result, anyhow};
+use std::path::Path;
+
+/// Verzeichnisse, die bei der Suche übersprungen werden (Build-/Abhängigkeits-Junk).
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    ".tox",
+    "coverage",
+    ".idea",
+];
+
+/// Wandelt einen einfachen Glob (`*`, `?`) in eine Regex um.
+fn glob_to_regex(glob: &str) -> String {
+    let mut re = String::with_capacity(glob.len() + 8);
+    re.push('^');
+    for c in glob.chars() {
+        match c {
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            c if ".+^$()[]{}|\\".contains(c) => {
+                re.push('\\');
+                re.push(c);
+            }
+            c => re.push(c),
+        }
+    }
+    re.push('$');
+    re
+}
+
+/// Prüft, ob eine Datei binär zu sein scheint (NUL-Byte in den ersten 8 KB).
+fn looks_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = [0u8; 8192];
+    match f.read(&mut buf) {
+        Ok(n) => buf[..n].contains(&0),
+        Err(_) => false,
+    }
+}
+
+/// Phase 1: Such-Optionen für [`search_files`].
+pub struct SearchOptions {
+    /// Regex (Content-Modus) oder Glob (Files-Modus).
+    pub pattern: String,
+    /// "content" oder "files".
+    pub target: &'static str,
+    /// Basisverzeichnis (Standard ".").
+    pub path: String,
+    /// Optionaler Dateiname-Glob-Filter im Content-Modus (z. B. "*.rs").
+    pub file_glob: Option<String>,
+    /// Maximale Trefferzahl (Default 50).
+    pub limit: usize,
+}
+
+/// Führt eine Datei-/Content-Suche aus und liefert ein formatiertes Ergebnis.
+pub fn search_files(opts: &SearchOptions) -> Result<String> {
+    let base = Path::new(&opts.path);
+    if !base.exists() {
+        return Err(anyhow!("Pfad existiert nicht: {}", opts.path));
+    }
+
+    if opts.target == "files" {
+        search_files_mode(opts, base)
+    } else {
+        search_content_mode(opts, base)
+    }
+}
+
+fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
+    let re = regex::Regex::new(&glob_to_regex(&opts.pattern))
+        .with_context(|| format!("Ungültiges Glob-Pattern: {}", opts.pattern))?;
+    let mut hits: Vec<String> = Vec::new();
+    for entry in walkdir::WalkDir::new(base)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        // Junk-Verzeichnisse überspringen
+        let rel = p.strip_prefix(base).unwrap_or(p);
+        if rel
+            .components()
+            .any(|c| SKIP_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
+        {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if re.is_match(&name) {
+            hits.push(rel.to_string_lossy().replace('\\', "/"));
+            if hits.len() >= opts.limit {
+                break;
+            }
+        }
+    }
+    if hits.is_empty() {
+        Ok(format!(
+            "Keine Dateien gefunden für Pattern '{}' unter '{}'",
+            opts.pattern, opts.path
+        ))
+    } else {
+        let mut out = format!(
+            "{} Datei(en) gefunden (Pattern: {}):\n",
+            hits.len(),
+            opts.pattern
+        );
+        for h in &hits {
+            out.push_str(&format!("- {}\n", h));
+        }
+        Ok(out.trim_end().to_string())
+    }
+}
+
+fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
+    let re = regex::Regex::new(&opts.pattern)
+        .with_context(|| format!("Ungültiges Regex-Pattern: {}", opts.pattern))?;
+    let glob_re = opts
+        .file_glob
+        .as_deref()
+        .map(|g| regex::Regex::new(&glob_to_regex(g)))
+        .transpose()
+        .context("Ungültiger file_glob")?;
+
+    let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
+
+    for entry in walkdir::WalkDir::new(base)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        let rel = p.strip_prefix(base).unwrap_or(p);
+        if rel
+            .components()
+            .any(|c| SKIP_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
+        {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Some(g) = &glob_re
+            && !g.is_match(&name)
+        {
+            continue;
+        }
+        if looks_binary(p) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        for (idx, line) in content.lines().enumerate() {
+            if re.is_match(line) {
+                if hits.len() >= opts.limit {
+                    let files = distinct_file_count(&hits);
+                    return Ok(format!(
+                        "[Limit {} erreicht — weitere Treffer abgeschnitten]\n{} Treffer in {} Datei(en):\n{}",
+                        opts.limit,
+                        hits.len(),
+                        files,
+                        hits.iter()
+                            .map(|(f, l)| format!("{}:{}", f, l))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                let snippet: String = line.chars().take(300).collect();
+                hits.push((
+                    rel_str.clone(),
+                    format!("{}:{}", idx + 1, snippet.trim_end()),
+                ));
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        Ok(format!(
+            "Keine Treffer für Pattern '{}' unter '{}'",
+            opts.pattern, opts.path
+        ))
+    } else {
+        let files = distinct_file_count(&hits);
+        let mut out = format!("{} Treffer in {} Datei(en):\n", hits.len(), files);
+        for (f, l) in &hits {
+            out.push_str(f);
+            out.push(':');
+            out.push_str(l);
+            out.push('\n');
+        }
+        Ok(out.trim_end().to_string())
+    }
+}
+
+/// Zählt die Anzahl der distinct Dateien in einer (file, line)-Hit-Liste.
+fn distinct_file_count(hits: &[(String, String)]) -> usize {
+    let mut count = 0usize;
+    let mut last = String::new();
+    for (f, _) in hits {
+        if f != &last {
+            count += 1;
+            last = f.clone();
+        }
+    }
+    count
+}
+
+// ─────────────────────────────── patch_file ───────────────────────────────
+
+/// Normalisiert eine Zeile: trimmen + interne Whitespace-Läufe zu einem Leerzeichen.
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Phase 1: Fuzzy Find-&-Replace in einer Datei.
+///
+/// Strategie: 1) exakter Match, 2) whitespace-normalisierter Zeilen-Match.
+/// Ohne `replace_all` muss genau eine Stelle gefunden werden (sonst Fehler mit Hinweis).
+pub fn patch_file(
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<String> {
+    if old_string.trim().is_empty() {
+        return Err(anyhow!("old_string darf nicht leer sein"));
+    }
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("Datei nicht lesbar: {}", path))?;
+    if content.contains('\0') {
+        return Err(anyhow!(
+            "Binärdatei — patch_file unterstützt nur Text: {}",
+            path
+        ));
+    }
+
+    // 1) Exakter Match
+    let exact_count = content.matches(old_string).count();
+    if exact_count > 0 {
+        if !replace_all && exact_count > 1 {
+            return Err(anyhow!(
+                "old_string kommt {}× vor — bitte mehr Kontext liefern oder replace_all=true setzen",
+                exact_count
+            ));
+        }
+        let replaced = content.replace(old_string, new_string);
+        std::fs::write(path, &replaced)
+            .with_context(|| format!("Schreiben fehlgeschlagen: {}", path))?;
+        return Ok(format!(
+            "Patch erfolgreich: {} Stelle(n) ersetzt in '{}'",
+            if replace_all {
+                exact_count.to_string()
+            } else {
+                "1".to_string()
+            },
+            path
+        ));
+    }
+
+    // 2) Fuzzy-Match (whitespace-normalisiert, Zeilen-basiert)
+    let file_lines: Vec<&str> = content.lines().collect();
+    // Normalisierte Zeilen (leere bleiben erhalten — nur Rand-Blank-Zeilen werden ignoriert)
+    let mut old_norm: Vec<String> = old_string.lines().map(normalize_line).collect();
+    while old_norm.first().is_some_and(|s| s.is_empty()) {
+        old_norm.remove(0);
+    }
+    while old_norm.last().is_some_and(|s| s.is_empty()) {
+        old_norm.pop();
+    }
+    if old_norm.is_empty() {
+        return Err(anyhow!(
+            "old_string nicht gefunden (exakt oder fuzzy). Prüfe, ob der Text wirklich in '{}' vorkommt.",
+            path
+        ));
+    }
+
+    let file_norm: Vec<String> = file_lines.iter().map(|l| normalize_line(l)).collect();
+    let mut matches: Vec<(usize, usize)> = Vec::new(); // (start_idx, end_idx_exclusive)
+    for i in 0..file_norm.len().saturating_sub(old_norm.len()) + 1 {
+        if file_norm[i..i + old_norm.len()] == old_norm[..] {
+            matches.push((i, i + old_norm.len()));
+        }
+    }
+
+    if matches.is_empty() {
+        return Err(anyhow!(
+            "old_string nicht gefunden (exakt oder fuzzy). Erster Teil des gesuchten Texts: \"{}…\"",
+            old_string
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>()
+        ));
+    }
+    if !replace_all && matches.len() > 1 {
+        return Err(anyhow!(
+            "Fuzzy-Match an {} Stellen gefunden — bitte mehr Kontext liefern oder replace_all=true setzen",
+            matches.len()
+        ));
+    }
+
+    // Von hinten nach vorn ersetzen, damit Offsets stabil bleiben.
+    let mut new_content = content.clone();
+    for (start, end) in matches.iter().rev() {
+        let start_byte: usize = file_lines[..*start].iter().map(|l| l.len() + 1).sum();
+        let end_line_idx = (*end).saturating_sub(1).min(file_lines.len() - 1);
+        let mut end_byte: usize = file_lines[..=end_line_idx]
+            .iter()
+            .map(|l| l.len() + 1)
+            .sum();
+        // EOF-Clamp (lines() zählt kein Phantom-Zeilenende) + trailing \n nicht mit-ersetzen
+        end_byte = end_byte.min(new_content.len());
+        if end_byte > start_byte
+            && new_content.as_bytes().get(end_byte.saturating_sub(1)) == Some(&b'\n')
+        {
+            end_byte -= 1;
+        }
+        // Indentation der ersten Match-Zeile erhalten, wenn new_string keine eigene mitbringt
+        let indent: String = file_lines[*start]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let replacement = if !indent.is_empty() && !new_string.starts_with(char::is_whitespace) {
+            format!("{}{}", indent, new_string)
+        } else {
+            new_string.to_string()
+        };
+        new_content.replace_range(start_byte..end_byte, &replacement);
+    }
+
+    std::fs::write(path, &new_content)
+        .with_context(|| format!("Schreiben fehlgeschlagen: {}", path))?;
+    Ok(format!(
+        "Patch erfolgreich (fuzzy-Match): {} Stelle(n) ersetzt in '{}'",
+        matches.len(),
+        path
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Eindeutiges Temp-Verzeichnis für Tests (ohne uuid-Dependency).
+    fn temp_dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("hermes_test_{}_{}", std::process::id(), nanos))
+    }
+
+    #[test]
+    fn test_glob_to_regex() {
+        let re = regex::Regex::new(&glob_to_regex("*.rs")).unwrap();
+        assert!(re.is_match("main.rs"));
+        assert!(!re.is_match("main.rst"));
+        assert!(!re.is_match("sub/main.rs")); // [^/]* — kein Slash
+    }
+
+    #[test]
+    fn test_search_content_mode() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\nfoo bar\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "baz foo\n").unwrap();
+
+        let out = search_files(&SearchOptions {
+            pattern: "foo".into(),
+            target: "content",
+            path: dir.to_string_lossy().to_string(),
+            file_glob: None,
+            limit: 50,
+        })
+        .unwrap();
+        assert!(out.contains("a.txt:2"));
+        assert!(out.contains("b.txt:1"));
+
+        let out = search_files(&SearchOptions {
+            pattern: "*.txt".into(),
+            target: "files",
+            path: dir.to_string_lossy().to_string(),
+            file_glob: None,
+            limit: 50,
+        })
+        .unwrap();
+        assert!(out.contains("a.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_patch_exact_and_fuzzy() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.txt");
+        std::fs::write(&p, "line one\n  line   two with spaces  \nline three\n").unwrap();
+
+        // Exakt
+        let out = patch_file(p.to_str().unwrap(), "line one", "LINE ONE", false).unwrap();
+        assert!(out.contains("1 Stelle"));
+
+        // Fuzzy (Whitespace normalisiert)
+        let out = patch_file(
+            p.to_str().unwrap(),
+            "line two with spaces",
+            "TWO FIXED",
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("fuzzy"));
+        let content = std::fs::read_to_string(&p).unwrap();
+        assert!(content.contains("TWO FIXED"));
+
+        // Mehrdeutig ohne replace_all → Fehler
+        std::fs::write(&p, "dup\ndup\n").unwrap();
+        let err = patch_file(p.to_str().unwrap(), "dup", "x", false).unwrap_err();
+        assert!(err.to_string().contains("2×"));
+
+        // replace_all
+        let out = patch_file(p.to_str().unwrap(), "dup", "x", true).unwrap();
+        assert!(out.contains("2 Stelle(n)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

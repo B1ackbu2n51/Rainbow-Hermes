@@ -1,0 +1,389 @@
+use super::{AppState, GatewayServer};
+use axum::{
+    extract::{Path, Query, State},
+    response::Json,
+};
+use serde_json::{Value, json};
+use super::types::{
+    ApprovalAnswerRequest, ClarifyAnswerRequest, DelegationSteerRequest, DelegationsQuery,
+    PlatformDeliveriesQuery,
+};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+
+impl GatewayServer {
+    pub(super) async fn ws_events_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<AppState>,
+    ) -> axum::response::Response {
+        ws.on_upgrade(|socket| Self::handle_ws_socket(socket, state))
+    }
+
+    // Stage A: JSON-RPC 2.0 über WebSocket (wire-kompatibel zum Original-`tui_gateway`).
+    pub(super) async fn rpc_ws_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<AppState>,
+    ) -> axum::response::Response {
+        let scoped = hermes_state::current_scoped_profile_db();
+        ws.on_upgrade(move |socket| async move {
+            if let Some(db) = scoped {
+                hermes_state::scope_profile_db(db, crate::rpc::handle_rpc_ws(socket, state)).await;
+            } else {
+                crate::rpc::handle_rpc_ws(socket, state).await;
+            }
+        })
+    }
+
+    pub(super) async fn handle_ws_socket(mut socket: WebSocket, state: AppState) {
+        let mut rx = state.event_bus.subscribe();
+        let _ = socket
+            .send(WsMessage::Text(
+                json!({
+                    "type": "connected",
+                    "message": "Rusty Hermes Realtime Event Bus aktiv",
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+
+        // M-01: Lagged Consumer bricht den Event-Stream nicht mehr ab — verpasste Events werden übersprungen.
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if socket.send(WsMessage::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("[ws] Event-Bus: {} Events übersprungen (Consumer-Lag)", n);
+                }
+                // Channel geschlossen → Ende des Streams
+                Err(_) => break,
+            }
+        }
+    }
+
+    // ── Phase 1: Clarify-Handler (Tool `clarify`) ────────────────────────
+    /// Alle ausstehenden Clarify-Anfragen für die UI.
+    pub(super) async fn clarify_pending_handler() -> Json<serde_json::Value> {
+        let pending = hermes_agent::pending_clarifies();
+        Json(json!({ "ok": true, "pending": pending }))
+    }
+
+    /// Nimmt die UI-Antwort entgegen und löst das wartende Tool auf.
+    pub(super) async fn clarify_answer_handler(
+        Path(id): Path<String>,
+        Json(req): Json<ClarifyAnswerRequest>,
+    ) -> Json<serde_json::Value> {
+        if hermes_agent::answer_clarify(&id, req.answers) {
+            Json(json!({ "ok": true }))
+        } else {
+            Json(json!({ "ok": false, "error": "Clarify-Anfrage unbekannt oder abgelaufen" }))
+        }
+    }
+
+    // ── Phase 2.6: Approval-Handler (Approval-Tiefe) ────────────────────────
+    /// Alle ausstehenden Approval-Anfragen für die UI.
+    pub(super) async fn approvals_pending_handler() -> Json<serde_json::Value> {
+        let pending = hermes_agent::approval::pending_approvals();
+        Json(json!({ "ok": true, "pending": pending }))
+    }
+
+    /// Nimmt die Nutzer-Entscheidung entgegen und löst den wartenden Tool-Call auf.
+    pub(super) async fn approval_answer_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+        Json(req): Json<ApprovalAnswerRequest>,
+    ) -> Json<serde_json::Value> {
+        match hermes_agent::approval::ApprovalDecision::parse(&req.decision) {
+            Some(decision) if hermes_agent::approval::answer_approval(&id, decision) => {
+                let _ = state.db.record_audit_event(
+                    None,
+                    "approval",
+                    &req.decision,
+                    None,
+                    None,
+                    &format!("Approval {} via UI beantwortet", id),
+                );
+                hermes_state::runtime_log::append_log(
+                    "INFO",
+                    "approval",
+                    &format!("UI Entscheidung für {}: {}", id, req.decision),
+                );
+                Json(json!({ "ok": true }))
+            }
+            _ => Json(
+                json!({ "ok": false, "error": "Unbekannte Entscheidung oder Approval-Anfrage abgelaufen" }),
+            ),
+        }
+    }
+
+    // ── Phase 2.7: Delegation-Handler (Subagents) ────────────────────────
+    /// Alle Delegationen (optional gefiltert nach Parent-Session, für die Agents-Ansicht).
+    pub(super) async fn delegations_handler(
+        State(state): State<AppState>,
+        Query(q): Query<DelegationsQuery>,
+    ) -> Json<serde_json::Value> {
+        let filter = q
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match state.db.list_all_delegations(filter) {
+            Ok(delegations) => Json(json!({ "ok": true, "delegations": delegations })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    /// Live-Transkript / Tail der Child-Session einer Delegation.
+    pub(super) async fn delegation_tail_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+    ) -> Json<serde_json::Value> {
+        match state.db.get_delegation(id.trim()) {
+            Ok(Some(d)) => {
+                let msgs = state
+                    .db
+                    .get_messages(&d.child_session_id)
+                    .unwrap_or_default();
+                let tail: Vec<Value> = msgs
+                    .iter()
+                    .rev()
+                    .take(50)
+                    .map(|m| {
+                        let role = serde_json::to_value(&m.role)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "assistant".to_string());
+                        let tool_names: Vec<String> = m
+                            .tool_calls
+                            .as_ref()
+                            .map(|tcs| tcs.iter().map(|tc| tc.function.name.clone()).collect())
+                            .unwrap_or_default();
+                        json!({
+                            "role": role,
+                            "content": m.content.clone().unwrap_or_default(),
+                            "reasoning": m.reasoning.clone(),
+                            "tool_calls": tool_names,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let mut lines: Vec<String> = Vec::with_capacity(tail.len());
+                for entry in &tail {
+                    let r = entry["role"].as_str().unwrap_or("msg");
+                    let c = entry["content"].as_str().unwrap_or("").trim();
+                    if let Some(arr) = entry["tool_calls"].as_array()
+                        && !arr.is_empty()
+                    {
+                        let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                        lines.push(format!("[tool_call] {}", names.join(", ")));
+                    }
+                    if !c.is_empty() {
+                        let snippet: String = c.chars().take(500).collect();
+                        lines.push(format!("[{}] {}", r, snippet));
+                    }
+                }
+                let text = if lines.is_empty() {
+                    d.result_summary
+                        .clone()
+                        .or_else(|| d.error.clone())
+                        .unwrap_or_default()
+                } else {
+                    lines.join("\n")
+                };
+                let available = !text.trim().is_empty() || d.status != "running";
+                Json(json!({
+                    "ok": true,
+                    "id": d.id,
+                    "goal": d.goal,
+                    "status": d.status,
+                    "child_session_id": d.child_session_id,
+                    "result_summary": d.result_summary,
+                    "error": d.error,
+                    "available": available,
+                    "tail": tail,
+                    "lines": lines,
+                    "text": text,
+                }))
+            }
+            Ok(None) => Json(json!({ "ok": false, "error": format!("Delegation not found: {}", id) })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    /// Out-of-Band Steering-Anweisung an einen laufenden Subagenten senden.
+    pub(super) async fn delegation_steer_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+        Json(payload): Json<DelegationSteerRequest>,
+    ) -> Json<serde_json::Value> {
+        let text = if !payload.text.trim().is_empty() {
+            payload.text.trim().to_string()
+        } else {
+            payload.message.trim().to_string()
+        };
+        if text.is_empty() {
+            return Json(json!({ "ok": false, "error": "text erforderlich" }));
+        }
+        match state.db.get_delegation(id.trim()) {
+            Ok(Some(d)) => {
+                let applied = hermes_agent::steer_turn(&d.child_session_id, text.clone());
+                if !applied && d.status == "running" {
+                    let steer_msg = hermes_types::Message {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: hermes_types::Role::User,
+                        content: Some(format!("[STEER / NUTZER-HINWEIS]: {}", text)),
+                        reasoning: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        attachments: None,
+                        timestamp: chrono::Utc::now(),
+                    };
+                    let _ = state.db.append_message(&d.child_session_id, &steer_msg);
+                }
+                Json(json!({
+                    "ok": true,
+                    "id": d.id,
+                    "applied": applied || d.status == "running",
+                    "status": if applied || d.status == "running" { "queued" } else { d.status.as_str() }
+                }))
+            }
+            Ok(None) => Json(json!({ "ok": false, "error": format!("Delegation not found: {}", id) })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    /// Laufende Subagent-Delegation abbrechen (Interrupt/Stop).
+    pub(super) async fn delegation_interrupt_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+    ) -> Json<serde_json::Value> {
+        match state.db.get_delegation(id.trim()) {
+            Ok(Some(d)) => {
+                let aborted = hermes_agent::request_abort(&d.child_session_id);
+                hermes_agent::clear_session_delegation(&d.parent_session_id, &d.id);
+                let was_running = d.status == "running";
+                if was_running {
+                    let _ = state.db.finish_delegation(
+                        &d.id,
+                        "stopped",
+                        None,
+                        Some("Vom Nutzer gestoppt"),
+                    );
+                    let evt = json!({
+                        "type": "delegation_completed",
+                        "session_id": d.parent_session_id,
+                        "delegation_id": d.id,
+                        "child_session": d.child_session_id,
+                        "child_session_id": d.child_session_id,
+                        "status": "stopped",
+                        "error": "Vom Nutzer gestoppt",
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    });
+                    let _ = state.event_bus.send(evt.to_string());
+                }
+                Json(json!({
+                    "ok": true,
+                    "id": d.id,
+                    "found": true,
+                    "aborted": aborted,
+                    "status": if was_running { "stopped" } else { d.status.as_str() }
+                }))
+            }
+            Ok(None) => Json(json!({ "ok": false, "found": false, "error": format!("Delegation not found: {}", id) })),
+            Err(e) => Json(json!({ "ok": false, "found": false, "error": e.to_string() })),
+        }
+    }
+
+    // ── Phase 3: Chat-Plattform-Handler (Telegram/Discord/Slack) ─────────
+    /// Status der Plattform-Runtimes.
+    pub(super) async fn platforms_status_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let platforms = ps
+            .runner
+            .as_ref()
+            .map(|r| r.registered_platforms())
+            .unwrap_or_default();
+        // WP-2.3 P2: `pending_bridge` — Bridge-Adapter, die gerade asynchron geladen wird.
+        Json(
+            json!({ "ok": true, "platforms": platforms, "running": !ps.handles.is_empty(), "pending_bridge": ps.pending_bridge }),
+        )
+    }
+
+    /// Neustart der Plattform-Runtimes mit frischer Config (UI-Tab → live wirksam).
+    pub(super) async fn platforms_reload_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let platforms = state.restart_platforms();
+        Json(json!({ "ok": true, "platforms": platforms, "running": !platforms.is_empty() }))
+    }
+
+    /// Slack Events-API Ingress (POST von slack.com): Signature-Check + Challenge/Message-Handling.
+    pub(super) async fn slack_events_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(slack) = &ps.slack_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Slack ist nicht aktiviert" })),
+            );
+        };
+        let timestamp = headers
+            .get("x-slack-request-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let signature = headers
+            .get("x-slack-signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match slack.process_event(timestamp, signature, &body) {
+            Ok(hermes_platforms::slack::SlackIngress::Challenge(challenge)) => (
+                axum::http::StatusCode::OK,
+                Json(json!({ "challenge": challenge })),
+            ),
+            Ok(hermes_platforms::slack::SlackIngress::Message(msg)) => {
+                if let Some(runner) = &ps.runner {
+                    runner.push_message(msg);
+                }
+                (axum::http::StatusCode::OK, Json(json!({})))
+            }
+            Ok(_) => (axum::http::StatusCode::OK, Json(json!({}))),
+            Err(e) => (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
+    /// Delivery-Ledger-Abfrage pro Plattform (optional nach Chat gefiltert).
+    pub(super) async fn platform_deliveries_handler(
+        State(state): State<AppState>,
+        Query(q): Query<PlatformDeliveriesQuery>,
+    ) -> Json<serde_json::Value> {
+        let limit = q.limit.unwrap_or(50).clamp(1, 200);
+        match state
+            .db
+            .list_platform_deliveries(&q.platform, q.chat_id.as_deref(), limit)
+        {
+            Ok(deliveries) => Json(json!({ "ok": true, "deliveries": deliveries })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+}

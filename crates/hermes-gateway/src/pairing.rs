@@ -1,0 +1,473 @@
+//! WP-4.4 — DM-Pairing: Code-basierte Freigabe neuer Nutzer auf Messaging-Plattformen.
+//!
+//! Port von upstream `gateway/pairing.py` (`PairingStore`) und `hermes_cli/pairing.py`
+//! (CLI-Flow list/approve/revoke). Sicherheitsmodell (OWASP + NIST SP 800-63-4):
+//! 8-Zeichen-Codes aus einem 32-char-eindeutigen Alphabet (keine I/L/O/0/1) via CSPRNG,
+//! 1-h-Stichhaltigkeit, max. 3 Pending-Codes pro Plattform, Codes werden nur als
+//! SHA-256(salt || code)-Hash auf Disk gespeichert.
+//!
+//! Storage unter `<HERMES_HOME>/pairing/`: `pending/<platform>.json`, `approved/<platform>.json`.
+
+use std::path::{Path, PathBuf};
+
+use axum::extract::Query;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// 32-char-eindeutiges Alphabet (upstream `ALPHABET`).
+const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_LENGTH: usize = 8;
+const MAX_PENDING_PER_PLATFORM: usize = 3;
+/// Code-Stichhaltigkeit in Sekunden (upstream: 1 h).
+pub const CODE_TTL_SECS: f64 = 3600.0;
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HERMES_HOME-Auflösung (gleiche Regel wie lib.rs): `RUSTY_HERMES_HOME` oder Default.
+pub fn hermes_home() -> PathBuf {
+    std::env::var("RUSTY_HERMES_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|p| PathBuf::from(p).join("rusty-hermes"))
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+}
+
+pub struct PairingStore {
+    dir: PathBuf,
+}
+
+impl PairingStore {
+    pub fn new(dir: PathBuf) -> Self {
+        let s = Self { dir };
+        std::fs::create_dir_all(s.dir.join("pending")).ok();
+        std::fs::create_dir_all(s.dir.join("approved")).ok();
+        s
+    }
+
+    /// Test-/Ops-Helfer: Basisverzeichnis.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn pending_path(&self, platform: &str) -> PathBuf {
+        self.dir.join("pending").join(format!("{platform}.json"))
+    }
+
+    fn approved_path(&self, platform: &str) -> PathBuf {
+        self.dir.join("approved").join(format!("{platform}.json"))
+    }
+
+    /// Lädt die Pending-Datei; ungültige/fehlende Dateien → leeres Schema.
+    fn load_pending(&self, platform: &str) -> Value {
+        let path = self.pending_path(platform);
+        let raw = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        match raw {
+            Some(v) if v.get("entries").map(Value::is_object).unwrap_or(false) => v,
+            _ => json!({ "salt": "", "entries": {} }),
+        }
+    }
+
+    fn save_pending(&self, platform: &str, data: &Value) {
+        let path = self.pending_path(platform);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let _ = std::fs::write(path, serde_json::to_string_pretty(data).unwrap_or_default());
+    }
+
+    fn load_approved(&self, platform: &str) -> Value {
+        let path = self.approved_path(platform);
+        let raw = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        match raw {
+            Some(v) if v.is_object() => v,
+            _ => json!({}),
+        }
+    }
+
+    fn save_approved(&self, platform: &str, data: &Value) {
+        let path = self.approved_path(platform);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let _ = std::fs::write(path, serde_json::to_string_pretty(data).unwrap_or_default());
+    }
+
+    /// Entfernt abgelaufene Pending-Codes (upstream `_cleanup_expired`).
+    fn cleanup_expired(&self, platform: &str) -> Value {
+        let mut pending = self.load_pending(platform);
+        let now = now_secs();
+        if let Some(entries) = pending.get_mut("entries").and_then(Value::as_object_mut) {
+            entries.retain(|_, e| e.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0) > now);
+        }
+        self.save_pending(platform, &pending);
+        pending
+    }
+
+    /// Erzeugt einen 8-char-Pairing-Code (upstream `generate_code`).
+    /// None bei Rate-Limit/Max-Pending — hier: max. MAX_PENDING_PER_PLATFORM pro Plattform.
+    pub fn generate_code(&self, platform: &str, user_id: &str, user_name: &str) -> Option<String> {
+        let mut pending = self.cleanup_expired(platform);
+
+        // Per-Datei-Salt sicherstellen — VOR dem mutablen Borrow der Entries.
+        if pending.get("salt").and_then(Value::as_str).unwrap_or("").is_empty() {
+            pending["salt"] = Value::String(uuid::Uuid::new_v4().to_string());
+        }
+        let salt = pending.get("salt").and_then(Value::as_str).unwrap_or("").to_string();
+
+        let entries = pending.get_mut("entries").and_then(Value::as_object_mut)?;
+        if entries.len() >= MAX_PENDING_PER_PLATFORM {
+            return None;
+        }
+
+        // CSPRNG: UUID-v4-Bytes (OS-CSPRNG); 256 % 32 == 0 → keine Modulo-Bias.
+        let u = uuid::Uuid::new_v4();
+        let bytes = u.as_bytes();
+        let code: String = (0..CODE_LENGTH).map(|i| ALPHABET[bytes[i] as usize % 32] as char).collect();
+
+        // Codes nur als Hash auf Disk.
+        let mut hash_input = Vec::with_capacity(salt.len() + CODE_LENGTH);
+        hash_input.extend_from_slice(salt.as_bytes());
+        hash_input.extend_from_slice(code.as_bytes());
+
+        let now = now_secs();
+        entries.insert(
+            user_id.to_string(),
+            json!({
+                "code_hash": sha256_hex(&hash_input),
+                "user_name": user_name,
+                "created_at": now,
+                "expires_at": now + CODE_TTL_SECS,
+            }),
+        );
+        self.save_pending(platform, &pending);
+        Some(code)
+    }
+
+    /// Prüft einen Code und bewegt den Nutzer in die Approved-Liste (upstream `approve_code`).
+    pub fn approve_code(&self, platform: &str, code: &str) -> Option<Value> {
+        let mut pending = self.cleanup_expired(platform);
+        let salt = pending.get("salt").and_then(Value::as_str).unwrap_or("").to_string();
+        let entries = pending.get_mut("entries")?.as_object_mut()?;
+
+        // Hash des eingegebenen Codes gegen alle Einträge vergleichen.
+        let provided_hash = {
+            let mut input = Vec::with_capacity(salt.len() + code.len());
+            input.extend_from_slice(salt.as_bytes());
+            input.extend_from_slice(code.trim().as_bytes());
+            sha256_hex(&input)
+        };
+
+        let matched = entries.iter().find(|(_, e)| {
+            e.get("code_hash").and_then(Value::as_str).is_some_and(|h| crate::webhooks::ct_eq(h, &provided_hash))
+        })?;
+        // Tiefe Kopie — Tuple-Clone würde nur die Referenzen kopieren.
+        let (user_id, entry) = (matched.0.clone(), matched.1.clone());
+
+        // Approved-Liste aktualisieren.
+        let mut approved = self.load_approved(platform);
+        if let Some(obj) = approved.as_object_mut() {
+            obj.insert(
+                user_id.clone(),
+                json!({
+                    "user_name": entry.get("user_name").cloned().unwrap_or(Value::Null),
+                    "approved_at": now_secs(),
+                }),
+            );
+        }
+        self.save_approved(platform, &approved);
+
+        // Pending-Eintrag entfernen.
+        entries.remove(&user_id);
+        self.save_pending(platform, &pending);
+
+        Some(json!({
+            "platform": platform,
+            "user_id": user_id,
+            "user_name": entry.get("user_name").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    /// Listet Pending-Codes (ohne Hashes) — optional pro Plattform gefiltert.
+    pub fn list_pending(&self, platform: Option<&str>) -> Vec<Value> {
+        let now = now_secs();
+        self.platforms(platform, "pending")
+            .into_iter()
+            .flat_map(|p| {
+                let pending = self.load_pending(&p);
+                let entries = pending.get("entries").and_then(Value::as_object).cloned().unwrap_or_default();
+                entries.into_iter().filter_map(move |(user_id, e)| {
+                    if e.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0) <= now {
+                        return None; // abgelaufen → nicht listen
+                    }
+                    Some(json!({
+                        "platform": p,
+                        "user_id": user_id,
+                        "user_name": e.get("user_name").cloned().unwrap_or(Value::Null),
+                        "created_at": e.get("created_at").cloned().unwrap_or(Value::Null),
+                        "expires_at": e.get("expires_at").cloned().unwrap_or(Value::Null),
+                    }))
+                })
+            })
+            .collect()
+    }
+
+    /// Löscht Pending-Codes; gibt die Anzahl zurück (upstream `clear_pending`).
+    pub fn clear_pending(&self, platform: Option<&str>) -> usize {
+        let mut count = 0;
+        for p in self.platforms(platform, "pending") {
+            let pending = self.load_pending(&p);
+            let n = pending.get("entries").and_then(Value::as_object).map(|e| e.len()).unwrap_or(0);
+            if n > 0 {
+                count += n;
+                self.save_pending(&p, &json!({ "salt": "", "entries": {} }));
+            }
+        }
+        count
+    }
+
+    /// Prüft, ob ein Nutzer auf einer Plattform freigegeben ist (upstream `is_approved`).
+    pub fn is_approved(&self, platform: &str, user_id: &str) -> bool {
+        self.load_approved(platform).get(user_id).is_some()
+    }
+
+    /// Listet freigegebene Nutzer — optional pro Plattform gefiltert.
+    pub fn list_approved(&self, platform: Option<&str>) -> Vec<Value> {
+        self.platforms(platform, "approved")
+            .into_iter()
+            .flat_map(|p| {
+                let approved = self.load_approved(&p);
+                let obj = approved.as_object().cloned().unwrap_or_default();
+                obj.into_iter().map(move |(user_id, e)| {
+                    json!({
+                        "platform": p,
+                        "user_id": user_id,
+                        "user_name": e.get("user_name").cloned().unwrap_or(Value::Null),
+                        "approved_at": e.get("approved_at").cloned().unwrap_or(Value::Null),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Entfernt einen Nutzer aus der Approved-Liste (upstream `revoke`). True, wenn gefunden.
+    pub fn revoke(&self, platform: &str, user_id: &str) -> bool {
+        let mut approved = self.load_approved(platform);
+        if let Some(obj) = approved.as_object_mut() && obj.remove(user_id).is_some() {
+            self.save_approved(platform, &approved);
+            return true;
+        }
+        false
+    }
+
+    /// Plattformen mit einer Datei `<platform>.json` im Store-Verzeichnis *dir_name*.
+    fn platforms(&self, platform: Option<&str>, dir_name: &str) -> Vec<String> {
+        let Some(p) = platform else {
+            return std::fs::read_dir(self.dir.join(dir_name))
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+        };
+        let dir = self.dir.join(dir_name);
+        if dir.join(format!("{p}.json")).exists() {
+            vec![p.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+// ─────────────── HTTP-Routen (Dashboard-Parität zum CLI-Flow) ───────────────
+
+#[derive(serde::Deserialize)]
+struct PlatformQuery {
+    platform: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApproveBody {
+    platform: String,
+    code: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RevokeBody {
+    platform: String,
+    user_id: String,
+}
+
+fn store() -> PairingStore {
+    PairingStore::new(hermes_home().join("pairing"))
+}
+
+/// GET /api/pairing/pending — Pending-Codes (ohne Hashes).
+async fn pairing_pending_handler(Query(q): Query<PlatformQuery>) -> Json<Value> {
+    let pending = store().list_pending(q.platform.as_deref());
+    Json(json!({ "ok": true, "pending": pending }))
+}
+
+/// GET /api/pairing/approved — freigegebene Nutzer.
+async fn pairing_approved_handler(Query(q): Query<PlatformQuery>) -> Json<Value> {
+    let approved = store().list_approved(q.platform.as_deref());
+    Json(json!({ "ok": true, "approved": approved }))
+}
+
+/// POST /api/pairing/approve — Code einlösen (upstream `hermes pairing approve`).
+async fn pairing_approve_handler(Json(body): Json<ApproveBody>) -> Json<Value> {
+    match store().approve_code(&body.platform, &body.code) {
+        Some(user) => Json(json!({ "ok": true, "user": user })),
+        None => Json(json!({ "ok": false, "error": "invalid or expired code" })),
+    }
+}
+
+/// POST /api/pairing/revoke — Nutzer entziehen (upstream `hermes pairing revoke`).
+async fn pairing_revoke_handler(Json(body): Json<RevokeBody>) -> Json<Value> {
+    let revoked = store().revoke(&body.platform, &body.user_id);
+    Json(json!({ "ok": true, "revoked": revoked }))
+}
+
+/// Alle WP-4.4-Pairing-Routen (State wird nicht benötigt — Handler lesen den Store direkt).
+pub fn routes() -> Router<crate::AppState> {
+    Router::<crate::AppState>::new()
+        .route("/api/pairing/pending", get(pairing_pending_handler))
+        .route("/api/pairing/approved", get(pairing_approved_handler))
+        .route("/api/pairing/approve", post(pairing_approve_handler))
+        .route("/api/pairing/revoke", post(pairing_revoke_handler))
+}
+
+// ─────────────── Tests ───────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_store(tag: &str) -> (PairingStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pairing-test-{tag}-{}", uuid::Uuid::new_v4()));
+        let store = PairingStore::new(dir.clone());
+        (store, dir)
+    }
+
+    fn cleanup(dir: &Path) {
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn code_lifecycle_generate_approve() {
+        let (store, dir) = tmp_store("lifecycle");
+        // Code-Format: 8 Zeichen aus dem Alphabet.
+        let code = store.generate_code("telegram", "12345", "Alice").unwrap();
+        assert_eq!(code.len(), CODE_LENGTH);
+        assert!(code.chars().all(|c| ALPHABET.contains(&(c as u8))));
+
+        // Pending gelistet (ohne Hash).
+        let pending = store.list_pending(Some("telegram"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["user_id"], "12345");
+        assert!(!serde_json::to_string(&pending[0]).unwrap().contains("code_hash"));
+
+        // Noch nicht freigegeben.
+        assert!(!store.is_approved("telegram", "12345"));
+
+        // Falscher Code → None.
+        let wrong = if code == "AAAAAAAA" { "BBBBBBBB" } else { "AAAAAAAA" };
+        assert!(store.approve_code("telegram", wrong).is_none());
+
+        // Richtiger Code → Approved + aus Pending entfernt.
+        let user = store.approve_code("telegram", &code).unwrap();
+        assert_eq!(user["user_id"], "12345");
+        assert_eq!(user["user_name"], "Alice");
+        assert!(store.is_approved("telegram", "12345"));
+        assert!(store.list_pending(Some("telegram")).is_empty());
+
+        // Approved gelistet.
+        let approved = store.list_approved(Some("telegram"));
+        assert_eq!(approved.len(), 1);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn max_pending_per_platform() {
+        let (store, dir) = tmp_store("maxpending");
+        for i in 0..MAX_PENDING_PER_PLATFORM {
+            assert!(store.generate_code("discord", &format!("u{i}"), "").is_some());
+        }
+        // Viertes über dem Limit → None.
+        assert!(store.generate_code("discord", "overflow", "").is_none());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn expired_codes_are_cleaned() {
+        let (store, dir) = tmp_store("expiry");
+        // Pending-Datei mit abgelaufenem Eintrag direkt schreiben.
+        let now = now_secs();
+        store.save_pending(
+            "slack",
+            &json!({
+                "salt": "somesalt",
+                "entries": {
+                    "u1": { "code_hash": "x", "user_name": "", "created_at": now - 7200.0, "expires_at": now - 3600.0 }
+                }
+            }),
+        );
+        assert!(store.list_pending(Some("slack")).is_empty(), "expired code listed");
+        // Nach Cleanup darf wieder ein Code erzeugt werden (Limit frei).
+        assert!(store.generate_code("slack", "u2", "").is_some());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn revoke_removes_approved() {
+        let (store, dir) = tmp_store("revoke");
+        store.approve_code("telegram", &store.generate_code("telegram", "999", "Bob").unwrap()).unwrap();
+        assert!(store.is_approved("telegram", "999"));
+        assert!(store.revoke("telegram", "999"));
+        assert!(!store.is_approved("telegram", "999"));
+        // Zweiter Revoke → False.
+        assert!(!store.revoke("telegram", "999"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn platform_filtering_and_multi_platform() {
+        let (store, dir) = tmp_store("multi");
+        store.generate_code("telegram", "t1", "").unwrap();
+        store.generate_code("discord", "d1", "").unwrap();
+        assert_eq!(store.list_pending(None).len(), 2);
+        assert_eq!(store.list_pending(Some("telegram")).len(), 1);
+        assert_eq!(store.clear_pending(Some("discord")), 1);
+        assert_eq!(store.list_pending(None).len(), 1);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn codes_are_hashed_on_disk() {
+        let (store, dir) = tmp_store("hashed");
+        let code = store.generate_code("telegram", "h1", "").unwrap();
+        // Roher Code darf nicht in der Pending-Datei vorkommen.
+        let raw = std::fs::read_to_string(store.dir().join("pending").join("telegram.json")).unwrap();
+        assert!(!raw.contains(&code), "plaintext code found on disk");
+        assert!(raw.contains("code_hash"));
+        cleanup(&dir);
+    }
+}

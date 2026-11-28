@@ -1,0 +1,5 @@
+# Verbatim copies of upstream plugins/platforms/* adapters (WP-2.3 P1 fixture).
+# Regenerate from the live hermes-agent checkout; never commit Python bytecode.
+__pycache__/
+*.pyc
+*.pyo

@@ -1,0 +1,1431 @@
+//! LM Studio Monitor ("Nutzungs-Center") — nativer Rust-Port von C:\AI\lm_monitor.
+//!
+//! Drei Quellen (ohne PowerShell-Prozess):
+//!  1. GPU-Sampler: Nativ via Windows PDH & Registry (Engine-Utilization, Dedicated VRAM).
+//!  2. `lms log stream --json --stats`: jede Anfrage an LM Studio mit tokensPerSecond/TTFT/Tokenzahlen.
+//!  3. Modell-Poller: GET {base}/v1/models (geladene Modelle + Server-Status).
+//!
+//! Der Snapshot wird von drei Threads aktualisiert und über GET /api/lm-monitor ausgeliefert.
+
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+pub struct LmMonitorState {
+    pub snapshot: Mutex<Value>,
+    pub book: Arc<crate::lm_monitor_book::TrafficBook>,
+}
+
+impl LmMonitorState {
+    pub fn new(base_url: String) -> Arc<Self> {
+        let book = crate::lm_monitor_book::TrafficBook::open_default();
+        let initial_requests = book.recent(50);
+        let snap = json!({
+            "ts": 0,
+            "base_url": base_url,
+            "server_online": null,
+            "gpu": null,
+            "lms_status": "starting",
+            "current_tps": null,
+            "last_run": null,
+            "sys_history": [],
+            "requests": initial_requests,
+            "models": [],
+            "models_detail": [],
+            "running_models": [],
+            "available_models": [],
+            "model_context_lengths": {}
+        });
+        Arc::new(Self {
+            snapshot: Mutex::new(snap),
+            book,
+        })
+    }
+
+    fn update<F: FnOnce(&mut Value)>(&self, f: F) {
+        if let Ok(mut s) = self.snapshot.lock() {
+            f(&mut s);
+            s["ts"] = json!(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+        }
+    }
+
+    pub fn record_turn_stats(
+        &self,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        tps: Option<f64>,
+        duration_secs: Option<f64>,
+    ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rec = json!({
+            "ts": now,
+            "model": model,
+            "tps": tps,
+            "ttft": Value::Null,
+            "prompt_tokens": prompt_tokens,
+            "gen_tokens": completion_tokens,
+            "dauer": duration_secs,
+            "draft": Value::Null,
+            "ende": "stop",
+            "source": "hermes",
+        });
+        self.book.record(crate::lm_monitor_book::TrafficPoint {
+            ts_ms: crate::lm_monitor_book::now_ms(),
+            model: model.to_string(),
+            tps,
+            ttft: None,
+            prompt_tokens: Some(prompt_tokens),
+            gen_tokens: Some(completion_tokens),
+            dauer: duration_secs,
+            source: "hermes".to_string(),
+            draft: None,
+            ende: Some("stop".to_string()),
+            prompt: None,
+        });
+        self.update(|s| {
+            if let Some(t) = tps {
+                s["current_tps"] = json!(t);
+            }
+            s["last_run"] = rec.clone();
+            if let Some(arr) = s["requests"].as_array_mut() {
+                arr.push(rec);
+                while arr.len() > 50 {
+                    arr.remove(0);
+                }
+            }
+        });
+    }
+}
+
+/// Startet die drei Sampler-Threads (GPU, lms-log, Modell-Poller).
+pub fn spawn(state: Arc<LmMonitorState>) {
+    // In Unit-Tests keine Hintergrundprozesse oder Endlos-Poller starten
+    if cfg!(test) || std::env::var_os("RUST_TEST_THREADS").is_some() {
+        return;
+    }
+    let s1 = Arc::clone(&state);
+    let s2 = Arc::clone(&state);
+    std::thread::spawn(move || gpu_loop(s1));
+    std::thread::spawn(move || lms_log_loop(s2));
+    std::thread::spawn(move || model_poller_loop(state));
+}
+
+#[cfg(windows)]
+mod win_native {
+    use serde_json::{Value, json};
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+
+    #[allow(clippy::upper_case_acronyms)]
+    type HANDLE = *mut c_void;
+    #[allow(clippy::upper_case_acronyms)]
+    type HKEY = *mut c_void;
+    #[allow(clippy::upper_case_acronyms)]
+    type DWORD = u32;
+    #[allow(clippy::upper_case_acronyms)]
+    type LONG = i32;
+    type PdhHquery = *mut c_void;
+    type PdhHcounter = *mut c_void;
+    type PdhStatus = u32;
+
+    const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
+    const KEY_READ: DWORD = 0x20019;
+    const PDH_FMT_DOUBLE: DWORD = 0x00000200;
+    const PDH_FMT_LARGE: DWORD = 0x00000400;
+    const PDH_MORE_DATA: PdhStatus = 0x800007D2;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union PdhValueUnion {
+        double_value: f64,
+        large_value: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PdhFmtCounterValue {
+        c_status: DWORD,
+        value: PdhValueUnion,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PdhFmtCounterValueItemW {
+        sz_name: *const u16,
+        fmt_value: PdhFmtCounterValue,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: DWORD,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: DWORD,
+        affinity: usize,
+        priority_class: DWORD,
+        scheduling_class: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        f: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct FileTime {
+        dw_low_date_time: DWORD,
+        dw_high_date_time: DWORD,
+    }
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: DWORD,
+        dw_memory_load: DWORD,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attr: *const c_void, name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(job: HANDLE, class: i32, info: *const c_void, len: DWORD)
+        -> i32;
+        fn AssignProcessToJobObject(job: HANDLE, proc: HANDLE) -> i32;
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    fn ft_to_u64(ft: FileTime) -> u64 {
+        ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
+    }
+
+    fn read_cpu_times() -> Option<(u64, u64, u64)> {
+        let mut idle = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        Some((ft_to_u64(idle), ft_to_u64(kernel), ft_to_u64(user)))
+    }
+
+    static PREV_CPU: std::sync::Mutex<Option<(u64, u64, u64)>> = std::sync::Mutex::new(None);
+    static CACHED_CPU: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+
+    pub(super) fn sample_cpu_ram() -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        if let Ok(c) = CACHED_CPU.lock()
+            && let Some((at, pct)) = *c
+            && at.elapsed() < std::time::Duration::from_millis(450)
+        {
+            let ram = read_ram_stats();
+            return (Some(pct), ram.0, ram.1, ram.2);
+        }
+        let cpu_percent = if let Some(cur) = read_cpu_times() {
+            let mut guard = PREV_CPU.lock().ok();
+            let prev = guard.as_ref().and_then(|g| **g);
+            let prev_val = match prev {
+                Some(p) => p,
+                None => {
+                    if let Some(ref mut g) = guard {
+                        **g = Some(cur);
+                    }
+                    drop(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let next = read_cpu_times().unwrap_or(cur);
+                    if let Ok(mut g) = PREV_CPU.lock() {
+                        *g = Some(next);
+                    }
+                    let total_diff = (next.1.saturating_sub(cur.1)).saturating_add(next.2.saturating_sub(cur.2));
+                    let idle_diff = next.0.saturating_sub(cur.0);
+                    let busy_diff = total_diff.saturating_sub(idle_diff);
+                    return (
+                        if total_diff > 0 {
+                            Some(((busy_diff as f64 / total_diff as f64) * 1000.0).round() / 10.0)
+                        } else {
+                            Some(0.0)
+                        },
+                        read_ram_stats().0,
+                        read_ram_stats().1,
+                        read_ram_stats().2,
+                    );
+                }
+            };
+            if let Some(ref mut g) = guard {
+                **g = Some(cur);
+            }
+            let total_diff = (cur.1.saturating_sub(prev_val.1)).saturating_add(cur.2.saturating_sub(prev_val.2));
+            let idle_diff = cur.0.saturating_sub(prev_val.0);
+            let busy_diff = total_diff.saturating_sub(idle_diff);
+            if total_diff > 0 {
+                let pct = ((busy_diff as f64 / total_diff as f64) * 1000.0).round() / 10.0;
+                if let Ok(mut c) = CACHED_CPU.lock() {
+                    *c = Some((std::time::Instant::now(), pct));
+                }
+                Some(pct)
+            } else {
+                Some(CACHED_CPU.lock().ok().and_then(|c| c.map(|x| x.1)).unwrap_or(0.0))
+            }
+        } else {
+            None
+        };
+        let (ram_pct, ram_used_gb, ram_total_gb) = read_ram_stats();
+        (cpu_percent, ram_pct, ram_used_gb, ram_total_gb)
+    }
+
+    fn read_ram_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
+        let mut mem: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        mem.dw_length = std::mem::size_of::<MemoryStatusEx>() as DWORD;
+        let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+        if ok == 0 || mem.ull_total_phys == 0 {
+            return (None, None, None);
+        }
+        let total = mem.ull_total_phys as f64;
+        let used = mem.ull_total_phys.saturating_sub(mem.ull_avail_phys) as f64;
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let pct = ((used / total) * 1000.0).round() / 10.0;
+        let used_gb = ((used / gb) * 10.0).round() / 10.0;
+        let total_gb = ((total / gb) * 10.0).round() / 10.0;
+        (Some(pct), Some(used_gb), Some(total_gb))
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            h_key: HKEY,
+            lp_sub_key: *const u16,
+            ul_options: DWORD,
+            sam_desired: DWORD,
+            phk_result: *mut HKEY,
+        ) -> LONG;
+        fn RegEnumKeyExW(
+            h_key: HKEY,
+            dw_index: DWORD,
+            lp_name: *mut u16,
+            lpcch_name: *mut DWORD,
+            lp_reserved: *mut DWORD,
+            lp_class: *mut u16,
+            lpcch_class: *mut DWORD,
+            lpft_last_write_time: *mut c_void,
+        ) -> LONG;
+        fn RegQueryValueExW(
+            h_key: HKEY,
+            lp_value_name: *const u16,
+            lp_reserved: *mut DWORD,
+            lp_type: *mut DWORD,
+            lp_data: *mut u8,
+            lpcb_data: *mut DWORD,
+        ) -> LONG;
+        fn RegCloseKey(h_key: HKEY) -> LONG;
+    }
+
+    #[link(name = "pdh")]
+    unsafe extern "system" {
+        fn PdhOpenQueryW(
+            sz_data_source: *const u16,
+            dw_user_data: usize,
+            ph_query: *mut PdhHquery,
+        ) -> PdhStatus;
+        fn PdhAddEnglishCounterW(
+            h_query: PdhHquery,
+            sz_full_counter_path: *const u16,
+            dw_user_data: usize,
+            ph_counter: *mut PdhHcounter,
+        ) -> PdhStatus;
+        fn PdhCollectQueryData(h_query: PdhHquery) -> PdhStatus;
+        fn PdhGetFormattedCounterArrayW(
+            h_counter: PdhHcounter,
+            dw_format: DWORD,
+            lpdw_buffer_size: *mut DWORD,
+            lpdw_item_count: *mut DWORD,
+            item_buffer: *mut PdhFmtCounterValueItemW,
+        ) -> PdhStatus;
+        fn PdhCloseQuery(h_query: PdhHquery) -> PdhStatus;
+    }
+
+    struct JobHandle(HANDLE);
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+
+    pub fn bind_to_job(child: &std::process::Child) {
+        let job_opt = JOB.get_or_init(|| unsafe {
+            let j = CreateJobObjectW(null(), null());
+            if j.is_null() {
+                return None;
+            }
+            let mut info = ExtendedLimit::default();
+            info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if SetInformationJobObject(
+                j,
+                9,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<ExtendedLimit>() as DWORD,
+            ) != 0
+            {
+                Some(JobHandle(j))
+            } else {
+                None
+            }
+        });
+        if let Some(j) = job_opt {
+            unsafe {
+                let _ = AssignProcessToJobObject(j.0, child.as_raw_handle() as HANDLE);
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn from_wide_ptr(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)) }
+    }
+
+    fn gpu_aus_registry() -> (String, i64) {
+        let pfad = to_wide(
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+        );
+        let mut h_class: HKEY = null_mut();
+        unsafe {
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, pfad.as_ptr(), 0, KEY_READ, &mut h_class) != 0 {
+                return (String::new(), 0);
+            }
+        }
+        let mut max_vram: i64 = 0;
+        let mut best_name = String::new();
+        let val_mem = to_wide("HardwareInformation.qwMemorySize");
+        let val_desc = to_wide("DriverDesc");
+        let mut idx: DWORD = 0;
+        loop {
+            let mut sub_buf = [0u16; 256];
+            let mut sub_len: DWORD = sub_buf.len() as DWORD;
+            if unsafe {
+                RegEnumKeyExW(
+                    h_class,
+                    idx,
+                    sub_buf.as_mut_ptr(),
+                    &mut sub_len,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            } != 0
+            {
+                break;
+            }
+            idx += 1;
+            let mut h_sub: HKEY = null_mut();
+            if unsafe { RegOpenKeyExW(h_class, sub_buf.as_ptr(), 0, KEY_READ, &mut h_sub) } == 0 {
+                let mut mem_val: i64 = 0;
+                let mut mem_size: DWORD = std::mem::size_of::<i64>() as DWORD;
+                let mut reg_type: DWORD = 0;
+                if unsafe {
+                    RegQueryValueExW(
+                        h_sub,
+                        val_mem.as_ptr(),
+                        null_mut(),
+                        &mut reg_type,
+                        &mut mem_val as *mut i64 as *mut u8,
+                        &mut mem_size,
+                    )
+                } == 0
+                    && mem_val > max_vram
+                {
+                    max_vram = mem_val;
+                    let mut desc_buf = [0u16; 256];
+                    let mut desc_bytes: DWORD = (desc_buf.len() * 2) as DWORD;
+                    if unsafe {
+                        RegQueryValueExW(
+                            h_sub,
+                            val_desc.as_ptr(),
+                            null_mut(),
+                            &mut reg_type,
+                            desc_buf.as_mut_ptr() as *mut u8,
+                            &mut desc_bytes,
+                        )
+                    } == 0
+                    {
+                        let chars = (desc_bytes as usize / 2).saturating_sub(1);
+                        best_name = String::from_utf16_lossy(&desc_buf[..chars])
+                            .trim_end_matches('\0')
+                            .to_string();
+                    }
+                }
+                unsafe {
+                    RegCloseKey(h_sub);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(h_class);
+        }
+        (best_name, max_vram)
+    }
+
+    fn extrahiere_luid(instanz: &str) -> Option<String> {
+        let start = instanz.find("luid_")?;
+        let mut teile = instanz[start..].split('_');
+        Some(format!(
+            "{}_{}_{}",
+            teile.next()?,
+            teile.next()?,
+            teile.next()?
+        ))
+    }
+
+    pub fn run_pdh_gpu_loop(state: std::sync::Arc<super::LmMonitorState>) {
+        let (geraet, kap) = gpu_aus_registry();
+        let mut query: PdhHquery = null_mut();
+        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 || query.is_null() {
+            state.update(|s| s["gpu"] = json!(null));
+            return;
+        }
+        let mut c_engine: PdhHcounter = null_mut();
+        let mut c_mem: PdhHcounter = null_mut();
+        let p_eng = to_wide("\\GPU Engine(*)\\Utilization Percentage");
+        let p_mem = to_wide("\\GPU Adapter Memory(*)\\Dedicated Usage");
+        if unsafe { PdhAddEnglishCounterW(query, p_eng.as_ptr(), 0, &mut c_engine) } != 0
+            || unsafe { PdhAddEnglishCounterW(query, p_mem.as_ptr(), 0, &mut c_mem) } != 0
+        {
+            unsafe {
+                PdhCloseQuery(query);
+            }
+            state.update(|s| s["gpu"] = json!(null));
+            return;
+        }
+        unsafe {
+            let _ = PdhCollectQueryData(query);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+
+        let mut mem_buf: Vec<u64> = Vec::with_capacity(4096);
+        let mut eng_buf: Vec<u64> = Vec::with_capacity(16384);
+
+        loop {
+            if unsafe { PdhCollectQueryData(query) } != 0 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+            let mut vram: i64 = 0;
+            let mut haupt_inst = String::new();
+            let mut buf_size: DWORD = 0;
+            let mut item_count: DWORD = 0;
+            unsafe {
+                let r = PdhGetFormattedCounterArrayW(
+                    c_mem,
+                    PDH_FMT_LARGE,
+                    &mut buf_size,
+                    &mut item_count,
+                    null_mut(),
+                );
+                if (r == PDH_MORE_DATA || r == 0) && buf_size > 0 {
+                    let needed = ((buf_size as usize) + 16384).div_ceil(8);
+                    if mem_buf.len() < needed {
+                        mem_buf.resize(needed, 0);
+                    }
+                    buf_size = (mem_buf.len() * 8) as DWORD;
+                    if PdhGetFormattedCounterArrayW(
+                        c_mem,
+                        PDH_FMT_LARGE,
+                        &mut buf_size,
+                        &mut item_count,
+                        mem_buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
+                    ) == 0
+                        && item_count > 0
+                    {
+                        let items = std::slice::from_raw_parts(
+                            mem_buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                            item_count as usize,
+                        );
+                        for item in items {
+                            if item.fmt_value.c_status <= 1
+                                && item.fmt_value.value.large_value > vram
+                            {
+                                vram = item.fmt_value.value.large_value;
+                                haupt_inst = from_wide_ptr(item.sz_name);
+                            }
+                        }
+                    }
+                }
+            }
+            let luid = extrahiere_luid(&haupt_inst).unwrap_or_default();
+            let mut best = 0.0f64;
+            buf_size = 0;
+            item_count = 0;
+            unsafe {
+                let r = PdhGetFormattedCounterArrayW(
+                    c_engine,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    null_mut(),
+                );
+                if (r == PDH_MORE_DATA || r == 0) && buf_size > 0 {
+                    let needed = ((buf_size as usize) + 32768).div_ceil(8);
+                    if eng_buf.len() < needed {
+                        eng_buf.resize(needed, 0);
+                    }
+                    buf_size = (eng_buf.len() * 8) as DWORD;
+                    if PdhGetFormattedCounterArrayW(
+                        c_engine,
+                        PDH_FMT_DOUBLE,
+                        &mut buf_size,
+                        &mut item_count,
+                        eng_buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
+                    ) == 0
+                        && item_count > 0
+                    {
+                        let items = std::slice::from_raw_parts(
+                            eng_buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                            item_count as usize,
+                        );
+                        for item in items {
+                            if item.fmt_value.c_status <= 1 {
+                                let v = item.fmt_value.value.double_value;
+                                if v > 0.0 && v.is_finite() {
+                                    let inst = from_wide_ptr(item.sz_name);
+                                    if !luid.is_empty() && !inst.contains(&luid) {
+                                        continue;
+                                    }
+                                    if v > best {
+                                        best = v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if best > 100.0 {
+                best = 100.0;
+            }
+            let gpu_pct = (best * 10.0).round() / 10.0;
+            let vram_pct = if kap > 0 {
+                (((vram as f64 / kap as f64) * 100.0) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let (cpu_pct, ram_pct, _, _) = sample_cpu_ram();
+            let gpu_val: Value = json!({
+                "verfuegbar": true,
+                "geraet": geraet,
+                "gpu_prozent": gpu_pct,
+                "vram_bytes": vram,
+                "vram_gesamt": kap,
+            });
+            let hist_pt = json!({
+                "t": crate::lm_monitor_book::now_ms(),
+                "gpu": gpu_pct,
+                "vram": vram_pct,
+                "cpu": cpu_pct,
+                "ram": ram_pct,
+            });
+            state.update(|s| {
+                s["gpu"] = gpu_val;
+                if let Some(arr) = s["sys_history"].as_array_mut() {
+                    arr.push(hist_pt);
+                    while arr.len() > 120 {
+                        arr.remove(0);
+                    }
+                } else {
+                    s["sys_history"] = json!([hist_pt]);
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+fn no_window_command(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+pub fn sample_system_metrics() -> Value {
+    #[cfg(windows)]
+    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = win_native::sample_cpu_ram();
+    #[cfg(not(windows))]
+    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = (None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+    json!({
+        "cpu_percent": cpu_percent,
+        "ram_percent": ram_percent,
+        "ram_used_gb": ram_used_gb,
+        "ram_total_gb": ram_total_gb,
+    })
+}
+
+fn gpu_loop(state: Arc<LmMonitorState>) {
+    #[cfg(windows)]
+    {
+        win_native::run_pdh_gpu_loop(state);
+    }
+    #[cfg(not(windows))]
+    {
+        state.update(|s| s["gpu"] = json!(null));
+    }
+}
+
+/// Findet lms.exe — im PATH oder in ~/.lmstudio/bin (wie server.py:lms_pfad).
+pub(crate) fn find_lms() -> Option<std::path::PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(';') {
+            if dir.is_empty() {
+                continue;
+            }
+            for ext in ["exe", "cmd", "bat"] {
+                let cand = std::path::Path::new(dir).join(format!("lms.{}", ext));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let cand = std::path::PathBuf::from(home)
+            .join(".lmstudio")
+            .join("bin")
+            .join("lms.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn lms_log_loop(state: Arc<LmMonitorState>) {
+    let lms = match find_lms() {
+        Some(p) => p,
+        None => {
+            state.update(|s| s["lms_status"] = json!("not-found"));
+            return;
+        }
+    };
+    let mut child = match no_window_command(
+        std::process::Command::new(&lms)
+            .args(["log", "stream", "--json", "--stats"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            state.update(|s| s["lms_status"] = json!("start-failed"));
+            return;
+        }
+    };
+    #[cfg(windows)]
+    win_native::bind_to_job(&child);
+    state.update(|s| s["lms_status"] = json!("laeuft"));
+
+    let stdout = child.stdout.take();
+    if let Some(out) = stdout {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(out).lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let line = line.trim().to_string();
+            if line.is_empty() || !line.starts_with('{') {
+                continue;
+            }
+            let d: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            // Stats kommen am Ende einer Anfrage (wie server.py).
+            if let Some(st) = d.get("stats").and_then(|v| v.as_object()) {
+                let draft_val = st
+                    .get("draftAcceptanceRate")
+                    .or_else(|| st.get("draft_acceptance_rate"))
+                    .and_then(|v| v.as_f64())
+                    .map(|r| if r <= 1.0 { (r * 1000.0).round() / 10.0 } else { (r * 10.0).round() / 10.0 });
+                let ende_val = st
+                    .get("stopReason")
+                    .or_else(|| d.get("stopReason"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let rec = json!({
+                    "ts": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d2| d2.as_secs())
+                        .unwrap_or(0),
+                    "model": d.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
+                    "tps": st.get("tokensPerSecond").and_then(|v| v.as_f64()),
+                    "ttft": st.get("timeToFirstTokenSec").and_then(|v| v.as_f64()),
+                    "prompt_tokens": st.get("promptTokensCount").and_then(|v| v.as_u64()),
+                    "gen_tokens": st.get("predictedTokensCount").and_then(|v| v.as_u64()),
+                    "dauer": st.get("totalTimeSec").and_then(|v| v.as_f64()),
+                    "draft": draft_val,
+                    "ende": ende_val,
+                    "source": "lms"
+                });
+                state.book.record(crate::lm_monitor_book::TrafficPoint {
+                    ts_ms: crate::lm_monitor_book::now_ms(),
+                    model: rec["model"].as_str().unwrap_or("?").to_string(),
+                    tps: rec["tps"].as_f64(),
+                    ttft: rec["ttft"].as_f64(),
+                    prompt_tokens: rec["prompt_tokens"].as_u64(),
+                    gen_tokens: rec["gen_tokens"].as_u64(),
+                    dauer: rec["dauer"].as_f64(),
+                    source: "lms".to_string(),
+                    draft: draft_val,
+                    ende: ende_val,
+                    prompt: None,
+                });
+                state.update(|s| {
+                    if let Some(tps) = rec["tps"].as_f64() {
+                        s["current_tps"] = json!(tps);
+                    }
+                    s["last_run"] = rec.clone();
+                    if let Some(arr) = s["requests"].as_array_mut() {
+                        arr.push(rec.clone());
+                        while arr.len() > 50 {
+                            arr.remove(0);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    state.update(|s| s["lms_status"] = json!("stopped"));
+}
+
+/// Einfacher HTTP-GET (TcpStream, Connection: close) — ohne externe Abhängigkeit.
+pub(crate) fn http_get_json(url: &str) -> Option<Value> {
+    let url = url.trim_end_matches('/');
+    let rest = url.strip_prefix("http://")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+        None => (hostport.to_string(), 80),
+    };
+    let addr = format!("{}:{}", host, port);
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &addr.parse().ok()?,
+        std::time::Duration::from_secs(2),
+    )
+    .ok()?;
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
+        path, hostport
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let body = text.split("\r\n\r\n").nth(1)?;
+    serde_json::from_str(body).ok()
+}
+
+/// Erkannte Kontextfenster-Metadaten eines Modells aus LM Studio / Ollama.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ModelContextInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_context_length: Option<u64>,
+}
+
+/// Klassifizierte Modellliste aus LM Studio (`/api/v0/models`, `/api/v1/models`, `/v1/models`) oder Ollama.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedLmModels {
+    /// Modelle, die aktuell aktiv geladen / im Speicher (VRAM/RAM) laufen.
+    pub running: Vec<String>,
+    /// Alle auf dem Endpunkt verfügbaren Modelle (Laufende zuerst, Embeddings zuletzt).
+    pub available: Vec<String>,
+    /// `true`, wenn ein statusfähiger Endpunkt (`/api/v0/models`, `/api/v1/models` oder Ollama `/api/ps`) vorlag.
+    pub used_status_api: bool,
+    /// Erkannte Kontextfenster pro Modell (`max_context_length`, `loaded_context_length`).
+    pub context_lengths: std::collections::BTreeMap<String, ModelContextInfo>,
+    /// Strukturierte Detailinfos pro Modell (Arch, Quant, Größe, Status, Einstellungen).
+    pub details: std::collections::BTreeMap<String, Value>,
+}
+
+fn upsert_model_context(
+    map: &mut std::collections::BTreeMap<String, ModelContextInfo>,
+    id: &str,
+    max_ctx: Option<u64>,
+    loaded_ctx: Option<u64>,
+) {
+    let max_pos = max_ctx.filter(|v| *v > 0);
+    let loaded_pos = loaded_ctx.filter(|v| *v > 0);
+    if max_pos.is_none() && loaded_pos.is_none() {
+        return;
+    }
+    let entry = map.entry(id.to_string()).or_default();
+    if let Some(m) = max_pos {
+        entry.max_context_length = Some(m);
+    }
+    if let Some(l) = loaded_pos {
+        entry.loaded_context_length = Some(l);
+    }
+}
+
+fn is_embedding_model_entry(id: &str, kind: Option<&str>) -> bool {
+    if matches!(kind, Some(k) if k.eq_ignore_ascii_case("embeddings") || k.eq_ignore_ascii_case("embedding")) {
+        return true;
+    }
+    let lower = id.to_ascii_lowercase();
+    lower.contains("embed") || lower.contains("rerank")
+}
+
+fn push_unique(out: &mut Vec<String>, id: &str) {
+    let trimmed = id.trim();
+    if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Kombiniert Status-Antworten von LM Studio (`/api/v0/models`, `/api/v1/models`) und `/v1/models`.
+pub(crate) fn parse_lm_models_snapshot(
+    v0: Option<&Value>,
+    v1: Option<&Value>,
+    openai_v1: Option<&Value>,
+) -> Option<ParsedLmModels> {
+    if v0.is_none() && v1.is_none() && openai_v1.is_none() {
+        return None;
+    }
+    let mut running = Vec::new();
+    let mut llm_available = Vec::new();
+    let mut embed_available = Vec::new();
+    let mut used_status_api = false;
+    let mut context_lengths = std::collections::BTreeMap::new();
+    let mut details: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+
+    if let Some(arr) = v0.and_then(|v| v.get("data")).and_then(|d| d.as_array()) {
+        used_status_api = true;
+        for m in arr {
+            let Some(id) = m.get("id").and_then(|i| i.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let state = m.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let kind = m.get("type").and_then(|t| t.as_str());
+            upsert_model_context(
+                &mut context_lengths,
+                id,
+                m.get("max_context_length").and_then(|v| v.as_u64()),
+                m.get("loaded_context_length").and_then(|v| v.as_u64()),
+            );
+            details.insert(
+                id.to_string(),
+                json!({
+                    "id": id,
+                    "arch": m.get("arch").cloned().unwrap_or(Value::Null),
+                    "quant": m.get("quantization").cloned().unwrap_or(Value::Null),
+                    "type": kind,
+                    "state": if state.is_empty() { "available" } else { state },
+                    "max_context_length": m.get("max_context_length").cloned().unwrap_or(Value::Null),
+                    "loaded_context_length": m.get("loaded_context_length").cloned().unwrap_or(Value::Null),
+                    "size_bytes": m.get("size_bytes").or_else(|| m.get("size")).cloned().unwrap_or(Value::Null),
+                }),
+            );
+            if state.eq_ignore_ascii_case("loaded") {
+                push_unique(&mut running, id);
+            }
+            if is_embedding_model_entry(id, kind) {
+                push_unique(&mut embed_available, id);
+            } else {
+                push_unique(&mut llm_available, id);
+            }
+        }
+    }
+
+    if let Some(arr) = v1.and_then(|v| v.get("models")).and_then(|m| m.as_array()) {
+        used_status_api = true;
+        for m in arr {
+            let Some(id) = m
+                .get("key")
+                .or_else(|| m.get("id"))
+                .and_then(|i| i.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let kind = m.get("type").and_then(|t| t.as_str());
+            let loaded_ctx = m
+                .get("loaded_instances")
+                .and_then(|x| x.as_array())
+                .and_then(|instances| {
+                    instances.iter().find_map(|inst| {
+                        inst.get("config")
+                            .and_then(|cfg| cfg.get("context_length"))
+                            .and_then(|v| v.as_u64())
+                    })
+                });
+            upsert_model_context(
+                &mut context_lengths,
+                id,
+                m.get("max_context_length").and_then(|v| v.as_u64()),
+                loaded_ctx,
+            );
+            let loaded_count = m
+                .get("loaded_instances")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if loaded_count > 0 {
+                push_unique(&mut running, id);
+            }
+            if is_embedding_model_entry(id, kind) {
+                push_unique(&mut embed_available, id);
+            } else {
+                push_unique(&mut llm_available, id);
+            }
+        }
+    }
+
+    if let Some(arr) = openai_v1.and_then(|v| v.get("data")).and_then(|d| d.as_array()) {
+        for m in arr {
+            let Some(id) = m.get("id").and_then(|i| i.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !used_status_api {
+                push_unique(&mut running, id);
+            }
+            if is_embedding_model_entry(id, None) {
+                push_unique(&mut embed_available, id);
+            } else {
+                push_unique(&mut llm_available, id);
+            }
+        }
+    }
+
+    // Reihenfolge: aktuell laufende Modelle zuerst, danach übrige LLMs, Embeddings zuletzt.
+    let mut available = Vec::with_capacity(running.len() + llm_available.len() + embed_available.len());
+    for id in &running {
+        push_unique(&mut available, id);
+    }
+    for id in &llm_available {
+        push_unique(&mut available, id);
+    }
+    for id in &embed_available {
+        push_unique(&mut available, id);
+    }
+
+    Some(ParsedLmModels {
+        running,
+        available,
+        used_status_api,
+        context_lengths,
+        details,
+    })
+}
+
+/// Parst Ollama `/api/ps` (laufend) und `/api/tags` (lokal installiert).
+pub(crate) fn parse_ollama_models_snapshot(
+    ps: Option<&Value>,
+    tags: Option<&Value>,
+) -> Option<ParsedLmModels> {
+    if ps.is_none() && tags.is_none() {
+        return None;
+    }
+    let mut running = Vec::new();
+    let mut available = Vec::new();
+    let used_status_api = ps.is_some();
+    let mut context_lengths = std::collections::BTreeMap::new();
+    let mut details: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+
+    if let Some(arr) = ps.and_then(|v| v.get("models")).and_then(|d| d.as_array()) {
+        for m in arr {
+            if let Some(name) = m
+                .get("name")
+                .or_else(|| m.get("model"))
+                .and_then(|v| v.as_str())
+            {
+                upsert_model_context(
+                    &mut context_lengths,
+                    name,
+                    None,
+                    m.get("context_length").and_then(|v| v.as_u64()),
+                );
+                details.insert(
+                    name.to_string(),
+                    json!({
+                        "id": name,
+                        "arch": m.pointer("/details/family").cloned().unwrap_or(Value::Null),
+                        "quant": m.pointer("/details/quantization_level").cloned().unwrap_or(Value::Null),
+                        "type": "llm",
+                        "state": "loaded",
+                        "loaded_context_length": m.get("context_length").cloned().unwrap_or(Value::Null),
+                        "size_bytes": m.get("size").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+                push_unique(&mut running, name);
+                push_unique(&mut available, name);
+            }
+        }
+    }
+    if let Some(arr) = tags.and_then(|v| v.get("models")).and_then(|d| d.as_array()) {
+        for m in arr {
+            if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+                details.entry(name.to_string()).or_insert_with(|| {
+                    json!({
+                        "id": name,
+                        "arch": m.pointer("/details/family").cloned().unwrap_or(Value::Null),
+                        "quant": m.pointer("/details/quantization_level").cloned().unwrap_or(Value::Null),
+                        "type": "llm",
+                        "state": "not-loaded",
+                        "size_bytes": m.get("size").cloned().unwrap_or(Value::Null),
+                    })
+                });
+                push_unique(&mut available, name);
+            }
+        }
+    }
+
+    Some(ParsedLmModels {
+        running,
+        available,
+        used_status_api,
+        context_lengths,
+        details,
+    })
+}
+
+fn model_poller_loop(state: Arc<LmMonitorState>) {
+    loop {
+        let base_url = state
+            .snapshot
+            .lock()
+            .map(|s| {
+                s["base_url"]
+                    .as_str()
+                    .unwrap_or("http://127.0.0.1:1234")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| "http://127.0.0.1:1234".to_string());
+        let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
+
+        let parsed = if root.ends_with(":11434") {
+            let ps = http_get_json(&format!("{}/api/ps", root));
+            let tags = http_get_json(&format!("{}/api/tags", root));
+            parse_ollama_models_snapshot(ps.as_ref(), tags.as_ref())
+        } else {
+            let v0 = http_get_json(&format!("{}/api/v0/models", root));
+            let v1 = http_get_json(&format!("{}/api/v1/models", root));
+            let openai_v1 = http_get_json(&format!("{}/v1/models", root));
+            parse_lm_models_snapshot(v0.as_ref(), v1.as_ref(), openai_v1.as_ref())
+        };
+
+        state.update(|s| match &parsed {
+            Some(p) => {
+                s["server_online"] = json!(true);
+                let primary_models: Vec<Value> = if p.used_status_api {
+                    p.running.iter().map(|id| json!(id)).collect()
+                } else {
+                    p.available.iter().map(|id| json!(id)).collect()
+                };
+                s["models"] = json!(primary_models);
+                s["running_models"] = json!(p.running);
+                s["available_models"] = json!(p.available);
+                s["model_context_lengths"] = json!(p.context_lengths);
+                let det_list: Vec<Value> = p
+                    .available
+                    .iter()
+                    .map(|id| {
+                        let is_run = p.running.iter().any(|r| r == id);
+                        let ctx = p.context_lengths.get(id);
+                        if let Some(d) = p.details.get(id) {
+                            let mut obj = d.clone();
+                            if is_run {
+                                obj["state"] = json!("loaded");
+                            }
+                            if let Some(c) = ctx {
+                                if let Some(l) = c.loaded_context_length {
+                                    obj["loaded_context_length"] = json!(l);
+                                }
+                                if let Some(mx) = c.max_context_length {
+                                    obj["max_context_length"] = json!(mx);
+                                }
+                            }
+                            obj
+                        } else {
+                            json!({
+                                "id": id,
+                                "state": if is_run { "loaded" } else { "available" },
+                                "loaded_context_length": ctx.and_then(|c| c.loaded_context_length),
+                                "max_context_length": ctx.and_then(|c| c.max_context_length),
+                            })
+                        }
+                    })
+                    .collect();
+                s["models_detail"] = json!(det_list);
+            }
+            None => {
+                s["server_online"] = json!(false);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
+// ─────────────── Tests ───────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::get};
+    use std::time::Duration;
+
+    /// Initial-Snapshot: alle Felder vorhanden, Server-Status noch unbekannt.
+    #[test]
+    fn snapshot_initial_shape() {
+        let state = LmMonitorState::new("http://127.0.0.1:9999".to_string());
+        let s = state.snapshot.lock().unwrap();
+        assert_eq!(s["ts"], 0);
+        assert_eq!(s["base_url"], "http://127.0.0.1:9999");
+        assert!(s["server_online"].is_null(), "noch nie gepollt → null");
+        assert!(s["gpu"].is_null());
+        assert_eq!(s["lms_status"], "starting");
+        assert!(s["current_tps"].is_null());
+        assert_eq!(s["requests"], json!([]));
+        assert_eq!(s["models"], json!([]));
+        assert_eq!(s["running_models"], json!([]));
+        assert_eq!(s["available_models"], json!([]));
+        assert_eq!(s["model_context_lengths"], json!({}));
+    }
+
+    #[test]
+    fn parse_lm_models_snapshot_prioritizes_running_and_demotes_embeddings() {
+        let v0 = json!({
+            "data": [
+                { "id": "text-embedding-nomic", "type": "embeddings", "state": "not-loaded", "max_context_length": 2048 },
+                { "id": "qwen3.5-9b", "type": "llm", "state": "not-loaded", "max_context_length": 131072 },
+                { "id": "qwen3.8-27b-loaded", "type": "vlm", "state": "loaded", "max_context_length": 262144, "loaded_context_length": 262144 }
+            ]
+        });
+        let openai_v1 = json!({
+            "data": [
+                { "id": "text-embedding-nomic" },
+                { "id": "qwen3.5-9b" },
+                { "id": "qwen3.8-27b-loaded" }
+            ]
+        });
+        let parsed = parse_lm_models_snapshot(Some(&v0), None, Some(&openai_v1)).unwrap();
+        assert!(parsed.used_status_api);
+        assert_eq!(parsed.running, vec!["qwen3.8-27b-loaded"]);
+        assert_eq!(
+            parsed.available,
+            vec!["qwen3.8-27b-loaded", "qwen3.5-9b", "text-embedding-nomic"]
+        );
+        assert_eq!(
+            parsed.context_lengths["qwen3.8-27b-loaded"].max_context_length,
+            Some(262144)
+        );
+        assert_eq!(
+            parsed.context_lengths["qwen3.8-27b-loaded"].loaded_context_length,
+            Some(262144)
+        );
+        assert_eq!(
+            parsed.context_lengths["qwen3.5-9b"].max_context_length,
+            Some(131072)
+        );
+
+        let v1 = json!({
+            "models": [
+                { "key": "idle-model", "type": "llm", "max_context_length": 262144, "loaded_instances": [] },
+                { "key": "active-v1", "type": "llm", "max_context_length": 262144, "loaded_instances": [{ "id": "active-v1", "config": { "context_length": 131072 } }] }
+            ]
+        });
+        let parsed_v1 = parse_lm_models_snapshot(None, Some(&v1), None).unwrap();
+        assert!(parsed_v1.used_status_api);
+        assert_eq!(parsed_v1.running, vec!["active-v1"]);
+        assert_eq!(parsed_v1.available, vec!["active-v1", "idle-model"]);
+        assert_eq!(parsed_v1.context_lengths["active-v1"].max_context_length, Some(262144));
+        assert_eq!(parsed_v1.context_lengths["active-v1"].loaded_context_length, Some(131072));
+
+        let parsed_fallback = parse_lm_models_snapshot(None, None, Some(&openai_v1)).unwrap();
+        assert!(!parsed_fallback.used_status_api);
+        assert_eq!(parsed_fallback.running.len(), 3);
+
+        let ps = json!({ "models": [{ "name": "qwen2.5:14b" }] });
+        let tags = json!({ "models": [{ "name": "llama3.2:latest" }, { "name": "qwen2.5:14b" }] });
+        let parsed_ollama = parse_ollama_models_snapshot(Some(&ps), Some(&tags)).unwrap();
+        assert_eq!(parsed_ollama.running, vec!["qwen2.5:14b"]);
+        assert_eq!(parsed_ollama.available, vec!["qwen2.5:14b", "llama3.2:latest"]);
+    }
+
+    /// update() setzt das Feld UND frisches ts (Sekunden seit Epoch).
+    #[test]
+    fn update_sets_field_and_timestamp() {
+        let state = LmMonitorState::new("http://x".to_string());
+        state.update(|s| s["gpu"] = json!({ "verfuegbar": true }));
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let s = state.snapshot.lock().unwrap();
+        assert_eq!(s["gpu"]["verfuegbar"], true);
+        let ts = s["ts"].as_u64().expect("ts muss Zahl sein");
+        assert!((before - 5..=before + 5).contains(&ts), "ts={ts} erwartet ≈{before}");
+    }
+
+    /// http_get_json liefert das JSON eines lokalen Loopback-Servers.
+    /// multi_thread: http_get_json ist blocking (std::net) — auf current_thread würde es den
+    /// einzigen Worker blockieren und der Server-Task könnte nie antworten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_get_json_success_against_local_server() {
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(json!({ "data": [{ "id": "m1" }, { "id": "m2" }] })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1/models");
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(v) = http_get_json(&url) {
+                got = Some(v);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let v = got.expect("lokaler Server muss antworten");
+        assert_eq!(v["data"][0]["id"], "m1");
+        assert_eq!(v["data"][1]["id"], "m2");
+    }
+
+    /// http_get_json: Connection-Refused → None (kein Panic, kein Fehler-Wert).
+    #[test]
+    fn http_get_json_refused_port_returns_none() {
+        // Ephemeral-Port reservieren und wieder freigeben → garantiert frei.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert_eq!(http_get_json(&format!("http://127.0.0.1:{port}/v1/models")), None);
+    }
+
+    /// http_get_json: nur http:// wird unterstützt (Scheme/Port-Parsing).
+    #[test]
+    fn http_get_json_rejects_non_http_scheme() {
+        assert_eq!(http_get_json("ftp://127.0.0.1:1/x"), None);
+        assert_eq!(http_get_json("https://127.0.0.1:1/x"), None); // nur plain-http-Parser
+        assert_eq!(http_get_json(""), None);
+    }
+
+    /// find_lms findet lms.exe im PATH (erster Treffer gewinnt).
+    #[test]
+    fn find_lms_prefers_path_entry() {
+        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let lms = tmp.path().join("lms.exe");
+        std::fs::write(&lms, "@echo off").unwrap();
+        let empty_home = tempfile::tempdir().unwrap();
+
+        let found = crate::test_env::with_var("PATH", tmp.path(), || {
+            crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
+                crate::test_env::with_var("HOME", empty_home.path(), || find_lms())
+            })
+        });
+        assert_eq!(found, Some(lms), "lms.exe aus PATH muss gefunden werden");
+    }
+
+    /// find_lms: Home-Fallback (~/.lmstudio/bin/lms.exe) und Abwesenheit → None.
+    #[test]
+    fn find_lms_home_fallback_and_absent() {
+        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let empty_path_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+
+        // 1) Nur Home-Fallback vorhanden → gefunden.
+        let bin = home.path().join(".lmstudio").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let lms_home = bin.join("lms.exe");
+        std::fs::write(&lms_home, "@echo off").unwrap();
+        let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
+            crate::test_env::with_var("USERPROFILE", home.path(), || {
+                crate::test_env::with_var("HOME", home.path(), || find_lms())
+            })
+        });
+        assert_eq!(found, Some(lms_home), "Home-Fallback muss greifen");
+
+        // 2) Nirgends vorhanden → None.
+        let empty_home = tempfile::tempdir().unwrap();
+        let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
+            crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
+                crate::test_env::with_var("HOME", empty_home.path(), || find_lms())
+            })
+        });
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn system_metrics_and_turn_stats_populate_expected_fields() {
+        let m = sample_system_metrics();
+        assert!(m["ram_percent"].is_number(), "ram_percent must be populated: {m}");
+        assert!(m["ram_total_gb"].as_f64().unwrap_or(0.0) > 0.0, "ram_total_gb must be > 0: {m}");
+        assert!(m["cpu_percent"].is_number(), "cpu_percent must be populated: {m}");
+
+        let st = LmMonitorState::new("http://127.0.0.1:1234".into());
+        st.record_turn_stats("test-model", 100, 40, Some(32.5), Some(1.23));
+        let snap = st.snapshot.lock().unwrap().clone();
+        assert_eq!(snap["current_tps"], 32.5);
+        assert_eq!(snap["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["requests"][0]["gen_tokens"], 40);
+    }
+}

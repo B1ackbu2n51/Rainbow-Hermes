@@ -1,0 +1,538 @@
+//! Phase 3: Chat-Plattform-Runtimes (Telegram/Discord/Slack).
+//!
+//! Bot-Loop-Framework: normalisiert eingehende Plattform-Messages, routet sie an
+//! Agent-Sessions (1 Chat = 1 Session), relayt die Antworten zurück und schreibt
+//! das Delivery-Ledger in `hermes-state` mit.
+//!
+//! Abhängigkeitsrichtung: hermes-platforms → hermes-agent (AgentLoop für den Runner).
+//! Die Agent-Tools `send_message`/`react_to_message` nutzen umgekehrt die
+//! Platform-Sender-Registry in hermes-agent — kein Zirkel.
+
+pub mod discord;
+pub mod slack;
+pub mod telegram;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::json;
+
+use hermes_agent::{AgentLoop, emit_agent_event};
+use hermes_state::StateDb;
+
+/// Normalisiertes eingehendes Plattform-Message (plattform-unabhängig).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlatformMessage {
+    /// "telegram" | "discord" | "slack"
+    pub platform: String,
+    /// Konversations-ID auf der Plattform.
+    pub chat_id: String,
+    pub user_id: String,
+    pub username: Option<String>,
+    pub text: String,
+    /// Optional: ID des referenzierten Messages (für Reactions/Reply-Tracking).
+    pub reply_to_message_id: Option<String>,
+    /// Unix-Sekunden.
+    pub timestamp: f64,
+}
+
+impl PlatformMessage {
+    /// Session-ID für dieses Chat (1 Chat = 1 Agent-Session).
+    pub fn session_id(&self) -> String {
+        format!("{}:{}", self.platform, self.chat_id)
+    }
+}
+
+/// Adapter-Trait für eine Plattform-Runtime.
+#[async_trait]
+pub trait PlatformAdapter: Send + Sync {
+    /// Plattform-Name ("telegram" | "discord" | "slack").
+    fn name(&self) -> &'static str;
+
+    /// Startet den Empfangs-Loop (Long-Polling / Gateway-WS / Events-API).
+    /// Läuft, bis der Task abgebrochen wird.
+    async fn run(self: Arc<Self>, inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>);
+
+    /// Sendet eine Nachricht in ein Chat. Liefert die plattformspezifische Message-ID zurück.
+    async fn send(&self, chat_id: &str, content: &str) -> Result<String, String>;
+
+    /// Setzt eine Reaction auf ein Message (Default: nicht unterstützt).
+    async fn react(&self, _chat_id: &str, _message_id: &str, _emoji: &str) -> Result<(), String> {
+        Err("Reactions werden von dieser Plattform nicht unterstützt".to_string())
+    }
+}
+
+/// BotRunner: konsumiert eingehende Messages, führt Agent-Turns in der Chat-Session aus
+/// und relayt die Antwort zurück (Delivery-Ledger wird mitgeschrieben).
+pub struct BotRunner {
+    db: Arc<StateDb>,
+    agent: Arc<AgentLoop>,
+    adapters: Mutex<HashMap<String, Arc<dyn PlatformAdapter>>>,
+    inbound_tx: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
+    inbound_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<PlatformMessage>>>,
+}
+
+impl BotRunner {
+    pub fn new(db: Arc<StateDb>, agent: Arc<AgentLoop>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            db,
+            agent,
+            adapters: Mutex::new(HashMap::new()),
+            inbound_tx: tx,
+            inbound_rx: Mutex::new(Some(rx)),
+        }
+    }
+
+    /// Registriert einen Adapter (idempotent pro Plattform-Name).
+    pub fn add_adapter(&self, adapter: Arc<dyn PlatformAdapter>) {
+        self.adapters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(adapter.name().to_string(), adapter);
+    }
+
+    /// Pushed ein Message in die Pipeline (genutzt von der Slack-Events-API-Route).
+    pub fn push_message(&self, msg: PlatformMessage) {
+        let _ = self.inbound_tx.send(msg);
+    }
+
+    /// Startet für alle registrierten Adapter den Empfangs-Loop + einen Consumer-Task.
+    /// Liefert die Task-Handles zurück (für Stop/Reload). Zweiter Aufruf liefert leere Liste.
+    pub fn start(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let rx = match self
+            .inbound_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(rx) => rx,
+            None => return Vec::new(), // bereits gestartet
+        };
+
+        // Adapter-Arcs klonen (billig), damit der Mutex-Guard nicht über die Iteration lebt.
+        let adapters: Vec<Arc<dyn PlatformAdapter>> = self
+            .adapters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+
+        let mut handles = Vec::new();
+        for adapter in adapters {
+            let tx = self.inbound_tx.clone();
+            handles.push(tokio::spawn(async move {
+                adapter.run(tx).await;
+            }));
+        }
+
+        // Consumer: eingehende Messages → Agent-Turn → Relay.
+        let runner = Arc::clone(self);
+        let mut rx = rx;
+        handles.push(tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                runner.handle_message(msg).await;
+            }
+        }));
+
+        handles
+    }
+
+    /// Verarbeitet ein eingehendes Message: Session sicherstellen, Agent-Turn, Antwort relayen.
+    async fn handle_message(&self, msg: PlatformMessage) {
+        let session_id = msg.session_id();
+
+        // Allowlist-Filter (messaging.{platform}.allowlist): leere Liste = alle erlaubt.
+        if let Some(raw) = self
+            .db
+            .get_all_configs()
+            .unwrap_or_default()
+            .get(&format!("messaging.{}.allowlist", msg.platform))
+        {
+            let entries: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !entries.is_empty() {
+                let username = msg.username.as_deref().unwrap_or("");
+                let allowed = entries.iter().any(|e| {
+                    e == &msg.user_id || e == username || e.trim_start_matches('@') == username
+                });
+                if !allowed {
+                    tracing::info!(
+                        "platform message ignored (allowlist): {} from {}",
+                        msg.platform,
+                        msg.username.clone().unwrap_or_else(|| msg.user_id.clone())
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Event für die Desktop-UI (WS-Broadcast via Gateway-Hook).
+        emit_agent_event(json!({
+            "type": "platform_message",
+            "session_id": session_id,
+            "platform": msg.platform,
+            "chat_id": msg.chat_id,
+            "user": msg.username.clone().unwrap_or_else(|| msg.user_id.clone()),
+            "text_preview": msg.text.chars().take(200).collect::<String>(),
+            "timestamp": chrono::Utc::now().to_rfc3339()
+        }));
+
+        // Session sicherstellen (create_session ist bei bestehender ID ein no-op-Fehler → ignorieren)
+        let _ = self.db.create_session(&session_id, &msg.platform, None);
+
+        match self.agent.run_turn(&session_id, &msg.text).await {
+            Ok(out) => {
+                if out.aborted || out.response.trim().is_empty() {
+                    return;
+                }
+                let adapters = self
+                    .adapters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(adapter) = adapters.get(msg.platform.as_str()) {
+                    // Delivery-Ledger: pending → delivered/failed
+                    let delivery_id = match self.db.record_platform_delivery(
+                        &msg.platform,
+                        &msg.chat_id,
+                        Some(&msg.user_id),
+                        &out.response,
+                    ) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            tracing::error!("platform ledger record failed: {}", e);
+                            return;
+                        }
+                    };
+                    match adapter.send(&msg.chat_id, &out.response).await {
+                        Ok(platform_msg_id) => {
+                            let _ = self.db.finish_platform_delivery(&delivery_id, true, None);
+                            emit_agent_event(json!({
+                                "type": "platform_delivered",
+                                "session_id": session_id,
+                                "platform": msg.platform,
+                                "chat_id": msg.chat_id,
+                                "message_id": platform_msg_id,
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .db
+                                .finish_platform_delivery(&delivery_id, false, Some(&e));
+                            tracing::error!("platform send failed ({}): {}", msg.platform, e);
+                        }
+                    }
+                } else {
+                    tracing::warn!("kein Adapter für Plattform '{}' registriert", msg.platform);
+                }
+            }
+            Err(e) => {
+                tracing::error!("Agent-Turn für {} fehlgeschlagen: {}", session_id, e);
+            }
+        }
+    }
+
+    /// Sendet eine Nachricht über einen registrierten Adapter (für das send_message-Tool).
+    pub async fn send(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let adapters = self
+            .adapters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match adapters.get(platform) {
+            Some(adapter) => adapter.send(chat_id, content).await,
+            None => Err(format!(
+                "Plattform '{}' ist nicht aktiv (kein Adapter registriert)",
+                platform
+            )),
+        }
+    }
+
+    /// Setzt eine Reaction über einen registrierten Adapter (für das react_to_message-Tool).
+    pub async fn react(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), String> {
+        let adapters = self
+            .adapters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match adapters.get(platform) {
+            Some(adapter) => adapter.react(chat_id, message_id, emoji).await,
+            None => Err(format!(
+                "Plattform '{}' ist nicht aktiv (kein Adapter registriert)",
+                platform
+            )),
+        }
+    }
+
+    /// Namen aller registrierten Plattformen.
+    pub fn registered_platforms(&self) -> Vec<String> {
+        self.adapters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Liest ein Config-Flag als bool ("true"/"1" = an).
+pub fn config_bool(configs: &std::collections::HashMap<String, String>, key: &str) -> bool {
+    matches!(
+        configs.get(key).map(|v| v.trim().to_lowercase()).as_deref(),
+        Some("true") | Some("1")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Minimaler OpenAI-kompatibler Mock (TCP-Ebene) — liefert die erste Antwort auf jede Anfrage.
+    async fn start_mock_provider(body: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = Arc::new(body.to_string());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = Arc::clone(&body);
+                tokio::spawn(async move {
+                    // Request-Header lesen bis \r\n\r\n (Body ist für den Mock irrelevant)
+                    let mut data: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                data.extend_from_slice(&buf[..n]);
+                                if String::from_utf8_lossy(&data).contains("\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // WP-1.4: Request-Body gemäß Content-Length ablesen, bevor geantwortet wird —
+                    // sonst RST Windows-Sockets mit unlesenen Daten (>~64KB) und reqwest meldet
+                    // "error sending request" für große Tool-Payloads (WP-1.4 Kanban-Schemas).
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_text = String::from_utf8_lossy(&data[..pos]);
+                        let content_length = header_text
+                            .lines()
+                            .find_map(|l| {
+                                let lower = l.to_ascii_lowercase();
+                                lower.strip_prefix("content-length:").map(str::to_string)
+                            })
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let mut remaining =
+                            content_length.saturating_sub((data.len() - (pos + 4)) as u64);
+                        while remaining > 0 {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => remaining = remaining.saturating_sub(n as u64),
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    /// Adapter, der Sendings aufzeichnet (für Relay-Tests).
+    struct RecordingAdapter {
+        sent: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for RecordingAdapter {
+        fn name(&self) -> &'static str {
+            "telegram"
+        }
+        async fn run(
+            self: Arc<Self>,
+            _inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
+        ) {
+            std::future::pending::<()>().await;
+        }
+        async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((chat_id.to_string(), content.to_string()));
+            Ok("msg-1".to_string())
+        }
+    }
+
+    /// Integrationstest: eingehendes Message → Agent-Turn (Mock) → Relay + Delivery-Ledger.
+    #[tokio::test]
+    async fn test_bot_runner_relay_and_ledger() {
+        let port = start_mock_provider(
+            r#"{"choices":[{"message":{"role":"assistant","content":"Antwort vom Agenten"}}]}"#,
+        )
+        .await;
+
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("model.provider", "lmstudio").unwrap();
+        db.set_config(
+            "LMSTUDIO_BASE_URL",
+            &format!("http://127.0.0.1:{}/v1", port),
+        )
+        .unwrap();
+        db.set_config("model", "test-model").unwrap();
+
+        let agent = Arc::new(AgentLoop::new(db.clone()));
+        let runner = Arc::new(BotRunner::new(db.clone(), agent));
+        let sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.add_adapter(Arc::new(RecordingAdapter {
+            sent: Arc::clone(&sent),
+        }));
+        let handles = runner.start();
+
+        // Eingehendes Message pushen (wie die Telegram-Runtime es tun würde)
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-1".into(),
+            user_id: "u-1".into(),
+            username: Some("Alice".into()),
+            text: "Testfrage".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        // Auf das Relay warten (Timeout 15 s)
+        let mut relayed = false;
+        for _ in 0..300 {
+            if let Some((chat, content)) = sent.lock().unwrap_or_else(|e| e.into_inner()).first()
+                && chat == "chat-1"
+                && content == "Antwort vom Agenten"
+            {
+                relayed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(relayed, "Antwort wurde nicht auf die Plattform gerelayed");
+
+        // Delivery-Ledger: 1 Eintrag, status=delivered
+        let deliveries = db
+            .list_platform_deliveries("telegram", Some("chat-1"), 10)
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, "delivered");
+        assert_eq!(deliveries[0].content, "Antwort vom Agenten");
+
+        // Session wurde angelegt (telegram:chat-1) und History persistiert
+        let msgs = db.get_messages("telegram:chat-1").unwrap();
+        assert!(!msgs.is_empty());
+
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// Allowlist-Filter: nicht freigegebene Nutzer werden ignoriert, freigegebene gerelayed.
+    #[tokio::test]
+    async fn test_bot_runner_allowlist() {
+        let port =
+            start_mock_provider(r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#)
+                .await;
+
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("model.provider", "lmstudio").unwrap();
+        db.set_config(
+            "LMSTUDIO_BASE_URL",
+            &format!("http://127.0.0.1:{}/v1", port),
+        )
+        .unwrap();
+        db.set_config("model", "test-model").unwrap();
+        db.set_config("messaging.telegram.allowlist", "alice, 42")
+            .unwrap();
+
+        let agent = Arc::new(AgentLoop::new(db.clone()));
+        let runner = Arc::new(BotRunner::new(db.clone(), agent));
+        let sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.add_adapter(Arc::new(RecordingAdapter {
+            sent: Arc::clone(&sent),
+        }));
+        let handles = runner.start();
+
+        // Nicht freigegebener Nutzer → ignoriert (kein Relay, kein Ledger-Eintrag)
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-2".into(),
+            user_id: "99".into(),
+            username: Some("mallory".into()),
+            text: "Hallo?".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        // Freigegeben per Username → gerelayed
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-2".into(),
+            user_id: "7".into(),
+            username: Some("alice".into()),
+            text: "Hallo!".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        // Auf das Relay warten (Timeout 15 s)
+        let mut relayed = false;
+        for _ in 0..300 {
+            if sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(c, _)| c == "chat-2")
+            {
+                relayed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(relayed, "freigegebene Nachricht wurde nicht gerelayed");
+
+        // Genau ein Delivery (nur Alice's)
+        let deliveries = db
+            .list_platform_deliveries("telegram", Some("chat-2"), 10)
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+
+        for h in handles {
+            h.abort();
+        }
+    }
+}

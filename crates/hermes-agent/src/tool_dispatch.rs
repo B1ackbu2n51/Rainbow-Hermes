@@ -1,0 +1,2376 @@
+use crate::delegation::{
+    DELEGATION_RUNNING, DelegationJob, clear_session_delegation, queue_delegation_job,
+    track_session_delegation,
+};
+use crate::delegation_matrix::{
+    load_profile_delegation_overrides, parse_delegation_matrix, resolve_delegation_matrix_rule,
+};
+use crate::shell_session::{
+    IsolatedCommand, TerminalBackendConfig, build_isolated_terminal_command,
+    persist_session_shell_updates, resolve_effective_terminal_cwd, wrap_cmd_with_session_env,
+};
+use crate::skills_runtime::resolve_active_skills_with_paths;
+use crate::turn_runtime::{
+    AGENT_EVENT_HOOK, CLARIFY_PENDING, CLARIFY_TIMEOUT_SECS, PendingClarify, call_bridged_mcp_tool,
+    clarify_lock, clear_session_bg_job, emit_agent_event, emit_clarify_event, is_turn_cancelled,
+    request_abort, track_session_bg_job,
+};
+use crate::{AgentLoop, approval};
+use hermes_providers::InferenceProvider;
+use hermes_state::StateDb;
+use hermes_tools::ToolExecutor;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// WP-1.2: State-Root für Hilfs-JSON-Dateien (todos/projects/connectors). Die Env-Variablen
+/// `RUSTY_HERMES_STATE_ROOT` überschreibt den Standardort (Relocation-/Test-Hook); sonst wird die
+/// DB-Standort-Auswahl von [`hermes_state::StateDb::state_root_dir`] gespiegelt.
+pub(crate) fn wp12_state_root() -> std::path::PathBuf {
+    match std::env::var("RUSTY_HERMES_STATE_ROOT") {
+        Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v.trim()),
+        _ => hermes_state::StateDb::state_root_dir(),
+    }
+}
+
+/// WP-0.1: Guardrail-Default für Aufrufe ohne explizite Config (Tests/Legacy-Pfade) — bewusst
+/// permissiv (prevent_destructive=false), um das Legacy-Verhalten exakt zu erhalten.
+#[cfg(test)]
+pub(crate) fn default_guardrails() -> &'static hermes_tools::GuardrailConfig {
+    static G: std::sync::OnceLock<hermes_tools::GuardrailConfig> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        let mut c = hermes_tools::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+        c.prevent_destructive = false; // Legacy: destruktiv nur prompten, nicht hart blockieren
+        c
+    })
+}
+
+/// Führt ein Werkzeug lokal aus (Legacy-Signatur mit permissiven Guardrails).
+/// M-07: `allowed_tools` (Toolset-Toggles), `max_bytes` und `approval_mode` kommen jetzt aus den Einstellungen.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // Phase 2.6 hat yolo + approval_timeout_secs hinzugefügt — bewusst flach gehalten
+pub(crate) async fn execute_tool(
+    name: &str,
+    args_str: &str,
+    allowed_tools: &std::collections::HashSet<String>,
+    max_bytes: usize,
+    approval_mode: &str,
+    db: &Arc<StateDb>,
+    session_id: &str,
+    yolo: bool,
+    approval_timeout_secs: u64,
+) -> (String, String) {
+    execute_tool_guarded(
+        name,
+        args_str,
+        allowed_tools,
+        max_bytes,
+        approval_mode,
+        db,
+        session_id,
+        yolo,
+        approval_timeout_secs,
+        default_guardrails(),
+    )
+    .await
+}
+
+pub(crate) fn is_tool_error_output(out: &str) -> bool {
+    let s = out.trim();
+    if s.is_empty() {
+        return false;
+    }
+    for prefix in [
+        "Fehler:",
+        "Fehler ",
+        "Error:",
+        "Error ",
+        "Ungültige Tool-Argumente",
+        "Aktion blockiert",
+        "Aktion abgelehnt",
+        "Befehl blockiert",
+        "Pfad ist gesperrt",
+        "Git-Fehler",
+        "Extraktion fehlgeschlagen:",
+        "Unbekanntes Tool:",
+    ] {
+        if s.starts_with(prefix) {
+            return true;
+        }
+    }
+    if s.contains("ist in den Einstellungen deaktiviert (Toolset-Toggle)")
+        || s.contains("außerhalb des Projektordners blockiert")
+        || s.contains("außerhalb des Benutzerprofils blockiert")
+        || s.starts_with("Localhost-Zugriff blockiert")
+        || s.starts_with("LAN-Zugriff blockiert")
+        || s.starts_with("Domain nicht in der Whitelist")
+    {
+        return true;
+    }
+    if (s.starts_with('{') || s.starts_with('['))
+        && let Ok(v) = serde_json::from_str::<Value>(s)
+        && (v.get("success").and_then(|b| b.as_bool()) == Some(false)
+            || v.get("ok").and_then(|b| b.as_bool()) == Some(false))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_tool_failure(summary: &str, out: &str) -> bool {
+    if is_tool_error_output(out) {
+        return true;
+    }
+    if summary.starts_with("Befehl: ")
+        && let Some(idx) = summary.rfind("(Exit-Code: ")
+    {
+        let code_str = summary[idx + 12..].trim_end_matches(')').trim();
+        if let Ok(code) = code_str.parse::<i32>()
+            && code != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Führt ein Werkzeug lokal aus.
+/// M-07: `allowed_tools` (Toolset-Toggles), `max_bytes` und `approval_mode` kommen jetzt aus den Einstellungen.
+/// WP-0.1: `guardrails` trägt die config-gesteuerten Permissions/Security/Browser-Regeln.
+#[allow(clippy::too_many_arguments)] // Phase 2.6 hat yolo + approval_timeout_secs hinzugefügt — bewusst flach gehalten
+pub(crate) async fn execute_tool_guarded(
+    name: &str,
+    args_str: &str,
+    allowed_tools: &std::collections::HashSet<String>,
+    max_bytes: usize,
+    approval_mode: &str,
+    db: &Arc<StateDb>,
+    session_id: &str,
+    yolo: bool,
+    approval_timeout_secs: u64,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> (String, String) {
+    let live_configs = db.get_all_configs().unwrap_or_default();
+    let effective_guardrails = guardrails.merge_live(&live_configs);
+    let effective_timeout_secs = live_configs
+        .get("security.approval_timeout")
+        .or_else(|| live_configs.get("approvals.timeout"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(approval_timeout_secs);
+
+    let (raw_summary, raw_output) = execute_tool_guarded_inner(
+        name,
+        args_str,
+        allowed_tools,
+        max_bytes,
+        approval_mode,
+        db,
+        session_id,
+        yolo,
+        effective_timeout_secs,
+        &effective_guardrails,
+    )
+    .await;
+
+    (
+        effective_guardrails.redact_output(&raw_summary),
+        effective_guardrails.post_process(&raw_output),
+    )
+}
+
+fn build_approval_details(name: &str, args: &Value) -> Option<Value> {
+    let cap_chars = |s: &str, max: usize| -> String {
+        let mut out: String = s.chars().take(max).collect();
+        if s.chars().count() > max {
+            out.push_str("\n… [gekürzt]");
+        }
+        out
+    };
+    match name {
+        "patch" => {
+            let path = args["path"].as_str().unwrap_or("(unbekannt)");
+            let old_s = args["old_string"].as_str().unwrap_or("");
+            let new_s = args["new_string"].as_str().unwrap_or("");
+            let mut diff = format!("--- {}\n+++ {}\n", path, path);
+            for line in old_s.lines().take(30) {
+                diff.push_str("- ");
+                diff.push_str(line);
+                diff.push('\n');
+            }
+            for line in new_s.lines().take(30) {
+                diff.push_str("+ ");
+                diff.push_str(line);
+                diff.push('\n');
+            }
+            Some(json!({
+                "kind": "diff",
+                "path": path,
+                "diff": cap_chars(diff.trim_end(), 2400),
+            }))
+        }
+        "fs_write" => {
+            let path = args["path"].as_str().unwrap_or("(unbekannt)");
+            let content = args["content"].as_str().unwrap_or("");
+            let lines_cnt = content.lines().count();
+            let mut preview = format!("+++ {} ({} Zeilen, {} Bytes)\n", path, lines_cnt, content.len());
+            for line in content.lines().take(30) {
+                preview.push_str("+ ");
+                preview.push_str(line);
+                preview.push('\n');
+            }
+            Some(json!({
+                "kind": "write",
+                "path": path,
+                "diff": cap_chars(preview.trim_end(), 2400),
+            }))
+        }
+        "terminal_exec" => {
+            let cmd = args["cmd"]
+                .as_str()
+                .or_else(|| args["command"].as_str())
+                .unwrap_or("");
+            Some(json!({
+                "kind": "command",
+                "cmd": cap_chars(cmd, 800),
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn build_step_budget_hint(step: usize, max_steps: usize) -> Option<String> {
+    if max_steps >= 4 && step + 2 == max_steps {
+        Some(
+            "[SYSTEM-HINWEIS: Noch 2 Werkzeug-Schritte bis zum Schritt-Limit. Schließe offene Prüfungen ab und liefere danach eine vollständige, strukturierte Antwort.]"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+pub(crate) fn tool_batch_signature(tool_calls: &[(String, String, String)]) -> String {
+    let mut joined = String::new();
+    for (idx, (_, name, args)) in tool_calls.iter().enumerate() {
+        if idx > 0 {
+            joined.push('|');
+        }
+        joined.push_str(name.trim());
+        joined.push(':');
+        joined.push_str(args.trim());
+        if joined.chars().count() >= 500 {
+            break;
+        }
+    }
+    joined.chars().take(500).collect()
+}
+
+fn audit_guardrail_block(
+    db: &Arc<StateDb>,
+    session_id: &str,
+    tool_name: &str,
+    risk_level: &str,
+    detail: &str,
+) {
+    let _ = db.record_audit_event(
+        Some(session_id),
+        "guardrail",
+        "blocked",
+        Some(tool_name),
+        Some(risk_level),
+        detail,
+    );
+    hermes_state::runtime_log::append_log(
+        "WARN",
+        "guardrail",
+        &format!("[{tool_name}] {detail}"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_or_reuse_approval(
+    db: &Arc<StateDb>,
+    session_id: &str,
+    name: &str,
+    input_summary: &str,
+    args: &Value,
+    risk: approval::RiskLevel,
+    timeout_secs: u64,
+) -> std::result::Result<(), String> {
+    let pk = approval::pattern_key(name, input_summary);
+    if approval::is_pattern_approved(session_id, &pk)
+        || db.is_approved_pattern(session_id, &pk).unwrap_or(false)
+    {
+        approval::remember_pattern(session_id, pk);
+        let _ = db.record_audit_event(
+            Some(session_id),
+            "approval",
+            "approved_cached",
+            Some(name),
+            Some(risk.as_str()),
+            input_summary,
+        );
+        return Ok(());
+    }
+    let details = build_approval_details(name, args);
+    match approval::request_approval_with_details(
+        session_id,
+        name,
+        input_summary,
+        risk,
+        timeout_secs,
+        details,
+    )
+    .await
+    {
+        Some(approval::ApprovalDecision::Approve) => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "approval",
+                "approved",
+                Some(name),
+                Some(risk.as_str()),
+                input_summary,
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "approval",
+                &format!("Approved {} ({}) in Session {}", name, risk.as_str(), session_id),
+            );
+            Ok(())
+        }
+        Some(approval::ApprovalDecision::ApprovePattern) => {
+            approval::remember_pattern(session_id, pk.clone());
+            let _ = db.add_approved_pattern(session_id, &pk, name, input_summary);
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "approval",
+                "approved_pattern",
+                Some(name),
+                Some(risk.as_str()),
+                input_summary,
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "approval",
+                &format!("Approved pattern {} in Session {}", name, session_id),
+            );
+            Ok(())
+        }
+        Some(approval::ApprovalDecision::Deny) => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "approval",
+                "denied",
+                Some(name),
+                Some(risk.as_str()),
+                input_summary,
+            );
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "approval",
+                &format!("Denied {} in Session {}", name, session_id),
+            );
+            Err("Aktion abgelehnt: Der Nutzer hat die Freigabe verweigert oder die Wartezeit ist abgelaufen. Führe keine gleichwertige Aktion ohne erneute Bestätigung.".to_string())
+        }
+        None => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "approval",
+                "timeout",
+                Some(name),
+                Some(risk.as_str()),
+                input_summary,
+            );
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "approval",
+                &format!("Approval timeout for {} in Session {}", name, session_id),
+            );
+            Err("Aktion abgelehnt: Der Nutzer hat die Freigabe verweigert oder die Wartezeit ist abgelaufen. Führe keine gleichwertige Aktion ohne erneute Bestätigung.".to_string())
+        }
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool_guarded_inner(
+    name: &str,
+    args_str: &str,
+    allowed_tools: &std::collections::HashSet<String>,
+    max_bytes: usize,
+    approval_mode: &str,
+    db: &Arc<StateDb>,
+    session_id: &str,
+    yolo: bool,
+    approval_timeout_secs: u64,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> (String, String) {
+    // M-07: Deaktivierte Toolsets werden hart abgelehnt (auch wenn das Modell sie trotzdem aufruft)
+    if !allowed_tools.contains(name) {
+        let msg = format!(
+            "Tool '{}' ist in den Einstellungen deaktiviert (Toolset-Toggle).",
+            name
+        );
+        audit_guardrail_block(db, session_id, name, "gate", &msg);
+        return (name.to_string(), msg);
+    }
+
+    // M-03: Ungültige Tool-Argumente (kein gültiges JSON) werden abgelehnt statt rohen
+    // Modell-Texts als Shell-Befehl auszuführen. terminal_exec behält die bequeme
+    // Plain-Command-Variante (bewusst dokumentiertes Verhalten).
+    // WP-K1: Vor der Ablehnung wird noch ein gehärteter Repair-Versuch unternommen
+    // (hermes_tools::tool_call_parser::repair_json_args) — erst wenn auch dieser
+    // scheitert, gilt die Eingabe als ungültig.
+    let args: Value = match serde_json::from_str(args_str) {
+        Ok(v) => v,
+        Err(_) if name == "terminal_exec" => json!({ "cmd": args_str.trim() }),
+        Err(e) => match hermes_tools::tool_call_parser::repair_json_args(args_str) {
+            Some(repaired) => repaired,
+            None => {
+                let msg = if e.is_eof() {
+                    format!(
+                        "Ungültige Tool-Argumente (JSON-Fehler: {} — Tool-Aufruf wurde vorzeitig abgeschnitten). Bitte schreibe großen Datei-Inhalt kompakter oder erzeuge die Datei über execute_code.",
+                        e
+                    )
+                } else {
+                    format!("Ungültige Tool-Argumente (JSON-Fehler: {})", e)
+                };
+                return (name.to_string(), msg);
+            }
+        },
+    };
+
+    // WP-0.1: Input-Zusammenfassung einmalig berechnen (Guardrails + Approval brauchen sie beide)
+    let input_summary: String = match name {
+        "terminal_exec" => args["cmd"]
+            .as_str()
+            .or_else(|| args["command"].as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => serde_json::to_string(&args)
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect(),
+    };
+
+    // Live-Sync: Falls in der StateDb zur Laufzeit (z. B. per Klick auf den Statusbar-Button
+    // #sb-approval mitten in einem laufenden Turn) ein Freigabemodus oder Yolo-Mode gesetzt wurde,
+    // hat dieser sofort Vorrang vor dem beim Turn-Start gecachten Wert.
+    let live_db_mode = db
+        .get_config("security.approval_mode")
+        .ok()
+        .flatten()
+        .or_else(|| db.get_config("permissions.approval_mode").ok().flatten())
+        .or_else(|| db.get_config("approvals.mode").ok().flatten())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_live_ui_hook = live_db_mode.is_some() && clarify_lock(&AGENT_EVENT_HOOK).is_some();
+    let effective_approval_mode = live_db_mode.as_deref().unwrap_or(approval_mode);
+    let effective_yolo = db
+        .get_config("security.yolo_mode")
+        .ok()
+        .flatten()
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(yolo);
+
+    let approval_norm = effective_approval_mode.trim().to_ascii_lowercase();
+    let is_always_mode = approval_norm.contains("immer")
+        || matches!(approval_norm.as_str(), "always" | "manual" | "strict");
+    let is_trust_mode = approval_norm.contains("vertrauenswürdig")
+        || approval_norm.contains("vertrauenswuerdig")
+        || approval_norm.contains("trust")
+        || matches!(approval_norm.as_str(), "auto" | "off");
+    let is_smart_mode = !is_always_mode && !is_trust_mode;
+
+    // WP-0.1 Guardrails: destruktive Blockade + Pfad-/URL-Guards vor der Ausführung.
+    // Im Modus „Smart Approval" (!effective_yolo && is_smart_mode) mit aktiver Desktop-UI werden
+    // destruktive Befehle nicht vorab stumm abgeblockt, sondern interaktiv per
+    // `approval::request_approval` beim Nutzer angefragt.
+    if name == "terminal_exec" {
+        if !(is_smart_mode && !effective_yolo && has_live_ui_hook)
+            && let Some(reason) = guardrails.destructive_block_reason(&input_summary)
+        {
+            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+            return (name.to_string(), reason);
+        }
+        if let Some(reason) = guardrails.command_blocked_path_reason(&input_summary) {
+            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+            return (name.to_string(), reason);
+        }
+        if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if guardrails.path_blocked(dir) {
+                let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return (name.to_string(), msg);
+            }
+            if !AgentLoop::check_read_only(&input_summary)
+                && let Err(e) = guardrails.write_allowed(dir)
+            {
+                audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (name.to_string(), e);
+            }
+        }
+    } else if matches!(name, "fs_write" | "patch") {
+        let path = args["path"].as_str().unwrap_or("");
+        if !path.is_empty()
+            && let Err(e) = guardrails.write_allowed(path)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if matches!(name, "fs_read" | "fs_list" | "search_files" | "git_status") {
+        let path = args["path"].as_str().unwrap_or("");
+        if !path.is_empty() && guardrails.path_blocked(path) {
+            let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", path);
+            audit_guardrail_block(db, session_id, name, "safe", &msg);
+            return (name.to_string(), msg);
+        }
+    } else if name == "browser_exec" {
+        if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(e) = guardrails.check_url(url)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if name == "browser_cdp" {
+        if let Some(url) = args["params"]["url"]
+            .as_str()
+            .or_else(|| args["url"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Err(e) = guardrails.check_url(url)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if name == "vision_analyze" {
+        let img_ref = args["image_url"]
+            .as_str()
+            .or_else(|| args["image_path"].as_str())
+            .unwrap_or("")
+            .trim();
+        if img_ref.starts_with("http://") || img_ref.starts_with("https://") {
+            if let Err(e) = guardrails.check_url(img_ref) {
+                audit_guardrail_block(db, session_id, name, "safe", &e);
+                return (name.to_string(), e);
+            }
+        } else if !img_ref.is_empty() && guardrails.path_blocked(img_ref) {
+            let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", img_ref);
+            audit_guardrail_block(db, session_id, name, "safe", &msg);
+            return (name.to_string(), msg);
+        }
+    }
+
+    // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
+    // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per
+    // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
+    let approval_always = !effective_yolo && is_always_mode;
+    if approval_always {
+        let mutating = match name {
+            // Phase 1: patch ist wie fs_write eine mutierende Dateiaktion
+            "fs_write"
+            | "patch"
+            | "execute_code"
+            | "computer_use"
+            | "send_message"
+            | "react_to_message"
+            | "browser_vault"
+            | "discord_admin" => true,
+            "terminal_exec" => !AgentLoop::check_read_only(&input_summary),
+            _ => false,
+        };
+        if mutating {
+            if has_live_ui_hook {
+                let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+                if let Err(msg) = request_or_reuse_approval(
+                    db,
+                    session_id,
+                    name,
+                    &input_summary,
+                    &args,
+                    risk,
+                    approval_timeout_secs,
+                )
+                .await
+                {
+                    return (name.to_string(), msg);
+                }
+            } else {
+                let msg = "Aktion blockiert: Freigabemodus 'immer' aktiv. Führe die Aktion manuell aus oder wechsle den Modus in Einstellungen > Sicherheit.".to_string();
+                audit_guardrail_block(db, session_id, name, "manual", &msg);
+                return (name.to_string(), msg);
+            }
+        }
+        // WP-0.1: auto_approve_readonly=false → auch Read-only-Aktionen brauchen im Modus 'immer' eine Freigabe
+        if !mutating
+            && !guardrails.auto_approve_readonly
+            && let Err(msg) = request_or_reuse_approval(
+                db,
+                session_id,
+                name,
+                &input_summary,
+                &args,
+                approval::RiskLevel::Safe,
+                approval_timeout_secs,
+            )
+            .await
+        {
+            return (name.to_string(), msg);
+        }
+    }
+
+    // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
+    if !effective_yolo {
+        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        // WP-0.1: Allowlist-Befehle umgehen selbst Dangerous-Freigaben (permissions.command_allowlist)
+        let allowlisted = name == "terminal_exec" && guardrails.is_allowlisted(&input_summary);
+        let needs_prompt = if is_always_mode || is_trust_mode {
+            false
+        } else {
+            risk == approval::RiskLevel::Dangerous && !allowlisted
+        };
+        if needs_prompt
+            && let Err(msg) = request_or_reuse_approval(
+                db,
+                session_id,
+                name,
+                &input_summary,
+                &args,
+                risk,
+                approval_timeout_secs,
+            )
+            .await
+        {
+            return (name.to_string(), msg);
+        }
+    }
+
+    match name {
+        "terminal_exec" => {
+            let raw_cmd = args["cmd"]
+                .as_str()
+                .or_else(|| args["command"].as_str())
+                .unwrap_or(args_str);
+            let persistent_shell = db
+                .get_config("terminal.persistent_shell")
+                .ok()
+                .flatten()
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            let env_passthrough = db
+                .get_config("terminal.env_passthrough")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "PATH,LOCALAPPDATA,TEMP".to_string());
+            let terminal_backend = db
+                .get_config("terminal.backend")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "local".to_string());
+            let resolved_cwd = if persistent_shell {
+                resolve_effective_terminal_cwd(args["dir"].as_str(), db, session_id)
+            } else {
+                args["dir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        db.get_config("terminal.cwd")
+                            .ok()
+                            .flatten()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+            };
+            let dir = resolved_cwd.as_deref();
+            let base_cmd = if !env_passthrough.trim().eq_ignore_ascii_case("none")
+                && !env_passthrough.trim().eq_ignore_ascii_case("false")
+                && persistent_shell
+            {
+                wrap_cmd_with_session_env(session_id, raw_cmd)
+            } else {
+                raw_cmd.to_string()
+            };
+            let backend_cfg = TerminalBackendConfig {
+                backend: terminal_backend.clone(),
+                docker_container: db.get_config("terminal.docker_container").ok().flatten(),
+                docker_workdir: db.get_config("terminal.docker_workdir").ok().flatten(),
+                docker_shell: db.get_config("terminal.docker_shell").ok().flatten(),
+                ssh_host: db.get_config("terminal.ssh_host").ok().flatten(),
+                ssh_port: db
+                    .get_config("terminal.ssh_port")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.trim().parse::<u16>().ok()),
+                ssh_identity_file: db.get_config("terminal.ssh_identity_file").ok().flatten(),
+            };
+            match build_isolated_terminal_command(raw_cmd, &base_cmd, &backend_cfg) {
+                Err(err_msg) => {
+                    let _ = db.record_audit_event(
+                        Some(session_id),
+                        "terminal",
+                        "backend_rejected",
+                        Some("terminal_exec"),
+                        Some("mutating"),
+                        &err_msg,
+                    );
+                    hermes_state::runtime_log::append_log("WARN", "terminal", &err_msg);
+                    (
+                        format!("Befehl blockiert ({}): {}", terminal_backend.trim(), raw_cmd),
+                        format!("Fehler: {}", err_msg),
+                    )
+                }
+                Ok(IsolatedCommand::Local(cmd_to_run)) => {
+                    if args["background"].as_bool() == Some(true) {
+                        match hermes_tools::PROCESS_REGISTRY.spawn(&cmd_to_run, dir) {
+                            Ok(info) => {
+                                track_session_bg_job(session_id, &info.id);
+                                (
+                                    format!("Hintergrund-Job gestartet: {}", info.id),
+                                    format!(
+                                        "Job {} gestartet für: {}\nVerwende process_manage mit action=poll/wait/kill/log und id={} für Status und Ausgabe.",
+                                        info.id, raw_cmd, info.id
+                                    ),
+                                )
+                            }
+                            Err(e) => (format!("Befehl: {}", raw_cmd), format!("Fehler: {}", e)),
+                        }
+                    } else {
+                        match ToolExecutor::execute_command(&cmd_to_run, dir).await {
+                            Ok(out) => {
+                                if out.exit_code == 0 && persistent_shell {
+                                    persist_session_shell_updates(session_id, db, raw_cmd, dir);
+                                }
+                                let clipped = ToolExecutor::clip_tool_output(&out.output, max_bytes);
+                                (
+                                    format!("Befehl: {} (Exit-Code: {})", raw_cmd, out.exit_code),
+                                    clipped,
+                                )
+                            }
+                            Err(e) => (format!("Befehl: {}", raw_cmd), format!("Fehler: {}", e)),
+                        }
+                    }
+                }
+                Ok(IsolatedCommand::Direct { program, argv }) => {
+                    if args["background"].as_bool() == Some(true) {
+                        (
+                            format!("Befehl blockiert ({}): {}", program, raw_cmd),
+                            "Fehler: Hintergrund-Jobs werden aktuell nur im lokalen Terminal-Backend unterstützt (kein stiller lokaler Fallback).".to_string(),
+                        )
+                    } else {
+                        let audit_detail = format!("{} {}", program, raw_cmd);
+                        let _ = db.record_audit_event(
+                            Some(session_id),
+                            "terminal",
+                            "isolated_exec",
+                            Some("terminal_exec"),
+                            Some("mutating"),
+                            &audit_detail,
+                        );
+                        hermes_state::runtime_log::append_log(
+                            "INFO",
+                            "terminal",
+                            &format!("Isolated exec ({}): {}", program, raw_cmd),
+                        );
+                        let mut cmd = tokio::process::Command::new(&program);
+                        cmd.args(&argv)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped());
+                        #[cfg(windows)]
+                        cmd.creation_flags(0x0800_0000);
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(120),
+                            cmd.output(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(out)) => {
+                                let stdout = String::from_utf8_lossy(&out.stdout);
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                let combined = match (stdout.is_empty(), stderr.is_empty()) {
+                                    (false, false) => format!("{}\n{}", stdout, stderr),
+                                    (false, true) => stdout.into_owned(),
+                                    (true, false) => stderr.into_owned(),
+                                    (true, true) => String::new(),
+                                };
+                                let code = out.status.code().unwrap_or(-1);
+                                let clipped = ToolExecutor::clip_tool_output(&combined, max_bytes);
+                                (
+                                    format!(
+                                        "Befehl [{}]: {} (Exit-Code: {})",
+                                        program, raw_cmd, code
+                                    ),
+                                    clipped,
+                                )
+                            }
+                            Ok(Err(e)) => (
+                                format!("Befehl [{}]: {}", program, raw_cmd),
+                                format!("Fehler bei isolierter Ausführung ({}): {}", program, e),
+                            ),
+                            Err(_) => (
+                                format!("Befehl [{}]: {}", program, raw_cmd),
+                                format!("Fehler: Zeitüberschreitung nach 120s bei '{}' Backend.", program),
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 1: Prozess-Registry-Steuerung für Hintergrund-Jobs
+        "process_manage" => {
+            let action = args["action"].as_str().unwrap_or("list");
+            let id = args["id"].as_str();
+            if action == "list" {
+                let jobs = hermes_tools::PROCESS_REGISTRY.list();
+                if jobs.is_empty() {
+                    (
+                        "process_manage".to_string(),
+                        "Keine Hintergrund-Jobs.".to_string(),
+                    )
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let mut out = String::new();
+                    for j in &jobs {
+                        out.push_str(&format!(
+                            "{} | {} | {} ({}s alt)\n",
+                            j.id,
+                            j.status.label(),
+                            j.cmd.chars().take(120).collect::<String>(),
+                            (now - j.started_at) as u64
+                        ));
+                    }
+                    (
+                        "process_manage".to_string(),
+                        ToolExecutor::clip_tool_output(&out, max_bytes),
+                    )
+                }
+            } else {
+                let Some(id) = id else {
+                    return (
+                        "process_manage".to_string(),
+                        format!("Fehler: action={} benötigt 'id'", action),
+                    );
+                };
+                match action {
+                    "poll" => match hermes_tools::PROCESS_REGISTRY.poll(id) {
+                        Some((info, new_output)) => (
+                            format!("Job {} ({})", info.id, info.status.label()),
+                            if new_output.trim().is_empty() {
+                                "(keine neue Ausgabe)".to_string()
+                            } else {
+                                ToolExecutor::clip_tool_output(&new_output, max_bytes)
+                            },
+                        ),
+                        None => (
+                            "process_manage".to_string(),
+                            format!("Job '{}' nicht gefunden", id),
+                        ),
+                    },
+                    "wait" => {
+                        let timeout = args["timeout_secs"]
+                            .as_u64()
+                            .map(|n| n.min(300))
+                            .filter(|n| *n > 0)
+                            .unwrap_or(60);
+                        match hermes_tools::PROCESS_REGISTRY.wait(id, timeout).await {
+                            Some((info, timed_out)) => {
+                                let suffix = if timed_out {
+                                    format!(" (Timeout nach {}s — Job läuft weiter)", timeout)
+                                } else {
+                                    clear_session_bg_job(session_id, id);
+                                    String::new()
+                                };
+                                // Neue Ausgabe seit letztem poll mitsenden
+                                let (_, new_output) = hermes_tools::PROCESS_REGISTRY
+                                    .poll(id)
+                                    .unwrap_or_else(|| (info.clone(), String::new()));
+                                (
+                                    format!("Job {} ({}){}", info.id, info.status.label(), suffix),
+                                    if new_output.trim().is_empty() {
+                                        "(keine neue Ausgabe)".to_string()
+                                    } else {
+                                        ToolExecutor::clip_tool_output(&new_output, max_bytes)
+                                    },
+                                )
+                            }
+                            None => (
+                                "process_manage".to_string(),
+                                format!("Job '{}' nicht gefunden", id),
+                            ),
+                        }
+                    }
+                    "kill" => match hermes_tools::PROCESS_REGISTRY.kill(id).await {
+                        true => {
+                            clear_session_bg_job(session_id, id);
+                            (
+                                "process_manage".to_string(),
+                                format!("Job {} beendet (killed)", id),
+                            )
+                        }
+                        false => (
+                            "process_manage".to_string(),
+                            format!("Job '{}' nicht gefunden oder bereits fertig", id),
+                        ),
+                    },
+                    "log" => match hermes_tools::PROCESS_REGISTRY.log(id) {
+                        Some(text) => {
+                            clear_session_bg_job(session_id, id);
+                            (
+                            format!("Log Job {}", id),
+                            if text.trim().is_empty() {
+                                "(leer)".to_string()
+                            } else {
+                                ToolExecutor::clip_tool_output(&text, max_bytes)
+                            },
+                        )
+                        }
+                        None => (
+                            "process_manage".to_string(),
+                            format!("Job '{}' nicht gefunden", id),
+                        ),
+                    },
+                    other => (
+                        "process_manage".to_string(),
+                        format!(
+                            "Unbekannte action: {} (erlaubt: list/poll/wait/kill/log)",
+                            other
+                        ),
+                    ),
+                }
+            }
+        }
+        "fs_list" => {
+            let path = args["path"].as_str().unwrap_or(".");
+            match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    let mut files = Vec::new();
+                    let mut dirs = Vec::new();
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                            dirs.push(fname);
+                        } else {
+                            files.push(fname);
+                        }
+                    }
+                    let out = format!(
+                        "Pfad: {}\nDateien ({}): {}\nUnterordner ({}): {}",
+                        path,
+                        files.len(),
+                        files
+                            .iter()
+                            .take(40)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        dirs.len(),
+                        dirs.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    (format!("fs_list: {}", path), out)
+                }
+                Err(e) => (
+                    format!("fs_list: {}", path),
+                    format!("Fehler beim Lesen des Verzeichnisses: {}", e),
+                ),
+            }
+        }
+        "fs_read" => {
+            let path = args["path"].as_str().unwrap_or("");
+            let file_read_max_chars: usize = db
+                .get_config("file_read_max_chars")
+                .ok()
+                .flatten()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n >= 1000)
+                .unwrap_or(128_000);
+            let effective_max_bytes = max_bytes.max(16_000).min(file_read_max_chars.saturating_mul(4).max(16_000));
+            // Phase 1: Dokument-Extraktion (ipynb/docx/xlsx/sqlite) — wie Original read_file
+            if hermes_tools::doc_extract::is_extractable_document(path) {
+                return match hermes_tools::doc_extract::extract_document_text(path) {
+                    Ok(text) => (
+                        format!("fs_read: {} (document)", path),
+                        ToolExecutor::clip_tool_output(&text, effective_max_bytes),
+                    ),
+                    Err(e) => (
+                        format!("fs_read: {}", path),
+                        format!("Extraktion fehlgeschlagen: {}", e),
+                    ),
+                };
+            }
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    if std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|f| f.eq_ignore_ascii_case("SKILL.md"))
+                        && let Some(skill_name) = std::path::Path::new(path)
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                    {
+                        emit_agent_event(json!({
+                            "type": "skill_loaded",
+                            "session_id": session_id,
+                            "name": skill_name,
+                            "path": path,
+                            "source": "fs_read",
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }));
+                    }
+                    // Phase 1: optionale Pagination (offset/limit) — Default-Verhalten bleibt unverändert
+                    if args.get("offset").is_some() || args.get("limit").is_some() {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let total = lines.len();
+                        let offset = args["offset"]
+                            .as_u64()
+                            .map(|n| n as usize)
+                            .filter(|n| *n >= 1)
+                            .unwrap_or(1);
+                        let limit = args["limit"]
+                            .as_u64()
+                            .map(|n| (n as usize).min(2000))
+                            .filter(|n| *n > 0)
+                            .unwrap_or(2000);
+                        if offset > total {
+                            (
+                                format!("fs_read: {}", path),
+                                format!(
+                                    "Offset {} liegt jenseits des Dateiendes (insgesamt {} Zeilen).",
+                                    offset, total
+                                ),
+                            )
+                        } else {
+                            let end = (offset - 1 + limit).min(total);
+                            let mut out = String::new();
+                            for (i, line) in lines[offset - 1..end].iter().enumerate() {
+                                out.push_str(&format!("{}|{}\n", offset + i, line));
+                            }
+                            if end < total {
+                                out.push_str(&format!(
+                                    "… {} weitere Zeilen — setze offset={} zum Fortsetzen.",
+                                    total - end,
+                                    end + 1
+                                ));
+                            } else {
+                                out.push_str(&format!("[insgesamt {} Zeilen]", total));
+                            }
+                            let char_bounded = if out.chars().count() > file_read_max_chars {
+                                let head: String = out.chars().take(file_read_max_chars).collect();
+                                format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
+                            } else {
+                                out
+                            };
+                            (
+                                format!("fs_read: {} (Zeilen {}-{})", path, offset, end),
+                                ToolExecutor::clip_tool_output(&char_bounded, effective_max_bytes),
+                            )
+                        }
+                    } else {
+                        // M-07 + file_read_max_chars: konfiguriertes Zeichen-/Byte-Limit
+                        let char_bounded = if content.chars().count() > file_read_max_chars {
+                            let head: String = content.chars().take(file_read_max_chars).collect();
+                            format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
+                        } else {
+                            content
+                        };
+                        let clipped =
+                            ToolExecutor::clip_tool_output(&char_bounded, effective_max_bytes);
+                        (format!("fs_read: {}", path), clipped)
+                    }
+                }
+                Err(e) => (
+                    format!("fs_read: {}", path),
+                    format!("Fehler beim Lesen: {}", e),
+                ),
+            }
+        }
+        "fs_write" => {
+            let path = args["path"].as_str().unwrap_or("");
+            // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
+            let content =
+                ToolExecutor::recover_escaped_newlines(args["content"].as_str().unwrap_or(""));
+            match std::fs::write(path, &content) {
+                Ok(_) => (
+                    format!("fs_write: {}", path),
+                    format!(
+                        "Datei '{}' erfolgreich geschrieben ({} Bytes)",
+                        path,
+                        content.len()
+                    ),
+                ),
+                Err(e) => (
+                    format!("fs_write: {}", path),
+                    format!("Fehler beim Schreiben: {}", e),
+                ),
+            }
+        }
+        "git_status" => {
+            let path = args["path"].as_str().unwrap_or(".");
+            // H-04: Pfad-Sanitizing verhindert Shell-Injection über das Tool-Argument
+            let path_ok = !path.is_empty()
+                && path.len() <= 512
+                && path.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '/' | '\\' | ':' | '-' | '_' | ' ')
+                });
+            if !path_ok {
+                return (format!("git_status: {}", path), "Ungültiger Pfad für git_status (erlaubte Zeichen: alphanumerisch, . / \\ : - _ Leerzeichen)".to_string());
+            }
+            match ToolExecutor::execute_command(
+                &format!("git -C \"{}\" status --short", path),
+                None,
+            )
+            .await
+            {
+                Ok(out) => {
+                    let text = if out.output.trim().is_empty() && out.exit_code == 0 {
+                        "Working tree clean (keine ungespeicherten Änderungen).".to_string()
+                    } else if out.exit_code != 0 {
+                        format!("Git-Fehler (Exit-Code {}): {}", out.exit_code, out.output)
+                    } else {
+                        out.output
+                    };
+                    (format!("git_status: {}", path), text)
+                }
+                Err(e) => (
+                    format!("git_status: {}", path),
+                    format!("Git-Fehler: {}", e),
+                ),
+            }
+        }
+
+        // ── Phase 1: neue Kern-Tools ────────────────────────────────────────
+        "todo_list" => {
+            // WP-1.2: Upstream todo_tool semantics — a `todos` list is written (replace, or merge by
+            // id) and persisted per-session under the state root; no/empty `todos` reads the current
+            // list. Every call returns the full list + summary JSON.
+            let mut file = hermes_tools::TodoFileStore::open(&wp12_state_root(), session_id);
+            let output = hermes_tools::run_todo_list_file(&args, &mut file);
+            (
+                "todo_list".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "search_files" => {
+            let pattern = args["pattern"].as_str().unwrap_or("");
+            if pattern.is_empty() {
+                return (
+                    "search_files".to_string(),
+                    "Fehler: 'pattern' fehlt".to_string(),
+                );
+            }
+            let target = match args["target"].as_str() {
+                Some("files") => "files",
+                _ => "content",
+            };
+            let opts = hermes_tools::SearchOptions {
+                pattern: pattern.to_string(),
+                target,
+                path: args["path"].as_str().unwrap_or(".").to_string(),
+                file_glob: args["file_glob"].as_str().map(String::from),
+                limit: args["limit"]
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(50),
+            };
+            let output = match hermes_tools::search_files(&opts) {
+                Ok(s) => s,
+                Err(e) => format!("Fehler: {}", e),
+            };
+            (
+                "search_files".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "patch" => {
+            let path = args["path"].as_str().unwrap_or("");
+            let old_s = args["old_string"].as_str().unwrap_or("");
+            let new_s = args["new_string"].as_str().unwrap_or("");
+            let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+            if path.is_empty() || old_s.trim().is_empty() {
+                return (
+                    "patch".to_string(),
+                    "Fehler: 'path' und 'old_string' sind erforderlich".to_string(),
+                );
+            }
+            let output = match hermes_tools::patch_file(path, old_s, new_s, replace_all) {
+                Ok(s) => s,
+                Err(e) => format!("Fehler: {}", e),
+            };
+            (
+                format!("patch: {}", path),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "web_search" => {
+            let query = args["query"].as_str().unwrap_or("");
+            if query.trim().is_empty() {
+                return (
+                    "web_search".to_string(),
+                    "Fehler: 'query' fehlt".to_string(),
+                );
+            }
+            let limit = args["limit"]
+                .as_u64()
+                .map(|n| n as usize)
+                .filter(|n| *n > 0 && *n <= 20)
+                .unwrap_or(5);
+            match hermes_tools::web_search(query, limit).await {
+                Ok(results) => {
+                    let mut out = String::new();
+                    for (i, r) in results.iter().enumerate() {
+                        out.push_str(&format!(
+                            "{}. {}\n   {}\n   {}\n",
+                            i + 1,
+                            r.title,
+                            r.url,
+                            r.snippet
+                        ));
+                    }
+                    (
+                        "web_search".to_string(),
+                        ToolExecutor::clip_tool_output(&out, max_bytes),
+                    )
+                }
+                Err(e) => ("web_search".to_string(), format!("Fehler: {}", e)),
+            }
+        }
+
+        "web_extract" => {
+            let url = args["url"].as_str().unwrap_or("");
+            if !url.starts_with("http") {
+                return (
+                    "web_extract".to_string(),
+                    "Fehler: 'url' muss mit http(s):// beginnen".to_string(),
+                );
+            }
+            // WP-0.1: URL-Guard (private/LAN/Localhost + Domain-Whitelist)
+            if let Err(e) = guardrails.check_url(url) {
+                return ("web_extract".to_string(), e);
+            }
+            let char_limit = args["char_limit"]
+                .as_u64()
+                .map(|n| n as usize)
+                .filter(|n| *n > 0 && *n <= 100_000)
+                .unwrap_or(15_000);
+            match hermes_tools::web_extract(url, char_limit).await {
+                Ok(text) => (
+                    format!("web_extract: {}", url),
+                    ToolExecutor::clip_tool_output(&text, max_bytes),
+                ),
+                Err(e) => (format!("web_extract: {}", url), format!("Fehler: {}", e)),
+            }
+        }
+
+        "execute_code" => {
+            let code = args["code"].as_str().unwrap_or("");
+            if code.trim().is_empty() {
+                return (
+                    "execute_code".to_string(),
+                    "Fehler: 'code' fehlt".to_string(),
+                );
+            }
+            let exec_mode = db
+                .get_config("code_execution.mode")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "project".to_string())
+                .to_ascii_lowercase();
+            let prepared_code = if exec_mode == "strict" {
+                format!("import os, tempfile\nos.chdir(tempfile.gettempdir())\n{}", code)
+            } else {
+                code.to_string()
+            };
+            let reset = args["reset"].as_bool().unwrap_or(false) || exec_mode == "strict";
+            match hermes_tools::execute_code(&prepared_code, reset).await {
+                Ok((stdout, stderr, error)) => {
+                    let mut out = String::new();
+                    if !stdout.trim().is_empty() {
+                        out.push_str(&stdout);
+                    }
+                    if !stderr.trim().is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str("[stderr]\n");
+                        out.push_str(&stderr);
+                    }
+                    if let Some(e) = &error {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str("[Fehler]\n");
+                        out.push_str(e);
+                    }
+                    if out.trim().is_empty() {
+                        out = "(keine Ausgabe)".to_string();
+                    }
+                    (
+                        "execute_code".to_string(),
+                        ToolExecutor::clip_tool_output(&out, max_bytes),
+                    )
+                }
+                Err(e) => ("execute_code".to_string(), format!("Fehler: {}", e)),
+            }
+        }
+
+        "session_search" => {
+            // WP-1.2: Upstream session_search_tool semantics — FTS5 discovery / read / scroll / browse
+            // as JSON results; the current session is passed for lineage guards.
+            let output = hermes_tools::run_session_search(db, &args, Some(session_id));
+            (
+                "session_search".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "memory" => {
+            let configs = db.get_all_configs().unwrap_or_default();
+            let enabled = configs
+                .get("memory.memory_enabled")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            if !enabled {
+                return (
+                    "memory".to_string(),
+                    r#"{"ok":false,"error":"Persistent Memory ist in den Einstellungen deaktiviert (memory.memory_enabled=false)."}"#.to_string(),
+                );
+            }
+            let char_limit = configs
+                .get("memory.memory_char_limit")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n >= 256)
+                .unwrap_or(hermes_tools::DEFAULT_MEMORY_CHAR_LIMIT);
+            let output = hermes_tools::run_memory_tool(
+                &args,
+                |filename| {
+                    db.profile_file(filename)
+                        .unwrap_or_else(|| hermes_tools::resolve_global_memory_path(filename))
+                },
+                char_limit,
+            );
+            (
+                "memory".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "skills_list" => {
+            let configs = db.get_all_configs().unwrap_or_default();
+            let query = args["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let active = resolve_active_skills_with_paths(&configs);
+            let items: Vec<Value> = active
+                .into_iter()
+                .filter(|(sname, desc, _)| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    sname.to_ascii_lowercase().contains(&query)
+                        || desc
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                })
+                .map(|(sname, desc, path_opt)| {
+                    json!({
+                        "name": sname,
+                        "description": desc,
+                        "path": path_opt.map(|p| p.display().to_string()),
+                    })
+                })
+                .collect();
+            let out = json!({
+                "ok": true,
+                "count": items.len(),
+                "skills": items,
+            })
+            .to_string();
+            (
+                "skills_list".to_string(),
+                ToolExecutor::clip_tool_output(&out, max_bytes),
+            )
+        }
+
+        "skill_view" => {
+            let raw_name = args["name"]
+                .as_str()
+                .or_else(|| args["skill"].as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_name.is_empty() {
+                return (
+                    "skill_view".to_string(),
+                    r#"{"ok":false,"error":"Parameter 'name' fehlt."}"#.to_string(),
+                );
+            }
+            let configs = db.get_all_configs().unwrap_or_default();
+            let active = resolve_active_skills_with_paths(&configs);
+            let norm = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], "");
+            let target_norm = norm(raw_name);
+            let found = active
+                .iter()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(raw_name))
+                .or_else(|| {
+                    let mut matches = active.iter().filter(|(n, _, _)| norm(n) == target_norm);
+                    let first = matches.next()?;
+                    if matches.next().is_none() {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let q = raw_name.to_ascii_lowercase();
+                    let mut matches = active
+                        .iter()
+                        .filter(|(n, _, _)| n.to_ascii_lowercase().contains(&q));
+                    let first = matches.next()?;
+                    if matches.next().is_none() {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                });
+            match found {
+                Some((skill_name, _, Some(md_path))) => match std::fs::read_to_string(md_path) {
+                    Ok(content) => {
+                        let path_str = md_path.display().to_string();
+                        emit_agent_event(json!({
+                            "type": "skill_loaded",
+                            "session_id": session_id,
+                            "name": skill_name,
+                            "path": path_str,
+                            "source": "skill_view",
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }));
+                        (
+                            format!("skill_view: {}", skill_name),
+                            ToolExecutor::clip_tool_output(&content, max_bytes),
+                        )
+                    }
+                    Err(e) => (
+                        format!("skill_view: {}", skill_name),
+                        json!({
+                            "ok": false,
+                            "error": format!("SKILL.md konnte nicht gelesen werden: {}", e)
+                        })
+                        .to_string(),
+                    ),
+                },
+                Some((skill_name, desc, None)) => (
+                    format!("skill_view: {}", skill_name),
+                    json!({
+                        "ok": true,
+                        "name": skill_name,
+                        "description": desc,
+                        "note": "Skill ist über Config aktiviert, hat aber keine lokale SKILL.md."
+                    })
+                    .to_string(),
+                ),
+                None => (
+                    "skill_view".to_string(),
+                    json!({
+                        "ok": false,
+                        "error": format!("Skill '{}' nicht gefunden oder deaktiviert.", raw_name)
+                    })
+                    .to_string(),
+                ),
+            }
+        }
+
+        // WP-1.2: Desktop Projects — named workspaces persisted at <state_root>/projects.json.
+        "desktop_project" => {
+            let mut store =
+                hermes_tools::ProjectStore::open(&wp12_state_root().join("projects.json"));
+            let output = hermes_tools::run_desktop_project(&args, &mut store);
+            (
+                "desktop_project".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // WP-1.2: Connector management — local registry at <state_root>/connectors.json (hosted gateway
+        // actions are documented WP-2.x stubs).
+        "manage_connections" => {
+            let mut reg =
+                hermes_tools::ConnectorRegistry::open(&wp12_state_root().join("connectors.json"));
+            let output = hermes_tools::run_manage_connections(&args, &mut reg);
+            (
+                "manage_connections".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // ── WP-1.3a: Tools Batch B → hermes-tools modules (upstream canonical names) ──────────
+        "vision_analyze" => {
+            let mut output = hermes_tools::run_vision_analyze(&args, Some(session_id)).await;
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&output)
+                && parsed.get("success").and_then(|v| v.as_bool()) == Some(true)
+                && let Some(payload_msgs) =
+                    parsed.get("payload").and_then(|v| v.as_array()).cloned()
+                && !payload_msgs.is_empty()
+            {
+                let configs = db.get_all_configs().unwrap_or_default();
+                let should_call_provider = !cfg!(test)
+                    || configs.contains_key("custom.endpoint.url")
+                    || configs.contains_key("LMSTUDIO_BASE_URL")
+                    || configs.contains_key("OPENAI_API_KEY");
+                if should_call_provider {
+                    let (_prov_name, base_url, api_key) =
+                        AgentLoop::resolve_primary_endpoint(&configs);
+                    let vision_model = configs
+                        .get("vision.model")
+                        .or_else(|| configs.get("auxiliary.vision.model"))
+                        .or_else(|| configs.get("model"))
+                        .filter(|m| !m.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    let timeout_secs = AgentLoop::resolve_timeout_secs(
+                        &configs,
+                        &["vision.timeout", "agent.timeout"],
+                        120,
+                    );
+                    let provider =
+                        InferenceProvider::new_with_timeout(base_url, api_key, timeout_secs);
+                    if let Ok(resp) = provider
+                        .chat_completion_typed(&vision_model, &payload_msgs, None, Some(0.2), Some(1024))
+                        .await
+                    {
+                        let text = resp["choices"][0]["message"]["content"]
+                            .as_str()
+                            .or_else(|| resp["content"][0]["text"].as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !text.is_empty() {
+                            parsed["analysis"] = json!(text);
+                            parsed["model"] = json!(vision_model);
+                            parsed["note"] = json!(
+                                "Bild erfolgreich durch das multimodale Vision-Modell analysiert."
+                            );
+                            if let Some(obj) = parsed.as_object_mut() {
+                                obj.remove("payload");
+                            }
+                            output = serde_json::to_string(&parsed).unwrap_or(output);
+                        }
+                    }
+                }
+                if output.len() > max_bytes
+                    && let Some(obj) = parsed.as_object_mut()
+                    && obj.remove("payload").is_some()
+                {
+                    output = serde_json::to_string(&parsed).unwrap_or(output);
+                }
+            }
+            (
+                "vision_analyze".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "image_generate" => {
+            // Active provider seam (NotAvailable default until a later WP injects one).
+            let output = hermes_tools::image_generation::run_image_generate(&args, None);
+            (
+                "image_generate".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "video_generate" => {
+            let output = hermes_tools::video_generation::run_video_generate(&args, None);
+            (
+                "video_generate".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "xai_video_edit" => {
+            let output = hermes_tools::video_generation::run_xai_video_edit(&args, None);
+            (
+                "xai_video_edit".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "xai_video_extend" => {
+            let output = hermes_tools::video_generation::run_xai_video_extend(&args, None);
+            (
+                "xai_video_extend".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "text_to_speech" => {
+            // TTS config seam: empty for now (command providers resolve from it once a later WP
+            // wires the DB config); provider falls back to the active seam.
+            let tts_config = json!({});
+            let output = hermes_tools::tts::run_text_to_speech(&args, None, &tts_config);
+            (
+                "text_to_speech".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "x_search" => {
+            let output = hermes_tools::run_x_search(&args).await;
+            (
+                "x_search".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "computer_use" => {
+            let output = hermes_tools::run_computer_use(&args).await;
+            (
+                "computer_use".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "discord" | "discord_admin" => {
+            let actions = hermes_tools::actions_for_tool(name);
+            let output = hermes_tools::run_discord_action(name, &actions, &args).await;
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "feishu_doc_read" => {
+            let output = hermes_tools::run_feishu_doc_read(&args);
+            (
+                "feishu_doc_read".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "feishu_drive_list_comments" => {
+            let output = hermes_tools::run_feishu_drive_list_comments(&args);
+            (
+                "feishu_drive_list_comments".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "feishu_drive_list_comment_replies" => {
+            let output = hermes_tools::run_feishu_drive_list_comment_replies(&args);
+            (
+                "feishu_drive_list_comment_replies".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "feishu_drive_reply_comment" => {
+            let output = hermes_tools::run_feishu_drive_reply_comment(&args);
+            (
+                "feishu_drive_reply_comment".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "feishu_drive_add_comment" => {
+            let output = hermes_tools::run_feishu_drive_add_comment(&args);
+            (
+                "feishu_drive_add_comment".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "yb_query_group_info" => {
+            let output = hermes_tools::run_yb_query_group_info(&args);
+            (
+                "yb_query_group_info".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "yb_query_group_members" => {
+            let output = hermes_tools::run_yb_query_group_members(&args);
+            (
+                "yb_query_group_members".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "yb_send_dm" => {
+            let output = hermes_tools::run_yb_send_dm(&args);
+            (
+                "yb_send_dm".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "yb_search_sticker" => {
+            let output = hermes_tools::run_yb_search_sticker(&args);
+            (
+                "yb_search_sticker".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "yb_send_sticker" => {
+            let output = hermes_tools::run_yb_send_sticker(&args);
+            (
+                "yb_send_sticker".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // WP-1.3a: Desktop GUI affordances — no emitter/bridge installed → upstream
+        // "only available in the Hermes desktop app" errors (never a fake success).
+        "desktop_preview" => {
+            let output = hermes_tools::desktop_ui::run_desktop_preview(&args);
+            (
+                "desktop_preview".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "drive_preview" => {
+            let output = hermes_tools::desktop_ui::run_drive_preview(&args);
+            (
+                "drive_preview".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "read_terminal" => {
+            let output = hermes_tools::desktop_ui::run_read_terminal(&args);
+            (
+                "read_terminal".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "set_theme" => {
+            let output = hermes_tools::desktop_ui::run_set_theme(&args);
+            (
+                "set_theme".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "annotate_preview" => {
+            let output = hermes_tools::desktop_ui::run_annotate_preview(&args);
+            (
+                "annotate_preview".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "read_window_below" => {
+            let output = hermes_tools::desktop_ui::run_read_window_below(&args);
+            (
+                "read_window_below".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "focus_pane" => {
+            let output = hermes_tools::desktop_ui::run_focus_pane(&args);
+            (
+                "focus_pane".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "show_tip" => {
+            let output = hermes_tools::desktop_ui::run_show_tip(&args);
+            (
+                "show_tip".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "gui_tour" => {
+            let output = hermes_tools::desktop_ui::run_gui_tour(&args);
+            (
+                "gui_tour".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "close_terminal" => {
+            let output = hermes_tools::desktop_ui::run_close_terminal(&args);
+            (
+                "close_terminal".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // ── WP-1.3b (run B): Browser tool suite → headless Chrome via CDP (upstream canonical names) ──
+        "browser_exec" => {
+            let output = hermes_tools::run_browser_exec(&args).await;
+            (
+                "browser_exec".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "browser_cdp" => {
+            let output = hermes_tools::run_browser_cdp(&args).await;
+            (
+                "browser_cdp".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "browser_dialog" => {
+            let output = hermes_tools::run_browser_dialog(&args).await;
+            (
+                "browser_dialog".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "browser_vault" => {
+            let output = hermes_tools::run_browser_vault(&args).await;
+            (
+                "browser_vault".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "clarify" => {
+            let normalized = match hermes_tools::normalize_questions(&args["questions"]) {
+                Ok(n) => n,
+                Err(e) => return ("clarify".to_string(), e),
+            };
+
+            let id = uuid::Uuid::new_v4().to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel::<(Value, String)>();
+            clarify_lock(&CLARIFY_PENDING).insert(
+                id.clone(),
+                PendingClarify {
+                    session_id: session_id.to_string(),
+                    questions: normalized.clone(),
+                    tx,
+                },
+            );
+            emit_clarify_event(&json!({
+                "type": "clarify_pending",
+                "id": id,
+                "session_id": session_id,
+                "questions": normalized
+            }));
+
+            let reply =
+                tokio::time::timeout(tokio::time::Duration::from_secs(CLARIFY_TIMEOUT_SECS), rx)
+                    .await;
+            // Aufräumen: Eintrag entfernen (Timeout oder bereits beantwortet)
+            clarify_lock(&CLARIFY_PENDING).remove(&id);
+
+            let (answers, outcome) = match reply {
+                Ok(Ok((a, o))) => (a, o),
+                Ok(Err(_)) => (json!({}), "cancelled".to_string()), // Sender ohne Send verfallen
+                Err(_) => (json!({}), "timed_out".to_string()),
+            };
+
+            let answers_map: HashMap<String, Value> = match &answers {
+                Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => HashMap::new(),
+            };
+            let notice = if outcome == "timed_out" {
+                Some(format!(
+                    "Keine Antwort innerhalb von {} Sekunden.",
+                    CLARIFY_TIMEOUT_SECS
+                ))
+            } else {
+                None
+            };
+
+            let output =
+                hermes_tools::format_result(&normalized, &answers_map, &outcome, notice.as_deref());
+            (
+                "clarify".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // Phase 2.7: Subagent-Delegation (async + optional wait) — spawn/status/wait/list/stop
+        "delegate_task" => {
+            let action = args["action"].as_str().unwrap_or("spawn");
+            match action {
+                "list" => {
+                    let delegations = db.list_delegations(session_id).unwrap_or_default();
+                    (
+                        name.to_string(),
+                        ToolExecutor::clip_tool_output(
+                            &serde_json::to_string_pretty(&json!({ "delegations": delegations }))
+                                .unwrap_or_default(),
+                            max_bytes,
+                        ),
+                    )
+                }
+                "status" | "wait" => {
+                    let id = args["id"]
+                        .as_str()
+                        .or_else(|| args["delegation_id"].as_str())
+                        .unwrap_or("");
+                    let wait_secs = if action == "wait" {
+                        args["wait_seconds"].as_u64().unwrap_or(60).clamp(1, 300)
+                    } else {
+                        args["wait_seconds"].as_u64().unwrap_or(0).min(300)
+                    };
+                    if wait_secs > 0 {
+                        let max_polls = wait_secs * 5;
+                        for _ in 0..max_polls {
+                            if is_turn_cancelled(session_id) {
+                                break;
+                            }
+                            if let Ok(Some(d)) = db.get_delegation(id)
+                                && d.status != "running"
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    }
+                    match db.get_delegation(id) {
+                        Ok(Some(d)) => {
+                            if d.status != "running" {
+                                clear_session_delegation(session_id, id);
+                            }
+                            (
+                                name.to_string(),
+                                ToolExecutor::clip_tool_output(
+                                    &serde_json::to_string_pretty(&json!({ "delegation": d }))
+                                        .unwrap_or_default(),
+                                    max_bytes,
+                                ),
+                            )
+                        }
+                        _ => (name.to_string(), format!("Delegation unbekannt: {}", id)),
+                    }
+                }
+                "stop" | "cancel" => {
+                    let id = args["id"]
+                        .as_str()
+                        .or_else(|| args["delegation_id"].as_str())
+                        .unwrap_or("");
+                    clear_session_delegation(session_id, id);
+                    match db.get_delegation(id) {
+                        Ok(Some(d)) if d.status == "running" => {
+                            // Aktiven Child-Turn stoppen (wenn noch aktiv), dann Status setzen
+                            request_abort(&d.child_session_id);
+                            let _ = db.finish_delegation(
+                                id,
+                                "stopped",
+                                None,
+                                Some("Vom Parent-Agenten gestoppt"),
+                            );
+                            (name.to_string(), format!("Delegation {} gestoppt.", id))
+                        }
+                        Ok(Some(d)) => (
+                            name.to_string(),
+                            format!(
+                                "Delegation {} ist bereits abgeschlossen ({}).",
+                                id, d.status
+                            ),
+                        ),
+                        _ => (name.to_string(), format!("Delegation unbekannt: {}", id)),
+                    }
+                }
+                _ => {
+                    // spawn
+                    let goal = args["goal"].as_str().unwrap_or("").trim();
+                    if goal.is_empty() {
+                        return (
+                            name.to_string(),
+                            "Fehlendes Argument: goal ist Pflichtfeld für action=spawn."
+                                .to_string(),
+                        );
+                    }
+                    let context_owned: Option<String> = args["context"]
+                        .as_str()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    // Subagent-Config aus der DB (Concurrency-Cap, Timeout, Modell/Provider)
+                    let configs = db.get_all_configs().unwrap_or_default();
+                    let max_children: usize = configs
+                        .get("delegation.max_concurrent_children")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| *n >= 1)
+                        .unwrap_or(3);
+                    let child_timeout_secs: u64 = configs
+                        .get("delegation.child_timeout_seconds")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(300);
+
+                    // Globaler Concurrency-Cap (laufende Delegationen über alle Sessions)
+                    if DELEGATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        >= max_children
+                    {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Delegations-Limit erreicht (max. {} parallel). Warte auf eine laufende Delegation oder erhöhe delegation.max_concurrent_children.",
+                                max_children
+                            ),
+                        );
+                    }
+
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let child_session_id = format!("subagent_{}", &id[..8]);
+                    if db
+                        .create_session(&child_session_id, "delegation", None)
+                        .is_err()
+                    {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        return (
+                            name.to_string(),
+                            "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
+                        );
+                    }
+                    let _ = db.create_delegation(
+                        &id,
+                        session_id,
+                        &child_session_id,
+                        goal,
+                        context_owned.as_deref(),
+                    );
+
+                    // Subagenten-Matrix & optionale Profil-/Modell-/Toolset-Overrides für den Subagenten
+                    let explicit_profile = args["profile"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let explicit_role = args["role"]
+                        .as_str()
+                        .or_else(|| args["task_type"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let matrix_rules = parse_delegation_matrix(&configs);
+                    let matched_rule = resolve_delegation_matrix_rule(
+                        &matrix_rules,
+                        explicit_role.as_deref(),
+                        goal,
+                    );
+                    let target_profile = explicit_profile.or_else(|| {
+                        matched_rule
+                            .as_ref()
+                            .map(|r| r.profile.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                    let assigned_role = matched_rule
+                        .as_ref()
+                        .map(|r| r.task.clone())
+                        .or(explicit_role);
+
+                    let mut overrides: std::collections::HashMap<String, String> =
+                        if let Some(ref tp) = target_profile {
+                            load_profile_delegation_overrides(tp)
+                        } else {
+                            std::collections::HashMap::new()
+                        };
+                    if target_profile.is_none() {
+                        if let Some(m) = configs
+                            .get("delegation.model")
+                            .filter(|m| !m.trim().is_empty())
+                        {
+                            overrides.insert("model".to_string(), m.clone());
+                        }
+                        if let Some(p) = configs
+                            .get("delegation.provider")
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            overrides.insert("model.provider".to_string(), p.clone());
+                        }
+                    }
+                    if let Some(ref rule) = matched_rule {
+                        if !rule.model.trim().is_empty() {
+                            overrides.insert("model".to_string(), rule.model.trim().to_string());
+                        }
+                        match rule.toolset.trim().to_ascii_lowercase().as_str() {
+                            "" => {}
+                            "readonly" => {
+                                overrides.insert("toolset.terminal".to_string(), "false".to_string());
+                                overrides.insert("toolset.edit".to_string(), "false".to_string());
+                                overrides.insert("toolset.code".to_string(), "false".to_string());
+                                overrides.insert("toolset.platform".to_string(), "false".to_string());
+                                overrides.insert("toolset.browser".to_string(), "false".to_string());
+                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
+                                overrides.insert("toolset.search".to_string(), "true".to_string());
+                                overrides.insert("toolset.skills".to_string(), "true".to_string());
+                            }
+                            "web" => {
+                                overrides.insert("toolset.terminal".to_string(), "false".to_string());
+                                overrides.insert("toolset.edit".to_string(), "false".to_string());
+                                overrides.insert("toolset.code".to_string(), "false".to_string());
+                                overrides.insert("toolset.platform".to_string(), "false".to_string());
+                                overrides.insert("toolset.browser".to_string(), "false".to_string());
+                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
+                                overrides.insert("toolset.search".to_string(), "true".to_string());
+                                overrides.insert("toolset.skills".to_string(), "true".to_string());
+                                overrides.insert("toolset.web".to_string(), "true".to_string());
+                            }
+                            "coding" => {
+                                overrides.insert("toolset.terminal".to_string(), "true".to_string());
+                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
+                                overrides.insert("toolset.search".to_string(), "true".to_string());
+                                overrides.insert("toolset.edit".to_string(), "true".to_string());
+                                overrides.insert("toolset.code".to_string(), "true".to_string());
+                                overrides.insert("toolset.git".to_string(), "true".to_string());
+                            }
+                            other => {
+                                overrides.insert("toolset".to_string(), other.to_string());
+                            }
+                        }
+                    }
+                    if let Some(mi) = configs
+                        .get("delegation.max_iterations")
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        overrides.insert("permissions.max_tool_loops".to_string(), mi.clone());
+                        overrides.insert("agent.max_turns".to_string(), mi.clone());
+                    }
+                    let assigned_model = overrides.get("model").cloned();
+
+                    emit_agent_event(json!({
+                        "type": "delegation_started",
+                        "session_id": session_id,
+                        "delegation_id": id,
+                        "child_session": child_session_id,
+                        "child_session_id": child_session_id,
+                        "assigned_profile": target_profile,
+                        "assigned_role": assigned_role,
+                        "assigned_model": assigned_model,
+                        "goal_preview": goal.chars().take(120).collect::<String>(),
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+
+                    // Handoff an den Delegation-Supervisor (eigene Agent-Instanz + Session; Live-Transkript in der Child-Session).
+                    let base_prompt = match &context_owned {
+                        Some(c) => format!("{}\n\nContext:\n{}", goal, c),
+                        None => goal.to_string(),
+                    };
+                    let prompt = if let Some(ref rule) = matched_rule
+                        && !rule.instructions.trim().is_empty()
+                    {
+                        format!(
+                            "[Aufgaben-Rolle: {}]\n{}\n\n{}",
+                            rule.task,
+                            rule.instructions.trim(),
+                            base_prompt
+                        )
+                    } else {
+                        base_prompt
+                    };
+                    if !queue_delegation_job(DelegationJob {
+                        id: id.clone(),
+                        parent_session_id: session_id.to_string(),
+                        child_session_id: child_session_id.clone(),
+                        prompt,
+                        timeout_secs: child_timeout_secs,
+                        overrides,
+                        profile_db: hermes_state::current_scoped_profile_db(),
+                    }) {
+                        // Supervisor nicht gestartet (z. B. in Tests) → als failed markieren statt hängen zu lassen
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = db.finish_delegation(
+                            &id,
+                            "failed",
+                            None,
+                            Some("Delegation-Supervisor läuft nicht"),
+                        );
+                        return (
+                            name.to_string(),
+                            "Fehler: Delegation-Supervisor läuft nicht.".to_string(),
+                        );
+                    }
+                    track_session_delegation(session_id, &id);
+
+                    let wait_secs = args["wait_seconds"]
+                        .as_u64()
+                        .unwrap_or_else(|| {
+                            if args["wait"].as_bool() == Some(true) {
+                                60
+                            } else {
+                                0
+                            }
+                        })
+                        .min(300);
+                    if wait_secs > 0 {
+                        let max_polls = wait_secs * 5;
+                        for _ in 0..max_polls {
+                            if is_turn_cancelled(session_id) {
+                                break;
+                            }
+                            if let Ok(Some(d)) = db.get_delegation(&id)
+                                && d.status != "running"
+                            {
+                                clear_session_delegation(session_id, &id);
+                                return (
+                                    name.to_string(),
+                                    ToolExecutor::clip_tool_output(
+                                        &serde_json::to_string_pretty(&json!({
+                                            "status": d.status,
+                                            "delegation_id": id,
+                                            "child_session": child_session_id,
+                                            "child_session_id": child_session_id,
+                                            "assigned_profile": target_profile,
+                                            "assigned_role": assigned_role,
+                                            "assigned_model": assigned_model,
+                                            "result_summary": d.result_summary,
+                                            "error": d.error
+                                        }))
+                                        .unwrap_or_default(),
+                                        max_bytes,
+                                    ),
+                                );
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    }
+
+                    (
+                        name.to_string(),
+                        ToolExecutor::clip_tool_output(
+                            &serde_json::to_string_pretty(&json!({
+                                "status": "started",
+                                "delegation_id": id,
+                                "child_session": child_session_id,
+                                "child_session_id": child_session_id,
+                                "assigned_profile": target_profile,
+                                "assigned_role": assigned_role,
+                                "assigned_model": assigned_model,
+                                "note": "Der Subagent läuft im Hintergrund. Nutze delegate_task mit action=wait (und id), um direkt auf das Ergebnis zu warten, oder beende deinen Turn — das Gateway startet automatisch einen Follow-up-Turn, sobald der Subagent fertig ist."
+                            }))
+                            .unwrap_or_default(),
+                            max_bytes,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Phase 3: Chat-Plattform-Tools (Telegram/Discord/Slack)
+        "send_message" => {
+            let platform = args["platform"].as_str().unwrap_or("").trim();
+            let chat_id = args["chat_id"].as_str().unwrap_or("").trim();
+            let content = args["content"].as_str().unwrap_or("");
+            if platform.is_empty() || chat_id.is_empty() {
+                (
+                    name.to_string(),
+                    "Fehlende Argumente: platform und chat_id sind Pflichtfelder.".to_string(),
+                )
+            } else {
+                match crate::platform_registry::find_sender(platform) {
+                    Some(sender) => match (sender.send_fn)(chat_id, content).await {
+                        Ok(msg_id) => (
+                            name.to_string(),
+                            format!(
+                                "Nachricht auf {} gesendet (message_id: {}).",
+                                sender.name, msg_id
+                            ),
+                        ),
+                        Err(e) => (name.to_string(), format!("Senden fehlgeschlagen: {}", e)),
+                    },
+                    None => (
+                        name.to_string(),
+                        format!(
+                            "Plattform '{}' ist nicht aktiv. Verfügbar: {}.",
+                            platform,
+                            crate::platform_registry::available_platform_names()
+                        ),
+                    ),
+                }
+            }
+        }
+        "react_to_message" => {
+            let platform = args["platform"].as_str().unwrap_or("").trim();
+            let message_id = args["message_id"].as_str().unwrap_or("").trim();
+            let chat_id = args["chat_id"].as_str().unwrap_or("").trim();
+            let emoji = args["emoji"].as_str().unwrap_or("").trim();
+            if platform.is_empty() || message_id.is_empty() || emoji.is_empty() {
+                (
+                    name.to_string(),
+                    "Fehlende Argumente: platform, message_id und emoji sind Pflichtfelder."
+                        .to_string(),
+                )
+            } else {
+                match crate::platform_registry::find_sender(platform) {
+                    Some(sender) => match &sender.react_fn {
+                        Some(react) => match react(chat_id, message_id, emoji).await {
+                            Ok(()) => (
+                                name.to_string(),
+                                format!(
+                                    "Reaktion '{}' auf {}-Nachricht {} gesetzt.",
+                                    emoji, sender.name, message_id
+                                ),
+                            ),
+                            Err(e) => (name.to_string(), format!("Reaktion fehlgeschlagen: {}", e)),
+                        },
+                        None => (
+                            name.to_string(),
+                            format!("Plattform '{}' unterstützt keine Reactions.", sender.name),
+                        ),
+                    },
+                    None => (
+                        name.to_string(),
+                        format!(
+                            "Plattform '{}' ist nicht aktiv. Verfügbar: {}.",
+                            platform,
+                            crate::platform_registry::available_platform_names()
+                        ),
+                    ),
+                }
+            }
+        }
+
+        // ── WP-1.4: Kanban tool suite → hermes-tools kanban module (upstream canonical names) ──
+        "kanban_show"
+        | "kanban_list"
+        | "kanban_complete"
+        | "kanban_block"
+        | "kanban_request_review"
+        | "kanban_request_changes"
+        | "kanban_heartbeat"
+        | "kanban_comment"
+        | "kanban_create"
+        | "kanban_link"
+        | "kanban_unblock"
+        | "kanban_attach"
+        | "kanban_attach_url"
+        | "kanban_attachments"
+        | "kanban_schedule" => {
+            let output = hermes_tools::run_kanban_tool(name, &args);
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        mcp_name if mcp_name.starts_with("mcp__") => {
+            let output = match call_bridged_mcp_tool(mcp_name, args).await {
+                Ok(text) => text,
+                Err(err) => json!({ "error": err }).to_string(),
+            };
+            (
+                mcp_name.to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        _ => (name.to_string(), format!("Unbekanntes Tool: {}", name)),
+    }
+}
+

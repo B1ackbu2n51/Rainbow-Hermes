@@ -1,0 +1,514 @@
+use anyhow::{Context, Result};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+// WP-3.1: Audio/TTS/STT provider layer — registries, sentence chunking, streaming resolution.
+pub mod audio;
+// WP-1.3b (run B): browser tool suite — headless-Chrome session layer + tools.
+pub mod browser;
+pub mod browser_session;
+// WP-1.3b: minimal CDP WebSocket client foundation for the browser tool suite.
+pub mod browser_cdp;
+pub mod clarify;
+pub mod code_kernel;
+pub mod computer_use;
+pub mod connectors;
+pub mod context_engine;
+pub mod desktop_ui;
+// WP-1.3a: Discord bot tools (upstream tools/discord_tool.py) — was written but never declared.
+pub mod discord;
+pub mod doc_extract;
+pub mod file_ops;
+pub mod guardrails;
+// WP-1.3a: Feishu/Lark document + drive comment tools (upstream tools/feishu_doc_tool.py + feishu_drive_tool.py).
+pub mod feishu;
+// WP-1.4: Kanban board & dispatcher (upstream plugins/kanban + hermes_cli/kanban_db*.py + cron/jobs.py semantics).
+pub mod kanban;
+pub mod mcp_and_browser;
+pub mod memory;
+pub mod process_registry;
+pub mod projects;
+pub mod session_search;
+pub mod tool_call_parser;
+// WP-1.3a: Yuanbao platform tools (upstream tools/yuanbao_tools.py).
+pub mod todo_store;
+pub mod toolsets;
+pub mod yuanbao;
+// WP-1.2: upstream-format schemas for the ported agent-core tools.
+pub mod tool_schemas;
+// WP-1.3a: media & platform suites (vision, image/video gen, TTS, x_search, computer_use, platforms).
+pub mod image_generation;
+pub mod tts;
+pub mod video_generation;
+pub mod vision;
+pub mod web;
+pub mod x_search;
+pub use clarify::{ClarifyQuestion, format_result, normalize_questions};
+pub use code_kernel::{execute_code, find_python, reset_kernel};
+// WP-1.2: agent-core tools (todo_list, desktop_project, manage_connections, context engines).
+pub use connectors::{ConnectorRegistry, HostedTarget, run_manage_connections};
+pub use context_engine::{
+    CONTEXT_ENGINES, ContextEngine, ContextEngineRegistry, NoopContextEngine,
+};
+pub use projects::{Project, ProjectFolder, ProjectStore, run_desktop_project};
+// WP-1.2: session_search (upstream tools/session_search_tool.py).
+pub use file_ops::{SearchOptions, patch_file, search_files};
+pub use mcp_and_browser::{BrowserController, McpClient, McpTool};
+pub use memory::{DEFAULT_MEMORY_CHAR_LIMIT, memory_schema, resolve_global_memory_path, run_memory_tool};
+pub use session_search::run_session_search;
+pub use todo_store::{TodoFileStore, TodoStore, run_todo_list, run_todo_list_file};
+// WP-1.3b: CDP client foundation for the upcoming browser_exec/dialog/vault tools.
+pub use browser_cdp::{CdpClient, CdpEvent};
+// WP-1.3b (run B): browser tool suite — session layer + upstream-named tools.
+pub use browser::{
+    BrowserSessionSnapshot, DEFAULT_SESSION_ID, browser_cdp_schema, browser_dialog_schema,
+    browser_exec_schema, browser_vault_schema, forget_session, run_browser_cdp, run_browser_dialog,
+    run_browser_exec, run_browser_vault, session_snapshot,
+};
+pub use browser_session::{
+    BrowserSession, BrowserSessionConfig, PendingDialog, chrome_available, http_get,
+    parse_devtools_active_port, resolve_chrome_path,
+};
+pub use process_registry::{JobInfo, JobStatus, PROCESS_REGISTRY};
+pub use web::{SearchResult, web_extract, web_search};
+// WP-1.3a: X (Twitter) search via xAI Responses API (upstream tools/x_search_tool.py).
+pub use x_search::{run_x_search, x_search_schema};
+// WP-1.3a: Feishu/Lark document + drive comment tools (upstream tools/feishu_doc_tool.py + feishu_drive_tool.py).
+pub use feishu::{
+    FeishuLarkClient, FeishuRequest, FeishuResponse, build_request, clear_feishu_client,
+    response_data, run_feishu_doc_read, run_feishu_doc_read_with_client,
+    run_feishu_drive_add_comment, run_feishu_drive_add_comment_with_client,
+    run_feishu_drive_list_comment_replies, run_feishu_drive_list_comment_replies_with_client,
+    run_feishu_drive_list_comments, run_feishu_drive_list_comments_with_client,
+    run_feishu_drive_reply_comment, run_feishu_drive_reply_comment_with_client, set_feishu_client,
+};
+// WP-1.3a: Yuanbao platform tools (upstream tools/yuanbao_tools.py).
+pub use yuanbao::{
+    MENTION_HINT, YUANBAO_NOT_AVAILABLE, YbSendResult, YuanbaoAdapter, clear_yuanbao_adapter,
+    extract_media, filter_media_delivery_paths, get_random_sticker, get_sticker_by_id,
+    get_sticker_by_name, run_yb_query_group_info, run_yb_query_group_info_with_adapter,
+    run_yb_query_group_members, run_yb_query_group_members_with_adapter, run_yb_search_sticker,
+    run_yb_send_dm, run_yb_send_dm_with_adapter, run_yb_send_sticker,
+    run_yb_send_sticker_with_adapter, search_stickers, set_yuanbao_adapter, yb_error,
+    yb_error_with_extra,
+};
+// WP-1.3a: desktop control seam (upstream tools/computer_use_tool.py + tools/computer_use/).
+pub use computer_use::{
+    ComputerUseBackend, NotAvailableComputerUseBackend, active_computer_use_backend,
+    computer_use_schema, run_computer_use, run_computer_use_with_backend, set_computer_use_backend,
+};
+// WP-1.4: Kanban board & dispatcher (upstream kanban system — 15 tools + SQLite store).
+pub use kanban::{
+    DispatcherConfig, KANBAN_TOOL_NAMES, KanbanBoard, KanbanError, all_kanban_tool_schemas,
+    kanban_schedule_schema, kanban_state_root, run_kanban_tool,
+};
+// WP-1.3a: Discord bot tools (upstream tools/discord_tool.py).
+pub use discord::{
+    DISCORD_ADMIN_TOOL_NAME, DISCORD_TOOL_NAME, actions_for_tool, build_discord_schema,
+    check_discord_requirements, discord_admin_schema, discord_schema, run_discord_action,
+};
+// WP-1.3a: vision suite (upstream tools/vision_tools.py).
+pub use guardrails::{GuardrailConfig, is_destructive_command};
+pub use vision::{VisionHistoryBudget, run_vision_analyze, vision_analyze_schema};
+
+pub const DEFAULT_MAX_BYTES: usize = 16_000;
+pub const HEAD_RATIO: f64 = 0.40; // 40% Head
+pub const TAIL_RATIO: f64 = 0.60; // 60% Tail
+
+/// Default wall-clock timeout for shell commands (seconds).
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+/// Result of a command execution, including the process exit status.
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub output: String,
+    /// Process exit code (-1 if killed by signal or timed out).
+    pub exit_code: i32,
+}
+
+pub struct ToolExecutor;
+
+impl ToolExecutor {
+    /// Entfernt ein versehentliches äußeres `powershell [-NoProfile ...] -Command "..."`-Wrapping,
+    /// damit `$var` / `$_` im inneren Skript nicht von einer doppelten PowerShell-Schicht geschluckt werden.
+    pub fn normalize_windows_powershell_cmd(cmd: &str) -> String {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+
+        // Ersten Token extrahieren (optional in Anführungszeichen für Pfade mit Leerzeichen).
+        let (first_tok, mut rest) = if let Some(after_open) = trimmed.strip_prefix('"') {
+            if let Some(end_q) = after_open.find('"') {
+                (&after_open[..end_q], after_open[end_q + 1..].trim_start())
+            } else {
+                return trimmed.to_string();
+            }
+        } else {
+            let split_at = trimmed
+                .find(char::is_whitespace)
+                .unwrap_or(trimmed.len());
+            (&trimmed[..split_at], trimmed[split_at..].trim_start())
+        };
+
+        let exe_name = first_tok
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(first_tok)
+            .to_ascii_lowercase();
+        if !matches!(
+            exe_name.as_str(),
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+        ) {
+            return trimmed.to_string();
+        }
+
+        let mut found_command_flag = false;
+        while !rest.is_empty() {
+            let split_at = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let tok = &rest[..split_at];
+            let lower = tok.to_ascii_lowercase();
+            let after_tok = rest[split_at..].trim_start();
+
+            if matches!(lower.as_str(), "-command" | "-c" | "/c") {
+                found_command_flag = true;
+                rest = after_tok;
+                break;
+            }
+            if matches!(
+                lower.as_str(),
+                "-noprofile"
+                    | "-nop"
+                    | "-noninteractive"
+                    | "-noni"
+                    | "-nologo"
+                    | "-nol"
+                    | "-sta"
+                    | "-mta"
+                    | "-noexit"
+                    | "-noe"
+            ) {
+                rest = after_tok;
+                continue;
+            }
+            if matches!(
+                lower.as_str(),
+                "-executionpolicy" | "-ep" | "-inputformat" | "-outputformat" | "-windowstyle" | "-w"
+            ) {
+                let next_split = after_tok
+                    .find(char::is_whitespace)
+                    .unwrap_or(after_tok.len());
+                if next_split == 0 {
+                    return trimmed.to_string();
+                }
+                rest = after_tok[next_split..].trim_start();
+                continue;
+            }
+            // -File, -EncodedCommand oder unbekannte Flags -> nicht entpacken.
+            return trimmed.to_string();
+        }
+
+        if !found_command_flag || rest.is_empty() {
+            return trimmed.to_string();
+        }
+
+        // Äußere doppelte Anführungszeichen "..." nur entfernen, wenn sie den gesamten Rest umschließen.
+        if rest.starts_with('"') {
+            if rest.ends_with('"') && rest.len() >= 2 {
+                let inner = &rest[1..rest.len() - 1];
+                let bytes = inner.as_bytes();
+                let mut i = 0;
+                let mut valid_single_span = true;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'`' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            i += 2;
+                            continue;
+                        }
+                        valid_single_span = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if valid_single_span {
+                    return inner
+                        .replace("\\\"", "\"")
+                        .replace("`\"", "\"")
+                        .replace("\"\"", "\"");
+                }
+            }
+            return trimmed.to_string();
+        }
+
+        // Äußere einfache Anführungszeichen '...'
+        if rest.starts_with('\'') {
+            if rest.ends_with('\'') && rest.len() >= 2 {
+                let inner = &rest[1..rest.len() - 1];
+                let bytes = inner.as_bytes();
+                let mut i = 0;
+                let mut valid_single_span = true;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        valid_single_span = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if valid_single_span {
+                    return inner.replace("''", "'");
+                }
+            }
+            return trimmed.to_string();
+        }
+
+        // Äußerer ScriptBlock { ... }
+        if rest.starts_with('{') {
+            if rest.ends_with('}') && rest.len() >= 2 {
+                let mut depth = 0i32;
+                let mut closes_at_end_only = true;
+                for (idx, ch) in rest.char_indices() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                        if depth == 0 && idx + ch.len_utf8() < rest.len() {
+                            closes_at_end_only = false;
+                            break;
+                        }
+                    }
+                }
+                if closes_at_end_only && depth == 0 {
+                    return rest[1..rest.len() - 1].trim().to_string();
+                }
+            }
+            return trimmed.to_string();
+        }
+
+        if rest.contains([';', '&']) {
+            return trimmed.to_string();
+        }
+
+        rest.to_string()
+    }
+
+    /// Baut das effektive PowerShell-Skript mit UTF-8 Ein-/Ausgabe-Encoding, Python-UTF-8-Env
+    /// und entpacktem Wrapper.
+    pub fn build_powershell_utf8_script(cmd: &str) -> String {
+        let normalized = Self::normalize_windows_powershell_cmd(cmd);
+        format!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
+            normalized
+        )
+    }
+
+    /// Führt einen lokalen Shell-Befehl aus und wendet Guardrails (16k Byte-Limit) an.
+    /// Liefert zusätzlich den Exit-Status des Prozesses (M-02).
+    pub async fn execute_command(cmd: &str, working_dir: Option<&str>) -> Result<ExecOutput> {
+        Self::execute_command_with_timeout(cmd, working_dir, DEFAULT_TIMEOUT_SECS).await
+    }
+
+    /// Wie `execute_command`, aber mit konfigurierbarem Timeout in Sekunden.
+    pub async fn execute_command_with_timeout(
+        cmd: &str,
+        working_dir: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<ExecOutput> {
+        let ps_script;
+        let mut process = if cfg!(target_os = "windows") {
+            ps_script = Self::build_powershell_utf8_script(cmd);
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.args(["-c", cmd]);
+            c
+        };
+
+        process.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+
+        if let Some(dir) = working_dir {
+            process.current_dir(dir);
+        }
+
+        process.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // M-02: Hard timeout, damit hängende Befehle den Agenten nicht blockieren.
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), process.output())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Befehl hat die Zeitüberschreitung von {}s überschritten und wurde abgebrochen",
+                    timeout_secs
+                )
+            })?
+            .context("Fehler beim Starten des Befehls")?;
+
+        let stdout_lossy = String::from_utf8_lossy(&output.stdout);
+        let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
+        let stderr_lossy = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
+
+        let combined = if stderr.is_empty() {
+            stdout.to_string()
+        } else if stdout.is_empty() {
+            stderr.to_string()
+        } else {
+            format!("{}\n{}", stdout, stderr)
+        };
+
+        Ok(ExecOutput {
+            output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
+            exit_code: output.status.code().unwrap_or(-1),
+        })
+    }
+
+    /// Beschneidet Tool-Ausgaben auf `max_bytes` mit 40% Head / 60% Tail Aufteilung
+    pub fn clip_tool_output(output: &str, max_bytes: usize) -> String {
+        let bytes = output.as_bytes();
+        if bytes.len() <= max_bytes {
+            return output.to_string();
+        }
+
+        let head_len = (max_bytes as f64 * HEAD_RATIO) as usize;
+        let tail_len = (max_bytes as f64 * TAIL_RATIO) as usize;
+
+        // Sicherheitsprüfungen für valide UTF-8 Grenzen
+        let head_str = match std::str::from_utf8(&bytes[..head_len]) {
+            Ok(s) => s,
+            Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
+        };
+
+        let tail_start = bytes.len() - tail_len;
+        let tail_str = match std::str::from_utf8(&bytes[tail_start..]) {
+            Ok(s) => s,
+            Err(_) => {
+                let mut valid_start = tail_start;
+                while valid_start < bytes.len() && (bytes[valid_start] & 0xC0) == 0x80 {
+                    valid_start += 1;
+                }
+                std::str::from_utf8(&bytes[valid_start..]).unwrap_or_default()
+            }
+        };
+
+        let snipped = bytes.len() - (head_str.len() + tail_str.len());
+        format!(
+            "{}\n\n[... Snipped {} bytes to protect context budget ...]\n\n{}",
+            head_str, snipped, tail_str
+        )
+    }
+
+    /// Repariert Syntax-Fehler durch doppelt maskierte Newlines (\n) bei lokalen Qwen Modellen (Code Kernel Patch)
+    pub fn recover_escaped_newlines(code: &str) -> String {
+        let esc_nl = "\\n";
+        if !code.contains(esc_nl) {
+            return code.to_string();
+        }
+
+        // 1. Spezifischer Fix für Klammern gefolgt von literalem \n
+        let mut fixed = code
+            .replace(")\\n", ")\n")
+            .replace("]\\n", "]\n")
+            .replace("}\\n", "}\n");
+
+        // 2. Globaler Fallback falls Zeilenumbrüche noch maskiert sind
+        if fixed == code || fixed.contains(esc_nl) {
+            fixed = fixed.replace(esc_nl, "\n");
+        }
+
+        fixed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clip_tool_output() {
+        let raw = "A".repeat(20_000);
+        let clipped = ToolExecutor::clip_tool_output(&raw, 10_000);
+        assert!(clipped.contains("[... Snipped"));
+        assert!(clipped.len() < 20_000);
+    }
+
+    #[test]
+    fn test_recover_escaped_newlines() {
+        let broken = "def calculate():\\n    return (1 + 2)\\nprint(\"done\")";
+        let fixed = ToolExecutor::recover_escaped_newlines(broken);
+        assert!(!fixed.contains("\\n"));
+        assert!(fixed.contains('\n'));
+    }
+
+    #[test]
+    fn test_normalize_windows_powershell_cmd_unwraps_double_wrapper() {
+        let wrapped = r#"powershell -NoProfile -Command "$os = Get-CimInstance Win32_OperatingSystem; Write-Output ('OS: ' + $os.Caption)""#;
+        let unwrapped = ToolExecutor::normalize_windows_powershell_cmd(wrapped);
+        assert_eq!(
+            unwrapped,
+            "$os = Get-CimInstance Win32_OperatingSystem; Write-Output ('OS: ' + $os.Caption)"
+        );
+
+        let wrapped_escaped = r#"powershell.exe -NoLogo -ExecutionPolicy Bypass -Command "Write-Output (\"RAM: \" + $ram)""#;
+        assert_eq!(
+            ToolExecutor::normalize_windows_powershell_cmd(wrapped_escaped),
+            "Write-Output (\"RAM: \" + $ram)"
+        );
+
+        // -File darf NICHT entpackt werden
+        let file_cmd = r#"powershell -NoProfile -ExecutionPolicy Bypass -File C:\tmp\info.ps1"#;
+        assert_eq!(ToolExecutor::normalize_windows_powershell_cmd(file_cmd), file_cmd);
+
+        // Verkettete Befehle außerhalb der Quotes ebenfalls nicht zerreißen
+        let chained = r#"powershell -Command "echo a" ; echo b"#;
+        assert_eq!(ToolExecutor::normalize_windows_powershell_cmd(chained), chained);
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_windows_dollar_vars_and_utf8() {
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        let wrapped = r#"powershell -NoProfile -Command "$val = 42; Write-Output ('Ergebnis für Wetter: ' + $val + ' °C')""#;
+        let out = ToolExecutor::execute_command(wrapped, None).await.unwrap();
+        assert_eq!(out.exit_code, 0, "unexpected exit code, out: {}", out.output);
+        assert!(
+            out.output.contains("Ergebnis für Wetter: 42 °C"),
+            "expected UTF-8 output with preserved $val, got: {:?}",
+            out.output
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_python_utf8_umlauts_and_emojis() {
+        if crate::find_python().is_none() {
+            return;
+        }
+        let cmd = r#"python -c "print('Wetter Solingen: 9,7 °C · 20,0 l/m² · Böen 48 km/h · 🌡️ ⚠️')""#;
+        let out = ToolExecutor::execute_command(cmd, None).await.unwrap();
+        assert_eq!(out.exit_code, 0, "python UTF-8 via terminal_exec failed: {}", out.output);
+        assert!(
+            !out.output.starts_with('\u{FEFF}'),
+            "unexpected leading UTF-8 BOM in stdout: {:?}",
+            out.output
+        );
+        assert!(
+            out.output.contains("Böen 48 km/h · 🌡️ ⚠️"),
+            "expected intact UTF-8 emojis & umlauts from python subprocess, got: {:?}",
+            out.output
+        );
+    }
+}

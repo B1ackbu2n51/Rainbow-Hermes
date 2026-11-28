@@ -1,0 +1,509 @@
+use crate::{AgentLoop, compression};
+use anyhow::Result;
+use hermes_providers::InferenceProvider;
+use hermes_state::StateDb;
+use hermes_types::{Message, Role};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// ── Phase 1: Clarify-Event-Bus (Tool `clarify`) ────────────────────────
+/// Wartezeit auf die Nutzerantwort in Sekunden.
+pub const CLARIFY_TIMEOUT_SECS: u64 = 300;
+
+pub(crate) struct PendingClarify {
+    pub(crate) session_id: String,
+    pub(crate) questions: Vec<hermes_tools::clarify::ClarifyQuestion>,
+    pub(crate) tx: tokio::sync::oneshot::Sender<(Value, String)>, // (answers-Objekt, outcome)
+}
+
+pub(crate) static CLARIFY_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, PendingClarify>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Gateway-Hook: wird bei Registrierung einer Clarify-Anfrage aufgerufen (UI-Event).
+type ClarifyEventHook = Arc<dyn Fn(Value) + Send + Sync>;
+static CLARIFY_EVENT_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<ClarifyEventHook>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+pub(crate) fn clarify_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Setzt den Event-Hook für die Gateway/UI-Benachrichtigung (None entfernt ihn).
+pub fn set_clarify_event_hook(hook: Option<Arc<dyn Fn(Value) + Send + Sync>>) {
+    *clarify_lock(&CLARIFY_EVENT_HOOK) = hook;
+}
+
+pub(crate) fn emit_clarify_event(payload: &Value) {
+    if let Some(h) = clarify_lock(&CLARIFY_EVENT_HOOK).as_ref() {
+        h(payload.clone());
+    }
+}
+
+/// Alle ausstehenden Clarify-Anfragen (für `GET /api/clarify/pending`).
+pub fn pending_clarifies() -> Vec<Value> {
+    let guard = clarify_lock(&CLARIFY_PENDING);
+    guard
+        .iter()
+        .map(|(id, p)| {
+            json!({
+                "id": id,
+                "session_id": p.session_id,
+                "questions": p.questions,
+            })
+        })
+        .collect()
+}
+
+/// Beantwortet eine ausstehende Clarify-Anfrage. `false` = unbekannt/abgelaufen.
+pub fn answer_clarify(id: &str, answers: Value) -> bool {
+    let entry = clarify_lock(&CLARIFY_PENDING).remove(id);
+    match entry {
+        Some(e) => e.tx.send((answers, "submitted".to_string())).is_ok(),
+        None => false,
+    }
+}
+
+/// Storniert eine ausstehende Clarify-Anfrage (z. B. Session-Reset).
+pub fn cancel_clarify(id: &str) -> bool {
+    let entry = clarify_lock(&CLARIFY_PENDING).remove(id);
+    match entry {
+        Some(e) => e.tx.send((json!({}), "cancelled".to_string())).is_ok(),
+        None => false,
+    }
+}
+
+// ── Phase 2: Generischer Agent-Event-Hook + Turn-Registry (Stop/Steering) ───────
+/// Gateway-Hook für alle Agent-Runtime-Events (Fallback, Kompression, Approval, Delegation).
+type AgentEventHook = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) static AGENT_EVENT_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<AgentEventHook>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Setzt den Event-Hook für Gateway/UI-Benachrichtigungen (None entfernt ihn).
+pub fn set_agent_event_hook(hook: Option<Arc<dyn Fn(Value) + Send + Sync>>) {
+    *clarify_lock(&AGENT_EVENT_HOOK) = hook;
+}
+
+/// Emittet ein Agent-Event an den registrierten Hook (Gateway → WS-Broadcast).
+/// Phase 3: auch von hermes-platforms genutzt (platform_message/platform_delivered).
+pub fn emit_agent_event(payload: Value) {
+    if let Some(h) = clarify_lock(&AGENT_EVENT_HOOK).as_ref() {
+        h(payload);
+    }
+}
+
+pub(crate) fn emit_stream_delta(event_type: &str, session_id: &str, delta: &str) {
+    emit_agent_event(json!({
+        "type": event_type,
+        "session_id": session_id,
+        "delta": delta,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    }));
+}
+
+/// Boxed Future für die dynamische MCP-Tool-Bridge (`hermes-gateway` → `hermes-agent`).
+pub type McpBoxFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
+pub type McpListToolsFn = Arc<dyn Fn() -> McpBoxFuture<Vec<Value>> + Send + Sync>;
+pub type McpCallToolFn =
+    Arc<dyn Fn(String, Value) -> McpBoxFuture<Result<String, String>> + Send + Sync>;
+
+/// Gateway-Bridge für dynamisch konfigurierte MCP-Server-Tools (Schema-Abruf + `tools/call`).
+#[derive(Clone)]
+pub struct McpToolBridge {
+    pub list_tools: McpListToolsFn,
+    pub call_tool: McpCallToolFn,
+}
+
+static MCP_TOOL_BRIDGE: std::sync::LazyLock<std::sync::Mutex<Option<McpToolBridge>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Registriert die MCP-Tool-Bridge (vom Gateway beim Start gesetzt, `None` entfernt sie).
+pub fn set_mcp_tool_bridge(bridge: Option<McpToolBridge>) {
+    *clarify_lock(&MCP_TOOL_BRIDGE) = bridge;
+}
+
+/// Liefert alle aktuell über die MCP-Bridge verfügbaren OpenAI-Funktions-Schemas.
+pub async fn list_bridged_mcp_tools() -> Vec<Value> {
+    let bridge = clarify_lock(&MCP_TOOL_BRIDGE).clone();
+    match bridge {
+        Some(b) => (b.list_tools)().await,
+        None => Vec::new(),
+    }
+}
+
+/// Ruft ein dynamisches MCP-Tool (`mcp__<server>__<tool>`) über die registrierte Bridge auf.
+pub async fn call_bridged_mcp_tool(name: &str, args: Value) -> Result<String, String> {
+    let bridge = clarify_lock(&MCP_TOOL_BRIDGE).clone();
+    match bridge {
+        Some(b) => (b.call_tool)(name.to_string(), args).await,
+        None => Err(format!(
+            "MCP-Tool '{}' ist nicht verfügbar (keine MCP-Bridge registriert).",
+            name
+        )),
+    }
+}
+
+/// Handle eines aktiven Turns (Phase 2.4 Stop/Steering + kooperative Notify-Auslösung).
+pub struct TurnHandle {
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+static ACTIVE_TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<TurnHandle>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn turn_lock() -> std::sync::MutexGuard<'static, HashMap<String, Arc<TurnHandle>>> {
+    clarify_lock(&ACTIVE_TURNS)
+}
+
+/// Registriert einen neuen aktiven Turn für die Session (ersetzt ein bestehendes Eintrag).
+/// Liefert Handle (Cancel-Flag) + Receiver für Out-of-Band-Steering-Nachrichten.
+pub fn register_turn(
+    session_id: &str,
+) -> (
+    Arc<TurnHandle>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = Arc::new(TurnHandle {
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        steer_tx: tx,
+    });
+    turn_lock().insert(session_id.to_string(), handle.clone());
+    (handle, rx)
+}
+
+/// Entfernt den aktiven Turn einer Session.
+pub fn unregister_turn(session_id: &str) {
+    turn_lock().remove(session_id);
+}
+
+/// Entfernt den aktiven Turn nur dann, wenn genau dieses Handle noch registriert ist
+/// (verhindert, dass ein auslaufender Turn einen bereits gestarteten Nachfolge-Turn austragen kann).
+pub(crate) fn unregister_turn_if_same(session_id: &str, handle: &Arc<TurnHandle>) {
+    let mut guard = turn_lock();
+    if guard.get(session_id).is_some_and(|cur| Arc::ptr_eq(cur, handle)) {
+        guard.remove(session_id);
+    }
+}
+
+pub(crate) async fn wait_for_turn_cancel(handle: &TurnHandle) {
+    loop {
+        // Notified VOR dem Flag-Check anlegen, damit kein Wakeup verloren geht.
+        let notified = handle.cancel_notify.notified();
+        if handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) async fn await_or_cancel<F, T>(handle: &TurnHandle, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_for_turn_cancel(handle) => None,
+        res = fut => Some(res),
+    }
+}
+
+/// Fordert das Stoppen eines aktiven Turns an. `false` = kein aktiver Turn für die Session.
+static SESSION_BG_JOBS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::OnceLock::new();
+
+fn session_bg_jobs_map() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
+    SESSION_BG_JOBS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn track_session_bg_job(session_id: &str, job_id: &str) {
+    if let Ok(mut guard) = session_bg_jobs_map().lock() {
+        let list = guard.entry(session_id.to_string()).or_default();
+        if !list.iter().any(|x| x == job_id) {
+            list.push(job_id.to_string());
+        }
+    }
+}
+
+pub(crate) fn clear_session_bg_job(session_id: &str, job_id: &str) {
+    if let Ok(mut guard) = session_bg_jobs_map().lock()
+        && let Some(list) = guard.get_mut(session_id)
+    {
+        list.retain(|x| x != job_id);
+        if list.is_empty() {
+            guard.remove(session_id);
+        }
+    }
+}
+
+/// Entnimmt alle in dieser Session noch ungesammelten Hintergrund-Job-IDs (nach Turn-Ende).
+pub fn take_session_bg_jobs(session_id: &str) -> Vec<String> {
+    session_bg_jobs_map()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(session_id))
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_turn_cancelled(session_id: &str) -> bool {
+    turn_lock()
+        .get(session_id)
+        .map(|h| h.cancel.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+pub fn request_abort(session_id: &str) -> bool {
+    let guard = turn_lock();
+    match guard.get(session_id) {
+        Some(h) => {
+            h.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.cancel_notify.notify_waiters();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Stellt eine Out-of-Band-Nutzer-Nachricht für den nächsten Tool-Schritt eines aktiven Turns ein.
+/// Lehnt ab (`false`), wenn kein aktiver Turn läuft oder bereits abgebrochen wird.
+pub fn steer_turn(session_id: &str, message: String) -> bool {
+    let guard = turn_lock();
+    match guard.get(session_id) {
+        Some(h) => {
+            if h.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            h.steer_tx.send(message).is_ok()
+        }
+        None => false,
+    }
+}
+
+/// Stage B: One-shot-Completion OHNE Session-Kontext — JSON-RPC-Backend für `llm.oneshot`
+/// und manuelle Kompression (`session.compress`). Nutzt die konfigurierte Provider-Auflösung.
+pub async fn oneshot_completion(
+    db: &Arc<StateDb>,
+    prompt: &str,
+    max_tokens: Option<u32>,
+) -> Result<String> {
+    let configs = db.get_all_configs()?;
+    let model = configs
+        .get("model")
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| configs.get("model.default").filter(|m| !m.trim().is_empty()))
+        .cloned()
+        .unwrap_or_else(|| "qwen3.5-9b-evil".to_string());
+
+    // Provider-Auflösung (Base-URL + API-Key + custom.endpoint.url) — gleiche Logik wie run_turn.
+    let (_provider_name, base_url, api_key) = AgentLoop::resolve_primary_endpoint(&configs);
+    let timeout_secs = AgentLoop::resolve_timeout_secs(
+        &configs,
+        &["agent.timeout", "auxiliary.compression.timeout", "compression.timeout"],
+        300,
+    );
+
+    let provider = InferenceProvider::new_with_timeout(base_url, api_key, timeout_secs);
+    let resp = provider
+        .chat_completion_typed(
+            &model,
+            &[json!({ "role": "user", "content": prompt })],
+            None,
+            Some(0.2),
+            max_tokens.or_else(|| Some(AgentLoop::resolve_max_tokens(&configs))),
+        )
+        .await?;
+    compression::parse_summary_response(&resp)
+        .ok_or_else(|| anyhow::anyhow!("One-shot-Completion: leere Antwort vom Provider"))
+}
+
+pub(crate) enum CompSummaryOutcome {
+    Summary(String),
+    Empty,
+    Failed(String),
+    Cancelled,
+}
+
+pub(crate) async fn request_compression_summary(
+    provider: &InferenceProvider,
+    comp_model: &str,
+    main_model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    turn_handle: Option<&Arc<TurnHandle>>,
+) -> CompSummaryOutcome {
+    let messages = [json!({ "role": "user", "content": prompt })];
+    let fallback_allowed = !main_model.trim().is_empty() && comp_model != main_model;
+    let candidates: &[&str] = if fallback_allowed {
+        &[comp_model, main_model]
+    } else {
+        &[comp_model]
+    };
+
+    let mut last_err = String::new();
+    for &candidate in candidates {
+        let res = match turn_handle {
+            Some(handle) => {
+                await_or_cancel(
+                    handle,
+                    provider.chat_completion_typed(
+                        candidate,
+                        &messages,
+                        None,
+                        Some(0.2),
+                        Some(max_tokens),
+                    ),
+                )
+                .await
+            }
+            None => Some(
+                provider
+                    .chat_completion_typed(candidate, &messages, None, Some(0.2), Some(max_tokens))
+                    .await,
+            ),
+        };
+        match res {
+            None => return CompSummaryOutcome::Cancelled,
+            Some(Ok(v)) => {
+                return match compression::parse_summary_response(&v) {
+                    Some(text) => CompSummaryOutcome::Summary(text),
+                    None => CompSummaryOutcome::Empty,
+                };
+            }
+            Some(Err(e)) => {
+                last_err = e.message;
+            }
+        }
+    }
+    CompSummaryOutcome::Failed(last_err)
+}
+
+/// Führt eine manuelle Session-Komprimierung (`/compact`, `session.compress`) durch:
+/// nutzt `compression.model` (Fallback: Hauptmodell) und bewahrt Kopf- sowie letzte Turn-Gruppe.
+pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Result<Value> {
+    let msgs_with_ids = db.get_messages_with_ids(session_id)?;
+    if msgs_with_ids.len() < 4 {
+        return Ok(json!({
+            "ok": false,
+            "reason": "zu wenige Messages für Kompression (<4)"
+        }));
+    }
+    let configs = db.get_all_configs()?;
+    let main_model = configs
+        .get("model")
+        .filter(|m| !m.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "default".to_string());
+    let comp_model = configs
+        .get("compression.model")
+        .filter(|m| !m.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| main_model.clone());
+    let comp_cfg = compression::CompressionConfig::from_configs(&configs);
+    let (_provider_name, base_url, api_key) = AgentLoop::resolve_primary_endpoint(&configs);
+    let timeout_secs = AgentLoop::resolve_timeout_secs(
+        &configs,
+        &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+        180,
+    );
+    let provider = InferenceProvider::new_with_timeout(base_url, api_key, timeout_secs);
+
+    let msgs: Vec<Message> = msgs_with_ids.iter().map(|(_, m)| m.clone()).collect();
+    let plan = compression::plan_manual_compression(&msgs);
+    let (middle, middle_ids, prev_summary, summary_rowid, saved_tokens) = match plan {
+        Some(p) => {
+            let prev = p
+                .summary_index
+                .and_then(|i| msgs[i].content.as_deref())
+                .map(|c| {
+                    c.trim_start_matches(compression::COMPACTION_MARKER)
+                        .trim()
+                        .to_string()
+                });
+            let mid: Vec<Message> = (p.head_end..p.tail_start)
+                .filter(|&i| Some(i) != p.summary_index)
+                .map(|i| msgs[i].clone())
+                .collect();
+            let mid_ids: Vec<i64> = (p.head_end..p.tail_start)
+                .filter(|&i| Some(i) != p.summary_index)
+                .map(|i| msgs_with_ids[i].0)
+                .collect();
+            let s_rowid = p.summary_index.map(|i| msgs_with_ids[i].0);
+            (mid, mid_ids, prev, s_rowid, p.middle_tokens)
+        }
+        None => {
+            // Fallback falls alle Nachrichten zu einer einzelnen großen Turn-Gruppe gehören:
+            // letzte 2 Nachrichten behalten, Rest zusammenfassen
+            let keep = msgs.len().saturating_sub(2);
+            if keep < 2 {
+                return Ok(json!({
+                    "ok": false,
+                    "reason": "zu wenige komprimierbare Nachrichten"
+                }));
+            }
+            let mid = msgs[..keep].to_vec();
+            let mid_ids: Vec<i64> = msgs_with_ids[..keep].iter().map(|(id, _)| *id).collect();
+            let tok: u64 = mid.iter().map(|m| compression::message_tokens(m) as u64).sum();
+            (mid, mid_ids, None, None, tok)
+        }
+    };
+
+    let turns_text = compression::render_turns(&middle);
+    let prompt = compression::build_summary_prompt(prev_summary.as_deref(), &turns_text);
+    let summary = match request_compression_summary(
+        &provider,
+        &comp_model,
+        &main_model,
+        &prompt,
+        4096,
+        None,
+    )
+    .await
+    {
+        CompSummaryOutcome::Summary(s) => s,
+        CompSummaryOutcome::Empty => anyhow::bail!("Kompression: leere Antwort vom Modell"),
+        CompSummaryOutcome::Failed(e) => anyhow::bail!("Kompression fehlgeschlagen: {e}"),
+        CompSummaryOutcome::Cancelled => anyhow::bail!("Kompression abgebrochen"),
+    };
+    let summary = compression::truncate_chars(&summary, comp_cfg.summary_max_chars);
+
+    let deactivated = db.deactivate_messages(session_id, &middle_ids).unwrap_or(0);
+    if let Some(rowid) = summary_rowid {
+        let _ = db.update_message_content(
+            rowid,
+            &format!("{}{}", compression::COMPACTION_MARKER, summary),
+        );
+    } else {
+        let summary_msg = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::System,
+            content: Some(format!("{}{}", compression::COMPACTION_MARKER, summary)),
+            reasoning: None,
+            tool_call_id: None,
+            tool_calls: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let _ = db.append_message(session_id, &summary_msg);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "session_id": session_id,
+        "model": comp_model,
+        "deactivated_messages": deactivated,
+        "saved_tokens": saved_tokens,
+    }))
+}
+
+/// RAII-Cleanup: Registry-Eintrag wird auf jedem Exit-Pfad von `run_turn` entfernt (nur falls identisches Handle).
+pub(crate) struct TurnGuard(pub(crate) String, pub(crate) Arc<TurnHandle>);
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        unregister_turn_if_same(&self.0, &self.1);
+    }
+}

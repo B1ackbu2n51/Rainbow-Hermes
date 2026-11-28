@@ -1,0 +1,341 @@
+use super::{AppState, GatewayServer};
+use crate::*;
+use axum::{
+    extract::{Query, State},
+    response::Json,
+};
+use serde_json::json;
+use super::types::{
+    ContentPayload, CronIdPayload, CronTogglePayload, FileQuery, PathPayload, SaveArtifactPayload,
+    emit_bus_json,
+};
+
+impl GatewayServer {
+    /// K-03: Echter Cron-Scheduler-Task. Alle 20 s werden fällige Jobs ermittelt und
+    /// sequenziell über den Agenten ausgeführt; Ergebnis landet in der echten History.
+    pub(super) async fn cron_scheduler_task(state: AppState) {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+        // Der erste Tick feuert sofort — überspringen, damit wir nicht beim Start ausführen.
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            // Stufe 3 (Multi-Profile Cron): alle bereits geladenen Profile sowie existierende
+            // lokale Profile aus profiles.json in-process ticken (Parität zu `hermes serve`).
+            if state.db.current().is_file_backed() {
+                for name in crate::phase45_api::list_existing_profile_names() {
+                    let _ = state.profile_pool.get_or_open(&name);
+                }
+            }
+            let runtimes = state.profile_pool.list_loaded();
+            let now = chrono::Utc::now();
+
+            for rt in runtimes {
+                let state_c = state.clone();
+                let rt_c = Arc::clone(&rt);
+                hermes_state::scope_profile_db(Arc::clone(&rt.db), async move {
+                    let paused = rt_c
+                        .db
+                        .get_config("pause.active")
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .map(|v| v.get("at").is_some())
+                        .unwrap_or(false);
+                    if paused {
+                        return;
+                    }
+                    let due_jobs: Vec<CronJob> = rt_c.cron_scheduler.due_jobs(now).await;
+                    for job in due_jobs {
+                        rt_c.cron_scheduler.mark_running(&job.id).await;
+                        tracing::info!(profile = %rt_c.name, job_id = %job.id, "Cron-Job fällig — führe aus");
+
+                        let cron_session = format!("cron_{}", job.id);
+                        let _ = rt_c.db.create_session(&cron_session, "cron", None);
+                        let t0 = std::time::Instant::now();
+                        match rt_c.agent.run_turn(&cron_session, &job.prompt).await {
+                            Ok(turn) => {
+                                let duration = t0.elapsed().as_millis() as u64;
+                                rt_c.cron_scheduler
+                                    .record_run(&job.id, &job.title, "success", duration, &turn.response)
+                                    .await;
+                            }
+                            Err(e) => {
+                                let duration = t0.elapsed().as_millis() as u64;
+                                let err_msg = e.to_string();
+                                rt_c.cron_scheduler
+                                    .record_run(&job.id, &job.title, "error", duration, &err_msg)
+                                    .await;
+                            }
+                        }
+                        rt_c.cron_scheduler
+                            .advance_job(&job.id, chrono::Utc::now())
+                            .await;
+
+                        let _ = state_c.event_bus.send(format!(
+                            "cron [{}]: Job '{}' abgeschlossen",
+                            rt_c.name, job.title
+                        ));
+                        emit_bus_json(
+                            &state_c.event_bus,
+                            "cron_changed",
+                            json!({
+                                "profile": rt_c.name,
+                                "job_id": job.id,
+                                "title": job.title
+                            }),
+                        );
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+
+    /* ----------------------------------------------------------------------
+    ARTIFACTS HANDLERS
+    ---------------------------------------------------------------------- */
+    pub(super) async fn artifacts_list_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let items = ArtifactsManager::list_with_db(Some(&state.db));
+        Json(json!({ "artifacts": items }))
+    }
+
+    pub(super) async fn artifacts_read_handler(
+        State(state): State<AppState>,
+        Query(q): Query<FileQuery>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::read_content_with_db(&q.path, Some(&state.db)) {
+            Ok(c) => Json(json!({ "success": true, "content": c })),
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn artifacts_open_handler(
+        State(state): State<AppState>,
+        Json(p): Json<PathPayload>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::open_external_with_db(&p.path, Some(&state.db)) {
+            Ok(_) => Json(json!({ "success": true })),
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn artifacts_save_handler(
+        State(state): State<AppState>,
+        Json(p): Json<SaveArtifactPayload>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::save_generated(
+            p.title.as_deref(),
+            p.kind.as_deref(),
+            p.ext.as_deref(),
+            &p.content,
+            Some(&state.db),
+        ) {
+            Ok(item) => {
+                emit_bus_json(
+                    &state.event_bus,
+                    "artifacts_changed",
+                    json!({ "path": item.path, "id": item.id }),
+                );
+                Json(json!({ "success": true, "artifact": item }))
+            }
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn artifacts_open_html_handler(
+        State(state): State<AppState>,
+        Json(p): Json<ContentPayload>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::open_temp_html(&p.content, true) {
+            Ok(staged_path) => {
+                emit_bus_json(
+                    &state.event_bus,
+                    "artifacts_changed",
+                    json!({ "path": staged_path }),
+                );
+                Json(json!({ "success": true, "path": staged_path }))
+            }
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn artifacts_delete_handler(
+        State(state): State<AppState>,
+        Json(p): Json<PathPayload>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::delete_with_db(&p.path, Some(&state.db)) {
+            Ok(_) => {
+                emit_bus_json(
+                    &state.event_bus,
+                    "artifacts_changed",
+                    json!({ "deleted": p.path }),
+                );
+                Json(json!({ "success": true, "ok": true }))
+            }
+            Err(e) => Json(json!({ "success": false, "ok": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn artifacts_clear_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        match ArtifactsManager::clear_all_with_db(Some(&state.db)) {
+            Ok(removed) => {
+                let _ = state
+                    .desktop_state
+                    .update_snapshot(crate::desktop_bridge::PreviewSnapshotPatch {
+                        open: Some(false),
+                        url: Some(String::new()),
+                        title: Some(String::new()),
+                        content: Some(String::new()),
+                        ..Default::default()
+                    });
+                emit_bus_json(
+                    &state.event_bus,
+                    "artifacts_changed",
+                    json!({ "cleared": removed }),
+                );
+                Json(json!({ "success": true, "ok": true, "deleted": removed }))
+            }
+            Err(e) => Json(json!({ "success": false, "ok": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn sessions_clear_all_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        match state.db.clear_all_chat_history() {
+            Ok((deleted_sessions, deleted_messages)) => {
+                let _ = state.db.set_config("artifacts.dismissed", "[]");
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "sessions.changed",
+                        "reason": "clear_all",
+                        "deleted_sessions": deleted_sessions
+                    })
+                    .to_string(),
+                );
+                Json(json!({
+                    "ok": true,
+                    "deleted_sessions": deleted_sessions,
+                    "deleted_messages": deleted_messages
+                }))
+            }
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn preview_snapshot_get_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        Json(json!({ "ok": true, "snapshot": state.desktop_state.get_snapshot() }))
+    }
+
+    pub(super) async fn preview_snapshot_post_handler(
+        State(state): State<AppState>,
+        Json(patch): Json<crate::desktop_bridge::PreviewSnapshotPatch>,
+    ) -> Json<serde_json::Value> {
+        let snap = state.desktop_state.update_snapshot(patch);
+        Json(json!({ "ok": true, "snapshot": snap }))
+    }
+
+    /* ----------------------------------------------------------------------
+    CRON AUTOMATION HANDLERS
+    ---------------------------------------------------------------------- */
+    pub(super) async fn cron_jobs_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let jobs = state.active_cron_scheduler().list_jobs().await;
+        Json(json!({ "jobs": jobs }))
+    }
+
+    pub(super) async fn cron_create_handler(
+        State(state): State<AppState>,
+        Json(job): Json<CronJob>,
+    ) -> Json<serde_json::Value> {
+        let job_id = job.id.clone();
+        state.active_cron_scheduler().add_job(job).await;
+        emit_bus_json(&state.event_bus, "cron_changed", json!({ "job_id": job_id }));
+        Json(json!({ "success": true }))
+    }
+
+    pub(super) async fn cron_update_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<crate::bots_and_cron::CronUpdatePayload>,
+    ) -> Json<serde_json::Value> {
+        match state.active_cron_scheduler().update_job(payload).await {
+            Ok(job) => {
+                emit_bus_json(&state.event_bus, "cron_changed", json!({ "job_id": job.id }));
+                Json(json!({ "success": true, "job": job }))
+            }
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn cron_toggle_handler(
+        State(state): State<AppState>,
+        Json(p): Json<CronTogglePayload>,
+    ) -> Json<serde_json::Value> {
+        match state.active_cron_scheduler().toggle_job(&p.id, p.enabled).await {
+            Ok(_) => {
+                emit_bus_json(&state.event_bus, "cron_changed", json!({ "job_id": p.id, "enabled": p.enabled }));
+                Json(json!({ "success": true }))
+            }
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub async fn cron_run_now_handler(
+        State(state): State<AppState>,
+        Json(p): Json<CronIdPayload>,
+    ) -> Json<serde_json::Value> {
+        let jobs = state.active_cron_scheduler().list_jobs().await;
+        if let Some(j) = jobs.into_iter().find(|j| j.id == p.id) {
+            let t0 = std::time::Instant::now();
+            let cron_session = format!("cron_{}", p.id);
+            let _ = state.db.create_session(&cron_session, "cron", None);
+            let res = match state.active_agent().run_turn(&cron_session, &j.prompt).await {
+                Ok(turn) => {
+                    let duration = t0.elapsed().as_millis() as u64;
+                    state
+                        .active_cron_scheduler()
+                        .record_run(&j.id, &j.title, "success", duration, &turn.response)
+                        .await;
+                    json!({ "success": true, "output": turn.response, "duration_ms": duration })
+                }
+                Err(e) => {
+                    let duration = t0.elapsed().as_millis() as u64;
+                    let err_msg = e.to_string();
+                    state
+                        .active_cron_scheduler()
+                        .record_run(&j.id, &j.title, "error", duration, &err_msg)
+                        .await;
+                    json!({ "success": false, "error": err_msg, "duration_ms": duration })
+                }
+            };
+            emit_bus_json(&state.event_bus, "cron_changed", json!({ "job_id": j.id }));
+            Json(res)
+        } else {
+            Json(json!({ "success": false, "error": "Job nicht gefunden" }))
+        }
+    }
+
+    pub(super) async fn cron_delete_handler(
+        State(state): State<AppState>,
+        Json(p): Json<CronIdPayload>,
+    ) -> Json<serde_json::Value> {
+        match state.active_cron_scheduler().delete_job(&p.id).await {
+            Ok(_) => {
+                emit_bus_json(&state.event_bus, "cron_changed", json!({ "removed_job": p.id }));
+                Json(json!({ "success": true }))
+            }
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn cron_history_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let hist = state.active_cron_scheduler().list_history().await;
+        Json(json!({ "history": hist }))
+    }
+
+}

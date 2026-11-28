@@ -1,0 +1,46 @@
+﻿[workspace]
+members = [
+    "crates/hermes-types",
+    "crates/hermes-state",
+    "crates/hermes-auth",
+    "crates/hermes-providers",
+    "crates/hermes-tools",
+    "crates/hermes-pm",
+    "crates/hermes-agent",
+    "crates/hermes-platforms",
+    "crates/hermes-plugins",
+    "crates/hermes-skills",
+    "crates/hermes-gateway",
+    "crates/hermes-tui",
+    "crates/hermes-cli", "crates/hermes-desktop", "crates/hermes-installer", "crates/hermes-dev-tools",
+    "crates/hermes-testkit",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.1"
+edition = "2024"
+authors = ["B1ackbu2n51", "Qwen 3.8 27B", "Google Gemini", "Nous Research", "Hermes Rust Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1.42", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+async-trait = "0.1"
+# Phase 3: Chat-Plattform-Runtimes (Discord Gateway-WS, Slack-Signature)
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+
+[profile.release]
+strip = "symbols"

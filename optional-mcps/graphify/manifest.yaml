@@ -1,0 +1,23 @@
+manifest_version: 1
+
+name: graphify
+description: 'Graphify Codebase Knowledge Graph: Tree-sitter AST, community clustering, shortest call paths, and Obsidian export.'
+source: https://github.com/graphify/graphify
+
+transport:
+  type: stdio
+  command: python
+  args:
+    - -m
+    - graphify
+
+auth:
+  type: none
+
+suggest:
+  keywords:
+    - graphify
+    - knowledge graph
+    - code map
+    - architecture
+    - ast

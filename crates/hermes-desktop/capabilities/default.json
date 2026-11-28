@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "hermes-local-gateway",
+  "description": "Erlaubt den lokalen Hermes-Webviews (main, quick-entry, pet-overlay, wake-indicator) Zugriff auf native Tauri-Commands und Events.",
+  "windows": ["main", "quick-entry", "pet-overlay", "wake-indicator", "lm-monitor"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-hide",
+    "core:window:allow-close",
+    "core:window:allow-set-focus"
+  ]
+}

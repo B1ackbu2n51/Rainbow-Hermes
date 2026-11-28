@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""Python plugin bridge runtime (WP-2.2) — full-lifecycle JSON-RPC shim over stdio.
+
+Extends the WP-0.3 spike protocol (_bridge/bootstrap.py) from ``init | hook | ping`` to a
+complete plugin lifecycle for all six upstream kind families:
+
+  Request : {"id": <int>, "method": M, "params": {...}}   (one JSON object per line on stdin)
+  Response: {"id": <int>, "ok": true,  "result": ...}
+            or {"id": <int>, "ok": false, "error": "<message>", "error_type": "<ExcName>"}
+
+Methods:
+  load         params: plugin_dir (path), kind ("general" | "memory-provider" | "model-provider"
+                       | "context-engine" | "image-gen" | "delegation" | "platform-adapter"),
+                       module_name (optional, platform adapters; default "adapter"),
+                       extra_sys_path (optional list of dirs appended to sys.path — e.g. the
+                       upstream hermes-agent checkout root so ``agent.*`` / ``tools.*`` resolve),
+                       force (optional bool: re-import even if this dir is already loaded).
+               Imports the plugin exactly like upstream does for its kind and returns an info dict:
+                 general          {"name", "hooks": [...], "tools": [{name, description}],
+                                    "cli_commands": [...]}
+                 memory-provider  {"name", "provider_name", "kind": "memory-provider",
+                                    "tool_count"}
+                 model-provider   {"name", "profiles": [{...JSON-safe profile fields...}]}
+                 context-engine / image-gen / delegation
+                                  {"name", "provider_name", "kind": ...}
+                 platform-adapter {"name", "classes": [...], "functions": [...]}
+  call_hook    params: name (str), payload (object of keyword arguments).
+               general plugins: calls the hook registered under ``name`` with **payload.
+               provider kinds:  calls the loaded instance's method ``name(**payload)`` — this is
+                                 how lifecycle methods (initialize, sync_turn, prefetch, shutdown,
+                                 route_task, generate, compress, ...) are driven.
+  list_tools   params: {}. general: registered tools; memory-provider: get_tool_schemas();
+               other provider kinds: [] (their surface is the instance method set).
+  call_tool    params: name (str), args (object). general: tool handler(**args);
+               memory-provider: handle_tool_call(name, args) — returns the JSON string verbatim;
+               image-gen: generate(prompt=..., **args); delegation: route_task(task=..., config=...);
+               context-engine / other instance methods by name.
+  capabilities params: {}. load info + python version, plugin dir and kind (the "info" surface).
+  unload       params: {}. Drops the loaded module/instance from sys.modules; subsequent calls
+               fail with a clean error until the next load.
+  ping         -> "pong".
+
+Entry-point resolution mirrors upstream per kind:
+  general          — package import of <plugin_dir>/__init__.py (spec with
+                     submodule_search_locations so relative imports resolve), then register(ctx).
+  memory-provider  — same import; register(ctx) captured by a collector that records
+                     ctx.register_memory_provider(instance); fallback: first MemoryProvider
+                     subclass in the module, instantiated (upstream _load_provider_from_dir).
+  model-provider   — package import; profiles registered via providers.register_provider() during
+                     the import are diffed against a pre-import snapshot of the registry.
+  context-engine / image-gen / delegation — same import; register(ctx) captured through
+                     ctx.register_context_engine / register_image_gen_provider /
+                     register_delegation_provider; fallback: subclass scan + instantiation.
+  platform-adapter — <plugin_dir>/<module_name>.py imported and introspected (classes/functions),
+                     no servers started (same scope as the WP-0.3 spike).
+
+Contract modules (agent.memory_provider, tools.registry, hermes_cli.config, providers, ...) are
+resolved from ``extra_sys_path`` when possible; only what genuinely does not resolve is replaced
+by a minimal in-shim stand-in so synthetic test plugins import unmodified. Third-party modules
+that no finder can resolve are auto-stubbed (WP-0.3 behavior) — never shadowing real imports.
+
+Stdlib only, no pip packages. All logs go to stderr; stdout carries protocol lines only.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import threading
+import traceback
+import types
+
+STATE: dict = {"loaded": False, "kind": None, "plugin_dir": None, "info": {}, "hooks": {},
+               "tools": {}, "cli_commands": [], "instance": None, "profiles": [],
+               "module": None, "_adapter_pkg": None}
+
+
+def _log(message: str) -> None:
+    print(f"[bridge-shim] {message}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Auto-stub finder (WP-0.3 behavior): stubs only modules no other finder can
+# resolve, so a bare CPython never chokes on missing third-party dependencies.
+# ---------------------------------------------------------------------------
+
+class _Anything:
+    """Permissive stand-in object: instantiable/callable with anything, falsy."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __getattr__(self, name):
+        return self
+
+    def __iter__(self):
+        return iter(())
+
+    def __bool__(self):
+        return False
+
+
+class _StubLoader(importlib.abc.Loader):
+    def __init__(self, module: types.ModuleType) -> None:
+        self._module = module
+
+    def create_module(self, spec):  # noqa: D102 - importlib protocol
+        return self._module
+
+    def exec_module(self, module):  # noqa: D102 - importlib protocol
+        pass
+
+
+_STUB_ATTR_CACHE: dict[str, type] = {}
+
+
+def _stub_attr(dotted_path: str) -> type:
+    if dotted_path not in _STUB_ATTR_CACHE:
+        leaf = dotted_path.rsplit(".", 1)[-1]
+        bases = (_Anything, BaseException) if leaf.endswith(("Error", "Exception")) else (_Anything,)
+        _STUB_ATTR_CACHE[dotted_path] = type(
+            f"Stub{len(_STUB_ATTR_CACHE)}", bases, {"__getattr__": lambda self, name: self}
+        )
+    return _STUB_ATTR_CACHE[dotted_path]
+
+
+def _make_stub_module(name: str) -> types.ModuleType:
+    module = types.ModuleType(name)
+    module.__path__ = []  # mark as package so submodule requests keep coming to us
+    # Neutral values for version probes (`from X import __version__`): without them the
+    # from-import falls back to importing `X.__version__` AS A SUBMODULE (the stub finder
+    # would happily create one), and real packages like `requests` then choke on a module
+    # where they expect a version string. Falsy values make probes behave as "not present".
+    module.__version__ = ""
+    module.__all__ = []
+
+    def _module_getattr(attr_name: str, _name: str = name):
+        if attr_name.startswith("__") and attr_name.endswith("__"):
+            raise AttributeError(attr_name)
+        return _stub_attr(f"{_name}.{attr_name}")
+
+    module.__getattr__ = _module_getattr  # PEP 562 module-level __getattr__
+    return module
+
+
+def _importing_from_site_packages() -> bool:
+    """True when any caller frame lives inside an installed package tree (site/dist-packages)."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        file = frame.f_globals.get("__file__") or ""
+        normalized = file.replace("\\", "/")
+        if "site-packages" in normalized or "dist-packages" in normalized:
+            return True
+        frame = frame.f_back
+    return False
+
+
+class _AutoStubFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in sys.builtin_module_names:
+            return None
+        for finder in sys.meta_path:
+            if finder is self:
+                continue
+            try:
+                spec = finder.find_spec(name, path, target)
+            except Exception:
+                spec = None
+            if spec is not None:
+                return None  # resolvable normally -> never shadow it
+        # Optional-dependency probes made by REAL installed packages (e.g. requests trying
+        # `import simplejson` before falling back to stdlib json, or version probes like
+        # `from chardet import __version__`) must fail with ImportError — a permissive stub
+        # would let the package silently run on stand-ins and break at call time. Plugin and
+        # in-tree code (no site-packages frame) keeps the WP-0.3 auto-stub behavior.
+        if _importing_from_site_packages():
+            return None
+        module = _make_stub_module(name)
+        sys.modules[name] = module
+        return importlib.machinery.ModuleSpec(name, _StubLoader(module), is_package=True)
+
+
+def _install_stub_finder() -> None:
+    if not any(isinstance(f, _AutoStubFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _AutoStubFinder())
+
+
+# ---------------------------------------------------------------------------
+# Minimal contract stand-ins — installed ONLY when the real module does not
+# resolve (synthetic test plugins without an upstream checkout on the path).
+# Real checkouts are never shadowed.
+# ---------------------------------------------------------------------------
+
+def _resolves(dotted: str) -> bool:
+    """True when a REAL finder (not the auto-stub fallback) can resolve ``dotted``."""
+    stub_finders = [f for f in sys.meta_path if isinstance(f, _AutoStubFinder)]
+    if not stub_finders:
+        try:
+            return importlib.util.find_spec(dotted) is not None
+        except Exception:
+            return False
+    saved = list(sys.meta_path)
+    sys.meta_path[:] = [f for f in sys.meta_path if f not in stub_finders]
+    try:
+        return importlib.util.find_spec(dotted) is not None
+    except Exception:
+        return False
+    finally:
+        sys.meta_path[:] = saved
+
+
+def _ensure_module(name: str, package: bool = False) -> types.ModuleType:
+    if name in sys.modules:
+        return sys.modules[name]
+    module = types.ModuleType(name)
+    if package or "." in name:
+        module.__path__ = []
+    sys.modules[name] = module
+    parent_name, _, child = name.rpartition(".")
+    if parent_name and parent_name in sys.modules:
+        setattr(sys.modules[parent_name], child, module)
+    return module
+
+
+def _install_contract_fallbacks() -> None:
+    """Install minimal contract modules for whatever does not resolve. Idempotent."""
+
+    # -- agent.* -------------------------------------------------------------
+    if not _resolves("agent.memory_provider"):
+        mod = _ensure_module("agent.memory_provider")
+
+        class MemoryProvider:  # noqa: N801 - mirrors the upstream ABC name
+            """Minimal stand-in for agent.memory_provider.MemoryProvider (upstream defaults)."""
+
+            @property
+            def name(self) -> str:
+                raise NotImplementedError
+
+            def is_available(self) -> bool:
+                return True
+
+            def initialize(self, session_id: str, **kwargs):
+                pass
+
+            def unavailable_reason(self) -> str:
+                return ""
+
+            def system_prompt_block(self) -> str:
+                return ""
+
+            def prefetch(self, query: str, *, session_id: str = "") -> str:
+                return ""
+
+            def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+                pass
+
+            def recall_status(self):
+                return None
+
+            def sync_turn(self, user_content: str, assistant_content: str, **kwargs) -> None:
+                pass
+
+            def get_tool_schemas(self) -> list:
+                return []
+
+            def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+                raise NotImplementedError(f"provider {self.name} does not handle tool {tool_name}")
+
+            def shutdown(self) -> None:
+                pass
+
+        @dataclasses.dataclass(frozen=True)
+        class RecallStatus:  # noqa: N801
+            provider_label: str
+            count: int
+            glyph: str = "\U0001F9E0"
+
+        def spawn_context_thread(target, *, name: str, daemon: bool = True, args=(), kwargs=None):
+            return threading.Thread(target=target, args=args, kwargs=kwargs or {}, name=name, daemon=daemon)
+
+        mod.MemoryProvider = MemoryProvider
+        mod.RecallStatus = RecallStatus
+        mod.spawn_context_thread = spawn_context_thread
+        mod.ctx_bound = lambda fn: fn
+
+    if not _resolves("agent.context_engine"):
+        mod = _ensure_module("agent.context_engine")
+
+        class ContextEngine:  # noqa: N801 - mirrors the upstream ABC name
+            last_prompt_tokens = 0
+            last_completion_tokens = 0
+            last_total_tokens = 0
+            threshold_tokens = 0
+            context_length = 0
+            compression_count = 0
+            threshold_percent = 0.75
+            protect_first_n = 3
+            protect_last_n = 6
+
+            @property
+            def name(self) -> str:
+                raise NotImplementedError
+
+            def update_from_response(self, usage):
+                pass
+
+            def should_compress(self, prompt_tokens=None) -> bool:
+                return False
+
+            def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
+                return list(messages)
+
+        mod.ContextEngine = ContextEngine
+
+    if not _resolves("agent.image_gen_provider"):
+        mod = _ensure_module("agent.image_gen_provider")
+        mod.DEFAULT_ASPECT_RATIO = "landscape"
+        mod.VALID_ASPECT_RATIOS = ("landscape", "square", "portrait")
+
+        def resolve_aspect_ratio(value):
+            v = value.strip().lower() if isinstance(value, str) else ""
+            return v if v in mod.VALID_ASPECT_RATIOS else mod.DEFAULT_ASPECT_RATIO
+
+        def success_response(*, image, model, prompt, aspect_ratio, provider, modality="text", extra=None):
+            payload = {"success": True, "image": image, "model": model, "prompt": prompt,
+                       "aspect_ratio": aspect_ratio, "modality": modality, "provider": provider}
+            for k, v in (extra or {}).items():
+                payload.setdefault(k, v)
+            return payload
+
+        def error_response(*, error, error_type="provider_error", provider="", model="", prompt="",
+                           aspect_ratio=mod.DEFAULT_ASPECT_RATIO):
+            return {"success": False, "image": None, "error": error, "error_type": error_type,
+                    "model": model, "prompt": prompt, "aspect_ratio": aspect_ratio, "provider": provider}
+
+        class ImageGenProvider:  # noqa: N801 - mirrors the upstream ABC name
+            @property
+            def name(self) -> str:
+                raise NotImplementedError
+
+            def capabilities(self):
+                return {"modalities": ["text"], "max_reference_images": 0}
+
+            def generate(self, prompt, aspect_ratio=mod.DEFAULT_ASPECT_RATIO, **kwargs):
+                raise NotImplementedError
+
+        mod.resolve_aspect_ratio = resolve_aspect_ratio
+        mod.success_response = success_response
+        mod.error_response = error_response
+        mod.ImageGenProvider = ImageGenProvider
+
+    if not _resolves("agent.delegation_provider"):
+        mod = _ensure_module("agent.delegation_provider")
+
+        class DelegationRouteError(ValueError):  # noqa: N801
+            pass
+
+        class DelegationProvider:  # noqa: N801 - mirrors the upstream ABC name
+            def __init__(self, name: str = ""):
+                self._name = name
+
+            @property
+            def name(self) -> str:
+                return self._name or type(self).__name__
+
+            @property
+            def summary(self) -> str:
+                return ""
+
+            def is_available(self) -> bool:
+                return True
+
+            def settings(self, config):
+                backends = config.get("backends") if isinstance(config, dict) else None
+                own = backends.get(self.name) if isinstance(backends, dict) else None
+                return own if isinstance(own, dict) else {}
+
+            def task_parameters(self, config):
+                return {}
+
+            def description(self, config):
+                return ""
+
+            def route_task(self, task, config):
+                raise NotImplementedError
+
+        mod.DelegationProvider = DelegationProvider
+        mod.DelegationRouteError = DelegationRouteError
+        mod.ROUTE_KEYS = frozenset({"model", "provider", "base_url", "api_key", "api_mode",
+                                    "request_overrides", "reasoning_effort", "service_tier",
+                                    "fallback_providers", "profile", "label"})
+
+    if not _resolves("agent.secret_scope"):
+        mod = _ensure_module("agent.secret_scope")
+        mod.get_secret = lambda name, default=None: os.environ.get(name, default)
+        mod.get_secret_str = lambda name, default="": os.environ.get(name, default or "")
+
+    if not _resolves("agent.file_safety"):
+        mod = _ensure_module("agent.file_safety")
+        mod.raise_if_read_blocked = lambda path: None
+
+    # -- tools.registry --------------------------------------------------------
+    if not _resolves("tools.registry"):
+        mod = _ensure_module("tools.registry")
+
+        def tool_error(message, **extra) -> str:
+            return json.dumps({"error": str(message), **extra}, ensure_ascii=False)
+
+        def tool_result(data=None, **kwargs) -> str:
+            return json.dumps(data if data is not None else kwargs, ensure_ascii=False)
+
+        mod.tool_error = tool_error
+        mod.tool_result = tool_result
+
+    # -- hermes_constants / hermes_cli.config ----------------------------------
+    if not _resolves("hermes_constants"):
+        mod = _ensure_module("hermes_constants")
+
+        def get_hermes_home():
+            from pathlib import Path
+            return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
+
+        mod.get_hermes_home = get_hermes_home
+        mod.hermes_home_key = lambda: str(get_hermes_home())
+        mod.normalize_scope = lambda scope, default="default": (scope or "").strip() or default
+
+    if not _resolves("hermes_cli.config"):
+        cli_pkg = _ensure_module("hermes_cli")
+        mod = _ensure_module("hermes_cli.config")
+
+        def load_config_readonly():
+            from pathlib import Path
+            path = get_hermes_home() / "config.yaml"
+            if not path.exists():
+                return {}
+            try:
+                import yaml  # type: ignore
+                data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+
+        def load_config():
+            return load_config_readonly()
+
+        def cfg_get(cfg, *keys, default=None):
+            node = cfg
+            for key in keys:
+                if not isinstance(node, dict) or key not in node:
+                    return default
+                node = node[key]
+            return node
+
+        mod.load_config = load_config
+        mod.load_config_readonly = load_config_readonly
+        mod.cfg_get = cfg_get
+        cli_pkg.config = mod
+
+    # -- utils -------------------------------------------------------------------
+    if not _resolves("utils"):
+        mod = _ensure_module("utils")
+
+        def is_truthy_value(value, default: bool = False) -> bool:
+            if isinstance(value, str):
+                return value.strip().lower() in {"1", "true", "yes", "on"}
+            return bool(value) if value is not None else default
+
+        mod.is_truthy_value = is_truthy_value
+        mod.base_url_host_matches = lambda base_url, host: False
+
+    # -- providers (model-provider registry) --------------------------------------
+    if not _resolves("providers"):
+        pkg = _ensure_module("providers")
+        base = _ensure_module("providers.base")
+
+        class ProviderProfile:  # noqa: N801 - mirrors the upstream dataclass surface
+            def __init__(self, name: str = "", **fields):
+                self.name = name
+                for key, value in fields.items():
+                    setattr(self, key, value)
+
+            def __getattr__(self, item):
+                # Unknown profile fields read as their neutral defaults (upstream dataclass
+                # defaults), never AttributeError — plugins set only what they need.
+                if item.startswith("_"):
+                    raise AttributeError(item)
+                return {"aliases": (), "env_vars": ()}.get(item, "")
+
+        base.ProviderProfile = ProviderProfile
+        pkg.base = base
+
+        _PROFILES: list = []
+
+        def register_provider(profile):
+            for i, existing in enumerate(_PROFILES):
+                if getattr(existing, "name", None) == profile.name:
+                    _PROFILES[i] = profile  # last-writer-wins (upstream semantics)
+                    return
+            _PROFILES.append(profile)
+
+        pkg.register_provider = register_provider
+        pkg.ProviderProfile = ProviderProfile
+        pkg._SHIM_PROFILES = _PROFILES
+
+
+# ---------------------------------------------------------------------------
+# Module import helpers (WP-0.3 patterns, extended)
+# ---------------------------------------------------------------------------
+
+def _exec_module_from_spec(spec, module_name: str) -> types.ModuleType:
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot create import spec for module {module_name!r}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def _prepare_sys_path(plugin_dir: str, extra_sys_path: list[str], adapter: bool) -> None:
+    """Append (never prepend) so sibling dirs can't shadow stdlib or earlier entries."""
+    for entry in extra_sys_path:
+        if entry and os.path.isdir(entry) and entry not in sys.path:
+            sys.path.append(entry)
+    if adapter:
+        current = plugin_dir
+        while True:
+            if current not in sys.path:
+                sys.path.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    else:
+        for extra in (os.path.dirname(plugin_dir), plugin_dir):
+            if extra and extra not in sys.path:
+                sys.path.append(extra)
+
+
+def _import_package(plugin_dir: str, name: str) -> types.ModuleType:
+    init_file = os.path.join(plugin_dir, "__init__.py")
+    if not os.path.isfile(init_file):
+        raise FileNotFoundError(f"no __init__.py in plugin dir: {plugin_dir}")
+    module = sys.modules.get(name)
+    if module is None or not getattr(module, "__file__", None):
+        spec = importlib.util.spec_from_file_location(
+            name, init_file, submodule_search_locations=[plugin_dir]
+        )
+        module = _exec_module_from_spec(spec, name)
+    return module
+
+
+def _import_adapter(plugin_dir: str, module_name: str) -> types.ModuleType:
+    """Import the adapter file as ``_bridge_pkg_<dir>.<module>`` inside a synthetic package
+    shell (the upstream plugin_loader pattern), so relative imports (`from .x import y`)
+    resolve against sibling files. The underscore-prefixed package name can never shadow a
+    stdlib or third-party module, and the adapter dir itself stays on sys.path for bare
+    sibling imports."""
+    file_name = module_name if module_name.endswith(".py") else f"{module_name}.py"
+    adapter_file = os.path.join(plugin_dir, file_name)
+    if not os.path.isfile(adapter_file):
+        raise FileNotFoundError(f"adapter module not found: {adapter_file}")
+    mod_name = file_name[:-3]
+    pkg_name = "_bridge_pkg_" + os.path.basename(os.path.normpath(plugin_dir))
+    if pkg_name not in sys.modules or getattr(sys.modules.get(pkg_name), "__file__", None):
+        spec = importlib.machinery.ModuleSpec(pkg_name, None, is_package=True)
+        spec.submodule_search_locations = [plugin_dir]
+        sys.modules[pkg_name] = importlib.util.module_from_spec(spec)
+    full_name = f"{pkg_name}.{mod_name}"
+    cached = sys.modules.get(full_name)
+    if cached is not None and getattr(cached, "__file__", None):
+        return cached
+    module = _exec_module_from_spec(importlib.util.spec_from_file_location(full_name, adapter_file), full_name)
+    setattr(sys.modules[pkg_name], mod_name, module)  # bind like a normal import would
+    STATE["_adapter_pkg"] = pkg_name  # recorded for unload cleanup
+    return module
+
+
+# ---------------------------------------------------------------------------
+# Collector context (upstream PluginContext surface the plugins actually use)
+# ---------------------------------------------------------------------------
+
+class _CollectorContext:
+    """Records every registration a plugin makes; unknown ctx methods no-op."""
+
+    def __init__(self):
+        self.hooks: dict[str, callable] = {}
+        self.tools: dict[str, dict] = {}
+        self.cli_commands: list[str] = []
+        self.memory_provider = None
+        self.context_engine = None
+        self.image_gen_provider = None
+        self.delegation_provider = None
+
+    def register_hook(self, name: str, fn, **_kw) -> None:
+        if not callable(fn):
+            raise TypeError(f"register_hook({name!r}) expects a callable")
+        self.hooks[name] = fn
+
+    def register_tool(self, *args, **kwargs) -> None:
+        # Upstream signature: (name, toolset, schema, handler, ...); tolerate the
+        # decorator form register_tool(fn).
+        if len(args) >= 4 and isinstance(args[0], str):
+            name, _toolset, schema, handler = args[0], args[1], args[2], args[3]
+        elif len(args) == 1 and callable(args[0]):
+            name, schema, handler = args[0].__name__, {}, args[0]
+        else:
+            raise TypeError(f"register_tool: unsupported call shape {args!r}")
+        if not callable(handler):
+            raise TypeError("register_tool expects a callable handler")
+        self.tools[name] = {"schema": _jsonable(schema), "handler": handler}
+
+    def register_cli_command(self, *args, **kwargs) -> None:
+        name = kwargs.get("name") or next((a for a in args if isinstance(a, str)), "")
+        if name:
+            self.cli_commands.append(name)
+
+    def register_memory_provider(self, provider) -> None:
+        self.memory_provider = provider
+
+    def register_context_engine(self, engine):
+        self.context_engine = engine
+
+    def register_image_gen_provider(self, provider) -> None:
+        self.image_gen_provider = provider
+
+    def register_delegation_provider(self, provider) -> None:
+        self.delegation_provider = provider
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *args, **kwargs: None
+
+
+def _find_subclass(module: types.ModuleType, base_name: str):
+    """First class in the module whose MRO contains ``base_name`` (upstream fallback scan)."""
+    for attr_name in dir(module):
+        if attr_name.startswith("_"):
+            continue
+        value = getattr(module, attr_name)
+        if isinstance(value, type) and base_name in {b.__name__ for b in value.__mro__}:
+            return value
+    return None
+
+
+def _instantiate(cls):
+    try:
+        return cls()
+    except TypeError:
+        # Some providers take a config dict; the no-arg form is the upstream default.
+        return cls({})
+
+
+# ---------------------------------------------------------------------------
+# JSON helpers
+# ---------------------------------------------------------------------------
+
+def _jsonable(value):
+    """Round-trip through JSON so the response is guaranteed serializable; None stays null."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value  # provider tool results are already JSON strings — pass verbatim
+    return json.loads(json.dumps(value, default=repr))
+
+
+def _profile_to_json(profile) -> dict:
+    """JSON-safe projection of a ProviderProfile (scalars/lists only; callables dropped)."""
+    out: dict = {}
+    for key, value in sorted(vars(profile).items()):
+        if key.startswith("_") or callable(value):
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            out[key] = value
+        elif isinstance(value, (list, tuple)):
+            out[key] = [v for v in value if isinstance(v, (str, int, float, bool))]
+    return _jsonable(out)
+
+
+# ---------------------------------------------------------------------------
+# load handlers per kind
+# ---------------------------------------------------------------------------
+
+def _load_general(plugin_dir: str) -> dict:
+    name = os.path.basename(os.path.normpath(plugin_dir))
+    module = _import_package(plugin_dir, name)
+    register = getattr(module, "register", None)
+    if not callable(register):
+        raise AttributeError(f"plugin {name!r} does not expose a callable register(ctx)")
+    ctx = _CollectorContext()
+    register(ctx)
+    STATE.update(hooks=ctx.hooks, tools=ctx.tools, cli_commands=ctx.cli_commands, instance=None)
+    return {
+        "name": name,
+        "hooks": sorted(ctx.hooks),
+        "tools": [{"name": n, "description": (t["schema"].get("description") or "") if isinstance(t["schema"], dict) else ""}
+                  for n, t in sorted(ctx.tools.items())],
+        "cli_commands": ctx.cli_commands,
+    }
+
+
+def _load_memory_provider(plugin_dir: str) -> dict:
+    name = os.path.basename(os.path.normpath(plugin_dir))
+    module = _import_package(plugin_dir, name)
+    provider = None
+    register = getattr(module, "register", None)
+    if callable(register):
+        ctx = _CollectorContext()
+        try:
+            register(ctx)
+        except Exception as exc:  # upstream: a raise AFTER registration must not cost the provider
+            if ctx.memory_provider is None:
+                raise RuntimeError(f"register() failed for {name!r}: {exc}") from exc
+        provider = ctx.memory_provider
+    if provider is None:
+        cls = _find_subclass(module, "MemoryProvider")
+        if cls is None:
+            raise AttributeError(
+                f"plugin {name!r} exposes neither register(ctx) nor a MemoryProvider subclass")
+        provider = _instantiate(cls)
+    STATE.update(hooks={}, tools={}, cli_commands=[], instance=provider, profiles=[])
+    return {"name": name, "provider_name": str(getattr(provider, "name", "")),
+            "kind": "memory-provider", "tool_count": len(_safe_tool_schemas(provider))}
+
+
+def _registry_snapshot() -> set[str]:
+    """Names currently registered in the (real or shim) providers registry."""
+    mod = sys.modules.get("providers")
+    if mod is None:
+        return set()
+    registry = getattr(mod, "_REGISTRY", None)
+    if isinstance(registry, dict):
+        return set(registry.keys())
+    return {getattr(p, "name", "") for p in getattr(mod, "_SHIM_PROFILES", [])}
+
+
+def _load_model_provider(plugin_dir: str) -> dict:
+    name = os.path.basename(os.path.normpath(plugin_dir))
+    # Snapshot the registry before importing so we can diff what this plugin registered.
+    # (The real ``providers`` package is only executed by the plugin's own import.)
+    before = _registry_snapshot()
+    _import_package(plugin_dir, name)
+
+    profiles: list[dict] = []
+    mod = sys.modules.get("providers")
+    if mod is not None:
+        registry = getattr(mod, "_REGISTRY", None)
+        if isinstance(registry, dict):
+            for key in set(registry.keys()) - before:
+                profiles.append(_profile_to_json(registry[key]))
+        else:
+            for profile in getattr(mod, "_SHIM_PROFILES", []):
+                if getattr(profile, "name", "") not in before:
+                    profiles.append(_profile_to_json(profile))
+    if not profiles:
+        raise RuntimeError(
+            f"model-provider plugin {name!r} registered no provider profile at import time")
+    STATE.update(hooks={}, tools={}, cli_commands=[], instance=None, profiles=profiles)
+    return {"name": name, "kind": "model-provider", "profiles": profiles}
+
+
+def _load_provider_kind(plugin_dir: str, kind: str, base_name: str, attr: str) -> dict:
+    """context-engine / image-gen / delegation: register(ctx) capture, subclass-scan fallback."""
+    name = os.path.basename(os.path.normpath(plugin_dir))
+    module = _import_package(plugin_dir, name)
+    instance = None
+    register = getattr(module, "register", None)
+    if callable(register):
+        ctx = _CollectorContext()
+        try:
+            register(ctx)
+        except Exception as exc:
+            if getattr(ctx, attr, None) is None:
+                raise RuntimeError(f"register() failed for {name!r}: {exc}") from exc
+        instance = getattr(ctx, attr)
+    if instance is None:
+        cls = _find_subclass(module, base_name)
+        if cls is None:
+            raise AttributeError(
+                f"plugin {name!r} exposes neither register(ctx) nor a {base_name} subclass")
+        instance = _instantiate(cls)
+    STATE.update(hooks={}, tools={}, cli_commands=[], instance=instance, profiles=[])
+    return {"name": name, "provider_name": str(getattr(instance, "name", "")), "kind": kind}
+
+
+def _load_adapter(plugin_dir: str, module_name: str) -> dict:
+    module = _import_adapter(plugin_dir, module_name)
+    classes, functions = [], []
+    for attr_name in dir(module):
+        if attr_name.startswith("_"):
+            continue
+        value = getattr(module, attr_name)
+        if isinstance(value, type):
+            classes.append(attr_name)
+        elif callable(value):
+            functions.append(attr_name)
+    STATE.update(hooks={}, tools={}, cli_commands=[], instance=None, profiles=[], module=module)
+    return {"name": os.path.basename(os.path.normpath(plugin_dir)), "kind": "platform-adapter",
+            "classes": sorted(classes), "functions": sorted(functions)}
+
+
+def _handle_load(params: dict) -> dict:
+    plugin_dir = params.get("plugin_dir")
+    kind = params.get("kind")
+    if not isinstance(plugin_dir, str) or not plugin_dir:
+        raise ValueError("load.params.plugin_dir must be a path string")
+    if not isinstance(kind, str) or not kind:
+        raise ValueError("load.params.kind must be a non-empty string")
+    plugin_dir = os.path.abspath(os.path.normpath(plugin_dir))
+    if not os.path.isdir(plugin_dir):
+        raise NotADirectoryError(f"plugin_dir is not a directory: {plugin_dir}")
+
+    extra_sys_path = params.get("extra_sys_path") or []
+    if not isinstance(extra_sys_path, list) or not all(isinstance(p, str) for p in extra_sys_path):
+        raise ValueError("load.params.extra_sys_path must be a list of path strings")
+
+    # Idempotent: same dir already loaded -> return the cached info (upstream loads once).
+    if STATE["loaded"] and os.path.normpath(STATE["plugin_dir"]) == plugin_dir \
+            and not params.get("force"):
+        return STATE["info"]
+    _handle_unload({})  # drop any previous plugin first
+
+    adapter = kind == "platform-adapter"
+    _prepare_sys_path(plugin_dir, extra_sys_path, adapter)
+    _install_contract_fallbacks()
+    module_name = params.get("module_name") or "adapter"
+    if kind == "general":
+        info = _load_general(plugin_dir)
+    elif kind == "memory-provider":
+        info = _load_memory_provider(plugin_dir)
+    elif kind == "model-provider":
+        info = _load_model_provider(plugin_dir)
+    elif kind in ("context-engine", "image-gen", "delegation"):
+        base, attr = {
+            "context-engine": ("ContextEngine", "context_engine"),
+            "image-gen": ("ImageGenProvider", "image_gen_provider"),
+            "delegation": ("DelegationProvider", "delegation_provider"),
+        }[kind]
+        info = _load_provider_kind(plugin_dir, kind, base, attr)
+    elif kind == "platform-adapter":
+        if not isinstance(module_name, str) or not module_name:
+            raise ValueError("load.params.module_name must be a non-empty string")
+        info = _load_adapter(plugin_dir, module_name)
+    else:
+        raise ValueError(f"unknown load kind {kind!r} (expected one of the six upstream families)")
+
+    STATE.update(loaded=True, kind=kind, plugin_dir=plugin_dir, info=info)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# call handlers
+# ---------------------------------------------------------------------------
+
+def _safe_tool_schemas(provider):
+    try:
+        schemas = provider.get_tool_schemas() or []
+        return [_jsonable(s) for s in schemas]
+    except Exception as exc:
+        _log(f"get_tool_schemas failed: {exc}")
+        return []
+
+
+def _handle_call_hook(params: dict):
+    if not STATE["loaded"]:
+        raise RuntimeError("no plugin loaded — send a load request first")
+    name = params.get("name") or params.get("hook")
+    payload = params.get("payload", params.get("args")) or {}
+    if not isinstance(name, str) or not name:
+        raise ValueError("call_hook.params.name must be a non-empty string")
+    if not isinstance(payload, dict):
+        raise ValueError("call_hook.params.payload must be a JSON object of keyword arguments")
+
+    if STATE["kind"] == "general":
+        fn = STATE["hooks"].get(name)
+        if fn is None:
+            raise KeyError(f"unknown hook {name!r} (registered: {sorted(STATE['hooks'])})")
+        return _jsonable(fn(**payload))
+
+    instance = STATE["instance"]
+    if instance is None and STATE["kind"] == "model-provider":
+        # No live instance for model providers; expose the registry surface instead.
+        if name in ("profiles", "list_profiles"):
+            return STATE["profiles"]
+        raise KeyError(f"unknown method {name!r} on model provider (use 'profiles')")
+    if instance is None and STATE["kind"] == "platform-adapter":
+        # Platform adapters load as a module, not an instance: fall back to a module-level
+        # callable of that name (e.g. a send helper) so the bridge can drive them directly.
+        module = STATE.get("module")
+        if module is None:
+            raise RuntimeError("no adapter module loaded for this kind")
+        fn = getattr(module, name)  # AttributeError -> clean error below
+        if not callable(fn):
+            raise TypeError(f"{name!r} on the loaded adapter module is not callable")
+        return _jsonable(fn(**payload))
+    if instance is None:
+        raise RuntimeError("plugin has no callable instance for this kind")
+    fn = getattr(instance, name)  # AttributeError -> clean error below
+    if not callable(fn):
+        raise TypeError(f"{name!r} on the loaded instance is not callable")
+    return _jsonable(fn(**payload))
+
+
+def _handle_list_tools(params: dict) -> list:
+    if not STATE["loaded"]:
+        raise RuntimeError("no plugin loaded — send a load request first")
+    if STATE["kind"] == "general":
+        return [{"name": n, "description": (t["schema"].get("description") or "") if isinstance(t["schema"], dict) else ""}
+                for n, t in sorted(STATE["tools"].items())]
+    if STATE["kind"] == "memory-provider" and STATE["instance"] is not None:
+        return _safe_tool_schemas(STATE["instance"])
+    return []
+
+
+def _handle_call_tool(params: dict):
+    if not STATE["loaded"]:
+        raise RuntimeError("no plugin loaded — send a load request first")
+    name = params.get("name") or params.get("tool")
+    args = params.get("args", {}) or {}
+    if not isinstance(name, str) or not name:
+        raise ValueError("call_tool.params.name must be a non-empty string")
+    if not isinstance(args, dict):
+        raise ValueError("call_tool.params.args must be a JSON object")
+
+    kind = STATE["kind"]
+    if kind == "general":
+        tool = STATE["tools"].get(name)
+        if tool is None:
+            raise KeyError(f"unknown tool {name!r} (registered: {sorted(STATE['tools'])})")
+        handler = tool["handler"]
+        try:
+            return _jsonable(handler(**args))
+        except TypeError as exc:  # positional-style handler
+            if args and "**" in str(exc):
+                raise
+            first = next(iter(args.values()), None)
+            return _jsonable(handler(first))
+
+    instance = STATE["instance"]
+    if kind == "memory-provider":
+        if instance is None:
+            raise RuntimeError("no memory provider instance loaded")
+        result = instance.handle_tool_call(name, args)  # ABC contract: returns a JSON string
+        return result if isinstance(result, str) else _jsonable(result)
+
+    if kind in ("image-gen", "delegation", "context-engine"):
+        if instance is None:
+            raise RuntimeError("no provider instance loaded")
+        fn = getattr(instance, name)
+        if not callable(fn):
+            raise KeyError(f"unknown method {name!r} on the loaded instance")
+        return _jsonable(fn(**args))
+
+    raise ValueError(f"call_tool is not supported for kind {kind!r}")
+
+
+def _handle_capabilities(params: dict) -> dict:
+    return {"loaded": STATE["loaded"], "kind": STATE["kind"],
+            "plugin_dir": STATE["plugin_dir"], "python": sys.version.split()[0],
+            "info": STATE["info"]}
+
+
+def _handle_unload(params: dict) -> dict:
+    if not STATE["loaded"]:
+        return {"loaded": False}
+    name = os.path.basename(os.path.normpath(STATE["plugin_dir"] or ""))
+    # Drop the plugin's modules (package + submodules) so a re-load re-executes them.
+    for module_name in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+        sys.modules.pop(module_name, None)
+    # Platform adapters load under a synthetic package shell (_bridge_pkg_<dir>) — drop it too.
+    pkg = STATE.get("_adapter_pkg")
+    if isinstance(pkg, str) and pkg:
+        for module_name in [m for m in sys.modules if m == pkg or m.startswith(pkg + ".")]:
+            sys.modules.pop(module_name, None)
+    STATE.update(loaded=False, kind=None, plugin_dir=None, info={}, hooks={}, tools={},
+                 cli_commands=[], instance=None, profiles=[], module=None, _adapter_pkg=None)
+    return {"loaded": False}
+
+
+# ---------------------------------------------------------------------------
+# main loop
+# ---------------------------------------------------------------------------
+
+def _respond(request_id, ok: bool, payload) -> None:
+    message = {"id": request_id, "ok": ok}
+    if ok:
+        message["result"] = payload
+    else:
+        message["error"] = str(payload[1]) if isinstance(payload, tuple) else str(payload)
+        error_type = payload[0] if isinstance(payload, tuple) else type(payload).__name__
+        message["error_type"] = error_type
+    sys.stdout.write(json.dumps(message, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    _install_stub_finder()
+    _log(f"bridge shim ready (python {sys.version.split()[0]})")
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        request_id = None
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("request must be a JSON object")
+            request_id = request.get("id")
+            method = request.get("method")
+            params = request.get("params") or {}
+            if not isinstance(params, dict):
+                raise ValueError("params must be a JSON object")
+            handlers = {
+                "load": _handle_load,
+                "call_hook": _handle_call_hook,
+                "list_tools": _handle_list_tools,
+                "call_tool": _handle_call_tool,
+                "capabilities": _handle_capabilities,
+                "unload": _handle_unload,
+                "ping": lambda p: "pong",
+            }
+            handler = handlers.get(method)
+            if handler is None:
+                raise ValueError(f"unknown method {method!r} (expected load | call_hook | list_tools | "
+                                  f"call_tool | capabilities | unload | ping)")
+            _respond(request_id, True, handler(params))
+        except Exception as exc:  # per-request isolation: keep serving after any failure
+            traceback.print_exc(file=sys.stderr)
+            _respond(request_id, False, (type(exc).__name__, f"{type(exc).__name__}: {exc}"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

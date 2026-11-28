@@ -1,0 +1,23 @@
+[package]
+name = "hermes-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# WP-5.1: ratatui-TUI — Terminal-Client des Gateways über /api/ws (JSON-RPC 2.0).
+[dependencies]
+hermes-state = { path = "../hermes-state" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+futures-util = "0.3"
+tokio-tungstenite = { workspace = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+
+[dev-dependencies]
+# E2E: echtes Gateway + MockProvider-Rig (Workspace-Mitglied, keine neuen Lockfile-Einträge).
+# Hinweis: ratatui 0.29 stellt TestBackend bedingungslos bereit (kein Feature nötig) —
+# Render-Smoke-Tests nutzen `ratatui::backend::TestBackend` direkt über die Haupt-Dependency.
+hermes-testkit = { path = "../hermes-testkit" }

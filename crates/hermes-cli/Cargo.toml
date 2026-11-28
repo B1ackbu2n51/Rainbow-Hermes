@@ -1,0 +1,51 @@
+[package]
+name = "hermes-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hermes-types = { path = "../hermes-types" }
+hermes-state = { path = "../hermes-state" }
+hermes-auth = { path = "../hermes-auth" }
+hermes-agent = { path = "../hermes-agent" }
+hermes-providers = { path = "../hermes-providers" }
+hermes-gateway = { path = "../hermes-gateway" }
+# WP-5.1: ratatui-TUI (Terminal-Client des Gateways).
+hermes-tui = { path = "../hermes-tui" }
+hermes-tools = { path = "../hermes-tools" }
+# WP-1.5: Paketverwaltung (Parität zu upstream `pm/`).
+hermes-pm = { path = "../hermes-pm" }
+# WP-2.4: Plugin-Manifest-Discovery für die `plugins` CLI (WP-2.1).
+hermes-plugins = { path = "../hermes-plugins" }
+# WP-6.5: `send` — direct config-driven platform sends (Telegram/Discord/Slack adapters),
+# no running gateway required (already in the build graph via hermes-gateway).
+hermes-platforms = { path = "../hermes-platforms" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+reqwest = { workspace = true }
+clap = { version = "4.5", features = ["derive"] }
+colored = "3.0"
+# WP-6.1: `proxy start` — real axum forwarding service (same locked 0.8 as hermes-gateway).
+axum = { version = "0.8", features = ["json"] }
+# WP-1.5: git-archive extraction for `pm bundle` (same locked version as hermes-pm).
+tar = "0.4"
+# WP-6.3: `backup create` / `import` — zip archives (already in Cargo.lock via hermes-pm/hermes-tools).
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# WP-6.3: `curator` CLI wraps the skills curator state machine (WP-4.1 backend).
+hermes-skills = { path = "../hermes-skills" }
+# WP-6.4: security-audit Pin-Parsing & approvals Hardline-/Allowlist-Matching (already locked 1.13.1).
+regex = "1"
+
+[dev-dependencies]
+# WP-1.1: CLI-Golden-Tests (tools list/show) via the shared GoldenRun rig.
+hermes-testkit = { path = "../hermes-testkit" }
+# WP-1.5: temp dirs for pm_cli unit tests (same locked version as hermes-pm).
+tempfile = "3"

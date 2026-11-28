@@ -1,0 +1,911 @@
+//! WP-1.3b (run B): minimal headless-Chrome session layer for the browser tool suite.
+//!
+//! This is deliberately a MINIMAL session layer compared to upstream's full supervisor
+//! stack (`tools/browser_supervisor.py` + `browser_session*.py`): it launches one local
+//! headless Chrome per session, connects a [`CdpClient`] to the first page target and
+//! exposes the small action set the fork's browser tools need (navigate / evaluate /
+//! screenshot / click / type). There is no cloud-backend routing, no multi-tab switching,
+//! no supervisor registry — those stay upstream concepts out of scope for this run.
+//!
+//! # Launch sequence
+//! 1. Spawn `chrome.exe --headless=new --remote-debugging-port=0 --user-data-dir=<temp>`
+//!    (port 0 → the OS picks a free port; Chrome publishes it in `<dir>/DevToolsActivePort`).
+//! 2. Poll that file (bounded ~60s) and parse the real debug port.
+//! 3. Poll `http://127.0.0.1:<port>/json/list` (plain std HTTP GET, no extra deps) until a
+//!    `page` target with a `webSocketDebuggerUrl` appears.
+//! 4. Connect [`CdpClient`] to that URL and enable the `Page` domain so spontaneous events
+//!    (e.g. `Page.javascriptDialogOpening`) are delivered.
+//!
+//! # Events / dialogs
+//! Spontaneous CDP events accumulate in the client's single-consumer channel. Every command
+//! issued through this session first drains already-queued events; dialog-opening events are
+//! kept in [`BrowserSession::pending_dialogs`] so `browser_dialog` can answer them later
+//! without racing for the event channel.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+
+use crate::browser_cdp::{CdpClient, page_enable_params};
+
+/// Bounded wait for Chrome to publish `DevToolsActivePort` after spawn.
+pub const LAUNCH_PORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded wait for the first page target on `/json/list`.
+pub const LAUNCH_TARGET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded wait for a CDP command response (a renderer blocked by a modal JS dialog can leave
+/// commands unanswered indefinitely — the browser tools must never hang the agent loop).
+pub const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded wait for the DevTools WebSocket handshake.
+pub const CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Parses a Chrome `DevToolsActivePort` file body and returns the real debug port.
+///
+/// The file contains two lines: `<port>\n<ws-path>`. Only the first line matters here;
+/// anything else (empty file, non-numeric, out-of-range) is an error so callers can keep
+/// polling or fail cleanly.
+pub fn parse_devtools_active_port(content: &str) -> Result<u16> {
+    let port = content
+        .lines()
+        .next()
+        .context("DevToolsActivePort file is empty")?
+        .trim();
+    let value: u32 = port
+        .parse()
+        .with_context(|| format!("invalid DevToolsActivePort port line: {port:?}"))?;
+    if value == 0 || value > 65535 {
+        return Err(anyhow!("DevToolsActivePort port out of range: {value}"));
+    }
+    Ok(value as u16)
+}
+
+/// Minimal blocking HTTP GET with proper response framing (Content-Length, chunked, or
+/// read-to-EOF fallback). Returns the response body.
+///
+/// Used for Chrome's DevTools JSON endpoints (`/json/list`, `/json/version`) — deliberately
+/// std-only so the session layer adds no dependencies. Call from `spawn_blocking` in async
+/// code; it blocks on socket I/O with a 5s connect timeout.
+pub fn http_get(url: &str) -> Result<String> {
+    let without_scheme = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("only http:// URLs are supported, got: {url}"))?;
+    let (authority, path) = match without_scheme.split_once('/') {
+        Some((a, rest)) => (a.to_string(), format!("/{}", rest)),
+        None => (without_scheme.to_string(), "/".to_string()),
+    };
+
+    // authority = "host" or "host:port" (default port 80 when absent).
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.to_string()),
+        _ => (authority.clone(), "80".to_string()),
+    };
+
+    let addr: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("HTTP GET {url}: invalid host/port"))?;
+    let mut tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .with_context(|| format!("HTTP GET {url}: connect failed"))?;
+    // Read timeout: Chrome's DevTools HTTP server answers on the browser main thread — during a
+    // loaded startup it can accept the connection and stall. Without this bound, one stalled
+    // response hangs read_to_end (and any polling loop around it) forever.
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .with_context(|| format!("HTTP GET {url}: set_read_timeout failed"))?;
+
+    use std::io::{Read, Write};
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        path, authority
+    );
+    tcp.write_all(request.as_bytes())
+        .context("HTTP GET write failed")?;
+    tcp.flush().ok();
+
+    let mut stream = std::io::BufReader::new(tcp);
+    // Read the response with proper HTTP framing. Chrome's DevTools server answers with a
+    // Content-Length body but keeps the connection open (it ignores Connection: close), so
+    // read_to_end would block forever waiting for an EOF that never comes.
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+
+    // 1) Headers, up to \r\n\r\n.
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        let mut tmp = [0u8; 16 * 1024];
+        let n = stream
+            .read(&mut tmp)
+            .with_context(|| format!("HTTP GET {url}: read failed"))?;
+        if n == 0 {
+            return Err(anyhow!(
+                "HTTP GET {url}: connection closed before response headers"
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200") {
+        return Err(anyhow!("HTTP GET {url}: unexpected status: {status_line}"));
+    }
+
+    // 2) Body framing: Content-Length (Chrome's DevTools), chunked, or read-to-EOF fallback.
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = v.trim().parse().ok(),
+                "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
+                _ => {}
+            }
+        }
+    }
+
+    let mut body: Vec<u8> = buf[header_end..].to_vec();
+    if let Some(cl) = content_length {
+        loop {
+            if body.len() >= cl {
+                break;
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            let n = stream
+                .read(&mut tmp)
+                .with_context(|| format!("HTTP GET {url}: read failed"))?;
+            if n == 0 {
+                return Err(anyhow!("HTTP GET {url}: connection closed mid-body"));
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    } else if chunked {
+        let mut decoded: Vec<u8> = Vec::new();
+        loop {
+            // Wait for a complete size line.
+            loop {
+                if body.contains(&b'\n') {
+                    break;
+                }
+                let mut tmp = [0u8; 16 * 1024];
+                let n = stream
+                    .read(&mut tmp)
+                    .with_context(|| format!("HTTP GET {url}: read failed"))?;
+                if n == 0 {
+                    return Err(anyhow!(
+                        "HTTP GET {url}: connection closed mid-chunked-body"
+                    ));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            let line_end = body.iter().position(|&b| b == b'\n').unwrap();
+            let size_token = String::from_utf8_lossy(&body[..line_end])
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("0")
+                .to_string();
+            let size: usize = usize::from_str_radix(&size_token, 16)
+                .with_context(|| format!("HTTP GET {url}: bad chunk size {size_token:?}"))?;
+            if size == 0 {
+                break;
+            }
+            // Wait for the full chunk data plus its trailing CRLF.
+            let need = line_end + 2 + size + 2;
+            loop {
+                if body.len() >= need {
+                    break;
+                }
+                let mut tmp = [0u8; 16 * 1024];
+                let n = stream
+                    .read(&mut tmp)
+                    .with_context(|| format!("HTTP GET {url}: read failed"))?;
+                if n == 0 {
+                    return Err(anyhow!(
+                        "HTTP GET {url}: connection closed mid-chunked-body"
+                    ));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            decoded.extend_from_slice(&body[line_end + 2..line_end + 2 + size]);
+            body.drain(..need);
+        }
+        return Ok(String::from_utf8_lossy(&decoded).to_string());
+    } else {
+        // Unframed (HTTP/1.0 style): read to EOF.
+        loop {
+            let mut tmp = [0u8; 16 * 1024];
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(e) => return Err(anyhow!("HTTP GET {url}: read failed: {e}")),
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).to_string())
+}
+
+/// Resolves the Chrome executable path.
+///
+/// Order: env `RUSTY_HERMES_CHROME_PATH` (test/relocation hook) → standard Windows install
+/// location → bare `chrome` (PATH lookup at spawn time).
+pub fn resolve_chrome_path() -> PathBuf {
+    if let Ok(v) = std::env::var("RUSTY_HERMES_CHROME_PATH")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    const WINDOWS_DEFAULT: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    let default = PathBuf::from(WINDOWS_DEFAULT);
+    if default.exists() {
+        return default;
+    }
+    PathBuf::from("chrome")
+}
+
+/// Launch configuration for a [`BrowserSession`].
+#[derive(Debug, Clone, Default)]
+pub struct BrowserSessionConfig {
+    /// Explicit Chrome executable (None → [`resolve_chrome_path`]).
+    pub chrome_path: Option<PathBuf>,
+}
+
+/// A native JS dialog captured from `Page.javascriptDialogOpening`.
+#[derive(Debug, Clone)]
+pub struct PendingDialog {
+    /// Stable id assigned by the session (upstream lists candidate ids on ambiguity).
+    pub id: String,
+    /// Dialog message text.
+    pub message: String,
+    /// `"alert"` | `"confirm"` | `"prompt"` | `"beforeunload"`.
+    pub dialog_type: String,
+}
+
+struct Launched {
+    client: CdpClient,
+    tab_id: String,
+    chrome_pid: u32,
+    child: Option<Child>,
+    user_data_dir: PathBuf,
+    /// WP-8.2b: True wenn `user_data_dir` eine externe (Real-Profile-Snapshot-)Dir ist —
+    /// dann wird sie beim Close/Drop NICHT gelöscht.
+    persistent_user_data_dir: bool,
+    debug_port: u16,
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        // Safety net: if the session is dropped without an explicit close(), still kill the
+        // browser process tree so no orphaned chrome.exe survives.
+        Self::kill_tree(self.chrome_pid);
+        if !self.persistent_user_data_dir {
+            let _ = std::fs::remove_dir_all(&self.user_data_dir);
+        }
+    }
+}
+
+impl Launched {
+    /// Kills the Chrome process tree (parent + children). Best effort, never panics.
+    fn kill_tree(pid: u32) {
+        #[cfg(windows)]
+        {
+            // Synchronous /T (tree) kill: must complete BEFORE we reap the direct child,
+            // otherwise taskkill races our own kill() and orphans gpu/renderer/crashpad children.
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+        #[cfg(not(windows))]
+        {
+            // Best effort: kill the parent; children of a dead Chrome usually exit too.
+            unsafe {
+                libc_kill(pid);
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill(); // no-op when taskkill already removed it
+            let _ = child.wait();
+        }
+        self.child = None;
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn libc_kill(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let _ = unsafe { kill(pid as i32, 9) }; // SIGKILL
+}
+
+/// One headless-Chrome session (lazy launch on first use).
+///
+/// Not `Clone`; sessions live in the tool layer's registry keyed by session id. All methods
+/// that touch CDP take `&mut self` and must be awaited sequentially per session.
+pub struct BrowserSession {
+    pub id: String,
+    config: BrowserSessionConfig,
+    state: Option<Launched>,
+    dialogs: Vec<PendingDialog>,
+    dialog_seq: u64,
+}
+
+impl std::fmt::Debug for BrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserSession")
+            .field("id", &self.id)
+            .field("launched", &self.state.is_some())
+            .field("pending_dialogs", &self.dialogs.len())
+            .finish()
+    }
+}
+
+impl BrowserSession {
+    /// Creates an un-launched session (lazy launch on first action).
+    pub fn new(id: impl Into<String>) -> Self {
+        Self::with_config(id, BrowserSessionConfig::default())
+    }
+
+    /// Creates an un-launched session with explicit launch configuration.
+    pub fn with_config(id: impl Into<String>, config: BrowserSessionConfig) -> Self {
+        Self {
+            id: id.into(),
+            config,
+            state: None,
+            dialogs: Vec::new(),
+            dialog_seq: 0,
+        }
+    }
+
+    /// True when Chrome is running and the CDP connection is established.
+    pub fn is_launched(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// The active tab (target) id of the launched session, if any.
+    pub fn tab_id(&self) -> Option<&str> {
+        self.state.as_ref().map(|s| s.tab_id.as_str())
+    }
+
+    /// Debug port of the running Chrome instance, if launched.
+    pub fn debug_port(&self) -> Option<u16> {
+        self.state.as_ref().map(|s| s.debug_port)
+    }
+
+    /// User-data-dir of the running Chrome instance (unique per launch), if launched.
+    pub fn user_data_dir(&self) -> Option<&Path> {
+        self.state.as_ref().map(|s| s.user_data_dir.as_path())
+    }
+
+    /// Launches headless Chrome and connects CDP. Idempotent: a second call on an already
+    /// launched session is a no-op `Ok`.
+    pub async fn launch(&mut self) -> Result<()> {
+        if self.state.is_some() {
+            return Ok(());
+        }
+
+        let chrome = self
+            .config
+            .chrome_path
+            .clone()
+            .unwrap_or_else(resolve_chrome_path);
+        // WP-8.2b: Real-Profile-Snapshot-Override — wenn `RUSTY_HERMES_BROWSER_USER_DATA_DIR`
+        // auf ein existierendes Verzeichnis zeigt, startet Chrome mit dem echten Profil
+        // (persistent: wird beim Close NICHT gelöscht). Sonst frische Temp-Dir wie bisher.
+        let persistent_user_data_dir = std::env::var("RUSTY_HERMES_BROWSER_USER_DATA_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let uses_persistent_profile = persistent_user_data_dir.is_some();
+        let user_data_dir = match persistent_user_data_dir {
+            Some(p) => p,
+            None => {
+                let dir = std::env::temp_dir().join(format!("hermes-browser-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&dir).with_context(|| {
+                    format!(
+                        "failed to create browser user-data-dir {}",
+                        dir.display()
+                    )
+                })?;
+                dir
+            }
+        };
+        // WP-8.2b: Error-Pfade dürfen die persistente Snapshot-Dir nicht löschen.
+        let cleanup_user_data_dir = || {
+            if !uses_persistent_profile {
+                let _ = std::fs::remove_dir_all(&user_data_dir);
+            }
+        };
+
+        let child = Command::new(&chrome)
+            .arg("--headless=new")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--window-size=1280,720")
+            .arg("about:blank")
+            .spawn()
+            .with_context(|| format!("failed to launch Chrome at {}", chrome.display()))?;
+        let pid = child.id();
+
+        // 1) Wait for DevToolsActivePort (bounded).
+        let port_file = user_data_dir.join("DevToolsActivePort");
+        let deadline = Instant::now() + LAUNCH_PORT_TIMEOUT;
+        let mut port: Option<u16> = None;
+        while port.is_none() {
+            if let Ok(content) = std::fs::read_to_string(&port_file)
+                && let Ok(p) = parse_devtools_active_port(&content)
+            {
+                port = Some(p);
+            }
+            if port.is_none() && Instant::now() > deadline {
+                Launched::kill_tree(pid);
+                cleanup_user_data_dir();
+                return Err(anyhow!(
+                    "Chrome (pid {pid}) did not publish DevToolsActivePort within {}s",
+                    LAUNCH_PORT_TIMEOUT.as_secs()
+                ));
+            }
+            if port.is_none() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let debug_port = port.expect("port resolved above");
+        if std::env::var_os("RUSTY_HERMES_CDP_TRACE").is_some() {
+            eprintln!(
+                "[cdp-trace] launch[{}]: DevToolsActivePort published, debug port {}",
+                self.id, debug_port
+            );
+        }
+
+        // 2) Poll /json/list for the first page target (bounded).
+        let list_url = format!("http://127.0.0.1:{debug_port}/json/list");
+        let deadline = Instant::now() + LAUNCH_TARGET_TIMEOUT;
+        let mut target: Option<(String, String)> = None; // (targetId, webSocketDebuggerUrl)
+        while target.is_none() {
+            let url = list_url.clone(); // owned by the blocking task (closure must not borrow locals)
+            match tokio::task::spawn_blocking(move || http_get(&url)).await {
+                Ok(Ok(body)) => {
+                    if let Ok(targets) = serde_json::from_str::<Vec<Value>>(&body) {
+                        for t in &targets {
+                            if t.get("type").and_then(Value::as_str) == Some("page")
+                                && t.get("webSocketDebuggerUrl")
+                                    .and_then(Value::as_str)
+                                    .is_some()
+                            {
+                                target = Some((
+                                    t.get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    t.get("webSocketDebuggerUrl")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Err(_)) => {} // endpoint not ready yet — keep polling
+                Err(_) => {
+                    Launched::kill_tree(pid);
+                    cleanup_user_data_dir();
+                    return Err(anyhow!("HTTP poll task for /json/list failed"));
+                }
+            }
+            if target.is_none() && Instant::now() > deadline {
+                Launched::kill_tree(pid);
+                cleanup_user_data_dir();
+                return Err(anyhow!(
+                    "no page target appeared on {list_url} within {}s",
+                    LAUNCH_TARGET_TIMEOUT.as_secs()
+                ));
+            }
+            if target.is_none() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        let (tab_id, ws_url) = target.expect("target resolved above");
+        if std::env::var_os("RUSTY_HERMES_CDP_TRACE").is_some() {
+            eprintln!(
+                "[cdp-trace] launch[{}]: page target found: {} ({})",
+                self.id, tab_id, ws_url
+            );
+        }
+
+        // 3) Connect CDP and enable the Page domain (dialog events need it). Bounded: a wedged
+        // DevTools endpoint must not stall the launch forever.
+        let mut client =
+            match tokio::time::timeout(CDP_CONNECT_TIMEOUT, CdpClient::connect(&ws_url)).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    Launched::kill_tree(pid);
+                    cleanup_user_data_dir();
+                    return Err(e.context("CDP connect to page target failed"));
+                }
+                Err(_) => {
+                    Launched::kill_tree(pid);
+                    cleanup_user_data_dir();
+                    return Err(anyhow!(
+                        "CDP WebSocket handshake to {} timed out after {}s",
+                        ws_url,
+                        CDP_CONNECT_TIMEOUT.as_secs()
+                    ));
+                }
+            };
+        if let Err(e) = client
+            .send_command("Page.enable", page_enable_params())
+            .await
+        {
+            Launched::kill_tree(pid);
+            cleanup_user_data_dir();
+            return Err(e.context("Page.enable failed after CDP connect"));
+        }
+
+        self.state = Some(Launched {
+            client,
+            tab_id,
+            chrome_pid: pid,
+            child: Some(child),
+            user_data_dir,
+            persistent_user_data_dir: uses_persistent_profile,
+            debug_port,
+        });
+        Ok(())
+    }
+
+    /// Lazy launch on first use (default session lifecycle of the browser tools).
+    pub async fn ensure_launched(&mut self) -> Result<()> {
+        if !self.is_launched() {
+            self.launch().await?;
+        }
+        Ok(())
+    }
+
+    /// Drains already-queued spontaneous CDP events. `Page.javascriptDialogOpening` events
+    /// are kept in [`Self::pending_dialogs`]; everything else is dropped (debug-logged).
+    /// Returns the number of events consumed.
+    pub fn drain_events(&mut self) -> usize {
+        let Some(launched) = self.state.as_mut() else {
+            return 0;
+        };
+        let mut count = 0;
+        while let Some(event) = launched.client.try_next_event() {
+            count += 1;
+            if event.method == "Page.javascriptDialogOpening" {
+                self.dialog_seq += 1;
+                self.dialogs.push(PendingDialog {
+                    id: format!("dlg-{}", self.dialog_seq),
+                    message: event
+                        .params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    dialog_type: event
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("alert")
+                        .to_string(),
+                });
+            } else {
+                tracing::debug!(
+                    "browser_session[{}]: dropping CDP event {}",
+                    self.id,
+                    event.method
+                );
+            }
+        }
+        count
+    }
+
+    /// Waits (bounded) for a dialog-opening event to arrive and drain it into the pending
+    /// list. Returns true when at least one new pending dialog exists after the wait.
+    pub async fn wait_for_dialog(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.pending_dialogs().is_empty() {
+                return true;
+            }
+            let Some(launched) = self.state.as_mut() else {
+                return false;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(remaining, launched.client.next_event()).await {
+                Ok(Some(event)) => {
+                    if event.method == "Page.javascriptDialogOpening" {
+                        self.dialog_seq += 1;
+                        self.dialogs.push(PendingDialog {
+                            id: format!("dlg-{}", self.dialog_seq),
+                            message: event
+                                .params
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            dialog_type: event
+                                .params
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("alert")
+                                .to_string(),
+                        });
+                    } else {
+                        tracing::debug!(
+                            "browser_session[{}]: dropping CDP event {}",
+                            self.id,
+                            event.method
+                        );
+                    }
+                }
+                Ok(None) => return false, // connection closed
+                Err(_) => return !self.pending_dialogs().is_empty(), // timeout
+            }
+        }
+    }
+
+    /// Queued dialogs awaiting a `browser_dialog` response.
+    pub fn pending_dialogs(&self) -> &[PendingDialog] {
+        &self.dialogs
+    }
+
+    /// Removes the dialog with the given id (after it was answered).
+    pub fn remove_dialog(&mut self, id: &str) {
+        self.dialogs.retain(|d| d.id != id);
+    }
+
+    /// Sends a raw CDP command on the active tab's connection (drains queued events first).
+    /// Bounded by [`CDP_COMMAND_TIMEOUT`] — see its docs for why an unbounded await is unsafe.
+    pub async fn send_raw(&mut self, method: &str, params: Value) -> Result<Value> {
+        if !self.is_launched() {
+            return Err(anyhow!("browser session '{}' is not launched", self.id));
+        }
+        self.drain_events();
+        let launched = self.state.as_mut().expect("launched checked above");
+        launched
+            .client
+            .send_command_timeout(method, params, CDP_COMMAND_TIMEOUT)
+            .await
+    }
+
+    /// Navigates the active tab to `url` (Page.navigate). Returns the CDP result object.
+    pub async fn navigate(&mut self, url: &str) -> Result<Value> {
+        use crate::browser_cdp::page_navigate_params;
+        self.ensure_launched().await?;
+        self.send_raw("Page.navigate", page_navigate_params(url))
+            .await
+    }
+
+    /// Evaluates a JS expression in the active tab and returns its value
+    /// (`returnByValue` + `awaitPromise`). A JS exception becomes `Err` with the text.
+    pub async fn eval_js_value(&mut self, expression: &str) -> Result<Value> {
+        use crate::browser_cdp::runtime_evaluate_params;
+        let res = self
+            .send_raw(
+                "Runtime.evaluate",
+                runtime_evaluate_params(expression, true, true),
+            )
+            .await?;
+        if let Some(details) = res.get("exceptionDetails") {
+            let text = details
+                .get("exception")
+                .and_then(|e| e.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    details
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| details.to_string());
+            return Err(anyhow!("JavaScript exception: {text}"));
+        }
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Captures a full-page screenshot as PNG bytes.
+    pub async fn screenshot(&mut self) -> Result<Vec<u8>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let res = self
+            .send_raw("Page.captureScreenshot", json!({ "format": "png" }))
+            .await?;
+        let b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("screenshot response missing base64 'data' field"))?;
+        STANDARD
+            .decode(b64)
+            .context("failed to decode screenshot base64 payload")
+    }
+
+    /// Clicks at viewport coordinates (left button, single click).
+    pub async fn click(&mut self, x: f64, y: f64) -> Result<()> {
+        let pressed = json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 });
+        let released = json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 });
+        self.send_raw("Input.dispatchMouseEvent", pressed).await?;
+        self.send_raw("Input.dispatchMouseEvent", released).await?;
+        Ok(())
+    }
+
+    /// Types `text` at the current focus (Input.insertText — one command, any characters).
+    pub async fn type_text(&mut self, text: &str) -> Result<()> {
+        self.send_raw("Input.insertText", json!({ "text": text }))
+            .await?;
+        Ok(())
+    }
+
+    /// Closes the session: WebSocket close frame, kill the Chrome process tree, remove the
+    /// temp user-data-dir. Idempotent — closing an un-launched (or already closed) session
+    /// is a no-op `Ok`.
+    pub fn close(&mut self) -> Result<()> {
+        let Some(mut launched) = self.state.take() else {
+            return Ok(()); // idempotent: nothing to close
+        };
+        if let Err(e) = launched.client.close() {
+            tracing::debug!(
+                "browser_session[{}]: WS close frame failed (best effort): {}",
+                self.id,
+                e
+            );
+        }
+        Launched::kill_tree(launched.chrome_pid);
+        launched.reap();
+        // Retry briefly: on Windows, Chrome's just-killed children may still hold file handles
+        // for several seconds after the kill. Bounded so a wedged handle can't stall close().
+        let dir = launched.user_data_dir.clone();
+        for attempt in 0..40 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(_) if attempt < 39 => std::thread::sleep(Duration::from_millis(500)),
+                Err(e) => tracing::warn!(
+                    "browser_session[{}]: user-data-dir cleanup failed: {}",
+                    self.id,
+                    e
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Test helper: true when a Chrome executable is resolvable on this host.
+pub fn chrome_available() -> bool {
+    let p = resolve_chrome_path();
+    if p == Path::new("chrome") {
+        // Bare PATH lookup — probe via `where`/`which`.
+        #[cfg(windows)]
+        {
+            return Command::new("where")
+                .arg("chrome")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        }
+        #[cfg(not(windows))]
+        {
+            return Command::new("which")
+                .arg("chrome")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        }
+    }
+    p.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_devtools_active_port_valid() {
+        assert_eq!(
+            parse_devtools_active_port("9515\n/devtools/browser/abc-123").unwrap(),
+            9515
+        );
+        // Tolerant of CRLF and trailing whitespace.
+        assert_eq!(
+            parse_devtools_active_port("4242\r\n/devtools/browser/x\r\n").unwrap(),
+            4242
+        );
+    }
+
+    #[test]
+    fn parse_devtools_active_port_invalid() {
+        assert!(parse_devtools_active_port("").is_err());
+        assert!(parse_devtools_active_port("\n/devtools/browser/x").is_err());
+        assert!(parse_devtools_active_port("not-a-port\n/devtools/browser/x").is_err());
+        // 0 and >65535 are out of range.
+        assert!(parse_devtools_active_port("0\n/devtools/browser/x").is_err());
+        assert!(parse_devtools_active_port("70000\n/devtools/browser/x").is_err());
+    }
+
+    #[test]
+    fn close_is_idempotent_without_launch() {
+        let mut session = BrowserSession::new("unit-close");
+        assert!(!session.is_launched());
+        assert!(
+            session.close().is_ok(),
+            "first close on un-launched session must be Ok"
+        );
+        assert!(
+            session.close().is_ok(),
+            "second close must also be Ok (idempotent)"
+        );
+        assert!(!session.is_launched());
+    }
+
+    #[tokio::test]
+    async fn launch_with_bogus_chrome_path_fails_cleanly() {
+        let mut session = BrowserSession::with_config(
+            "unit-bogus",
+            BrowserSessionConfig {
+                chrome_path: Some(PathBuf::from(r"C:\definitely-not-chrome-xyz.exe")),
+            },
+        );
+        let err = tokio::time::timeout(Duration::from_secs(10), session.launch())
+            .await
+            .expect("launch must not hang")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to launch Chrome"),
+            "got: {err}"
+        );
+        assert!(!session.is_launched());
+    }
+
+    #[tokio::test]
+    async fn close_after_launch_is_idempotent_and_kills_process() {
+        if !chrome_available() {
+            eprintln!("SKIP (no chrome.exe): close_after_launch idempotency E2E");
+            return;
+        }
+        let mut session = BrowserSession::new("unit-close-e2e");
+        session
+            .launch()
+            .await
+            .expect("launch must succeed on this host");
+        let pid = {
+            let s = session.state.as_ref().expect("launched");
+            s.chrome_pid
+        };
+        assert!(session.close().is_ok());
+        assert!(
+            !session.is_launched(),
+            "close() must clear the launched state"
+        );
+        assert!(session.close().is_ok(), "second close must be a no-op Ok");
+
+        // The Chrome process tree must be gone: parent pid no longer exists.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        #[cfg(windows)]
+        {
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .expect("tasklist");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !text.contains(&pid.to_string()),
+                "chrome pid {pid} still running:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_get_rejects_non_http() {
+        assert!(http_get("ftp://127.0.0.1:1/x").is_err());
+    }
+}

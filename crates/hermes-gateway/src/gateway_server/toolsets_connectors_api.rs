@@ -1,0 +1,433 @@
+use super::{AppState, GatewayServer};
+use axum::{
+    extract::State,
+    response::Json,
+};
+use serde_json::{Value, json};
+use super::types::{
+    ConnectorSavePayload, MessagingSavePayload, MessagingTogglePayload, ToolsetTogglePayload,
+};
+
+impl GatewayServer {
+    /* ----------------------------------------------------------------------
+    TOOLSETS & GUARDRAILS HANDLERS
+    ---------------------------------------------------------------------- */
+    pub(crate) fn toolset_runtime_status(id: &str) -> (&'static str, &'static str) {
+        match id {
+            "filesystem" | "edit" | "search" | "terminal" | "process" | "code" | "git"
+            | "web" | "browser" | "desktop_ui" | "todos" | "session_search" | "delegation"
+            | "clarify" | "kanban" | "project" | "connections" => {
+                ("rust-native", "Nativ in Rust/Lokal ausführbar")
+            }
+            "x_search" => {
+                if std::env::var("X_SEARCH_API_KEY").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+                    ("rust-native", "X_SEARCH_API_KEY konfiguriert")
+                } else {
+                    ("requires-config", "Benötigt X_SEARCH_API_KEY")
+                }
+            }
+            "discord" => {
+                if std::env::var("DISCORD_BOT_TOKEN").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+                    ("rust-native", "DISCORD_BOT_TOKEN konfiguriert")
+                } else {
+                    ("requires-config", "Benötigt DISCORD_BOT_TOKEN (und optional DISCORD_SERVER_ACTIONS=true)")
+                }
+            }
+            "platform" => (
+                "requires-config",
+                "Benötigt aktiven Messaging-Adapter (Telegram/Slack/Discord/Matrix/Mattermost/E-Mail)",
+            ),
+            "vision" => (
+                "seam-stub",
+                "Prüft Bild lokal; Vision-Analyse wartet noch auf multimodale Provider-API",
+            ),
+            "tts" => (
+                if hermes_tools::tts::active_tts_provider().is_available() {
+                    "rust-native"
+                } else {
+                    "requires-config"
+                },
+                "TTS aktiv (lokale OS-Sprachausgabe / Edge / OpenAI / ElevenLabs)",
+            ),
+            "computer_use" => (
+                if hermes_tools::computer_use::active_computer_use_backend().is_available() {
+                    "rust-native"
+                } else {
+                    "seam-stub"
+                },
+                "Desktop-Automatisierung über natives OS-Backend",
+            ),
+            "image_gen" | "video_gen" | "feishu" | "yuanbao" => (
+                "seam-stub",
+                "Noch nicht als Desktop-Provider/Adapter verdrahtet (gibt ehrlichen Status zurück)",
+            ),
+            "memory" | "developer" | "timeline" => (
+                "alias",
+                "Legacy-Alias (keine eigenen Tools; nutzt moderne Standard-Toolsets)",
+            ),
+            _ => ("requires-config", "Konfiguration prüfen"),
+        }
+    }
+
+    pub async fn toolsets_get_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let is_enabled = |id: &str| hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, id);
+
+        let specs: &[(&str, &str, &str, &str, &[&str])] = &[
+            ("filesystem", "Dateisystem (Read / Write / List)", "Core", "Dateien lesen, schreiben und Verzeichnisse auflisten.", &["fs_list", "fs_read", "fs_write"]),
+            ("edit", "Code-Patch & Editing", "Core", "Präzises Suchen/Ersetzen in bestehenden Dateien.", &["patch"]),
+            ("search", "Dateisuche & Grep", "Core", "Schnelle Inhalts- und Pfadsuche im Workspace.", &["search_files"]),
+            ("terminal", "Shell / Terminal Ausführung", "System", "Befehle direkt in PowerShell/Bash ausführen.", &["terminal_exec"]),
+            ("process", "Prozess-Steuerung", "System", "Hintergrund-Prozesse verwalten, prüfen und beenden.", &["process_manage"]),
+            ("code", "Code-Execution Sandbox", "System", "Skripte und Berechnungen isoliert ausführen.", &["execute_code"]),
+            ("git", "Git & Repository Tools", "Development", "Git-Status, Diffs, Branches und Worktree-Analyse.", &["git_status"]),
+            ("web", "Web-Suche & URL Extraktion", "Web & Browser", "Webseiten abrufen und Suche per Tavily/Firecrawl/Web ausführen.", &["web_search", "web_extract"]),
+            ("browser", "Headless Browser & CDP", "Web & Browser", "Interaktive Web-Navigation, Dialoge, CDP und Browser-Vault.", &["browser_exec", "browser_cdp", "browser_dialog", "browser_vault"]),
+            ("vision", "Vision & Bildanalyse", "Medien & KI", "Bilder und Screenshots multimodell-basiert analysieren.", &["vision_analyze"]),
+            ("image_gen", "Bildgenerierung", "Medien & KI", "Bilder mit angebundenen Bildmodellen erzeugen.", &["image_generate"]),
+            ("video_gen", "Videogenerierung & Edit", "Medien & KI", "Videos generieren, bearbeiten und verlängern.", &["video_generate", "xai_video_edit", "xai_video_extend"]),
+            ("tts", "Text-to-Speech (TTS)", "Medien & KI", "Sprachausgabe und Audio-Artefakte erzeugen.", &["text_to_speech"]),
+            ("x_search", "X / Social Suche", "Web & Browser", "Suche nach aktuellen Beiträgen auf X.", &["x_search"]),
+            ("computer_use", "Desktop Computer Use", "Automation", "Grafische Oberflächen bedienen (Experimentell).", &["computer_use"]),
+            ("desktop_ui", "Desktop GUI Bridge", "Automation", "Vorschau-Panel, Terminal-Buffer, Theme und Tour direkt steuern.", &["desktop_preview", "drive_preview", "read_terminal", "set_theme", "annotate_preview", "read_window_below", "focus_pane", "show_tip", "gui_tour", "close_terminal"]),
+            ("todos", "Session Aufgabenliste", "Workflow", "Strukturierte To-dos pro Session verfolgen.", &["todo_list"]),
+            ("session_search", "Session-Verlaufssuche", "Workflow", "FTS5-Volltextsuche über vergangene Konversationen.", &["session_search"]),
+            ("skills", "Skills (On-Demand Laden)", "Workflow", "Aktive Skills auflisten und SKILL.md gezielt per skill_view laden.", &["skills_list", "skill_view"]),
+            ("delegation", "Subagenten & Delegation", "Workflow", "Aufgaben an spezialisierte Subagenten delegieren.", &["delegate_task"]),
+            ("clarify", "Rückfragen-Dialog (Clarify)", "Workflow", "Interaktive Rückfragen mit Optionen im UI.", &["clarify"]),
+            ("kanban", "Kanban Board Tools", "Workflow", "Karten erstellen, prüfen, verknüpfen, blockieren, anhängen und zeitplanen.", &[
+                "kanban_show", "kanban_list", "kanban_complete", "kanban_block",
+                "kanban_request_review", "kanban_request_changes", "kanban_heartbeat",
+                "kanban_comment", "kanban_create", "kanban_link", "kanban_unblock",
+                "kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_schedule"
+            ]),
+            ("project", "Desktop Projekte", "Workspace", "Projekt-Kontexte und lokale Ordner verwalten.", &["desktop_project"]),
+            ("connections", "Connectors & Konten", "Integrations", "Verbundene API-Konten und OAuth-Status abfragen.", &["manage_connections"]),
+            ("platform", "Messaging Plattform-Versand", "Integrations", "Nachrichten und Reaktionen auf aktive Plattformen senden.", &["send_message", "react_to_message"]),
+            ("discord", "Discord Admin & Kanäle", "Integrations", "Erweiterte Discord-Verwaltungsfunktionen.", &["discord", "discord_admin"]),
+            ("feishu", "Feishu / Lark Docs & Drive", "Integrations", "Dokumente und Drive-Kommentare auf Feishu verwalten.", &["feishu_doc_read", "feishu_drive_list_comments"]),
+            ("yuanbao", "Yuanbao Chat Integration", "Integrations", "Gruppenabfragen und Direktnachrichten in Yuanbao.", &["yb_query_group_info", "yb_send_dm"]),
+            // Legacy-Config-Schlüssel für Abwärtskompatibilität in /v1/toolsets
+            ("memory", "Session & Memory Sync", "Legacy / Alias", "Erhaltener Abwärtskompatibilitäts-Schalter für Speicherfunktionen.", &[]),
+            ("developer", "Code Execution & Developer Suite", "Legacy / Alias", "Erhaltener Alias für Entwickler-Funktionen (nutzt 'code'/'edit'/'git').", &[]),
+            ("timeline", "TimeLine ERP Adapter Tools", "Legacy / Alias", "Erhaltener Schalter für TimeLine-Spezialfunktionen.", &[]),
+        ];
+
+        let mut toolsets_map = serde_json::Map::new();
+        let mut catalog = Vec::with_capacity(specs.len());
+        for (id, label, category, description, tools) in specs {
+            let en = is_enabled(id);
+            toolsets_map.insert((*id).to_string(), Value::Bool(en));
+            catalog.push(json!({
+                "id": id,
+                "label": label,
+                "category": category,
+                "description": description,
+                "enabled": en,
+                "tools": tools,
+                "is_alias": tools.is_empty(),
+                "status": Self::toolset_runtime_status(id).0,
+                "status_note": Self::toolset_runtime_status(id).1,
+            }));
+        }
+
+        let upstream_sets = hermes_tools::toolsets::get_all_toolsets().len();
+        let max_bytes = configs
+            .get("tool_output.max_bytes")
+            .cloned()
+            .unwrap_or_else(|| "100000".to_string());
+        let stag = configs
+            .get("agent.stagnation_detection")
+            .map(|v| v == "true")
+            .unwrap_or(true);
+        let approval = configs
+            .get("security.approval_mode")
+            .cloned()
+            .unwrap_or_else(|| "smart".to_string());
+        // Phase 2.6: Yolo-Mode + Approval-Timeout (Approval-Tiefe)
+        let yolo = configs
+            .get("security.yolo_mode")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let approval_timeout = configs
+            .get("security.approval_timeout")
+            .cloned()
+            .unwrap_or_else(|| "300".to_string());
+
+        Json(json!({
+            "toolsets": Value::Object(toolsets_map),
+            "catalog": catalog,
+            "upstream_toolsets_count": upstream_sets,
+            "guardrails": {
+                "max_bytes": max_bytes,
+                "stagnation_detection": stag,
+                "approval_mode": approval,
+                "yolo_mode": yolo,
+                "approval_timeout": approval_timeout
+            }
+        }))
+    }
+
+    pub(super) async fn toolsets_toggle_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<ToolsetTogglePayload>,
+    ) -> Json<serde_json::Value> {
+        let key = format!("toolset.{}", payload.id);
+        let val = if payload.enabled { "true" } else { "false" };
+        let _ = state.db.set_config(&key, val);
+        Json(json!({ "success": true, "id": payload.id, "enabled": payload.enabled }))
+    }
+
+    /* ----------------------------------------------------------------------
+    CONNECTORS & ACCOUNTS HANDLERS
+    ---------------------------------------------------------------------- */
+    pub(super) async fn connectors_get_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let lm_url = state
+            .db
+            .get_config("connector.lm_studio.url")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "http://127.0.0.1:1234".to_string());
+        let ol_url = state
+            .db
+            .get_config("connector.ollama.url")
+            .unwrap_or(None)
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+
+        // L-05: Key-Vorschau ohne Byte-Slice-Panic-Risiko (Multi-Byte-sicher)
+        let key_preview = |k: Option<&String>, prefix: &str| -> String {
+            match k {
+                Some(k) => {
+                    let chars: Vec<char> = k.chars().collect();
+                    if chars.len() > 4 {
+                        // Prefix + erste 4 Zeichen + Ellipse (rest bleibt verborgen)
+                        format!("{}{}…", prefix, chars.iter().take(4).collect::<String>())
+                    } else {
+                        String::new()
+                    }
+                }
+                None => String::new(),
+            }
+        };
+        let openai_key = state
+            .db
+            .get_config("connector.openai.key")
+            .unwrap_or(None)
+            .map(|k| key_preview(Some(&k), "sk-"));
+        let anthropic_key = state
+            .db
+            .get_config("connector.anthropic.key")
+            .unwrap_or(None)
+            .map(|k| key_preview(Some(&k), "sk-ant-"));
+        let openrouter_key = state
+            .db
+            .get_config("connector.openrouter.key")
+            .unwrap_or(None)
+            .map(|k| key_preview(Some(&k), "sk-or-"));
+
+        // L-05: Lokale Endpoints werden jetzt tatsächlich per TCP-Check geprüft (früher immer connected:true)
+        let lm_connected = Self::probe_endpoint(&lm_url).await;
+        let ol_connected = Self::probe_endpoint(&ol_url).await;
+
+        Json(json!({
+            "connectors": [
+                { "id": "lm_studio", "name": "LM Studio (Lokal)", "type": "local", "endpoint": lm_url, "connected": lm_connected },
+                { "id": "ollama", "name": "Ollama (Lokal)", "type": "local", "endpoint": ol_url, "connected": ol_connected },
+                { "id": "openai", "name": "OpenAI Platform", "type": "cloud", "configured": openai_key.is_some(), "key_preview": openai_key },
+                { "id": "anthropic", "name": "Anthropic Claude", "type": "cloud", "configured": anthropic_key.is_some(), "key_preview": anthropic_key },
+                { "id": "openrouter", "name": "OpenRouter AI", "type": "cloud", "configured": openrouter_key.is_some(), "key_preview": openrouter_key }
+            ]
+        }))
+    }
+
+    /// L-05: Kurzer TCP-Erreichbarkeitscheck für lokale Inferenz-Endpoints.
+    pub(super) async fn probe_endpoint(url: &str) -> bool {
+        let addr_str = url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        match addr_str.parse::<std::net::SocketAddr>() {
+            Ok(addr) => tokio::time::timeout(
+                std::time::Duration::from_millis(600),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    pub(super) async fn connectors_save_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<ConnectorSavePayload>,
+    ) -> Json<serde_json::Value> {
+        if let Some(key) = payload.key {
+            let _ = state
+                .db
+                .set_config(&format!("connector.{}.key", payload.id), &key);
+        }
+        if let Some(endpoint) = payload.endpoint {
+            let _ = state
+                .db
+                .set_config(&format!("connector.{}.url", payload.id), &endpoint);
+        }
+        Json(json!({ "success": true }))
+    }
+
+    /* ----------------------------------------------------------------------
+    MESSAGING PLATFORMS (BOTS) HANDLERS
+    ---------------------------------------------------------------------- */
+    pub(super) async fn messaging_status_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let mut platforms = state.messaging_manager.list().await;
+        // Phase 3: Echten Plattform-Runner + Config in den Status spiegeln (statt Stub-Werten)
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = ps
+            .runner
+            .as_ref()
+            .map(|r| r.registered_platforms())
+            .unwrap_or_default();
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        for p in platforms.iter_mut() {
+            if matches!(p.id.as_str(), "telegram" | "discord" | "slack") {
+                p.running = active.contains(&p.id) && !ps.handles.is_empty();
+                let key = format!("{}.bot_token", p.id);
+                p.token_set = configs
+                    .get(&key)
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false);
+            }
+        }
+        Json(json!({ "platforms": platforms }))
+    }
+
+    /// WP-8.2b: getMe-URL (testbar ohne Netzwerk). Respektiert `telegram.api_base`.
+    pub fn telegram_me_url(token: &str, api_base: Option<&str>) -> String {
+        let base = api_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://api.telegram.org")
+            .trim_end_matches('/');
+        format!("{base}/bot{token}/getMe")
+    }
+
+    /// GET /api/messaging/telegram/me — Bot-Identität via Telegram getMe (QR-Onboarding).
+    pub(super) async fn telegram_me_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let token = state
+            .db
+            .get_config("telegram.bot_token")
+            .ok()
+            .flatten()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let Some(token) = token else {
+            return Json(json!({ "ok": false, "error": "Kein Telegram-Bot-Token gesetzt (Messaging → Telegram)." }));
+        };
+        let api_base = state.db.get_config("telegram.api_base").ok().flatten();
+        let url = Self::telegram_me_url(&token, api_base.as_deref());
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return Json(json!({ "ok": false, "error": format!("HTTP-Client: {e}") })),
+        };
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+                if v["ok"].as_bool() == Some(true) {
+                    Json(json!({
+                        "ok": true,
+                        "username": v["result"]["username"],
+                        "first_name": v["result"]["first_name"],
+                        "link": format!("https://t.me/{}", v["result"]["username"]),
+                    }))
+                } else {
+                    Json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "Telegram-API: {}",
+                            v.get("description").and_then(|d| d.as_str()).unwrap_or("unbekannter Fehler")
+                        ),
+                    }))
+                }
+            }
+            Ok(resp) => Json(json!({
+                "ok": false,
+                "error": format!("Telegram-API HTTP {}: {}", resp.status(), resp.text().await.unwrap_or_default()),
+            })),
+            Err(e) => Json(json!({ "ok": false, "error": format!("Keine Verbindung zur Telegram-API: {e}") })),
+        }
+    }
+
+    pub(super) async fn messaging_save_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<MessagingSavePayload>,
+    ) -> Json<serde_json::Value> {
+        if let Some(ref t) = payload.token {
+            let _ = state
+                .db
+                .set_config(&format!("messaging.{}.token", payload.id), t);
+            // Phase 3: Zusätzlich in den Config-Key des Plattform-Adapters schreiben
+            if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
+                let _ = state.db.set_config(&format!("{}.bot_token", payload.id), t);
+            }
+        }
+        // Phase 3: Allowlist in der Config persistieren (BotRunner filtert danach)
+        if let Some(ref al) = payload.allowlist {
+            let _ = state.db.set_config(
+                &format!("messaging.{}.allowlist", payload.id),
+                &al.join(","),
+            );
+        }
+        match state
+            .messaging_manager
+            .update(&payload.id, payload.token, payload.allowlist)
+            .await
+        {
+            Ok(_) => Json(json!({ "success": true })),
+            Err(e) => Json(json!({ "success": false, "error": e })),
+        }
+    }
+
+    pub(super) async fn messaging_toggle_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<MessagingTogglePayload>,
+    ) -> Json<serde_json::Value> {
+        // Phase 3: Toggle schreibt in die Config und (neu)startet den echten Plattform-Runner
+        if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
+            let _ = state.db.set_config(
+                &format!("{}.enabled", payload.id),
+                if payload.running { "true" } else { "false" },
+            );
+            let active = state.restart_platforms();
+            match state
+                .messaging_manager
+                .toggle_daemon(&payload.id, payload.running)
+                .await
+            {
+                Ok(_) => Json(
+                    json!({ "success": true, "running": payload.running, "active_platforms": active }),
+                ),
+                Err(e) => Json(json!({ "success": false, "error": e })),
+            }
+        } else {
+            match state
+                .messaging_manager
+                .toggle_daemon(&payload.id, payload.running)
+                .await
+            {
+                Ok(_) => Json(json!({ "success": true, "running": payload.running })),
+                Err(e) => Json(json!({ "success": false, "error": e })),
+            }
+        }
+    }
+
+}

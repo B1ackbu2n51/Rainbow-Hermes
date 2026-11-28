@@ -1,0 +1,548 @@
+use super::{AppState, GatewayServer};
+use crate::*;
+use axum::{
+    extract::{Query, State},
+    response::Json,
+};
+use serde_json::json;
+use super::types::ConfigSetRequest;
+
+impl GatewayServer {
+    /// WP-4.4: Portal-Status (read-only) — Port von upstream `GET /api/portal` (status.py).
+    /// Liefert Auth-/Provider-Snapshot aus dem KV-Store; ohne Nous-OAuth im Port ist
+    /// `logged_in` ehrlich false (kein Refresh, kein Netzwerk-Zugriff beim Polling).
+    pub(super) async fn portal_status_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let provider = state
+            .db
+            .get_config("model.provider")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let portal_url = state
+            .db
+            .get_config("portal.base_url")
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://portal.nousresearch.com".to_string());
+        Json(json!({
+            "logged_in": false,
+            "portal_url": portal_url,
+            "inference_url": "",
+            "provider": provider,
+            "free_tier": false,
+            "account_tier": null,
+            "subscription_url": "https://portal.nousresearch.com/manage-subscription",
+            "features": []
+        }))
+    }
+
+    pub(super) async fn status_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let session_count = state.db.list_sessions().map(|s| s.len()).unwrap_or(0);
+        let integrity = state.db.check_integrity().unwrap_or_else(|e| e.to_string());
+        // Phase 4 / Hot-Swap: Aktives Profil aus aktueller Profil-DB lesen
+        let active_profile = state.db.current().profile_name();
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let bool_flag = |k: &str, def: bool| -> bool {
+            configs
+                .get(k)
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(def)
+        };
+        let webaccess_port: u16 = configs
+            .get("webaccess.port")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(8809);
+        let webaccess_pin_configured = configs
+            .get("webaccess.pin")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        Json(json!({
+            "status": "healthy",
+            "version": concat!(env!("CARGO_PKG_VERSION"), "-rust"),
+            "backend": "rusty-hermes-core",
+            "active_sessions": session_count,
+            "db_integrity": integrity,
+            "active_profile": active_profile,
+            "desktop_repo_scan_enabled": bool_flag("desktop.repo_scan_enabled", true),
+            "gateway_auto_restart": bool_flag("gateway.auto_restart", false),
+            "gateway_remote_sync": bool_flag("gateway.remote_sync", false),
+            "webaccess": {
+                "enabled": bool_flag("webaccess.enabled", false),
+                "port": webaccess_port,
+                "pin_configured": webaccess_pin_configured
+            }
+        }))
+    }
+
+
+    /// GET /api/lm-monitor — aktueller Snapshot des Nutzungs-Centers (GPU, tok/s, Modelle, System).
+    pub(super) async fn lm_monitor_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let mut snap = state
+            .lm_monitor
+            .snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| json!({ "error": "Snapshot gesperrt" }));
+        let sys = lm_monitor::sample_system_metrics();
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("system".to_string(), sys.clone());
+        }
+        Json(json!({ "ok": true, "monitor": snap, "system": sys }))
+    }
+
+    /// GET /api/lm-monitor/history?window=1h — Langzeit-Trafficbuch + Perzentile (Port C:\AI\lm_monitor).
+    pub(super) async fn lm_monitor_history_handler(
+        State(state): State<AppState>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    ) -> Json<serde_json::Value> {
+        let window = q.get("window").map(String::as_str).unwrap_or("24h");
+        let mut hist = state.lm_monitor.book.history(window);
+        if let Some(obj) = hist.as_object_mut() {
+            obj.insert("ok".to_string(), json!(true));
+        }
+        Json(hist)
+    }
+
+    /// GET /api/lm-monitor/backends — parallele Erreichbarkeit & geladene Modelle lokaler Backends.
+    pub(super) async fn lm_monitor_backends_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let base = state
+            .lm_monitor
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.get("base_url").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:1234".to_string());
+        let backends = lm_monitor_book::probe_backends(&base).await;
+        Json(json!({ "ok": true, "backends": backends }))
+    }
+
+    /// POST /api/lm-monitor/bench — führt einen 128-Token Streaming-Benchmark auf einem Backend aus.
+    pub(super) async fn lm_monitor_bench_handler(
+        State(state): State<AppState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let default_base = state
+            .lm_monitor
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.get("base_url").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:1234".to_string());
+        let url = body
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_base);
+        let model = body.get("model").and_then(|v| v.as_str());
+        let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(128) as u32;
+        let prompt = body.get("prompt").and_then(|v| v.as_str());
+        let temperature = body.get("temperature").and_then(|v| v.as_f64());
+        match lm_monitor_book::run_benchmark_with_opts(
+            url,
+            model,
+            max_tokens,
+            prompt,
+            temperature,
+            &state.lm_monitor.book,
+        )
+        .await
+        {
+            Ok(res) => {
+                if let Ok(mut snap) = state.lm_monitor.snapshot.lock() {
+                    if let Some(t) = res.get("tps").and_then(|v| v.as_f64()) {
+                        snap["current_tps"] = json!(t);
+                    }
+                    snap["last_run"] = res.clone();
+                    snap["requests"] = json!(state.lm_monitor.book.recent(50));
+                }
+                (axum::http::StatusCode::OK, Json(res))
+            }
+            Err(e) => (
+                axum::http::StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": e })),
+            ),
+        }
+    }
+
+    /// POST /api/lm-monitor/clear — leert den persistierten Request-Verlauf.
+    pub(super) async fn lm_monitor_clear_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        state.lm_monitor.book.clear();
+        if let Ok(mut snap) = state.lm_monitor.snapshot.lock() {
+            snap["requests"] = json!([]);
+            snap["current_tps"] = serde_json::Value::Null;
+            snap["last_run"] = serde_json::Value::Null;
+        }
+        Json(json!({ "ok": true }))
+    }
+
+    /// POST /api/lm-monitor/bench/stream — Live-SSE-Messung für die LM-Monitor-UI.
+    pub(super) async fn lm_monitor_bench_stream_handler(
+        State(state): State<AppState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        let default_base = state
+            .lm_monitor
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.get("base_url").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:1234".to_string());
+        let url = body
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_base)
+            .to_string();
+        let model = body.get("model").and_then(|v| v.as_str()).map(str::to_string);
+        let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).map(str::to_string);
+        let temperature = body.get("temperature").and_then(|v| v.as_f64());
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let mon = std::sync::Arc::clone(&state.lm_monitor);
+        tokio::spawn(async move {
+            lm_monitor_book::run_benchmark_streaming(
+                lm_monitor_book::BenchmarkParams {
+                    url,
+                    model,
+                    max_tokens,
+                    prompt,
+                    temperature,
+                },
+                tx,
+                mon,
+            )
+            .await;
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv()
+                .await
+                .map(|bytes| (Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(bytes)), rx))
+        });
+        let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        resp
+    }
+
+    /// GET /api/system/metrics — CPU/RAM, aktueller tok/s-Durchsatz & aktives Profil für Statusbar.
+    pub(super) async fn system_metrics_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let sys = lm_monitor::sample_system_metrics();
+        let (current_tps, server_online, gpu) = state
+            .lm_monitor
+            .snapshot
+            .lock()
+            .map(|s| {
+                (
+                    s["current_tps"].clone(),
+                    s["server_online"].clone(),
+                    s["gpu"].clone(),
+                )
+            })
+            .unwrap_or_else(|_| (serde_json::Value::Null, serde_json::Value::Null, serde_json::Value::Null));
+        Json(json!({
+            "ok": true,
+            "cpu_percent": sys["cpu_percent"],
+            "ram_percent": sys["ram_percent"],
+            "ram_used_gb": sys["ram_used_gb"],
+            "ram_total_gb": sys["ram_total_gb"],
+            "current_tps": current_tps,
+            "server_online": server_online,
+            "gpu": gpu,
+            "active_profile": state.db.current().profile_name(),
+        }))
+    }
+
+
+    pub(super) async fn config_get_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let all = state.db.get_all_configs().unwrap_or_default();
+        Json(json!(all))
+    }
+
+    pub(super) async fn config_set_handler(
+        State(state): State<AppState>,
+        Json(req): Json<ConfigSetRequest>,
+    ) -> Json<serde_json::Value> {
+        // WP-0.1: kanonische Zwillinge für UI-Alias-Keys persistieren (approvals.* → security.*, toolsets → toolset.*)
+        let pairs = hermes_state::StateDb::config_write_pairs(&req.key, &req.value);
+        for (k, v) in &pairs {
+            if let Err(e) = state.db.set_config(k, v) {
+                return Json(json!({ "ok": false, "error": e.to_string() }));
+            }
+        }
+        let trimmed_val = req.value.trim();
+        if !trimmed_val.is_empty() {
+            if req.key == "model" {
+                let _ = state.db.set_config("model.default", trimmed_val);
+            } else if req.key == "model.default" {
+                let _ = state.db.set_config("model", trimmed_val);
+            }
+        }
+        Json(json!({ "ok": true }))
+    }
+
+    pub(super) async fn system_repair_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        match state.db.check_integrity() {
+            Ok(integrity) => {
+                let opt = state
+                    .db
+                    .optimize_database()
+                    .unwrap_or_else(|e| format!("Optimierung übersprungen: {e}"));
+                let fts = match state.db.reindex_messages_fts() {
+                    Ok(()) => "FTS5-Index neu aufgebaut.".to_string(),
+                    Err(e) => format!("FTS5-Warnung: {e}"),
+                };
+                let msg = format!(
+                    "SQLite Integrität: {integrity} · {opt} · {fts}"
+                );
+                let _ = state.db.record_audit_event(
+                    None,
+                    "maintenance",
+                    "repair",
+                    None,
+                    None,
+                    &msg,
+                );
+                hermes_state::runtime_log::append_log("INFO", "maintenance", &msg);
+                Json(json!({
+                    "ok": true,
+                    "message": msg,
+                }))
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "message": format!("Integritätsfehler: {}", e)
+            })),
+        }
+    }
+
+    pub(super) async fn system_install_python_handler() -> Json<serde_json::Value> {
+        tokio::task::spawn_blocking(move || {
+            crate::pty_api::enrich_console_process_path();
+            let detect_py = || -> Option<(String, String)> {
+                let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                if let Ok(out) = std::process::Command::new("where").arg("python.exe").output()
+                    && out.status.success()
+                {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            candidates.push(std::path::PathBuf::from(t));
+                        }
+                    }
+                }
+                if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                    let progs = std::path::PathBuf::from(&local_app).join("Programs").join("Python");
+                    if let Ok(entries) = std::fs::read_dir(&progs) {
+                        let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                        dirs.sort();
+                        dirs.reverse();
+                        for d in dirs {
+                            candidates.push(d.join("python.exe"));
+                        }
+                    }
+                    candidates.push(
+                        std::path::PathBuf::from(&local_app)
+                            .join("rusty-hermes")
+                            .join("tools")
+                            .join("python")
+                            .join("python.exe"),
+                    );
+                }
+                for root in [r"C:\Program Files", r"C:\"] {
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if p.is_dir()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("python3"))
+                            {
+                                candidates.push(p.join("python.exe"));
+                            }
+                        }
+                    }
+                }
+                for c in candidates {
+                    if !c.is_file() || c.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\") {
+                        continue;
+                    }
+                    let mut cmd = std::process::Command::new(&c);
+                    cmd.arg("--version");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    if let Ok(out) = cmd.output()
+                        && out.status.success()
+                    {
+                        let s1 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let s2 = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let ver = if !s1.is_empty() { s1 } else { s2 };
+                        if ver.starts_with("Python 3") {
+                            return Some((c.to_string_lossy().to_string(), ver));
+                        }
+                    }
+                }
+                None
+            };
+
+            if detect_py().is_none() {
+                let _ = std::process::Command::new("winget")
+                    .args([
+                        "install",
+                        "-e",
+                        "--id",
+                        "Python.Python.3.12",
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                    ])
+                    .status();
+            }
+            if detect_py().is_none() {
+                let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;                                   $exe = Join-Path $env:TEMP 'python-3.12.8-amd64.exe';                                   Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $exe;                                   Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait;                                   Remove-Item $exe -Force -ErrorAction SilentlyContinue";
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+                    .status();
+            }
+            crate::pty_api::enrich_console_process_path();
+            if let Some((py_path, py_ver)) = detect_py() {
+                if let Some(py_dir) = std::path::Path::new(&py_path).parent() {
+                    let scripts_dir = py_dir.join("Scripts");
+                    let py_dir_s = py_dir.to_string_lossy().replace('\'', "''");
+                    let scripts_s = scripts_dir.to_string_lossy().replace('\'', "''");
+                    let ps = format!(
+                        "$u = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+                         if (-not $u) {{ $u = '' }}; \
+                         $parts = $u -split ';' | Where-Object {{ $_ -ne '' }}; \
+                         $changed = $false; \
+                         foreach ($add in @('{py_dir_s}', '{scripts_s}')) {{ \
+                             if (-not ($parts | Where-Object {{ $_.TrimEnd('\\') -ieq $add.TrimEnd('\\') }})) {{ \
+                                 $parts = @($add) + $parts; $changed = $true; \
+                             }} \
+                         }}; \
+                         if ($changed) {{ [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') }}"
+                    );
+                    let _ = std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                        .status();
+                }
+                Json(json!({
+                    "ok": true,
+                    "installed": true,
+                    "version": py_ver,
+                    "path": py_path,
+                    "message": format!("Python für Konsole & Plugins eingerichtet: {py_ver} ({py_path})")
+                }))
+            } else {
+                Json(json!({
+                    "ok": false,
+                    "installed": false,
+                    "error": "Python 3 konnte nicht automatisch installiert werden. Bitte Python 3.12 von python.org installieren."
+                }))
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Json(json!({ "ok": false, "error": e.to_string() })))
+    }
+
+    pub(super) async fn system_logs_handler(
+        State(state): State<AppState>,
+        Query(q): Query<phase45_api::SystemLogsQuery>,
+    ) -> Json<serde_json::Value> {
+        let limit = q.limit.unwrap_or(200);
+        let mut logs = hermes_state::runtime_log::recent_logs(limit, q.level.as_deref());
+        if logs.is_empty() {
+            let session_count = state.db.list_sessions().map(|s| s.len()).unwrap_or(0);
+            let integrity = state.db.check_integrity().unwrap_or_else(|e| e.to_string());
+            logs = vec![
+                format!(
+                    "[Core] Rusty Hermes Backend v{}-rust (Axum REST & WebSocket IPC)",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                format!(
+                    "[State] SQLite hermes.db — Integrität: {}, Sessions: {}",
+                    integrity, session_count
+                ),
+            ];
+        }
+        let audit = state.db.list_audit_events(50, None).unwrap_or_default();
+        let log_file = hermes_state::runtime_log::log_file_path().map(|p| p.display().to_string());
+        Json(json!({
+            "logs": logs,
+            "audit": audit,
+            "log_file": log_file,
+        }))
+    }
+
+
+    pub(super) fn get_lan_ips() -> (Option<String>, Vec<serde_json::Value>) {
+        let primary_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| {
+                s.connect("8.8.8.8:80")?;
+                s.local_addr()
+            })
+            .map(|addr| addr.ip().to_string())
+            .ok();
+
+        let mut list = Vec::new();
+        if let Some(ref p) = primary_ip {
+            list.push(serde_json::json!({ "name": "Standard LAN / Primär", "ip": p }));
+        }
+
+        // L-03: PowerShell-Aufruf nur auf Windows; andere Plattformen nutzen den UDP-Probe-Weg.
+        if cfg!(target_os = "windows")
+            && let Ok(output) = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.InterfaceAlias + ':::' + $_.IPAddress }"
+                ])
+                .output()
+                && let Ok(text) = String::from_utf8(output.stdout) {
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.trim().split(":::").collect();
+                        if parts.len() == 2 {
+                            let alias = parts[0].trim();
+                            let ip = parts[1].trim();
+                            if !list.iter().any(|item| item["ip"] == ip) {
+                                list.push(serde_json::json!({ "name": alias, "ip": ip }));
+                            }
+                        }
+                    }
+                }
+
+        if list.is_empty() {
+            list.push(serde_json::json!({ "name": "Localhost", "ip": "127.0.0.1" }));
+        }
+
+        (primary_ip, list)
+    }
+
+    pub(super) async fn system_network_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let (primary, interfaces) = Self::get_lan_ips();
+        // M-10: Tatsächlicher Port statt harter 8808 (relevant bei Port-Fallback)
+        let port = state.port;
+        let rec_ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());
+        Json(json!({
+            "ok": true,
+            "recommended_ip": rec_ip,
+            "recommended_url": format!("http://{}:{}", rec_ip, port),
+            "interfaces": interfaces,
+            "port": port
+        }))
+    }
+
+}

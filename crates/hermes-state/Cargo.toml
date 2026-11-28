@@ -1,0 +1,24 @@
+[package]
+name = "hermes-state"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hermes-types = { path = "../hermes-types" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+rusqlite = { version = "0.43", features = ["bundled"] }
+parking_lot = "0.12"
+tokio = { workspace = true }
+tracing = { workspace = true }
+base64 = { workspace = true }
+
+[dev-dependencies]
+# WP-7.1b: tempdir isolation for file-backed DB tests — already in Cargo.lock via other crates, no new package.
+tempfile = "3"

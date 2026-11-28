@@ -1,0 +1,33 @@
+[package]
+name = "hermes-desktop"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+hermes-types = { path = "../hermes-types" }
+hermes-state = { path = "../hermes-state" }
+hermes-agent = { path = "../hermes-agent" }
+hermes-gateway = { path = "../hermes-gateway" }
+hermes-providers = { path = "../hermes-providers" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+open = "5.3"
+# WP-8.1: native desktop shell (WebView2 window via Tauri v2). The embedded gateway keeps
+# serving HTTP on the tokio runtime while the Tauri event loop runs on the main thread.
+tauri = "2"
+url = "2"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+# WP-7.1b: tempdir isolation for the smoke test — already in Cargo.lock, no new package.
+tempfile = "3"

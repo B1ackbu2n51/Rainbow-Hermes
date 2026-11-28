@@ -1,0 +1,1602 @@
+//! Phase 4/5 API-Erweiterungen:
+//! - Profiles (pro-Profile-Isolation via separate DBs + Registry)
+//! - OpenAI-kompatible /v1-API (chat/completions mit Idempotency, models)
+//! - Session-Extras: FTS-Suche, Branching, Message-Löschung, Import
+//! - Maintenance: FTS-Reindex, Integritätsstatus
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::AppState;
+use hermes_state::StateDb;
+
+// ─────────────────────────── Phase 4.1: Profiles ───────────────────────────
+
+fn registry_path() -> std::path::PathBuf {
+    let root = StateDb::profiles_root();
+    match root.parent().map(|p| p.to_path_buf()) {
+        Some(parent) => parent.join("profiles.json"),
+        None => root.join("profiles.json"),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProfileEntry {
+    name: String,
+    #[serde(default)]
+    created_at: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct ProfileRegistry {
+    #[serde(default = "default_active")]
+    active: String,
+    #[serde(default)]
+    profiles: Vec<ProfileEntry>,
+}
+
+fn default_active() -> String {
+    "default".to_string()
+}
+
+/// Stufe 3: Alle bekannten Profilnamen inkl. "default", deren Profil-DB existiert.
+pub fn list_existing_profile_names() -> Vec<String> {
+    let mut out = vec!["default".to_string()];
+    for p in load_registry().profiles {
+        if StateDb::profile_db_path(&p.name).exists() && !out.contains(&p.name) {
+            out.push(p.name);
+        }
+    }
+    out
+}
+
+fn load_registry() -> ProfileRegistry {
+    std::fs::read_to_string(registry_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_registry(reg: &ProfileRegistry) -> Result<(), String> {
+    let path = registry_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    serde_json::to_string_pretty(reg)
+        .map_err(|e| e.to_string())
+        .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
+}
+
+fn profile_dir(name: &str) -> Option<std::path::PathBuf> {
+    StateDb::profile_db_path(name)
+        .parent()
+        .map(|p| p.to_path_buf())
+}
+
+/// Globale Persona-/Agent-Datei (`RUSTY_HERMES_HOME` → `LOCALAPPDATA/rusty-hermes` → `HOME/.hermes`).
+fn resolve_global_memory_file(fname: &str) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(rh) = std::env::var("RUSTY_HERMES_HOME")
+        && !rh.trim().is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(rh.trim()).join(fname));
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+        && !local_app.trim().is_empty()
+    {
+        candidates.push(
+            std::path::PathBuf::from(local_app.trim())
+                .join("rusty-hermes")
+                .join(fname),
+        );
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        && !home.trim().is_empty()
+    {
+        candidates.push(
+            std::path::PathBuf::from(home.trim())
+                .join(".hermes")
+                .join(fname),
+        );
+    }
+    candidates.into_iter().find(|c| c.is_file())
+}
+
+/// Aktuell aufgelöste Persona-/Kontextdatei (Globale User-Daten → Exe-Verz.) — zum Kopieren in neue Profile.
+fn resolve_current_memory_file(fname: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = resolve_global_memory_file(fname) {
+        return Some(p);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(p) = exe.parent()
+    {
+        let cand = p.join(fname);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+pub struct ProfileNameReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+pub struct ProfileRenameReq {
+    name: String,
+    new_name: String,
+}
+
+/// GET /api/profiles — Profil-Liste (default + Registry) mit DB-Pfaden und Active-Flag.
+pub async fn profiles_list_handler(State(state): State<AppState>) -> Json<Value> {
+    let reg = load_registry();
+    let active = state.db.current().profile_name();
+
+    let mut list: Vec<Value> = vec![json!({
+        "name": "default",
+        "is_default": true,
+        "active": active.eq_ignore_ascii_case("default"),
+        "db_path": StateDb::default_db_path().to_string_lossy(),
+        "exists": StateDb::default_db_path().exists(),
+        "has_soul": resolve_global_memory_file("SOUL.md").is_some(),
+        "has_agents": resolve_global_memory_file("AGENTS.md").is_some(),
+        "has_user": resolve_global_memory_file("USER.md").is_some(),
+        "has_memory": resolve_global_memory_file("MEMORY.md").is_some(),
+    })];
+
+    for entry in &reg.profiles {
+        let db_path = StateDb::profile_db_path(&entry.name);
+        let dir = profile_dir(&entry.name);
+        let has_file = |fname: &str| dir.as_ref().is_some_and(|d| d.join(fname).is_file());
+        list.push(json!({
+            "name": entry.name,
+            "is_default": false,
+            "active": active == entry.name,
+            "db_path": db_path.to_string_lossy(),
+            "exists": db_path.exists(),
+            "has_soul": has_file("SOUL.md"),
+            "has_agents": has_file("AGENTS.md"),
+            "has_user": has_file("USER.md"),
+            "has_memory": has_file("MEMORY.md"),
+            "created_at": entry.created_at,
+        }));
+    }
+
+    Json(json!({ "ok": true, "active": active, "profiles": list }))
+}
+
+/// Legt ein Profil an (Verzeichnis + isolierte DB + Registry-Eintrag) und hängt die aktuelle
+/// Persona (SOUL.md / MEMORY.md / USER.md / AGENTS.md) als Kopie an. Liefert die angehängten Dateinamen zurück.
+fn ensure_profile(name: &str) -> Result<Vec<String>, String> {
+    let db_path = StateDb::profile_db_path(name);
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Verzeichnis konnte nicht angelegt werden: {}", e))?;
+    }
+    StateDb::open(&db_path)
+        .map_err(|e| format!("Profile-DB konnte nicht initialisiert werden: {}", e))?;
+    let mut soul_attached = Vec::new();
+    if let Some(dir) = profile_dir(name) {
+        for fname in ["SOUL.md", "MEMORY.md", "USER.md", "AGENTS.md"] {
+            if let Some(src) = resolve_current_memory_file(fname)
+                && std::fs::copy(&src, dir.join(fname)).is_ok()
+            {
+                soul_attached.push(fname.to_string());
+            }
+        }
+    }
+    let mut reg2 = load_registry();
+    reg2.profiles.push(ProfileEntry {
+        name: name.to_string(),
+        created_at: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+    });
+    save_registry(&reg2)?;
+    Ok(soul_attached)
+}
+
+/// POST /api/profiles {name} — neues Profil anlegen (isolierte DB).
+pub async fn profiles_create_handler(Json(req): Json<ProfileNameReq>) -> Json<Value> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Json(
+            json!({ "ok": false, "error": "Profil-Name darf nicht leer sein (max. 64 Zeichen)." }),
+        );
+    }
+    if name.eq_ignore_ascii_case("default") {
+        return Json(
+            json!({ "ok": false, "error": "\"default\" ist der reservierte Standard-Profilname." }),
+        );
+    }
+    let reg = load_registry();
+    if reg
+        .profiles
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(&name))
+    {
+        return Json(
+            json!({ "ok": false, "error": format!("Profil existiert bereits: {}", name) }),
+        );
+    }
+    match ensure_profile(&name) {
+        Ok(soul_attached) => {
+            Json(json!({ "ok": true, "name": name, "soul_attached": soul_attached }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// POST /api/profiles/rename {name,new_name} — Profil umbenennen (Verzeichnis + Registry).
+pub async fn profiles_rename_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProfileRenameReq>,
+) -> Json<Value> {
+    let name = req.name.trim().to_string();
+    let current_active = state.db.current().profile_name();
+    if name.eq_ignore_ascii_case(&current_active) {
+        return Json(
+            json!({ "ok": false, "error": "Aktives Profil kann nicht umbenannt werden — bitte zuerst wechseln." }),
+        );
+    }
+    let new_name = req.new_name.trim().to_string();
+    if new_name.is_empty() || new_name.len() > 64 || new_name.eq_ignore_ascii_case("default") {
+        return Json(
+            json!({ "ok": false, "error": "Ungültiger neuer Profil-Name (nicht leer, max. 64 Zeichen, nicht \"default\")." }),
+        );
+    }
+    if name.eq_ignore_ascii_case(&new_name) {
+        return Json(json!({ "ok": false, "error": "Neuer Name ist identisch mit dem alten." }));
+    }
+    let reg = load_registry();
+    if !reg.profiles.iter().any(|p| p.name == name) {
+        return Json(json!({ "ok": false, "error": format!("Profil nicht gefunden: {}", name) }));
+    }
+    if reg
+        .profiles
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(&new_name))
+    {
+        return Json(
+            json!({ "ok": false, "error": format!("Ziel-Profil existiert bereits: {}", new_name) }),
+        );
+    }
+    let old_dir = match profile_dir(&name) {
+        Some(d) => d,
+        None => {
+            return Json(
+                json!({ "ok": false, "error": "Profil-Verzeichnis konnte nicht ermittelt werden." }),
+            );
+        }
+    };
+    let new_dir = match StateDb::profile_db_path(&new_name)
+        .parent()
+        .map(|p| p.to_path_buf())
+    {
+        Some(d) => d,
+        None => {
+            return Json(
+                json!({ "ok": false, "error": "Ziel-Verzeichnis konnte nicht ermittelt werden." }),
+            );
+        }
+    };
+    if new_dir.exists() {
+        return Json(
+            json!({ "ok": false, "error": format!("Ziel-Verzeichnis existiert bereits: {}", new_dir.display()) }),
+        );
+    }
+    if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+        return Json(json!({ "ok": false, "error": format!("Umbenennen fehlgeschlagen: {}", e) }));
+    }
+    let mut reg2 = load_registry();
+    for p in reg2.profiles.iter_mut() {
+        if p.name == name {
+            p.name = new_name.clone();
+        }
+    }
+    match save_registry(&reg2) {
+        Ok(()) => Json(json!({ "ok": true, "name": new_name })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// POST /api/profiles/delete {name} — Profil löschen (Verzeichnis + Registry).
+pub async fn profiles_delete_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProfileNameReq>,
+) -> Json<Value> {
+    let name = req.name.trim().to_string();
+    if name.eq_ignore_ascii_case("default") {
+        return Json(
+            json!({ "ok": false, "error": "Das Standard-Profil kann nicht gelöscht werden." }),
+        );
+    }
+    let reg = load_registry();
+    let active = state.db.current().profile_name();
+    if name.eq_ignore_ascii_case(&active) || name.eq_ignore_ascii_case(&reg.active) {
+        return Json(
+            json!({ "ok": false, "error": "Aktives Profil kann nicht gelöscht werden — bitte zuerst wechseln." }),
+        );
+    }
+    if !reg.profiles.iter().any(|p| p.name == name) {
+        return Json(json!({ "ok": false, "error": format!("Profil nicht gefunden: {}", name) }));
+    }
+    if let Some(dir) = profile_dir(&name)
+        && dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&dir)
+    {
+        return Json(
+            json!({ "ok": false, "error": format!("Profil-Verzeichnis konnte nicht gelöscht werden: {}", e) }),
+        );
+    }
+    let mut reg2 = load_registry();
+    reg2.profiles.retain(|p| p.name != name);
+    match save_registry(&reg2) {
+        Ok(()) => Json(json!({ "ok": true, "deleted": name })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// POST /api/profiles/switch {name} — aktives Profil wechseln.
+/// Der Prozess re-execs sich selbst mit RUSTY_HERMES_PROFILE=<name> (gleiche Argumente),
+/// damit die neue Instanz die isolierte Profile-DB auf demselben Port öffnet.
+pub async fn profiles_switch_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ProfileNameReq>,
+) -> Json<Value> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Json(json!({ "ok": false, "error": "Ungültiger Profil-Name." }));
+    }
+    let mut created_now = Vec::new();
+    if !name.eq_ignore_ascii_case("default") {
+        let reg = load_registry();
+        let known = reg.profiles.iter().any(|p| p.name == name);
+        let db_exists = StateDb::profile_db_path(&name).exists();
+        if !known || !db_exists {
+            // Auto-Anlage (wie POST /api/profiles): unbekanntes Profil wird inkl. Persona-Kopie
+            // erstellt, damit der Switch sofort wirksam ist — statt mit "Profil nicht verfügbar" abzubrechen.
+            match ensure_profile(&name) {
+                Ok(attached) => created_now = attached,
+                Err(e) => return Json(json!({ "ok": false, "error": e })),
+            }
+        }
+    }
+    let mut reg = load_registry();
+    reg.active = name.clone();
+    if let Err(e) = save_registry(&reg) {
+        return Json(json!({ "ok": false, "error": e }));
+    }
+    // WP-4.5 / Desktop: Default = Hot-Swap der aktiven Profil-DB ohne Neustart
+    // (nur explizites multiplex_profiles="false" erzwingt Re-Exec).
+    let client_scoped = headers
+        .get("x-hermes-profile")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    let multiplex = state
+        .db
+        .get_config("multiplex_profiles")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("false");
+    if client_scoped {
+        let canonical_name = crate::profile_pool::ProfileRuntimePool::canonical_name(&name);
+        match state.profile_pool.get_or_open(&canonical_name) {
+            Ok(_) => {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "profile_switched",
+                        "profile": canonical_name,
+                        "scope": "client",
+                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                    })
+                    .to_string(),
+                );
+                return Json(
+                    json!({ "ok": true, "switching_to": canonical_name, "restart": false, "mode": "multiplex",
+                            "created": !created_now.is_empty(), "soul_attached": created_now }),
+                );
+            }
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": format!("Profil-DB konnte nicht geöffnet werden: {}", e) }));
+            }
+        }
+    }
+    if multiplex {
+        let (canonical_name, db_path) = if name.eq_ignore_ascii_case("default") {
+            ("default".to_string(), StateDb::default_db_path())
+        } else {
+            (name.clone(), StateDb::profile_db_path(&name))
+        };
+        match StateDb::open_for_profile(&canonical_name, &db_path) {
+            Ok(new_db) => {
+                let new_arc = std::sync::Arc::new(new_db);
+                state.db.swap(new_arc.clone());
+                state.agent.db.swap(new_arc);
+                let _ = state.profile_pool.get_or_open(&canonical_name);
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "profile_switched",
+                        "profile": canonical_name,
+                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                    })
+                    .to_string(),
+                );
+                return Json(
+                    json!({ "ok": true, "switching_to": canonical_name, "restart": false, "mode": "hot",
+                            "created": !created_now.is_empty(), "soul_attached": created_now }),
+                );
+            }
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": format!("Profil-DB konnte nicht geöffnet werden: {}", e) }));
+            }
+        }
+    }
+    // Re-Exec: gleiche Exe + Argumente, Profil via Env. Das bestehende UI-Fenster bleibt offen
+    // (RUSTY_HERMES_NO_BROWSER=1), die alte Instanz beendet sich kurz nach der Antwort.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let mut cmd = std::process::Command::new(&exe);
+            for arg in std::env::args().skip(1) {
+                cmd.arg(arg);
+            }
+            cmd.env("RUSTY_HERMES_PROFILE", &name);
+            cmd.env("RUSTY_HERMES_NO_BROWSER", "1");
+            if let Err(e) = cmd.spawn() {
+                return Json(
+                    json!({ "ok": false, "error": format!("Neustart fehlgeschlagen: {}", e) }),
+                );
+            }
+        }
+        Err(e) => {
+            return Json(
+                json!({ "ok": false, "error": format!("current_exe nicht verfügbar: {}", e) }),
+            );
+        }
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::process::exit(0);
+    });
+    Json(
+        json!({ "ok": true, "switching_to": name, "restart": true, "created": !created_now.is_empty(), "soul_attached": created_now }),
+    )
+}
+
+// ─────────────── Phase 5: OpenAI-kompatible API (/v1) ──────────────────────
+
+/// Grobe Token-Schätzung (≈4 Zeichen/Token) — für das usage-Feld der /v1-Antworten.
+fn est_tokens(s: &str) -> u32 {
+    (s.chars().count() as f64 / 4.0).ceil() as u32
+}
+
+fn openai_error(status: StatusCode, etype: &str, msg: &str) -> Response {
+    let body =
+        json!({ "error": { "message": msg, "type": etype, "code": status.as_u16().to_string() } });
+    (status, Json(body)).into_response()
+}
+
+fn extract_openai_user_content(content: Option<&Value>) -> (String, Vec<hermes_types::Attachment>) {
+    let Some(val) = content else {
+        return (String::new(), Vec::new());
+    };
+    if let Some(s) = val.as_str() {
+        return (s.to_string(), Vec::new());
+    }
+    let Some(parts) = val.as_array() else {
+        return (String::new(), Vec::new());
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut attachments: Vec<hermes_types::Attachment> = Vec::new();
+    for p in parts {
+        match p.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str())
+                    && !t.is_empty()
+                {
+                    texts.push(t.to_string());
+                }
+            }
+            Some("image_url") => {
+                if let Some(url) = p
+                    .get("image_url")
+                    .and_then(|u| u.get("url"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p.get("image_url").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    attachments.push(hermes_types::Attachment {
+                        name: None,
+                        mime: None,
+                        data_url: url.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (texts.join("\n"), attachments)
+}
+
+/// POST /v1/chat/completions — OpenAI-kompatibler Endpoint.
+/// - `messages`: Array; der Prompt ist die letzte User-Message.
+/// - `hermes_session_id` (Extension): Session-Kontinuität über Requests hinweg.
+/// - `idempotency_key` (Body) oder Header `Idempotency-Key`: Replay gespeicherter Antwort.
+/// - `stream: true`: SSE-Chunks (Lean-Port: Batch-Turn als Chunk-Sequenz, kein Token-Streaming).
+pub async fn openai_chat_completions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    // 1. Prompt extrahieren (letzte User-Message)
+    let messages = match req.get("messages").and_then(|m| m.as_array()) {
+        Some(m) if !m.is_empty() => m.clone(),
+        _ => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Feld 'messages' ist erforderlich (nicht-leeres Array).",
+            );
+        }
+    };
+    let last_user_content = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content"));
+    let (prompt, attachments) = extract_openai_user_content(last_user_content);
+    if prompt.trim().is_empty() && attachments.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Keine User-Message mit Content in 'messages' gefunden.",
+        );
+    }
+
+    let model = req
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::to_string);
+    let stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let session_id = req
+        .get("hermes_session_id")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("v1-{}", uuid::Uuid::new_v4()));
+
+    // 2. Idempotency (Header oder Body-Feld)
+    let idem_key = headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            req.get("idempotency_key")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        });
+
+    if let Some(key) = &idem_key {
+        match state.db.get_idempotent_response(key) {
+            Ok(Some(stored)) => {
+                let mut resp = Response::new(axum::body::Body::from(stored));
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("application/json"),
+                );
+                resp.headers_mut().insert(
+                    "X-Idempotent-Replayed",
+                    header::HeaderValue::from_static("true"),
+                );
+                return resp.into_response();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    &format!("Idempotency-Lookup fehlgeschlagen: {}", e),
+                );
+            }
+        }
+    }
+
+    // 3. Turn ausführen (Session anlegen falls nicht existent)
+    let _ = state.db.create_session(&session_id, "openai-api", None);
+    let turn = match state
+        .active_agent()
+        .run_turn_with_attachments(&session_id, &prompt, &attachments)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                &format!("Agent-Turn fehlgeschlagen: {}", e),
+            );
+        }
+    };
+
+    // 4. OpenAI-Antwort bauen
+    let created = chrono::Utc::now().timestamp();
+    let model_name = match model {
+        Some(m) => m,
+        None => state
+            .db
+            .get_config("model")
+            .ok()
+            .flatten()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "hermes".to_string()),
+    };
+    let content = turn.response.clone();
+    let completion_tokens = est_tokens(&content);
+    let prompt_tokens = est_tokens(&prompt);
+
+    if stream {
+        // Lean-Port: kein Token-Level-Streaming (run_turn ist Batch) —
+        // protokollkompatible Chunk-Sequenz statt.
+        let id = format!("chatcmpl-{}", session_id);
+        let c1 = json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": null }]
+        });
+        let c2 = json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
+            "choices": [{ "index": 0, "delta": { "content": content }, "finish_reason": null }]
+        });
+        let c3 = json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        });
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            c1, c2, c3
+        );
+        let mut resp = Response::new(axum::body::Body::from(body));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        );
+        return resp;
+    }
+
+    let resp_body = json!({
+        "id": format!("chatcmpl-{}", session_id),
+        "object": "chat.completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    });
+
+    if let Some(key) = &idem_key {
+        let _ = state
+            .db
+            .store_idempotent_response(key, Some(&session_id), &resp_body.to_string());
+    }
+
+    let mut resp = Json(resp_body).into_response();
+    if let Ok(hv) = header::HeaderValue::from_str(&session_id) {
+        resp.headers_mut().insert("X-Hermes-Session-Id", hv);
+    }
+    resp
+}
+
+/// GET /v1/models — konfigurierte Modelle als OpenAI-Liste.
+pub async fn openai_models_handler(State(state): State<AppState>) -> Json<Value> {
+    let mut models: Vec<String> = vec![];
+    if let Ok(Some(m)) = state.db.get_config("model")
+        && !m.trim().is_empty()
+    {
+        models.push(m);
+    }
+    if let Ok(Some(f)) = state.db.get_config("fallback_model")
+        && !f.trim().is_empty()
+        && !models.contains(&f)
+    {
+        models.push(f);
+    }
+    if models.is_empty() {
+        models.push("hermes".to_string());
+    }
+    Json(json!({
+        "object": "list",
+        "data": models.iter().map(|m| json!({
+            "id": m, "object": "model", "created": 0, "owned_by": "rusty-hermes"
+        })).collect::<Vec<_>>()
+    }))
+}
+
+// ─────────────── Phase 4: Session-Extras & Maintenance ─────────────────────
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    q: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// GET /api/sessions/search?q=&limit= — FTS5-Volltextsuche über alle Nachrichten.
+pub async fn sessions_search_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Json<Value> {
+    if q.q.trim().is_empty() {
+        return Json(json!({ "ok": false, "error": "Suchbegriff darf nicht leer sein." }));
+    }
+    match state
+        .db
+        .search_messages_with_roles(&q.q, None, q.limit.unwrap_or(20))
+    {
+        Ok(hits) => Json(json!({
+            "ok": true,
+            "results": hits.iter().map(|h| json!({
+                "message_id": h.id,
+                "session_id": h.session_id,
+                "role": h.role,
+                "tool_name": h.tool_name,
+                "timestamp": h.timestamp,
+                "snippet": h.snippet,
+            })).collect::<Vec<_>>()
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BranchReq {
+    message_id: i64,
+}
+
+/// POST /api/sessions/{id}/branch {message_id} — neue Session als Zweig bis zur Message.
+pub async fn sessions_branch_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<BranchReq>,
+) -> Json<Value> {
+    let new_id = format!("{}-b{}", id, chrono::Utc::now().timestamp_millis());
+    match state.db.branch_session(&id, &new_id, req.message_id) {
+        Ok(copied) => Json(json!({ "ok": true, "session_id": new_id, "copied_messages": copied })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// DELETE /api/sessions/{id}/messages/{mid} — Message deaktivieren (soft delete).
+pub async fn session_delete_message_handler(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(String, i64)>,
+) -> Json<Value> {
+    match state.db.deactivate_messages(&id, &[mid]) {
+        Ok(n) => Json(json!({ "ok": true, "deactivated": n })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImportReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub struct SessionExportQuery {
+    pub format: Option<String>,
+}
+
+fn sanitize_export_slug(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else if c.is_whitespace() {
+                '-'
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let trimmed = s.trim_matches(|c| c == '-' || c == '_');
+    if trimmed.is_empty() {
+        "chat".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+/// GET /api/sessions/{id}/export?format=md|json — Session als Markdown oder JSON exportieren.
+pub async fn sessions_export_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<SessionExportQuery>,
+) -> Json<Value> {
+    let format = q
+        .format
+        .as_deref()
+        .unwrap_or("md")
+        .trim()
+        .to_ascii_lowercase();
+    let messages = match state.db.get_messages_with_ids(&id) {
+        Ok(m) => m,
+        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+    };
+    let metas = state.db.get_session_message_metas(&id).unwrap_or_default();
+    let session_summary = state
+        .db
+        .list_sessions()
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.id == id));
+    let title = session_summary
+        .as_ref()
+        .and_then(|s| s.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("Session {}", id));
+    let (in_tok, out_tok, last_pt, api_calls) =
+        state.db.get_session_token_details(&id).unwrap_or((0, 0, 0, 0));
+    let slug = sanitize_export_slug(&title);
+
+    if format == "json" {
+        let export_msgs: Vec<Value> = messages
+            .iter()
+            .map(|(row_id, m)| {
+                let meta = metas.get(row_id);
+                json!({
+                    "row_id": row_id,
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "reasoning": m.reasoning,
+                    "tool_calls": m.tool_calls,
+                    "tool_call_id": m.tool_call_id,
+                    "tool_name": m.name,
+                    "timestamp": m.timestamp.to_rfc3339(),
+                    "model": meta.and_then(|mt| mt.model.clone()),
+                    "prompt_tokens": meta.and_then(|mt| mt.prompt_tokens),
+                    "completion_tokens": meta.and_then(|mt| mt.completion_tokens),
+                    "tps": meta.and_then(|mt| mt.tps),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "session_id": id,
+            "title": title,
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "usage": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": in_tok.saturating_add(out_tok),
+                "last_prompt_tokens": last_pt,
+                "api_calls": api_calls,
+            },
+            "messages": export_msgs,
+        });
+        let content = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        return Json(json!({
+            "ok": true,
+            "format": "json",
+            "session_id": id,
+            "filename": format!("hermes-{}.json", slug),
+            "content": content,
+        }));
+    }
+
+    let mut md = String::new();
+    md.push_str(&format!("# {}\n\n", title));
+    md.push_str(&format!(
+        "- **Session-ID:** `{}`\n- **Exportiert:** {}\n- **Nutzung gesamt:** {} in / {} out ({} tok · {} API-Calls)\n\n---\n\n",
+        id,
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+        in_tok,
+        out_tok,
+        in_tok.saturating_add(out_tok),
+        api_calls
+    ));
+    for (row_id, m) in &messages {
+        let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+        let meta = metas.get(row_id);
+        match m.role {
+            hermes_types::Role::User => {
+                md.push_str(&format!("## 👤 Nutzer · *{}*\n\n", ts));
+                if let Some(c) = &m.content {
+                    md.push_str(c.trim());
+                    md.push_str("\n\n");
+                }
+            }
+            hermes_types::Role::Assistant => {
+                md.push_str(&format!("## ☤ Hermes · *{}*\n\n", ts));
+                if let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty()) {
+                    md.push_str("<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n");
+                    md.push_str(r.trim());
+                    md.push_str("\n\n</details>\n\n");
+                }
+                if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                    md.push_str(c.trim());
+                    md.push_str("\n\n");
+                }
+                if let Some(tcs) = &m.tool_calls
+                    && !tcs.is_empty()
+                {
+                    md.push_str("**Aufgerufene Werkzeuge:** ");
+                    let names: Vec<&str> = tcs.iter().map(|tc| tc.function.name.as_str()).collect();
+                    md.push_str(&names.join(", "));
+                    md.push_str("\n\n");
+                }
+                if let Some(mt) = meta {
+                    let mut badges = Vec::new();
+                    if let Some(pt) = mt.prompt_tokens {
+                        let ct = mt.completion_tokens.unwrap_or(0);
+                        badges.push(format!("🪙 {} in / {} out", pt, ct));
+                    }
+                    if let Some(tps_val) = mt.tps {
+                        badges.push(format!("⚡ {:.1} tok/s", tps_val));
+                    }
+                    if let Some(ref model_name) = mt.model {
+                        badges.push(format!("🤖 {}", model_name));
+                    }
+                    if !badges.is_empty() {
+                        md.push_str(&format!("*{}*\n\n", badges.join(" · ")));
+                    }
+                }
+            }
+            hermes_types::Role::Tool => {
+                let tname = m.name.as_deref().unwrap_or("tool");
+                md.push_str(&format!(
+                    "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n```text\n{}\n```\n\n</details>\n\n",
+                    tname,
+                    m.content.as_deref().unwrap_or("").trim()
+                ));
+            }
+            hermes_types::Role::System => {}
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "format": "md",
+        "session_id": id,
+        "filename": format!("hermes-{}.md", slug),
+        "content": md,
+    }))
+}
+
+/// POST /api/sessions/import {path} — Sessions aus einer anderen state.db importieren.
+pub async fn sessions_import_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ImportReq>,
+) -> Json<Value> {
+    let p = std::path::PathBuf::from(&req.path);
+    if !p.exists() {
+        return Json(
+            json!({ "ok": false, "error": format!("Datei existiert nicht: {}", req.path) }),
+        );
+    }
+    match state.db.import_from_state_db(&p) {
+        Ok(n) => Json(json!({ "ok": true, "imported_sessions": n })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// POST /api/maintenance/reindex — FTS5-Index neu aufbauen.
+pub async fn maintenance_reindex_handler(State(state): State<AppState>) -> Json<Value> {
+    match state.db.reindex_messages_fts() {
+        Ok(()) => Json(json!({ "ok": true, "reindexed": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// GET /api/maintenance/status — Integritätsbericht + Zähler.
+pub async fn maintenance_status_handler(State(state): State<AppState>) -> Json<Value> {
+    let report = state
+        .db
+        .check_integrity()
+        .unwrap_or_else(|e| format!("Integritätscheck fehlgeschlagen: {}", e));
+    let sessions = state.db.session_count().unwrap_or(0);
+    Json(json!({ "ok": true, "report": report, "session_count": sessions }))
+}
+
+// ─────────────────────────── Paket 2: Security & Audit API ───────────────────────────
+
+#[derive(Deserialize, Default)]
+pub struct SystemLogsQuery {
+    pub limit: Option<usize>,
+    pub level: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ApprovalPatternsQuery {
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ApprovalPatternsClearReq {
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct SecurityAuditQuery {
+    pub limit: Option<usize>,
+    pub category: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SecretsMigrateReq {
+    pub encrypt: bool,
+}
+
+/// GET /api/approvals/patterns — Liste persistierter `approve_pattern`-Einträge.
+pub async fn approvals_patterns_list_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalPatternsQuery>,
+) -> Json<Value> {
+    match state.db.list_approved_patterns(q.session_id.as_deref()) {
+        Ok(patterns) => Json(json!({ "ok": true, "patterns": patterns })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// DELETE /api/approvals/patterns/{id} — Einzelnes persistentes Approval-Pattern widerrufen.
+pub async fn approvals_patterns_delete_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Json<Value> {
+    match state.db.remove_approved_pattern(id) {
+        Ok(Some(rec)) => {
+            hermes_agent::approval::forget_pattern(&rec.session_id, &rec.pattern_key);
+            let _ = state.db.record_audit_event(
+                Some(&rec.session_id),
+                "approval",
+                "pattern_revoked",
+                Some(&rec.tool_name),
+                None,
+                &format!("Widerrufen: {}", rec.pattern_key),
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "security",
+                &format!("Approval-Pattern widerrufen (#{}): {}", id, rec.pattern_key),
+            );
+            Json(json!({ "ok": true, "removed": true }))
+        }
+        Ok(None) => Json(json!({ "ok": true, "removed": false })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// POST /api/approvals/patterns/clear — Alle Patterns (optional pro Session) widerrufen.
+pub async fn approvals_patterns_clear_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ApprovalPatternsClearReq>,
+) -> Json<Value> {
+    let sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.db.clear_approved_patterns(sid) {
+        Ok(removed) => {
+            hermes_agent::approval::clear_session_patterns(sid);
+            let _ = state.db.record_audit_event(
+                sid,
+                "approval",
+                "patterns_cleared",
+                None,
+                None,
+                &format!("{} persistente Approval-Patterns widerrufen", removed),
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "security",
+                &format!("{} persistente Approval-Patterns widerrufen", removed),
+            );
+            Json(json!({ "ok": true, "removed": removed }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// GET /api/security/audit — Audit-Ereignisse (Guardrails, Approvals, isoliertes Terminal, DPAPI).
+pub async fn security_audit_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SecurityAuditQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(100);
+    match state.db.list_audit_events(limit, q.category.as_deref()) {
+        Ok(events) => Json(json!({ "ok": true, "events": events })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// GET /api/security/secrets/status — Status der Windows-DPAPI-Verschlüsselung.
+pub async fn security_secrets_status_handler(State(state): State<AppState>) -> Json<Value> {
+    match state.db.secrets_encryption_status() {
+        Ok(st) => Json(json!({
+            "ok": true,
+            "supported": st.supported,
+            "enabled": st.enabled,
+            "encrypted_config_keys": st.encrypted_config_keys,
+            "plaintext_sensitive_keys": st.plaintext_sensitive_keys,
+            "encrypted_vault_items": st.encrypted_vault_items,
+            "plaintext_vault_items": st.plaintext_vault_items,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// POST /api/security/secrets/migrate — Secrets/Vault atomar per DPAPI ver- oder entschlüsseln.
+pub async fn security_secrets_migrate_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SecretsMigrateReq>,
+) -> Json<Value> {
+    match state.db.migrate_secrets_encryption(req.encrypt) {
+        Ok(migrated) => {
+            let action = if req.encrypt {
+                "dpapi_enabled"
+            } else {
+                "dpapi_disabled"
+            };
+            let _ = state.db.record_audit_event(
+                None,
+                "security",
+                action,
+                None,
+                None,
+                &format!("{} Secrets/Vault-Einträge migriert", migrated),
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "security",
+                &format!("DPAPI Migration ({}): {} Einträge", action, migrated),
+            );
+            let status = state.db.secrets_encryption_status().unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "migrated": migrated,
+                "supported": status.supported,
+                "enabled": status.enabled,
+                "encrypted_config_keys": status.encrypted_config_keys,
+                "plaintext_sensitive_keys": status.plaintext_sensitive_keys,
+                "encrypted_vault_items": status.encrypted_vault_items,
+                "plaintext_vault_items": status.plaintext_vault_items,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// GET /api/providers/health — Aktueller Circuit-Breaker- & Fehlerstatus aller (Provider, Modell)-Paare.
+pub async fn providers_health_handler() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "providers": hermes_agent::provider_health::snapshot(),
+    }))
+}
+
+/// POST /api/providers/health/reset — Setzt alle aktiven Provider-Cooldowns zurück.
+pub async fn providers_health_reset_handler() -> Json<Value> {
+    let cleared = hermes_agent::provider_health::reset_all();
+    hermes_state::runtime_log::append_log(
+        "INFO",
+        "provider",
+        &format!("Provider-Circuit-Breaker zurückgesetzt ({cleared} Einträge)"),
+    );
+    Json(json!({ "ok": true, "cleared": cleared }))
+}
+
+// ─────────────────────────── Paket 4: Wartung & System-Diagnose ───────────────────────────
+
+fn probe_binary_version(program: &str, arg: &str) -> Value {
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg(arg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(|s| s.chars().take(100).collect::<String>());
+            json!({
+                "available": out.status.success() || line.is_some(),
+                "version": line,
+            })
+        }
+        Err(_) => json!({
+            "available": false,
+            "version": Value::Null,
+        }),
+    }
+}
+
+/// GET /api/maintenance/diagnostics — Umfassender System-, DB-, Secrets-, Provider- & Tool-Status.
+pub async fn maintenance_diagnostics_handler(State(state): State<AppState>) -> Json<Value> {
+    let tools = tokio::task::spawn_blocking(|| {
+        json!({
+            "git": probe_binary_version("git", "--version"),
+            "python": probe_binary_version("python", "--version"),
+            "docker": probe_binary_version("docker", "--version"),
+            "ssh": probe_binary_version("ssh", "-V"),
+            "node": probe_binary_version("node", "--version"),
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+
+    let db_stats = state.db.maintenance_stats().ok();
+    let secrets = state.db.secrets_encryption_status().ok();
+    let providers_health = hermes_agent::provider_health::snapshot();
+    let log_path = hermes_state::runtime_log::log_file_path();
+    let log_size_bytes = log_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Json(json!({
+        "ok": true,
+        "db": db_stats,
+        "secrets": secrets,
+        "providers_health": providers_health,
+        "tools": tools,
+        "log_file": log_path.map(|p| p.display().to_string()),
+        "log_size_bytes": log_size_bytes,
+    }))
+}
+
+/// POST /api/maintenance/optimize — WAL-Checkpoint, VACUUM, PRAGMA optimize & FTS5-Rebuild.
+pub async fn maintenance_optimize_handler(State(state): State<AppState>) -> Json<Value> {
+    match state.db.optimize_database() {
+        Ok(mut report) => {
+            if let Err(e) = state.db.reindex_messages_fts() {
+                report.push_str(&format!(" (FTS-Warnung: {e})"));
+            } else {
+                report.push_str(" FTS5-Index neu aufgebaut.");
+            }
+            let _ = state.db.record_audit_event(
+                None,
+                "maintenance",
+                "optimize",
+                None,
+                None,
+                &report,
+            );
+            hermes_state::runtime_log::append_log("INFO", "maintenance", &report);
+            Json(json!({
+                "ok": true,
+                "report": report,
+                "db": state.db.maintenance_stats().ok(),
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+/// POST /api/maintenance/backup — Erstellt konsistentes Online-Backup via `VACUUM INTO`.
+pub async fn maintenance_backup_handler(State(state): State<AppState>) -> Json<Value> {
+    match state.db.backup_default_snapshot() {
+        Ok((path, size_bytes)) => {
+            let detail = format!("Backup erstellt: {} ({} Bytes)", path.display(), size_bytes);
+            let _ = state.db.record_audit_event(
+                None,
+                "maintenance",
+                "backup",
+                None,
+                None,
+                &detail,
+            );
+            hermes_state::runtime_log::append_log("INFO", "maintenance", &detail);
+            Json(json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "size_bytes": size_bytes,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+// ─────────────── Tests ───────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{FutureExt, StreamExt};
+
+    /// Grobe Token-Schätzung: ≈4 Zeichen/Token, aufgerundet.
+    #[test]
+    fn est_tokens_rounds_up_per_four_chars() {
+        assert_eq!(est_tokens(""), 0);
+        assert_eq!(est_tokens("abcd"), 1);
+        assert_eq!(est_tokens("abcde"), 2); // 5 Zeichen → 2 Tokens
+        assert_eq!(est_tokens(&"a".repeat(40)), 10);
+    }
+
+    /// OpenAI-Fehler-Shape: Status + {error:{message,type,code}}.
+    #[test]
+    fn openai_error_shape() {
+        let resp = openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Feld fehlt.");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // Body ist Json — über axum-Body-Extraktion prüfen.
+        let chunks: Vec<axum::body::Bytes> = resp
+            .into_body()
+            .into_data_stream()
+            .map(|b| b.expect("body chunk"))
+            .collect()
+            .now_or_never()
+            .expect("sync body");
+        let body_bytes: Vec<u8> = chunks.into_iter().flatten().collect();
+        let v: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["message"], "Feld fehlt.");
+        assert_eq!(v["error"]["code"], "400");
+    }
+
+    /// Registry-Defaults: abgeleiteter Default ist leer; serde-Default füllt active="default"
+    /// (#[serde(default = "default_active")]) — so liest load_registry() eine leere Datei.
+    #[test]
+    fn registry_defaults_without_file() {
+        let reg = ProfileRegistry::default();
+        assert!(reg.active.is_empty());
+        assert!(reg.profiles.is_empty());
+
+        // Serde-Default: {} → active="default" (Verhalten, das load_registry() nutzt).
+        let from_serde: ProfileRegistry = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_serde.active, "default");
+        assert!(from_serde.profiles.is_empty());
+    }
+
+    /// Registry-Roundtrip: speichern → laden liefert dieselbe Struktur (Active + Einträge).
+    #[test]
+    fn registry_save_load_roundtrip() {
+        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        // profiles_root() liest LOCALAPPDATA (Windows) bzw. HOME — beide isolieren.
+        let old_local = std::env::var_os("LOCALAPPDATA");
+        let old_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", tmp.path());
+            std::env::set_var("HOME", tmp.path());
+        }
+
+        let mut reg = ProfileRegistry::default();
+        reg.active = "testprofil".to_string();
+        reg.profiles.push(ProfileEntry { name: "testprofil".into(), created_at: 1234.0 });
+        save_registry(&reg).expect("save");
+
+        let loaded = load_registry();
+        assert_eq!(loaded.active, "testprofil");
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].name, "testprofil");
+        assert_eq!(loaded.profiles[0].created_at, 1234.0);
+
+        unsafe {
+            match old_local { Some(v) => std::env::set_var("LOCALAPPDATA", v), None => std::env::remove_var("LOCALAPPDATA") }
+            match old_home { Some(v) => std::env::set_var("HOME", v), None => std::env::remove_var("HOME") }
+        }
+    }
+
+    /// Profil-Namen werden für Dateisysteme saniert (keine Sonderzeichen, max. 64).
+    #[test]
+    fn sanitize_profile_name_strips_special_chars() {
+        assert_eq!(StateDb::sanitize_profile_name("my profile"), "my_profile");
+        assert_eq!(StateDb::sanitize_profile_name("a/b\\c:d"), "a_b_c_d");
+        let long = StateDb::sanitize_profile_name(&"x".repeat(100));
+        assert_eq!(long.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn session_export_handler_outputs_md_and_json_with_meta() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        db.create_session("exp_s1", "chat", Some("qwen3")).unwrap();
+        db.set_session_title_if_empty("exp_s1", "Export Demo").unwrap();
+        let u_msg = hermes_types::Message {
+            id: "u1".into(),
+            role: hermes_types::Role::User,
+            content: Some("Bitte fassen".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("exp_s1", &u_msg).unwrap();
+        let a_msg = hermes_types::Message {
+            id: "a1".into(),
+            role: hermes_types::Role::Assistant,
+            content: Some("Hier ist die Zusammenfassung.".into()),
+            reasoning: Some("Kurze Prüfung".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let row_id = db.append_message("exp_s1", &a_msg).unwrap();
+        db.set_message_meta(
+            row_id,
+            &hermes_state::MessageMeta {
+                model: Some("qwen3-27b".into()),
+                prompt_tokens: Some(400),
+                completion_tokens: Some(80),
+                tps: Some(45.2),
+            },
+        )
+        .unwrap();
+
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, db, remote, 0);
+
+        let Json(md_res) = sessions_export_handler(
+            State(state.clone()),
+            Path("exp_s1".into()),
+            Query(SessionExportQuery { format: Some("md".into()) }),
+        )
+        .await;
+        assert_eq!(md_res["ok"], true);
+        assert_eq!(md_res["format"], "md");
+        assert!(md_res["filename"].as_str().unwrap().ends_with(".md"));
+        let md = md_res["content"].as_str().unwrap();
+        assert!(md.contains("# Export Demo"), "{md}");
+        assert!(md.contains("400 in / 80 out"), "{md}");
+        assert!(md.contains("qwen3-27b"), "{md}");
+
+        let Json(json_res) = sessions_export_handler(
+            State(state),
+            Path("exp_s1".into()),
+            Query(SessionExportQuery { format: Some("json".into()) }),
+        )
+        .await;
+        assert_eq!(json_res["ok"], true);
+        assert_eq!(json_res["format"], "json");
+        let parsed: Value = serde_json::from_str(json_res["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["messages"][1]["prompt_tokens"], 400);
+        assert_eq!(parsed["messages"][1]["model"], "qwen3-27b");
+    }
+
+    #[tokio::test]
+    async fn security_endpoints_cover_patterns_audit_and_secrets_status() {
+        let db = std::sync::Arc::new(StateDb::open_in_memory().unwrap());
+        db.add_approved_pattern("s_sec", "terminal_exec::cargo check", "terminal_exec", "cargo check")
+            .unwrap();
+        db.record_audit_event(
+            Some("s_sec"),
+            "guardrail",
+            "blocked",
+            Some("terminal_exec"),
+            Some("dangerous"),
+            "blocked rm -rf",
+        )
+        .unwrap();
+        db.set_config("OPENAI_API_KEY", "sk-sec-test-123").unwrap();
+
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, db, remote, 0);
+
+        let Json(pats) = approvals_patterns_list_handler(
+            State(state.clone()),
+            Query(ApprovalPatternsQuery { session_id: Some("s_sec".into()) }),
+        )
+        .await;
+        assert_eq!(pats["ok"], true);
+        let pat_arr = pats["patterns"].as_array().unwrap();
+        assert_eq!(pat_arr.len(), 1);
+        let pat_id = pat_arr[0]["id"].as_i64().unwrap();
+
+        let Json(del_res) =
+            approvals_patterns_delete_handler(State(state.clone()), Path(pat_id)).await;
+        assert_eq!(del_res["removed"], true);
+
+        let Json(audit_res) = security_audit_handler(
+            State(state.clone()),
+            Query(SecurityAuditQuery { limit: Some(20), category: None }),
+        )
+        .await;
+        assert_eq!(audit_res["ok"], true);
+        assert!(audit_res["events"].as_array().unwrap().len() >= 2);
+
+        let Json(st0) = security_secrets_status_handler(State(state.clone())).await;
+        assert_eq!(st0["ok"], true);
+        assert_eq!(st0["plaintext_sensitive_keys"], 1);
+
+        #[cfg(windows)]
+        {
+            let Json(mig_on) = security_secrets_migrate_handler(
+                State(state.clone()),
+                Json(SecretsMigrateReq { encrypt: true }),
+            )
+            .await;
+            assert_eq!(mig_on["ok"], true);
+            assert_eq!(mig_on["enabled"], true);
+            assert_eq!(mig_on["encrypted_config_keys"], 1);
+
+            let Json(mig_off) = security_secrets_migrate_handler(
+                State(state),
+                Json(SecretsMigrateReq { encrypt: false }),
+            )
+            .await;
+            assert_eq!(mig_off["ok"], true);
+            assert_eq!(mig_off["enabled"], false);
+            assert_eq!(mig_off["plaintext_sensitive_keys"], 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_health_endpoints_report_and_reset_circuit_state() {
+        hermes_agent::provider_health::record_failure("test_gw_ph", "model_gw", "http 503");
+        hermes_agent::provider_health::record_failure("test_gw_ph", "model_gw", "http 503");
+        let Json(snap) = providers_health_handler().await;
+        assert_eq!(snap["ok"], true);
+        let list = snap["providers"].as_array().unwrap();
+        let entry = list
+            .iter()
+            .find(|p| p["provider"] == "test_gw_ph" && p["model"] == "model_gw")
+            .expect("circuit entry recorded");
+        assert_eq!(entry["state"], "open");
+        assert_eq!(entry["consecutive_failures"], 2);
+
+        let Json(res) = providers_health_reset_handler().await;
+        assert_eq!(res["ok"], true);
+        assert!(res["cleared"].as_u64().unwrap() >= 1);
+
+        let Json(after) = providers_health_handler().await;
+        assert!(
+            after["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["provider"] != "test_gw_ph")
+        );
+    }
+
+    #[tokio::test]
+    async fn maintenance_diagnostics_optimize_and_backup_handlers_work() {
+        let db = std::sync::Arc::new(StateDb::open_in_memory().unwrap());
+        db.create_session("s_diag", "chat", Some("qwen3")).unwrap();
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, db, remote, 0);
+
+        let Json(diag) = maintenance_diagnostics_handler(State(state.clone())).await;
+        assert_eq!(diag["ok"], true);
+        assert_eq!(diag["db"]["integrity"], "ok");
+        assert_eq!(diag["db"]["session_count"], 1);
+        assert!(diag["tools"].is_object());
+        assert!(diag["secrets"].is_object());
+
+        let Json(opt) = maintenance_optimize_handler(State(state)).await;
+        assert_eq!(opt["ok"], true);
+        assert!(opt["report"].as_str().unwrap().contains("SQLite optimiert"));
+        assert!(opt["report"].as_str().unwrap().contains("FTS5"));
+    }
+}

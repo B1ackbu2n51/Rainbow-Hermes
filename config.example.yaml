@@ -1,0 +1,65 @@
+# ==============================================================================
+# Hermes Agent — Fork Configuration Template (Local LLM / Qwen / Claude Code Bias)
+# ==============================================================================
+# Copy this file to config.yaml in your Hermes home directory:
+# Windows: %LOCALAPPDATA%\hermes\config.yaml
+# Linux/macOS: ~/.hermes/config.yaml
+
+model:
+  provider: lmstudio
+  default: qwen3.5-9b-evil
+  base_url: http://127.0.0.1:1234/v1
+  api_mode: chat_completions
+  priority_provider: lmstudio
+
+providers:
+  ollama:
+    name: Ollama (Local)
+    api: http://127.0.0.1:11434/v1
+    default_model: qwen2.5-coder:7b
+    models:
+      - qwen2.5-coder:7b
+      - qwen2.5-coder:14b
+      - qwen2.5-coder:32b
+      - deepseek-r1:8b
+
+agent:
+  max_turns: 3000
+  gateway_timeout: 1800
+  api_max_retries: 160
+  coding_context: auto
+  environment_probe: true
+  environment_hint: 'Host is native Windows with Git Bash (MSYS2): use D:/path or /d/path directly (never /mnt/d/). Codebase exploration: check for or build Graphify AST knowledge graph (`graphify .` or `graphify update .`). Run `graphify query "..."` before blind grep/file scans.'
+
+# Guardrails & Anti-Looping (Claude Code & Antigravity Efficiency)
+tool_loop_guardrails:
+  warnings_enabled: true
+  hard_stop_enabled: true
+  non_interactive_hard_stop_enabled: true
+  warn_after:
+    exact_failure: 2
+    same_tool_failure: 3
+    idempotent_no_progress: 2
+  hard_stop_after:
+    exact_failure: 3
+    same_tool_failure: 4
+    idempotent_no_progress: 3
+
+# Smart Output Clipping (Context token protection for local LLMs)
+tool_output:
+  max_bytes: 16000
+  max_lines: 2000
+  max_line_length: 2000
+
+# Model Context Protocol (MCP) Servers
+mcp_servers:
+  graphify:
+    command: python
+    args:
+      - -m
+      - graphify.mcp_server
+    description: AST Knowledge Graph for codebase architecture, call paths and symbols
+
+  ghidra:
+    command: ghidra-mcp
+    description: Reverse engineering, decompilation and binary analysis

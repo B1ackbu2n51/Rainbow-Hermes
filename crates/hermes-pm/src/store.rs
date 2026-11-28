@@ -1,0 +1,680 @@
+//! Machine-wide byte store: download, verify, extract, publish atomically.
+//! Port of upstream `pm/store.py` (target table, `Store`, `tree_digest`,
+//! archive extraction with containment).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+/// Every target PM can pin artifacts for (upstream `ALL_TARGETS`).
+pub const ALL_TARGETS: [&str; 9] = [
+    "win32-x64",
+    "win32-arm64",
+    "linux-x64",
+    "linux-arm64",
+    "linux-x64-musl",
+    "linux-arm64-musl",
+    "linux-arm64-bionic",
+    "darwin-x64",
+    "darwin-arm64",
+];
+
+/// The target triple of this machine (upstream `current_target`).
+pub fn current_target() -> String {
+    let arch = std::env::consts::ARCH; // x86_64 / aarch64 on supported hosts
+    if cfg!(windows) {
+        // Honor the OS-reported architecture (WOW64/translation aware).
+        let os_arch = std::env::var("PROCESSOR_ARCHITECTURE")
+            .ok()
+            .map(|v| v.to_lowercase());
+        return match os_arch.as_deref() {
+            Some("arm64") => "win32-arm64".to_string(),
+            _ if arch == "aarch64" => "win32-arm64".to_string(),
+            _ => "win32-x64".to_string(),
+        };
+    }
+    let arch = match arch {
+        "aarch64" | "arm64" => "arm64",
+        "x86_64" | "amd64" => "x64",
+        other => return format!("unsupported-architecture-{other}"),
+    };
+    if cfg!(target_os = "macos") {
+        return format!("darwin-{arch}");
+    }
+    // Linux: musl/bionic detection is a SEAM (ELF loader inspection); the
+    // common glibc case is returned. bionic hosts are out of Phase 1 scope.
+    format!("linux-{arch}")
+}
+
+/// sha256 hex of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Streaming sha256 of a file.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Deterministic sha256 over a directory tree (upstream `tree_digest`): walk
+/// every file, sort by posix relpath, hash `relpath\0<content>` per entry. No
+/// mtimes, no mode bits. Symlinks contribute their LINK TARGET TEXT. Directory
+/// symlinks are not followed. `__pycache__` directories are skipped (runtime
+/// state, not package bytes).
+pub fn tree_digest(root: &Path) -> std::io::Result<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    walk_tree(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut digest = Sha256::new();
+    for (rel, path) in &files {
+        digest.update(rel.as_bytes());
+        digest.update([0u8]);
+        match fs::symlink_metadata(path)? {
+            m if m.file_type().is_symlink() => {
+                let target = fs::read_link(path).unwrap_or_default();
+                digest.update(target.to_string_lossy().as_bytes());
+            }
+            _ => {
+                let mut file = fs::File::open(path)?;
+                let mut buf = vec![0u8; 1024 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    digest.update(&buf[..n]);
+                }
+            }
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn walk_tree(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            files.push((rel, path)); // link target text is the data; never follow
+        } else if meta.is_dir() {
+            let name = entry.file_name();
+            if name.to_string_lossy() != "__pycache__" {
+                walk_tree(root, &path, files)?;
+            }
+        } else {
+            files.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Extract an archive into `dest` (emptied first). Supported: `.zip`,
+/// `.tar.gz`/`.tgz`, `.tar.xz`, plain `.tar`. Containment policy mirrors the
+/// upstream 'data' filter: absolute paths and `..` traversal are refused.
+pub fn extract(archive: &Path, dest: &Path) -> std::io::Result<()> {
+    let _ = fs::remove_dir_all(dest);
+    fs::create_dir_all(dest)?;
+    let name = archive
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    if name.ends_with(".zip") {
+        extract_zip(archive, dest)
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let file = fs::File::open(archive)?;
+        let decoder = flate2::read::GzDecoder::new(file);
+        extract_tar_stream(decoder, dest)
+    } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        let file = fs::File::open(archive)?;
+        let decoder = xz2::read::XzDecoder::new(file);
+        extract_tar_stream(decoder, dest)
+    } else if name.ends_with(".tar") {
+        let file = fs::File::open(archive)?;
+        extract_tar_stream(file, dest)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsupported archive: {}", archive.display()),
+        ))
+    }
+}
+
+fn safe_member_path(dest: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.trim_start_matches("./");
+    if name.is_empty() || Path::new(name).is_absolute() {
+        return None;
+    }
+    let target = dest.join(name);
+    match target.canonicalize_ok(dest) {
+        Ok(()) => Some(target),
+        Err(_) => None,
+    }
+}
+
+trait CanonicalCheck {
+    fn canonicalize_ok(&self, root: &Path) -> std::io::Result<()>;
+}
+impl<P: AsRef<Path>> CanonicalCheck for P {
+    /// Verify `self` (possibly not yet existing) stays inside `root`.
+    fn canonicalize_ok(&self, root: &Path) -> std::io::Result<()> {
+        let path = self.as_ref();
+        // Walk up to the nearest existing ancestor and check containment.
+        let mut cur = path;
+        while !cur.exists() {
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+            }
+        }
+        let real_root = root.canonicalize()?;
+        let real_cur = cur.canonicalize()?;
+        if !real_cur.starts_with(&real_root) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        // Any remaining `..` component in the not-yet-existing tail escapes.
+        for comp in path.components() {
+            if let std::path::Component::ParentDir = comp {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
+    let mut archive = tar::Archive::new(stream);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.to_string_lossy().to_string();
+        let Some(target) = safe_member_path(dest, &name) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe archive member: {name}"),
+            ));
+        };
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry.header().entry_type().is_symlink() {
+            let Some(link_target_cow) = entry.link_name()? else {
+                continue;
+            };
+            let link_target = link_target_cow.to_string_lossy().to_string();
+            if Path::new(&link_target).is_absolute() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("absolute symlink in archive: {name}"),
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link_target, &target)?;
+            #[cfg(not(unix))]
+            {
+                // Windows: symlinks need privileges; write the target text as a stub.
+                fs::write(&target, &link_target)?;
+            }
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&target)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip(archive: &Path, dest: &Path) -> std::io::Result<()> {
+    let file = fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let name = entry
+            .name()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            .into_owned();
+        let Some(target) = safe_member_path(dest, &name) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe archive member: {name}"),
+            ));
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&target)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Hoist a lone top-level dir's contents unless it IS the layout (bin/, cmd/,
+/// lib/...). Refuses on name collisions.
+pub fn flatten_single_dir(dest: &Path) -> std::io::Result<()> {
+    let keep = ["bin", "cmd", "lib", "libexec", "share", "etc", "usr"];
+    let mut entries: Vec<PathBuf> = fs::read_dir(dest)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    if entries.len() != 1
+        || !entries[0].is_dir()
+        || keep.contains(
+            &entries[0]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(""),
+        )
+    {
+        return Ok(());
+    }
+    let inner = entries.remove(0);
+    for item in fs::read_dir(&inner)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        let target = dest.join(item.file_name().unwrap());
+        if target.exists() {
+            return Ok(()); // collision: leave the layout as-is
+        }
+        fs::rename(&item, &target)?;
+    }
+    fs::remove_dir(&inner)
+}
+
+/// Move src's tree into dst, keeping both layouts. A file present in both is
+/// unresolvable — two archives disagreeing about one file fails loudly.
+pub fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in walkdir::WalkDir::new(src)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let target = dst.join(rel);
+        if target.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("archives disagree about {}", rel.display()),
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(path, target)?;
+    }
+    Ok(())
+}
+
+/// One directory of immutable published entries plus a scratch area. Hash-keyed
+/// archives survive failed installs; publication releases them.
+pub struct Store {
+    pub root: PathBuf,
+}
+
+impl Store {
+    pub fn new<P: AsRef<Path>>(root: P) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+
+    pub fn entry(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    pub fn published(&self, name: &str) -> bool {
+        self.entry(name).is_dir()
+    }
+
+    /// A disposable scratch dir under the store root (`.staging-…`).
+    pub fn scratch(&self) -> std::io::Result<tempfile::TempDir> {
+        fs::create_dir_all(&self.root)?;
+        tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(&self.root)
+    }
+
+    /// Atomic rename into place, retried for Windows file-lock holds. A
+    /// concurrent winner's entry is kept.
+    pub fn publish(&self, staged: &Path, name: &str) -> std::io::Result<PathBuf> {
+        let target = self.entry(name);
+        if target.is_dir() {
+            return Ok(target);
+        }
+        let mut delay = Duration::from_millis(500);
+        for attempt in 0..5 {
+            match fs::rename(staged, &target) {
+                Ok(()) => return Ok(target),
+                Err(_) if target.is_dir() => return Ok(target),
+                Err(e) => {
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                    let last = e;
+                    if attempt == 4 {
+                        return Err(last);
+                    }
+                }
+            }
+        }
+        fs::rename(staged, &target)?;
+        Ok(target)
+    }
+
+    /// Serialize writers using the same advisory lock as runtime publication.
+    /// SEAM: std has no cross-process advisory locks on Windows without extra
+    /// crates; this is a best-effort sidecar (creation + touch), and callers
+    /// that need hard serialization should hold their own process-level guard.
+    pub fn install_lock(&self) -> InstallLock {
+        fs::create_dir_all(&self.root).ok();
+        let lock_path = self.root.join(".install.lock");
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", std::process::id());
+        }
+        InstallLock { path: lock_path }
+    }
+
+    /// Fetch a pinned plan (list of `{"url","sha256"}` artifacts) with one
+    /// aggregate progress stream. Completed archives enter the cache even if a
+    /// later source fails. Returns the published archive paths in order.
+    pub fn fetch_many(
+        &self,
+        artifacts: &[BTreeMap<String, serde_json::Value>],
+        scratch: &Path,
+        progress: Option<&mut dyn FnMut(u64, u64)>,
+    ) -> Result<Vec<PathBuf>, crate::downloader::DownloadError> {
+        use crate::artifact_mirror::pinned_source;
+
+        let mut sources = Vec::new();
+        for artifact in artifacts {
+            let url = artifact
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let digest = artifact
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if url.is_empty() || digest.is_empty() {
+                return Err(crate::downloader::DownloadError::Other(format!(
+                    "artifact without url/sha256: {url}"
+                )));
+            }
+            let entry_name = format!("fetch-{digest}");
+            let entry = self.entry(&entry_name);
+            // A cached archive (exactly one file) is reused as the destination.
+            let destination = match fs::read_dir(&entry).ok().map(|mut d| {
+                let first = d.next();
+                (
+                    first.is_some(),
+                    first.and_then(|e| e.ok()).map(|e| e.path()),
+                )
+            }) {
+                Some((true, Some(p))) if p.is_file() => p,
+                _ => {
+                    let _ = fs::remove_dir_all(&entry);
+                    scratch
+                        .join(entry_name)
+                        .join(url.rsplit('/').next().unwrap_or("artifact"))
+                }
+            };
+            sources.push(pinned_source(&url, destination, &digest));
+        }
+
+        let partials = self.partials_dir();
+        crate::downloader::run_sources(&sources, &partials, progress)?;
+
+        // Only finalized, hash-verified files can exist at these paths.
+        let mut published = Vec::new();
+        for source in &sources {
+            if source.dest.starts_with(scratch) && source.dest.is_file() {
+                self.publish(
+                    source.dest.parent().unwrap(),
+                    &format!("fetch-{}", source.sha256),
+                )
+                .map_err(|e| crate::downloader::DownloadError::Other(e.to_string()))?;
+            }
+            published.push(
+                self.entry(&format!("fetch-{}", source.sha256))
+                    .join(source.dest.file_name().unwrap_or_default()),
+            );
+        }
+        Ok(published)
+    }
+
+    fn partials_dir(&self) -> PathBuf {
+        crate::paths::partials_root()
+    }
+}
+
+/// RAII guard for `Store::install_lock` (best-effort advisory sidecar).
+pub struct InstallLock {
+    path: PathBuf,
+}
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Collect expired partials from the managed partials area (upstream
+/// `pm.download_state.collect_partials`): `.part`/`.ranges` pairs untouched for
+/// more than 7 days are removed. Returns the number of files removed.
+pub fn collect_expired_partials(partials_dir: &Path, now: std::time::SystemTime) -> u64 {
+    let Ok(entries) = fs::read_dir(partials_dir) else {
+        return 0;
+    };
+    let mut removed = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_partial = name.to_string_lossy().ends_with(".part")
+            || name.to_string_lossy().ends_with(".ranges");
+        if !is_partial {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        let expired = matches!(
+            modified.and_then(|t| now.duration_since(t).ok()),
+            Some(d) if d > Duration::from_secs(7 * 24 * 3600)
+        );
+        if expired && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as IoWrite;
+
+    #[test]
+    fn current_target_is_a_known_triple_on_this_host() {
+        let target = current_target();
+        assert!(ALL_TARGETS.contains(&target.as_str()), "got {target}");
+    }
+
+    #[test]
+    fn tree_digest_is_deterministic_and_skips_pycache() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), b"alpha").unwrap();
+        fs::write(dir.path().join("sub/b.txt"), b"beta").unwrap();
+        let d1 = tree_digest(dir.path()).unwrap();
+        // __pycache__ must not change the digest.
+        fs::create_dir_all(dir.path().join("__pycache__")).unwrap();
+        fs::write(dir.path().join("__pycache__/a.pyc"), b"compiled").unwrap();
+        let d2 = tree_digest(dir.path()).unwrap();
+        assert_eq!(d1, d2);
+        // A byte change must.
+        fs::write(dir.path().join("a.txt"), b"ALPHA").unwrap();
+        assert_ne!(d1, tree_digest(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn extract_zip_and_flatten() {
+        let dir = tempfile::tempdir().unwrap();
+        // Build a zip with a single top-level dir.
+        let zip_path = dir.path().join("tool.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "tool-1.0/bin/tool",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            IoWrite::write_all(&mut zip, b"binary-bytes").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        extract(&zip_path, &dest).unwrap();
+        assert!(dest.join("tool-1.0/bin/tool").is_file());
+        flatten_single_dir(&dest).unwrap();
+        assert!(
+            dest.join("bin/tool").is_file(),
+            "lone top-level dir hoisted"
+        );
+
+        // Path traversal is refused.
+        let evil = dir.path().join("evil.zip");
+        {
+            let file = fs::File::create(&evil).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            IoWrite::write_all(&mut zip, b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(extract(&evil, &dir.path().join("out2")).is_err());
+    }
+
+    #[test]
+    fn extract_tar_gz() {
+        let dir = tempfile::tempdir().unwrap();
+        // Build a tar.gz in memory.
+        let tar_path = dir.path().join("tool.tar");
+        {
+            let file = fs::File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let data = b"hello-tar";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "tool-2.0/bin/tool", &data[..])
+                .unwrap();
+            builder.into_inner().unwrap();
+        }
+        let gz_path = dir.path().join("tool.tar.gz");
+        {
+            let output = fs::File::create(&gz_path).unwrap();
+            IoWrite::write_all(
+                &mut flate2::write::GzEncoder::new(output, flate2::Compression::default()),
+                &std::fs::read(tar_path).unwrap(),
+            )
+            .unwrap();
+        }
+        let dest = dir.path().join("out");
+        extract(&gz_path, &dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("tool-2.0/bin/tool")).unwrap(),
+            "hello-tar"
+        );
+    }
+
+    #[test]
+    fn store_publish_and_gc_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("x.bin"), b"x").unwrap();
+        let published = store.publish(&staged, "tool-1.0-win32-x64").unwrap();
+        assert!(published.is_dir());
+
+        // Expired partials are collected; fresh ones survive. Ages are made
+        // relative by choosing the `now` reference: old.part is written first,
+        // so at now = fresh_mtime + 7d - 1s it is just past the 7-day cutoff.
+        let partials = dir.path().join("partials");
+        fs::create_dir_all(&partials).unwrap();
+        let old = partials.join("abc.part");
+        fs::write(&old, b"partial").unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let fresh = partials.join("def.part");
+        fs::write(&fresh, b"partial").unwrap();
+        let fresh_mtime = fs::metadata(&fresh).and_then(|m| m.modified()).unwrap();
+        let now = fresh_mtime + Duration::from_secs(7 * 24 * 3600 - 1);
+        assert_eq!(collect_expired_partials(&partials, now), 1);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+    }
+
+    #[test]
+    fn merge_tree_conflict_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(src.join("lib")).unwrap();
+        fs::create_dir_all(dst.join("lib")).unwrap();
+        fs::write(src.join("lib/a.so"), b"a").unwrap();
+        fs::write(dst.join("lib/b.so"), b"b").unwrap();
+        merge_tree(&src, &dst).unwrap();
+        assert!(dst.join("lib/a.so").is_file());
+
+        fs::write(src.join("lib/b.so"), b"conflict").unwrap();
+        assert!(
+            merge_tree(&src, &dst).is_err(),
+            "two archives disagreeing about one file must fail"
+        );
+    }
+}

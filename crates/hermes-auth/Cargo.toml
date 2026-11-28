@@ -1,0 +1,15 @@
+[package]
+name = "hermes-auth"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+# WP-0.2: Credential-Pool & Secret-Store (synchronous std::fs I/O — no tokio needed).
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }

@@ -1,0 +1,2595 @@
+// Unit tests for Phase 6 frontend controllers (HermesConnectivity, HermesQueue, HermesPetDrag)
+// Run via: node crates/hermes-desktop/tests/ui_controllers_test.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const jsDir = path.resolve(__dirname, '../ui/js');
+
+function createClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+        add: (...cls) => cls.forEach((c) => set.add(c)),
+        remove: (...cls) => cls.forEach((c) => set.delete(c)),
+        toggle: (c, force) => {
+            if (force === undefined) {
+                if (set.has(c)) { set.delete(c); return false; }
+                set.add(c); return true;
+            }
+            if (force) set.add(c); else set.delete(c);
+            return Boolean(force);
+        },
+        contains: (c) => set.has(c),
+    };
+}
+
+function createFakeElement(id, opts = {}) {
+    const listeners = new Map();
+    const el = {
+        id,
+        style: Object.assign({}, opts.style || {}),
+        classList: createClassList(opts.classes || []),
+        textContent: opts.textContent || '',
+        innerText: opts.innerText || '',
+        innerHTML: '',
+        value: opts.value || '',
+        placeholder: opts.placeholder || '',
+        disabled: false,
+        dataset: {},
+        parentElement: opts.parentElement || null,
+        firstChild: null,
+        children: [],
+        _rect: Object.assign({ left: 900, top: 620, width: 96, height: 110 }, opts.rect || {}),
+        getBoundingClientRect() {
+            const left = this.style.left && String(this.style.left).endsWith('px')
+                ? parseFloat(this.style.left)
+                : this._rect.left;
+            const top = this.style.top && String(this.style.top).endsWith('px')
+                ? parseFloat(this.style.top)
+                : this._rect.top;
+            return { left, top, width: this._rect.width, height: this._rect.height };
+        },
+        closest: () => opts.closestEl || null,
+        insertBefore(node) {
+            this.children.unshift(node);
+            this.firstChild = node;
+            return node;
+        },
+        querySelectorAll: () => [],
+        setPointerCapture: () => {},
+        releasePointerCapture: () => {},
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+        },
+        dispatchEvent(evt) {
+            let stopped = false;
+            const e = Object.assign({
+                stopPropagation() { stopped = true; },
+                preventDefault() {},
+            }, evt);
+            for (const fn of listeners.get(evt.type) || []) {
+                fn(e);
+            }
+            return !stopped;
+        },
+    };
+    return el;
+}
+
+function createSandbox({ fetchImpl } = {}) {
+    const composerEl = createFakeElement('composer-box');
+    const chatInputEl = createFakeElement('chat-input', {
+        placeholder: 'Normaler Prompt…',
+        closestEl: composerEl,
+    });
+
+    const elements = new Map([
+        ['composer-connectivity-pill', createFakeElement('composer-connectivity-pill')],
+        ['composer-notice-banner', createFakeElement('composer-notice-banner')],
+        ['composer-reconnect-btn', createFakeElement('composer-reconnect-btn', { style: { display: 'none' } })],
+        ['sb-gateway', createFakeElement('sb-gateway')],
+        ['sb-gateway-dot', createFakeElement('sb-gateway-dot')],
+        ['header-status', createFakeElement('header-status')],
+        ['sidebar-status-tag', createFakeElement('sidebar-status-tag')],
+        ['chat-input', chatInputEl],
+        ['sb-ctx-tokens', createFakeElement('sb-ctx-tokens')],
+        ['sb-ctx-bar', createFakeElement('sb-ctx-bar')],
+        ['sb-tps', createFakeElement('sb-tps')],
+        ['sb-sys', createFakeElement('sb-sys')],
+        ['header-tokens-badge', createFakeElement('header-tokens-badge')],
+        ['sb-approval', createFakeElement('sb-approval')],
+        ['gr-approval-mode', createFakeElement('gr-approval-mode')],
+        ['desktop-pet-container', createFakeElement('desktop-pet-container', { style: { display: 'block' } })],
+        ['pet-speech-bubble', createFakeElement('pet-speech-bubble')],
+        ['pet-speech-tail', createFakeElement('pet-speech-tail')],
+        ['pet-position-readout', createFakeElement('pet-position-readout')],
+    ]);
+
+    const storage = new Map();
+    const savedConfigs = [];
+    const notices = [];
+    const speeches = [];
+    const windowListeners = new Map();
+
+    const sandbox = {
+        console,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        JSON,
+        Set,
+        Map,
+        Date,
+        AbortController,
+        TextDecoder,
+        TextEncoder,
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 999,
+        clearInterval: () => {},
+        API_BASE: '',
+        navigator: { onLine: true },
+        localStorage: {
+            getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+            setItem: (k, v) => storage.set(k, String(v)),
+            removeItem: (k) => storage.delete(k),
+        },
+        document: {
+            readyState: 'complete',
+            getElementById: (id) => elements.get(id) || null,
+            querySelector: () => elements.get('sidebar-status-tag'),
+            createElement: (tag) => {
+                const node = createFakeElement(`dyn-${tag}`);
+                Object.defineProperty(node, 'id', {
+                    get() { return node._id || ''; },
+                    set(val) {
+                        node._id = val;
+                        if (val) elements.set(val, node);
+                    },
+                });
+                return node;
+            },
+            addEventListener: () => {},
+        },
+        window: null,
+        fetch: fetchImpl || (async () => ({ ok: true, json: async () => ({ status: 'healthy' }) })),
+        showButterbarNotice: (msg) => notices.push(msg),
+        showPetSpeech: (msg) => speeches.push(msg),
+        saveConfigField: (k, v, opts) => savedConfigs.push({ k, v, opts }),
+        applyLanguage: () => {},
+        __activeTurnSessionId: null,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.addEventListener = (type, fn) => {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+    };
+    sandbox.innerWidth = 1024;
+    sandbox.innerHeight = 768;
+
+    vm.createContext(sandbox);
+    return { sandbox, elements, storage, savedConfigs, notices, speeches, windowListeners };
+}
+
+function loadController(ctx, filename) {
+    const code = fs.readFileSync(path.join(jsDir, filename), 'utf8');
+    vm.runInContext(code, ctx.sandbox, { filename });
+}
+
+// ── Test 1: Offline connectivity & queue auto-drain ────────────────────────────────────
+{
+    let serverOnline = false;
+    const dispatched = [];
+    const ctx = createSandbox({
+        fetchImpl: async (url) => {
+            if (url === '/api/status') {
+                if (!serverOnline) throw new Error('ECONNREFUSED');
+                return { ok: true, status: 200, json: async () => ({ status: 'healthy' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+    });
+    const chatInput = ctx.elements.get('chat-input');
+    ctx.sandbox.sendChatMessage = () => {
+        dispatched.push(chatInput.value);
+        chatInput.value = '';
+    };
+
+    loadController(ctx, 'offline-mode.js');
+    loadController(ctx, 'queue-panel.js');
+
+    const { HermesConnectivity, HermesQueue } = ctx.sandbox;
+    await HermesConnectivity.checkNow();
+    HermesConnectivity.markGatewayOffline('ECONNREFUSED');
+    assert.equal(HermesConnectivity.isGatewayOnline(), false);
+
+    // Composer remains editable (NOT disabled) with offline guidance placeholder
+    assert.equal(chatInput.disabled, false);
+    assert.match(chatInput.placeholder, /offline/i);
+    assert.equal(ctx.elements.get('composer-reconnect-btn').style.display, 'inline-flex');
+    assert.equal(ctx.elements.get('composer-notice-banner').classList.contains('is-offline'), true);
+    assert.equal(ctx.elements.get('composer-notice-banner').style.display, 'flex');
+
+    // Queue offline messages and verify bar rendering & drain gating
+    HermesQueue.enqueue('Erste Offline-Nachricht', 'sess-1', { reason: 'offline' });
+    assert.equal(HermesQueue.size(), 1);
+    assert.equal(HermesQueue.peekAll()[0].reason, 'offline');
+    assert.match(ctx.elements.get('hermes-queue-bar').innerHTML, /Warteschlange \(1\)/);
+    assert.equal(HermesQueue.canDrainNow(), false);
+    assert.equal(HermesQueue.drainIfReady(), false);
+    assert.equal(dispatched.length, 0);
+
+    // Bring gateway back online; refuse drain while a turn is active
+    serverOnline = true;
+    ctx.sandbox.__activeTurnSessionId = 'sess-1';
+    HermesConnectivity.markGatewayOnline('test');
+    assert.equal(ctx.elements.get('composer-notice-banner').classList.contains('is-offline'), false);
+    assert.equal(ctx.elements.get('composer-notice-banner').style.display, 'none');
+    assert.equal(HermesQueue.canDrainNow(), false);
+    assert.equal(dispatched.length, 0);
+
+    ctx.sandbox.__activeTurnSessionId = null;
+    assert.equal(HermesQueue.canDrainNow(), true);
+    assert.equal(HermesQueue.drainIfReady(), true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(dispatched, ['Erste Offline-Nachricht']);
+    assert.equal(HermesQueue.size(), 0);
+
+    // Explicit reconnectNow() from offline auto-drains queued prompt
+    HermesConnectivity.markGatewayOffline('dropped');
+    HermesQueue.enqueue('Nach Reconnect', 'sess-2', { reason: 'offline' });
+    const reconnected = await HermesConnectivity.reconnectNow();
+    assert.equal(reconnected, true);
+    assert.equal(HermesConnectivity.isGatewayOnline(), true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(dispatched, ['Erste Offline-Nachricht', 'Nach Reconnect']);
+}
+
+// ── Test 2: Draggable Pet clamping, click-vs-drag, quadrant bubble & reset ────────────
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'pet-drag.js');
+    const { HermesPetDrag } = ctx.sandbox;
+    const pet = ctx.elements.get('desktop-pet-container');
+    const bubble = ctx.elements.get('pet-speech-bubble');
+    const tail = ctx.elements.get('pet-speech-tail');
+
+    HermesPetDrag.init();
+
+    // Micro-movement <= 5px must NOT start drag or suppress click-to-pet
+    pet.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 940, clientY: 660, target: pet });
+    pet.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 942, clientY: 662 });
+    pet.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 942, clientY: 662 });
+    assert.equal(HermesPetDrag.getPosition(), null);
+    assert.equal(pet.classList.contains('pet-positioned'), false);
+    assert.equal(pet.dispatchEvent({ type: 'click' }), true);
+
+    // Drag outside top-left edge -> clamps to (8, 8) and suppresses click once
+    pet.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 940, clientY: 660, target: pet });
+    pet.dispatchEvent({ type: 'pointermove', pointerId: 2, clientX: -100, clientY: -200 });
+    assert.equal(pet.classList.contains('pet-dragging'), true);
+    pet.dispatchEvent({ type: 'pointerup', pointerId: 2, clientX: -100, clientY: -200 });
+    assert.equal(pet.classList.contains('pet-dragging'), false);
+    assert.deepEqual({ ...HermesPetDrag.getPosition() }, { positioned: true, x: 8, y: 8 });
+    assert.equal(pet.classList.contains('pet-positioned'), true);
+    assert.equal(bubble.style.left, '0');
+    assert.equal(bubble.style.top, 'calc(100% + 10px)');
+    assert.equal(tail.style.top, '-6px');
+    assert.equal(pet.dispatchEvent({ type: 'click' }), false);
+
+    // Drag beyond bottom-right -> reserves statusbar (34px) and right margin (8px)
+    pet.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 50, clientY: 50, target: pet });
+    pet.dispatchEvent({ type: 'pointermove', pointerId: 3, clientX: 2500, clientY: 2500 });
+    pet.dispatchEvent({ type: 'pointerup', pointerId: 3, clientX: 2500, clientY: 2500 });
+    assert.deepEqual({ ...HermesPetDrag.getPosition() }, { positioned: true, x: 920, y: 624 });
+    assert.equal(bubble.style.right, '0');
+    assert.equal(bubble.style.bottom, 'calc(100% + 8px)');
+
+    // Resize viewport smaller -> resize handler re-clamps position inside bounds
+    ctx.sandbox.innerWidth = 600;
+    ctx.sandbox.innerHeight = 400;
+    (ctx.windowListeners.get('resize') || []).forEach((fn) => fn());
+    assert.deepEqual({ ...HermesPetDrag.getPosition() }, { positioned: true, x: 496, y: 256 });
+
+    // Verify DB persistence on drag commit & localStorage persistence on resize reclamp
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(ctx.savedConfigs.some((c) => c.k === 'pet.position' && c.v.includes('"x":920')), true);
+    assert.match(ctx.storage.get('hermes.pet.position') || '', /"x":496/);
+
+    HermesPetDrag.reset();
+    assert.equal(HermesPetDrag.getPosition(), null);
+    assert.equal(pet.classList.contains('pet-positioned'), false);
+    assert.equal(pet.style.right, '24px');
+    assert.equal(pet.style.bottom, '36px');
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(ctx.savedConfigs.at(-1)?.k, 'pet.position');
+    assert.equal(ctx.savedConfigs.at(-1)?.v, '');
+}
+
+// ── Test 3: Chat Stream controller (SSE CRLF/multi-line/EOF, Abort, Interim/Tools, Normalize) ──
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    // 3a. parseSseFrame with CRLF, comments, optional space after data:, multi-line JSON
+    const parsed = HermesChatStream.parseSseFrame(
+        ': keepalive\r\nevent: assistant_delta\r\ndata: {"session_id":"s1",\r\ndata:"delta":"hi"}\r\n'
+    );
+    assert.equal(parsed.evName, 'assistant_delta');
+    assert.equal(parsed.data.delta, 'hi');
+    assert.equal(HermesChatStream.parseSseFrame('data: [DONE]'), null);
+
+    // 3b. consumeSseReader across split UTF-8 + CRLF + trailing frame at EOF without \n\n
+    const encoder = new TextEncoder();
+    const rawStream =
+        'event: reasoning_delta\r\ndata: {"delta":"🧠 "}\r\n\r\n' +
+        'event: assistant_delta\r\ndata: {"delta":"Hallo 🚀"}';
+    const rawBytes = encoder.encode(rawStream);
+    // Split mid-UTF-8 emoji & mid-CRLF across 3 chunks
+    const split1 = rawBytes.slice(0, 44);
+    const split2 = rawBytes.slice(44, rawBytes.length - 4);
+    const split3 = rawBytes.slice(rawBytes.length - 4);
+    const chunks = [split1, split2, split3];
+    let idx = 0;
+    const reader = {
+        async read() {
+            if (idx >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: chunks[idx++] };
+        },
+    };
+    const frames = [];
+    await HermesChatStream.consumeSseReader(reader, (ft) => frames.push(HermesChatStream.parseSseFrame(ft)));
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0].evName, 'reasoning_delta');
+    assert.equal(frames[0].data.delta, '🧠 ');
+    assert.equal(frames[1].evName, 'assistant_delta');
+    assert.equal(frames[1].data.delta, 'Hallo 🚀');
+
+    // 3c. consumeSseReader respects AbortSignal
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+        () => HermesChatStream.consumeSseReader({ async read() { return { done: false, value: new Uint8Array() }; } }, () => {}, ac.signal),
+        (err) => err && err.name === 'AbortError'
+    );
+
+    // 3d. Full multi-step stream lifecycle: thinking.delta -> reasoning -> interim -> tool_call/progress/result -> turn_complete
+    let updates = 0;
+    let finalized = 0;
+    const rtEvents = [];
+    const petMoods = [];
+    let runningState = true;
+    const placeholder = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, providerWait: null };
+    const streamCtx = {
+        onUpdate: () => { updates += 1; },
+        onFinalize: () => { finalized += 1; },
+        onRealtimeEvent: (ev) => rtEvents.push(ev),
+        onPetMood: (mood, msg) => petMoods.push({ mood, msg }),
+        setTurnRunning: (r) => { runningState = r; },
+    };
+
+    HermesChatStream.applyStreamFrame('event: thinking.delta\ndata: {"session_id":"s1","message":"Warte…"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.providerWait, 'Warte…');
+
+    HermesChatStream.applyStreamFrame('event: reasoning_delta\ndata: {"session_id":"s1","delta":"Check file"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.reasoning, 'Check file');
+    assert.equal(petMoods[0].mood, 'thinking');
+
+    // Foreign session frame must be ignored
+    HermesChatStream.applyStreamFrame('event: assistant_delta\ndata: {"session_id":"other","delta":"BAD"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.text, '');
+
+    HermesChatStream.applyStreamFrame('event: assistant_delta\ndata: {"session_id":"s1","delta":"Ich schaue nach."}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.providerWait, null);
+    assert.equal(placeholder.text, 'Ich schaue nach.');
+
+    HermesChatStream.applyStreamFrame('event: message_interim\ndata: {"session_id":"s1","text":"Ich schaue nach."}', placeholder, 's1', streamCtx);
+    HermesChatStream.applyStreamFrame('event: tool_call\ndata: {"session_id":"s1","call_id":"c1","name":"fs_read","args_summary":"a.txt"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.toolCalls.length, 1);
+    assert.equal(petMoods.at(-1).mood, 'working');
+
+    HermesChatStream.applyStreamFrame('event: tool_progress\ndata: {"session_id":"s1","call_id":"c1","progress":60,"status":"Lese…"}', placeholder, 's1', streamCtx);
+    assert.deepEqual({ ...placeholder.toolCalls[0].progress }, { percent: 60, status: 'Lese…' });
+
+    HermesChatStream.applyStreamFrame('event: tool_result\ndata: {"session_id":"s1","call_id":"c1","output_summary":"OK!"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.toolCalls[0].output, 'OK!');
+    assert.equal(placeholder.toolCalls[0].progress, null);
+
+    HermesChatStream.applyStreamFrame('event: clarify_pending\ndata: {"session_id":"s1","question":"Sure?"}', placeholder, 's1', streamCtx);
+    assert.equal(rtEvents.length, 1);
+
+    HermesChatStream.applyStreamFrame('event: turn_complete\ndata: {"session_id":"s1","response":"Fertig.","reasoning":"Check file"}', placeholder, 's1', streamCtx);
+    assert.equal(placeholder.streaming, false);
+    assert.equal(runningState, false);
+    assert.equal(finalized, 1);
+    assert.equal(placeholder.text, 'Ich schaue nach.\n\nFertig.');
+
+    // Render timer must have been cancelled on turn_complete (must NOT fire delayed update!)
+    const updatesAtComplete = updates;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(updates, updatesAtComplete);
+
+    // 3e. registerStream / abortStream / unregisterStream
+    const c1 = new AbortController();
+    HermesChatStream.registerStream('s1', c1);
+    assert.equal(HermesChatStream.isStreamActive('s1'), true);
+    assert.equal(HermesChatStream.abortStream('s1'), true);
+    assert.equal(c1.signal.aborted, true);
+    assert.equal(HermesChatStream.isStreamActive('s1'), false);
+
+    // 3f. normalizeSessionMessages consolidates DB assistant(tool_calls) + tool + final assistant
+    //     and preserves user attachments across DB reloads
+    const sampleAtt = [{ name: 'regal.jpg', mime: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,abc' }];
+    const normalized = HermesChatStream.normalizeSessionMessages([
+        { row_id: 1, role: 'user', content: 'Lies a.txt', attachments: sampleAtt },
+        {
+            row_id: 2,
+            role: 'assistant',
+            content: 'Ich schaue nach.',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'fs_read', arguments: '{"path":"a.txt"}' } }],
+        },
+        { row_id: 3, role: 'tool', tool_call_id: 'c1', tool_name: 'fs_read', content: 'Inhalt 42' },
+        { row_id: 4, role: 'assistant', content: 'Fertig.', reasoning: 'Kurze Analyse' },
+    ]);
+    assert.equal(normalized.length, 2);
+    assert.equal(normalized[0].role, 'user');
+    assert.equal(normalized[0].attachments.length, 1);
+    assert.equal(normalized[0].attachments[0].name, 'regal.jpg');
+    assert.equal(normalized[1].role, 'assistant');
+    assert.equal(normalized[1].rowId, 4);
+    assert.equal(normalized[1].text, 'Ich schaue nach.\n\nFertig.');
+    assert.equal(normalized[1].reasoning, 'Kurze Analyse');
+    assert.equal(normalized[1].toolCalls.length, 1);
+    assert.equal(normalized[1].toolCalls[0].name, 'fs_read');
+    assert.equal(normalized[1].toolCalls[0].output, 'Inhalt 42');
+    assert.match(HermesChatStream.computeReloadFingerprint(normalized), /^2:4:.*:1$/);
+}
+
+// 4. HermesStatusMetrics: context meter, approval normalization & cycling, CPU/RAM + TPS telemetry
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'status-metrics.js');
+    loadController(ctx, 'chat-stream.js');
+    const { elements, sandbox } = ctx;
+    const { HermesStatusMetrics, HermesChatStream } = sandbox;
+
+    assert.equal(HermesStatusMetrics.formatTokensCompact(950), '950');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(1500), '1.5k');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(11434), '11k');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(32768), '32k');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(65536), '64k');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(131072), '128k');
+    assert.equal(HermesStatusMetrics.formatTokensCompact(262144), '256k');
+
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('smart'), 'smart');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('off'), 'auto');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('Vertrauenswürdig (keine Bestätigung)'), 'auto');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('immer'), 'manual');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('manual'), 'manual');
+
+    assert.equal(HermesStatusMetrics.cycleNextApprovalMode('smart'), 'auto');
+    assert.equal(HermesStatusMetrics.cycleNextApprovalMode('off'), 'manual');
+    assert.equal(HermesStatusMetrics.cycleNextApprovalMode('manual'), 'smart');
+
+    HermesStatusMetrics.syncApprovalUi(null, 'manual');
+    assert.equal(elements.get('sb-approval').textContent, '🔒 Strict Approval');
+    assert.equal(elements.get('gr-approval-mode').value, 'manual');
+
+    HermesStatusMetrics.setSessionUsage('s1', { input_tokens: 1200, output_tokens: 300, total_tokens: 1500 });
+    const summary = HermesStatusMetrics.refreshContextMeter(32768, [], 's1');
+    assert.equal(summary.label, '1.5k / 32k');
+    assert.equal(elements.get('sb-ctx-tokens').textContent, '1.5k / 32k');
+    assert.equal(elements.get('sb-ctx-bar').style.width, '5%');
+
+    const dangerSummary = HermesStatusMetrics.refreshContextMeter(1000, [{ role: 'user', text: 'a'.repeat(3600) }], 's_est');
+    assert.equal(dangerSummary.level, 'danger');
+    assert.equal(elements.get('sb-ctx-bar').style.background, '#ef4444');
+
+    // Unclamped context overflow reports real occupancy (> limit) instead of capping at limit
+    HermesStatusMetrics.setSessionUsage('s_over', {
+        input_tokens: 45000,
+        output_tokens: 1186,
+        total_tokens: 46186,
+        last_prompt_tokens: 46186,
+    });
+    const overSummary = HermesStatusMetrics.refreshContextMeter(32768, [], 's_over');
+    assert.equal(overSummary.used, 46186);
+    assert.equal(overSummary.pct, 100);
+    assert.equal(overSummary.level, 'danger');
+    assert.equal(overSummary.label, '46k / 32k');
+
+    HermesStatusMetrics.applySystemMetrics({ cpu_percent: 18.4, ram_percent: 62.6, ram_used_gb: 20.0, ram_total_gb: 32.0, current_tps: 44.2 });
+    assert.equal(elements.get('sb-sys').textContent, 'CPU 18% | RAM 63%');
+    assert.equal(elements.get('sb-tps').textContent, '44.2 t/s');
+    assert.equal(elements.get('header-tokens-badge').textContent, '⚡ 44 tok/s');
+
+    // turn_complete frame in chat-stream updates server-reported TPS & token usage automatically
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null };
+    HermesChatStream.applyStreamFrame('event: turn_complete\ndata: {"session_id":"s1","response":"Ok","tps":51.8,"usage":{"input_tokens":2000,"output_tokens":500,"total_tokens":2500}}', ph, 's1', {});
+    assert.equal(elements.get('sb-tps').textContent, '51.8 t/s');
+    assert.equal(elements.get('header-tokens-badge').textContent, '⚡ 52 tok/s');
+    const postTurn = HermesStatusMetrics.refreshContextMeter(32768, [], 's1');
+    assert.equal(postTurn.label, '2.5k / 32k');
+}
+
+// 5. HermesArtifacts: local HTML desktop_preview payload & /api/files/read navigation
+{
+    const localDiskHtml = '<!doctype html><html><body><h1>Loaded From Disk</h1></body></html>';
+    const inlineHtml = '<!doctype html><html><body><h1>Wetter</h1></body></html>';
+    const ctx = createSandbox({
+        fetchImpl: async (url) => {
+            if (String(url).startsWith('/api/files/read')) {
+                if (decodeURIComponent(String(url)).includes('dash.html')) {
+                    return { ok: true, status: 200, json: async () => ({ ok: true, content: localDiskHtml }) };
+                }
+                return { ok: true, status: 200, json: async () => ({ ok: false, error: 'not found' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+    });
+    for (const [id, disp] of [
+        ['pane-side-tools', 'none'],
+        ['resizer-side-tools', 'none'],
+        ['side-tools-content', 'block'],
+        ['artifact-sandbox-iframe', 'block'],
+    ]) {
+        const fake = vm.runInContext('document', ctx.sandbox);
+        void fake;
+        ctx.elements.set(id, {
+            id,
+            style: { display: disp },
+            innerHTML: '',
+            srcdoc: '',
+            textContent: '',
+            children: [],
+            querySelectorAll: () => [],
+            closest: () => null,
+        });
+    }
+    ctx.sandbox.switchSideToolTab = (tab) => {
+        if (tab === 'preview' && ctx.sandbox.HermesArtifacts) {
+            ctx.sandbox.HermesArtifacts.renderSidePreviewPane(ctx.elements.get('side-tools-content'));
+        }
+    };
+    loadController(ctx, 'artifacts-preview.js');
+    const { HermesArtifacts } = ctx.sandbox;
+
+    HermesArtifacts.handleDesktopUiEvent({
+        type: 'desktop_ui',
+        event: 'preview.open',
+        payload: {
+            url: 'C:\\temp\\wetter.html',
+            label: 'Wetter Dashboard',
+            kind: 'html',
+            language: 'html',
+            content: inlineHtml,
+        },
+    });
+    assert.equal(ctx.elements.get('pane-side-tools').style.display, 'flex');
+    assert.equal(ctx.elements.get('resizer-side-tools').style.display, 'block');
+    assert.match(ctx.elements.get('side-tools-content').innerHTML, /Wetter Dashboard/);
+    assert.match(ctx.elements.get('side-tools-content').innerHTML, /id="artifact-sandbox-iframe"/);
+    assert.equal(ctx.elements.get('artifact-sandbox-iframe').srcdoc, inlineHtml);
+
+    HermesArtifacts.navigateUrl('C:\\temp\\dash.html');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(ctx.elements.get('artifact-sandbox-iframe').srcdoc, localDiskHtml);
+    assert.match(ctx.elements.get('side-tools-content').innerHTML, /dash\.html/);
+    assert.match(ctx.elements.get('side-tools-content').innerHTML, /reloadActive\(\)/);
+    if (HermesArtifacts.state.snapshotTimer) clearTimeout(HermesArtifacts.state.snapshotTimer);
+}
+
+// 6. HermesQueue: Send (idle + mid-turn steer + fallback + error restore), Modify, Compose, Delete, Session-Targeting & Header/Session Wiring
+{
+    const steered = [];
+    const appendedSteer = [];
+    const dispatchedItems = [];
+    let steerBehavior = 'steer';
+
+    const ctx = createSandbox({
+        fetchImpl: async (url, init) => {
+            if (String(url).endsWith('/api/chat/steer')) {
+                const body = JSON.parse(init.body);
+                if (steerBehavior === 'error') {
+                    return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+                }
+                if (steerBehavior === 'not-queued') {
+                    return { ok: true, status: 200, json: async () => ({ ok: true, queued: false }) };
+                }
+                steered.push(body);
+                return { ok: true, status: 200, json: async () => ({ ok: true, queued: true }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+    });
+    const queueBarEl = {
+        id: 'hermes-queue-bar',
+        className: 'h-queue-bar',
+        style: { display: 'none' },
+        innerHTML: '',
+        querySelectorAll: () => [],
+    };
+    ctx.elements.set('hermes-queue-bar', queueBarEl);
+    ctx.sandbox.__activeSessionId = 'sess-alpha';
+    ctx.sandbox.getSessionDisplayTitle = (sid) => (sid === 'sess-beta' ? 'Wetter Beta' : sid);
+    ctx.sandbox.sendQueuedMessageNow = (item) => dispatchedItems.push({ ...item });
+    ctx.sandbox.appendQueuedSteerMessage = (sid, text) => appendedSteer.push({ sid, text });
+
+    loadController(ctx, 'offline-mode.js');
+    loadController(ctx, 'queue-panel.js');
+    const { HermesConnectivity, HermesQueue } = ctx.sandbox;
+    HermesConnectivity.markGatewayOnline('init');
+
+    // Enqueue across 2 distinct sessions and verify pill controls + session badge + clear-all render
+    assert.equal(HermesQueue.enqueue('Erste Nachricht', 'sess-alpha'), true);
+    assert.equal(HermesQueue.enqueue('Zweite Nachricht', 'sess-beta'), true);
+    assert.equal(HermesQueue.size(), 2);
+    assert.match(queueBarEl.innerHTML, /data-q-action="send"/);
+    assert.match(queueBarEl.innerHTML, /data-q-action="edit"/);
+    assert.match(queueBarEl.innerHTML, /data-q-action="compose"/);
+    assert.match(queueBarEl.innerHTML, /data-q-action="remove"/);
+    assert.match(queueBarEl.innerHTML, /data-q-action="clear"/);
+    assert.match(queueBarEl.innerHTML, /Wetter Beta/);
+
+    // Modify item 0 via updateAt & reject empty edits
+    assert.equal(HermesQueue.updateAt(0, '   '), false);
+    assert.equal(HermesQueue.updateAt(0, 'Solingen aktualisiert'), true);
+    assert.equal(HermesQueue.peekAll()[0].text, 'Solingen aktualisiert');
+
+    // Move item 1 back to chat input via editToInput
+    assert.equal(HermesQueue.editToInput(1), true);
+    assert.equal(HermesQueue.size(), 1);
+    assert.equal(ctx.elements.get('chat-input').value, 'Zweite Nachricht');
+
+    // Idle sendNow preserves original item sessionId ('sess-alpha')
+    assert.equal(await HermesQueue.sendNow(0), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(HermesQueue.size(), 0);
+    assert.deepEqual(dispatchedItems.map((d) => ({ text: d.text, sid: d.sessionId })), [
+        { text: 'Solingen aktualisiert', sid: 'sess-alpha' },
+    ]);
+
+    // Busy mid-turn sendNow on matching session steers via POST /api/chat/steer
+    ctx.sandbox.__activeTurnSessionId = 'sess-target';
+    HermesQueue.enqueue('Mid-Turn Steer', 'sess-target');
+    steerBehavior = 'steer';
+    assert.equal(await HermesQueue.sendNow(0), true);
+    assert.deepEqual(steered, [{ session_id: 'sess-target', message: 'Mid-Turn Steer' }]);
+    assert.deepEqual(appendedSteer, [{ sid: 'sess-target', text: 'Mid-Turn Steer' }]);
+    assert.equal(HermesQueue.size(), 0);
+
+    // Failed steer (HTTP 500) restores item cleanly without data loss
+    HermesQueue.enqueue('Nicht verlieren', 'sess-target');
+    steerBehavior = 'error';
+    assert.equal(await HermesQueue.sendNow(0), false);
+    assert.equal(HermesQueue.size(), 1);
+    assert.equal(HermesQueue.peekAll()[0].text, 'Nicht verlieren');
+
+    // If steer returns queued:false (turn just finished), fall back to sendQueuedMessageNow
+    steerBehavior = 'not-queued';
+    assert.equal(await HermesQueue.sendNow(0), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(HermesQueue.size(), 0);
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].text, 'Nicht verlieren');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].sessionId, 'sess-target');
+
+    // Session-targeted drainNext prefers matching preferredSessionId
+    ctx.sandbox.__activeTurnSessionId = null;
+    HermesQueue.enqueue('Für A', 'sess-a');
+    HermesQueue.enqueue('Für B', 'sess-b');
+    assert.equal(HermesQueue.drainNext('sess-b'), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].text, 'Für B');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].sessionId, 'sess-b');
+    assert.equal(HermesQueue.peekAll().length, 1);
+    assert.equal(HermesQueue.peekAll()[0].sessionId, 'sess-a');
+    assert.equal(HermesQueue.removeAt(0), true);
+    assert.equal(HermesQueue.size(), 0);
+
+    // Offline guard: sendNow refuses to drop item while offline, and markGatewayOnline auto-drains it
+    HermesConnectivity.markGatewayOffline('dropped');
+    HermesQueue.enqueue('Offline sicher behalten', 'sess-off');
+    assert.equal(await HermesQueue.sendNow(0), false);
+    assert.equal(HermesQueue.size(), 1);
+    HermesConnectivity.markGatewayOnline('restored');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(HermesQueue.size(), 0);
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].text, 'Offline sicher behalten');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].sessionId, 'sess-off');
+
+    // Attachments support in HermesQueue (both text+attachment and attachment-only) + per-session drainIfReady
+    const sampleFileAtt = [{ name: 'SKILL.md', mime: 'text/markdown', textContent: '# Skill' }];
+    assert.equal(HermesQueue.enqueue('Untersuche Datei', 'sess-att', { attachments: sampleFileAtt }), true);
+    assert.equal(HermesQueue.enqueue('', 'sess-att-only', { attachments: sampleFileAtt }), true);
+    assert.equal(HermesQueue.size(), 2);
+    assert.match(queueBarEl.innerHTML, /📎2|📎1|SKILL\.md/);
+    const runningSet = new Set(['sess-att']);
+    ctx.sandbox.__isSessionTurnRunning = (sid) => runningSet.has(sid);
+    assert.equal(HermesQueue.drainIfReady('sess-att'), false);
+    assert.equal(HermesQueue.drainIfReady('sess-att-only'), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].sessionId, 'sess-att-only');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].attachments.length, 1);
+    runningSet.delete('sess-att');
+    assert.equal(HermesQueue.drainIfReady('sess-att'), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].sessionId, 'sess-att');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].text, 'Untersuche Datei');
+    assert.equal(dispatchedItems[dispatchedItems.length - 1].attachments[0].name, 'SKILL.md');
+    delete ctx.sandbox.__isSessionTurnRunning;
+
+    // Static guard: top-header must not clip dropdowns via overflow-x: auto, and session context menu / trigger IDs exist
+    const appCss = fs.readFileSync(path.resolve(__dirname, '../ui/css/app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../ui/index.html'), 'utf8');
+    assert.doesNotMatch(appCss, /\.top-header\s*\{[^}]*overflow-x:\s*auto/);
+    assert.match(indexHtml, /id="session-context-menu"/);
+    assert.match(indexHtml, /id="btn-params-trigger"/);
+    assert.match(indexHtml, /id="btn-notif-trigger"/);
+    assert.match(indexHtml, /id="btn-layout-trigger"/);
+}
+
+// ── Test 7: Immediate session sidebar upsert, running-models-first picker, approval sync ──
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'status-metrics.js');
+    const { HermesStatusMetrics, HermesModelPicker } = ctx.sandbox;
+
+    // 7a. Title derivation & immediate sidebar session upsert
+    assert.equal(HermesStatusMetrics.deriveSessionTitle('  /help  '), '');
+    assert.equal(
+        HermesStatusMetrics.deriveSessionTitle('   wie wird das wetter   morgen in Solingen?\nDetails '),
+        'wie wird das wetter morgen in Solingen?'
+    );
+    const sessions = [{ id: 'older', title: 'Alter Chat', last_activity: 100, pinned: false, source: 'chat' }];
+    HermesStatusMetrics.upsertSessionEntry(sessions, 'sess-new', {
+        title: 'wie wird das wetter morgen in Solingen?',
+        model: 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf',
+        message_count: 1,
+        last_activity: 200,
+        source: 'chat',
+        bringToTop: true,
+    });
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[0].id, 'sess-new');
+    assert.equal(sessions[0].title, 'wie wird das wetter morgen in Solingen?');
+    HermesStatusMetrics.upsertSessionEntry(sessions, 'sess-new', { message_count: 2 });
+    assert.equal(sessions.length, 2, 'upsert must not duplicate existing session');
+    assert.equal(sessions[0].message_count, 2);
+
+    // 7b. Model picker places currently running & active model strictly at top, embeddings last, filter hides remote
+    const catalog = [
+        { id: 'gpt-4o', name: 'GPT-4o', provider: 'OpenAI', isDiscovered: false },
+        { id: 'text-embedding-nomic-embed-text-v1.5', name: 'text-embedding-nomic-embed-text-v1.5', provider: 'LM Studio', isDiscovered: true },
+        { id: 'qwen3.5-9b', name: 'qwen3.5-9b', provider: 'LM Studio', isDiscovered: true },
+        { id: 'qwen3.8-loaded-secondary', name: 'qwen3.8-loaded-secondary', provider: 'LM Studio', isDiscovered: true },
+        { id: 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf', name: 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf', provider: 'LM Studio', isDiscovered: true },
+    ];
+    const runningIds = new Set(['qwen3.8-loaded-secondary', 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf']);
+    const loadedIds = new Set([
+        'text-embedding-nomic-embed-text-v1.5',
+        'qwen3.5-9b',
+        'qwen3.8-loaded-secondary',
+        'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf',
+    ]);
+    const filtered = HermesModelPicker.filterAndSortModels(catalog, {
+        query: '',
+        onlyLoaded: true,
+        runningIds,
+        loadedIds,
+        activeModelId: 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf',
+    });
+    assert.deepEqual(
+        filtered.map((m) => m.id),
+        [
+            'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf',
+            'qwen3.8-loaded-secondary',
+            'qwen3.5-9b',
+            'text-embedding-nomic-embed-text-v1.5',
+        ]
+    );
+    const unfiltered = HermesModelPicker.filterAndSortModels(catalog, {
+        query: '',
+        onlyLoaded: false,
+        runningIds,
+        loadedIds,
+        activeModelId: 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf',
+    });
+    assert.equal(unfiltered[0].id, 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf');
+    assert.equal(unfiltered[unfiltered.length - 1].id, 'gpt-4o');
+
+    // 7c. Approval settings round-trip consistency
+    assert.equal(HermesStatusMetrics.approvalModeToSettingsValue('manual'), 'immer (jede Aktion)');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('immer (jede Aktion)'), 'manual');
+    assert.equal(HermesStatusMetrics.approvalModeToSettingsValue('auto'), 'vertrauenswürdig (nur Warnungen)');
+    assert.equal(HermesStatusMetrics.normalizeApprovalMode('vertrauenswürdig (nur Warnungen)'), 'auto');
+    assert.equal(HermesStatusMetrics.approvalModeToSettingsValue('smart'), 'smart (kritische Aktionen)');
+}
+
+// ── Test 8: Active last_prompt_tokens context meter vs cumulative session tokens, Modell-Max & header guards ──
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'status-metrics.js');
+    loadController(ctx, 'chat-stream.js');
+    const { elements, sandbox } = ctx;
+    const { HermesStatusMetrics, HermesChatStream } = sandbox;
+
+    // 8a. Live LM Studio model context metadata resolves 262144 when config doesn't override
+    HermesStatusMetrics.setModelContextMap({
+        'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf': {
+            max_context_length: 262144,
+            loaded_context_length: 262144,
+        },
+    });
+    sandbox.currentSelectedModel = 'unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf';
+    sandbox.__configCache = { model: sandbox.currentSelectedModel };
+
+    // 8b. Multi-step ReAct turn: 110k cumulative session tokens across 8 steps, but only 18.5k active context!
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null };
+    HermesChatStream.applyStreamFrame(
+        'event: turn_complete\ndata: {"session_id":"s_ctx_sep","response":"Fertig","tps":42.5,"usage":{"input_tokens":106500,"output_tokens":3500,"total_tokens":110000,"last_prompt_tokens":18500,"api_calls":8}}',
+        ph,
+        's_ctx_sep',
+        {}
+    );
+    const activeSummary = HermesStatusMetrics.refreshContextMeter(null, [{ role: 'user', text: 'Wetter?' }], 's_ctx_sep');
+    assert.equal(activeSummary.used, 18500);
+    assert.equal(activeSummary.limit, 262144);
+    assert.equal(activeSummary.label, '19k / 256k');
+    assert.match(elements.get('sb-ctx-tokens').title, /18[,.]500/);
+    assert.match(elements.get('sb-ctx-tokens').title, /110[,.]000/);
+    assert.match(elements.get('sb-ctx-tokens').title, /8 API-Calls/);
+
+    // 8c. Legacy DB session without last_prompt_tokens (0) + messages present never falls back to 110k lifetime sum
+    HermesStatusMetrics.setSessionUsage('s_legacy_zero', {
+        input_tokens: 105000,
+        output_tokens: 5000,
+        total_tokens: 110000,
+        last_prompt_tokens: 0,
+        api_calls: 6,
+    });
+    const legacySummary = HermesStatusMetrics.refreshContextMeter(
+        262144,
+        [{ role: 'user', text: 'kurze Frage' }, { role: 'assistant', text: 'kurze Antwort' }],
+        's_legacy_zero'
+    );
+    assert.ok(legacySummary.used < 500, `expected small local estimate, got ${legacySummary.used}`);
+
+    // 8d. Static HTML/CSS/Capabilities guards for uncapped Modell-Max, overlap-free header & toolset status badges
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../ui/index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.resolve(__dirname, '../ui/css/app.css'), 'utf8');
+    const capJs = fs.readFileSync(path.resolve(__dirname, '../ui/js/capabilities-panel.js'), 'utf8');
+
+    assert.doesNotMatch(indexHtml, /id="param-input-ctx"[^>]*max="131072"/);
+    assert.match(indexHtml, /id="param-input-ctx"[^>]*max="262144"/);
+    assert.match(indexHtml, /id="param-number-ctx"/);
+    assert.match(indexHtml, /id="btn-ctx-model-max"/);
+    assert.match(indexHtml, /id="btn-header-more"/);
+    assert.match(indexHtml, /id="header-more-dropdown"/);
+    assert.match(indexHtml, /class="cmd-palette-label"/);
+
+    assert.doesNotMatch(appCss, /\.top-header\s*\{[^}]*overflow-x:\s*auto/);
+    assert.match(appCss, /\.top-header\s+#active-model-name\s*\{[^}]*text-overflow:\s*ellipsis/);
+    assert.match(appCss, /\.top-header\s+\.cmd-palette-label\s*\{[^}]*white-space:\s*nowrap/);
+    assert.match(appCss, /\.top-header\s+\.hdr-overflow-hidden\s*\{[^}]*display:\s*none\s*!important/);
+
+    assert.match(capJs, /function renderToolsetStatusBadge/);
+    assert.match(capJs, /data-toolset-status/);
+}
+
+// --- Test 9: Composer Resize, Toolcalls-Before-Result + Group Option, Quick-Entry/Pet Close, No Pre-populated Model ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const queueJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'queue-panel.js'), 'utf8');
+    const bridgeJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'native-bridge.js'), 'utf8');
+
+    // Prompt composer sizing & resizer + queue layout sync
+    assert.match(indexHtml, /id="composer-resize-handle"/);
+    assert.match(indexHtml, /function resizeComposerInput/);
+    assert.match(indexHtml, /function initComposerResizer/);
+    assert.match(appCss, /\.composer-textarea\s*\{[^}]*min-height:\s*76px/);
+    assert.match(appCss, /\.h-queue-bar\s*\{[^}]*flex:\s*1 1 100%/);
+    assert.match(queueJs, /window\.syncComposerLayout/);
+
+    // Tool calls ordered BEFORE final assistant content + optional group toggle
+    const toolIdx = indexHtml.indexOf('${toolSectionHtml}');
+    const contentIdx = indexHtml.indexOf('${contentHtml}');
+    assert.ok(toolIdx > 0 && contentIdx > 0 && toolIdx < contentIdx, 'toolSectionHtml must render before contentHtml');
+    assert.match(indexHtml, /id="param-toggle-tool-group"/);
+    const settingsPanelJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    assert.match(settingsPanelJs, /key:\s*'display\.group_tool_calls'/);
+    assert.match(appCss, /\.tool-calls-group\s*\{/);
+
+    // Quick Entry & Desktop Pet closeable in HUD/Overlay & Native Aux Windows
+    assert.match(indexHtml, /id="hud-close-btn"/);
+    assert.match(indexHtml, /function closeHudQuickEntry/);
+    assert.match(indexHtml, /id="pet-close-btn"/);
+    assert.match(indexHtml, /function closeDesktopPet/);
+    assert.match(indexHtml, /e\.target\.closest\('button, a, input, textarea, select'\)/);
+    assert.match(indexHtml, /window\.__HERMES_AUX_WIN/);
+
+    assert.doesNotMatch(bridgeJs, /<div class="aux-card" data-tauri-drag-region/);
+    assert.doesNotMatch(bridgeJs, /<div class="aux-pet-card" data-tauri-drag-region/);
+    assert.doesNotMatch(bridgeJs, /<div class="aux-header" data-tauri-drag-region/);
+    assert.match(bridgeJs, /function wireAuxButtonsNoDrag/);
+    assert.match(bridgeJs, /function bindAuxEscape/);
+    assert.match(bridgeJs, /id="aux-pet-close"[^>]*>✕<\/button>/);
+    assert.match(bridgeJs, /getCurrentWindow/);
+
+    // No personal pre-populated model in UI defaults
+    assert.doesNotMatch(indexHtml, /hautauck|hauhaucs/);
+    assert.match(indexHtml, /let currentSelectedModel = '';/);
+    assert.match(indexHtml, /id="composer-model-pill-name"[^>]*>Kein Modell gewählt</);
+}
+
+// --- Test 10: Desktop Plugins Schema & Styling, Safe Artifacts Actions & Clear Buttons, Clear Chat History ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+    const artJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
+
+    // Desktop Plugins styling & declarative default schema
+    assert.match(appCss, /\.topbar-btn\s*\{/);
+    assert.match(appCss, /\.cap-card\s*\{/);
+    assert.match(capJs, /const DEFAULT_PLUGIN_SCHEMA =/);
+    assert.match(capJs, /function filterPluginsGrid/);
+    assert.match(capJs, /function setPluginsCategoryFilter/);
+    assert.doesNotMatch(capJs, /Kein deklaratives.*config_schema/);
+
+    // Artifacts delete buttons, safe dataset bindings (no raw path inside inline onclick string), and Clear Chat History
+    assert.match(indexHtml, /id="btn-clear-all-artifacts"/);
+    assert.match(indexHtml, /function clearAllArtifacts/);
+    assert.match(indexHtml, /function selectArtifactById/);
+    assert.match(indexHtml, /function deleteArtifactById/);
+    assert.match(indexHtml, /id="btn-clear-chat-history"/);
+    assert.match(indexHtml, /function recoveryActionClearChatHistory/);
+    assert.doesNotMatch(indexHtml, /onclick="selectArtifactPreview\('/);
+    assert.doesNotMatch(artJs, /onclick="deleteArtifactItem\('/);
+    assert.match(artJs, /id="art-delete-btn"/);
+    assert.match(artJs, /id="art-link-del-btn"/);
+
+    // Parameterizable max_tokens synced with context length by default
+    assert.match(indexHtml, /id="param-input-max-tokens"/);
+    assert.match(indexHtml, /id="param-number-max-tokens"/);
+    assert.match(indexHtml, /id="param-sync-max-tokens"/);
+    assert.match(indexHtml, /function toggleMaxTokensContextSync/);
+    const settingsJs10 = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    assert.match(settingsJs10, /key:\s*'agent\.max_tokens_sync_context'/);
+    assert.match(settingsJs10, /key:\s*'agent\.max_tokens'/);
+
+    // Canonical Windows paths in UI (no legacy ~/.hermes/skills or C:\AI\Hermes\skills)
+    assert.doesNotMatch(indexHtml, /~\/\.hermes\/skills/);
+    assert.doesNotMatch(indexHtml, /~\/\.hermes\/mcp\.json/);
+    assert.doesNotMatch(indexHtml, /C:\\\\AI\\\\Hermes\\\\skills/);
+    assert.doesNotMatch(capJs, /~\/\.hermes\/skills/);
+}
+
+// --- Test 11: Inline ::preview{file="..."} & MEDIA: Directives + Hydration ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const artCode = fs.readFileSync(path.join(jsDir, 'artifacts-preview.js'), 'utf8');
+
+    assert.match(indexHtml, /preprocessMarkdownDirectives/);
+    assert.match(indexHtml, /decorateInlinePreviews/);
+    assert.match(indexHtml, /data-preview-target/);
+    assert.match(appCss, /\.hermes-inline-preview\b/);
+
+    const fetched = [];
+    const createdPreviewEl = {
+        getAttribute(name) {
+            return {
+                'data-preview-target': 'C:\\AI\\wetter-solingen.html',
+                'data-preview-title': 'Wetter Solingen',
+                'data-preview-height': '520',
+            }[name] || null;
+        },
+        dataset: {},
+        innerHTML: '',
+        isConnected: true,
+        querySelector() { return null; },
+    };
+    const sandbox = {
+        window: {},
+        document: {
+            getElementById: () => null,
+            createElement: () => createFakeElement('div'),
+            documentElement: { style: { setProperty: () => {} } },
+        },
+        API_BASE: '',
+        fetch: async (url) => {
+            fetched.push(url);
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, content: '<html><head></head><body><h1>Wetter Test</h1></body></html>' }),
+            };
+        },
+        DOMPurify: { sanitize: (s) => s },
+        escapeHtml: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+        setTimeout,
+        clearTimeout,
+    };
+    sandbox.window = sandbox;
+    vm.runInNewContext(artCode, sandbox);
+
+    const mdInput = [
+        'Hier ist das Dashboard:',
+        '::preview{file="C:\\AI\\wetter-solingen.html" title="Wetter Solingen" height="520"}',
+        '```markdown',
+        '::preview{file="ignored-inside-fence.html"}',
+        '```',
+        'MEDIA:C:\\AI\\screenshot.png',
+    ].join('\n');
+
+    const prepared = sandbox.window.HermesArtifacts.preprocessMarkdownDirectives(mdInput);
+    assert.match(prepared, /class="hermes-inline-preview"/);
+    assert.match(prepared, /data-preview-target="C:\\AI\\wetter-solingen\.html"/);
+    assert.match(prepared, /data-preview-title="Wetter Solingen"/);
+    assert.match(prepared, /data-preview-height="520"/);
+    assert.match(prepared, /::preview\{file="ignored-inside-fence\.html"\}/);
+    assert.match(prepared, /class="hermes-inline-media" data-media-target="C:\\AI\\screenshot\.png"/);
+
+    sandbox.window.HermesArtifacts.decorateInlinePreviews({
+        querySelectorAll(sel) {
+            return sel === '.hermes-inline-preview' ? [createdPreviewEl] : [];
+        },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetched.length, 1);
+    assert.match(fetched[0], /\/api\/files\/read\?path=/);
+    assert.match(createdPreviewEl.innerHTML, /Wetter Solingen/);
+    assert.match(createdPreviewEl.innerHTML, /<iframe class="hermes-inline-preview-frame"/);
+}
+
+// --- Test 12: Upgraded HermesQueue (park/resume/moveToTop/expand) + HermesSubagents Composer UI ---
+{
+    const calls = [];
+    const ctx = createSandbox({
+        fetchImpl: async (url, init) => {
+            calls.push({ url: String(url), method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+            if (String(url).includes('/api/delegations/del-1/tail')) {
+                return { ok: true, json: async () => ({ ok: true, id: 'del-1', status: 'running', available: true, text: '[assistant] Prüfe Dateien…' }) };
+            }
+            if (String(url).includes('/api/delegations/del-1/steer')) {
+                return { ok: true, json: async () => ({ ok: true, id: 'del-1', applied: true, status: 'queued' }) };
+            }
+            if (String(url).includes('/api/delegations/del-1/interrupt')) {
+                return { ok: true, json: async () => ({ ok: true, id: 'del-1', found: true, status: 'stopped' }) };
+            }
+            return { ok: true, json: async () => ({ ok: true, delegations: [] }) };
+        },
+    });
+    const queueBarEl = createFakeElement('hermes-queue-bar');
+    const subagentBarEl = createFakeElement('hermes-subagent-bar');
+    ctx.elements.set('hermes-queue-bar', queueBarEl);
+    ctx.elements.set('hermes-subagent-bar', subagentBarEl);
+    ctx.sandbox.__activeSessionId = 'sess-parent';
+
+    loadController(ctx, 'offline-mode.js');
+    loadController(ctx, 'queue-panel.js');
+    loadController(ctx, 'subagent-panel.js');
+    const { HermesConnectivity, HermesQueue, HermesSubagents } = ctx.sandbox;
+    HermesConnectivity.markGatewayOnline('test12');
+
+    // Queue park/resume, moveToTop & expand toggle
+    const longText = 'Zeile 1\n' + 'x'.repeat(160);
+    HermesQueue.enqueue('Erster', 'sess-parent');
+    HermesQueue.enqueue(longText, 'sess-parent', { attachments: [{ name: 'notes.md' }] });
+    assert.equal(HermesQueue.moveToTop(1), true);
+    assert.equal(HermesQueue.peekAll()[0].text, longText);
+    assert.match(queueBarEl.innerHTML, /data-q-action="toggle-expand"/);
+    assert.match(queueBarEl.innerHTML, /notes\.md/);
+    HermesQueue.park();
+    assert.equal(HermesQueue.isParked(), true);
+    assert.equal(HermesQueue.canDrainNow(), false);
+    assert.match(queueBarEl.innerHTML, /data-q-action="resume"/);
+    HermesQueue.resume();
+    assert.equal(HermesQueue.isParked(), false);
+    assert.equal(HermesQueue.canDrainNow(), true);
+    HermesQueue.clear();
+
+    // Subagent composer stack lifecycle, tail, steer, interrupt & delegate_task card
+    HermesSubagents.setActiveSession('sess-parent');
+    HermesSubagents.onEvent({
+        type: 'delegation_started',
+        session_id: 'sess-parent',
+        delegation_id: 'del-1',
+        child_session_id: 'subagent_del1',
+        goal_preview: 'Analysiere Crates',
+    });
+    assert.equal(subagentBarEl.style.display, 'flex');
+    assert.match(subagentBarEl.innerHTML, /SUBAGENTS \(1 aktiv\)/);
+    assert.match(subagentBarEl.innerHTML, /Analysiere Crates/);
+
+    HermesSubagents.select('del-1');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.match(subagentBarEl.innerHTML, /data-sub-action="steer"/);
+    assert.match(subagentBarEl.innerHTML, /data-sub-action="interrupt"/);
+    assert.match(subagentBarEl.innerHTML, /Prüfe Dateien…/);
+
+    assert.equal(await HermesSubagents.steer('del-1', 'Fokus auf hermes-gateway'), true);
+    assert.ok(calls.some((c) => c.url.endsWith('/api/delegations/del-1/steer') && c.body.text === 'Fokus auf hermes-gateway'));
+
+    assert.equal(await HermesSubagents.interrupt('del-1'), true);
+    assert.ok(calls.some((c) => c.url.endsWith('/api/delegations/del-1/interrupt')));
+    assert.equal(HermesSubagents.getItemsForSession('sess-parent')[0].status, 'stopped');
+
+    const cardHtml = HermesSubagents.buildDelegateToolCard({
+        name: 'delegate_task',
+        output: JSON.stringify({
+            status: 'completed',
+            delegation_id: 'del-1',
+            child_session_id: 'subagent_del1',
+            result_summary: 'Alles geprüft.',
+        }),
+    });
+    assert.match(cardHtml, /data-delegate-card/);
+    assert.match(cardHtml, /subagent_del1/);
+    assert.match(cardHtml, /Alles geprüft\./);
+
+    HermesSubagents.clearAllForTests();
+}
+
+// --- Test 13: Anti-Flicker, Plugins Scroll, Collapsible Tool Cards, Timestamps & Token Meta, Model Override ---
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'status-metrics.js');
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream, HermesStatusMetrics } = ctx.sandbox;
+
+    // 13a. normalizeSessionMessages preserves timestamp on user & assistant turns
+    const norm = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', row_id: 101, content: 'Hallo', timestamp: '2026-11-21T10:15:00Z' },
+        {
+            role: 'assistant',
+            row_id: 102,
+            content: '',
+            tool_calls: [{ id: 'c1', function: { name: 'fs_list', arguments: '{"path":"."}' } }],
+            timestamp: '2026-11-21T10:15:02Z',
+        },
+        { role: 'tool', tool_call_id: 'c1', tool_name: 'fs_list', content: 'ok', timestamp: '2026-11-21T10:15:03Z' },
+        { role: 'assistant', row_id: 103, content: 'Fertig!', timestamp: '2026-11-21T10:15:05Z' },
+    ]);
+    assert.equal(norm.length, 2);
+    assert.equal(norm[0].timestamp, '2026-11-21T10:15:00Z');
+    assert.equal(norm[1].timestamp, '2026-11-21T10:15:05Z');
+
+    // 13b. turn_complete populates timestamp + per-turn token stats (turnUsage)
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, model: 'qwen3.5-27b' };
+    HermesChatStream.applyStreamFrame(
+        'event: turn_complete\ndata: {"session_id":"s_tok","response":"Done","prompt_tokens":1420,"completion_tokens":315,"total_tokens":1735,"tps":41.2,"duration_secs":7.6,"model":"unsloth/qwen3.8-27b-gguf","timestamp":"2026-11-21T10:16:00Z"}',
+        ph,
+        's_tok',
+        {}
+    );
+    assert.equal(ph.timestamp, '2026-11-21T10:16:00Z');
+    assert.ok(ph.turnUsage);
+    assert.equal(ph.turnUsage.prompt_tokens, 1420);
+    assert.equal(ph.turnUsage.completion_tokens, 315);
+    assert.equal(ph.turnUsage.total_tokens, 1735);
+    assert.equal(ph.turnUsage.tps, 41.2);
+    assert.equal(ph.turnUsage.model, 'unsloth/qwen3.8-27b-gguf');
+
+    // 13c. mergePreservedTurnMeta survives DB reload even when DB messages lack per-turn token counts
+    const reloaded = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', row_id: 201, content: 'Frage', timestamp: '2026-11-21T10:15:50Z' },
+        { role: 'assistant', row_id: 202, content: 'Done', timestamp: '2026-11-21T10:16:00Z' },
+    ]);
+    const merged = HermesChatStream.mergePreservedTurnMeta(reloaded, [
+        { role: 'user', text: 'Frage', timestamp: '2026-11-21T10:15:50Z' },
+        ph,
+    ], { 'row:202': { turnUsage: ph.turnUsage, timestamp: ph.timestamp } }, 's_tok');
+    assert.equal(merged[1].turnUsage.total_tokens, 1735);
+    assert.equal(merged[1].turnUsage.model, 'unsloth/qwen3.8-27b-gguf');
+
+    // 13d. getSessionUsage getter exported
+    HermesStatusMetrics.setSessionUsage('s_tok', { input_tokens: 1420, output_tokens: 315, total_tokens: 1735 });
+    assert.equal(HermesStatusMetrics.getSessionUsage('s_tok').total_tokens, 1735);
+
+    // 13e. Static guards for CSS flicker/scroll fix, collapsible tool cards, meta footer, and chat model pass-through
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+
+    assert.doesNotMatch(appCss, /\.msg-bubble\s*\{[^}]*animation:\s*fadeIn/);
+    assert.match(appCss, /\.view-content\s*\{[^}]*min-height:\s*0/);
+    assert.match(appCss, /\.split-layout\s*\{[^}]*min-height:\s*0/);
+    assert.match(appCss, /\.split-body\s*\{[^}]*min-height:\s*0/);
+    assert.match(appCss, /details\.tool-card-details\s*>\s*summary\.tool-card-header/);
+    assert.match(appCss, /\.msg-meta-footer\s*\{/);
+
+    assert.match(capJs, /function getPluginsScrollHost/);
+    assert.match(capJs, /const prevScrollTop = scrollHost \? \(scrollHost\.scrollTop \|\| 0\) : 0/);
+    assert.match(capJs, /data-plugin-id=/);
+    assert.match(capJs, /card\.querySelector\('\.cap-plugin-toggle-text'\)/);
+    assert.match(capJs, /padding-bottom:2\.25rem/);
+
+    assert.match(indexHtml, /details class="tool-card tool-card-details"/);
+    assert.match(indexHtml, /function toggleAllToolCards/);
+    assert.match(indexHtml, /function buildMessageMetaFooterHtml/);
+    assert.match(indexHtml, /function getActiveChatModel/);
+    assert.match(indexHtml, /model:\s*activeModelForTurn\s*\|\|\s*undefined/);
+}
+
+// --- Test 14: Split-Task Rendering (todo_list card + live composer bar + delegate_task args_summary parsing) ---
+{
+    const ctx = createSandbox();
+    const todoBarEl = createFakeElement('hermes-todo-bar');
+    const subagentBarEl = createFakeElement('hermes-subagent-bar');
+    ctx.elements.set('hermes-todo-bar', todoBarEl);
+    ctx.elements.set('hermes-subagent-bar', subagentBarEl);
+    ctx.sandbox.__activeSessionId = 'sess-todos';
+    loadController(ctx, 'subagent-panel.js');
+    const { HermesSubagents } = ctx.sandbox;
+
+    const todoOutput = JSON.stringify({
+        todos: [
+            { id: '1', content: 'Analyse der Datenbank-Struktur', status: 'completed' },
+            { id: '2', content: 'API-Endpunkt implementieren', status: 'in_progress' },
+            { id: '2.1', content: 'Validierung ergänzen', status: 'pending', parent: '2' },
+        ],
+        revision: 2,
+        summary: { total: 3, completed: 1, in_progress: 1, pending: 1, cancelled: 0 },
+    });
+
+    const cardHtml = HermesSubagents.buildTodoToolCard({
+        name: 'todo_list',
+        output: todoOutput,
+    });
+    assert.match(cardHtml, /data-todo-card/);
+    assert.match(cardHtml, /1\/3 erledigt \(33%\)/);
+    assert.match(cardHtml, /Analyse der Datenbank-Struktur/);
+    assert.match(cardHtml, /API-Endpunkt implementieren/);
+    assert.match(cardHtml, /Validierung ergänzen/);
+    assert.match(cardHtml, /is-child/);
+    assert.match(cardHtml, /In Arbeit/);
+    assert.match(cardHtml, /Erledigt/);
+    assert.match(cardHtml, /Offen/);
+
+    // Live composer todo bar syncs from session messages
+    HermesSubagents.syncTodosFromMessages('sess-todos', [
+        {
+            role: 'assistant',
+            text: 'Arbeite am Plan…',
+            toolCalls: [{ name: 'todo_list', output: todoOutput }],
+        },
+    ]);
+    assert.equal(todoBarEl.style.display, 'flex');
+    assert.match(todoBarEl.innerHTML, /AUFGABEN \(1\/3 erledigt · 33%\)/);
+    assert.match(todoBarEl.innerHTML, /API-Endpunkt implementieren/);
+
+    // Pending delegate_task parses JSON args_summary for goal + context description
+    const pendingDelHtml = HermesSubagents.buildDelegateToolCard({
+        name: 'delegate_task',
+        args_summary: JSON.stringify({
+            goal: 'Frontend-Komponenten prüfen',
+            context: 'Untersuche alle CSS-Regeln und Toolcards',
+        }),
+        output: null,
+    });
+    assert.match(pendingDelHtml, /Frontend-Komponenten prüfen/);
+    assert.match(pendingDelHtml, /Untersuche alle CSS-Regeln und Toolcards/);
+
+    HermesSubagents.clearAllForTests();
+}
+
+// --- Test 15: Responsive Chat Layout, Stream Button Click Protection, Python Console Install & Capability Seed ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const subagentJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'subagent-panel.js'), 'utf8');
+    const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+    const seedPath = path.join(__dirname, '..', '..', '..', 'default-state', 'capability-seed.json');
+
+    // 15a. Responsive chat bubbles & composer scaling without 1480px hard cap
+    assert.match(appCss, /\.msg-bubble\.assistant\s+\.msg-body\s*\{[^}]*flex:\s*1/);
+    assert.doesNotMatch(appCss, /min\(100%,\s*1480px\)/);
+    assert.doesNotMatch(indexHtml, /Math\.min\(1480/);
+    assert.match(indexHtml, /const responsiveFloor = Math\.max\(minH,\s*Math\.min\(136,\s*Math\.round\(paneH \* 0\.095\)\)\)/);
+
+    // 15b. Buttons clickable during active stream (surgical in-place update + pointer guard + non-destructive subagent timer)
+    assert.match(indexHtml, /function computeStreamStructureSig/);
+    assert.match(indexHtml, /window\.__chatPointerActiveUntil/);
+    assert.match(indexHtml, /bubble\.dataset\.streamStructSig === nextStructSig/);
+    assert.match(subagentJs, /function updateLiveTimersOnly/);
+    assert.match(subagentJs, /data-sub-timer-id=/);
+
+    // 15c. Python install button & API endpoint in capabilities / terminal
+    assert.match(capJs, /async function installPythonForConsole/);
+    assert.match(capJs, /\/api\/system\/install-python/);
+    assert.match(indexHtml, /installPythonForConsole\(\)/);
+
+    // 15d. Capability seed baseline exists and only enables the user's local selection (not all 146 skills / 122 plugins)
+    assert.ok(fs.existsSync(seedPath), 'default-state/capability-seed.json must exist');
+    const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
+    assert.equal(seed.version, 'local-baseline-v1');
+    const skillKeys = Object.keys(seed.configs).filter((k) => k.startsWith('skill.') && k.endsWith('.enabled'));
+    const enabledSkillKeys = skillKeys.filter((k) => seed.configs[k] === 'true');
+    assert.ok(skillKeys.length >= 140, `expected >=140 skill entries, got ${skillKeys.length}`);
+    assert.equal(enabledSkillKeys.length, 43, 'must match the 43 enabled skills from local hermes.db');
+    const pluginKeys = Object.keys(seed.configs).filter((k) => k.startsWith('plugin.') && k.endsWith('.enabled'));
+    const disabledPluginKeys = pluginKeys.filter((k) => seed.configs[k] === 'false');
+    assert.ok(disabledPluginKeys.length >= 100, `expected >=100 disabled plugins in baseline, got ${disabledPluginKeys.length}`);
+}
+
+// --- Test 16: Chat Ordering (Interim vs Final, Dedicated Task/Subagent Section, Readable Previews & Merged Delegates) ---
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    loadController(ctx, 'subagent-panel.js');
+    const { HermesChatStream, HermesSubagents } = ctx.sandbox;
+
+    // 16a. normalizeSessionMessages separates interim step commentary from final answer while preserving text
+    const norm = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', row_id: 1, content: 'Prüfe Projekt' },
+        {
+            role: 'assistant',
+            row_id: 2,
+            content: 'Ich lese zuerst die Cargo-Konfiguration.',
+            tool_calls: [{ id: 'c1', function: { name: 'fs_read', arguments: '{"path":"Cargo.toml"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', tool_name: 'fs_read', content: '[workspace]' },
+        { role: 'assistant', row_id: 3, content: 'Alles geprüft: Der Workspace baut sauber.' },
+    ]);
+    assert.equal(norm.length, 2);
+    assert.deepEqual(Array.from(norm[1].interimParts), ['Ich lese zuerst die Cargo-Konfiguration.']);
+    assert.equal(norm[1].finalText, 'Alles geprüft: Der Workspace baut sauber.');
+    assert.equal(norm[1].text, 'Ich lese zuerst die Cargo-Konfiguration.\n\nAlles geprüft: Der Workspace baut sauber.');
+
+    // 16b. mergeDelegateToolCalls merges spawn + wait for the same delegation_id into one card with goal, context & result
+    const merged = HermesSubagents.mergeDelegateToolCalls([
+        {
+            name: 'delegate_task',
+            args_summary: JSON.stringify({ action: 'spawn', goal: 'Guardrails prüfen', context: 'Untersuche terminal_exec und fs_read' }),
+            output: JSON.stringify({ status: 'started', delegation_id: 'del-abc-123', child_session_id: 'subagent_delabc' }),
+        },
+        {
+            name: 'delegate_task',
+            args_summary: JSON.stringify({ action: 'wait', id: 'del-abc-123' }),
+            output: JSON.stringify({ delegation: { id: 'del-abc-123', status: 'completed', child_session_id: 'subagent_delabc', result_summary: 'Alle Guards aktiv.' } }),
+        },
+    ]);
+    assert.equal(merged.length, 1);
+    const delHtml = HermesSubagents.buildDelegateToolCard(merged[0]);
+    assert.match(delHtml, /Guardrails prüfen/);
+    assert.match(delHtml, /Untersuche terminal_exec und fs_read/);
+    assert.match(delHtml, /Alle Guards aktiv\./);
+    assert.match(delHtml, /Abgeschlossen/);
+
+    // 16c. buildTodoToolCard renders collapsible <details> with separate task description & version badge
+    const todoHtml = HermesSubagents.buildTodoToolCard(
+        {
+            name: 'todo_list',
+            output: JSON.stringify({
+                todos: [
+                    { id: '1', content: 'Audit durchführen', description: 'Prüfe guardrails.rs und lib.rs', status: 'completed' },
+                    { id: '2', content: 'UI optimieren', description: 'Tasks vom Tool-Noise trennen', status: 'in_progress' },
+                ],
+            }),
+        },
+        { updateCount: 3 }
+    );
+    assert.match(todoHtml, /<details class="todo-tool-card/);
+    assert.match(todoHtml, /v3/);
+    assert.match(todoHtml, /todo-item-desc[^>]*>Prüfe guardrails\.rs und lib\.rs/);
+    assert.match(todoHtml, /Tasks vom Tool-Noise trennen/);
+
+    // 16d. Static check: index.html renders taskSectionHtml & toolSectionHtml cleanly in logical order before contentHtml
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    assert.match(indexHtml, /function formatToolArgsPreview/);
+    const idxReasoning = indexHtml.indexOf('${reasoningHtml}');
+    const idxInterim = indexHtml.indexOf('${interimHtml}');
+    const idxTask = indexHtml.indexOf('${taskSectionHtml}');
+    const idxTool = indexHtml.indexOf('${toolSectionHtml}');
+    const idxContent = indexHtml.indexOf('${contentHtml}');
+    assert.ok(
+        idxReasoning > 0 && idxInterim > idxReasoning && idxTask > idxInterim && idxTool > idxTask && idxContent > idxTool,
+        'Visual order inside message bubble must be reasoning -> interim -> tasks -> tools -> content'
+    );
+    assert.match(appCss, /\.msg-tasks-section\s*\{/);
+    assert.match(appCss, /\.msg-interim-steps\s*\{/);
+    assert.match(appCss, /details\.todo-tool-card\s*>\s*summary\.todo-tool-header/);
+
+    HermesSubagents.clearAllForTests();
+}
+
+// --- Test 17: Paket 1 (Persisted Turn Meta Hydration, Export, Lazy Chat Window, Ctrl+F Search, Inline Approvals) ---
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    // 17a. normalizeSessionMessages hydrates DB prompt/completion/total tokens, tps & model into turnUsage
+    const normalized = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', row_id: 301, content: 'Analysiere Paket 1', timestamp: '2026-11-24T01:00:00Z' },
+        {
+            role: 'assistant',
+            row_id: 302,
+            content: 'Paket 1 Analyse abgeschlossen.',
+            timestamp: '2026-11-24T01:00:05Z',
+            model: 'qwen/qwen3-coder-30b',
+            prompt_tokens: 1200,
+            completion_tokens: 340,
+            total_tokens: 1540,
+            tps: 52.4,
+        },
+        { role: 'user', row_id: 303, content: 'Noch eine Frage', timestamp: '2026-11-24T01:00:50Z' },
+        {
+            role: 'assistant',
+            row_id: 304,
+            content: 'Nachricht ohne Token-Metadaten',
+            timestamp: '2026-11-24T01:01:00Z',
+        },
+    ]);
+    assert.equal(normalized.length, 4);
+    assert.equal(normalized[0].turnUsage, undefined);
+    assert.ok(normalized[1].turnUsage);
+    assert.equal(normalized[1].turnUsage.prompt_tokens, 1200);
+    assert.equal(normalized[1].turnUsage.completion_tokens, 340);
+    assert.equal(normalized[1].turnUsage.total_tokens, 1540);
+    assert.equal(normalized[1].turnUsage.tps, 52.4);
+    assert.equal(normalized[1].turnUsage.model, 'qwen/qwen3-coder-30b');
+    assert.equal(normalized[3].turnUsage, undefined);
+
+    // 17b. Static assertions for Paket 1 UI controls, shortcuts, lazy windowing & inline approvals
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.match(indexHtml, /const CHAT_RENDER_WINDOW_SIZE\s*=\s*40/);
+    assert.match(indexHtml, /function loadOlderChatMessages/);
+    assert.match(indexHtml, /function exportActiveSession/);
+    assert.match(indexHtml, /cmd:\s*'\/export'/);
+    assert.match(indexHtml, /id="btn-chat-export"/);
+    assert.match(indexHtml, /id="chat-search-scope"/);
+    assert.match(indexHtml, /function stepInChatSearch/);
+    assert.match(indexHtml, /function toggleChatSearchBar/);
+    assert.match(indexHtml, /id="hermes-inline-approval-bar"/);
+    assert.match(indexHtml, /function renderApprovalDiffHtml/);
+    assert.match(indexHtml, /activeSessionApprovals/);
+
+    assert.match(appCss, /\.chat-load-older-bar\s*\{/);
+    assert.match(appCss, /\.chat-search-hit-active\s+\.msg-body/);
+    assert.match(appCss, /\.h-inline-approval-bar\s*\{/);
+    assert.match(appCss, /\.inline-approval-card\s*\{/);
+    assert.match(appCss, /\.approval-diff-preview\s*\{/);
+    assert.match(appCss, /\.approval-diff-add\s*\{/);
+    assert.match(appCss, /\.approval-diff-del\s*\{/);
+}
+
+// --- Test 18: Paket 2 (Persistent Approvals, DPAPI Secrets, Security Audit/Logs & Terminal Backend Settings) ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+
+    assert.match(settingsJs, /key:\s*'terminal\.docker_container'/);
+    assert.match(settingsJs, /key:\s*'terminal\.ssh_host'/);
+    assert.match(settingsJs, /key:\s*'security\.encrypt_secrets'/);
+
+    assert.match(indexHtml, /id="approved-patterns-list"/);
+    assert.match(indexHtml, /id="dpapi-secrets-card"/);
+    assert.match(indexHtml, /id="security-audit-log-box"/);
+    assert.match(indexHtml, /async function loadApprovedPatterns/);
+    assert.match(indexHtml, /async function revokeApprovedPattern/);
+    assert.match(indexHtml, /async function migrateSecretsEncryption/);
+    assert.match(indexHtml, /async function loadSecurityAuditAndLogs/);
+    assert.match(indexHtml, /\/api\/approvals\/patterns/);
+    assert.match(indexHtml, /\/api\/security\/audit/);
+    assert.match(indexHtml, /\/api\/security\/secrets\/migrate/);
+
+    assert.match(appCss, /\.approved-pattern-row\s*\{/);
+    assert.match(appCss, /\.audit-log-viewer\s*\{/);
+}
+
+// --- Test 19: Paket 3 (@-Mentions, Fallback/Stagnation Notices, Compact Pill >= 75%) ---
+{
+    const notices = [];
+    const ctx = createSandbox();
+    const compactBtn = createFakeElement('sb-compact-btn', { style: { display: 'none' } });
+    ctx.elements.set('sb-compact-btn', compactBtn);
+    ctx.sandbox.showButterbarNotice = (msg) => notices.push(msg);
+
+    loadController(ctx, 'chat-stream.js');
+    loadController(ctx, 'status-metrics.js');
+    const { HermesChatStream, HermesStatusMetrics } = ctx.sandbox;
+
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, interimParts: [] };
+    HermesChatStream.applyStreamFrame(
+        'event: context_mentions_resolved\ndata: {"session_id":"s_p3","mentions":["@file:src/main.rs","@git:diff"]}',
+        ph,
+        's_p3',
+        {}
+    );
+    HermesChatStream.applyStreamFrame(
+        'event: model_fallback\ndata: {"session_id":"s_p3","active_provider":"ollama","active_model":"qwen3-coder"}',
+        ph,
+        's_p3',
+        {}
+    );
+    HermesChatStream.applyStreamFrame(
+        'event: stagnation_detected\ndata: {"session_id":"s_p3","repeats":3}',
+        ph,
+        's_p3',
+        {}
+    );
+
+    const interimTexts = (ph.interimParts || []).join('\n');
+    assert.match(interimTexts, /@file:src\/main\.rs/);
+    assert.match(interimTexts, /Modell-Fallback aktiv: ollama\/qwen3-coder/);
+    assert.match(interimTexts, /Stagnations-Schutz ausgelöst/);
+    assert.ok(notices.some((n) => /ollama\/qwen3-coder/.test(n)));
+    assert.ok(notices.some((n) => /Stagnations-Schutz/.test(n)));
+
+    // Compact pill toggles at >= 75% of context limit
+    HermesStatusMetrics.setSessionUsage('s_p3_low', { last_prompt_tokens: 4000, total_tokens: 4000 });
+    HermesStatusMetrics.refreshContextMeter(10000, [], 's_p3_low', ctx.document);
+    assert.equal(compactBtn.style.display, 'none');
+
+    HermesStatusMetrics.setSessionUsage('s_p3_high', { last_prompt_tokens: 8000, total_tokens: 8000 });
+    HermesStatusMetrics.refreshContextMeter(10000, [], 's_p3_high', ctx.document);
+    assert.equal(compactBtn.style.display, 'inline-flex');
+
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    assert.match(indexHtml, /const CONTEXT_MENTION_PRESETS\s*=/);
+    assert.match(indexHtml, /id="sb-compact-btn"/);
+    assert.match(indexHtml, /async function triggerQuickCompact/);
+    assert.match(appCss, /\.sb-compact-pill\s*\{/);
+}
+
+// --- Test 20: Paket 4 (Diagnostics Dashboard, Backup/Optimize, Command Palette & Shortcuts Help) ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.match(indexHtml, /id="about-diagnostics-card"/);
+    assert.match(indexHtml, /id="modal-shortcuts-help"/);
+    assert.match(indexHtml, /async function loadSystemDiagnostics/);
+    assert.match(indexHtml, /async function runMaintenanceBackup/);
+    assert.match(indexHtml, /async function runMaintenanceOptimize/);
+    assert.match(indexHtml, /async function resetProviderHealth/);
+    assert.match(indexHtml, /function toggleShortcutsHelpModal/);
+    assert.match(indexHtml, /\/api\/maintenance\/diagnostics/);
+    assert.match(indexHtml, /\/api\/maintenance\/backup/);
+    assert.match(indexHtml, /\/api\/maintenance\/optimize/);
+    assert.match(indexHtml, /\/api\/providers\/health\/reset/);
+
+    assert.match(appCss, /\.diag-grid\s*\{/);
+    assert.match(appCss, /\.diag-tile\s*\{/);
+    assert.match(appCss, /\.shortcuts-table\s*\{/);
+}
+
+// --- Test 21: LAN Inference Discovery Fixes (Direct Host Probe, LAN IDs, Header Fallback) ---
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    assert.match(indexHtml, /id="lan-direct-host-input"/);
+    assert.match(indexHtml, /function scanDirectInferenceHost/);
+    assert.match(indexHtml, /\?host=\$\{encodeURIComponent\(directHost\)\}/);
+    assert.match(indexHtml, /lan-\$\{isOllama \? 'ollama' : 'lmstudio'\}/);
+    assert.match(indexHtml, /if\s*\(servers\.length === 0\)[\s\S]*discover\?lan=true/);
+}
+
+// --- Test 22: Message Handling Fixes (Clean Edit/Copy Payload, Vision Fallback, Stop-Park, Token Meta) ---
+{
+    const notices = [];
+    const ctx = createSandbox();
+    ctx.sandbox.showButterbarNotice = (msg) => notices.push(msg);
+
+    loadController(ctx, 'chat-stream.js');
+    loadController(ctx, 'queue-panel.js');
+    const { HermesChatStream, HermesQueue } = ctx.sandbox;
+
+    // 22a. resolveMessageActionPayload pulls clean model text & normalized attachments (no ⋯ / pill chrome / 🕒)
+    const messages = [
+        {
+            role: 'user',
+            rowId: 168,
+            text: 'pid 47164\nBitte pruefen',
+            attachments: [
+                {
+                    name: 'hn.sln',
+                    mime_type: 'text/plain',
+                    text_content: 'Microsoft Visual Studio Solution File',
+                    local_path: 'C:\\Temp\\hn.sln',
+                    size: 4429,
+                },
+                {
+                    name: 'err.png',
+                    mime: 'image/png',
+                    data_url: 'data:image/png;base64,AAAA',
+                },
+            ],
+        },
+        {
+            role: 'assistant',
+            rowId: null,
+            text: 'Zwischenstand\n\nFinale Antwort',
+            finalText: 'Finale Antwort',
+            interimParts: ['Zwischenstand'],
+        },
+    ];
+
+    const uPayload = HermesChatStream.resolveMessageActionPayload(messages, {
+        rowId: 168,
+        msgIndex: 99,
+        fallbackText: '⋯ hn.sln pid 47164 🕒 15:04',
+    });
+    assert.equal(uPayload.found, true);
+    assert.equal(uPayload.index, 0);
+    assert.equal(uPayload.text, 'pid 47164\nBitte pruefen');
+    assert.equal(uPayload.attachments.length, 2);
+    assert.equal(uPayload.attachments[0].mime, 'text/plain');
+    assert.equal(uPayload.attachments[0].localPath, 'C:\\Temp\\hn.sln');
+    assert.equal(uPayload.attachments[0].textContent, 'Microsoft Visual Studio Solution File');
+    assert.equal(uPayload.attachments[1].dataUrl, 'data:image/png;base64,AAAA');
+
+    // Lazy-window msgIndex resolves unsaved assistant finalText directly
+    const aPayload = HermesChatStream.resolveMessageActionPayload(messages, {
+        rowId: null,
+        msgIndex: 1,
+        fallbackText: '',
+    });
+    assert.equal(aPayload.found, true);
+    assert.equal(aPayload.index, 1);
+    assert.equal(aPayload.text, 'Finale Antwort');
+
+    // 22b. vision_fallback + turn_complete metadata & aborted flag forwarding
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, interimParts: [] };
+    let stopOpts = null;
+    HermesChatStream.applyStreamFrame(
+        'event: vision_fallback\ndata: {"session_id":"s_m22","model":"qwen3.8-27b-gen_002","stripped_images":1}',
+        ph,
+        's_m22',
+        {}
+    );
+    assert.ok((ph.interimParts || []).some((p) => /qwen3\.8-27b-gen_002/.test(p) && /übersprungen/.test(p)));
+    assert.ok(notices.some((n) => /unterstützt keine Bild-Eingabe/.test(n)));
+
+    HermesChatStream.applyStreamFrame(
+        'event: turn_complete\ndata: {"session_id":"s_m22","response":"⏹ Generierung vom Nutzer gestoppt.","aborted":true,"prompt_tokens":959408,"completion_tokens":35691,"last_prompt_tokens":141620,"api_calls":20,"model":"qwen3.8-27b"}',
+        ph,
+        's_m22',
+        { setTurnRunning: (_r, opts) => { stopOpts = opts; } }
+    );
+    HermesChatStream.clearRenderTimer();
+    assert.equal(stopOpts && stopOpts.aborted, true);
+    assert.equal(ph.turnUsage.last_prompt_tokens, 141620);
+    assert.equal(ph.turnUsage.api_calls, 20);
+
+    // 22c. HermesQueue stays parked on Stop until user clicks resume()
+    const sent = [];
+    ctx.sandbox.sendQueuedMessageNow = (item) => sent.push(item.text);
+    HermesQueue.enqueue('Nicht automatisch senden nach Stop', 's_stop', {});
+    HermesQueue.park();
+    assert.equal(HermesQueue.isParked(), true);
+    assert.equal(HermesQueue.canDrainNow('s_stop'), false);
+    assert.equal(HermesQueue.drainIfReady('s_stop'), false);
+    HermesQueue.resume();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(sent, ['Nicht automatisch senden nach Stop']);
+
+    // 22d. index.html contains clean DOM/state extraction, queue-park on stop, and multi-step context pill
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    assert.match(indexHtml, /resolveMessageActionPayload/);
+    assert.match(indexHtml, /class="msg-user-text"/);
+    assert.match(indexHtml, /data-msg-idx="/);
+    assert.match(indexHtml, /window\.HermesQueue\.park\(\)/);
+    assert.match(indexHtml, /last_prompt_tokens/);
+}
+
+// --- Test 23: Interleaved Thinking <-> Tool-Calls Timeline (Live Stream & DB Reload) ---
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    // 23a. Live SSE stream builds chronological timeline across multiple think/tool cycles
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, interimParts: [], timeline: [] };
+    const sCtx = {};
+    HermesChatStream.applyStreamFrame('event: reasoning_delta\ndata: {"session_id":"s_tl","delta":"Schritt 1 "}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: reasoning_delta\ndata: {"session_id":"s_tl","delta":"Analyse"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: assistant_delta\ndata: {"session_id":"s_tl","delta":"Lese Datei"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: message_interim\ndata: {"session_id":"s_tl","text":"Lese Datei"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: tool_call\ndata: {"session_id":"s_tl","call_id":"c1","name":"fs_read","args_summary":"a.txt"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: tool_result\ndata: {"session_id":"s_tl","call_id":"c1","output_summary":"ok1"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: reasoning_delta\ndata: {"session_id":"s_tl","delta":"Schritt 2 Auswertung"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: tool_call\ndata: {"session_id":"s_tl","call_id":"c2","name":"grep","args_summary":"foo"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: tool_result\ndata: {"session_id":"s_tl","call_id":"c2","output_summary":"ok2"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: reasoning_delta\ndata: {"session_id":"s_tl","delta":"Abschluss"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame('event: assistant_delta\ndata: {"session_id":"s_tl","delta":"Fertig!"}', ph, 's_tl', sCtx);
+    HermesChatStream.applyStreamFrame(
+        'event: turn_complete\ndata: {"session_id":"s_tl","response":"Fertig!","reasoning":"Schritt 1 Analyse\\n\\nSchritt 2 Auswertung\\n\\nAbschluss"}',
+        ph,
+        's_tl',
+        sCtx
+    );
+    HermesChatStream.clearRenderTimer();
+
+    assert.deepEqual(Array.from(ph.timeline.map((s) => s.type)), ['reasoning', 'interim', 'tools', 'reasoning', 'tools', 'reasoning']);
+    assert.equal(ph.timeline[0].text, 'Schritt 1 Analyse');
+    assert.equal(ph.timeline[1].text, 'Lese Datei');
+    assert.equal(ph.timeline[2].toolCalls[0].output, 'ok1');
+    assert.equal(ph.timeline[3].text, 'Schritt 2 Auswertung');
+    assert.equal(ph.timeline[4].toolCalls[0].output, 'ok2');
+    assert.equal(ph.timeline[5].text, 'Abschluss');
+    assert.equal(ph.finalText, 'Fertig!');
+
+    // 23b. normalizeSessionMessages reconstructs chronological timeline from persisted DB rows
+    const norm = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', row_id: 1, content: 'Analysiere' },
+        {
+            role: 'assistant',
+            row_id: 2,
+            content: '',
+            reasoning: 'r1',
+            tool_calls: [{ id: 'tc1', function: { name: 'fs_read', arguments: '{"path":"a"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'tc1', tool_name: 'fs_read', content: 'out1' },
+        {
+            role: 'assistant',
+            row_id: 3,
+            content: '',
+            reasoning: 'r2',
+            tool_calls: [
+                { id: 'tc2', function: { name: 'grep', arguments: '{"q":"x"}' } },
+                { id: 'tc3', function: { name: 'grep', arguments: '{"q":"y"}' } },
+            ],
+        },
+        { role: 'tool', tool_call_id: 'tc2', tool_name: 'grep', content: 'out2' },
+        { role: 'tool', tool_call_id: 'tc3', tool_name: 'grep', content: 'out3' },
+        { role: 'assistant', row_id: 4, content: 'Endergebnis', reasoning: 'r3' },
+    ]);
+
+    assert.equal(norm.length, 2);
+    assert.deepEqual(Array.from(norm[1].timeline.map((s) => s.type)), ['reasoning', 'tools', 'reasoning', 'tools', 'reasoning']);
+    assert.equal(norm[1].timeline[1].toolCalls[0].output, 'out1');
+    assert.equal(norm[1].timeline[3].toolCalls.length, 2);
+    assert.equal(norm[1].timeline[3].toolCalls[1].output, 'out3');
+    assert.equal(norm[1].reasoning, 'r1\n\nr2\n\nr3');
+    assert.equal(norm[1].finalText, 'Endergebnis');
+
+    // 23c. index.html and app.css include interleaved timeline markup, attributes, and styles
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    assert.match(indexHtml, /class="msg-timeline"/);
+    assert.match(indexHtml, /data-r-idx="/);
+    assert.match(indexHtml, /data-tg-idx="/);
+    assert.match(indexHtml, /renderToolBatchHtml/);
+    assert.match(appCss, /\.msg-timeline\s*\{/);
+    assert.match(appCss, /\.reasoning-block\.is-streaming\s*\{/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 24: Inline Clarify bar, multi-select, multi-question & confirm payload
+// ---------------------------------------------------------------------------
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    assert.equal(HermesChatStream.resolveClarifyQid({ qid: 'q1', id: 'legacy' }, 0), 'q1');
+    assert.equal(HermesChatStream.resolveClarifyQid({ id: 'custom_id' }, 2), 'custom_id');
+    assert.equal(HermesChatStream.resolveClarifyQid({}, 3), 'q3');
+
+    // Single-select replaces & deselects on second click
+    let singleDraft = { selected: [], customText: 'Notiz' };
+    singleDraft = HermesChatStream.toggleClarifyDraftChoice(singleDraft, 'Alpha', false);
+    assert.deepEqual(Array.from(singleDraft.selected), ['Alpha']);
+    assert.equal(singleDraft.customText, 'Notiz');
+    singleDraft = HermesChatStream.toggleClarifyDraftChoice(singleDraft, 'Beta', false);
+    assert.deepEqual(Array.from(singleDraft.selected), ['Beta']);
+    singleDraft = HermesChatStream.toggleClarifyDraftChoice(singleDraft, 'Beta', false);
+    assert.deepEqual(Array.from(singleDraft.selected), []);
+
+    // Multi-select toggles multiple options independently
+    let multiDraft = { selected: [], customText: 'Sonstiges' };
+    multiDraft = HermesChatStream.toggleClarifyDraftChoice(multiDraft, 'A', true);
+    multiDraft = HermesChatStream.toggleClarifyDraftChoice(multiDraft, 'B', true);
+    multiDraft = HermesChatStream.toggleClarifyDraftChoice(multiDraft, 'C', true);
+    assert.deepEqual(Array.from(multiDraft.selected), ['A', 'B', 'C']);
+    multiDraft = HermesChatStream.toggleClarifyDraftChoice(multiDraft, 'B', true);
+    assert.deepEqual(Array.from(multiDraft.selected), ['A', 'C']);
+    assert.equal(multiDraft.customText, 'Sonstiges');
+
+    // Mixed 5-question Clarify payload (4 answered, 1 unanswered)
+    const questions = [
+        { qid: 'q0', question: 'Features?', choices: ['A', 'B', 'C'], multi_select: true },
+        { qid: 'q1', question: 'Ziel?', choices: ['Alpha', 'Beta'], multi_select: false },
+        { qid: 'q2', question: 'Modus?', choices: ['Beta', 'Gamma'], multi_select: false },
+        { qid: 'q3', question: 'Freitext?', choices: null, multi_select: false },
+        { qid: 'q4', question: 'Optional?', choices: ['X', 'Y'], multi_select: false },
+    ];
+    const payload = HermesChatStream.buildClarifyAnswersPayload(questions, {
+        q0: multiDraft,
+        q1: { selected: ['Alpha'], customText: '' },
+        q2: { selected: ['Beta'], customText: 'Details' },
+        q3: { selected: [], customText: '  Freitext  ' },
+        q4: { selected: [], customText: '   ' },
+    });
+    assert.equal(payload.totalCount, 5);
+    assert.equal(payload.answeredCount, 4);
+    assert.deepEqual(Array.from(payload.answers.q0), ['A', 'C', 'Sonstiges']);
+    assert.equal(payload.answers.q1, 'Alpha');
+    assert.equal(payload.answers.q2, 'Beta — Details');
+    assert.equal(payload.answers.q3, 'Freitext');
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.answers, 'q4'), false);
+
+    // UI + CSS markup checks
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    assert.match(indexHtml, /id="hermes-inline-clarify-bar"/);
+    assert.match(indexHtml, /data-slot="composer-clarify"/);
+    assert.match(indexHtml, /function submitClarifyAnswers\(/);
+    assert.match(indexHtml, /function toggleClarifyChoice\(/);
+    assert.match(indexHtml, /function skipClarify\(/);
+    assert.match(indexHtml, /✔ Bestätigen/);
+    assert.match(appCss, /\.h-inline-clarify-bar\s*\{/);
+    assert.match(appCss, /\.inline-clarify-card\s*\{/);
+    assert.match(appCss, /\.btn-choice\.is-selected\s*\{/);
+    assert.match(appCss, /\.btn-clarify-confirm\s*\{/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 25: MCP catalog filtering, python-repl bridge guard, model refresh & API test UX
+// ---------------------------------------------------------------------------
+{
+    const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    // MCP installed vs catalog filter + keepalive count + bridge_supported guard
+    assert.match(capJs, /!s\.is_catalog_entry/);
+    assert.match(capJs, /Tools bereit/);
+    assert.match(capJs, /p\.bridge_supported === true/);
+    assert.doesNotMatch(capJs, /p\.status === 'python-bridge'/);
+
+    // Model refresh controls, live provider endpoint & extended cloud catalog
+    assert.match(indexHtml, /id="btn-refresh-models-picker"/);
+    assert.match(indexHtml, /id="btn-refresh-models-settings"/);
+    assert.match(indexHtml, /async function refreshAllModels\(/);
+    assert.match(indexHtml, /\/api\/providers\/models\/live/);
+    assert.match(indexHtml, /m\.isLiveProvider/);
+    assert.match(indexHtml, /OPENROUTER_API_KEY:/);
+    assert.match(indexHtml, /TOGETHER_API_KEY:/);
+    assert.match(indexHtml, /window\.__savedCustomEndpoints/);
+    assert.match(indexHtml, /function testProviderApiKey\(/);
+    assert.match(indexHtml, /function togglePasswordVisibility\(/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 26: Bottom horizontal nav rail (4 items) & unified Command Center sidebar
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    // Bottom horizontal #nav-rail directly above #statusbar with exactly 4 buttons
+    assert.match(indexHtml, /<div id="nav-rail"[^>]*>[\s\S]*?<\/div>\s*<!-- Statusbar Footer|<div id="nav-rail"[^>]*>[\s\S]*?<\/div>\s*<footer class="statusbar" id="statusbar">/);
+    const navRailMatch = indexHtml.match(/<div id="nav-rail"[^>]*>([\s\S]*?)<\/div>\s*(?:<!-- Statusbar Footer|<footer class="statusbar")/);
+    assert.ok(navRailMatch, '#nav-rail block directly before #statusbar not found');
+    const navRailHtml = navRailMatch[1];
+    assert.match(navRailHtml, /id="rail-chat"/);
+    assert.match(navRailHtml, /id="rail-command-center"/);
+    assert.match(navRailHtml, /id="rail-settings"/);
+    assert.match(navRailHtml, /id="rail-about"/);
+    assert.doesNotMatch(navRailHtml, /id="rail-(capabilities|messaging|artifacts|cron|agents)"/);
+    assert.equal((navRailHtml.match(/class="rail-btn/g) || []).length, 4);
+
+    // Command Center sidebar: Sessions & System removed, 5 module tabs + divider added
+    const ccSidebarMatch = indexHtml.match(/<div class="cc-sidebar">([\s\S]*?)<\/div>\s*<div class="cc-content" id="cc-content-pane">/);
+    assert.ok(ccSidebarMatch, '.cc-sidebar block not found');
+    const ccSidebarHtml = ccSidebarMatch[1];
+    assert.doesNotMatch(ccSidebarHtml, /📁 Sessions/);
+    assert.doesNotMatch(ccSidebarHtml, /⚙️ System/);
+    assert.match(ccSidebarHtml, /class="cc-nav-divider"/);
+    ['usage', 'lm-monitor', 'maintenance', 'capabilities', 'messaging', 'artifacts', 'cron', 'agents'].forEach(id => {
+        assert.match(ccSidebarHtml, new RegExp(`id="cc-nav-${id}"`));
+    });
+
+    // 5 modules sit inside Command Center as .cc-subview
+    ['capabilities', 'messaging', 'artifacts', 'cron', 'agents'].forEach(id => {
+        assert.match(indexHtml, new RegExp(`class="cc-subview"\\s+id="view-${id}"`));
+    });
+    assert.match(indexHtml, /const CC_MODULE_TABS = \['capabilities', 'messaging', 'artifacts', 'cron', 'agents'\]/);
+    assert.match(indexHtml, /CC_MODULE_TABS\.includes\(viewId\)/);
+
+    // CSS rules for horizontal bottom nav & horizontal .cc-subview .split-nav
+    assert.match(appCss, /#nav-rail\s*\{[^}]*height:\s*34px;[^}]*flex-direction:\s*row;/s);
+    assert.match(appCss, /\.cc-subview\.active\s*\{[^}]*display:\s*flex;/s);
+    assert.match(appCss, /\.cc-subview \.split-nav\s*\{[^}]*flex-direction:\s*row;/s);
+
+    // Quick-links removed from #pane-sessions
+    assert.doesNotMatch(indexHtml, /class="sidebar-quick-links"/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 27: Whisper local model selector & Piper TTS provider option in settings
+// ---------------------------------------------------------------------------
+{
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    assert.match(settingsJs, /key:\s*'stt\.local\.model'/);
+    assert.match(settingsJs, /\['tiny',\s*'base',\s*'small',\s*'medium',\s*'large-v3'\]/);
+    assert.match(settingsJs, /\['edge',\s*'piper',\s*'windows',\s*'openai',\s*'elevenlabs'\]/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 28: Unified Profile, Persona & Behavior Settings view + Capabilities Memory 4-tab sync
+// ---------------------------------------------------------------------------
+{
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.match(settingsJs, /id:\s*'behavior'/);
+    assert.match(settingsJs, /title:\s*'Profile, Persona & Verhalten'/);
+    assert.match(settingsJs, /keywords:\s*'[^']*soul\.md[^']*agents\.md[^']*user\.md[^']*memory\.md/);
+    assert.match(settingsJs, /key:\s*'display\.personality'/);
+
+    assert.match(indexHtml, /id="profile-dd-manage-settings"/);
+    assert.match(indexHtml, /function openProfilePersonaSettings/);
+    assert.match(indexHtml, /id="settings-profile-manager-card"/);
+    assert.match(indexHtml, /id="settings-profile-manager-list"/);
+    assert.match(indexHtml, /id="settings-persona-files-card"/);
+    assert.match(indexHtml, /id="btn-set-doc-soul"/);
+    assert.match(indexHtml, /id="btn-set-doc-agents"/);
+    assert.match(indexHtml, /id="btn-set-doc-user"/);
+    assert.match(indexHtml, /id="btn-set-doc-memory"/);
+    assert.match(indexHtml, /id="settings-persona-textarea"/);
+    assert.match(indexHtml, /id="btn-mem-agents"/);
+    assert.match(indexHtml, /id="btn-mem-user"/);
+    assert.match(indexHtml, /renderSettingsProfileManager\(/);
+
+    const loadProfMatch = indexHtml.match(/async function loadProfiles\([\s\S]*?\n\}/);
+    assert.ok(loadProfMatch, 'loadProfiles definition must exist');
+    assert.match(loadProfMatch[0], /settings-profile-manager-list/);
+    assert.match(loadProfMatch[0], /renderSettingsProfileManager\(/);
+
+    const saveAllMatch = indexHtml.match(/async function saveAllSettingsInCurrentView\(\)\s*\{[\s\S]*?\n        \}/);
+    assert.ok(saveAllMatch, 'saveAllSettingsInCurrentView definition must exist');
+    assert.match(saveAllMatch[0], /window\.__settingsPersonaDirty/);
+    assert.match(saveAllMatch[0], /saveSettingsPersonaFile\(\{\s*quiet:\s*true\s*\}\)/);
+
+    assert.match(appCss, /\.settings-profile-grid\s*\{/);
+    assert.match(appCss, /\.profile-doc-badge\s*\{/);
+    assert.match(appCss, /\.persona-doc-editor\s*\{/);
+}
+
+// ---------------------------------------------------------------------------
+// Test 29: Background memory extractor, editable persona presets, skill_loaded & subagent matrix
+// ---------------------------------------------------------------------------
+{
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.match(settingsJs, /key:\s*'memory\.auto_extract'/);
+    assert.match(settingsJs, /key:\s*'memory\.extract_model'/);
+
+    assert.match(indexHtml, /id="settings-persona-presets-card"/);
+    assert.match(indexHtml, /id="persona-preset-prompt-input"/);
+    assert.match(indexHtml, /class="skill-loaded-badge"/);
+    assert.match(indexHtml, /cmd:\s*'\/skill'/);
+    assert.match(indexHtml, /data\.type === 'memory_extracted'/);
+    assert.match(indexHtml, /function renderSubagentMatrix/);
+    assert.match(indexHtml, /id="settings-subagent-matrix-mount"/);
+    assert.match(indexHtml, /id="agents-subagent-matrix-mount"/);
+
+    assert.match(appCss, /\.skill-loaded-badge\s*\{/);
+    assert.match(appCss, /\.subagent-matrix-row\s*\{/);
+
+    // Live chat-stream.js test: skill_loaded SSE frame (deduplicated) + normalizeSessionMessages
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, interimParts: [] };
+    HermesChatStream.applyStreamFrame(
+        'event: skill_loaded\ndata: {"session_id":"s_sk","name":"skill-creator","path":"C:/skills/skill-creator/SKILL.md","source":"skill_view"}',
+        ph,
+        's_sk',
+        { onUpdate: () => {} }
+    );
+    HermesChatStream.applyStreamFrame(
+        'event: skill_loaded\ndata: {"session_id":"s_sk","name":"skill-creator","path":"C:/skills/skill-creator/SKILL.md","source":"fs_read"}',
+        ph,
+        's_sk',
+        { onUpdate: () => {} }
+    );
+    assert.ok(Array.isArray(ph.loadedSkills), 'loadedSkills must be initialized');
+    assert.strictEqual(ph.loadedSkills.length, 1, 'duplicate skill_loaded must be deduplicated');
+    assert.strictEqual(ph.loadedSkills[0].name, 'skill-creator');
+
+    const normalized = HermesChatStream.normalizeSessionMessages([
+        { role: 'user', content: 'Hilf mir mit Skills' },
+        {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+                { id: 'c1', function: { name: 'skill_view', arguments: '{"name":"rust-async"}' } },
+                { id: 'c2', function: { name: 'fs_read', arguments: '{"path":"C:\\\\skills\\\\hermes-rust-port\\\\SKILL.md"}' } },
+            ],
+        },
+        { role: 'tool', tool_call_id: 'c1', name: 'skill_view', content: '# Rust Async' },
+        { role: 'tool', tool_call_id: 'c2', name: 'fs_read', content: '# Port' },
+        { role: 'assistant', content: 'Fertig.' },
+    ]);
+    assert.strictEqual(normalized.length, 2);
+    assert.deepStrictEqual(
+        Array.from(normalized[1].loadedSkills.map((s) => s.name)),
+        ['rust-async', 'hermes-rust-port']
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 30: Inline <script> + ui/js/*.js syntax check, critical DOM IDs & portable paths
+// ---------------------------------------------------------------------------
+{
+    const uiDir = path.join(__dirname, '..', 'ui');
+    const indexHtml = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+
+    let scriptIdx = 0;
+    const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    let m;
+    while ((m = scriptRegex.exec(indexHtml)) !== null) {
+        const attrs = m[1] || '';
+        const body = m[2] || '';
+        if (/\bsrc\s*=/.test(attrs) || !body.trim()) continue;
+        scriptIdx += 1;
+        new vm.Script(body, { filename: `index.html#inline-script-${scriptIdx}` });
+    }
+    assert.ok(scriptIdx >= 1, 'at least one inline <script> must be syntax-checked');
+
+    const jsDir = path.join(uiDir, 'js');
+    const jsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+    assert.ok(jsFiles.length >= 6, 'expected modular js controllers in ui/js/');
+    for (const f of jsFiles) {
+        const code = fs.readFileSync(path.join(jsDir, f), 'utf8');
+        new vm.Script(code, { filename: f });
+        assert.doesNotMatch(code, /C:\\\\AI\\\\|C:\/AI\/|C:\\\\Users\\\\unloa/i, `hardcoded dev path in ${f}`);
+    }
+    assert.doesNotMatch(indexHtml, /C:\\\\AI\\\\|C:\/AI\/|C:\\\\Users\\\\unloa/i, 'hardcoded dev path in index.html');
+
+    for (const domId of [
+        'nav-rail',
+        'statusbar',
+        'chat-input',
+        'chat-messages',
+        'view-chat',
+        'view-command-center',
+        'view-settings',
+        'view-about',
+        'view-capabilities',
+        'view-messaging',
+        'view-artifacts',
+        'view-cron',
+        'view-agents',
+        'hermes-subagent-bar',
+        'profile-dropdown',
+        'settings-profile-manager-card',
+        'settings-persona-files-card',
+        'settings-persona-presets-card',
+        'settings-subagent-matrix-mount',
+        'agents-subagent-matrix-mount',
+    ]) {
+        assert.ok(indexHtml.includes(`id="${domId}"`), `missing critical DOM id="${domId}"`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 31: Full HermesChatStream SSE event matrix (reasoning, deltas, tool_call, skill_loaded, abort)
+// ---------------------------------------------------------------------------
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    const ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, interimParts: [] };
+    const frames = [
+        'event: turn_started\ndata: {"session_id":"s_mat"}',
+        'event: reasoning_delta\ndata: {"session_id":"s_mat","delta":"Schritt 1 "}',
+        'event: reasoning_delta\ndata: {"session_id":"s_mat","delta":"Schritt 2"}',
+        'event: tool.generating\ndata: {"session_id":"s_mat","call_id":"tc_1","name":"fs_read"}',
+        'event: tool_call\ndata: {"session_id":"s_mat","call_id":"tc_1","name":"fs_read","args_summary":"README.md"}',
+        'event: tool_result\ndata: {"session_id":"s_mat","call_id":"tc_1","name":"fs_read","output_summary":"OK"}',
+        'event: skill_loaded\ndata: {"session_id":"s_mat","name":"rust-async","path":"skills/rust-async/SKILL.md","source":"skill_view"}',
+        'event: assistant_delta\ndata: {"session_id":"s_mat","delta":"Ergebnis: "}',
+        'event: assistant_delta\ndata: {"session_id":"s_mat","delta":"fertig."}',
+        'event: turn_complete\ndata: {"session_id":"s_mat","response":"Ergebnis: fertig.","reasoning":"Schritt 1 Schritt 2","aborted":false,"tps":42.5,"duration_secs":1.2}',
+    ];
+    for (const f of frames) {
+        HermesChatStream.applyStreamFrame(f, ph, 's_mat', { onUpdate: () => {} });
+    }
+    assert.strictEqual(ph.reasoning, 'Schritt 1 Schritt 2');
+    assert.strictEqual(ph.text, 'Ergebnis: fertig.');
+    assert.strictEqual(ph.toolCalls.length, 1);
+    assert.strictEqual(ph.toolCalls[0].name, 'fs_read');
+    assert.strictEqual(ph.toolCalls[0].args_summary, 'README.md');
+    assert.strictEqual(ph.toolCalls[0].output, 'OK');
+    assert.strictEqual(ph.loadedSkills.length, 1);
+    assert.strictEqual(ph.loadedSkills[0].name, 'rust-async');
+    assert.strictEqual(ph.streaming, false);
+
+    const abortedPh = { role: 'assistant', text: 'Teil', streaming: true, toolCalls: [], reasoning: null, interimParts: [] };
+    HermesChatStream.applyStreamFrame(
+        'event: turn_complete\ndata: {"session_id":"s_mat","response":"Teil","aborted":true}',
+        abortedPh,
+        's_mat',
+        { onUpdate: () => {} }
+    );
+    assert.strictEqual(abortedPh.streaming, false);
+    assert.ok(abortedPh.text.includes('Teil'));
+}
+
+// ---------------------------------------------------------------------------
+// Test 32: Live SETTINGS_SECTIONS catalog integrity + HermesQueue & HermesSubagents lifecycle
+// ---------------------------------------------------------------------------
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'settings-panel.js');
+    loadController(ctx, 'queue-panel.js');
+    loadController(ctx, 'subagent-panel.js');
+    const { createSettingsSections, HermesQueue, HermesSubagents } = ctx.sandbox;
+
+    const sections = createSettingsSections(12);
+    assert.ok(Array.isArray(sections) && sections.length >= 6);
+    const secIds = new Set();
+    const settingKeys = new Set();
+    for (const sec of sections) {
+        assert.ok(sec.id && !secIds.has(sec.id), `duplicate/empty section id: ${sec.id}`);
+        secIds.add(sec.id);
+        for (const sub of sec.subpages || []) {
+            for (const field of sub.fields || []) {
+                if (field.key) {
+                    assert.ok(!settingKeys.has(field.key), `duplicate setting key: ${field.key}`);
+                    settingKeys.add(field.key);
+                }
+            }
+        }
+    }
+    for (const reqKey of [
+        'memory.auto_extract',
+        'memory.extract_model',
+        'display.personality',
+        'stt.local.model',
+        'tts.provider',
+        'delegation.max_iterations',
+        'permissions.loop_recovery_attempts',
+    ]) {
+        assert.ok(settingKeys.has(reqKey), `missing setting key in createSettingsSections: ${reqKey}`);
+    }
+
+    HermesQueue.clear();
+    HermesQueue.enqueue('Erste Aufgabe', 'sess-q');
+    HermesQueue.enqueue('Zweite Aufgabe', 'sess-q');
+    assert.strictEqual(HermesQueue.size(), 2);
+    HermesQueue.moveToTop(1);
+    assert.strictEqual(HermesQueue.peekAll()[0].text, 'Zweite Aufgabe');
+    HermesQueue.park();
+    assert.strictEqual(HermesQueue.isParked(), true);
+    HermesQueue.resume();
+    assert.strictEqual(HermesQueue.isParked(), false);
+    HermesQueue.clear();
+
+    assert.ok(HermesSubagents && typeof HermesSubagents === 'object');
+}
+
+// ---------------------------------------------------------------------------
+// Test 33: Slash/mention suggestion arrow-key scrolling & selection highlight
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.match(appCss, /\.slash-item\s*\{[^}]*flex-shrink:\s*0;/);
+    assert.match(indexHtml, /function scrollActiveSlashSuggestionIntoView\(wrap\)/);
+    assert.match(indexHtml, /function updateSlashSelectionHighlight\(\)/);
+    assert.match(indexHtml, /sel\.scrollIntoView\(\{\s*block:\s*'nearest'\s*\}\)/);
+    assert.match(indexHtml, /e\.key === 'PageDown'/);
+    assert.match(indexHtml, /e\.key === 'PageUp'/);
+    assert.match(indexHtml, /e\.key === 'Home'/);
+    assert.match(indexHtml, /e\.key === 'End'/);
+
+    // Extract slash suggestion functions and verify in-place highlight + scrollTop tracking without innerHTML wipe
+    const startIdx = indexHtml.indexOf('function scrollActiveSlashSuggestionIntoView(wrap)');
+    const endIdx = indexHtml.indexOf('async function sendChatMessage(', startIdx);
+    assert.ok(startIdx !== -1 && endIdx !== -1, 'slash suggestion block must exist in index.html');
+    const slashSnippet = indexHtml.slice(startIdx, endIdx);
+
+    const sandbox = {
+        activeSlashSuggestions: Array.from({ length: 12 }, (_, i) => ({
+            cmd: `/cmd${i}`,
+            label: `Befehl ${i}`,
+            icon: '⚡',
+        })),
+        slashSuggestionsIndex: 0,
+        activeMentionRange: null,
+        escapeHtml: (s) => s,
+        resizeComposerInput: () => {},
+        handleChatInput: () => {},
+        sendChatMessage: () => {},
+        selectSlashCommand: () => {},
+    };
+    let scrollIntoViewCalls = 0;
+    let innerHtmlSets = 0;
+    const fakeItems = sandbox.activeSlashSuggestions.map((_, i) => ({
+        offsetTop: i * 32,
+        offsetHeight: 32,
+        classList: {
+            _set: new Set(i === 0 ? ['slash-item', 'selected'] : ['slash-item']),
+            toggle(cls, on) {
+                if (on) this._set.add(cls);
+                else this._set.delete(cls);
+            },
+            contains(cls) {
+                return this._set.has(cls);
+            },
+        },
+        scrollIntoView(opts) {
+            assert.strictEqual(opts && opts.block, 'nearest');
+            scrollIntoViewCalls += 1;
+        },
+    }));
+    const wrapEl = {
+        style: { display: 'flex' },
+        scrollTop: 0,
+        clientHeight: 160, // fits 5 items (5 * 32px)
+        set innerHTML(_v) { innerHtmlSets += 1; },
+        querySelectorAll(sel) {
+            assert.strictEqual(sel, '.slash-item');
+            return fakeItems;
+        },
+        querySelector(sel) {
+            assert.strictEqual(sel, '.slash-item.selected');
+            return fakeItems.find((it) => it.classList.contains('selected')) || null;
+        },
+    };
+    sandbox.document = {
+        getElementById(id) {
+            return id === 'chat-slash-suggestions' ? wrapEl : null;
+        },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(slashSnippet, sandbox);
+
+    // Pressing ArrowDown 6 times moves selection into item 6 (offsetTop=192..224) and scrolls wrapEl down
+    for (let step = 0; step < 6; step++) {
+        sandbox.handleChatKeydown({ key: 'ArrowDown', preventDefault() {} });
+    }
+    assert.strictEqual(sandbox.slashSuggestionsIndex, 6);
+    assert.strictEqual(innerHtmlSets, 0, 'ArrowDown must update selection in-place without wiping innerHTML');
+    assert.strictEqual(scrollIntoViewCalls, 6);
+    assert.strictEqual(wrapEl.scrollTop, 64, 'scrollTop must advance to keep item 6 visible (224 - 160 = 64)');
+
+    // Pressing Home jumps back to index 0 and scrolls top to 0
+    sandbox.handleChatKeydown({ key: 'Home', preventDefault() {} });
+    assert.strictEqual(sandbox.slashSuggestionsIndex, 0);
+    assert.strictEqual(wrapEl.scrollTop, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 34: Single-Source-of-Truth SemVer consistency (Cargo.toml == tauri.conf.json, dynamic UI)
+// ---------------------------------------------------------------------------
+{
+    const repoRoot = path.join(__dirname, '..', '..', '..');
+    const cargoToml = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
+    const tauriConf = JSON.parse(fs.readFileSync(path.join(repoRoot, 'crates', 'hermes-desktop', 'tauri.conf.json'), 'utf8'));
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    const wsMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"/m);
+    assert.ok(wsMatch, 'Cargo.toml must define [workspace.package] version');
+    assert.strictEqual(tauriConf.version, wsMatch[1], 'tauri.conf.json version must match Cargo.toml');
+
+    assert.ok(indexHtml.includes('id="sb-version"'), 'statusbar version element id="sb-version" must exist');
+    assert.ok(indexHtml.includes('id="settings-release-build"'), 'settings release build element id must exist');
+    assert.ok(indexHtml.includes('window.__hermesVersionInfo'), 'UI must cache /api/version payload');
+    assert.doesNotMatch(indexHtml, /0\.1\.0-rust/, 'UI must not hardcode 0.1.0-rust');
+
+    const purifyJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'vendor', 'purify.min.js'), 'utf8');
+    assert.ok(!purifyJs.includes('3.1.6'), 'DOMPurify must not be vulnerable 3.1.6');
+    assert.ok(purifyJs.includes('3.5.0'), 'DOMPurify must be upgraded to 3.5.0');
+}
+
+// ---------------------------------------------------------------------------
+// 35. Theme-Engine: 8 Helle Themes, kein Rekursions-Flackern, CSS-Kaskade
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    assert.ok(
+        appCss.includes('html[data-theme-mode="light"] {') && !appCss.includes('html[data-theme-mode="light"], body.theme-light {'),
+        'app.css must scope light-mode CSS variable defaults to html[data-theme-mode="light"] so custom light themes are not shadowed'
+    );
+    assert.ok(
+        !indexHtml.includes("onclick=\"applyTheme('${k}'); renderSettingsContent"),
+        'theme cards must update active state in place without tearing down settings DOM'
+    );
+
+    const startIdx = indexHtml.indexOf('const THEMES = {');
+    const endIdx = indexHtml.indexOf('const SETTINGS_SECTIONS', startIdx);
+    assert.ok(startIdx !== -1 && endIdx > startIdx, 'must locate THEMES engine block in index.html');
+    const themeEngineSrc = indexHtml.slice(startIdx, endIdx).replace('const THEMES =', 'var THEMES =');
+
+    const sideStart = indexHtml.indexOf('function applySettingSideEffect(key, val)');
+    const sideEnd = indexHtml.indexOf('// 3. Desktop Pet Begleiter', sideStart);
+    assert.ok(sideStart !== -1 && sideEnd > sideStart, 'must locate applySettingSideEffect theme branches');
+    const sideEffectSnippet = indexHtml.slice(sideStart, sideEnd) + '\n}\n';
+
+    const rootAttrs = {};
+    const rootStyle = {};
+    const bodyClasses = new Set();
+    let fetchCalls = 0;
+    const ctx = vm.createContext({
+        API_BASE: 'http://127.0.0.1:8080',
+        window: {
+            matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+        },
+        document: {
+            documentElement: {
+                setAttribute: (k, v) => { rootAttrs[k] = v; },
+                style: { setProperty: (k, v) => { rootStyle[k] = v; } },
+            },
+            body: {
+                classList: {
+                    toggle: (cls, force) => { if (force) bodyClasses.add(cls); else bodyClasses.delete(cls); },
+                    add: (cls) => bodyClasses.add(cls),
+                    remove: (cls) => bodyClasses.delete(cls),
+                    contains: (cls) => bodyClasses.has(cls),
+                },
+            },
+            getElementById: () => null,
+            querySelectorAll: () => [],
+        },
+        fetch: async () => { fetchCalls++; return { ok: true, json: async () => ({}) }; },
+        syncFieldDef: () => {},
+        showButterbarNotice: () => {},
+        saveConfigField: async (key, val, opts) => {
+            fetchCalls++;
+            if (!(opts && opts.skipSideEffect)) {
+                ctx.applySettingSideEffect(key, val);
+            }
+        },
+    });
+    vm.runInContext(`${themeEngineSrc}\n${sideEffectSnippet}`, ctx);
+
+    const lightKeys = Object.keys(ctx.THEMES).filter(k => ctx.THEMES[k].mode === 'light');
+    const darkKeys = Object.keys(ctx.THEMES).filter(k => ctx.THEMES[k].mode === 'dark');
+    assert.ok(lightKeys.length >= 8, `expected at least 8 light themes, got ${lightKeys.length}`);
+    assert.strictEqual(darkKeys.length, 14, `expected 14 dark themes, got ${darkKeys.length}`);
+    for (const expectedLight of ['light', 'paper', 'github-light', 'solarized-light', 'catppuccin-latte', 'nord-light', 'everforest-light', 'rose-pine-dawn']) {
+        assert.ok(lightKeys.includes(expectedLight), `missing expected light theme: ${expectedLight}`);
+    }
+
+    // Simulate 12 rapid theme switches (light <-> dark) and ensure zero recursion explosion
+    const sequence = ['paper', 'rusty', 'github-light', 'dracula', 'solarized-light', 'nord', 'catppuccin-latte', 'midnight', 'nord-light', 'everforest', 'everforest-light', 'rose-pine-dawn'];
+    for (const preset of sequence) {
+        ctx.applyTheme(preset);
+    }
+    await new Promise(r => setTimeout(r, 10));
+    assert.strictEqual(fetchCalls, sequence.length * 2, `expected exact bounded config writes (${sequence.length * 2}), got ${fetchCalls}`);
+    assert.strictEqual(rootAttrs['data-theme-mode'], 'light');
+    assert.ok(bodyClasses.has('theme-light'), 'body.theme-light must be set for light preset');
+    assert.strictEqual(rootStyle['--bg-main'], ctx.THEMES['rose-pine-dawn'].vars['--bg-main']);
+
+    // Mode toggle remembers both lastDarkPreset (everforest) and lastLightPreset (rose-pine-dawn)
+    ctx.applyThemeMode('Dark');
+    assert.strictEqual(rootAttrs['data-theme-mode'], 'dark');
+    assert.ok(!bodyClasses.has('theme-light'));
+    assert.strictEqual(rootStyle['--bg-main'], ctx.THEMES['everforest'].vars['--bg-main']);
+
+    ctx.applyThemeMode('Light');
+    assert.strictEqual(rootAttrs['data-theme-mode'], 'light');
+    assert.ok(bodyClasses.has('theme-light'));
+    assert.strictEqual(rootStyle['--bg-main'], ctx.THEMES['rose-pine-dawn'].vars['--bg-main']);
+}
+
+// ---------------------------------------------------------------------------
+// 36. Kawaii Desktop Pets: SVG-Spezies, Live-Statusanzeige & Dauer-Animationen
+// ---------------------------------------------------------------------------
+{
+    const petMascotSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'pet-mascot.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+
+    const ctx = vm.createContext({});
+    vm.runInContext(petMascotSrc, ctx);
+    const mascot = ctx.HermesPetMascot;
+    assert.ok(mascot, 'HermesPetMascot must be exposed');
+
+    assert.deepStrictEqual(Object.keys(mascot.SPECIES), ['kira', 'jule', 'luna', 'darcy']);
+    assert.strictEqual(mascot.getSpecies('owl').name, 'Kira', 'legacy species key must fall back cleanly to Kira');
+    assert.ok(settingsJs.includes("options: ['kira', 'jule', 'luna', 'darcy']"), 'settings-panel.js must list kira, jule, luna, darcy');
+
+    for (const sp of ['kira', 'jule', 'luna', 'darcy']) {
+        const svg = mascot.renderSvg(sp);
+        assert.ok(svg.includes('<svg'), `${sp} must render an <svg>`);
+        assert.ok(svg.includes('pet-cheek'), `${sp} must include cute rosy cheeks`);
+        for (const mood of ['idle', 'thinking', 'streaming', 'working', 'waiting', 'success', 'error']) {
+            assert.ok(svg.includes(`pet-face-${mood}`), `${sp} must include mood face .pet-face-${mood}`);
+        }
+    }
+
+    const fakeEl = () => ({
+        attrs: {},
+        style: {},
+        textContent: '',
+        classList: {
+            _s: new Set(),
+            toggle(c, f) { if (f) this._s.add(c); else this._s.delete(c); },
+            contains(c) { return this._s.has(c); }
+        },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+    });
+    const elems = {
+        'desktop-pet-container': fakeEl(),
+        'pet-avatar-wrap': fakeEl(),
+        'pet-mood-dot': fakeEl(),
+        'pet-status-pill': fakeEl(),
+        'pet-fx-badge': fakeEl(),
+    };
+    const fakeDoc = { getElementById: (id) => elems[id] || null };
+
+    let r = mascot.applyToDom(fakeDoc, { mood: 'working', detailText: 'Führe fs_read aus… ⚙️' });
+    assert.strictEqual(r.isRunning, true);
+    assert.strictEqual(elems['desktop-pet-container'].attrs['data-pet-mood'], 'working');
+    assert.strictEqual(elems['desktop-pet-container'].attrs['data-pet-running'], 'true');
+    assert.ok(elems['pet-status-pill'].textContent.includes('fs_read'), 'working pill must show concise tool name');
+    assert.ok(elems['pet-mood-dot'].classList.contains('pet-mood-dot-live'));
+    assert.strictEqual(elems['pet-fx-badge'].style.display, 'flex');
+
+    r = mascot.applyToDom(fakeDoc, { mood: 'streaming', detailText: 'Schreibt Antwort…' });
+    assert.strictEqual(r.isRunning, true);
+    assert.strictEqual(elems['desktop-pet-container'].attrs['data-pet-mood'], 'streaming');
+    assert.strictEqual(elems['pet-status-pill'].textContent, 'Schreibt…');
+
+    r = mascot.applyToDom(fakeDoc, { mood: 'waiting', detailText: 'Freigabe nötig!' });
+    assert.strictEqual(r.isRunning, true);
+    assert.strictEqual(elems['pet-status-pill'].textContent, 'Freigabe nötig!');
+
+    r = mascot.applyToDom(fakeDoc, { mood: 'idle' });
+    assert.strictEqual(r.isRunning, false);
+    assert.strictEqual(elems['desktop-pet-container'].attrs['data-pet-running'], 'false');
+
+    assert.strictEqual(mascot.shouldShowSpeechBubble('success'), true);
+    assert.strictEqual(mascot.shouldShowSpeechBubble('waiting'), true);
+    assert.strictEqual(mascot.shouldShowSpeechBubble('done'), true);
+    assert.strictEqual(mascot.shouldShowSpeechBubble('approval'), true);
+    for (const quietMood of ['idle', 'thinking', 'streaming', 'working', 'error']) {
+        assert.strictEqual(mascot.shouldShowSpeechBubble(quietMood), false, `${quietMood} must not trigger speech bubble`);
+    }
+    const petIndexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    assert.ok(petIndexHtml.includes('shouldShowSpeechBubble'), 'index.html setPetMood must gate speech bubbles via shouldShowSpeechBubble');
+    assert.ok(petIndexHtml.includes('hidePetSpeech()'), 'index.html setPetMood must hide speech bubble for non-bubble moods');
+    assert.ok(petIndexHtml.includes('id="about-license-card"'), 'About view must include #about-license-card');
+    for (const needle of ['MIT License', 'B1ackbu2n51', 'Qwen 3.8 27B', 'Google Gemini', 'Nous Research', 'DOMPurify 3.5.0', 'WebView2Loader.dll']) {
+        assert.ok(petIndexHtml.includes(needle), `About license card must include ${needle}`);
+    }
+    assert.strictEqual(elems['pet-status-pill'].textContent, 'Bereit');
+    assert.strictEqual(elems['pet-fx-badge'].style.display, 'none');
+
+    for (const mood of ['thinking', 'streaming', 'working', 'waiting']) {
+        assert.ok(
+            appCss.includes(`#desktop-pet-container[data-pet-mood="${mood}"] .pet-body`),
+            `app.css must animate .pet-body continuously for mood=${mood}`
+        );
+    }
+    assert.ok(indexHtml.includes('/js/pet-mascot.js'), 'index.html must load /js/pet-mascot.js');
+    assert.ok(indexHtml.includes('id="pet-status-pill"'), 'index.html must include #pet-status-pill');
+}
+
+// ---------------------------------------------------------------------------
+// 37. Split-View Layout Fix & separates Eingabefeld pro Chat-Pane
+// ---------------------------------------------------------------------------
+{
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    assert.ok(appCss.includes('.split-row { flex: 1 1 0%; min-width: 0;'), 'app.css .split-row must use flex: 1 1 0% and min-width: 0');
+    assert.ok(appCss.includes('.split-pane { flex: 1 1 0%; min-width: 0;'), 'app.css .split-pane must use flex: 1 1 0% and min-width: 0');
+    assert.ok(appCss.includes('#view-chat.is-split-mode #composer-box { display: none !important; }'), 'app.css must hide shared #composer-box in split mode');
+    assert.ok(appCss.includes('.split-pane-composer'), 'app.css must style .split-pane-composer');
+    assert.ok(appCss.includes('.split-pane-textarea'), 'app.css must style .split-pane-textarea');
+
+    for (const sym of [
+        'function buildSplitPaneComposer(',
+        'function sendFromSplitPane(',
+        'function refreshSplitPaneMessages(',
+        'function syncSplitPaneStatuses(',
+        'fromSplitPane: true',
+        'panes[1].style.flex =',
+        'async function stopCurrentTurn(explicitSessionId)'
+    ]) {
+        assert.ok(indexHtml.includes(sym), `index.html missing split-view symbol: ${sym}`);
+    }
+
+    assert.ok(
+        indexHtml.includes("typeof overrideText === 'string' && (isFromQueue || isFromSplit)"),
+        'sendChatMessage must accept overrideText when sent from split-pane composer'
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 38. Dependency-Aktualität & CVE-Hygiene (AGENTS.md + Skill + Settings-Toggle)
+// ---------------------------------------------------------------------------
+{
+    const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    const defaultAgents = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'default-state', 'AGENTS.md'), 'utf8');
+    const skillMd = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'default-state', 'skills', 'dependency-security-hygiene', 'SKILL.md'), 'utf8');
+
+    assert.ok(
+        settingsJs.includes("key: 'security.enforce_fresh_deps'") && settingsJs.includes("def: true"),
+        'settings-panel.js must expose security.enforce_fresh_deps boolean toggle with def: true'
+    );
+    assert.ok(
+        defaultAgents.includes('## Dependency-Aktualität & CVE-Hygiene') && defaultAgents.includes('Kein automatisches Patchen'),
+        'default-state/AGENTS.md must contain Dependency-Aktualität & CVE-Hygiene with no-auto-patch rule'
+    );
+    assert.ok(
+        skillMd.includes('name: dependency-security-hygiene')
+            && skillMd.includes('https://api.osv.dev/v1/querybatch')
+            && skillMd.includes('NIEMALS automatisch patchen'),
+        'dependency-security-hygiene SKILL.md must exist with frontmatter, OSV.dev guidance, and no-auto-patch rule'
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 39. Light-Theme-Konsistenz: keine hartcodierten Dark-Surfaces in Panels/Modals
+// ---------------------------------------------------------------------------
+{
+    const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+    const artJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    assert.ok(!/background:\s*#060911/i.test(capJs), 'capabilities-panel.js must not hardcode background:#060911');
+    assert.ok(!/background:\s*#0b1120/i.test(capJs), 'capabilities-panel.js must not hardcode background:#0b1120');
+    assert.ok(!/color:\s*#f8fafc/i.test(capJs), 'capabilities-panel.js must not hardcode color:#f8fafc');
+
+    assert.ok(!/background:\s*#060911/i.test(artJs), 'artifacts-preview.js must not hardcode background:#060911');
+    assert.ok(!/background:\s*#0b1120/i.test(artJs), 'artifacts-preview.js must not hardcode background:#0b1120');
+
+    assert.ok(appCss.includes('.kbd-badge {') && appCss.includes('background: var(--bg-sidebar);'), '.kbd-badge must use var(--bg-sidebar)');
+    assert.ok(appCss.includes('.dock-tabstrip {') && appCss.includes('background: var(--bg-sidebar);'), '.dock-tabstrip must use var(--bg-sidebar)');
+
+    assert.ok(indexHtml.includes('id="memory-editor-textarea" style="width:100%; height:420px; background:var(--bg-input);'), '#memory-editor-textarea must use var(--bg-input)');
+    assert.ok(indexHtml.includes('id="artifacts-file-list" style="overflow-y:auto; background:var(--bg-sidebar);'), '#artifacts-file-list must use var(--bg-sidebar)');
+    assert.ok(indexHtml.includes('id="artifacts-preview-pane" style="overflow-y:auto; background:var(--bg-main);'), '#artifacts-preview-pane must use var(--bg-main)');
+    assert.ok(indexHtml.includes('class="remote-warning-box"'), '#modal-remote-connect must use .remote-warning-box');
+}
+
+// ---------------------------------------------------------------------------
+// 40. Skill-Modal, Auxiliary Windows Theme-Sync & Begleiter Pop-out SVG
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const bridgeJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'native-bridge.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    const skillStart = indexHtml.indexOf('id="modal-skill-details"');
+    const skillEnd = indexHtml.indexOf('id="modal-ssh-tunnel"', skillStart);
+    assert.ok(skillStart !== -1 && skillEnd > skillStart, 'must locate #modal-skill-details');
+    const skillModalSlice = indexHtml.slice(skillStart, skillEnd);
+    assert.ok(!/#(060911|030712|0f172a|f8fafc)\b/i.test(skillModalSlice), '#modal-skill-details must use theme CSS vars instead of hardcoded dark/white colors');
+    assert.ok(skillModalSlice.includes('var(--bg-card)') && skillModalSlice.includes('var(--bg-input)'), '#modal-skill-details must use var(--bg-card) and var(--bg-input)');
+
+    assert.ok(indexHtml.includes("localStorage.setItem('hermes.activeThemeSnapshot'"), 'applyThemeVarsToDom must persist hermes.activeThemeSnapshot');
+    assert.ok(bridgeJs.includes('function initAuxThemeSync(') && bridgeJs.includes('hermes.activeThemeSnapshot'), 'native-bridge.js must sync auxiliary window themes via hermes.activeThemeSnapshot');
+    assert.ok(appCss.includes('.pet-svg .pet-face { display: none; }') && appCss.includes('.aux-pet-avatar .pet-face-idle { display: inline; }'), 'app.css must hide inactive SVG faces globally and show idle face in aux pet overlay');
+    assert.ok(appCss.includes('.aux-textarea {') && appCss.includes('background: var(--bg-input);'), '.aux-textarea must use var(--bg-input)');
+}
+
+console.log('ui_controllers_test.mjs: all assertions passed');
