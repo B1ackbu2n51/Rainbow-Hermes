@@ -95,6 +95,7 @@ fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("Python-Kernel-Start fehlgeschlagen: {}", e))?;
 
@@ -145,10 +146,11 @@ pub async fn reset_kernel() {
 /// Liest genau eine JSON-Antwort-Zeile aus dem Kernel-stdout (mit Timeout).
 async fn read_response_line(
     state: &mut KernelState,
+    timeout_secs: u64,
 ) -> anyhow::Result<(String, String, Option<String>)> {
     use tokio::io::AsyncReadExt;
 
-    tokio::time::timeout(Duration::from_secs(CODE_TIMEOUT_SECS), async {
+    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         loop {
             if let Some(pos) = state.stdout_buf.iter().position(|&b| b == b'\n') {
                 let mut line_bytes: Vec<u8> = state.stdout_buf.drain(..=pos).collect();
@@ -165,7 +167,7 @@ async fn read_response_line(
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("Code-Ausführung hat {}s überschritten", CODE_TIMEOUT_SECS))?
+    .map_err(|_| anyhow::anyhow!("Code-Ausführung hat {}s überschritten", timeout_secs))?
 }
 
 fn parse_response(line: &str) -> anyhow::Result<(String, String, Option<String>)> {
@@ -188,6 +190,15 @@ pub async fn execute_code(
     code: &str,
     reset: bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    execute_code_with_timeout(code, reset, CODE_TIMEOUT_SECS).await
+}
+
+/// Wie `execute_code`, aber mit konfigurierbarem Timeout in Sekunden.
+pub async fn execute_code_with_timeout(
+    code: &str,
+    reset: bool,
+    timeout_secs: u64,
+) -> anyhow::Result<(String, String, Option<String>)> {
     let python = find_python().ok_or_else(|| {
         anyhow::anyhow!("Kein Python-Interpreter gefunden (python/python3 nicht auf PATH)")
     })?;
@@ -209,13 +220,13 @@ pub async fn execute_code(
 
             let payload = serde_json::json!({ "code": code }).to_string() + "\n";
             if let Err(e) = state.stdin.write_all(payload.as_bytes()).await {
-                break Err(anyhow::anyhow!(
+                Err(anyhow::anyhow!(
                     "Kernel-stdin-Schreiben fehlgeschlagen: {}",
                     e
-                ));
+                ))
+            } else {
+                read_response_line(state, timeout_secs).await
             }
-
-            read_response_line(state).await
         };
 
         match outcome {
@@ -234,6 +245,9 @@ pub async fn execute_code(
                     ensure_kernel(python).await?;
                     continue;
                 }
+                // Bei Timeout / hängendem oder desynchronisiertem Kernel Prozess sauber beenden,
+                // damit nachfolgende Aufrufe mit einem frischen Kernel starten.
+                reset_kernel().await;
                 return Err(e);
             }
         }
@@ -325,5 +339,21 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
         assert!(stderr.is_empty(), "unexpected stderr: {}", stderr);
         assert!(stdout.contains("für Solingen: 9,7 °C"));
         assert!(stdout.contains("🌡️ 💧 📅 ⚠️"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_code_timeout_kills_and_recovers() {
+        let _lock = kernel_test_lock().await;
+        if !require_python() {
+            return;
+        }
+        let err = execute_code_with_timeout("import time; time.sleep(10)", true, 1)
+            .await
+            .expect_err("sleeping kernel must time out");
+        assert!(err.to_string().contains("überschritten"));
+
+        let (stdout, _, error) = execute_code("print(123)", false).await.unwrap();
+        assert_eq!(stdout.trim(), "123");
+        assert!(error.is_none());
     }
 }

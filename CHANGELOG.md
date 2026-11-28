@@ -3,6 +3,19 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-11-28
+
+### Security
+- **Remote-Support-Handler gehärtet (`remote_api.rs`)**: Strenge Validierung von `token` (`[A-Za-z0-9_-]{1,64}`) und `server` (`http`/`https` ohne Shell-/Batch-Metazeichen oder Control-Chars) vor Batch-/PowerShell-Interpolation sowie panic-freies `Response::builder()`-Handling.
+- **Symlink-/Junction-Schutz in `GuardrailConfig::path_blocked`**: `canonicalize_best_effort` löst existierende Ziele und Vorfahren neuer Pfade auf (inkl. Bereinigung des Windows-`\\?\`-Präfixes).
+- **Bounded File-Read im Gateway (`files_read_handler`)**: Begrenztes Lesen (`1 MB + 4 Bytes`) statt unbegrenztem `read_to_string`.
+
+### Fixed
+- **Subprocess- & Kernel-Lifecycle**: `.kill_on_drop(true)` in `ToolExecutor::execute_command_with_timeout`, `code_kernel::start_kernel` und `ProcessRegistry::spawn`; explizites `child.kill()` + `reset_kernel()` bei Timeouts/Fehlern.
+- **Hermes `<tool_call>`-Parser (`tool_call_parser.rs`)**: `AtomicU64` + poison-sichere Registry-Locks, `LazyLock`-Regexes ohne `.unwrap()`, Korrektur von `<{ns}{tag}` und `</tool_call>`, Markdown-Fence-Stripping und `repair_json_args`-Fallback in `parse_loose_json_tool_calls`.
+- **`<think>`-Trennung (`attachments.rs`, `hermes-providers`)**: Verwaistes `</think>` am Turn-Anfang wird als Reasoning extrahiert; ASCII-case-insensitives Tag-Matching im Batch- und Stream-Splitter (`ThinkStreamSplitter`).
+- **Cross-Platform-Hygiene**: Ungenutzte Workspace-Dependency `tracing-subscriber` entfernt; Linux-`cfg`-Warnungen in `pty_api.rs`, `ops_cli.rs` und `hermes-installer` bereinigt.
+
 ## [0.2.1] - 2026-11-26
 
 ### Security

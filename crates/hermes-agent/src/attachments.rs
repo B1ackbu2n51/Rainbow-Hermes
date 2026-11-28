@@ -576,12 +576,35 @@ pub fn clean_generated_session_title(raw: &str) -> Option<String> {
 }
 
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() || haystack.len() < n.len() {
+        return None;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn strip_tag_case_insensitive(input: &str, tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, tag) {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos + tag.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extrahiert optionale <think>...</think> Blöcke aus Antwort-Strings.
 /// F-01: Robust gegen fehlerhaftes Modell-Output — panikt nie mehr:
 /// - Mehrere Blöcke werden extrahiert (per Zeilenumbruch verbunden)
+/// - Verwaistes `</think>` ohne vorheriges `<think>` (z. B. wenn Prompt-Template `<think>` öffnet):
+///   Präfix bis `</think>` wird als Denken gewertet und nicht in den sichtbaren Text geleakt
 /// - Unschlossener öffnender Tag: Rest wird als Denken gewertet und aus dem sichtbaren Text entfernt
-/// - Ungültige Paare (schließender Tag vor/innerhalb des öffnenden) bleiben harmlos;
-///   verwaiste Tags werden zusätzlich aus dem sichtbaren Text entfernt.
+/// - ASCII-case-insensitives Matching (`<think>` / `<THINK>`).
 pub(crate) fn extract_think_blocks(content: &str) -> (Option<String>, String) {
     const OPEN_TAG: &str = "<think>";
     const CLOSE_TAG: &str = "</think>";
@@ -589,20 +612,45 @@ pub(crate) fn extract_think_blocks(content: &str) -> (Option<String>, String) {
     let mut think_parts: Vec<&str> = Vec::new();
     let mut remaining: String = String::with_capacity(content.len());
     let mut rest = content;
-    while let Some(start) = rest.find(OPEN_TAG) {
-        match rest[start..].find(CLOSE_TAG).map(|rel| start + rel) {
-            Some(end) if end >= start + OPEN_TAG.len() => {
-                remaining.push_str(&rest[..start]);
-                think_parts.push(rest[start + OPEN_TAG.len()..end].trim());
-                rest = &rest[end + CLOSE_TAG.len()..];
+    loop {
+        let open_pos = find_ascii_case_insensitive(rest, OPEN_TAG);
+        let close_pos = find_ascii_case_insensitive(rest, CLOSE_TAG);
+        match (open_pos, close_pos) {
+            // Verwaistes </think> vor einem späteren <think>: nur den Tag aus dem Fließtext entfernen.
+            (Some(o), Some(c)) if c < o => {
+                remaining.push_str(&rest[..c]);
+                rest = &rest[c + CLOSE_TAG.len()..];
             }
-            _ => {
-                // Unschlossen oder ungültig: Rest als Denken werten (F-01)
-                remaining.push_str(&rest[..start]);
-                think_parts.push(rest[start + OPEN_TAG.len()..].trim());
-                rest = "";
-                break;
+            // Verwaistes </think> ganz ohne <think> am Turn-Anfang (Prompt-Template hat <think> geöffnet):
+            // Präfix bis </think> als implizites Reasoning werten, damit keine Gedanken/Tool-Calls leaken.
+            (None, Some(c)) if think_parts.is_empty() && remaining.is_empty() => {
+                think_parts.push(rest[..c].trim());
+                rest = &rest[c + CLOSE_TAG.len()..];
             }
+            (None, Some(c)) => {
+                remaining.push_str(&rest[..c]);
+                rest = &rest[c + CLOSE_TAG.len()..];
+            }
+            (Some(start), _) => {
+                let after_open = start + OPEN_TAG.len();
+                match find_ascii_case_insensitive(&rest[after_open..], CLOSE_TAG)
+                    .map(|rel| after_open + rel)
+                {
+                    Some(end) => {
+                        remaining.push_str(&rest[..start]);
+                        think_parts.push(rest[after_open..end].trim());
+                        rest = &rest[end + CLOSE_TAG.len()..];
+                    }
+                    None => {
+                        // Unschlossen: Rest als Denken werten (F-01)
+                        remaining.push_str(&rest[..start]);
+                        think_parts.push(rest[after_open..].trim());
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            (None, None) => break,
         }
     }
     if think_parts.is_empty() {
@@ -611,7 +659,8 @@ pub(crate) fn extract_think_blocks(content: &str) -> (Option<String>, String) {
     let mut cleaned = remaining;
     cleaned.push_str(rest);
     // Verwaiste/ungültige Tags aus dem sichtbaren Text entfernen
-    let cleaned = cleaned.replace(OPEN_TAG, "").replace(CLOSE_TAG, "");
+    let cleaned = strip_tag_case_insensitive(&cleaned, OPEN_TAG);
+    let cleaned = strip_tag_case_insensitive(&cleaned, CLOSE_TAG);
     let think: String = think_parts
         .into_iter()
         .filter(|p| !p.is_empty())
@@ -631,5 +680,23 @@ pub(crate) fn text_call_to_json(tc: &hermes_tools::tool_call_parser::ToolCall) -
         "type": "function",
         "function": {"name": tc.function.name, "arguments": tc.function.arguments}
     })
+}
+
+#[cfg(test)]
+mod think_tests {
+    use super::extract_think_blocks;
+
+    #[test]
+    fn extract_think_blocks_handles_orphan_closing_tag_and_case() {
+        let raw = "Interne Überlegung <tool_call>{\"name\":\"evil\"}</tool_call>\n</think>\nSichtbare Antwort.";
+        let (think, cleaned) = extract_think_blocks(raw);
+        assert!(think.unwrap().contains("Interne Überlegung"));
+        assert_eq!(cleaned, "Sichtbare Antwort.");
+
+        let upper = "<THINK>Geheim</THINK>Hallo Welt";
+        let (t2, c2) = extract_think_blocks(upper);
+        assert_eq!(t2.as_deref(), Some("Geheim"));
+        assert_eq!(c2, "Hallo Welt");
+    }
 }
 

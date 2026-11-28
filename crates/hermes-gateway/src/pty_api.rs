@@ -25,7 +25,9 @@
 //! Console-Host, `resize` ist ein No-op (xterm.js toleriert fehlende Resize-Antworten).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -38,6 +40,7 @@ use serde_json::{json, Value};
 pub const MAX_SESSIONS: usize = 8;
 /// Scrollback-Replay-Puffer pro Session (Bytes) — beim Anhängen an eine laufende
 /// Session wird dieser Puffer vor dem Live-Stream nachgesendet.
+#[cfg_attr(not(windows), allow(dead_code))]
 const REPLAY_CAP_BYTES: usize = 512 * 1024;
 
 /// Bekannte Shell-Profile → Startbefehle.
@@ -289,6 +292,7 @@ impl PtyRegistry {
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 struct WindowsHandles {
     h_input_write: isize,
@@ -357,6 +361,7 @@ impl PtySession {
     }
 
     /// Replay-Puffer befüllen (Reader-Thread + Tests); älteste Bytes fallen raus.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn push_replay(&self, chunk: &[u8]) {
         let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
         replay.extend_from_slice(chunk);
@@ -443,6 +448,8 @@ impl PtySession {
     /// Session erzeugen: ConPTY anlegen + Shell spawnen (Windows).
     pub fn spawn(profile: &str) -> Result<Arc<Self>, String> {
         let command = profile_command(profile).ok_or_else(|| format!("Unbekanntes PTY-Profil '{profile}'"))?;
+        #[cfg(not(windows))]
+        let _ = command;
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};

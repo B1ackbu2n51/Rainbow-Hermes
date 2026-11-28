@@ -126,6 +126,7 @@ impl ProcessRegistry {
         }
         c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.kill_on_drop(true);
 
         let mut child = c
             .spawn()

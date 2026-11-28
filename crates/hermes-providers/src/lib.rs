@@ -1929,6 +1929,17 @@ impl ThinkStreamSplitter {
     const OPEN_TAG: &'static str = "<think>";
     const CLOSE_TAG: &'static str = "</think>";
 
+    fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+        let n = needle.as_bytes();
+        if n.is_empty() || haystack.len() < n.len() {
+            return None;
+        }
+        haystack
+            .as_bytes()
+            .windows(n.len())
+            .position(|w| w.eq_ignore_ascii_case(n))
+    }
+
     /// Feed a streamed content chunk and invoke `emit(is_reasoning, slice)` for each safe span.
     pub fn feed(&mut self, chunk: &str, emit: &mut impl FnMut(bool, &str)) {
         if chunk.is_empty() {
@@ -1941,7 +1952,7 @@ impl ThinkStreamSplitter {
             } else {
                 Self::OPEN_TAG
             };
-            if let Some(idx) = self.pending.find(tag) {
+            if let Some(idx) = Self::find_ascii_ci(&self.pending, tag) {
                 if idx > 0 {
                     emit(self.in_think, &self.pending[..idx]);
                 }
@@ -1950,12 +1961,16 @@ impl ThinkStreamSplitter {
                 continue;
             }
             // Hold a trailing partial ASCII prefix of the active tag so split tags never leak raw.
-            let max_prefix = (tag.len() - 1).min(self.pending.len());
+            let len = self.pending.len();
+            let max_prefix = (tag.len() - 1).min(len);
             let hold = (1..=max_prefix)
                 .rev()
-                .find(|&k| self.pending.ends_with(&tag[..k]))
+                .find(|&k| {
+                    self.pending.is_char_boundary(len - k)
+                        && self.pending[len - k..].eq_ignore_ascii_case(&tag[..k])
+                })
                 .unwrap_or(0);
-            let emit_len = self.pending.len() - hold;
+            let emit_len = len - hold;
             if emit_len > 0 {
                 emit(self.in_think, &self.pending[..emit_len]);
                 self.pending.drain(..emit_len);
@@ -1970,6 +1985,28 @@ impl ThinkStreamSplitter {
             emit(self.in_think, &self.pending);
             self.pending.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod think_splitter_tests {
+    use super::ThinkStreamSplitter;
+
+    #[test]
+    fn think_splitter_handles_case_insensitive_split_tags_and_utf8() {
+        let mut s = ThinkStreamSplitter::default();
+        let mut r = String::new();
+        let mut c = String::new();
+        for chunk in ["Vor ", "<TH", "INK>äöü🌡️", "</TH", "INK>Nach"] {
+            s.feed(chunk, &mut |is_r, slice| {
+                if is_r { r.push_str(slice); } else { c.push_str(slice); }
+            });
+        }
+        s.finish(&mut |is_r, slice| {
+            if is_r { r.push_str(slice); } else { c.push_str(slice); }
+        });
+        assert_eq!(r, "äöü🌡️");
+        assert_eq!(c, "Vor Nach");
     }
 }
 

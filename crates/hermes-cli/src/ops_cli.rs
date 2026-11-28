@@ -365,9 +365,14 @@ pub fn cmd_browser(action: BrowserAction) -> Result<i32> {
     match action {
         BrowserAction::CloseProfile { browser } => {
             #[cfg(not(windows))]
-            bail!(
-                "browser close-profile is only supported on Windows hosts (process scan + taskkill)"
-            );
+            {
+                let _ = browser;
+                bail!(
+                    "browser close-profile is only supported on Windows hosts (process scan + taskkill)"
+                );
+            }
+            #[cfg(windows)]
+            {
             let key = match browser.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(k) => k.to_lowercase(),
                 None => detect_default_chromium()
@@ -452,6 +457,7 @@ pub fn cmd_browser(action: BrowserAction) -> Result<i32> {
                 Ok(1)
             } else {
                 Ok(1)
+            }
             }
         }
     }

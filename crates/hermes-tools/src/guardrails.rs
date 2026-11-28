@@ -299,8 +299,44 @@ impl GuardrailConfig {
         }
     }
 
-    /// true, wenn der Pfad in `blocked_paths` fällt (auch als Präfix-Verzeichnis).
-    pub fn path_blocked(&self, path: &str) -> bool {
+    fn strip_windows_verbatim(p: &std::path::Path) -> String {
+        let s = p.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", unc)
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            s.to_string()
+        }
+    }
+
+    fn canonicalize_best_effort(path: &str) -> Option<String> {
+        let p = std::path::Path::new(path);
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return Some(Self::strip_windows_verbatim(&canon));
+        }
+        let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = p;
+        while let Some(name) = cur.file_name() {
+            suffix_parts.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                for part in suffix_parts.iter().rev() {
+                    canon.push(part);
+                }
+                return Some(Self::strip_windows_verbatim(&canon));
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    fn matches_blocked_lexical(&self, path: &str) -> bool {
         // F-02: Kanonisierung vor dem Vergleich — Traversal-Sequenzen (`..`) umgehen die Blockliste nicht mehr.
         let norm = Self::normalize_path(path).to_lowercase();
         if norm.ends_with(".env.example")
@@ -317,6 +353,19 @@ impl GuardrailConfig {
             let en = Self::normalize_path(e_raw).to_lowercase();
             norm == en || norm.starts_with(&(en.clone() + "\\")) || norm.starts_with(&(en + "/"))
         })
+    }
+
+    /// true, wenn der Pfad in `blocked_paths` fällt (auch als Präfix-Verzeichnis oder über Symlink/Junction).
+    pub fn path_blocked(&self, path: &str) -> bool {
+        if self.matches_blocked_lexical(path) {
+            return true;
+        }
+        if let Some(real) = Self::canonicalize_best_effort(path)
+            && self.matches_blocked_lexical(&real)
+        {
+            return true;
+        }
+        false
     }
 
     /// Evaluates whether a shell command references any configured `permissions.blocked_paths`.
@@ -1024,6 +1073,29 @@ mod tests {
             g.command_blocked_path_reason("cargo test --workspace").is_none(),
             "normal project command must remain allowed"
         );
+    }
+
+    #[test]
+    fn canonicalize_best_effort_resolves_nonexistent_child_inside_blocked_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes_guardrails_canon_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let blocked_dir = base.join("vault_secret");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_str = GuardrailConfig::strip_windows_verbatim(
+            &std::fs::canonicalize(&blocked_dir).unwrap(),
+        );
+        let g = cfg_f02("unrestricted", None, &[&blocked_str]);
+        let nested_new = base
+            .join("sub")
+            .join("..")
+            .join("vault_secret")
+            .join("new_token.json");
+        let blocked = g.path_blocked(&nested_new.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(blocked);
     }
 
 }

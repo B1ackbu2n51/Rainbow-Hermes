@@ -102,27 +102,33 @@ impl GatewayServer {
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", resolved_str)
             }));
         }
-        match std::fs::read_to_string(&resolved_path) {
-            Ok(content) => {
-                // H-01: UTF-8-sichere Begrenzung (1 MB für HTML-Dashboards & Code-Vorschauen)
-                let clipped = if content.len() > 1_048_576 {
-                    let mut i = 1_048_576;
-                    while i > 0 && !content.is_char_boundary(i) {
-                        i -= 1;
-                    }
-                    &content[..i]
-                } else {
-                    &content
-                };
-                let mtime_ms = std::fs::metadata(&resolved_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64);
-                Json(json!({ "ok": true, "content": clipped, "mtime_ms": mtime_ms }))
+        // H-01: Bounded Read (max. 1 MB + 4 Bytes für saubere UTF-8-Grenze statt unbegrenztem read_to_string)
+        const MAX_PREVIEW_BYTES: usize = 1_048_576;
+        let mut file = match std::fs::File::open(&resolved_path) {
+            Ok(f) => f,
+            Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+        };
+        let mut buf = Vec::new();
+        {
+            use std::io::Read;
+            if let Err(e) = file.by_ref().take((MAX_PREVIEW_BYTES + 4) as u64).read_to_end(&mut buf) {
+                return Json(json!({ "ok": false, "error": e.to_string() }));
             }
-            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
         }
+        if buf.len() > MAX_PREVIEW_BYTES {
+            let mut end = MAX_PREVIEW_BYTES;
+            while end > 0 && (buf[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            buf.truncate(end);
+        }
+        let clipped = String::from_utf8_lossy(&buf).into_owned();
+        let mtime_ms = std::fs::metadata(&resolved_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+        Json(json!({ "ok": true, "content": clipped, "mtime_ms": mtime_ms }))
     }
 
     pub(super) async fn files_write_handler(

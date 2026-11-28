@@ -214,12 +214,24 @@ impl GatewayServer {
         let token = query
             .token
             .unwrap_or_else(|| "HERMES-DEMO-0000".to_string());
+        if !is_valid_remote_token(&token) {
+            return axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Ungültiger Remote-Token",
+            ));
+        }
         // M-10: Tatsächlicher Gateway-Port statt harter 8808 (relevant bei Port-Fallback)
         let server = query.server.unwrap_or_else(|| {
             let (primary, _) = Self::get_lan_ips();
             let ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());
             format!("http://{}:{}", ip, state.port)
         });
+        if !is_valid_remote_server_url(&server) {
+            return axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::BAD_REQUEST,
+                "Ungültige Server-URL",
+            ));
+        }
 
         let filename = format!("Hermes-RemoteSupport-{}.cmd", token);
         let batch_content = format!(
@@ -281,7 +293,11 @@ pause
                 format!("attachment; filename=\"{}\"", filename),
             )
             .body(axum::body::Body::from(batch_content))
-            .unwrap()
+            .unwrap_or_else(|_| {
+                axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            })
     }
 
     pub(super) async fn remote_client_script_handler() -> axum::response::Response {
@@ -609,7 +625,75 @@ Write-Host "Hermes Remote Client geladen. Starten Sie mit: Connect-Hermes -Token
                 "text/plain; charset=utf-8",
             )
             .body(axum::body::Body::from(script))
-            .unwrap()
+            .unwrap_or_else(|_| {
+                axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            })
     }
 
+}
+
+/// Validates a remote-support session token (strict ASCII `[A-Za-z0-9_-]`, 1..=64 chars)
+/// to prevent HTTP header injection and Batch/PowerShell command injection.
+pub(crate) fn is_valid_remote_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates a remote-support server base URL (`http`/`https`, no credentials/query/fragment,
+/// no whitespace, control chars, or shell/batch metacharacters).
+pub(crate) fn is_valid_remote_server_url(server: &str) -> bool {
+    if server.is_empty() || server.len() > 256 {
+        return false;
+    }
+    if server.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '&' | '|' | ';' | '$' | '%' | '<' | '>' | '(' | ')' | '\\'
+            )
+    }) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(server) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some_and(|h| !h.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_token_validation_blocks_injection() {
+        assert!(is_valid_remote_token("HERMES-DEMO-0000"));
+        assert!(is_valid_remote_token("abc_123-XYZ"));
+        assert!(!is_valid_remote_token(""));
+        assert!(!is_valid_remote_token("tok\r\nX-Evil: 1"));
+        assert!(!is_valid_remote_token("tok'; calc.exe; '"));
+        assert!(!is_valid_remote_token("tok\" & calc.exe"));
+        assert!(!is_valid_remote_token("tok%TEMP%"));
+    }
+
+    #[test]
+    fn remote_server_url_validation_blocks_injection() {
+        assert!(is_valid_remote_server_url("http://127.0.0.1:8808"));
+        assert!(is_valid_remote_server_url("https://support.example.com:8443/hermes"));
+        assert!(!is_valid_remote_server_url(""));
+        assert!(!is_valid_remote_server_url("ftp://127.0.0.1:8808"));
+        assert!(!is_valid_remote_server_url("http://127.0.0.1:8808'; calc.exe; '"));
+        assert!(!is_valid_remote_server_url("http://127.0.0.1:8808?a=1"));
+        assert!(!is_valid_remote_server_url("http://user@127.0.0.1:8808"));
+    }
 }

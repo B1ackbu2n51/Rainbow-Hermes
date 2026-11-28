@@ -345,21 +345,52 @@ impl ToolExecutor {
         }
 
         process.stdout(Stdio::piped()).stderr(Stdio::piped());
+        process.kill_on_drop(true);
+
+        let mut child = process
+            .spawn()
+            .context("Fehler beim Starten des Befehls")?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+
+        let stdout_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        });
 
         // M-02: Hard timeout, damit hängende Befehle den Agenten nicht blockieren.
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), process.output())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
+        let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
+        {
+            Ok(res) => res.context("Fehler beim Warten auf den Befehl")?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(anyhow::anyhow!(
                     "Befehl hat die Zeitüberschreitung von {}s überschritten und wurde abgebrochen",
                     timeout_secs
-                )
-            })?
-            .context("Fehler beim Starten des Befehls")?;
+                ));
+            }
+        };
 
-        let stdout_lossy = String::from_utf8_lossy(&output.stdout);
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        let stdout_lossy = String::from_utf8_lossy(&stdout_bytes);
         let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
-        let stderr_lossy = String::from_utf8_lossy(&output.stderr);
+        let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
         let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
 
         let combined = if stderr.is_empty() {
@@ -372,7 +403,7 @@ impl ToolExecutor {
 
         Ok(ExecOutput {
             output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
-            exit_code: output.status.code().unwrap_or(-1),
+            exit_code: status.code().unwrap_or(-1),
         })
     }
 
@@ -509,6 +540,29 @@ mod tests {
             out.output.contains("Böen 48 km/h · 🌡️ ⚠️"),
             "expected intact UTF-8 emojis & umlauts from python subprocess, got: {:?}",
             out.output
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_timeout_terminates_quickly() {
+        let cmd = if cfg!(target_os = "windows") {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let started = std::time::Instant::now();
+        let err = ToolExecutor::execute_command_with_timeout(cmd, None, 1)
+            .await
+            .expect_err("command exceeding 1s timeout must return Err");
+        assert!(
+            err.to_string().contains("Zeitüberschreitung"),
+            "unexpected timeout error message: {}",
+            err
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timeout kill took too long: {:?}",
+            started.elapsed()
         );
     }
 }

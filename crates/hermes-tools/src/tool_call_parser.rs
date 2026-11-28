@@ -9,6 +9,7 @@
 //   and regexes of the vendored code are kept intact.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
@@ -63,12 +64,24 @@ pub trait ToolCallParser: Send + Sync {
 #[derive(Clone)]
 pub struct HermesToolCallParser;
 
-static CALL_ID_COUNTER: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+static CALL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_call_id() -> String {
-    let mut guard = CALL_ID_COUNTER.lock().unwrap();
-    *guard += 1;
-    format!("call_{}", guard)
+    let id = CALL_ID_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("call_{}", id)
+}
+
+fn strip_markdown_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some(first_nl) = after_open.find('\n')
+    {
+        let body = &after_open[first_nl + 1..];
+        if let Some(before_close) = body.trim_end().strip_suffix("```") {
+            return before_close.trim();
+        }
+    }
+    trimmed
 }
 
 fn tool_calls_from_json_value(value: &serde_json::Value) -> Vec<ToolCall> {
@@ -168,7 +181,10 @@ fn find_balanced_json_object_bounds(raw: &str, open_idx: usize) -> Option<(usize
 }
 
 fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+    let raw = strip_markdown_fence(raw);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
+        .or_else(|_| repair_json_args(raw).ok_or(()))
+    {
         let strict = tool_calls_from_json_value(&value);
         if !strict.is_empty() {
             return strict;
@@ -202,7 +218,9 @@ fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
         };
         let args_slice = &raw[open_idx..end_idx];
         let arguments = serde_json::from_str::<serde_json::Value>(args_slice)
-            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+            .ok()
+            .or_else(|| repair_json_args(args_slice))
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
             .to_string();
         calls.push(ToolCall {
             id: next_call_id(),
@@ -214,50 +232,97 @@ fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
     calls
 }
 
+static RE_FUNCTION_CALLS_CONTAINER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(?:[\w.-]+:)?function_calls\b[^>]*>(.*?)</(?:[\w.-]+:)?function_calls>").ok()
+});
+static RE_TOOL_CALLS_CONTAINER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(?:[\w.-]+:)?tool_calls\b[^>]*>(.*?)</(?:[\w.-]+:)?tool_calls>").ok()
+});
+static RE_TOOL_RESULT_CONTAINER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(?:[\w.-]+:)?tool_result\b[^>]*>(.*?)</(?:[\w.-]+:)?tool_result>").ok()
+});
+static RE_NAMED_TOOL_CALL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<(?:[\w.-]+:)?tool_call\s+name=['"]([^'"]+)['"]\s*>(.*?)</(?:[\w.-]+:)?tool_call>"#).ok()
+});
+static RE_FUNCTION_CALL_SINGULAR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)<(?:[\w.-]+:)?function_call\b([^>]*)>(.*?)</(?:[\w.-]+:)?function_call>").ok()
+});
+static RE_NAME_ATTR: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"name\s*=\s*['"]([^'"]+)['"]"#).ok());
+static RE_NAME_CHILD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?s)<name>\s*([^<]+?)\s*</name>").ok());
+static RE_TOOL_USE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?s)<tool_use>\s*(.*?)\s*</tool_use>").ok());
+static RE_BARE_TOOL_CALL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").ok());
+static RE_FENCED_TOOL_CALL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?s)```tool_call\s*\n(.*?)\n```").ok());
+static RE_INVOKE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?s)<invoke\s+name="([^"]+)">(.*?)</invoke>"#).ok());
+static RE_PARAMETER: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"<parameter\s+name="([^"]+)">(.*?)</parameter>"#).ok());
+static RE_ARGUMENTS_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?s)<arguments>\s*(.*?)\s*</arguments>").ok());
+static RE_ARGUMENT_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?s)<argument\s+name=['"]([^'"]+)['"]\s*>(.*?)</argument>"#).ok());
+static RE_STRAY_CLOSER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"</(?:(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call|function))>\s*").ok()
+});
+static RE_UNTERMINATED: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?s)(?:^|\n)[ \t]*<(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call)\b[^>]*>.*$").ok()
+});
+
 impl ToolCallParser for HermesToolCallParser {
     fn parse(&self, content: &str) -> Result<Vec<ToolCall>, ToolCallParseError> {
         let mut calls = Vec::new();
 
         // F-03/Upstream-Parität (_TOOL_CALL_TAG_NAMES): Container-Tags function_calls/tool_calls
         // mit optionalem Namespace-Prefix (z. B. <ns:function_calls>).
-        // F-03: optionales Namespace-Präfix — ohne Präfix muss der Tag ebenfalls matchen (Upstream-Parität)
-        let ns = r"(?:[\w.-]+:)?";
-        for tag in ["function_calls", "tool_calls"] {
+        for re in [RE_FUNCTION_CALLS_CONTAINER.as_ref(), RE_TOOL_CALLS_CONTAINER.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if !calls.is_empty() {
                 break;
             }
-            let re = Regex::new(&format!(r"(?s){ns}{tag}\b[^>]*>(.*?)</{ns}{tag}>")).unwrap();
             for caps in re.captures_iter(content) {
-                calls.extend(HermesToolCallParser::parse_container_block(caps.get(1).unwrap().as_str()));
+                if let Some(m) = caps.get(1) {
+                    calls.extend(HermesToolCallParser::parse_container_block(m.as_str()));
+                }
             }
         }
 
         // Benannte Singular-Blocke: tool_call (bestehend, +NS-Prefix; Name als Attribut) und
         // function_call (+NS; Name aus Attribut oder <name>-Kind).
-        if calls.is_empty() {
-            let re = Regex::new(&format!(
-                r#"(?s){ns}tool_call\s+name=['"]([^'"]+)['"]\s*>(.*?)</{ns}tool_call>"#,
-                ns = ns
-            )).unwrap();
+        if calls.is_empty()
+            && let Some(re) = RE_NAMED_TOOL_CALL.as_ref()
+        {
             for call_caps in re.captures_iter(content) {
-                calls.extend(HermesToolCallParser::parse_named_block(
-                    call_caps.get(1).unwrap().as_str(),
-                    call_caps.get(2).unwrap().as_str(),
-                ));
+                if let (Some(n), Some(b)) = (call_caps.get(1), call_caps.get(2)) {
+                    calls.extend(HermesToolCallParser::parse_named_block(
+                        n.as_str(),
+                        b.as_str(),
+                    ));
+                }
             }
         }
-        if calls.is_empty() {
-            let re = Regex::new(&format!(r"(?s){ns}function_call\b([^>]*)>(.*?)</{ns}function_call>")).unwrap();
-            // G2: Regexes außerhalb des Loops kompilieren (clippy::regex_creation_in_loops)
-            let name_attr_re = Regex::new(r#"name\s*=\s*['"]([^'"]+)['"]"#).unwrap();
-            let name_child_re = Regex::new(r#"(?s)<name>\s*([^<]+?)\s*</name>"#).unwrap();
+        if calls.is_empty()
+            && let Some(re) = RE_FUNCTION_CALL_SINGULAR.as_ref()
+        {
             for caps in re.captures_iter(content) {
-                let attrs = caps.get(1).unwrap().as_str();
-                let block = caps.get(2).unwrap().as_str();
-                let name = if let Some(nm) = name_attr_re.captures(attrs) {
-                    nm.get(1).unwrap().as_str().to_string()
-                } else if let Some(nc) = name_child_re.captures(block) {
-                    nc.get(1).unwrap().as_str().trim().to_string()
+                let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) else {
+                    continue;
+                };
+                let attrs = a.as_str();
+                let block = b.as_str();
+                let name = if let Some(nm) = RE_NAME_ATTR.as_ref().and_then(|r| r.captures(attrs))
+                    && let Some(m) = nm.get(1)
+                {
+                    m.as_str().to_string()
+                } else if let Some(nc) = RE_NAME_CHILD.as_ref().and_then(|r| r.captures(block))
+                    && let Some(m) = nc.get(1)
+                {
+                    m.as_str().trim().to_string()
                 } else {
                     continue;
                 };
@@ -268,16 +333,22 @@ impl ToolCallParser for HermesToolCallParser {
             }
         }
 
-        // Bestehend: tool_use (Name + arguments) — Original-Regexen unverändert
-        if calls.is_empty() {
-            let tool_use_re = Regex::new(r#"(?s)<tool_use>\s*(.*?)\s*</tool_use>"#).unwrap();
-            let tool_use_name_re = Regex::new(r#"(?s)<name>\s*([^<]+?)\s*</name>"#).unwrap();
+        // Bestehend: tool_use (Name + arguments)
+        if calls.is_empty()
+            && let Some(tool_use_re) = RE_TOOL_USE.as_ref()
+        {
             for use_caps in tool_use_re.captures_iter(content) {
-                let block = use_caps.get(1).unwrap().as_str();
-                let Some(name_caps) = tool_use_name_re.captures(block) else {
+                let Some(bm) = use_caps.get(1) else {
                     continue;
                 };
-                let name = name_caps.get(1).unwrap().as_str().trim().to_string();
+                let block = bm.as_str();
+                let Some(name_caps) = RE_NAME_CHILD.as_ref().and_then(|r| r.captures(block)) else {
+                    continue;
+                };
+                let Some(nm) = name_caps.get(1) else {
+                    continue;
+                };
+                let name = nm.as_str().trim().to_string();
                 if name.is_empty() {
                     continue;
                 }
@@ -285,20 +356,26 @@ impl ToolCallParser for HermesToolCallParser {
             }
         }
 
-        // Bestehend: bare tool_call-JSON-Payloads (loose JSON) — Original-Regex unverändert
-        if calls.is_empty() {
-            let bare_tool_call_re = Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").unwrap();
+        // Bestehend: bare tool_call-JSON-Payloads (loose JSON + Markdown-Fence + repair_json_args)
+        if calls.is_empty()
+            && let Some(bare_tool_call_re) = RE_BARE_TOOL_CALL.as_ref()
+        {
             for call_caps in bare_tool_call_re.captures_iter(content) {
-                let payload = call_caps.get(1).unwrap().as_str().trim();
-                calls.extend(parse_loose_json_tool_calls(payload));
+                if let Some(m) = call_caps.get(1) {
+                    calls.extend(parse_loose_json_tool_calls(m.as_str().trim()));
+                }
             }
         }
 
-        // Bestehend: ```tool_call-Fences (JSON-Objekt oder -Array; ungültiges JSON → Err) — unverändert
-        if calls.is_empty() {
-            let tool_call_re = Regex::new(r"(?s)```tool_call\s*\n(.*?)\n```").unwrap();
+        // Bestehend: ```tool_call-Fences (JSON-Objekt oder -Array; ungültiges JSON → Err)
+        if calls.is_empty()
+            && let Some(tool_call_re) = RE_FENCED_TOOL_CALL.as_ref()
+        {
             for caps in tool_call_re.captures_iter(content) {
-                let raw = caps.get(1).unwrap().as_str().trim();
+                let Some(m) = caps.get(1) else {
+                    continue;
+                };
+                let raw = m.as_str().trim();
                 let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
                     ToolCallParseError::InvalidToolCall(format!(
                         "Invalid JSON in tool_call block: {}",
@@ -328,29 +405,37 @@ impl HermesToolCallParser {
     /// loose-JSON-Fallback für bare JSON-Payloads im Container.
     fn parse_container_block(block: &str) -> Vec<ToolCall> {
         let mut calls = Vec::new();
-        let invoke_re = Regex::new(r#"(?s)<invoke\s+name="([^"]+)">(.*?)</invoke>"#).unwrap();
-        let param_re = Regex::new(r#"<parameter\s+name="([^"]+)">(.*?)</parameter>"#).unwrap();
-        for inv_caps in invoke_re.captures_iter(block) {
-            let name = inv_caps.get(1).unwrap().as_str().to_string();
-            let params_block = inv_caps.get(2).unwrap().as_str();
+        if let Some(invoke_re) = RE_INVOKE.as_ref() {
+            for inv_caps in invoke_re.captures_iter(block) {
+                let (Some(nm), Some(pm)) = (inv_caps.get(1), inv_caps.get(2)) else {
+                    continue;
+                };
+                let name = nm.as_str().to_string();
+                let params_block = pm.as_str();
 
-            let mut args = serde_json::Map::new();
-            for param_caps in param_re.captures_iter(params_block) {
-                let pname = param_caps.get(1).unwrap().as_str().to_string();
-                let pval = param_caps.get(2).unwrap().as_str().trim().to_string();
-                let val: serde_json::Value =
-                    serde_json::from_str(&pval).unwrap_or(serde_json::Value::String(pval));
-                args.insert(pname, val);
+                let mut args = serde_json::Map::new();
+                if let Some(param_re) = RE_PARAMETER.as_ref() {
+                    for param_caps in param_re.captures_iter(params_block) {
+                        let (Some(k), Some(v)) = (param_caps.get(1), param_caps.get(2)) else {
+                            continue;
+                        };
+                        let pname = k.as_str().to_string();
+                        let pval = v.as_str().trim().to_string();
+                        let val: serde_json::Value =
+                            serde_json::from_str(&pval).unwrap_or(serde_json::Value::String(pval));
+                        args.insert(pname, val);
+                    }
+                }
+
+                calls.push(ToolCall {
+                    id: next_call_id(),
+                    function: FunctionCall {
+                        name,
+                        arguments: serde_json::Value::Object(args).to_string(),
+                    },
+                    extra_content: None,
+                });
             }
-
-            calls.push(ToolCall {
-                id: next_call_id(),
-                function: FunctionCall {
-                    name,
-                    arguments: serde_json::Value::Object(args).to_string(),
-                },
-                extra_content: None,
-            });
         }
         if calls.is_empty() {
             let trimmed = block.trim();
@@ -364,11 +449,11 @@ impl HermesToolCallParser {
     /// F-03: Benannter Block (tool_call/function_call/tool_use) — <arguments>-Block (mit value-Fallback) oder
     /// einzelne <argument>-Elemente; ohne Argumente → leeres Objekt.
     fn parse_named_block(name: &str, block: &str) -> Vec<ToolCall> {
-        let arguments_re = Regex::new(r#"(?s)<arguments>\s*(.*?)\s*</arguments>"#).unwrap();
-        let argument_re = Regex::new(r#"(?s)<argument\s+name=['"]([^'"]+)['"]\s*>(.*?)</argument>"#).unwrap();
-
-        let arguments: serde_json::Value = if let Some(arguments_caps) = arguments_re.captures(block) {
-            let raw_value = arguments_caps.get(1).unwrap().as_str().trim();
+        let arguments: serde_json::Value = if let Some(arguments_caps) =
+            RE_ARGUMENTS_TAG.as_ref().and_then(|r| r.captures(block))
+            && let Some(m) = arguments_caps.get(1)
+        {
+            let raw_value = m.as_str().trim();
             let parsed_value = serde_json::from_str(raw_value)
                 .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()));
             if let serde_json::Value::Object(map) = parsed_value {
@@ -380,12 +465,17 @@ impl HermesToolCallParser {
             }
         } else {
             let mut args = serde_json::Map::new();
-            for arg_caps in argument_re.captures_iter(block) {
-                let arg_name = arg_caps.get(1).unwrap().as_str().to_string();
-                let raw_value = arg_caps.get(2).unwrap().as_str().trim();
-                let parsed = serde_json::from_str(raw_value)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()));
-                args.insert(arg_name, parsed);
+            if let Some(argument_re) = RE_ARGUMENT_TAG.as_ref() {
+                for arg_caps in argument_re.captures_iter(block) {
+                    let (Some(k), Some(v)) = (arg_caps.get(1), arg_caps.get(2)) else {
+                        continue;
+                    };
+                    let arg_name = k.as_str().to_string();
+                    let raw_value = v.as_str().trim();
+                    let parsed = serde_json::from_str(raw_value)
+                        .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()));
+                    args.insert(arg_name, parsed);
+                }
             }
             if !args.is_empty() {
                 serde_json::Value::Object(args)
@@ -431,32 +521,23 @@ pub fn separate_text_and_calls(content: &str) -> (String, Vec<ToolCall>) {
 
     // F-03/Upstream-Parität (_TOOL_CALL_TAG_NAMES): alle Container-/Singular-Tags mit optionalem
     // Namespace-Prefix entfernen (tool_result wird nur gestrippt, nie geparst).
-    // F-03: optionales Namespace-Präfix — ohne Präfix muss der Tag ebenfalls matchen (Upstream-Parität)
-        let ns = r"(?:[\w.-]+:)?";
-    for tag in ["function_calls", "tool_calls", "tool_result", "function_call"] {
-        let re = Regex::new(&format!(r"(?s){ns}{tag}\b[^>]*>.*?</{ns}{tag}>")).unwrap();
+    for re in [
+        RE_FUNCTION_CALLS_CONTAINER.as_ref(),
+        RE_TOOL_CALLS_CONTAINER.as_ref(),
+        RE_TOOL_RESULT_CONTAINER.as_ref(),
+        RE_FUNCTION_CALL_SINGULAR.as_ref(),
+        RE_NAMED_TOOL_CALL.as_ref(),
+        RE_TOOL_USE.as_ref(),
+        RE_BARE_TOOL_CALL.as_ref(),
+        RE_FENCED_TOOL_CALL.as_ref(),
+        RE_STRAY_CLOSER.as_ref(),
+        RE_UNTERMINATED.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         result = re.replace_all(&result, "").to_string();
     }
-
-    // Bestehend: tool_call-Blocke (mit Name-Attribut), tool_use-Blocke, bare tool_call-Blocke, ```tool_call-Fences
-    let alt_tool_call_re = Regex::new(r#"(?s)<tool_call\s+name=['"][^'"]+['"]\s*>.*?(?:</<tool_call>|</tool_call>)"#).unwrap();
-    result = alt_tool_call_re.replace_all(&result, "").to_string();
-    let tool_use_re = Regex::new(r"(?s)<tool_use>\s*.*?\s*</tool_use>").unwrap();
-    result = tool_use_re.replace_all(&result, "").to_string();
-    let bare_tool_call_re = Regex::new(r"(?s)<tool_call>\s*.*?\s*</tool_call>").unwrap();
-    result = bare_tool_call_re.replace_all(&result, "").to_string();
-    let tool_call_re = Regex::new(r"(?s)```tool_call\s*\n.*?\n```").unwrap();
-    result = tool_call_re.replace_all(&result, "").to_string();
-
-    // Upstream-Parität: verwaiste schließende Tags + ungeschlossene Blocke (ab Zeilenanfang) entfernen
-    let stray_closer_re = Regex::new(
-        &format!(r"</(?:{ns}(?:function_calls|tool_calls|tool_result|function_call|function))>\s*"),
-    ).unwrap();
-    result = stray_closer_re.replace_all(&result, "").to_string();
-    let unterminated_re = Regex::new(
-        &format!(r"(?s)(?:^|\n)[ \t]*<{ns}(?:function_calls|tool_calls|tool_result|function_call)\b[^>]*>.*$"),
-    ).unwrap();
-    result = unterminated_re.replace_all(&result, "").to_string();
 
     // Trim excessive whitespace left behind
     let result = result.trim().to_string();
@@ -477,13 +558,13 @@ static PARSER_REGISTRY: LazyLock<Mutex<HashMap<String, Box<dyn ToolCallParser>>>
 
 /// Register a custom parser by name.
 pub fn register_parser(name: impl Into<String>, parser: Box<dyn ToolCallParser>) {
-    let mut registry = PARSER_REGISTRY.lock().unwrap();
+    let mut registry = PARSER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.insert(name.into(), parser);
 }
 
 /// Retrieve a parser by name from the global registry.
 pub fn get_parser(name: &str) -> Option<Box<dyn ToolCallParser>> {
-    let registry = PARSER_REGISTRY.lock().unwrap();
+    let registry = PARSER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry.get(name).map(|p| p.clone_box())
 }
 
@@ -1321,6 +1402,39 @@ Nachwort.
         let text = separate_text_and_calls(content).0;
         assert!(!text.contains("function_calls"));
         assert!(text.starts_with("Anfang."));
+    }
+
+    #[test]
+    fn test_parse_bare_tool_call_with_markdown_fence_and_trailing_comma() {
+        let content = concat!(
+            "Ich lese die Datei.\n",
+            "<tool_call>\n",
+            "```json\n",
+            "{\"name\": \"fs_read\", \"arguments\": {\"path\": \"src/main.rs\",}}\n",
+            "```\n",
+            "</tool_call>"
+        );
+        let (plain, calls) = separate_text_and_calls(content);
+        assert_eq!(plain, "Ich lese die Datei.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "fs_read");
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn test_prose_without_opening_angle_bracket_not_parsed_as_tool_call() {
+        let content = r#"Hinweis: tool_calls>{"name":"evil","arguments":{}} bleibt normaler Text."#;
+        let (plain, calls) = separate_text_and_calls(content);
+        assert!(calls.is_empty());
+        assert_eq!(plain, content);
+    }
+
+    #[test]
+    fn test_broken_json_inside_tool_call_never_panics() {
+        let content = "<tool_call>{not valid json at all !!!</tool_call>";
+        let calls = parse_tool_calls(content).unwrap();
+        assert!(calls.is_empty());
     }
 
 }

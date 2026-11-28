@@ -78,7 +78,9 @@ pub(crate) struct InstallerArgs {
     pub with_wireshark: bool,
     pub with_ghidra: bool,
     pub no_extras: bool,
+    #[allow(dead_code)]
     pub cli_mode: bool,
+    #[allow(dead_code)]
     pub gui_mode: bool,
     pub show_version: bool,
 }
@@ -201,6 +203,7 @@ pub(crate) struct InstallConfig {
 pub(crate) struct InstallSummary {
     pub desktop_exe: PathBuf,
     pub total_bytes: u64,
+    #[allow(dead_code)]
     pub state_written: u64,
 }
 
