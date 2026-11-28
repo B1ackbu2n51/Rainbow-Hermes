@@ -20,7 +20,7 @@
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Based%20on-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Based on Nous Research Hermes Agent"></a>
 </p>
 
-**Rainbow Hermes (Rusty Hermes)** is an independent, **100% native Rust** implementation and Desktop/CLI evolution of [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent), built as a 17-crate Cargo workspace (`0` Electron, `0` mandatory Python/Node.js in the core). It keeps the closed learning loop, skill system, FTS5 session recall, and tool/plugin parity while shipping as fast, self-contained Windows and Linux binaries.
+**Rainbow Hermes (Rusty Hermes)** is an independent, **100% native Rust** implementation and Desktop/CLI evolution of [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent), built as a 17-crate Cargo workspace (`0` Electron, `0` mandatory Python/Node.js in the core). It implements the closed learning loop, skill system, FTS5 session recall, and core tool/plugin workflows natively in Rust (while some niche subsystems such as remote Kanban worker spawning, cloud video generation, and `seam-stub` connectors remain stubs or optional Python bridges).
 
 Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `hermes model` or directly in the Desktop UI — no code changes, no lock-in.
 

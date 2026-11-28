@@ -666,6 +666,49 @@ async fn gateway_token_gate_enforces_bearer_auth_and_allows_health() {
         client.get(format!("{base_local}/api/status")).send().await.unwrap().status(),
         reqwest::StatusCode::OK
     );
+    // DNS-Rebinding protection: foreign Host header on loopback must be 403
+    assert_eq!(
+        client
+            .get(format!("{base_local}/api/status"))
+            .header("Host", "evil.attacker.com:8808")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    // Browser-CSRF protection: foreign Origin or Sec-Fetch-Site: cross-site must be 403
+    assert_eq!(
+        client
+            .get(format!("{base_local}/api/status"))
+            .header("Origin", "https://evil.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_local}/api/status"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    // Local Origin (localhost / tauri://localhost) must be allowed
+    assert_eq!(
+        client
+            .get(format!("{base_local}/api/status"))
+            .header("Origin", "tauri://localhost")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
     h_local.abort();
 
     // 2) Non-loopback LAN peer enforces Bearer / ?token=
@@ -709,6 +752,7 @@ async fn gateway_token_gate_enforces_bearer_auth_and_allows_health() {
             .status(),
         reqwest::StatusCode::OK
     );
+    // Regular REST route must reject ?token= query auth to prevent URL/log leakage
     assert_eq!(
         client
             .get(format!("{base}/api/status?token=secret-tok-123"))
@@ -716,7 +760,21 @@ async fn gateway_token_gate_enforces_bearer_auth_and_allows_health() {
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::OK
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    // Browser-triggered remote endpoint accepts ?token= and sets Referrer-Policy: no-referrer
+    let remote_resp = client
+        .get(format!("{base}/api/remote/session?token=secret-tok-123"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(remote_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        remote_resp
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
     );
     h_remote.abort();
 }

@@ -1270,9 +1270,15 @@ fn install_python_for_console(on_progress: &mut dyn FnMut(u8, &str)) {
             81,
             "⏳ Lade offiziellen Python 3.14.10 Installer (python.org) herunter...",
         );
-        let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+        let script = "$ErrorActionPreference = 'Stop'; \
+                      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
                       $exe = Join-Path $env:TEMP 'python-3.14.10-amd64.exe'; \
                       Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe' -OutFile $exe; \
+                      $sig = Get-AuthenticodeSignature -FilePath $exe; \
+                      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') { \
+                          Remove-Item $exe -Force -ErrorAction SilentlyContinue; \
+                          throw 'Python installer Authenticode signature verification failed'; \
+                      }; \
                       Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait; \
                       Remove-Item $exe -Force -ErrorAction SilentlyContinue";
         let _ = spawn_silent_command("powershell")
@@ -1326,8 +1332,15 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
              $tmp = Join-Path $env:TEMP ('hermes-node-' + [guid]::NewGuid().ToString('N')); \
              $dest = '{ps_dest}'; \
              try {{ \
-                 Write-Host ('Lade node-' + $ver + '-win-x64.zip herunter...'); \
-                 Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/node-' + $ver + '-win-x64.zip') -OutFile $zip; \
+                 $archiveName = 'node-' + $ver + '-win-x64.zip'; \
+                 Write-Host ('Lade ' + $archiveName + ' & SHASUMS256.txt herunter...'); \
+                 $sums = (Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/SHASUMS256.txt') -UseBasicParsing).Content; \
+                 $expectedLine = ($sums -split \"`n\") | Where-Object {{ $_ -match ([regex]::Escape($archiveName) + '$') }} | Select-Object -First 1; \
+                 if (-not $expectedLine) {{ throw ('SHA-256 Eintrag fehlt fuer ' + $archiveName) }}; \
+                 $expectedHash = ($expectedLine -split '\\s+')[0].Trim().ToLower(); \
+                 Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/' + $archiveName) -OutFile $zip; \
+                 $actualHash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower(); \
+                 if ($actualHash -ne $expectedHash) {{ throw ('Node.js SHA-256 Pruefung fehlgeschlagen: ' + $actualHash + ' != ' + $expectedHash) }}; \
                  Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
                  $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1; \
                  if (-not $inner) {{ throw 'Entpacktes Node.js-Verzeichnis fehlt' }}; \
@@ -1602,11 +1615,26 @@ fn install_voice_venv(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str)) 
     if has_piper_pkg {
         let voices_dir = state_root.join("voices");
         let _ = fs::create_dir_all(&voices_dir);
-        let dl_py = "import os, sys, urllib.request; \
+        let dl_py = "import hashlib, json, os, re, sys, urllib.request; \
                      req = urllib.request.Request(sys.argv[1], headers={'User-Agent': 'RustyHermesInstaller'}); \
                      tmp = sys.argv[2] + '.part'; \
-                     with urllib.request.urlopen(req, timeout=45) as r, open(tmp, 'wb') as f: \
-                         f.write(r.read()); \
+                     h = hashlib.sha256(); \
+                     total = 0; \
+                     with urllib.request.urlopen(req, timeout=45) as r: \
+                         etag = (r.headers.get('X-Linked-Etag') or r.headers.get('ETag') or '').strip('\"\\' '); \
+                         with open(tmp, 'wb') as f: \
+                             while True: \
+                                 chunk = r.read(65536); \
+                                 if not chunk: break; \
+                                 h.update(chunk); \
+                                 f.write(chunk); \
+                                 total += len(chunk); \
+                     if total == 0: \
+                         os.remove(tmp); sys.exit('Empty download'); \
+                     if re.fullmatch(r'[0-9a-fA-F]{64}', etag) and h.hexdigest().lower() != etag.lower(): \
+                         os.remove(tmp); sys.exit('SHA-256 mismatch against ETag'); \
+                     if sys.argv[2].endswith('.json'): \
+                         with open(tmp, 'r', encoding='utf-8') as jf: json.load(jf); \
                      os.replace(tmp, sys.argv[2])";
         let files = [
             (
@@ -2025,8 +2053,25 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
         TMP_DIR="$(mktemp -d)"
         cleanup() { rm -rf "$TMP_DIR"; }
         trap cleanup EXIT
+        TAR_NAME="node-${VER}-linux-${HERMES_NODE_ARCH}.tar.xz"
         TAR_PATH="$TMP_DIR/node.tar.xz"
-        fetch_to_file "https://nodejs.org/dist/${VER}/node-${VER}-linux-${HERMES_NODE_ARCH}.tar.xz" "$TAR_PATH"
+        SUM_PATH="$TMP_DIR/SHASUMS256.txt"
+        fetch_to_file "https://nodejs.org/dist/${VER}/SHASUMS256.txt" "$SUM_PATH"
+        EXPECTED_HASH="$(grep "  ${TAR_NAME}$" "$SUM_PATH" | awk '{print $1}' | head -n1)"
+        if [ -z "$EXPECTED_HASH" ]; then
+            echo "Node.js SHA-256 entry missing for $TAR_NAME" >&2
+            exit 1
+        fi
+        fetch_to_file "https://nodejs.org/dist/${VER}/${TAR_NAME}" "$TAR_PATH"
+        if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_HASH="$(sha256sum "$TAR_PATH" | awk '{print $1}')"
+        else
+            ACTUAL_HASH="$(shasum -a 256 "$TAR_PATH" | awk '{print $1}')"
+        fi
+        if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+            echo "Node.js SHA-256 mismatch: $ACTUAL_HASH != $EXPECTED_HASH" >&2
+            exit 1
+        fi
         mkdir -p "$TMP_DIR/extract"
         tar -xJf "$TAR_PATH" -C "$TMP_DIR/extract"
         INNER="$(find "$TMP_DIR/extract" -mindepth 1 -maxdepth 1 -type d | head -n1)"

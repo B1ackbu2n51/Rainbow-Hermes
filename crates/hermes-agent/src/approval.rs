@@ -13,6 +13,40 @@ use std::collections::{HashMap, HashSet};
 /// Default-Wartezeit auf die Nutzerentscheidung in Sekunden (config: `security.approval_timeout`).
 pub const APPROVAL_TIMEOUT_SECS: u64 = 300;
 
+/// Fail-closed Freigabemodus-Parsing (`Manual` für unbekannte/Tippfehler-Werte).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Manual,
+    Smart,
+    Auto,
+}
+
+impl ApprovalMode {
+    pub fn parse(raw: &str) -> Self {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty()
+            || matches!(norm.as_str(), "smart" | "intelligent" | "smart approval")
+            || (norm.contains("smart") && !norm.contains("immer") && !norm.contains("manual"))
+        {
+            Self::Smart
+        } else if matches!(norm.as_str(), "always" | "manual" | "strict" | "manuell")
+            || norm.contains("immer")
+        {
+            Self::Manual
+        } else if matches!(
+            norm.as_str(),
+            "auto" | "off" | "trust" | "trusted" | "vertrauenswürdig" | "vertrauenswuerdig"
+        ) || norm.starts_with("vertrauenswürdig")
+            || norm.starts_with("vertrauenswuerdig")
+        {
+            Self::Auto
+        } else {
+            // Fail-closed: unbekannte oder vertippte Modi fallen auf Manual zurück.
+            Self::Manual
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
@@ -445,6 +479,24 @@ mod tests {
             !is_pattern_approved("sess2", &key),
             "Memory ist pro Session getrennt"
         );
+    }
+
+    #[test]
+    fn test_approval_mode_parse_fail_closed() {
+        assert_eq!(ApprovalMode::parse(""), ApprovalMode::Smart);
+        assert_eq!(ApprovalMode::parse("smart"), ApprovalMode::Smart);
+        assert_eq!(ApprovalMode::parse("Smart Approval"), ApprovalMode::Smart);
+        assert_eq!(ApprovalMode::parse("manual"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("always"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("strict"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("Immer nachfragen"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("auto"), ApprovalMode::Auto);
+        assert_eq!(ApprovalMode::parse("off"), ApprovalMode::Auto);
+        assert_eq!(ApprovalMode::parse("Vertrauenswürdig (Auto)"), ApprovalMode::Auto);
+        // Unbekannte / Tippfehler / "untrusted" müssen fail-closed auf Manual landen:
+        assert_eq!(ApprovalMode::parse("untrusted"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("strcit"), ApprovalMode::Manual);
+        assert_eq!(ApprovalMode::parse("unknown_mode"), ApprovalMode::Manual);
     }
 
     #[test]

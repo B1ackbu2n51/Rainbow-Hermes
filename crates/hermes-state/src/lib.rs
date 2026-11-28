@@ -705,8 +705,53 @@ pub struct SwappedDb {
     inner: Arc<SwappedDbInner>,
 }
 
+/// Append-only Pool von `Arc<T>`: Elemente werden niemals entfernt oder ersetzt,
+/// sodass einmal zurückgegebene Rohzeiger (`&*Arc::as_ptr(...)`) für die gesamte
+/// Lebensdauer von `SwappedDbInner` gültig bleiben, selbst wenn der `Vec` reallokiert.
+struct AppendOnlyArcPool<T>(std::sync::Mutex<Vec<Arc<T>>>);
+
+impl<T> AppendOnlyArcPool<T> {
+    fn new(initial: Arc<T>) -> Self {
+        Self(std::sync::Mutex::new(vec![initial]))
+    }
+
+    fn get_cloned(&self, idx: usize) -> Arc<T> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard[idx])
+    }
+
+    fn push_if_absent(&self, item: Arc<T>) -> usize {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|d| Arc::ptr_eq(d, &item)) {
+            pos
+        } else {
+            guard.push(item);
+            guard.len() - 1
+        }
+    }
+
+    fn ptr_at(&self, idx: usize) -> *const T {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::as_ptr(guard.get(idx).expect("current index in range"))
+    }
+
+    fn ptr_for_arc(&self, item: &Arc<T>) -> *const T {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.iter().find(|d| Arc::ptr_eq(d, item)) {
+            Arc::as_ptr(existing)
+        } else {
+            guard.push(Arc::clone(item));
+            Arc::as_ptr(guard.last().expect("just pushed"))
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 struct SwappedDbInner {
-    kept: std::sync::Mutex<Vec<Arc<StateDb>>>,
+    kept: AppendOnlyArcPool<StateDb>,
     current: std::sync::atomic::AtomicUsize,
 }
 
@@ -740,7 +785,7 @@ impl SwappedDb {
     pub fn new(db: Arc<StateDb>) -> Self {
         Self {
             inner: Arc::new(SwappedDbInner {
-                kept: std::sync::Mutex::new(vec![db]),
+                kept: AppendOnlyArcPool::new(db),
                 current: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
@@ -751,54 +796,40 @@ impl SwappedDb {
         if let Some(scoped) = current_scoped_profile_db() {
             return scoped;
         }
-        let kept = self.inner.kept.lock().unwrap();
         let idx = self.inner.current.load(std::sync::atomic::Ordering::SeqCst);
-        kept[idx].clone()
+        self.inner.kept.get_cloned(idx)
     }
 
     /// Verankert einen DB-Handle im `kept`-Pool ohne den globalen Index für andere Tasks umzuschalten.
     pub fn ensure_kept(&self, db: &Arc<StateDb>) {
-        let mut kept = self.inner.kept.lock().unwrap();
-        if !kept.iter().any(|d| Arc::ptr_eq(d, db)) {
-            kept.push(Arc::clone(db));
-        }
+        self.inner.kept.push_if_absent(Arc::clone(db));
     }
 
     /// Hot-Swap der aktiven Profil-DB; die alte bleibt in `kept` (keine UAF).
     /// Bereits geöffnete DBs werden per Pointer wiederverwendet (keine doppelte Verbindung).
     pub fn swap(&self, new_db: Arc<StateDb>) {
-        let mut kept = self.inner.kept.lock().unwrap();
-        if let Some(pos) = kept.iter().position(|d| Arc::ptr_eq(d, &new_db)) {
-            drop(kept);
-            self.inner.current.store(pos, std::sync::atomic::Ordering::SeqCst);
-        } else {
-            kept.push(new_db);
-            self.inner.current.store(kept.len() - 1, std::sync::atomic::Ordering::SeqCst);
-        }
+        let pos = self.inner.kept.push_if_absent(new_db);
+        self.inner.current.store(pos, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Anzahl der geöffneten Profil-DBs (Diagnostics).
     pub fn opened_count(&self) -> usize {
-        self.inner.kept.lock().unwrap().len()
+        self.inner.kept.len()
     }
 }
 
 impl std::ops::Deref for SwappedDb {
     type Target = StateDb;
     fn deref(&self) -> &StateDb {
+        // SAFETY: `AppendOnlyArcPool` erlaubt nur das Hinzufügen (nie Entfernen/Überschreiben)
+        // von `Arc<StateDb>`. Die `Arc`-Allokation bleibt daher für die gesamte Lebensdauer von
+        // `SwappedDbInner` gültig (unabhängig von `Vec`-Reallokationen). `StateDb` nutzt nur
+        // Interior Mutability (`Mutex<Connection>`).
         if let Some(scoped) = current_scoped_profile_db() {
-            let mut kept = self.inner.kept.lock().unwrap();
-            if let Some(existing) = kept.iter().find(|d| Arc::ptr_eq(d, &scoped)) {
-                return unsafe { &*Arc::as_ptr(existing) };
-            }
-            kept.push(scoped);
-            return unsafe { &*Arc::as_ptr(kept.last().expect("just pushed")) };
+            return unsafe { &*self.inner.kept.ptr_for_arc(&scoped) };
         }
-        let kept = self.inner.kept.lock().unwrap();
         let idx = self.inner.current.load(std::sync::atomic::Ordering::SeqCst);
-        // SAFETY: `kept` hält ein Arc, das die Allokation für die Lebensdauer des
-        // SwappedDb am Leben erhält; StateDb mutiert nur über Interior Mutability.
-        unsafe { &*Arc::as_ptr(kept.get(idx).expect("current index in range")) }
+        unsafe { &*self.inner.kept.ptr_at(idx) }
     }
 }
 

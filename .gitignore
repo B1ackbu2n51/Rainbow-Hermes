@@ -26,3 +26,20 @@ tools/python-*/
 tools/ripgrep-*/
 tools/uv-*/
 *.apk
+
+# Third-party / upstream skills (kept locally on disk, excluded from public Git repo)
+/optional-skills/
+/skills/*
+!/skills/AGENTS.md
+!/skills/dependency-security-hygiene/
+!/skills/hermes-rust-port/
+!/skills/struktur-analyse/
+!/skills/subagent-delegation/
+!/skills/weather-visualizer/
+/default-state/skills/*
+!/default-state/skills/AGENTS.md
+!/default-state/skills/dependency-security-hygiene/
+!/default-state/skills/hermes-rust-port/
+!/default-state/skills/struktur-analyse/
+!/default-state/skills/subagent-delegation/
+!/default-state/skills/weather-visualizer/

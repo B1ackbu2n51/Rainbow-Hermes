@@ -38,6 +38,16 @@ mod swapped_db_tests {
         let sw2 = sw.clone();
         sw.swap(db_b.clone());
         assert_eq!(sw2.get_config("probe").ok().flatten(), Some("B".to_string()));
+
+        // Append-Only-Pool: 40 weitere Swaps erzwingen Vec-Reallokationen; gehaltene &StateDb-Referenz bleibt gültig.
+        let held_ref: &hermes_state::StateDb = &*sw;
+        for i in 0..40 {
+            let db_n = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+            db_n.set_config("idx", &i.to_string()).ok();
+            sw.swap(db_n);
+        }
+        assert_eq!(held_ref.get_config("probe").ok().flatten(), Some("B".to_string()));
+        assert_eq!(sw.opened_count(), 42);
     }
 }
 
@@ -543,24 +553,67 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// K-01: Optionales API-Token-Gate. Ohne gesetztes HERMES_GATEWAY_TOKEN bleibt das Verhalten unverändert (offen).
-    /// F-01: Loopback-Clients (lokale Desktop-UI/CLI) bleiben ausgenommen — das Token schützt den Remote-/LAN-Zugriff.
+    /// Prüft auf bekannte Loopback-Hostnames (Schutz vor DNS-Rebinding auf 127.0.0.1).
+    pub(super) fn is_allowed_loopback_host(host: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        let host_only = if let Some(rest) = h.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            h.split(':').next().unwrap_or("")
+        };
+        matches!(
+            host_only,
+            "localhost" | "127.0.0.1" | "::1" | "tauri.localhost"
+        )
+    }
+
+    /// Prüft Browser-Origin-Header für lokale Requests (Schutz vor Cross-Site Browser-CSRF).
+    pub(super) fn is_allowed_local_origin(origin: &str) -> bool {
+        let o = origin.trim().to_ascii_lowercase();
+        if o == "null" {
+            return false;
+        }
+        let rest = o
+            .strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .or_else(|| o.strip_prefix("tauri://"))
+            .unwrap_or("");
+        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+            return false;
+        }
+        Self::is_allowed_loopback_host(rest)
+    }
+
+    /// Query-Parameter `?token=` nur für WebSocket-Upgrades & Browser-Download-Links erlauben,
+    /// damit Tokens auf regulären REST-Routen nicht in URLs/Logs leaken.
+    pub(super) fn path_allows_query_token(path: &str) -> bool {
+        path == "/api/ws"
+            || path == "/api/ws/events"
+            || (path.starts_with("/api/pty/") && path.ends_with("/ws"))
+            || path == "/api/remote/installer.cmd"
+            || path == "/api/remote/session"
+    }
+
+    fn forbidden_json(msg: &str) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({ "ok": false, "error": msg }).to_string(),
+            ))
+            .unwrap_or_default()
+    }
+
+    /// K-01: API-Token-Gate + DNS-Rebinding-/CSRF-Schutz für Loopback-Clients.
+    /// F-01: Lokale Desktop-UI/CLI bleiben ohne Token nutzbar (sofern `HERMES_REQUIRE_TOKEN_ON_LOOPBACK` nicht aktiv ist),
+    /// werden aber strikt gegen fremde `Host`-, `Origin`- und `Sec-Fetch-Site: cross-site`-Header geschützt.
     pub(super) async fn token_gate(
         State(state): State<AppState>,
         ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
         req: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
-        let Some(token) = &state.api_token else {
-            return next.run(req).await;
-        };
-
-        // Lokale Clients (127.0.0.1/::1) brauchen kein Token — Desktop-UI und CLI laufen auf demselben Host.
-        if peer.ip().is_loopback() {
-            return next.run(req).await;
-        }
-
-        // Token über Authorization-Header (Bearer) oder Query-Parameter ?token= (für WS/Script-Clients)
+        // Token über Authorization-Header (Bearer) oder Query-Parameter ?token= (nur für WS/Browser-Endpunkte)
         let header_token = req
             .headers()
             .get("authorization")
@@ -570,25 +623,93 @@ impl AppState {
                     .or_else(|| v.strip_prefix("bearer "))
             })
             .map(|s| s.trim().to_string());
-        let query_token = req.uri().query().and_then(|q| {
-            q.split('&')
-                .find_map(|kv| match kv.splitn(2, '=').collect::<Vec<_>>()[..] {
-                    ["token", v] => Some(v.to_string()),
-                    _ => None,
-                })
-        });
-
+        let allow_query = Self::path_allows_query_token(req.uri().path());
+        let query_token = if allow_query {
+            req.uri().query().and_then(|q| {
+                q.split('&')
+                    .find_map(|kv| match kv.splitn(2, '=').collect::<Vec<_>>()[..] {
+                        ["token", v] => Some(v.to_string()),
+                        _ => None,
+                    })
+            })
+        } else {
+            None
+        };
+        let used_query_token = header_token.is_none() && query_token.is_some();
         let provided = header_token.or(query_token);
-        match &provided {
-            // F-15: Konstant-time-Vergleich (Timing-Seitenkanal vermeiden).
-            Some(p) if Self::constant_time_eq(p, token) => next.run(req).await,
-            _ => axum::response::Response::builder()
+
+        let has_valid_token = match (&state.api_token, &provided) {
+            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
+            _ => false,
+        };
+
+        if peer.ip().is_loopback() {
+            if !has_valid_token {
+                if let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok())
+                    && !Self::is_allowed_loopback_host(host)
+                {
+                    return Self::forbidden_json(
+                        "Forbidden: ungültiger Host-Header (DNS-Rebinding-Schutz)",
+                    );
+                }
+                if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+                    && !Self::is_allowed_local_origin(origin)
+                {
+                    return Self::forbidden_json(
+                        "Forbidden: fremde Origin blockiert (CSRF-Schutz)",
+                    );
+                }
+                if let Some(sfs) = req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .and_then(|v| v.to_str().ok())
+                    && sfs.trim().eq_ignore_ascii_case("cross-site")
+                {
+                    return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
+                }
+            }
+            let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+            if require_loopback_token && state.api_token.is_some() && !has_valid_token {
+                return axum::response::Response::builder()
+                    .status(401)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({ "ok": false, "error": "Unauthorized: Loopback-Token erforderlich" }).to_string(),
+                    ))
+                    .unwrap_or_default();
+            }
+            let mut resp = next.run(req).await;
+            if used_query_token {
+                resp.headers_mut().insert(
+                    axum::http::header::REFERRER_POLICY,
+                    axum::http::HeaderValue::from_static("no-referrer"),
+                );
+            }
+            return resp;
+        }
+
+        let Some(_token) = &state.api_token else {
+            return next.run(req).await;
+        };
+
+        if has_valid_token {
+            let mut resp = next.run(req).await;
+            if used_query_token {
+                resp.headers_mut().insert(
+                    axum::http::header::REFERRER_POLICY,
+                    axum::http::HeaderValue::from_static("no-referrer"),
+                );
+            }
+            resp
+        } else {
+            axum::response::Response::builder()
                 .status(401)
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     json!({ "ok": false, "error": "Unauthorized: fehlendes oder ungültiges API-Token" }).to_string(),
                 ))
-                .unwrap_or_default(),
+                .unwrap_or_default()
         }
     }
 

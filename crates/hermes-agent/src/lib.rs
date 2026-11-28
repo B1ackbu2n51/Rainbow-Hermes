@@ -109,7 +109,6 @@ pub struct AgentLoop {
     /// WP-4.5: Swappable DB-Handle — Hot-Swap des aktiven Profils bleibt für Turns wirksam
     /// (sonst schreiben Messages in die alte Profil-DB → FK-Violation).
     pub db: SwappedDb,
-    read_only_shell_re: Regex,
 }
 
 /// Per-run tool selection result (M-07 toggles + WP-1.1 set gating).
@@ -159,10 +158,6 @@ impl AgentLoop {
 
     /// WP-4.5: Konstruktor mit swappablem Handle (Hot-Swap-fähig).
     pub fn from_swapped(db: SwappedDb) -> Self {
-        let read_only_shell_re = Regex::new(
-            r"(?i)^\s*(git\s+(status|diff|log|branch|show)|ls|dir|cat|head|tail|type|grep|findstr|pwd|cd|echo)\b",
-        ).unwrap();
-
         if let Ok(patterns) = db.current().list_approved_patterns(None) {
             let pairs: Vec<(String, String)> = patterns
                 .into_iter()
@@ -171,22 +166,12 @@ impl AgentLoop {
             approval::hydrate_patterns(&pairs);
         }
 
-        Self {
-            db,
-            read_only_shell_re,
-        }
+        Self { db }
     }
 
     /// Prüft, ob ein Shell-Befehl nur lesend/inspizierend ist (Fork-Patch #4 Guardrails)
     pub fn is_read_only_shell_command(&self, cmd: &str) -> bool {
-        if cmd.contains('>') {
-            return false;
-        }
-        // H-05: Komposit-Befehle und Shell-Escapes umgehen die alte Prefix-Prüfung — jetzt blockiert.
-        if cmd.contains([';', '|', '&', '`']) || cmd.contains("$(") {
-            return false;
-        }
-        self.read_only_shell_re.is_match(cmd)
+        Self::check_read_only(cmd)
     }
 
     /// Statische Version der Read-Only-Prüfung (M-07: für das Tool-Gating in `execute_tool`)
@@ -198,13 +183,65 @@ impl AgentLoop {
             )
             .unwrap()
         });
-        if cmd.contains('>') {
+        if cmd.contains(['\n', '\r', '\0', '>', '<', ';', '|', '&', '`'])
+            || cmd.contains("$(")
+            || cmd.contains("${")
+        {
             return false;
         }
-        if cmd.contains([';', '|', '&', '`']) || cmd.contains("$(") {
+        if !re.is_match(cmd) {
             return false;
         }
-        re.is_match(cmd)
+        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+        if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("git")) {
+            let sub = tokens.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if sub == "branch" {
+                for arg in tokens.iter().skip(2) {
+                    let a = arg.to_ascii_lowercase();
+                    let safe_flag = matches!(
+                        a.as_str(),
+                        "-a" | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                            | "--list"
+                            | "--show-current"
+                            | "--merged"
+                            | "--no-merged"
+                            | "--contains"
+                            | "--no-contains"
+                            | "--points-at"
+                            | "--color"
+                            | "--no-color"
+                            | "--abbrev"
+                            | "--no-abbrev"
+                            | "-q"
+                            | "--quiet"
+                    ) || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--color=")
+                        || a.starts_with("--abbrev=");
+                    if !safe_flag {
+                        return false;
+                    }
+                }
+            } else if matches!(sub.as_str(), "diff" | "log" | "show" | "status") {
+                for arg in tokens.iter().skip(2) {
+                    let a = arg.to_ascii_lowercase();
+                    if a == "--output"
+                        || a.starts_with("--output=")
+                        || a == "-o"
+                        || a == "--ext-diff"
+                        || a == "--textconv"
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// H-01: Byte-Slice an sicherer UTF-8-Grenze (verhindert Panics bei Multi-Byte-Zeichen).

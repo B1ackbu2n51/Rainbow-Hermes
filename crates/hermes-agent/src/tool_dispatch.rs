@@ -476,14 +476,10 @@ async fn execute_tool_guarded_inner(
         .map(|v| v == "true" || v == "1")
         .unwrap_or(yolo);
 
-    let approval_norm = effective_approval_mode.trim().to_ascii_lowercase();
-    let is_always_mode = approval_norm.contains("immer")
-        || matches!(approval_norm.as_str(), "always" | "manual" | "strict");
-    let is_trust_mode = approval_norm.contains("vertrauenswürdig")
-        || approval_norm.contains("vertrauenswuerdig")
-        || approval_norm.contains("trust")
-        || matches!(approval_norm.as_str(), "auto" | "off");
-    let is_smart_mode = !is_always_mode && !is_trust_mode;
+    let parsed_mode = approval::ApprovalMode::parse(effective_approval_mode);
+    let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
+    let is_trust_mode = parsed_mode == approval::ApprovalMode::Auto;
+    let is_smart_mode = parsed_mode == approval::ApprovalMode::Smart;
 
     // WP-0.1 Guardrails: destruktive Blockade + Pfad-/URL-Guards vor der Ausführung.
     // Im Modus „Smart Approval" (!effective_yolo && is_smart_mode) mit aktiver Desktop-UI werden

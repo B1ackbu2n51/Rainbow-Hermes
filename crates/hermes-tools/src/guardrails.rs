@@ -19,19 +19,22 @@ fn destructive_patterns() -> &'static [regex::Regex] {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            r"(?i)\brm\s+(-[a-zA-Z]+\s+)*/(\s|$)",
-            r"(?i)\brm\s+(-[a-zA-Z]+\s+)*(~|\$HOME)(\s|$)",
+            r"(?i)\brm\s+(?:-[a-zA-Z0-9-]+\s+)*(?:/(?:\*|\.\*)?|~(?:/\*)?|\$HOME(?:/\*)?|%USERPROFILE%(?:\\\*|/\*)?)(?:\s|$)",
+            r"(?i)\brm\s+.*--no-preserve-root\b",
+            r"(?i)\bfind\s+.*\s-delete(?:\s|$)",
+            r"(?i)\bfind\s+.*-exec\s+rm\b",
             r"(?i)\bdrop\s+(table|database|schema)\b",
             r"(?i)\btruncate\s+table\b",
             r"(?i)git\s+push\s+.*(--force|-f)(\s|$)",
             r"(?i)git\s+reset\s+--hard\b",
+            r"(?i)\bgit\s+clean\s+.*(?:-[a-zA-Z]*f|--force)",
             r"(?i)\bmkfs(\.[a-zA-Z0-9]+)?\b",
             r"(?i)\bdd\s+if=",
             r"(?i)\bformat\s+[a-z]:",
             r"(?i)>\s*/dev/(sd|nvme|hd)",
             r"(?i)\bdel(?:ete)?\b.*?\s/[sfq]\b",
-            r"(?i)rmdir\s+/s\b",
-            r"(?i)remove-item\s+-recurse.*-force",
+            r"(?i)\b(?:rmdir|rd)\s+.*?/s\b",
+            r"(?i)\b(?:remove-item|ri)\b.*(?:-recurse\b.*-force\b|-force\b.*-recurse\b)",
             r":\(\)\{",
             r"(?i)\bchmod\s+(-[a-zA-Z]+\s+)*777\s+/",
             r"(?i)\bdiskpart\b",
@@ -157,8 +160,15 @@ impl GuardrailConfig {
     }
 
     /// true, wenn der Befehl mit einem Allowlist-Eintrag beginnt (Prefix-Match, trimmt Whitespace).
+    /// Zusammengesetzte Befehle / Newlines / Redirections umgehen die Allowlist niemals.
     pub fn is_allowlisted(&self, cmd: &str) -> bool {
         let cmd = cmd.trim();
+        if cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>'])
+            || cmd.contains("$(")
+            || cmd.contains("${")
+        {
+            return false;
+        }
         self.command_allowlist.iter().any(|entry| {
             let e = entry.trim();
             !e.is_empty() && (cmd == e || cmd.to_lowercase().starts_with(&e.to_lowercase()))
@@ -749,12 +759,22 @@ mod tests {
         assert!(g.is_allowlisted("cargo test --workspace"));
         assert!(g.is_allowlisted("  dir C:\\AI "));
         assert!(!g.is_allowlisted("git push origin main"));
+        assert!(!g.is_allowlisted("dir; rm -rf /*"));
+        assert!(!g.is_allowlisted("dir\nwhoami"));
     }
 
     #[test]
     fn destructive_block() {
         let g = cfg();
         assert!(g.destructive_block_reason("rm -rf /").is_some());
+        assert!(g.destructive_block_reason("rm -rf /*").is_some());
+        assert!(g.destructive_block_reason("rm -rf ~/*").is_some());
+        assert!(g.destructive_block_reason("rm -fr /").is_some());
+        assert!(g.destructive_block_reason("rm -rf --no-preserve-root /").is_some());
+        assert!(g.destructive_block_reason("find / -delete").is_some());
+        assert!(g.destructive_block_reason("Remove-Item -Force -Recurse C:\\foo").is_some());
+        assert!(g.destructive_block_reason("rd /s /q C:\\foo").is_some());
+        assert!(g.destructive_block_reason("git clean -fdx").is_some());
         assert!(
             g.destructive_block_reason("del /f /s /q C:\\temp\\*")
                 .is_some()

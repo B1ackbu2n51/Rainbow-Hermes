@@ -1408,9 +1408,8 @@ impl AgentLoop {
                                 );
                             }
 
-                            let approval_norm = approval_mode.trim().to_ascii_lowercase();
-                            let is_always_mode = approval_norm.contains("immer")
-                                || matches!(approval_norm.as_str(), "always" | "manual" | "strict");
+                            let is_always_mode = approval::ApprovalMode::parse(&approval_mode)
+                                == approval::ApprovalMode::Manual;
                             let allow_parallel_readonly = tcs.len() > 1
                                 && (yolo || guardrails.auto_approve_readonly || !is_always_mode);
                             let db_snapshot = self.db.current();

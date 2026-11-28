@@ -160,10 +160,19 @@ async fn test_agent_read_only_stagnation_detection() -> Result<()> {
     assert!(agent.is_read_only_shell_command("dir"));
     assert!(agent.is_read_only_shell_command("cat file.txt"));
 
-    // Mutierende Befehle dürfen nicht als Read-Only erkannt werden
+    // Mutierende Befehle & Bypasses (Newlines, mutierende git-Flags) dürfen nicht als Read-Only erkannt werden
     assert!(!agent.is_read_only_shell_command("echo test > file.txt"));
     assert!(!agent.is_read_only_shell_command("git commit -m 'fix'"));
     assert!(!agent.is_read_only_shell_command("rm -rf target"));
+    assert!(!agent.is_read_only_shell_command("ls\nrm -rf ~/projekt"));
+    assert!(!agent.is_read_only_shell_command("ls\r\nwhoami"));
+    assert!(!agent.is_read_only_shell_command("git branch -D main"));
+    assert!(!agent.is_read_only_shell_command("git branch new-branch"));
+    assert!(agent.is_read_only_shell_command("git branch -a"));
+    assert!(agent.is_read_only_shell_command("git branch --show-current"));
+    assert!(!agent.is_read_only_shell_command("git diff --output=datei"));
+    assert!(!agent.is_read_only_shell_command("git diff --output datei"));
+    assert!(agent.is_read_only_shell_command("git diff HEAD~1"));
 
     Ok(())
 }
@@ -2570,6 +2579,23 @@ async fn approval_mode_accepts_english_manual_and_off_variants() {
     )
     .await;
     assert!(out_always.contains("blockiert"), "always should block mutating: {out_always}");
+
+    // Unbekannte / Tippfehler / "untrusted" fallen fail-closed auf Manual zurück
+    for bad_mode in ["strcit", "untrusted", "unknown_mode"] {
+        let (_name, out_bad) = execute_tool(
+            "fs_write",
+            r#"{"path":"foo.txt","content":"x"}"#,
+            &allowed,
+            16384,
+            bad_mode,
+            &db,
+            "s_bad",
+            false,
+            5,
+        )
+        .await;
+        assert!(out_bad.contains("blockiert"), "{bad_mode} must fail-closed to manual: {out_bad}");
+    }
 
     let write_target = std::env::temp_dir().join(format!("hermes_auto_approve_test_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&write_target);
