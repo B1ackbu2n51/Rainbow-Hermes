@@ -35,3 +35,18 @@ docker/entrypoint.sh text eol=lf
 *.html  text eol=lf
 *.svg   text eol=lf
 *.ps1   text eol=crlf
+
+# GitHub Linguist — exclude vendored JS/CSS libs, bundled upstream skills/plugins,
+# runtime bridge data, and test fixtures from repository language statistics
+crates/hermes-desktop/ui/vendor/** linguist-vendored
+crates/hermes-plugins/tests/data/** linguist-vendored
+crates/hermes-plugins/tests/fixtures/** linguist-vendored
+default-state/** linguist-vendored
+plugins/** linguist-vendored
+plugin-catalog/** linguist-vendored
+skills/** linguist-vendored
+optional-skills/** linguist-vendored
+optional-mcps/** linguist-vendored
+tools/** linguist-vendored
+toolsets/** linguist-vendored
+hermes_cli/** linguist-vendored
