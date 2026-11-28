@@ -232,7 +232,9 @@ impl AgentLoop {
                     let a = arg.to_ascii_lowercase();
                     if a == "--output"
                         || a.starts_with("--output=")
-                        || a == "-o"
+                        || a.starts_with("-o")
+                        || a == "--orderfile"
+                        || a.starts_with("--orderfile=")
                         || a == "--ext-diff"
                         || a == "--textconv"
                     {

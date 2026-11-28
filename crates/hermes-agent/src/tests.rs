@@ -172,6 +172,8 @@ async fn test_agent_read_only_stagnation_detection() -> Result<()> {
     assert!(agent.is_read_only_shell_command("git branch --show-current"));
     assert!(!agent.is_read_only_shell_command("git diff --output=datei"));
     assert!(!agent.is_read_only_shell_command("git diff --output datei"));
+    assert!(!agent.is_read_only_shell_command("git diff -O/etc/passwd"));
+    assert!(!agent.is_read_only_shell_command("git diff --orderfile=secrets.txt"));
     assert!(agent.is_read_only_shell_command("git diff HEAD~1"));
 
     Ok(())

@@ -13,13 +13,43 @@
 
 use std::collections::HashMap;
 
-/// Destruktive Terminal-Patterns (case-insensitive). Bewusst konservativ — eindeutig irreversible
-/// Operationen. Diese Liste ist die Single Source of Truth; `hermes-agent::approval` delegiert hierhin.
+/// Eingebaute Standard-Blockliste für sensible Pfade (SSH, AWS, GPG, `.env`, Browser-Profile,
+/// Windows DPAPI/Credential-Manager, Hermes-Vault). Wird automatisch mit `permissions.blocked_paths`
+/// zusammengeführt (abschaltbar via `permissions.disable_default_blocked_paths=true`).
+pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
+    r"*\.ssh",
+    r"*\.ssh\*",
+    r"*\.aws",
+    r"*\.aws\*",
+    r"*\.gnupg",
+    r"*\.gnupg\*",
+    ".env",
+    r"*\.env",
+    ".env.*",
+    r"*\.env.*",
+    r"*\AppData\Local\Google\Chrome\User Data*",
+    r"*\AppData\Local\Microsoft\Edge\User Data*",
+    r"*\AppData\Roaming\Mozilla\Firefox\Profiles*",
+    r"*\AppData\Local\BraveSoftware\Brave-Browser\User Data*",
+    r"*\AppData\Roaming\Microsoft\Credentials*",
+    r"*\AppData\Local\Microsoft\Credentials*",
+    r"*\AppData\Roaming\Microsoft\Protect*",
+    r"*\AppData\Local\Microsoft\Vault*",
+    r"*\rusty-hermes\vault*",
+    r"*\.hermes\vault*",
+    r"*\rusty-hermes\auth.json",
+    r"*\.hermes\auth.json",
+];
+
+/// Destruktive Terminal-Patterns (case-insensitive, Defense-in-Depth / Best-Effort).
+/// Die eigentliche Sicherheitsgrenze bilden `sandbox_mode`, `blocked_paths` und `manual` Approval.
 fn destructive_patterns() -> &'static [regex::Regex] {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            r"(?i)\brm\s+(?:-[a-zA-Z0-9-]+\s+)*(?:/(?:\*|\.\*)?|~(?:/\*)?|\$HOME(?:/\*)?|%USERPROFILE%(?:\\\*|/\*)?)(?:\s|$)",
+            // Jedes rekursive `rm` (z. B. `rm -rf .`, `rm -rf *`, `rm -rf /home`, `rm -r foo`),
+            // während einfaches nicht-rekursives `rm file.txt` erlaubt bleibt.
+            r"(?i)\brm\s+(?:.*\s)?(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\b",
             r"(?i)\brm\s+.*--no-preserve-root\b",
             r"(?i)\bfind\s+.*\s-delete(?:\s|$)",
             r"(?i)\bfind\s+.*-exec\s+rm\b",
@@ -34,7 +64,9 @@ fn destructive_patterns() -> &'static [regex::Regex] {
             r"(?i)>\s*/dev/(sd|nvme|hd)",
             r"(?i)\bdel(?:ete)?\b.*?\s/[sfq]\b",
             r"(?i)\b(?:rmdir|rd)\s+.*?/s\b",
-            r"(?i)\b(?:remove-item|ri)\b.*(?:-recurse\b.*-force\b|-force\b.*-recurse\b)",
+            r"(?i)\b(?:remove-item|ri)\b.*(?:-recurse\b|\s-r\b)",
+            r"(?i)\bshutil\.rmtree\s*\(",
+            r"(?i)\b(?:rimraf|rmSync\s*\(.*recursive\s*:\s*true)\b",
             r":\(\)\{",
             r"(?i)\bchmod\s+(-[a-zA-Z]+\s+)*777\s+/",
             r"(?i)\bdiskpart\b",
@@ -133,9 +165,19 @@ impl GuardrailConfig {
             (None, None) => true, // UI-Default: an
         };
 
+        let mut blocked_paths = Vec::new();
+        if !bool_cfg("permissions.disable_default_blocked_paths", false) {
+            blocked_paths.extend(DEFAULT_BLOCKED_PATHS.iter().map(|s| (*s).to_string()));
+        }
+        for entry in list("permissions.blocked_paths") {
+            if !blocked_paths.iter().any(|e| e.eq_ignore_ascii_case(&entry)) {
+                blocked_paths.push(entry);
+            }
+        }
+
         GuardrailConfig {
             command_allowlist: list("permissions.command_allowlist"),
-            blocked_paths: list("permissions.blocked_paths"),
+            blocked_paths,
             sandbox_mode,
             project_dir: configs.get("terminal.cwd").cloned(),
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
@@ -261,6 +303,12 @@ impl GuardrailConfig {
     pub fn path_blocked(&self, path: &str) -> bool {
         // F-02: Kanonisierung vor dem Vergleich — Traversal-Sequenzen (`..`) umgehen die Blockliste nicht mehr.
         let norm = Self::normalize_path(path).to_lowercase();
+        if norm.ends_with(".env.example")
+            || norm.ends_with(".env.sample")
+            || norm.ends_with(".env.template")
+        {
+            return false;
+        }
         self.blocked_paths.iter().any(|entry| {
             let e_raw = entry.trim();
             if Self::glob_match(e_raw, &Self::normalize_path(path)) {
@@ -406,6 +454,7 @@ impl GuardrailConfig {
                 if expanded.contains('\\')
                     || expanded.contains('/')
                     || expanded.contains(':')
+                    || (!*leading && !expanded.starts_with('-'))
                 {
                     if self.path_blocked(&expanded) {
                         return Some(format!(
@@ -775,6 +824,13 @@ mod tests {
         assert!(g.destructive_block_reason("Remove-Item -Force -Recurse C:\\foo").is_some());
         assert!(g.destructive_block_reason("rd /s /q C:\\foo").is_some());
         assert!(g.destructive_block_reason("git clean -fdx").is_some());
+        assert!(g.destructive_block_reason("rm -rf .").is_some());
+        assert!(g.destructive_block_reason("rm -rf *").is_some());
+        assert!(g.destructive_block_reason("rm -rf /home").is_some());
+        assert!(g.destructive_block_reason("rm -rf $HOME/projects").is_some());
+        assert!(g.destructive_block_reason("Remove-Item -Recurse C:\\foo").is_some());
+        assert!(g.destructive_block_reason(r#"python -c "import shutil; shutil.rmtree('/')""#).is_some());
+        assert!(g.destructive_block_reason("rm file.txt").is_none());
         assert!(
             g.destructive_block_reason("del /f /s /q C:\\temp\\*")
                 .is_some()
@@ -802,6 +858,18 @@ mod tests {
         assert!(g.path_blocked(r"C:\Windows\System32"));
         assert!(g.path_blocked(r"C:\Users\alice\.ssh\id_rsa"));
         assert!(!g.path_blocked(r"C:\workspace\project\Cargo.toml"));
+    }
+
+    #[test]
+    fn default_blocked_paths_protect_secrets() {
+        let g = cfg();
+        assert!(g.command_blocked_path_reason("cat ~/.ssh/id_rsa").is_some());
+        assert!(g.command_blocked_path_reason(r"cat C:\Users\me\.env").is_some());
+        assert!(g.command_blocked_path_reason("type .env").is_some());
+        assert!(g.command_blocked_path_reason("cat ~/.aws/credentials").is_some());
+        assert!(g.command_blocked_path_reason("cat ~/.gnupg/secring.gpg").is_some());
+        assert!(g.command_blocked_path_reason("cat .env.example").is_none());
+        assert!(g.command_blocked_path_reason(r"cat C:\workspace\project\Cargo.toml").is_none());
     }
 
     #[test]

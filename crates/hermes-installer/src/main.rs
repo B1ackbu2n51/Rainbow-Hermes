@@ -1613,26 +1613,30 @@ fn install_voice_venv(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str)) 
             .status()
             .is_ok_and(|s| s.success());
     if has_piper_pkg {
+        const PIPER_VOICE_ONNX_SHA256: &str =
+            "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f";
+        const PIPER_VOICE_JSON_SHA256: &str =
+            "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9";
         let voices_dir = state_root.join("voices");
         let _ = fs::create_dir_all(&voices_dir);
-        let dl_py = "import hashlib, json, os, re, sys, urllib.request; \
+        let dl_py = "import hashlib, json, os, sys, urllib.request; \
+                     expected = sys.argv[3].strip().lower(); \
                      req = urllib.request.Request(sys.argv[1], headers={'User-Agent': 'RustyHermesInstaller'}); \
                      tmp = sys.argv[2] + '.part'; \
                      h = hashlib.sha256(); \
                      total = 0; \
-                     with urllib.request.urlopen(req, timeout=45) as r: \
-                         etag = (r.headers.get('X-Linked-Etag') or r.headers.get('ETag') or '').strip('\"\\' '); \
-                         with open(tmp, 'wb') as f: \
-                             while True: \
-                                 chunk = r.read(65536); \
-                                 if not chunk: break; \
-                                 h.update(chunk); \
-                                 f.write(chunk); \
-                                 total += len(chunk); \
+                     with urllib.request.urlopen(req, timeout=45) as r, open(tmp, 'wb') as f: \
+                         while True: \
+                             chunk = r.read(65536); \
+                             if not chunk: break; \
+                             h.update(chunk); \
+                             f.write(chunk); \
+                             total += len(chunk); \
                      if total == 0: \
                          os.remove(tmp); sys.exit('Empty download'); \
-                     if re.fullmatch(r'[0-9a-fA-F]{64}', etag) and h.hexdigest().lower() != etag.lower(): \
-                         os.remove(tmp); sys.exit('SHA-256 mismatch against ETag'); \
+                     actual = h.hexdigest().lower(); \
+                     if actual != expected: \
+                         os.remove(tmp); sys.exit(f'SHA-256 mismatch: {actual} != {expected}'); \
                      if sys.argv[2].endswith('.json'): \
                          with open(tmp, 'r', encoding='utf-8') as jf: json.load(jf); \
                      os.replace(tmp, sys.argv[2])";
@@ -1640,20 +1644,23 @@ fn install_voice_venv(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str)) 
             (
                 "https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx",
                 voices_dir.join("de_DE-thorsten-medium.onnx"),
+                PIPER_VOICE_ONNX_SHA256,
             ),
             (
                 "https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx.json",
                 voices_dir.join("de_DE-thorsten-medium.onnx.json"),
+                PIPER_VOICE_JSON_SHA256,
             ),
         ];
         let mut downloaded_all = true;
-        for (url, dest) in files {
+        for (url, dest, expected_sha256) in files {
             if dest.is_file() {
                 continue;
             }
             let ok = spawn_silent_command(&venv_py)
                 .args(["-c", dl_py, url])
                 .arg(&dest)
+                .arg(expected_sha256)
                 .status()
                 .is_ok_and(|s| s.success());
             if !ok {
@@ -2491,5 +2498,16 @@ mod wp71b_tests {
         assert!(parse_args(&args(["prog", "--version"])).show_version);
         assert!(parse_args(&args(["prog", "-V"])).show_version);
         assert!(!parse_args(&args(["prog", "--cli"])).show_version);
+    }
+
+    #[test]
+    fn piper_voice_hashes_are_pinned_64_hex() {
+        for sha in [
+            "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f",
+            "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9",
+        ] {
+            assert_eq!(sha.len(), 64);
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
     }
 }
