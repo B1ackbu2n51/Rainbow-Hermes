@@ -40,16 +40,80 @@ use serde_json::{json, Value};
 pub const MAX_SESSIONS: usize = 8;
 /// Scrollback-Replay-Puffer pro Session (Bytes) — beim Anhängen an eine laufende
 /// Session wird dieser Puffer vor dem Live-Stream nachgesendet.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 const REPLAY_CAP_BYTES: usize = 512 * 1024;
+
+/// Standard-Shell-Profil für das aktuelle Betriebssystem.
+pub fn default_profile() -> &'static str {
+    #[cfg(windows)]
+    {
+        "powershell"
+    }
+    #[cfg(all(unix, not(windows)))]
+    {
+        if std::path::Path::new("/bin/bash").exists() || std::path::Path::new("/usr/bin/bash").exists() {
+            "bash"
+        } else {
+            "sh"
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        "sh"
+    }
+}
+
+/// Verfügbare Shell-Profile für die Desktop-UI (`GET /api/pty/sessions`).
+pub fn available_profiles() -> Vec<Value> {
+    #[cfg(windows)]
+    {
+        vec![
+            json!({ "id": "powershell", "label": "PowerShell", "icon": "🟢" }),
+            json!({ "id": "cmd", "label": "CMD", "icon": "⚫" }),
+            json!({ "id": "pwsh", "label": "PowerShell 7", "icon": "🔵" }),
+        ]
+    }
+    #[cfg(all(unix, not(windows)))]
+    {
+        let mut out = vec![json!({ "id": "bash", "label": "Bash", "icon": "🐧" })];
+        if std::path::Path::new("/bin/zsh").exists() || std::path::Path::new("/usr/bin/zsh").exists() {
+            out.push(json!({ "id": "zsh", "label": "Zsh", "icon": "⚡" }));
+        }
+        out.push(json!({ "id": "sh", "label": "POSIX sh", "icon": "🐚" }));
+        out
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        vec![json!({ "id": "sh", "label": "POSIX sh", "icon": "🐚" })]
+    }
+}
 
 /// Bekannte Shell-Profile → Startbefehle.
 pub fn profile_command(profile: &str) -> Option<&'static str> {
-    match profile.to_ascii_lowercase().as_str() {
-        "powershell" => Some("powershell.exe -NoLogo"),
-        "cmd" => Some("cmd.exe"),
-        "pwsh" => Some("pwsh.exe"),
-        _ => None,
+    #[cfg(windows)]
+    {
+        match profile.to_ascii_lowercase().as_str() {
+            "powershell" => Some("powershell.exe -NoLogo"),
+            "cmd" => Some("cmd.exe"),
+            "pwsh" => Some("pwsh.exe"),
+            _ => None,
+        }
+    }
+    #[cfg(all(unix, not(windows)))]
+    {
+        match profile.to_ascii_lowercase().as_str() {
+            "bash" | "default" | "shell" => Some("/bin/bash -i"),
+            "zsh" => Some("zsh -i"),
+            "sh" => Some("/bin/sh -i"),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        match profile.to_ascii_lowercase().as_str() {
+            "sh" | "default" => Some("/bin/sh -i"),
+            _ => None,
+        }
     }
 }
 
@@ -303,7 +367,14 @@ struct WindowsHandles {
     h_pc: isize,
 }
 
-/// Eine interaktive Shell-Session (Windows: ConPTY + Kindprozess).
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixHandles {
+    master_fd: std::os::fd::RawFd,
+    child_pid: libc::pid_t,
+}
+
+/// Eine interaktive Shell-Session (Windows: ConPTY/Pipe, Unix/Linux: POSIX PTY).
 pub struct PtySession {
     pub id: String,
     pub profile: String,
@@ -320,6 +391,9 @@ pub struct PtySession {
     /// Windows-Handles; `None` nach Drop-Beginn — Reader/Writer prüfen vor Zugriff.
     #[cfg(windows)]
     handles: Mutex<Option<WindowsHandles>>,
+    /// Unix-PTY-Handles; `None` nach Drop-Beginn.
+    #[cfg(unix)]
+    handles: Mutex<Option<UnixHandles>>,
     /// ClosePseudoConsole nur einmal (kill() kann mehrfach aufgerufen werden).
     #[cfg(windows)]
     pc_closed: AtomicBool,
@@ -361,7 +435,7 @@ impl PtySession {
     }
 
     /// Replay-Puffer befüllen (Reader-Thread + Tests); älteste Bytes fallen raus.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
     fn push_replay(&self, chunk: &[u8]) {
         let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
         replay.extend_from_slice(chunk);
@@ -389,10 +463,41 @@ impl PtySession {
             }
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(all(unix, not(windows)))]
+        {
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
+            if data.is_empty() {
+                return Ok(());
+            }
+            let mut offset = 0usize;
+            while offset < data.len() {
+                // SAFETY: gültiger PTY-Master-FD und gültiger Slice.
+                let n = unsafe {
+                    libc::write(
+                        h.master_fd,
+                        data[offset..].as_ptr() as *const libc::c_void,
+                        data.len() - offset,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(format!("Write auf PTY-Master fehlgeschlagen: {err}"));
+                }
+                if n == 0 {
+                    return Err("Write auf PTY-Master lieferte 0 Bytes".into());
+                }
+                offset += n as usize;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = data;
-            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+            Err("PTY wird auf dieser Plattform nicht unterstützt".into())
         }
     }
 
@@ -413,10 +518,33 @@ impl PtySession {
             }
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(all(unix, not(windows)))]
+        {
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
+            let cols = cols.clamp(1, 500);
+            let rows = rows.clamp(1, 200);
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: gültiger PTY-Master-FD und initialisierte winsize-Struktur.
+            let rc = unsafe { libc::ioctl(h.master_fd, libc::TIOCSWINSZ as _, &ws) };
+            if rc != 0 {
+                return Err(format!("PTY-Resize fehlgeschlagen: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: Prozessgruppe über Änderung informieren.
+            unsafe {
+                libc::kill(-h.child_pid, libc::SIGWINCH);
+            }
+            Ok(())
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (cols, rows);
-            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+            Err("PTY wird auf dieser Plattform nicht unterstützt".into())
         }
     }
 
@@ -440,6 +568,18 @@ impl PtySession {
                             ClosePseudoConsole(h.h_pc);
                         }
                     }
+                }
+            }
+        }
+        #[cfg(all(unix, not(windows)))]
+        {
+            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(h) = h {
+                // SAFETY: Session-eigene PID/Prozessgruppe beenden.
+                unsafe {
+                    libc::kill(-h.child_pid, libc::SIGHUP);
+                    libc::kill(-h.child_pid, libc::SIGTERM);
+                    libc::kill(h.child_pid, libc::SIGTERM);
                 }
             }
         }
@@ -648,9 +788,196 @@ impl PtySession {
 
             Ok(session)
         }
-        #[cfg(not(windows))]
+        #[cfg(all(unix, not(windows)))]
         {
-            Err("PTY nur unter Windows verfügbar (ConPTY)".into())
+            use std::ffi::CString;
+            use std::os::fd::FromRawFd;
+            use std::os::unix::process::CommandExt;
+            use std::process::{Command, Stdio};
+
+            let _ = command;
+            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+            let (bin, arg) = match profile.to_ascii_lowercase().as_str() {
+                "zsh" => ("zsh", "-i"),
+                "sh" => ("/bin/sh", "-i"),
+                _ => {
+                    if std::path::Path::new("/bin/bash").exists() {
+                        ("/bin/bash", "-i")
+                    } else if std::path::Path::new("/usr/bin/bash").exists() {
+                        ("/usr/bin/bash", "-i")
+                    } else {
+                        ("/bin/sh", "-i")
+                    }
+                }
+            };
+
+            // SAFETY: POSIX PTY-Master öffnen, berechtigen, entsperren und Slave-Pfad kopieren.
+            let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+            if master_fd < 0 {
+                return Err(format!("posix_openpt fehlgeschlagen: {}", std::io::Error::last_os_error()));
+            }
+
+            let slave_cstr = {
+                let _pts_guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: gültiger master_fd; ptsname-Puffer ist durch PTSNAME_LOCK geschützt.
+                unsafe {
+                    if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+                        let err = std::io::Error::last_os_error();
+                        libc::close(master_fd);
+                        return Err(format!("grantpt/unlockpt fehlgeschlagen: {err}"));
+                    }
+                    let ptr = libc::ptsname(master_fd);
+                    if ptr.is_null() {
+                        let err = std::io::Error::last_os_error();
+                        libc::close(master_fd);
+                        return Err(format!("ptsname fehlgeschlagen: {err}"));
+                    }
+                    std::ffi::CStr::from_ptr(ptr).to_owned()
+                }
+            };
+
+            // SAFETY: Slave-TTY öffnen und Startgröße setzen.
+            let slave_fd = unsafe { libc::open(slave_cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            if slave_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(master_fd) };
+                return Err(format!("PTY-Slave öffnen fehlgeschlagen: {err}"));
+            }
+
+            let ws = libc::winsize {
+                ws_row: 30,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: gültiger master_fd.
+            unsafe {
+                libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
+            }
+
+            // SAFETY: slave_fd für stdin/stdout/stderr duplizieren.
+            let (fd_in, fd_out, fd_err) = unsafe {
+                let f0 = libc::dup(slave_fd);
+                let f1 = libc::dup(slave_fd);
+                let f2 = libc::dup(slave_fd);
+                if f0 < 0 || f1 < 0 || f2 < 0 {
+                    if f0 >= 0 { libc::close(f0); }
+                    if f1 >= 0 { libc::close(f1); }
+                    if f2 >= 0 { libc::close(f2); }
+                    libc::close(slave_fd);
+                    libc::close(master_fd);
+                    return Err("dup für PTY-Slave fehlgeschlagen".into());
+                }
+                (f0, f1, f2)
+            };
+
+            let mut cmd = Command::new(bin);
+            cmd.arg(arg)
+                .env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
+                .stdin(unsafe { Stdio::from_raw_fd(fd_in) })
+                .stdout(unsafe { Stdio::from_raw_fd(fd_out) })
+                .stderr(unsafe { Stdio::from_raw_fd(fd_err) });
+
+            // SAFETY: setsid + TIOCSCTTY im frisch geforkten Kindprozess vor exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::close(master_fd);
+                    libc::close(slave_fd);
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                    Ok(())
+                });
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    unsafe {
+                        libc::close(slave_fd);
+                        libc::close(master_fd);
+                    }
+                    return Err(format!("Shell '{bin}' konnte nicht gestartet werden: {e}"));
+                }
+            };
+
+            // Parent schließt Slave-FD, damit EOF beim Shell-Exit sauber am Master ankommt.
+            unsafe {
+                libc::close(slave_fd);
+            }
+            let _ = CString::default(); // keep import used cleanly if needed
+
+            let pid = child.id();
+            let (out_tx, _rx) = tokio::sync::broadcast::channel(4096);
+            let (exit_tx, _rx) = tokio::sync::broadcast::channel(4);
+            let exit_code = Arc::new(AtomicI32::new(-1));
+
+            let session = Arc::new(Self {
+                id: uuid::Uuid::new_v4().to_string(),
+                profile: profile.to_ascii_lowercase(),
+                pid,
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
+                exit_code: Arc::clone(&exit_code),
+                out_tx,
+                exit_tx,
+                replay: Mutex::new(Vec::with_capacity(16 * 1024)),
+                handles: Mutex::new(Some(UnixHandles {
+                    master_fd,
+                    child_pid: pid as libc::pid_t,
+                })),
+            });
+
+            let reader_session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let Some(h) = reader_session.handles.lock().unwrap_or_else(|e| e.into_inner()).clone() else { break };
+                    // SAFETY: gültiger master_fd und Stack-Puffer.
+                    let n = unsafe {
+                        libc::read(
+                            h.master_fd,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = buf[..n as usize].to_vec();
+                    reader_session.push_replay(&chunk);
+                    let _ = reader_session.out_tx.send(chunk);
+                }
+            });
+
+            let watcher_session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let code = match child.wait() {
+                    Ok(status) => status.code().unwrap_or(0),
+                    Err(_) => 1,
+                };
+                watcher_session.exit_code.store(code, Ordering::Relaxed);
+                let _ = watcher_session.exit_tx.send(code);
+            });
+
+            Ok(session)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = command;
+            Err("PTY wird auf dieser Plattform nicht unterstützt".into())
         }
     }
 }
@@ -670,6 +997,15 @@ impl Drop for PtySession {
                 }
             }
         }
+        #[cfg(all(unix, not(windows)))]
+        {
+            if let Some(h) = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // SAFETY: master_fd gehört exklusiv zu dieser Session.
+                unsafe {
+                    libc::close(h.master_fd);
+                }
+            }
+        }
     }
 }
 
@@ -681,9 +1017,16 @@ pub struct PtyWsQuery {
     pub session_id: Option<String>,
 }
 
-/// GET /api/pty/sessions — alle aktiven PTY-Sessions.
+/// GET /api/pty/sessions — alle aktiven PTY-Sessions + OS-/Profil-Metadaten.
 pub async fn pty_sessions_list(State(state): State<crate::gateway_server::AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "sessions": state.pty_registry.list() }))
+    Json(json!({
+        "ok": true,
+        "os": std::env::consts::OS,
+        "backend": if cfg!(windows) { "ConPTY" } else { "PTY" },
+        "default_profile": default_profile(),
+        "profiles": available_profiles(),
+        "sessions": state.pty_registry.list(),
+    }))
 }
 
 /// DELETE /api/pty/sessions/{id} — Session beenden + entfernen.
@@ -722,7 +1065,7 @@ async fn handle_pty_socket(
                 return;
             }
         },
-        None => match PtySession::spawn(q.profile.as_deref().unwrap_or("powershell")) {
+        None => match PtySession::spawn(q.profile.as_deref().unwrap_or(default_profile())) {
             Ok(s) => {
                 registry.insert(Arc::clone(&s));
                 s
@@ -848,6 +1191,8 @@ mod tests {
             replay: Mutex::new(Vec::new()),
             #[cfg(windows)]
             handles: Mutex::new(None),
+            #[cfg(unix)]
+            handles: Mutex::new(None),
             #[cfg(windows)]
             pc_closed: AtomicBool::new(false),
         })
@@ -855,10 +1200,20 @@ mod tests {
 
     #[test]
     fn profile_command_maps_known_profiles() {
-        assert_eq!(profile_command("powershell"), Some("powershell.exe -NoLogo"));
-        assert_eq!(profile_command("CMD"), Some("cmd.exe"));
-        assert_eq!(profile_command("pwsh"), Some("pwsh.exe"));
-        assert_eq!(profile_command("bash"), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(profile_command("powershell"), Some("powershell.exe -NoLogo"));
+            assert_eq!(profile_command("CMD"), Some("cmd.exe"));
+            assert_eq!(profile_command("pwsh"), Some("pwsh.exe"));
+            assert_eq!(profile_command("bash"), None);
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(profile_command("bash"), Some("/bin/bash -i"));
+            assert_eq!(profile_command("sh"), Some("/bin/sh -i"));
+            assert_eq!(profile_command("zsh"), Some("zsh -i"));
+            assert_eq!(profile_command("powershell"), None);
+        }
     }
 
     #[test]

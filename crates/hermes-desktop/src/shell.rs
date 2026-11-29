@@ -982,7 +982,11 @@ try {
 }
 
 #[cfg(not(windows))]
-pub fn show_windows_toast(_title: &str, _body: &str) {}
+pub fn show_windows_toast(title: &str, body: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Rainbow Hermes", title, body])
+        .spawn();
+}
 
 // ── WebView2 runtime detection (registry probe) ───────────────────────────────────────────────
 
@@ -1040,7 +1044,8 @@ pub fn webview2_runtime_installed() -> bool {
 pub fn launch_standalone_window(url: &str) {
     let app_arg = format!("--app={}", url);
 
-    let candidates = [
+    #[cfg(windows)]
+    let candidates: Vec<String> = vec![
         // 1. Google Chrome (bevorzugter nativer Standard-Browser)
         r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
@@ -1059,11 +1064,24 @@ pub fn launch_standalone_window(url: &str) {
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
     ];
 
+    #[cfg(not(windows))]
+    let candidates: Vec<String> = vec![
+        "google-chrome".to_string(),
+        "chromium".to_string(),
+        "chromium-browser".to_string(),
+        "brave-browser".to_string(),
+        "microsoft-edge".to_string(),
+    ];
+
     let mut launched = false;
     for path_str in &candidates {
-        let p = std::path::Path::new(path_str);
-        if p.exists() {
-            let res = Command::new(p)
+        #[cfg(windows)]
+        let exists = std::path::Path::new(path_str).exists();
+        #[cfg(not(windows))]
+        let exists = true;
+
+        if exists {
+            let res = Command::new(path_str)
                 .args([&app_arg, "--window-size=1200,820", "--no-first-run"])
                 .spawn();
             if let Ok(mut child) = res {

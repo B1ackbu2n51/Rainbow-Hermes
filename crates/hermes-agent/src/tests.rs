@@ -1973,6 +1973,84 @@ fn system_prompt_uses_custom_personality_preset_instruction() {
 }
 
 #[test]
+fn runtime_os_block_and_agents_os_filtering_are_platform_accurate() {
+    let linux_block = crate::prompt::format_runtime_os_block(
+        "linux",
+        "x86_64",
+        "29.11.2026",
+        "/home/alice",
+        "/home/alice/proj",
+        "/home/alice/.hermes/scratch",
+    );
+    assert!(linux_block.contains("Betriebssystem: Linux (x86_64) | Shell: bash (UTF-8)"));
+    assert!(!linux_block.contains("Windows"));
+    assert!(!linux_block.contains("PowerShell"));
+
+    let win_block = crate::prompt::format_runtime_os_block(
+        "windows",
+        "x86_64",
+        "29.11.2026",
+        r"C:\Users\alice",
+        r"C:\proj",
+        r"C:\Users\alice\.hermes\scratch",
+    );
+    assert!(win_block.contains("Betriebssystem: Windows (x86_64) | Shell: PowerShell (UTF-8)"));
+
+    assert!(crate::prompt::default_soul_for_os("linux").contains("Linux-System"));
+    assert!(!crate::prompt::default_soul_for_os("linux").contains("Windows"));
+    assert!(crate::prompt::default_soul_for_os("windows").contains("Windows-System"));
+
+    let doc = "Gemeinsam\n<!-- os:windows -->\nNur Windows PowerShell\n<!-- /os:windows -->\n<!-- os:linux -->\nNur Linux bash\n<!-- /os:linux -->\nEnde";
+    let on_linux = crate::prompt::filter_markdown_for_os(doc, "linux");
+    assert!(on_linux.contains("Gemeinsam"));
+    assert!(on_linux.contains("Nur Linux bash"));
+    assert!(!on_linux.contains("Nur Windows PowerShell"));
+    assert!(on_linux.contains("Ende"));
+
+    let on_win = crate::prompt::filter_markdown_for_os(doc, "windows");
+    assert!(on_win.contains("Nur Windows PowerShell"));
+    assert!(!on_win.contains("Nur Linux bash"));
+}
+
+#[test]
+fn system_prompt_loads_os_specific_agents_override_and_filters_blocks() {
+    let prof = format!("testprof_os_{}_{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let db_path = StateDb::profile_db_path(&prof);
+    let dir = db_path.parent().expect("profile dir").to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+
+    let os_file = format!("AGENTS.{}.md", std::env::consts::OS);
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "BASE-RULE\n<!-- os:windows -->\nWIN-ONLY-MARKER\n<!-- /os:windows -->\n<!-- os:linux -->\nLINUX-ONLY-MARKER\n<!-- /os:linux -->",
+    )
+    .unwrap();
+    std::fs::write(dir.join(&os_file), "OS-SPECIFIC-FILE-MARKER").unwrap();
+
+    let db = Arc::new(StateDb::open_for_profile(&prof, &db_path).unwrap());
+    let agent = AgentLoop::new(db);
+    let prompt = agent.get_system_prompt();
+
+    assert!(prompt.contains("BASE-RULE"));
+    assert!(prompt.contains("OS-SPECIFIC-FILE-MARKER"));
+    if cfg!(target_os = "linux") {
+        assert!(prompt.contains("LINUX-ONLY-MARKER"));
+        assert!(!prompt.contains("WIN-ONLY-MARKER"));
+    } else if cfg!(windows) {
+        assert!(prompt.contains("WIN-ONLY-MARKER"));
+        assert!(!prompt.contains("LINUX-ONLY-MARKER"));
+    }
+}
+
+#[test]
 fn delegation_matrix_resolves_role_keywords_and_profile_persona() {
     let rules = vec![
         DelegationMatrixRule {

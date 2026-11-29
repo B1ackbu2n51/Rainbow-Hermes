@@ -695,7 +695,7 @@ pub fn sample_system_metrics() -> Value {
     #[cfg(windows)]
     let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = win_native::sample_cpu_ram();
     #[cfg(not(windows))]
-    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = (None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = linux_native::sample_cpu_ram();
     json!({
         "cpu_percent": cpu_percent,
         "ram_percent": ram_percent,
@@ -711,19 +711,24 @@ fn gpu_loop(state: Arc<LmMonitorState>) {
     }
     #[cfg(not(windows))]
     {
-        state.update(|s| s["gpu"] = json!(null));
+        linux_native::run_linux_sys_gpu_loop(state);
     }
 }
 
-/// Findet lms.exe — im PATH oder in ~/.lmstudio/bin (wie server.py:lms_pfad).
+/// Findet lms / lms.exe — im PATH oder in ~/.lmstudio/bin.
 pub(crate) fn find_lms() -> Option<std::path::PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(';') {
-            if dir.is_empty() {
+        let exts: &[&str] = if cfg!(windows) {
+            &["lms.exe", "lms.cmd", "lms.bat"]
+        } else {
+            &["lms"]
+        };
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
                 continue;
             }
-            for ext in ["exe", "cmd", "bat"] {
-                let cand = std::path::Path::new(dir).join(format!("lms.{}", ext));
+            for bin_name in exts {
+                let cand = dir.join(bin_name);
                 if cand.is_file() {
                     return Some(cand);
                 }
@@ -731,15 +736,208 @@ pub(crate) fn find_lms() -> Option<std::path::PathBuf> {
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let cand = std::path::PathBuf::from(home)
-            .join(".lmstudio")
-            .join("bin")
-            .join("lms.exe");
-        if cand.is_file() {
-            return Some(cand);
+        let home_path = std::path::PathBuf::from(home);
+        let bin_name = if cfg!(windows) { "lms.exe" } else { "lms" };
+        for sub in [
+            home_path.join(".lmstudio").join("bin").join(bin_name),
+            home_path.join(".cache").join("lm-studio").join("bin").join(bin_name),
+        ] {
+            if sub.is_file() {
+                return Some(sub);
+            }
         }
     }
     None
+}
+
+#[cfg(not(windows))]
+mod linux_native {
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    static PREV_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    static CACHED_CPU: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+
+    /// Parst die erste `cpu ...`-Zeile aus `/proc/stat` → `(idle_plus_iowait, total)`.
+    pub(super) fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
+        let line = text.lines().find(|l| l.starts_with("cpu "))?;
+        let vals: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|t| t.parse::<u64>().ok())
+            .collect();
+        if vals.len() < 4 {
+            return None;
+        }
+        let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+        let total: u64 = vals.iter().copied().sum();
+        Some((idle, total))
+    }
+
+    fn read_cpu_times() -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string("/proc/stat").ok()?;
+        parse_proc_stat_cpu(&text)
+    }
+
+    pub(super) fn cpu_pct_from_samples(prev: (u64, u64), cur: (u64, u64)) -> f64 {
+        let total_diff = cur.1.saturating_sub(prev.1);
+        let idle_diff = cur.0.saturating_sub(prev.0);
+        let busy_diff = total_diff.saturating_sub(idle_diff);
+        if total_diff > 0 {
+            ((busy_diff as f64 / total_diff as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        }
+    }
+
+    fn read_ram_stats() -> (Option<f64>, Option<f64>, Option<f64>) {
+        let (total, avail) = crate::local_models::hardware::ram_bytes();
+        if total == 0 {
+            return (None, None, None);
+        }
+        let used = total.saturating_sub(avail) as f64;
+        let total_f = total as f64;
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let pct = ((used / total_f) * 1000.0).round() / 10.0;
+        let used_gb = ((used / gb) * 10.0).round() / 10.0;
+        let total_gb = ((total_f / gb) * 10.0).round() / 10.0;
+        (Some(pct), Some(used_gb), Some(total_gb))
+    }
+
+    pub(super) fn sample_cpu_ram() -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        if let Ok(c) = CACHED_CPU.lock()
+            && let Some((at, pct)) = *c
+            && at.elapsed() < std::time::Duration::from_millis(450)
+        {
+            let ram = read_ram_stats();
+            return (Some(pct), ram.0, ram.1, ram.2);
+        }
+        let cpu_percent = if let Some(cur) = read_cpu_times() {
+            let prev = PREV_CPU.lock().ok().and_then(|mut g| {
+                let old = *g;
+                if old.is_none() {
+                    *g = Some(cur);
+                }
+                old
+            });
+            let pct = match prev {
+                Some(p) => {
+                    if let Ok(mut g) = PREV_CPU.lock() {
+                        *g = Some(cur);
+                    }
+                    cpu_pct_from_samples(p, cur)
+                }
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let next = read_cpu_times().unwrap_or(cur);
+                    if let Ok(mut g) = PREV_CPU.lock() {
+                        *g = Some(next);
+                    }
+                    cpu_pct_from_samples(cur, next)
+                }
+            };
+            if let Ok(mut c) = CACHED_CPU.lock() {
+                *c = Some((std::time::Instant::now(), pct));
+            }
+            Some(pct)
+        } else {
+            None
+        };
+        let (ram_pct, ram_used_gb, ram_total_gb) = read_ram_stats();
+        (cpu_percent, ram_pct, ram_used_gb, ram_total_gb)
+    }
+
+    fn probe_linux_gpu() -> Option<(String, f64, u64, u64)> {
+        if let Some(smi) = crate::local_models::hardware::nvidia_smi_path()
+            && let Ok(out) = std::process::Command::new(smi)
+                .args([
+                    "--query-gpu=name,memory.total,memory.free,memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty())
+                && let Some(q) = crate::local_models::hardware::parse_nvidia_smi_csv(first_line)
+            {
+                return Some((q.gpu_name, q.gpu_util_percent as f64, q.used_bytes, q.total_bytes));
+            }
+        }
+        // AMD/DRM-sysfs Fallback
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let dev = e.path().join("device");
+                let busy_p = dev.join("gpu_busy_percent");
+                if !busy_p.is_file() {
+                    continue;
+                }
+                let gpu_pct = std::fs::read_to_string(&busy_p)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let vram_used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let vram_total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                return Some((format!("Linux GPU ({name})"), gpu_pct, vram_used, vram_total));
+            }
+        }
+        None
+    }
+
+    pub(super) fn run_linux_sys_gpu_loop(state: Arc<super::LmMonitorState>) {
+        loop {
+            let (cpu_pct, ram_pct, _, _) = sample_cpu_ram();
+            let (gpu_val, gpu_pct_opt, vram_pct_opt) = if let Some((geraet, gpu_pct, vram, kap)) = probe_linux_gpu() {
+                let vram_pct = if kap > 0 {
+                    (((vram as f64 / kap as f64) * 100.0) * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                (
+                    json!({
+                        "verfuegbar": true,
+                        "geraet": geraet,
+                        "gpu_prozent": gpu_pct,
+                        "vram_bytes": vram,
+                        "vram_gesamt": kap,
+                    }),
+                    Some(gpu_pct),
+                    Some(vram_pct),
+                )
+            } else {
+                (Value::Null, None, None)
+            };
+            let hist_pt = json!({
+                "t": crate::lm_monitor_book::now_ms(),
+                "gpu": gpu_pct_opt,
+                "vram": vram_pct_opt,
+                "cpu": cpu_pct,
+                "ram": ram_pct,
+            });
+            state.update(|s| {
+                s["gpu"] = gpu_val;
+                if let Some(arr) = s["sys_history"].as_array_mut() {
+                    arr.push(hist_pt);
+                    while arr.len() > 120 {
+                        arr.remove(0);
+                    }
+                } else {
+                    s["sys_history"] = json!([hist_pt]);
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
 }
 
 fn lms_log_loop(state: Arc<LmMonitorState>) {
@@ -1395,7 +1593,8 @@ mod tests {
         // 1) Nur Home-Fallback vorhanden → gefunden.
         let bin = home.path().join(".lmstudio").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let lms_home = bin.join("lms.exe");
+        let lms_name = if cfg!(windows) { "lms.exe" } else { "lms" };
+        let lms_home = bin.join(lms_name);
         std::fs::write(&lms_home, "@echo off").unwrap();
         let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
             crate::test_env::with_var("USERPROFILE", home.path(), || {
@@ -1427,5 +1626,18 @@ mod tests {
         assert_eq!(snap["current_tps"], 32.5);
         assert_eq!(snap["requests"].as_array().unwrap().len(), 1);
         assert_eq!(snap["requests"][0]["gen_tokens"], 40);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_proc_stat_cpu_parser_computes_utilization() {
+        let s1 = "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\n";
+        let s2 = "cpu  150 0 75 975 0 0 0 0 0 0\n";
+        let p1 = linux_native::parse_proc_stat_cpu(s1).unwrap();
+        let p2 = linux_native::parse_proc_stat_cpu(s2).unwrap();
+        assert_eq!(p1, (850, 1000));
+        assert_eq!(p2, (975, 1200));
+        let pct = linux_native::cpu_pct_from_samples(p1, p2);
+        assert!((pct - 37.5).abs() < 0.2, "expected 37.5%, got {pct}");
     }
 }

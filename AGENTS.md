@@ -6,7 +6,7 @@ For AI coding assistants and developers working on `rusty-hermes`. This root fil
 
 ## What Rusty Hermes Is
 
-Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` for Telegram, Discord, Slack, Matrix, WhatsApp, Signal, Email, Mattermost, Home Assistant, Webhook), Ratatui TUI (`hermes-tui`), and WebView2 desktop (`hermes-desktop`). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, and drives PowerShell/CDP browser. Extended through **plugins, MCP servers, and skills**, not core bloat.
+Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` for Telegram, Discord, Slack, Matrix, WhatsApp, Signal, Email, Mattermost, Home Assistant, Webhook), Ratatui TUI (`hermes-tui`), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, and drives OS-native shell (`PowerShell` on Windows, `bash` on Linux) / CDP browser. Extended through **plugins, MCP servers, and skills**, not core bloat.
 
 Two invariants shape every design decision:
 
@@ -27,18 +27,24 @@ Two invariants shape every design decision:
 
 ## Development Environment
 
-- **Canonical build & deploy commands** (run from the repo root after every Rust, UI, or asset change):
+<!-- os:windows -->
+- **Canonical build & deploy commands** (Windows host, run from repo root after every Rust, UI, or asset change):
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
   powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1
   ```
   `build.ps1` compiles the release workspace via MinGW GCC (`x86_64-pc-windows-gnu`), snapshots `hermes-desktop.exe` and `hermes-cli.exe` into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe` if payloads changed, and deploys binaries + `WebView2Loader.dll` + `SHA256SUMS.txt` to `.\bin\` and `%LOCALAPPDATA%\rusty-hermes\bin\`. `build-linux.ps1` builds the Linux release & `.deb` into `.\bin\linux\` via Docker. `crates/hermes-gateway/build.rs` watches `../hermes-desktop/ui` and stamps `GIT_SHA_SHORT`.
+- **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `%LOCALAPPDATA%\rusty-hermes\` or checked-in `default-state/*.db*`.
+<!-- /os:windows -->
+<!-- os:linux -->
+- **Linux runtime & build:** `cargo build --release` / `cargo test --workspace` (uses `bash -c` for `terminal_exec` and POSIX PTY for the UI terminal).
+- **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `~/.hermes/` or checked-in `default-state/*.db*`.
+<!-- /os:linux -->
 - **Verification commands** (all must exit `0` before finishing):
   - `cargo check --workspace --all-targets`
   - `cargo clippy --workspace -- -D warnings`
   - `cargo test --workspace`
   - `node crates/hermes-desktop/tests/ui_controllers_test.mjs`
-- **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `%LOCALAPPDATA%\rusty-hermes\` or checked-in `default-state/*.db*`.
 
 ## Project Structure
 

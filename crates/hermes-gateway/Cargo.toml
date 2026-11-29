@@ -51,6 +51,9 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 reqwest = { workspace = true }

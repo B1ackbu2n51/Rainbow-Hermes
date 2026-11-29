@@ -97,6 +97,64 @@ async fn pty_sessions_list_starts_empty() {
         .expect("json");
     assert_eq!(v["ok"], true, "{v}");
     assert!(v["sessions"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v["os"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+    assert!(v["backend"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+    assert!(v["default_profile"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+    assert!(v["profiles"].as_array().is_some_and(|a| !a.is_empty()), "{v}");
+    rig.shutdown().await.ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_ws_full_lifecycle_unix_spawn_input_resize_close() {
+    let rig = GatewayRig::start().await.expect("rig");
+    let url = format!("{}/api/pty/ws?profile=sh", ws_url(&rig.base_url));
+    let (mut ws, _) = connect_async(&url).await.expect("WS-Connect");
+
+    // 1) Ready-Frame mit Session-Metadaten.
+    let ready = wait_for_text(&mut ws, |v| v["type"] == "ready", 30)
+        .await
+        .expect("Ready-Frame fehlte");
+    assert_eq!(ready["profile"], "sh");
+    assert!(!ready["session_id"].as_str().unwrap_or("").is_empty());
+
+    // 2) Input → Output: "echo hello" muss zurückkommen.
+    ws.send(WsMsg::Text(json!({ "type": "input", "data": "echo hello\n" }).to_string().into()))
+        .await
+        .expect("send input");
+    let out = wait_for_output(&mut ws, b"hello", 30).await;
+    assert!(out.windows(5).any(|w| w == b"hello"), "Output fehlte: {:?}", String::from_utf8_lossy(&out));
+
+    // 3) Resize → Session muss weiterleben (zweiter Echo als Beweis).
+    ws.send(WsMsg::Text(json!({ "type": "resize", "cols": 120, "rows": 40 }).to_string().into()))
+        .await
+        .expect("send resize");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    ws.send(WsMsg::Text(json!({ "type": "input", "data": "echo resize-ok\n" }).to_string().into()))
+        .await
+        .expect("send input 2");
+    let out2 = wait_for_output(&mut ws, b"resize-ok", 30).await;
+    assert!(out2.windows(9).any(|w| w == b"resize-ok"), "Resize tötete die Session: {:?}", String::from_utf8_lossy(&out2));
+
+    // 4) Close → Exit-Frame + Session aus der Registry entfernt.
+    ws.send(WsMsg::Text(json!({ "type": "close" }).to_string().into()))
+        .await
+        .expect("send close");
+    let exit = wait_for_text(&mut ws, |v| v["type"] == "exit", 15)
+        .await
+        .expect("Exit-Frame fehlte");
+    assert_eq!(exit["code"], 0);
+
+    let client = reqwest::Client::new();
+    let v: Value = client
+        .get(format!("{}/api/pty/sessions", rig.base_url))
+        .send()
+        .await
+        .expect("req")
+        .json()
+        .await
+        .expect("json");
+    assert!(v["sessions"].as_array().unwrap().is_empty(), "Session überlebt Close: {v}");
     rig.shutdown().await.ok();
 }
 

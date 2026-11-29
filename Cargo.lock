@@ -1952,6 +1952,7 @@ dependencies = [
  "hermes-tools",
  "hermes-types",
  "hmac",
+ "libc",
  "mime_guess",
  "regex",
  "reqwest 0.12.28",

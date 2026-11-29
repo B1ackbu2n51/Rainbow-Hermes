@@ -11,13 +11,21 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "terminal_exec",
-                    "description": "Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus (kein äußeres `powershell -Command \"...\"` nötig), um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe).",
+                    "description": if cfg!(target_os = "windows") {
+                        "Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus (kein äußeres `powershell -Command \"...\"` nötig), um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe)."
+                    } else {
+                        "Führt `cmd` direkt in `bash -c` (UTF-8) auf diesem Unix/Linux-System aus, um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe)."
+                    },
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "cmd": {
                                 "type": "string",
-                                "description": "Der direkt auszuführende PowerShell-Befehl ohne äußeren powershell-Wrapper (z. B. '(Get-ChildItem -Path G:\\med -File).Count' oder 'dir G:\\med')"
+                                "description": if cfg!(target_os = "windows") {
+                                    "Der direkt auszuführende PowerShell-Befehl ohne äußeren powershell-Wrapper (z. B. '(Get-ChildItem -Path G:\\med -File).Count' oder 'dir G:\\med')"
+                                } else {
+                                    "Der direkt auszuführende Bash-Befehl (z. B. 'ls -la' oder 'find . -maxdepth 2 -type f | wc -l')"
+                                }
                             },
                             "background": {
                                 "type": "boolean",

@@ -282,7 +282,7 @@
                             <span>🔍</span>
                             <span class="tab-title">REVIEW</span>
                         </div>
-                        <div class="chat-tab" onclick="applyPreset('terminal-deck')" title="Terminal ConPTY">
+                        <div class="chat-tab" onclick="applyPreset('terminal-deck')" title="Terminal (PTY)">
                             <span>💻</span>
                             <span class="tab-title">TERMINAL</span>
                         </div>
@@ -385,7 +385,7 @@
                     <!-- Terminal Pane (im Terminal Deck & Quad Preset aktiv) -->
                     <div class="dock-pane" id="pane-terminal" style="display:none;">
                         <div class="dock-tabstrip" id="term-tabstrip">
-                            <div class="dock-tab active" id="tab-term-local" onclick="switchTermMode('local')">💻 Lokal (ConPTY)</div>
+                            <div class="dock-tab active" id="tab-term-local" onclick="switchTermMode('local')">💻 Lokal (PTY)</div>
                             <div class="dock-tab" id="tab-term-remote" style="display:none;" onclick="switchTermMode('remote')">🌐 Remote Terminal</div>
                             <!-- WP-8.2b: PTY-Session-Tabs + Profil-Wahl -->
                             <span id="pty-session-tabs" style="display:flex; gap:0.35rem; align-items:center;"></span>
@@ -394,7 +394,7 @@
                                 <option value="cmd">CMD</option>
                                 <option value="pwsh">PowerShell 7</option>
                             </select>
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="ptyNewSession()" title="Neue PTY-Session (echtes ConPTY über WebSocket)">＋ Session</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="ptyNewSession()" title="Neue PTY-Session über WebSocket">＋ Session</button>
                             <button class="btn-outline" style="padding:2px 7px; font-size:0.7rem; border-color:var(--accent); color:var(--accent);" onclick="window.HermesCapabilities && window.HermesCapabilities.installPythonForConsole()" title="Python 3.12 für diese Konsole installieren & im PATH registrieren">🐍 Python installieren</button>
                             <div style="margin-left:auto; display:flex; gap:0.35rem; align-items:center;">
                                 <span id="remote-term-indicator" style="display:none; font-size:0.72rem; color:#10b981; font-weight:600; padding:2px 8px; background:rgba(16,185,129,0.12); border-radius:4px; border:1px solid #10b981;">🟢 Remote Verbunden</span>
@@ -407,7 +407,7 @@
                         <div id="pty-container" style="flex:1; min-height:0; position:relative; background:#0a0e1a;"></div>
                         <!-- Remote-Terminal-UI (eingebetteter Befehlsrunner, bleibt unverändert) — initial hidden (Lokal-Modus aktiv) -->
                         <div class="terminal-output" id="term-output" style="display:none;">
-                            [Terminal] PowerShell ConPTY Runner bereit.<br>
+                            [Terminal] Shell Runner bereit.<br>
                             Tippe einen Befehl ein oder führe Agenten-Tasks aus.
                         </div>
                         <div class="terminal-prompt-row" style="display:none;">
@@ -1992,6 +1992,9 @@
             }
             const termResizer = document.getElementById("resizer-terminal");
             if (termResizer) termResizer.style.display = (termPane.style.display !== "none") ? "block" : "none";
+            if (termPane.style.display !== "none" && typeof ptyEnsureLocalSession === 'function') {
+                ptyEnsureLocalSession();
+            }
             if (typeof updateHeaderResponsiveLayout === 'function') updateHeaderResponsiveLayout();
         }
 
@@ -1999,6 +2002,7 @@
             const term = document.getElementById("pane-terminal");
             if (term.style.display === "none") {
                 term.style.display = "flex";
+                if (typeof ptyEnsureLocalSession === 'function') ptyEnsureLocalSession();
             } else {
                 term.style.display = "none";
             }
@@ -2408,8 +2412,9 @@
                         msgs = window.HermesChatStream.mergePreservedTurnMeta(msgs, tab.messages, loadTurnMetaCache(), sid);
                     }
                     syncTabTurnMetaCache(sid, msgs);
+                    const wasEmpty = !tab.messages || tab.messages.length === 0;
                     tab.messages = msgs;
-                    if (chatTabs[activeChatTabIndex] === tab) renderActiveTabMessages();
+                    if (chatTabs[activeChatTabIndex] === tab) renderActiveTabMessages({ forceBottom: wasEmpty });
                     renderSplitView();
                 }
             } catch (_) {
@@ -2510,7 +2515,7 @@
             const curTab = chatTabs[activeChatTabIndex];
             syncActiveSessionHighlight();
             renderChatTabs();
-            renderActiveTabMessages();
+            renderActiveTabMessages({ forceBottom: true });
             renderSplitView(); // Fokus-Pane im Mehrfenster-Modus neu zuordnen
             persistOpenTabs();
             if (curTab && !curTab.loadedFromDb && curTab.messages.length === 0) {
@@ -2539,7 +2544,7 @@
             }
             syncActiveSessionHighlight();
             renderChatTabs();
-            renderActiveTabMessages();
+            renderActiveTabMessages({ forceBottom: true });
             renderSplitView(); // Pane im Mehrfenster-Modus entfernen
             persistOpenTabs();
             const curTab = chatTabs[activeChatTabIndex];
@@ -3253,9 +3258,9 @@
                     msgIndex: absIdx
                 });
             });
-            // Vor-WP-8.4 (Flackern): Sticky-Bottom — nur anheften, wenn der Nutzer unten stand;
+            // Vor-WP-8.4 (Flackern): Sticky-Bottom — nur anheften, wenn der Nutzer unten stand oder forceBottom gesetzt ist;
             // nach oben gescrollt bleibt die Leseposition stabil statt des harten Sprungs nach jedem Rebuild.
-            const stickBottom = !o.preserveAnchorHeight && (container.scrollHeight - container.scrollTop - container.clientHeight < 48);
+            const stickBottom = !!o.forceBottom || (!o.preserveAnchorHeight && (container.scrollHeight - container.scrollTop - container.clientHeight < 48));
             const savedTop = container.scrollTop;
             container.innerHTML = html;
             restoreChatDetailsStates(container, snap);
@@ -3274,6 +3279,11 @@
                 container.scrollTop = Math.max(0, (o.preserveAnchorTop || 0) + Math.max(0, delta));
             } else {
                 container.scrollTop = stickBottom ? container.scrollHeight : Math.min(savedTop, Math.max(0, container.scrollHeight - container.clientHeight));
+                if (o.forceBottom) {
+                    requestAnimationFrame(() => {
+                        container.scrollTop = container.scrollHeight;
+                    });
+                }
             }
         }
 
@@ -3616,7 +3626,7 @@
             { cmd: '/skill', label: 'Skill gezielt im Chat aktivieren (/skill <name> [aufgabe])', icon: '🧩' },
             { cmd: '/soul', label: 'SOUL.md Identität & Werte anzeigen', icon: '🧠' },
             { cmd: '/git', label: 'Git-Branch, Status & Diff prüfen', icon: '🌿' },
-            { cmd: '/terminal', label: 'ConPTY Terminal-Deck umschalten', icon: '💻' },
+            { cmd: '/terminal', label: 'Terminal-Deck umschalten', icon: '💻' },
             { cmd: '/help', label: 'Rainbow Hermes Befehlsübersicht & Hilfe', icon: 'ℹ️' }
         ];
 
@@ -5083,10 +5093,51 @@
         const ptySessions = new Map(); // sessionId -> { term, fit, ws, el, profile, alive }
         let ptyActiveId = null;
         let ptyResizeTimer = null;
+        let ptyPlatformMeta = { os: 'windows', backend: 'ConPTY', default_profile: 'powershell', profiles: null };
+
+        function ptyApplyPlatformMeta(data) {
+            if (!data || typeof data !== 'object') return;
+            if (data.os) ptyPlatformMeta.os = String(data.os);
+            if (data.backend) ptyPlatformMeta.backend = String(data.backend);
+            if (data.default_profile) ptyPlatformMeta.default_profile = String(data.default_profile);
+            if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+                ptyPlatformMeta.profiles = data.profiles;
+                const sel = document.getElementById("pty-profile-select");
+                if (sel) {
+                    const prev = sel.value;
+                    sel.innerHTML = "";
+                    for (const p of data.profiles) {
+                        const opt = document.createElement("option");
+                        opt.value = p.id;
+                        opt.textContent = p.label || p.id;
+                        sel.appendChild(opt);
+                    }
+                    const validIds = data.profiles.map(p => p.id);
+                    if (validIds.includes(prev)) {
+                        sel.value = prev;
+                    } else if (validIds.includes(ptyPlatformMeta.default_profile)) {
+                        sel.value = ptyPlatformMeta.default_profile;
+                    }
+                }
+            }
+            const tabLocal = document.getElementById("tab-term-local");
+            if (tabLocal) tabLocal.textContent = `💻 Lokal (${ptyPlatformMeta.backend || 'PTY'})`;
+            const promptLabel = document.getElementById("term-prompt-label");
+            if (promptLabel && currentTermMode === 'local') {
+                promptLabel.innerText = ptyPlatformMeta.os === 'windows' ? "PS >" : "$ ";
+            }
+        }
+
+        function ptyEnsureLocalSession() {
+            if (currentTermMode === 'local') {
+                switchTermMode('local');
+            }
+        }
 
         function ptyWsUrl(profile, sessionId) {
             const base = API_BASE.replace(/^http/, 'ws');
-            let url = `${base}/api/pty/ws?profile=${encodeURIComponent(profile || 'powershell')}`;
+            const fallback = ptyPlatformMeta.default_profile || 'powershell';
+            let url = `${base}/api/pty/ws?profile=${encodeURIComponent(profile || fallback)}`;
             if (sessionId) url += `&session_id=${encodeURIComponent(sessionId)}`;
             return url;
         }
@@ -5101,7 +5152,7 @@
                 const tab = document.createElement("button");
                 tab.className = "btn-outline";
                 tab.style.cssText = `padding:2px 8px; font-size:0.7rem; ${id === ptyActiveId ? 'border-color:var(--accent); color:var(--accent);' : ''}`;
-                const icons = { powershell: '🟢', cmd: '⚫', pwsh: '🔵' };
+                const icons = { powershell: '🟢', cmd: '⚫', pwsh: '🔵', bash: '🐧', zsh: '⚡', sh: '🐚' };
                 tab.innerHTML = `${icons[s.profile] || '💻'} ${escapeHtml(s.profile)} #${idx}${s.alive ? '' : ' (beendet)'}`;
                 tab.title = `PTY-Session ${id} (${s.profile})`;
                 tab.onclick = () => ptyActivate(id);
@@ -5150,7 +5201,7 @@
         async function ptyNewSession(profile, sessionId) {
             const container = document.getElementById("pty-container");
             if (!container || !window.Terminal) return;
-            profile = profile || (document.getElementById("pty-profile-select") ? document.getElementById("pty-profile-select").value : "powershell");
+            profile = profile || (document.getElementById("pty-profile-select") ? document.getElementById("pty-profile-select").value : (ptyPlatformMeta.default_profile || "powershell"));
 
             const term = new Terminal({
                 cursorBlink: true,
@@ -5245,15 +5296,19 @@
             if (s && s._doFit) s._doFit();
         }
 
-        /* WP-8.2b: Nach SPA-Reload an laufende Gateway-Sessions anhängen (Registry überlebt). */
+        /* WP-8.2b: Nach SPA-Reload an laufende Gateway-Sessions anhängen (Registry überlebt), sonst frische Session starten. */
         async function ptyRestoreFromServer() {
             try {
                 const res = await fetch(`${API_BASE}/api/pty/sessions`);
                 const data = await res.json();
+                ptyApplyPlatformMeta(data);
                 for (const s of (data.sessions || [])) {
                     if (!s.exited) await ptyNewSession(s.profile, s.id);
                 }
             } catch (e) { /* Gateway nicht erreichbar → leer starten */ }
+            if (ptySessions.size === 0) {
+                await ptyNewSession();
+            }
         }
 
         function clearTerminal() {
@@ -5293,7 +5348,7 @@
                 if (promptRow) promptRow.style.display = "none";
                 if (ptyContainer) ptyContainer.style.display = "";
                 if (promptLabel) {
-                    promptLabel.innerText = "PS >";
+                    promptLabel.innerText = ptyPlatformMeta.os === 'windows' ? "PS >" : "$ ";
                     promptLabel.style.color = "var(--accent)";
                 }
                 // WP-8.2b: Beim ersten Öffnen laufende Gateway-Sessions wiederherstellen, sonst frische Session.
@@ -5356,7 +5411,7 @@
                         const data = await res.json();
                         out.innerHTML += `<div style="color:#f8fafc; white-space:pre-wrap;">${escapeHtml(data.output || "[Keine Ausgabe]")}</div>`;
                     } catch {
-                        out.innerHTML += `<div style="color:var(--danger);">Fehler bei der Verbindung zum ConPTY-Dienst.</div>`;
+                        out.innerHTML += `<div style="color:var(--danger);">Fehler bei der Verbindung zum Terminal-Dienst.</div>`;
                     }
                 }
                 out.scrollTop = out.scrollHeight;
@@ -6716,7 +6771,7 @@
                         <div class="sugg-tag" onclick="filterSettingsTag('Inferenz')">⚡ Inferenz</div>
                         <div class="sugg-tag" onclick="filterSettingsTag('Themes')">🎨 Themes</div>
                         <div class="sugg-tag" onclick="filterSettingsTag('Vault')">🔑 Vault</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Terminal')">💻 ConPTY</div>
+                        <div class="sugg-tag" onclick="filterSettingsTag('Terminal')">💻 Terminal</div>
                         <div class="sugg-tag" onclick="filterSettingsTag('Freigabe')">🛡️ Freigabe</div>
                         <div class="sugg-tag" onclick="filterSettingsTag('Updates')">ℹ️ Updates</div>
                     </div>
@@ -13497,7 +13552,7 @@
 
             syncActiveSessionHighlight();
             renderChatTabs();
-            renderActiveTabMessages();
+            renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs();
             hydrateTabMessages(targetTab);
@@ -13740,7 +13795,7 @@
             }
             syncActiveSessionHighlight();
             renderChatTabs();
-            renderActiveTabMessages();
+            renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs();
             const cur = chatTabs[activeChatTabIndex];
@@ -13795,7 +13850,7 @@
 
             syncActiveSessionHighlight();
             renderChatTabs();
-            renderActiveTabMessages();
+            renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs(pname);
             const curTab = chatTabs[activeChatTabIndex];

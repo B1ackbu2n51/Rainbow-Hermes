@@ -115,7 +115,7 @@ impl AgentLoop {
         }
 
         if soul.is_empty() {
-            soul = "Du bist Hermes, ein autonomer AI Coding Assistant mit direktem Zugriff auf das Windows-System, Dateisystem und PowerShell. Antworte stets auf Deutsch, präzise und lösungsorientiert. Nutze deine Werkzeuge (terminal_exec, fs_list, fs_read, fs_write), um echte Fakten auf dem System abzufragen und Aufgaben autonom zu lösen.".to_string();
+            soul = default_soul_for_os(std::env::consts::OS);
         }
 
         let mut cfg_map = self.db.current().get_all_configs().unwrap_or_default();
@@ -196,10 +196,19 @@ impl AgentLoop {
             .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_dir().ok());
+        let os_agents_name = format!("AGENTS.{}.md", std::env::consts::OS);
         if let Some(p) = resolve_doc_for_profile("AGENTS.md")
             && let Some(doc) = read_optional_doc(&p, 8192)
         {
-            soul.push_str(&format!("\n\n# Agent-Regeln (Profil AGENTS.md)\n{doc}"));
+            let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
+            if !filtered.is_empty() {
+                soul.push_str(&format!("\n\n# Agent-Regeln (Profil AGENTS.md)\n{filtered}"));
+            }
+            if let Some(os_p) = resolve_doc_for_profile(&os_agents_name)
+                && let Some(os_doc) = read_optional_doc(&os_p, 4096)
+            {
+                soul.push_str(&format!("\n\n# Agent-Regeln (Profil {os_agents_name})\n{os_doc}"));
+            }
         } else {
             let ws_agents = workspace_dir.as_ref().map(|ws| ws.join("AGENTS.md"));
             for dir in &home_data_dirs {
@@ -208,7 +217,14 @@ impl AgentLoop {
                     continue;
                 }
                 if let Some(doc) = read_optional_doc(&cand, 8192) {
-                    soul.push_str(&format!("\n\n# Agent-Regeln (AGENTS.md)\n{doc}"));
+                    let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
+                    if !filtered.is_empty() {
+                        soul.push_str(&format!("\n\n# Agent-Regeln (AGENTS.md)\n{filtered}"));
+                    }
+                    let os_cand = dir.join(&os_agents_name);
+                    if let Some(os_doc) = read_optional_doc(&os_cand, 4096) {
+                        soul.push_str(&format!("\n\n# Agent-Regeln ({os_agents_name})\n{os_doc}"));
+                    }
                     break;
                 }
             }
@@ -229,12 +245,15 @@ impl AgentLoop {
             }
         }
         if let Some(ws) = &workspace_dir {
-            for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+            for doc_name in ["AGENTS.md", os_agents_name.as_str(), "CLAUDE.md"] {
                 let candidate = ws.join(doc_name);
                 if candidate.is_file()
                     && let Some(doc) = read_optional_doc(&candidate, 8192)
                 {
-                    soul.push_str(&format!("\n\n# Projekt-Kontext ({doc_name})\n{doc}"));
+                    let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
+                    if !filtered.is_empty() {
+                        soul.push_str(&format!("\n\n# Projekt-Kontext ({doc_name})\n{filtered}"));
+                    }
                 }
             }
         }
@@ -274,19 +293,13 @@ impl AgentLoop {
             let wd = weekday_de_name(&local_now.format("%u").to_string());
             format!("{}, {}", wd, local_now.format("%d.%m.%Y (%H:%M Uhr)"))
         };
-        let runtime_block = format!(
-            "\n\n# Laufzeitumgebung & Arbeitsweise\n\
-            - Aktuelles Datum & Uhrzeit: {now_str}\n\
-            - Betriebssystem: Windows ({os}) | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
-            - `terminal_exec`: Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus — verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).\n\
-            - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
-            - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
-            - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte (Daten abrufen, per Python verarbeiten, HTML/Code schreiben und im Preview prüfen) vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten.",
-            os = std::env::consts::ARCH,
-            home = home_dir,
-            cwd = cwd_dir,
-            now_str = now_str,
-            scratch = scratch_dir.display(),
+        let runtime_block = format_runtime_os_block(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &now_str,
+            &home_dir,
+            &cwd_dir,
+            &scratch_dir.display().to_string(),
         );
         soul.push_str(&runtime_block);
 
@@ -336,4 +349,97 @@ pub(crate) fn resolve_personality_instruction(cfg_map: &HashMap<String, String>)
             format!("Antworte im gewünschten Charakterstil '{}'.", selected),
         ))
     }
+}
+
+/// OS-abhängiger Fallback-Prompt, falls keine `SOUL.md` geladen wurde.
+pub(crate) fn default_soul_for_os(target_os: &str) -> String {
+    let sys_desc = match target_os.to_ascii_lowercase().as_str() {
+        "windows" => "das Windows-System, Dateisystem und PowerShell",
+        "linux" => "das Linux-System, Dateisystem und Bash/Shell",
+        "macos" => "das macOS-System, Dateisystem und die Shell",
+        _ => "das lokale System, Dateisystem und die Shell",
+    };
+    format!(
+        "Du bist Hermes, ein autonomer AI Coding Assistant mit direktem Zugriff auf {sys_desc}. \
+         Antworte stets auf Deutsch, präzise und lösungsorientiert. Nutze deine Werkzeuge \
+         (terminal_exec, fs_list, fs_read, fs_write), um echte Fakten auf dem System abzufragen \
+         und Aufgaben autonom zu lösen."
+    )
+}
+
+/// Baut den `# Laufzeitumgebung & Arbeitsweise`-Abschnitt passend zum laufenden Betriebssystem.
+pub(crate) fn format_runtime_os_block(
+    target_os: &str,
+    arch: &str,
+    now_str: &str,
+    home: &str,
+    cwd: &str,
+    scratch: &str,
+) -> String {
+    let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
+        "windows" => (
+            format!("Windows ({arch}) | Shell: PowerShell (UTF-8)"),
+            "- `terminal_exec`: Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus — verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
+        ),
+        "linux" => (
+            format!("Linux ({arch}) | Shell: bash (UTF-8)"),
+            "- `terminal_exec`: Führt `cmd` direkt in `bash -c` (UTF-8) auf diesem Linux-Host aus — nutze native POSIX/Linux-Befehle und Pfade.",
+        ),
+        "macos" => (
+            format!("macOS ({arch}) | Shell: bash/zsh (UTF-8)"),
+            "- `terminal_exec`: Führt `cmd` direkt in `bash -c` (UTF-8) auf diesem macOS-Host aus — nutze native POSIX/macOS-Befehle und Pfade.",
+        ),
+        other => (
+            format!("{other} ({arch}) | Shell: sh (UTF-8)"),
+            "- `terminal_exec`: Führt `cmd` direkt in der System-Shell (UTF-8) aus.",
+        ),
+    };
+    format!(
+        "\n\n# Laufzeitumgebung & Arbeitsweise\n\
+        - Aktuelles Datum & Uhrzeit: {now_str}\n\
+        - Betriebssystem: {os_label} | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
+        {shell_line}\n\
+        - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
+        - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
+        - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte (Daten abrufen, per Python verarbeiten, HTML/Code schreiben und im Preview prüfen) vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten."
+    )
+}
+
+/// Filtert optionale `<!-- os:<name> -->...<!-- /os:<name> -->`-Sektionen aus Markdown-Dokumenten
+/// (z. B. `AGENTS.md`), sodass nur die zum aktuellen Betriebssystem passenden Anweisungen geladen werden.
+pub(crate) fn filter_markdown_for_os(doc: &str, current_os: &str) -> String {
+    let target = current_os.trim().to_ascii_lowercase();
+    let mut out = doc.to_string();
+    for os_name in ["windows", "linux", "macos"] {
+        let open_tag = format!("<!-- os:{os_name} -->");
+        let close_tag = format!("<!-- /os:{os_name} -->");
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let Some(start) = lower.find(&open_tag) else {
+                next.push_str(rest);
+                break;
+            };
+            next.push_str(&rest[..start]);
+            let after_open = &rest[start + open_tag.len()..];
+            let after_open_lower = after_open.to_ascii_lowercase();
+            let Some(end) = after_open_lower.find(&close_tag) else {
+                // Ungeschlossener Marker: nur für passendes OS behalten
+                if os_name == target {
+                    next.push_str(after_open);
+                }
+                break;
+            };
+            if os_name == target {
+                next.push_str(after_open[..end].trim_matches(['\r', '\n']));
+            }
+            rest = &after_open[end + close_tag.len()..];
+            if os_name != target {
+                rest = rest.trim_start_matches(['\r', '\n']);
+            }
+        }
+        out = next;
+    }
+    out.trim().to_string()
 }
