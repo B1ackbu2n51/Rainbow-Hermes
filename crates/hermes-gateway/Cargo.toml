@@ -56,7 +56,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
-reqwest = { workspace = true }
 hermes-testkit = { path = "../hermes-testkit" }
 # WP-3.2: local-models tests — already in Cargo.lock via hermes-testkit, so the lockfile gains
 # no packages (G9).

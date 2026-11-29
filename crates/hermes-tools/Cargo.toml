@@ -31,7 +31,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { workspace = true }
 # WP-1.3a: media suites — base64 data URLs (vision) and SHA-256 image keys (history budget).
 # Both crates are already in Cargo.lock (transitive deps), so no new lockfile entries.
-base64 = "0.22"
+base64 = { workspace = true }
 sha2 = "0.10"
 # WP-1.3b: CDP WebSocket client for the browser tool suite (workspace dep; resolves to 0.26.2, already in Cargo.lock).
 tokio-tungstenite = { workspace = true }

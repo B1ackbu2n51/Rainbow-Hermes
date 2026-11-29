@@ -6,6 +6,29 @@ use std::sync::Arc;
 
 mod shell;
 
+/// Bestimmt den Bind-Host für das Desktop-Gateway: Default `127.0.0.1` (nur lokal),
+/// Opt-in `0.0.0.0` via `HERMES_BIND_HOST`, `gateway.host` oder `gateway.allow_lan=true`.
+fn preferred_bind_host(db: &StateDb) -> String {
+    if let Ok(env_host) = std::env::var("HERMES_BIND_HOST") {
+        let trimmed = env_host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(Some(cfg_host)) = db.get_config("gateway.host") {
+        let trimmed = cfg_host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(Some(allow_lan)) = db.get_config("gateway.allow_lan")
+        && matches!(allow_lan.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    {
+        return "0.0.0.0".to_string();
+    }
+    "127.0.0.1".to_string()
+}
+
 /// WP-0.1: gateway.port aus den Einstellungen (Default 8808) — ungültige oder ≤0 Werte fallen auf den Default zurück.
 fn preferred_gateway_port(db: &StateDb) -> u16 {
     db.get_config("gateway.port")
@@ -145,11 +168,13 @@ async fn main() -> Result<()> {
         println!("✔ Aktives Profil: {}", p);
     }
 
+    let bind_host = preferred_bind_host(&db);
+
     // Phase 4: Beim Profile-Switch-Re-Exec hält die alte Instanz den Port noch kurz —
     // vor dem Fallback auf einen dynamischen Port kurz retryen.
     let mut listener = None;
     for _ in 0..20 {
-        match tokio::net::TcpListener::bind(format!("0.0.0.0:{preferred_port}")).await {
+        match tokio::net::TcpListener::bind(format!("{bind_host}:{preferred_port}")).await {
             Ok(l) => {
                 listener = Some(l);
                 break;
@@ -161,28 +186,42 @@ async fn main() -> Result<()> {
         Some(l) => l,
         None => {
             println!("ℹ Port {preferred_port} belegt, weiche auf dynamischen Port aus...");
-            tokio::net::TcpListener::bind("0.0.0.0:0").await?
+            tokio::net::TcpListener::bind(format!("{bind_host}:0")).await?
         }
     };
 
     let port = listener.local_addr()?.port();
     // M-10: Der tatsächliche (ggf. Fallback-)Port wird in den AppState übernommen,
     // damit LAN-URLs und Remote-Token-Anleitungen die korrekte Adresse zeigen.
-    // F-01: Desktop bindet immer an 0.0.0.0 — ohne gesetztes HERMES_GATEWAY_TOKEN wird ein
+    // F-01: Bei nicht-lokalem Bind (0.0.0.0 / ::) wird ohne gesetztes HERMES_GATEWAY_TOKEN ein
     // zufälliges Session-Token generiert (Loopback bleibt offen, s. token_gate), damit LAN-Geräte
     // die API nicht unauthentifiziert nutzen können. Token wird angezeigt + in der State-DB persistiert.
-    if std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty()) {
+    let non_loopback = bind_host == "0.0.0.0" || bind_host == "::";
+    let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        || db
+            .get_config("gateway.require_loopback_token")
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    if (non_loopback || require_loopback_token)
+        && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty())
+    {
         let generated = uuid::Uuid::new_v4().simple().to_string();
         // Edition 2024: set_var ist unsafe — hier sicher (Single-Threaded Startup, vor AppState::new).
         unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
         let _ = db.set_config("gateway.token", &generated);
-        println!("🔑 Gateway-Token (LAN-Zugriff): {}", generated);
-        println!(
-            "   Lokale Clients (127.0.0.1) bleiben ohne Token erreichbar. Remote-Geräte: ?token=<Token> oder Bearer-Header."
-        );
+        println!("🔑 Gateway-Token: {}", generated);
+        if non_loopback {
+            println!(
+                "   Lokale Clients (127.0.0.1) bleiben ohne Token erreichbar. Remote-Geräte: ?token=<Token> oder Bearer-Header."
+            );
+        } else {
+            println!("   Loopback-Token-Pflicht aktiv: ?token=<Token> oder Bearer-Header erforderlich.");
+        }
     }
     let state = AppState::new(agent, db, remote_manager, port);
-    let _ledger_guard = hermes_state::ledger::LedgerGuard::register(port, "0.0.0.0", "desktop", false);
+    let _ledger_guard = hermes_state::ledger::LedgerGuard::register(port, &bind_host, "desktop", false);
 
     // WP-8.3b: native attention signal — mirror attention-relevant event-bus frames
     // (`turn_complete`, `approval_pending`, `clarify_pending`) onto a std channel consumed by the
@@ -215,8 +254,8 @@ async fn main() -> Result<()> {
 
     let url = format!("http://127.0.0.1:{}", port);
     println!(
-        "✔ Desktop-Anwendung läuft auf: {} (auf allen Netzwerkschnittstellen Port {})",
-        url, port
+        "✔ Desktop-Anwendung läuft auf: {} (Bind: {}:{})",
+        url, bind_host, port
     );
 
     // WP-8.1: UI-Fenster öffnen — natives WebView2-Fenster (Tauri v2) oder Browser-Fallback.
@@ -318,5 +357,17 @@ mod wp71b_tests {
             UiMode::Headless,
             "NO_BROWSER ohne Profil → headless"
         );
+    }
+
+    #[test]
+    fn preferred_bind_host_defaults_to_loopback_and_supports_opt_in() {
+        let db = StateDb::open_in_memory().expect("in-memory DB");
+        assert_eq!(preferred_bind_host(&db), "127.0.0.1");
+
+        db.set_config("gateway.allow_lan", "true").unwrap();
+        assert_eq!(preferred_bind_host(&db), "0.0.0.0");
+
+        db.set_config("gateway.host", "192.168.1.50").unwrap();
+        assert_eq!(preferred_bind_host(&db), "192.168.1.50");
     }
 }

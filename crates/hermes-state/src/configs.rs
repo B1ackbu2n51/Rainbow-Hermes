@@ -1,0 +1,361 @@
+use crate::StateDb;
+use crate::secrets;
+use crate::types::*;
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use std::sync::Arc;
+
+impl StateDb {
+
+    pub(crate) fn is_encrypt_secrets_enabled_locked(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT value FROM configs WHERE key = 'security.encrypt_secrets'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            s.eq_ignore_ascii_case("true") || s == "1"
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn decrypt_if_needed(raw: String) -> String {
+        if secrets::is_encrypted_value(&raw) {
+            secrets::unprotect_secret(&raw).unwrap_or(raw)
+        } else {
+            raw
+        }
+    }
+
+    pub(crate) fn invalidate_config_cache(&self) {
+        self.config_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.config_cache.write() = None;
+    }
+
+    /// Setzt einen persistenten Konfigurationswert
+    pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        {
+            let conn = self.conn.lock();
+            let stored_value = if secrets::dpapi_supported()
+                && secrets::is_sensitive_config_key(key)
+                && !value.is_empty()
+                && !secrets::is_encrypted_value(value)
+                && Self::is_encrypt_secrets_enabled_locked(&conn)
+            {
+                secrets::protect_secret(value)?
+            } else {
+                value.to_string()
+            };
+            conn.execute(
+                r#"INSERT INTO configs (key, value) VALUES (?1, ?2)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                params![key, stored_value],
+            )?;
+        }
+        self.invalidate_config_cache();
+        Ok(())
+    }
+
+    /// Liest einen Konfigurationswert
+    pub fn get_config(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT value FROM configs WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            Ok(Some(Self::decrypt_if_needed(raw)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Löscht einen persistenten Konfigurationswert (WP-3.3: Custom-Endpoints-CRUD).
+    pub fn delete_config(&self, key: &str) -> Result<()> {
+        {
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM configs WHERE key = ?1", params![key])?;
+        }
+        self.invalidate_config_cache();
+        Ok(())
+    }
+
+    /// Liest alle Konfigurationswerte als geteiltes `Arc<HashMap>` (mit In-Memory-Cache).
+    pub fn get_all_configs_arc(&self) -> Result<Arc<std::collections::HashMap<String, String>>> {
+        if let Some(cached) = self.config_cache.read().as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+        let gen_before = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let map = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT key, value FROM configs")?;
+            let rows = stmt.query_map([], |row| {
+                let k: String = row.get(0)?;
+                let v: String = row.get(1)?;
+                Ok((k, Self::decrypt_if_needed(v)))
+            })?;
+
+            let mut map = std::collections::HashMap::new();
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+            // WP-0.1: kanonische Zwillinge für UI-Alias-Keys ergänzen (Roh-Keys bleiben erhalten)
+            Self::apply_config_aliases(&mut map);
+            map
+        };
+        let arc = Arc::new(map);
+        if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
+            *self.config_cache.write() = Some(Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Liest alle Konfigurationswerte
+    pub fn get_all_configs(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok((*self.get_all_configs_arc()?).clone())
+    }
+
+    // ── WP-0.1 Config-Wiring: UI→canonical key aliases ─────────────────────────────
+    /// UI-Keys, die das Desktop-Settings unter anderem Namen persistiert als der kanonische Key,
+    /// den Agent/Gateway konsumieren (Belege: old_dont_use/_audit/parity-report.md §2.3).
+    const CONFIG_ALIASES: &[(&str, &str)] = &[
+        // Reihenfolge = Priorität (erster Treffer gewinnt): permissions.approval_mode vor approvals.mode
+        ("permissions.approval_mode", "security.approval_mode"),
+        ("approvals.mode", "security.approval_mode"),
+        ("approvals.timeout", "security.approval_timeout"),
+        (
+            "permissions.stagnation_detection",
+            "agent.stagnation_detection",
+        ),
+        ("command_allowlist", "permissions.command_allowlist"),
+    ];
+
+    /// Toolset-Namen (UI-`toolsets`-Allowlist) → einzelne toolset.*-Booles, die das Agent-Tool-Gating liest.
+    const TOOLSET_KEYS: &[(&str, &str)] = &[
+        ("filesystem", "toolset.filesystem"),
+        ("terminal", "toolset.terminal"),
+        ("web", "toolset.web"),
+        ("git", "toolset.git"),
+        ("todos", "toolset.todos"),
+        ("search", "toolset.search"),
+        ("edit", "toolset.edit"),
+        ("process", "toolset.process"),
+        ("code", "toolset.code"),
+        ("session_search", "toolset.session_search"),
+        ("clarify", "toolset.clarify"),
+        ("delegation", "toolset.delegation"),
+        ("platform", "toolset.platform"),
+    ];
+
+    /// Expandiert die `toolsets`-Allowlist in toolset.*-Booles.
+    /// Leerer Wert = keine Einschränkung (alle Defaults an). "core" aktiviert die Kern-Tools (clarify, session_search).
+    fn expand_toolsets(value: &str) -> Vec<(String, String)> {
+        let list: Vec<String> = value
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if list.is_empty() {
+            return Self::TOOLSET_KEYS
+                .iter()
+                .map(|(_, k)| (k.to_string(), "true".to_string()))
+                .collect();
+        }
+        let core = list.iter().any(|l| l == "core");
+        Self::TOOLSET_KEYS
+            .iter()
+            .map(|(name, key)| {
+                let essential = *name == "clarify" || *name == "session_search";
+                let enabled = (essential && core) || list.contains(&name.to_string());
+                (
+                    key.to_string(),
+                    if enabled {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// WP-0.1: Fügt kanonische Zwillinge zu einer geladenen Config-Map hinzu, OHNE die Roh-Keys zu entfernen —
+    /// UI-Lesungen finden weiterhin ihre eigenen persistierten Werte, funktionale Leser sehen die kanonischen Keys.
+    pub fn apply_config_aliases(map: &mut std::collections::HashMap<String, String>) {
+        for (ui_key, canonical) in Self::CONFIG_ALIASES {
+            if let Some(v) = map.get(*ui_key).cloned() {
+                map.entry(canonical.to_string()).or_insert(v);
+            }
+        }
+        if let Some(raw) = map.get("toolsets") {
+            for (k, v) in Self::expand_toolsets(raw) {
+                map.insert(k, v);
+            }
+        }
+    }
+
+    /// WP-0.1: Alle (key, value)-Paare, die beim Setzen eines UI-Keys persistiert werden — das Roh-Paar plus
+    /// kanonische Zwillinge / expandierte toolset.*-Booles, damit funktionale Leser Änderungen sofort sehen.
+    pub fn config_write_pairs(key: &str, value: &str) -> Vec<(String, String)> {
+        let mut out = vec![(key.to_string(), value.to_string())];
+        if let Some((_, canonical)) = Self::CONFIG_ALIASES.iter().find(|(k, _)| *k == key) {
+            out.push((canonical.to_string(), value.to_string()));
+        }
+        if key == "toolsets" {
+            for (k, v) in Self::expand_toolsets(value) {
+                out.push((k, v));
+            }
+        }
+        out
+    }
+
+    /// Gibt die Gesamtzahl der Sessions zurück
+    pub fn session_count(&self) -> Result<i64> {
+        let conn = self.conn.lock();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        Ok(count)
+    }
+
+    /// Importiert Sessions, Nachrichten und Nutzungsdaten aus einer bestehenden state.db
+    pub fn import_from_state_db(&self, source_path: &std::path::Path) -> Result<usize> {
+        let conn = self.conn.lock();
+        let path_str = source_path.to_string_lossy().to_string();
+
+        // M-11: ATTACH nur bei Erfolg; DETACH wird auf jedem Pfad (auch Fehler) ausgeführt,
+        // damit keine offene Datenbankverbindung im Connection-Pool zurückbleibt.
+        if conn
+            .execute(
+                &format!(
+                    "ATTACH DATABASE '{}' AS src_db;",
+                    path_str.replace('\'', "''")
+                ),
+                [],
+            )
+            .is_err()
+        {
+            return Err(anyhow::anyhow!(
+                "Quelldatenbank konnte nicht geöffnet werden: {}",
+                source_path.display()
+            ));
+        }
+
+        let result = (|| -> Result<usize> {
+            let _ = conn.execute(
+                r#"CREATE TABLE IF NOT EXISTS session_model_usage (
+                    session_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    billing_provider TEXT NOT NULL DEFAULT '',
+                    billing_base_url TEXT NOT NULL DEFAULT '',
+                    billing_mode TEXT NOT NULL DEFAULT '',
+                    task TEXT NOT NULL DEFAULT '',
+                    api_call_count INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                    actual_cost_usd REAL NOT NULL DEFAULT 0,
+                    cost_status TEXT,
+                    cost_source TEXT,
+                    first_seen REAL,
+                    last_seen REAL,
+                    PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+                );"#,
+                [],
+            );
+
+            let imported = conn.execute(
+                r#"INSERT OR IGNORE INTO sessions (id, source, model, title, started_at, last_activity_at, message_count, pinned, archived)
+                   SELECT id, source, model, title, started_at, COALESCE(last_activity_at, started_at), message_count, pinned, archived 
+                   FROM src_db.sessions;"#,
+                [],
+            )?;
+
+            let _ = conn.execute(
+                r#"INSERT OR IGNORE INTO messages (id, session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, message_uid)
+                   SELECT id, session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, message_uid 
+                   FROM src_db.messages;"#,
+                [],
+            );
+
+            // M-11: Explizite Spaltenliste statt `SELECT *` (robust gegen Schema-Diffs)
+            let _ = conn.execute(
+                r#"INSERT OR IGNORE INTO session_model_usage 
+                   SELECT session_id, model, billing_provider, billing_base_url, billing_mode, task,
+                          api_call_count, input_tokens, output_tokens, cache_read_tokens,
+                          cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                          cost_status, cost_source, first_seen, last_seen
+                   FROM src_db.session_model_usage;"#,
+                [],
+            );
+
+            Ok(imported)
+        })();
+
+        let _ = conn.execute("DETACH DATABASE src_db;", []);
+        result
+    }
+
+    // ── Phase 1: Todo-Liste (todo_list-Tool) ────────────────────────────────
+
+    /// Fügt einen neuen Todo-Eintrag hinzu und liefert seine ID zurück.
+    pub fn todo_add(&self, session_id: &str, text: &str) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO todos (session_id, text, created_at) VALUES (?1, ?2, ?3)",
+            params![session_id, text, chrono::Utc::now().timestamp() as f64],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Markiert einen Todo-Eintrag als erledigt (oder wieder offen).
+    pub fn todo_set_done(&self, session_id: &str, id: i64, done: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE todos SET done = ?3, completed_at = CASE WHEN ?3 THEN ?4 ELSE NULL END \
+             WHERE session_id = ?1 AND id = ?2",
+            params![session_id, id, done, chrono::Utc::now().timestamp() as f64],
+        )?;
+        Ok(())
+    }
+
+    /// Entfernt einen Todo-Eintrag.
+    pub fn todo_remove(&self, session_id: &str, id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM todos WHERE session_id = ?1 AND id = ?2",
+            params![session_id, id],
+        )?;
+        Ok(())
+    }
+
+    /// Entfernt alle erledigten Einträge und liefert die Anzahl zurück.
+    pub fn todo_clear_completed(&self, session_id: &str) -> Result<usize> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "DELETE FROM todos WHERE session_id = ?1 AND done = 1",
+            params![session_id],
+        )?)
+    }
+
+    /// Listet alle Todos einer Session (offene zuerst).
+    pub fn todo_list(&self, session_id: &str) -> Result<Vec<TodoItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, text, done FROM todos WHERE session_id = ?1 ORDER BY done ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(TodoItem {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                done: row.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+}

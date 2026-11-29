@@ -36,10 +36,12 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 async-trait = "0.1"
 # Phase 3: Chat-Plattform-Runtimes (Discord Gateway-WS, Slack-Signature)
-tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
 hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 
 [profile.release]
+lto = "thin"
+codegen-units = 1
 strip = "symbols"

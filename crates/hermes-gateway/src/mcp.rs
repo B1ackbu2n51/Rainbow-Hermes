@@ -994,10 +994,7 @@ impl McpManager {
         call: Option<(&str, &serde_json::Value)>,
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
         let fut = async {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_millis(timeout_ms))
-                .build()
-                .map_err(|e| format!("MCP HTTP-Client Fehler: {e}"))?;
+            let client = hermes_tools::shared_http_client().clone();
 
             let mut auth_headers: Vec<(String, String)> = entry
                 .headers
@@ -1017,6 +1014,7 @@ impl McpManager {
 
             let apply_headers = |mut rb: reqwest::RequestBuilder, session: Option<&str>| {
                 rb = rb
+                    .timeout(std::time::Duration::from_millis(timeout_ms))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
                 for (k, v) in &auth_headers {

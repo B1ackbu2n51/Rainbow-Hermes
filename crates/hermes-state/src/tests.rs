@@ -1,0 +1,1121 @@
+use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_types::{Message, Role};
+
+    #[test]
+    fn test_session_and_message_crud() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("session_123", "test_runner", Some("qwen2.5-7b-instruct"))?;
+
+        let user_msg = Message {
+            reasoning: None,
+            id: "msg_1".to_string(),
+            role: Role::User,
+            content: Some("Erstelle mir einen Plan".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+
+        db.append_message("session_123", &user_msg)?;
+
+        let history = db.get_messages("session_123")?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "msg_1");
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(
+            history[0].content.as_deref(),
+            Some("Erstelle mir einen Plan")
+        );
+
+        // Test Config CRUD
+        db.set_config("model.default", "qwen3.5-9b-evil")?;
+        assert_eq!(
+            db.get_config("model.default")?.as_deref(),
+            Some("qwen3.5-9b-evil")
+        );
+        let all_configs = db.get_all_configs()?;
+        assert_eq!(
+            all_configs.get("model.default").map(String::as_str),
+            Some("qwen3.5-9b-evil")
+        );
+
+        // Test Session List & Delete
+        let sessions = db.list_sessions()?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "session_123");
+
+        // Test Integrity Check
+        let integrity = db.check_integrity()?;
+        assert_eq!(integrity, "ok");
+
+        db.delete_session("session_123")?;
+        let remaining = db.list_sessions()?;
+        assert_eq!(remaining.len(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_fts_search_and_triggers() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("fts_s1", "test_runner", None)?;
+
+        // User-Nachricht mit Suchbegriff
+        let user_msg = Message {
+            reasoning: None,
+            id: "fts_m1".to_string(),
+            role: Role::User,
+            content: Some("Wie richte ich Docker Compose ein?".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("fts_s1", &user_msg)?;
+
+        // Tool-Nachricht (name → tool_name-Spalte)
+        let tool_msg = Message {
+            reasoning: None,
+            id: "fts_m2".to_string(),
+            role: Role::Tool,
+            content: Some("docker compose up -d succeeded".to_string()),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+            name: Some("terminal".to_string()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("fts_s1", &tool_msg)?;
+
+        // Suche findet beide Nachrichten (bm25-Ranking)
+        let hits = db.search_messages("docker", 10)?;
+        assert_eq!(
+            hits.len(),
+            2,
+            "erwartet 2 Treffer für 'docker', erhalten: {:?}",
+            hits
+        );
+        assert!(hits.iter().all(|h| h.session_id == "fts_s1"));
+
+        // tool_name-Spalte ist durchsuchbar
+        let hits = db.search_messages("terminal", 10)?;
+        assert_eq!(
+            hits.len(),
+            1,
+            "erwartet 1 Treffer für 'terminal', erhalten: {:?}",
+            hits
+        );
+        assert_eq!(hits[0].tool_name.as_deref(), Some("terminal"));
+
+        // Snippet enthält Kontext
+        assert!(
+            hits[0].snippet.contains("docker"),
+            "Snippet: {}",
+            hits[0].snippet
+        );
+
+        // Ungültige FTS5-Syntax → Fehler (kein Panic)
+        let bad = db.search_messages("\"unbalanced", 10);
+        assert!(
+            bad.is_err(),
+            "ungültige FTS5-Query sollte einen Fehler liefern"
+        );
+
+        // Session löschen → Trigger entfernt Einträge aus dem Index
+        db.delete_session("fts_s1")?;
+        let hits = db.search_messages("docker", 10)?;
+        assert!(
+            hits.is_empty(),
+            "nach Delete keine Treffer erwartet, erhalten: {:?}",
+            hits
+        );
+
+        Ok(())
+    }
+
+    /// Phase 2.3: Checkpoint-Snapshots + Rewind (Checkpoint & User-Turn) + Cap-Verhalten.
+    #[test]
+    fn test_checkpoints_and_rewind() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("cp_test", "test_runner", None)?;
+
+        // Turns 1–2 (je User + Assistant)
+        for i in 1..=2u32 {
+            let u = Message {
+                reasoning: None,
+                id: format!("u{}", i),
+                role: Role::User,
+                content: Some(format!("Frage {}", i)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("cp_test", &u)?;
+            let a = Message {
+                reasoning: None,
+                id: format!("a{}", i),
+                role: Role::Assistant,
+                content: Some(format!("Antwort {}", i)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("cp_test", &a)?;
+        }
+
+        // Checkpoint nach Turn 2 (4 aktive Nachrichten)
+        let cp = db.create_checkpoint("cp_test", Some("after-turn-2"), 10)?;
+        assert!(cp > 0);
+        let cps = db.list_checkpoints("cp_test")?;
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].message_count, 4);
+
+        // Turns 3–4 danach
+        for i in 3..=4u32 {
+            let u = Message {
+                reasoning: None,
+                id: format!("u{}", i),
+                role: Role::User,
+                content: Some(format!("Frage {}", i)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("cp_test", &u)?;
+            let a = Message {
+                reasoning: None,
+                id: format!("a{}", i),
+                role: Role::Assistant,
+                content: Some(format!("Antwort {}", i)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("cp_test", &a)?;
+        }
+
+        // Rewind auf Checkpoint → die letzten 4 Nachrichten werden deaktiviert
+        let deactivated = db.rewind_to_checkpoint(cp)?;
+        assert_eq!(deactivated, 4);
+        let msgs = db.get_messages("cp_test")?;
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs.last().unwrap().content.as_deref(), Some("Antwort 2"));
+
+        // Rewind auf User-Turn N=1 → letzter aktiver User-Turn bleibt, nur "Antwort 2" fällt weg
+
+        let deactivated = db.rewind_to_user_turn("cp_test", 1)?;
+        assert_eq!(deactivated, 1);
+        let msgs = db.get_messages("cp_test")?;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.last().unwrap().content.as_deref(), Some("Frage 2"));
+
+        // Cap: max_checkpoints=3 → älteste Checkpoints werden entfernt
+        for _ in 0..5 {
+            db.create_checkpoint("cp_test", None, 3)?;
+        }
+        let cps = db.list_checkpoints("cp_test")?;
+        assert_eq!(cps.len(), 3);
+
+        Ok(())
+    }
+
+    /// Phase-4-Regression: Legacy-DBs (Messages existieren vor der FTS-Einführung, kein
+    /// Generation-Marker in configs) müssen beim open() genau einmal nachindexiert werden.
+    /// Die reine Zählung erkennt das NICHT — external-content-FTS liest `COUNT(*)` aus der
+    /// Quell-View, daher ist der Marker in configs der entscheidende Trigger.
+    #[test]
+    fn test_fts_legacy_backfill_on_open() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hermes_state_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("legacy_fts.db");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), ext));
+        }
+
+        // 1) DB anlegen + Message schreiben (Marker wird beim ersten Open gesetzt)
+        {
+            let db = StateDb::open(&path)?;
+            db.create_session("legacy_s1", "test_runner", None)?;
+            let m = Message {
+                reasoning: None,
+                id: "lm_1".to_string(),
+                role: Role::User,
+                content: Some("Quantenphysik Experiment starten".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("legacy_s1", &m)?;
+        } // drop → Connection schließen
+
+        // 2) Legacy-Zustand simulieren: FTS-Index leeren + Generation-Marker entfernen
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('delete-all')",
+                [],
+            )?;
+            conn.execute("DELETE FROM configs WHERE key='fts.index_generation'", [])?;
+        }
+
+        // 3) Reopen → Backfill muss automatisch passieren (Suche findet die Legacy-Message)
+        let db = StateDb::open(&path)?;
+        let hits = db.search_messages("Quantenphysik", 5)?;
+        assert!(
+            !hits.is_empty(),
+            "Legacy-DB wurde beim open() nicht nachindexiert"
+        );
+
+        // 4) Marker ist wieder gesetzt → zweites Open bleibt idempotent (keine Regression)
+        drop(db);
+        let db2 = StateDb::open(&path)?;
+        let hits2 = db2.search_messages("Quantenphysik", 5)?;
+        assert!(!hits2.is_empty());
+
+        // Cleanup
+        drop(db2);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), ext));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod config_alias_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn m(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn aliases_add_canonical_and_keep_raw() {
+        let mut mm = m(&[("approvals.mode", "manual"), ("approvals.timeout", "90")]);
+        StateDb::apply_config_aliases(&mut mm);
+        assert_eq!(mm.get("security.approval_mode").unwrap(), "manual");
+        assert_eq!(mm.get("security.approval_timeout").unwrap(), "90");
+        assert_eq!(mm.get("approvals.mode").unwrap(), "manual"); // Roh-Key bleibt (UI liest ihn zurück)
+    }
+
+    #[test]
+    fn aliases_noop_when_absent() {
+        let mut mm = m(&[("model", "x")]);
+        StateDb::apply_config_aliases(&mut mm);
+        assert!(!mm.contains_key("security.approval_mode"));
+        assert_eq!(mm.len(), 1);
+    }
+
+    #[test]
+    fn existing_canonical_wins_over_alias() {
+        let mut mm = m(&[
+            ("approvals.mode", "manual"),
+            ("security.approval_mode", "off"),
+        ]);
+        StateDb::apply_config_aliases(&mut mm);
+        assert_eq!(mm.get("security.approval_mode").unwrap(), "off");
+    }
+
+    #[test]
+    fn toolsets_expansion_allowlist() {
+        let mut mm = m(&[("toolsets", "core, filesystem, terminal, web, git")]);
+        StateDb::apply_config_aliases(&mut mm);
+        for k in [
+            "toolset.filesystem",
+            "toolset.terminal",
+            "toolset.web",
+            "toolset.git",
+            "toolset.clarify",
+            "toolset.session_search",
+        ] {
+            assert_eq!(mm.get(k).unwrap(), "true", "{k} should be on");
+        }
+        for k in ["toolset.delegation", "toolset.code", "toolset.platform"] {
+            assert_eq!(mm.get(k).unwrap(), "false", "{k} should be off");
+        }
+    }
+
+    #[test]
+    fn toolsets_empty_resets_to_defaults() {
+        let mut mm = m(&[("toolsets", ""), ("toolset.terminal", "false")]);
+        StateDb::apply_config_aliases(&mut mm);
+        assert_eq!(mm.get("toolset.terminal").unwrap(), "true");
+    }
+
+    #[test]
+    fn write_pairs_include_twin() {
+        let pairs = StateDb::config_write_pairs("approvals.mode", "manual");
+        assert!(pairs.contains(&("approvals.mode".to_string(), "manual".to_string())));
+        assert!(pairs.contains(&("security.approval_mode".to_string(), "manual".to_string())));
+    }
+
+    #[test]
+    fn write_pairs_toolsets_expands() {
+        let pairs = StateDb::config_write_pairs("toolsets", "terminal");
+        let kv: HashMap<String, String> = pairs.into_iter().collect();
+        assert_eq!(kv.get("toolset.terminal").unwrap(), "true");
+        assert_eq!(kv.get("toolset.web").unwrap(), "false");
+    }
+}
+
+// ── WP-7.1b: FTS5-Konsistenz, Schema/Migration, CRUD-Fidelity, SwappedDb ─────────────────────
+
+#[cfg(test)]
+mod wp71b_tests {
+    use super::*;
+use hermes_types::{Message, Role, ToolCall};
+
+    fn msg(id: &str, role: Role, content: impl Into<String>) -> Message {
+        Message {
+            reasoning: None,
+            id: id.to_string(),
+            role,
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// Frische Datei-DB: komplettes Schema (alle Tabellen + FTS-Virtual-Table), WAL-Modus und
+    /// der Generation-Marker `fts.index_generation = "1"` müssen nach dem ersten open() stehen.
+    #[test]
+    fn fresh_db_creates_schema_wal_and_fts_marker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fresh.db");
+
+        let db = StateDb::open(&path)?;
+        assert_eq!(
+            db.get_config("fts.index_generation")?,
+            Some("1".to_string()),
+            "Generation-Marker muss beim ersten Open gesetzt werden"
+        );
+        drop(db);
+
+        // Zweite, rohe Verbindung: Schema + WAL verifizieren.
+        let conn = Connection::open(&path)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        assert_eq!(mode, "wal", "DB muss im WAL-Modus laufen");
+
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for expected in [
+            "schema_version",
+            "system_prompts",
+            "sessions",
+            "messages",
+            "configs",
+            "todos",
+            "checkpoints",
+            "async_delegations",
+            "vault_items",
+            "platform_deliveries",
+            "idempotency_keys",
+        ] {
+            assert!(
+                tables.contains(&expected.to_string()),
+                "Tabelle '{expected}' fehlt nach fresh open(); vorhanden: {tables:?}"
+            );
+        }
+        let fts_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='messages_fts'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fts_count, 1, "FTS5-Virtual-Table messages_fts fehlt");
+
+        Ok(())
+    }
+
+    /// Korrupter Generation-Marker (≠ "1") + geleerter Index → das Reopen muss den Index
+    /// automatisch neu aufbauen und die Suche wieder funktionieren.
+    #[test]
+    fn corrupted_fts_marker_triggers_reindex_on_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("corrupt_marker.db");
+
+        {
+            let db = StateDb::open(&path)?;
+            db.create_session("cm_s1", "test_runner", None)?;
+            db.append_message(
+                "cm_s1",
+                &msg("cm_m1", Role::User, "Quantenphysik Experiment starten"),
+            )?;
+        }
+
+        // Legacy-/Korruptions-Zustand simulieren: Index leeren + Marker auf falschen Wert setzen.
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')", [])?;
+            conn.execute(
+                "UPDATE configs SET value='0' WHERE key='fts.index_generation'",
+                [],
+            )?;
+        }
+
+        // Reopen → Marker ≠ "1" → Rebuild muss laufen.
+        let db = StateDb::open(&path)?;
+        let hits = db.search_messages("Quantenphysik", 5)?;
+        assert!(
+            !hits.is_empty(),
+            "Index wurde nach korruptem Marker nicht neu aufgebaut (Suche leer)"
+        );
+        assert_eq!(
+            db.get_config("fts.index_generation")?,
+            Some("1".to_string()),
+            "Marker muss nach dem Rebuild wieder auf '1' stehen"
+        );
+        Ok(())
+    }
+
+    /// Gültiger Marker + geleerter Index: Die Zählung erkennt den Verlust NICHT (external-content-FTS
+    /// liest COUNT(*) aus der Quell-View) — die Suche bleibt leer, bis `reindex_messages_fts` läuft.
+    #[test]
+    fn stale_index_needs_explicit_reindex_when_marker_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stale_index.db");
+
+        let db = StateDb::open(&path)?;
+        db.create_session("si_s1", "test_runner", None)?;
+        db.append_message(
+            "si_s1",
+            &msg("si_m1", Role::User, "Neutrino-Oszillation messen"),
+        )?;
+
+        // Index manuell leeren (Marker bleibt gültig).
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')", [])?;
+        }
+
+        assert!(
+            db.search_messages("Neutrino", 5)?.is_empty(),
+            "geleerter Index darf keine Treffer liefern"
+        );
+        db.reindex_messages_fts()?;
+        let hits = db.search_messages("Neutrino", 5)?;
+        assert_eq!(hits.len(), 1, "Reindex muss die Message wieder findbar machen");
+        Ok(())
+    }
+
+    /// CRUD-Fidelity: Reihenfolge + alle Felder (reasoning, tool_calls-JSON, tool_call_id, name)
+    /// überleben den Roundtrip; Session-Zähler werden mitgeführt.
+    #[test]
+    fn message_crud_full_fidelity_and_ordering() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("fid_s1", "test_runner", Some("mock-model"))?;
+
+        let m1 = Message {
+            reasoning: Some("Denkprozess...".to_string()),
+            ..msg("fid_m1", Role::User, "Erste Frage")
+        };
+        let tool_call = hermes_types::ToolCall {
+            id: "call_42".to_string(),
+            call_type: "function".to_string(),
+            function: hermes_types::FunctionCall {
+                name: "terminal".to_string(),
+                arguments: r#"{"cmd":"ls"}"#.to_string(),
+            },
+        };
+        let m2 = Message {
+            tool_calls: Some(vec![tool_call]),
+            ..msg("fid_m2", Role::Assistant, "Zweite Antwort")
+        };
+        let m3 = Message {
+            tool_call_id: Some("call_42".to_string()),
+            name: Some("terminal".to_string()),
+            ..msg("fid_m3", Role::Tool, "Tool-Ausgabe")
+        };
+
+        for m in [&m1, &m2, &m3] {
+            db.append_message("fid_s1", m)?;
+        }
+
+        let got = db.get_messages("fid_s1")?;
+        assert_eq!(got.len(), 3, "alle 3 Nachrichten erwartet");
+        // Chronologische Reihenfolge (ORDER BY id ASC)
+        assert_eq!(got[0].id, "fid_m1");
+        assert_eq!(got[1].id, "fid_m2");
+        assert_eq!(got[2].id, "fid_m3");
+        // Feld-Fidelity
+        assert_eq!(got[0].reasoning.as_deref(), Some("Denkprozess..."));
+        let tcs = got[1]
+            .tool_calls
+            .as_ref()
+            .expect("tool_calls-JSON muss roundtrippen");
+        assert_eq!(tcs[0].id, "call_42");
+        assert_eq!(tcs[0].function.name, "terminal");
+        assert_eq!(tcs[0].function.arguments, r#"{"cmd":"ls"}"#);
+        assert_eq!(got[2].role, Role::Tool);
+        assert_eq!(got[2].tool_call_id.as_deref(), Some("call_42"));
+        assert_eq!(got[2].name.as_deref(), Some("terminal"));
+
+        // Session-Zähler + Summary
+        let summary = db.get_session_summary("fid_s1")?.expect("Session existiert");
+        assert_eq!(summary.message_count, 3);
+        assert_eq!(summary.model.as_deref(), Some("mock-model"));
+        Ok(())
+    }
+
+    /// delete_session kaskadiert auf messages (FK ON DELETE CASCADE) und räumt den FTS-Index.
+    #[test]
+    fn delete_session_cascades_messages_and_fts() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("del_s1", "test_runner", None)?;
+        db.append_message(
+            "del_s1",
+            &msg("del_m1", Role::User, "Kaskaden-Prüfung mit UniqueWord"),
+        )?;
+
+        db.delete_session("del_s1")?;
+        assert!(db.get_messages("del_s1")?.is_empty(), "Messages müssen kaskadieren");
+        assert_eq!(db.session_count()?, 0);
+        let hits = db.search_messages("UniqueWord", 5)?;
+        assert!(hits.is_empty(), "FTS-Index muss nach Delete leer sein: {hits:?}");
+        Ok(())
+    }
+
+    /// Weiche Deaktivierung (active=0) + In-Place-Content-Update: Deaktivierte Messages verschwinden
+    /// aus der History; das Update feuert den FTS-Trigger (alter Text weg, neuer Text findbar).
+    #[test]
+    fn deactivate_soft_delete_and_content_update() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("deact_s1", "test_runner", None)?;
+        let id1 = db.append_message(
+            "deact_s1",
+            &msg("de_m1", Role::User, "Alpha-Beta-Content"),
+        )?;
+        let id2 = db.append_message(
+            "deact_s1",
+            &msg("de_m2", Role::Assistant, "Gamma-Delta-Content"),
+        )?;
+
+        // Weiche Deaktivierung der ersten Message.
+        let n = db.deactivate_messages("deact_s1", &[id1])?;
+        assert_eq!(n, 1);
+        let active = db.get_messages("deact_s1")?;
+        assert_eq!(active.len(), 1, "nur die aktive Message bleibt in der History");
+        assert_eq!(active[0].id, "de_m2");
+
+        // In-Place-Update → FTS-Trigger ersetzt den Index-Eintrag.
+        let n = db.update_message_content(id2, "Omega-Epsilon-Content")?;
+        assert_eq!(n, 1);
+        assert!(db.search_messages("Gamma", 5)?.is_empty(), "alter Text muss weg sein");
+        let hits = db.search_messages("Omega", 5)?;
+        assert_eq!(hits.len(), 1, "neuer Text muss findbar sein");
+        Ok(())
+    }
+
+    /// SwappedDb: new() → current zeigt auf die gegebene DB, opened_count == 1.
+    #[test]
+    fn swapped_db_new_current_and_count() -> Result<()> {
+        let db1 = Arc::new(StateDb::open_in_memory()?);
+        let sw = SwappedDb::new(db1.clone());
+        assert_eq!(sw.opened_count(), 1, "genau eine geöffnete DB erwartet");
+        assert!(Arc::ptr_eq(&sw.current(), &db1), "current() muss db1 sein");
+        Ok(())
+    }
+
+    /// SwappedDb: swap() wechselt current() und erhöht opened_count; Deref routet an die neue DB.
+    #[test]
+    fn swapped_db_swap_changes_current_and_increments_count() -> Result<()> {
+        let db1 = Arc::new(StateDb::open_in_memory()?);
+        let db2 = Arc::new(StateDb::open_in_memory()?);
+        let sw = SwappedDb::new(db1.clone());
+
+        sw.swap(db2.clone());
+        assert_eq!(sw.opened_count(), 2, "Swap muss eine zweite DB öffnen");
+        assert!(Arc::ptr_eq(&sw.current(), &db2), "current() muss db2 sein");
+
+        // Deref-Semantik: über `sw` angelegte Sessions landen in db2, nicht in db1.
+        sw.create_session("via_swap", "test_runner", None)?;
+        assert_eq!(db2.session_count()?, 1, "Session muss in der neuen DB liegen");
+        assert_eq!(db1.session_count()?, 0, "alte DB bleibt unverändert");
+        Ok(())
+    }
+
+    /// SwappedDb: Zurück-Swappen auf eine bereits geöffnete Arc wiederverwendet den Eintrag
+    /// (keine doppelte Verbindung) — opened_count bleibt stabil.
+    #[test]
+    fn swapped_db_swap_back_reuses_existing_arc() -> Result<()> {
+        let db1 = Arc::new(StateDb::open_in_memory()?);
+        let db2 = Arc::new(StateDb::open_in_memory()?);
+        let sw = SwappedDb::new(db1.clone());
+
+        sw.swap(db2.clone());
+        assert_eq!(sw.opened_count(), 2);
+        sw.swap(db1.clone()); // gleiche Allokation → Wiederverwendung
+        assert_eq!(
+            sw.opened_count(),
+            2,
+            "Swap auf bestehende Arc darf opened_count nicht erhöhen"
+        );
+        assert!(Arc::ptr_eq(&sw.current(), &db1), "current() muss wieder db1 sein");
+        Ok(())
+    }
+
+    /// SwappedDb: Clones teilen denselben Swap-Zustand (Shared Inner).
+    #[test]
+    fn swapped_db_clone_shares_state() -> Result<()> {
+        let db1 = Arc::new(StateDb::open_in_memory()?);
+        let db2 = Arc::new(StateDb::open_in_memory()?);
+        let sw = SwappedDb::new(db1.clone());
+        let clone = sw.clone();
+
+        sw.swap(db2.clone());
+        assert!(
+            Arc::ptr_eq(&clone.current(), &db2),
+            "Clone muss den Swap sehen (geteilter Inner)"
+        );
+        assert_eq!(clone.opened_count(), 2);
+        Ok(())
+    }
+
+    /// open_in_memory(): Schema vollständig nutzbar (CRUD + FTS-Virtual-Table) und intakt.
+    #[test]
+    fn open_in_memory_schema_and_crud() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        assert_eq!(db.check_integrity()?, "ok");
+
+        db.create_session("mem_s1", "test_runner", None)?;
+        db.append_message(
+            "mem_s1",
+            &msg("mem_m1", Role::User, "In-Memory Volltextsuche"),
+        )?;
+        let hits = db.search_messages("Volltextsuche", 5)?;
+        assert_eq!(hits.len(), 1, "FTS muss auch in-memory funktionieren");
+
+        // Todo- + Checkpoint-Pfade nutzen dieselben Tabellen.
+        let todo_id = db.todo_add("mem_s1", "Test-Todo")?;
+        assert_eq!(db.todo_list("mem_s1")?.len(), 1);
+        db.todo_set_done("mem_s1", todo_id, true)?;
+        assert!(db.todo_list("mem_s1")?[0].done);
+
+        let _cp = db.create_checkpoint("mem_s1", None, 5)?;
+        assert_eq!(db.list_checkpoints("mem_s1")?.len(), 1);
+        Ok(())
+    }
+
+    /// sanitize_profile_name: Trim, Nicht-Datei-Zeichen → '_', 64-Char-Cap, leer → "profile".
+    #[test]
+    fn sanitize_profile_name_rules() {
+        assert_eq!(StateDb::sanitize_profile_name("my profile"), "my_profile");
+        assert_eq!(StateDb::sanitize_profile_name("a/b\\c:d e-f_g"), "a_b_c_d_e-f_g");
+        let long = StateDb::sanitize_profile_name(&"x".repeat(100));
+        assert_eq!(long.len(), 64, "Name muss auf 64 Zeichen gekappt werden");
+        assert_eq!(StateDb::sanitize_profile_name(""), "profile", "leerer Name → Fallback");
+        assert_eq!(StateDb::sanitize_profile_name("   "), "profile", "nur Whitespace → Fallback");
+    }
+
+    #[test]
+    fn ensure_session_is_idempotent_and_backfills_model() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.ensure_session("sess_auto_1", "chat", None)?;
+        let summary1 = db
+            .get_session_summary("sess_auto_1")?
+            .expect("session created");
+        assert_eq!(summary1.source, "chat");
+        assert_eq!(summary1.model, None);
+
+        db.ensure_session("sess_auto_1", "desktop", Some("qwen-3.5"))?;
+        let summary2 = db
+            .get_session_summary("sess_auto_1")?
+            .expect("session preserved");
+        assert_eq!(summary2.source, "chat", "must not overwrite original source");
+        assert_eq!(summary2.model.as_deref(), Some("qwen-3.5"));
+
+        db.ensure_session("sess_auto_1", "chat", Some("other-model"))?;
+        let summary3 = db
+            .get_session_summary("sess_auto_1")?
+            .expect("session intact");
+        assert_eq!(summary3.model.as_deref(), Some("qwen-3.5"));
+        Ok(())
+    }
+
+    #[test]
+    fn derive_auto_title_and_set_if_empty_never_overwrites_manual_title() -> Result<()> {
+        assert_eq!(StateDb::derive_auto_title("   "), None);
+        assert_eq!(StateDb::derive_auto_title("/help"), None);
+        assert_eq!(
+            StateDb::derive_auto_title("  Wie wird das Wetter   morgen in Solingen?\nExtra"),
+            Some("Wie wird das Wetter morgen in Solingen?".to_string())
+        );
+        let long = "a".repeat(80);
+        let titled = StateDb::derive_auto_title(&long).unwrap();
+        assert_eq!(titled.chars().count(), 56);
+        assert!(titled.ends_with('…'));
+
+        let db = StateDb::open_in_memory()?;
+        db.ensure_session("sess_title_1", "chat", None)?;
+        let first = db.set_session_title_if_empty("sess_title_1", "Erste echte Anfrage")?;
+        assert_eq!(first.as_deref(), Some("Erste echte Anfrage"));
+
+        let second = db.set_session_title_if_empty("sess_title_1", "Zweite Anfrage")?;
+        assert_eq!(second, None, "must not overwrite auto/manual title");
+
+        db.update_session_title("sess_title_1", "Manueller Titel")?;
+        let third = db.set_session_title_if_empty("sess_title_1", "Dritte Anfrage")?;
+        assert_eq!(third, None);
+        let summary = db.get_session_summary("sess_title_1")?.unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Manueller Titel"));
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_tool_call_count_reasoning_tokens_and_cwd() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.ensure_session("sess_metrics", "chat", Some("qwen"))?;
+        db.set_session_cwd_if_empty("sess_metrics", "C:\\AI")?;
+
+        let tool_msg = Message {
+            id: "m_tc".to_string(),
+            role: Role::Assistant,
+            content: Some(String::new()),
+            reasoning: Some("Denkschritt".to_string()),
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "c1".to_string(),
+                    call_type: "function".to_string(),
+                    function: hermes_types::FunctionCall {
+                        name: "execute_code".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                },
+                ToolCall {
+                    id: "c2".to_string(),
+                    call_type: "function".to_string(),
+                    function: hermes_types::FunctionCall {
+                        name: "desktop_preview".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                },
+            ]),
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("sess_metrics", &tool_msg)?;
+        db.record_session_usage_full("sess_metrics", "qwen", 500, 120, 420, 2, 75)?;
+
+        let conn = db.conn.lock();
+        let (tc_count, reas_tok, cwd, last_pt): (i64, i64, Option<String>, i64) = conn.query_row(
+            "SELECT tool_call_count, reasoning_tokens, cwd, last_prompt_tokens FROM sessions WHERE id = 'sess_metrics'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(tc_count, 2);
+        assert_eq!(reas_tok, 75);
+        assert_eq!(cwd.as_deref(), Some("C:\\AI"));
+        assert_eq!(last_pt, 420);
+        drop(conn);
+
+        let (del_s, del_m) = db.clear_all_chat_history()?;
+        assert_eq!(del_s, 1);
+        assert_eq!(del_m, 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn task_local_scope_isolates_concurrent_tasks() {
+        let db_default = Arc::new(StateDb::open_in_memory().unwrap());
+        let db_work = Arc::new(StateDb::open_in_memory().unwrap());
+        db_default.set_config("marker", "default").unwrap();
+        db_work.set_config("marker", "work").unwrap();
+        let sw = SwappedDb::new(db_default.clone());
+        let sw_clone = sw.clone();
+        let res = scope_profile_db(db_work.clone(), async move {
+            assert_eq!(sw_clone.get_config("marker").unwrap().as_deref(), Some("work"));
+            assert!(Arc::ptr_eq(&sw_clone.current(), &db_work));
+            sw_clone.get_config("marker").unwrap()
+        })
+        .await;
+        assert_eq!(res.as_deref(), Some("work"));
+        assert_eq!(sw.get_config("marker").unwrap().as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn message_meta_roundtrip_persists_tokens_model_and_tps() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("sess_meta", "chat", Some("qwen3"))?;
+        let msg = Message {
+            id: "m_meta_1".to_string(),
+            role: Role::Assistant,
+            content: Some("Antwort".to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let row_id = db.append_message("sess_meta", &msg)?;
+        db.set_message_meta(
+            row_id,
+            &MessageMeta {
+                model: Some("unsloth/qwen3.5-27b".to_string()),
+                prompt_tokens: Some(1250),
+                completion_tokens: Some(340),
+                tps: Some(38.4),
+            },
+        )?;
+        let metas = db.get_session_message_metas("sess_meta")?;
+        let fetched = metas.get(&row_id).expect("meta row present");
+        assert_eq!(fetched.model.as_deref(), Some("unsloth/qwen3.5-27b"));
+        assert_eq!(fetched.prompt_tokens, Some(1250));
+        assert_eq!(fetched.completion_tokens, Some(340));
+        assert_eq!(fetched.tps, Some(38.4));
+        Ok(())
+    }
+
+    #[test]
+    fn security_audit_and_approved_patterns_roundtrip() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.record_audit_event(
+            Some("sess_a"),
+            "guardrail",
+            "blocked",
+            Some("terminal_exec"),
+            Some("dangerous"),
+            "Blockierter Befehl: rm -rf /",
+        )?;
+        db.record_audit_event(
+            Some("sess_a"),
+            "approval",
+            "approved_pattern",
+            Some("terminal_exec"),
+            Some("mutating"),
+            "Pattern cargo test erlaubt",
+        )?;
+        let all_events = db.list_audit_events(20, None)?;
+        assert_eq!(all_events.len(), 2);
+        assert_eq!(all_events[0].action, "approved_pattern");
+        let guardrail_only = db.list_audit_events(20, Some("guardrail"))?;
+        assert_eq!(guardrail_only.len(), 1);
+        assert_eq!(guardrail_only[0].action, "blocked");
+
+        db.add_approved_pattern("sess_a", "terminal_exec::cargo test", "terminal_exec", "cargo test --lib")?;
+        assert!(db.is_approved_pattern("sess_a", "terminal_exec::cargo test")?);
+        assert!(!db.is_approved_pattern("sess_b", "terminal_exec::cargo test")?);
+        let list = db.list_approved_patterns(Some("sess_a"))?;
+        assert_eq!(list.len(), 1);
+        let removed = db.remove_approved_pattern(list[0].id)?;
+        assert!(removed.is_some());
+        assert!(!db.is_approved_pattern("sess_a", "terminal_exec::cargo test")?);
+
+        db.add_approved_pattern("sess_a", "patch::foo.rs", "patch", "foo.rs")?;
+        db.add_approved_pattern("sess_b", "patch::bar.rs", "patch", "bar.rs")?;
+        assert_eq!(db.clear_approved_patterns(Some("sess_a"))?, 1);
+        assert_eq!(db.list_approved_patterns(None)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_encryption_migrate_encrypts_and_decrypts_transparently() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.set_config("OPENAI_API_KEY", "sk-secret-abc123")?;
+        db.set_config("permissions.redact_api_keys", "true")?;
+        db.vault_add("github_pat", "ghp_xyz987", Some("admin"), None)?;
+
+        let before = db.secrets_encryption_status()?;
+        assert!(!before.enabled);
+        assert_eq!(before.plaintext_sensitive_keys, 1);
+        assert_eq!(before.encrypted_config_keys, 0);
+        assert_eq!(before.plaintext_vault_items, 1);
+
+        #[cfg(windows)]
+        {
+            let migrated = db.migrate_secrets_encryption(true)?;
+            assert_eq!(migrated, 2);
+            let after_enc = db.secrets_encryption_status()?;
+            assert!(after_enc.enabled);
+            assert_eq!(after_enc.encrypted_config_keys, 1);
+            assert_eq!(after_enc.plaintext_sensitive_keys, 0);
+            assert_eq!(after_enc.encrypted_vault_items, 1);
+            assert_eq!(after_enc.plaintext_vault_items, 0);
+
+            {
+                let conn = db.conn.lock();
+                let raw_cfg: String = conn.query_row(
+                    "SELECT value FROM configs WHERE key = 'OPENAI_API_KEY'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(secrets::is_encrypted_value(&raw_cfg));
+                let raw_flag: String = conn.query_row(
+                    "SELECT value FROM configs WHERE key = 'permissions.redact_api_keys'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(raw_flag, "true");
+            }
+
+            assert_eq!(
+                db.get_config("OPENAI_API_KEY")?.as_deref(),
+                Some("sk-secret-abc123")
+            );
+            assert_eq!(
+                db.get_all_configs()?.get("OPENAI_API_KEY").map(String::as_str),
+                Some("sk-secret-abc123")
+            );
+            let vault = db.vault_list(true)?;
+            assert_eq!(vault[0].value.as_deref(), Some("ghp_xyz987"));
+
+            let dec_migrated = db.migrate_secrets_encryption(false)?;
+            assert_eq!(dec_migrated, 2);
+            let after_dec = db.secrets_encryption_status()?;
+            assert!(!after_dec.enabled);
+            assert_eq!(after_dec.encrypted_config_keys, 0);
+            assert_eq!(after_dec.plaintext_sensitive_keys, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_stats_optimize_and_vacuum_into_backup_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("main.db");
+        let backup_path = dir.path().join("backups").join("snapshot.db");
+
+        let db = StateDb::open(&db_path)?;
+        db.create_session("s_maint", "chat", Some("qwen3"))?;
+        let msg = Message {
+            id: "m_maint_1".into(),
+            role: Role::User,
+            content: Some("Backup roundtrip content".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("s_maint", &msg)?;
+        db.record_audit_event(Some("s_maint"), "maintenance", "check", None, None, "ok")?;
+
+        let stats = db.maintenance_stats()?;
+        assert_eq!(stats.integrity, "ok");
+        assert_eq!(stats.session_count, 1);
+        assert_eq!(stats.message_count, 1);
+        assert_eq!(stats.audit_count, 1);
+        assert!(stats.db_size_bytes > 0);
+        assert!(stats.db_path.is_some());
+
+        let opt_report = db.optimize_database()?;
+        assert!(opt_report.contains("VACUUM"));
+
+        let backup_len = db.backup_to_file(&backup_path)?;
+        assert!(backup_len > 0);
+
+        let restored = StateDb::open(&backup_path)?;
+        assert_eq!(restored.check_integrity()?, "ok");
+        let restored_msgs = restored.get_messages("s_maint")?;
+        assert_eq!(restored_msgs.len(), 1);
+        assert_eq!(
+            restored_msgs[0].content.as_deref(),
+            Some("Backup roundtrip content")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts5_sanitization_handles_filenames_paths_ips_and_operators() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("fts_special", "chat", Some("qwen3"))?;
+        let m1 = Message {
+            id: "ms_1".into(),
+            role: Role::User,
+            content: Some(
+                "Prüfe tllicense.lic und FiBuDATEVCsv.cs in D:\\KundenDaten\\foo.sln (Host 100.82.81.123, Modell qwen3.8-27b)".into(),
+            ),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("fts_special", &m1)?;
+
+        assert_eq!(db.search_messages("tllicense.lic", 10)?.len(), 1);
+        assert_eq!(db.search_messages("qwen3.8-27b", 10)?.len(), 1);
+        assert_eq!(
+            db.search_messages("FiBuDATEVCsv.cs OR Parser.cs", 10)?.len(),
+            1
+        );
+        assert_eq!(
+            db.search_messages("100.82.81.123", 10)?.len(),
+            1
+        );
+
+        let d1 = db.search_messages_discover("tllicense.lic", None, &[], 10, 0, None, None, None)?;
+        assert_eq!(d1.len(), 1);
+        let d2 = db.search_messages_discover(
+            "D:\\KundenDaten\\foo.sln",
+            None,
+            &[],
+            10,
+            0,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(d2.len(), 1);
+        // Unbalanced quotes must not fail in discover mode
+        let d_unbalanced =
+            db.search_messages_discover("\"tllicense.lic", None, &[], 10, 0, None, None, None)?;
+        assert_eq!(d_unbalanced.len(), 1);
+        let d_unbalanced_miss =
+            db.search_messages_discover("\"unbalanced", None, &[], 10, 0, None, None, None)?;
+        assert!(d_unbalanced_miss.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn config_cache_hits_and_invalidates_on_mutations() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.set_config("test.cache.key", "v1")?;
+
+        let arc1 = db.get_all_configs_arc()?;
+        let arc2 = db.get_all_configs_arc()?;
+        assert!(Arc::ptr_eq(&arc1, &arc2), "expected cached Arc reuse");
+        assert_eq!(arc1.get("test.cache.key").map(String::as_str), Some("v1"));
+
+        db.set_config("test.cache.key", "v2")?;
+        let arc3 = db.get_all_configs_arc()?;
+        assert!(!Arc::ptr_eq(&arc1, &arc3), "set_config must invalidate cache");
+        assert_eq!(arc3.get("test.cache.key").map(String::as_str), Some("v2"));
+
+        db.delete_config("test.cache.key")?;
+        let arc4 = db.get_all_configs_arc()?;
+        assert!(!Arc::ptr_eq(&arc3, &arc4), "delete_config must invalidate cache");
+        assert!(!arc4.contains_key("test.cache.key"));
+        Ok(())
+    }
+}

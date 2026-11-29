@@ -1,0 +1,2668 @@
+        function playEventSound(kind) {
+            const cfg = window.__configCache || {};
+            if (kind === 'pet') {
+                if (cfg['pet.sound'] === false || cfg['pet.sound'] === 'false') return;
+            } else {
+                if (!(cfg['notify.sound_enabled'] === true || cfg['notify.sound_enabled'] === 'true')) return;
+            }
+            try {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (!Ctx) return;
+                if (!_hermesAudioCtx) _hermesAudioCtx = new Ctx();
+                if (_hermesAudioCtx.state === 'suspended') _hermesAudioCtx.resume();
+                const osc = _hermesAudioCtx.createOscillator();
+                const gain = _hermesAudioCtx.createGain();
+                osc.type = kind === 'pet' ? 'triangle' : 'sine';
+                osc.frequency.setValueAtTime(kind === 'pet' ? 660 : 523.25, _hermesAudioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(kind === 'pet' ? 880 : 659.25, _hermesAudioCtx.currentTime + 0.11);
+                gain.gain.setValueAtTime(0.06, _hermesAudioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, _hermesAudioCtx.currentTime + 0.16);
+                osc.connect(gain);
+                gain.connect(_hermesAudioCtx.destination);
+                osc.start();
+                osc.stop(_hermesAudioCtx.currentTime + 0.17);
+            } catch {}
+        }
+
+        function interactWithPet() {
+            const wrap = document.getElementById("pet-avatar-wrap");
+            if (wrap) {
+                wrap.classList.remove("pet-patted");
+                void wrap.offsetWidth;
+                wrap.classList.add("pet-patted");
+                setTimeout(() => { if (wrap) wrap.classList.remove("pet-patted"); }, 480);
+            }
+
+            playEventSound('pet');
+            spawnHeartParticle();
+        }
+
+        function spawnHeartParticle() {
+            const cfg = window.__configCache || {};
+            if (cfg['appearance.vibe_hearts'] === false || cfg['appearance.vibe_hearts'] === 'false') return;
+            const container = document.getElementById("desktop-pet-container");
+            if (!container) return;
+            const heart = document.createElement("div");
+            heart.innerText = "❤️";
+            heart.style.position = "absolute";
+            heart.style.right = (20 + Math.random() * 30) + "px";
+            heart.style.bottom = "60px";
+            heart.style.fontSize = "1.2rem";
+            heart.style.pointerEvents = "none";
+            heart.style.transition = "all 0.8s ease-out";
+            heart.style.opacity = "1";
+            container.appendChild(heart);
+
+            requestAnimationFrame(() => {
+                heart.style.transform = "translateY(-40px) scale(1.4)";
+                heart.style.opacity = "0";
+            });
+
+            setTimeout(() => heart.remove(), 850);
+        }
+
+        /* ----------------------------------------------------------------------
+           REALTIME WEBSOCKET EVENT BUS (PROPOSAL 1)
+           ---------------------------------------------------------------------- */
+        let eventSocket = null;
+        let wsReconnectTimer = null;
+        let wsReconnectDelay = 1000; // F-09: Backoff-Start (exponentiell, Cap 30s)
+
+        function initEventWebSocket(force) {
+            if (!force && eventSocket && (eventSocket.readyState === WebSocket.OPEN || eventSocket.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+            if (force && wsReconnectTimer) {
+                clearTimeout(wsReconnectTimer);
+                wsReconnectTimer = null;
+            }
+            if (force && eventSocket) {
+                try {
+                    eventSocket.onopen = null;
+                    eventSocket.onclose = null;
+                    eventSocket.onerror = null;
+                    eventSocket.close();
+                } catch {}
+                eventSocket = null;
+            }
+            const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${wsProtocol}//${window.location.host}/api/ws/events`;
+
+            try {
+                eventSocket = new WebSocket(wsUrl);
+
+                eventSocket.onopen = () => {
+                    console.log("✔ WebSocket Realtime Bus verbunden:", wsUrl);
+                    wsReconnectDelay = 1000; // F-09: Backoff bei erfolgreicher Verbindung zurücksetzen
+                    if (window.HermesConnectivity) {
+                        window.HermesConnectivity.handleWsOpen();
+                    } else {
+                        const wsDot = document.getElementById("sb-gateway");
+                        if (wsDot) wsDot.innerText = `Online :${window.location.port || '8808'} (WS Push)`;
+                    }
+                };
+
+                eventSocket.onmessage = (event) => {
+                    try {
+                        const data = JSON.parse(event.data);
+                        handleRealtimeEvent(data);
+                    } catch (e) {
+                        console.warn("WS Parse Error:", e);
+                    }
+                };
+
+                eventSocket.onclose = () => {
+                    if (window.HermesConnectivity) {
+                        const st = window.HermesConnectivity.getState();
+                        window.HermesConnectivity.handleWsClose((st.reconnectAttempt || 0) + 1);
+                    }
+                    if (!wsReconnectTimer) {
+                        // F-09: exponentieller Backoff mit Jitter (1s → Cap 30s), statt fix 3s endlos
+                        const delay = Math.min(wsReconnectDelay, 30000);
+                        wsReconnectDelay = Math.min(wsReconnectDelay * 2, 60000);
+                        wsReconnectTimer = setTimeout(() => {
+                            wsReconnectTimer = null;
+                            initEventWebSocket();
+                        }, delay + Math.floor(Math.random() * 500));
+                    }
+                };
+
+                eventSocket.onerror = (err) => {
+                    console.warn("WebSocket Bus Fehler:", err);
+                };
+            } catch (e) {
+                console.warn("WebSocket Verbindungsfehler:", e);
+            }
+        }
+
+        // Phase 2.2: Composer-Pill nach Turn-Ende auf das konfigurierte Modell zurücksetzen
+        function resetComposerModelPill() {
+            const compModelEl = document.getElementById("composer-model-pill-name");
+            if (compModelEl && window.__composerModelBaseLabel) {
+                compModelEl.innerText = window.__composerModelBaseLabel;
+                compModelEl.title = "";
+            }
+            delete window.__composerModelBaseLabel;
+        }
+
+        const wsBackgroundPlaceholders = new Map();
+
+        function handleRealtimeEvent(data) {
+            if (!data || !data.type) return;
+            if (data.profile && window.__activeProfileName && data.type !== 'profile_switched') {
+                if (String(data.profile).toLowerCase() !== String(window.__activeProfileName).toLowerCase()) {
+                    return;
+                }
+            }
+
+            if (data.type === 'session_usage') {
+                if (window.HermesStatusMetrics && data.session_id) {
+                    window.HermesStatusMetrics.setSessionUsage(data.session_id, data);
+                    window.HermesStatusMetrics.refreshContextMeter(null, null, data.session_id, document);
+                }
+            } else if (data.type === 'turn_complete' || data.type === 'message.complete') {
+                const sid = data.session_id;
+                const bgPh = sid ? wsBackgroundPlaceholders.get(sid) : null;
+                if (sid) wsBackgroundPlaceholders.delete(sid);
+                if (bgPh) {
+                    bgPh.streaming = false;
+                    bgPh.providerWait = null;
+                    bgPh.timestamp = data.timestamp || bgPh.timestamp || new Date().toISOString();
+                    const pt = Number(data.prompt_tokens || 0);
+                    const ct = Number(data.completion_tokens || 0);
+                    const tt = Number(data.total_tokens || (pt + ct));
+                    const tps = Number(data.tps || 0);
+                    const dur = Number(data.duration_secs || 0);
+                    const modelName = typeof data.model === 'string' && data.model.trim()
+                        ? data.model.trim()
+                        : (bgPh.model || null);
+                    if (pt > 0 || ct > 0 || tt > 0 || tps > 0 || modelName) {
+                        bgPh.turnUsage = {
+                            prompt_tokens: pt,
+                            completion_tokens: ct,
+                            total_tokens: tt,
+                            tps,
+                            duration_secs: dur,
+                            model: modelName
+                        };
+                    }
+                    const bgTab = sid && Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sid) : null;
+                    const aIdx = bgTab && Array.isArray(bgTab.messages)
+                        ? bgTab.messages.filter(x => x && x.role === 'assistant').indexOf(bgPh)
+                        : -1;
+                    saveTurnMetaEntry(sid, aIdx, bgPh.rowId || null, bgPh.turnUsage || null, bgPh.timestamp || null);
+                    if (typeof data.response === 'string' && data.response.length > 0) {
+                        const interim = Array.isArray(bgPh._interimParts) ? bgPh._interimParts : [];
+                        bgPh.text = (interim.length > 0 && interim[interim.length - 1] !== data.response.trim())
+                            ? interim.concat([data.response]).join('\n\n')
+                            : data.response;
+                    }
+                    if (data.reasoning) bgPh.reasoning = data.reasoning;
+                }
+                if (sid && !(window.HermesChatStream && window.HermesChatStream.isStreamActive && window.HermesChatStream.isStreamActive(sid))) {
+                    setTurnRunning(false, sid);
+                }
+                setPetMood('success', 'Turn erfolgreich abgeschlossen! 🚀');
+                // Phase 2.2: Fallback-Markierung zurücksetzen → konfiguriertes Modell anzeigen
+                resetComposerModelPill();
+                if (window.HermesStatusMetrics) {
+                    window.HermesStatusMetrics.onTurnComplete(sid, data, document);
+                }
+                if (typeof loadSessions === "function") loadSessions();
+                // Phase 4: Notification + row_ids für Context-Menü aktuell halten
+                if (typeof pushNotification === 'function') pushNotification('✅', 'Turn abgeschlossen', sid ? 'Session: ' + sid : '', sid);
+                playEventSound('notify');
+                const autoTtsCfg = window.__configCache && window.__configCache['voice.auto_tts'];
+                if (autoTtsCfg === true || autoTtsCfg === 'true') {
+                    setTimeout(() => {
+                        const btns = document.querySelectorAll('#chat-messages .msg-bubble.assistant .tts-always');
+                        if (btns.length > 0 && typeof speakAssistantMessage === 'function') {
+                            speakAssistantMessage(btns[btns.length - 1]);
+                        }
+                    }, 220);
+                }
+                if (sid && typeof reloadActiveTabMessages === 'function' && chatTabs.some(t => t && t.sessionId === sid)) {
+                    setTimeout(() => reloadActiveTabMessages(sid), 450);
+                }
+            } else if (data.type === 'profile_switched') {
+                if (typeof loadProfiles === 'function') loadProfiles();
+            } else if (data.type === 'model_fallback') {
+                // Phase 2.2: Fallback-Modell aktiv → Composer-Pill + Hinweis
+                const compModelEl = document.getElementById("composer-model-pill-name");
+                if (compModelEl && data.active_model) {
+                    if (!window.__composerModelBaseLabel) window.__composerModelBaseLabel = compModelEl.innerText;
+                    const label = String(data.active_model);
+                    compModelEl.innerText = (label.length > 20 ? label.slice(0, 20) + '...' : label) + " ⚡Fallback";
+                    compModelEl.title = `Fallback aktiv: ${data.active_provider || "?"}/${label}` + (data.reason ? `\nGrund: ${data.reason}` : "");
+                }
+                showButterbarNotice(`🔁 Fallback-Modell aktiv: ${data.active_provider || "?"}/${data.active_model || "?"}`);
+            } else if (data.type === 'cwd_changed') {
+                const sbCwd = document.getElementById("sb-cwd");
+                if (sbCwd) sbCwd.innerText = data.cwd;
+                if (typeof switchDirectory === "function") switchDirectory('.');
+                showButterbarNotice(`✔ Arbeitsverzeichnis gewechselt: ${data.cwd}`);
+            } else if (data.type === 'remote_activity') {
+                if (typeof pollRemoteSession === "function") pollRemoteSession();
+            } else if (data.type === 'clarify_pending' || data.type === 'clarify.requested' || data.type === 'approval_pending' || data.type === 'approval.requested') {
+                // Phase 2.6: Agent wartet auf Nutzer-Eingabe → Overlay sofort aktualisieren
+                refreshPendingRequests();
+                const isClarify = data.type === 'clarify_pending' || data.type === 'clarify.requested';
+                if (typeof setPetMood === 'function') {
+                    setPetMood('waiting', isClarify ? 'Rückfrage offen!' : 'Freigabe nötig!');
+                }
+                const cfgNotifyApp = window.__configCache && window.__configCache['notify.approval_required'];
+                if (cfgNotifyApp !== false && cfgNotifyApp !== 'false') {
+                    pushNotification('🛡️', 'Freigabe erforderlich', data.summary || 'Agent wartet auf Bestätigung.', data.session_id);
+                    playEventSound('notify');
+                }
+            } else if (data.type === 'moa_started') {
+                // Phase 2.5: MoA-Engine aktiv — Advisor-Liste anzeigen
+                const names = (data.advisors || []).map(a => `${a.provider}/${a.model}`).join(', ');
+                showButterbarNotice(`🧠 MoA aktiv (${data.layers || 1} Layer): ${names}`);
+            } else if (data.type === 'moa_completed') {
+                showButterbarNotice(`🧠 MoA abgeschlossen: ${data.ok} Advisor ok, ${data.failed} fehlgeschlagen`);
+            } else if (data.type === 'moa_skipped') {
+                showButterbarNotice(`⚠️ MoA übersprungen: ${data.reason || "keine Reference-Modelle"}`);
+            } else if (data.type === 'delegation_started') {
+                // Phase 2.7: Subagent gestartet
+                const shortId = (data.delegation_id || "").slice(0, 8);
+                if (typeof setPetMood === 'function') setPetMood('working', `Subagent aktiv… (${shortId})`);
+                showButterbarNotice(`🤖 Subagent gestartet (${shortId}): ${data.goal_preview || ""}`);
+                if (typeof pushNotification === 'function') pushNotification('🤖', 'Subagent gestartet (' + shortId + ')', data.goal_preview || '', data.child_session_id || data.child_session || data.session_id);
+                if (window.HermesSubagents) window.HermesSubagents.onEvent(data);
+                const agentsView = document.getElementById('view-agents');
+                if (agentsView && agentsView.style.display !== 'none' && typeof renderAgentsPanel === 'function') renderAgentsPanel();
+            } else if (data.type === 'bg_jobs_waiting') {
+                const cnt = data.count || 1;
+                if (typeof setPetMood === 'function') setPetMood('working', `Hintergrund-Job läuft… (${cnt})`);
+                showButterbarNotice(`⏳ ${cnt} Hintergrund-Aufgabe(n) aktiv — Ergebnis wird automatisch in den Chat gestreamt…`);
+            } else if (data.type === 'delegation_completed') {
+                const icon = data.status === "completed" ? "✅" : data.status === "stopped" ? "⏹️" : "❌";
+                const shortId = (data.delegation_id || "").slice(0, 8);
+                showButterbarNotice(`${icon} Subagent ${shortId}: ${data.status}`);
+                if (typeof pushNotification === 'function') pushNotification(icon, 'Subagent ' + shortId + ': ' + data.status, data.result_summary ? String(data.result_summary).slice(0, 120) : '', data.child_session_id || data.child_session || data.session_id);
+                if (window.HermesSubagents) window.HermesSubagents.onEvent(data);
+                const agentsView = document.getElementById('view-agents');
+                if (agentsView && agentsView.style.display !== 'none' && typeof renderAgentsPanel === 'function') renderAgentsPanel();
+            } else if (data.type === 'turn_started' || data.type === 'message.start') {
+                // WP-8.3a: Wake-Indicator — ehrliche Seam: in-Fenster-Badge statt nativem OS-Overlay
+                if (typeof showWakeBadge === 'function') showWakeBadge(data.session_id || '');
+                if (typeof setPetMood === 'function' && ['idle', 'success', 'error'].includes(currentPetMood)) {
+                    setPetMood('thinking', 'Starte Aufgabe… 💭');
+                }
+                if (data.session_id && (!Array.isArray(allDbSessions) || !allDbSessions.some(s => s && s.id === data.session_id))) {
+                    const matchTab = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === data.session_id) : null;
+                    upsertLocalDbSession(data.session_id, {
+                        title: matchTab && matchTab.title ? matchTab.title : null,
+                        last_activity: Date.now() / 1000,
+                        source: 'chat'
+                    });
+                }
+                const sid = data.session_id;
+                const hasHttpStream = !!(window.HermesChatStream && window.HermesChatStream.isStreamActive && window.HermesChatStream.isStreamActive(sid));
+                if (sid && !hasHttpStream) {
+                    setTurnRunning(true, sid);
+                    const tab = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sid) : null;
+                    if (tab) {
+                        const last = tab.messages[tab.messages.length - 1];
+                        let ph = (last && last.role === 'assistant' && last.streaming) ? last : null;
+                        if (!ph) {
+                            ph = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null, providerWait: null, timestamp: new Date().toISOString() };
+                            tab.messages.push(ph);
+                            if (chatTabs[activeChatTabIndex] === tab) renderActiveTabMessages();
+                            else renderSplitView();
+                        }
+                        wsBackgroundPlaceholders.set(sid, ph);
+                    }
+                }
+            } else if (
+                data.session_id &&
+                wsBackgroundPlaceholders.has(data.session_id) &&
+                !(window.HermesChatStream && window.HermesChatStream.isStreamActive && window.HermesChatStream.isStreamActive(data.session_id)) &&
+                ['assistant_delta', 'message.delta', 'reasoning_delta', 'reasoning.delta', 'reasoning.available', 'thinking.delta', 'thinking_wait', 'provider_wait', 'message_interim', 'message.interim', 'tool_call', 'tool.start', 'tool.generating', 'tool_progress', 'tool.progress', 'tool_result', 'tool.complete'].includes(data.type)
+            ) {
+                const sid = data.session_id;
+                const ph = wsBackgroundPlaceholders.get(sid);
+                const tab = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sid) : null;
+                if (ph && typeof handleStreamFrame === 'function') {
+                    const frame = `event: ${data.type}\ndata: ${JSON.stringify(data)}`;
+                    handleStreamFrame(frame, ph, tab || sid);
+                }
+            } else if (data.type === 'turn_error' || data.type === 'error') {
+                if (data.session_id) {
+                    wsBackgroundPlaceholders.delete(data.session_id);
+                    if (!(window.HermesChatStream && window.HermesChatStream.isStreamActive && window.HermesChatStream.isStreamActive(data.session_id))) {
+                        setTurnRunning(false, data.session_id);
+                    }
+                }
+                const msg = data.error || data.message || 'Unbekannter Fehler';
+                if (typeof setPetMood === 'function') setPetMood('error', 'Fehler: ' + msg);
+                showButterbarNotice('⚠️ ' + msg);
+            } else if (data.type === 'session_title' || data.type === 'session.title') {
+                if (typeof applySessionTitleLocally === 'function' && data.session_id && data.title) {
+                    applySessionTitleLocally(data.session_id, data.title, { auto: true });
+                } else if (typeof loadSessions === 'function') {
+                    loadSessions();
+                }
+            } else if (data.type === 'sessions_changed' || data.type === 'sessions.changed') {
+                if (typeof loadSessions === 'function') loadSessions();
+            } else if (data.type === 'skills_changed' || data.type === 'skills.changed') {
+                if (window.HermesCapabilities && document.getElementById('skills-panel-mount')) {
+                    window.HermesCapabilities.refreshSkills();
+                } else if (typeof loadSkillsCatalog === 'function') {
+                    loadSkillsCatalog();
+                }
+            } else if (data.type === 'desktop_ui' && window.HermesArtifacts) {
+                window.HermesArtifacts.handleDesktopUiEvent(data);
+            } else if (data.type === 'memory_extracted') {
+                const cnt = Number(data.count || 0);
+                if (cnt > 0) {
+                    const prof = data.profile || 'default';
+                    if (typeof showToast === 'function') {
+                        showToast(`🧠 ${cnt} Erinnerung(en) automatisch gespeichert (${prof})`);
+                    }
+                    if (typeof loadProfiles === 'function') loadProfiles();
+                    const curDoc = window.__settingsPersonaFile;
+                    if (document.getElementById('settings-persona-textarea')
+                        && (curDoc === 'MEMORY.md' || curDoc === 'USER.md')
+                        && !window.__settingsPersonaDirty
+                        && typeof loadSettingsPersonaFile === 'function') {
+                        loadSettingsPersonaFile(curDoc);
+                    }
+                }
+            } else if (data.type === 'cron_changed' || data.type === 'cron.changed') {
+                if (typeof refreshActiveCronView === 'function') refreshActiveCronView();
+                else if (typeof loadCronJobs === 'function') loadCronJobs();
+            } else if (data.type === 'artifacts_changed' || data.type === 'artifacts.changed') {
+                if (typeof refreshActiveArtifactsView === 'function') refreshActiveArtifactsView();
+            }
+        }
+
+        // ── Phase 2.6: Inline-Approvals (aktiver Tab) + Pending Requests Overlay ──────
+        function renderApprovalDiffHtml(details) {
+            if (!details || typeof details !== "object") return "";
+            if ((details.kind === "diff" || details.kind === "write") && typeof details.diff === "string" && details.diff.trim()) {
+                const lines = details.diff.split(/\r?\n/).map(line => {
+                    let cls = "approval-diff-line";
+                    if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("@@")) {
+                        cls += " approval-diff-meta";
+                    } else if (line.startsWith("+")) {
+                        cls += " approval-diff-add";
+                    } else if (line.startsWith("-")) {
+                        cls += " approval-diff-del";
+                    }
+                    return `<div class="${cls}">${escapeHtml(line)}</div>`;
+                }).join("");
+                return `<pre class="approval-diff-preview">${lines}</pre>`;
+            }
+            if (details.kind === "command" && typeof details.cmd === "string" && details.cmd.trim()) {
+                return `<pre class="approval-diff-preview"><div class="approval-diff-line approval-diff-meta">$ ${escapeHtml(details.cmd)}</div></pre>`;
+            }
+            return "";
+        }
+
+        function formatApprovalRiskBadge(riskLevel) {
+            if (riskLevel === "dangerous") return '<span class="pending-risk-badge risk-dangerous">⚠ Dangerous</span>';
+            if (riskLevel === "mutating") return '<span class="pending-risk-badge risk-mutating">✎ Mutating</span>';
+            return "";
+        }
+
+        const clarifyDrafts = Object.create(null);
+        const clarifyMetaById = Object.create(null);
+        const clarifySubmitting = new Set();
+
+        function ensureClarifyDraft(cid, qid) {
+            if (!clarifyDrafts[cid]) clarifyDrafts[cid] = Object.create(null);
+            if (!clarifyDrafts[cid][qid]) clarifyDrafts[cid][qid] = { selected: [], customText: "" };
+            return clarifyDrafts[cid][qid];
+        }
+
+        function findClarifyCardEls(cid) {
+            return Array.from(document.querySelectorAll("[data-clarify-card]"))
+                .filter(el => el.dataset.clarifyCard === cid);
+        }
+
+        function renderClarifyCardHtml(c, isInline) {
+            const cid = String(c && c.id || "");
+            const cidEsc = escapeHtml(cid);
+            const qs = Array.isArray(c && c.questions) ? c.questions : [];
+            const cardClass = isInline ? "inline-clarify-card" : "pending-card";
+            const headerClass = isInline ? "inline-clarify-header" : "pending-card-title";
+            const qWrapClass = isInline ? "inline-clarify-questions" : "pending-clarify-questions";
+            const qItemClass = isInline ? "inline-clarify-q" : "pending-clarify-q";
+            const sessBadge = (!isInline && c && c.session_id)
+                ? ` <span style="font-size:0.74rem;color:var(--text-secondary);font-weight:500;">(Session: ${escapeHtml(String(c.session_id))})</span>`
+                : "";
+            const payload = window.HermesChatStream.buildClarifyAnswersPayload(qs, clarifyDrafts[cid] || {});
+            const isBusy = clarifySubmitting.has(cid);
+            const qLabel = qs.length === 1 ? "Frage" : "Fragen";
+
+            let questionsHtml = "";
+            qs.forEach((q, i) => {
+                const qid = window.HermesChatStream.resolveClarifyQid(q, i);
+                const qidEsc = escapeHtml(qid);
+                const isMulti = Boolean(q && q.multi_select);
+                const draft = ensureClarifyDraft(cid, qid);
+                const selected = Array.isArray(draft.selected) ? draft.selected : [];
+                const customText = typeof draft.customText === "string" ? draft.customText : "";
+                const choices = Array.isArray(q && q.choices) ? q.choices : [];
+                const hasChoices = choices.length > 0;
+                const qNumPrefix = qs.length > 1 ? `<strong>${i + 1}.</strong> ` : "";
+                const multiBadge = isMulti ? `<span class="clarify-multi-badge">Mehrfachauswahl</span>` : "";
+
+                let choicesHtml = "";
+                if (hasChoices) {
+                    choicesHtml = `<div class="pending-choices">` + choices.map(ch => {
+                        const chStr = String(ch);
+                        const chEsc = escapeHtml(chStr);
+                        const isSel = selected.includes(chStr);
+                        const mark = isMulti ? (isSel ? "[x]" : "[ ]") : (isSel ? "(•)" : "( )");
+                        return `<button type="button" class="btn-choice${isSel ? " is-selected" : ""}" aria-pressed="${isSel ? "true" : "false"}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" data-clarify-choice="${chEsc}" data-clarify-multi="${isMulti ? "1" : "0"}" onclick="toggleClarifyChoice(this)"><span class="clarify-choice-mark">${mark}</span><span>${chEsc}</span></button>`;
+                    }).join("") + `</div>`;
+                }
+
+                const placeholder = hasChoices
+                    ? "Optional: eigene Ergänzung oder andere Antwort..."
+                    : "Deine Antwort eingeben...";
+
+                questionsHtml += `<div class="${qItemClass}">
+                    <div class="inline-clarify-q-head">
+                        <div class="pending-question">${qNumPrefix}${escapeHtml(String(q && q.question || ""))}</div>
+                        ${multiBadge}
+                    </div>
+                    ${choicesHtml}
+                    <input type="text" class="pending-text-input" value="${escapeHtml(customText)}" placeholder="${placeholder}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" oninput="updateClarifyText(this)" onkeydown="handleClarifyInputKeydown(event, this)">
+                </div>`;
+            });
+
+            return `<div class="${cardClass}" data-clarify-card="${cidEsc}">
+                <div class="${headerClass}">
+                    <span>❓ <strong>Rückfrage (${qs.length} ${qLabel})</strong>${sessBadge}</span>
+                    <span class="clarify-header-meta">Auswählen &amp; mit Bestätigen absenden</span>
+                </div>
+                <div class="${qWrapClass}">${questionsHtml}</div>
+                <div class="inline-clarify-footer">
+                    <span class="clarify-progress-hint" data-clarify-progress="${cidEsc}">${payload.answeredCount} / ${payload.totalCount} beantwortet</span>
+                    <div class="pending-actions">
+                        <button type="button" class="btn-secondary" data-clarify-skip="${cidEsc}" data-clarify-id="${cidEsc}" ${isBusy ? "disabled" : ""} onclick="skipClarify(this.dataset.clarifyId)">Überspringen</button>
+                        <button type="button" class="btn-clarify-confirm" data-clarify-confirm="${cidEsc}" data-clarify-id="${cidEsc}" ${(isBusy || payload.answeredCount === 0) ? "disabled" : ""} onclick="submitClarifyAnswers(this.dataset.clarifyId)">${isBusy ? "⏳ Sende..." : "✔ Bestätigen"}</button>
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function syncClarifyCardUi(cid) {
+            const meta = clarifyMetaById[cid];
+            const qs = Array.isArray(meta && meta.questions) ? meta.questions : [];
+            const payload = window.HermesChatStream.buildClarifyAnswersPayload(qs, clarifyDrafts[cid] || {});
+            const isBusy = clarifySubmitting.has(cid);
+            for (const card of findClarifyCardEls(cid)) {
+                card.querySelectorAll("button.btn-choice").forEach(btn => {
+                    const bQid = String(btn.dataset.clarifyQid || "");
+                    const bChoice = String(btn.dataset.clarifyChoice || "");
+                    const bMulti = btn.dataset.clarifyMulti === "1";
+                    const d = ensureClarifyDraft(cid, bQid);
+                    const sel = Array.isArray(d.selected) && d.selected.includes(bChoice);
+                    btn.classList.toggle("is-selected", sel);
+                    btn.setAttribute("aria-pressed", sel ? "true" : "false");
+                    const markEl = btn.querySelector(".clarify-choice-mark");
+                    if (markEl) markEl.textContent = bMulti ? (sel ? "[x]" : "[ ]") : (sel ? "(•)" : "( )");
+                });
+                const hintEl = card.querySelector("[data-clarify-progress]");
+                if (hintEl) hintEl.textContent = `${payload.answeredCount} / ${payload.totalCount} beantwortet`;
+                const confirmBtn = card.querySelector("[data-clarify-confirm]");
+                if (confirmBtn) {
+                    confirmBtn.disabled = isBusy || payload.answeredCount === 0;
+                    confirmBtn.textContent = isBusy ? "⏳ Sende..." : "✔ Bestätigen";
+                }
+                const skipBtn = card.querySelector("[data-clarify-skip]");
+                if (skipBtn) skipBtn.disabled = isBusy;
+            }
+        }
+
+        function toggleClarifyChoice(btn) {
+            if (!btn || !btn.dataset) return;
+            const cid = String(btn.dataset.clarifyId || "");
+            const qid = String(btn.dataset.clarifyQid || "");
+            const choice = String(btn.dataset.clarifyChoice || "");
+            const isMulti = btn.dataset.clarifyMulti === "1";
+            if (!cid || !qid || clarifySubmitting.has(cid)) return;
+            ensureClarifyDraft(cid, qid);
+            clarifyDrafts[cid][qid] = window.HermesChatStream.toggleClarifyDraftChoice(
+                clarifyDrafts[cid][qid],
+                choice,
+                isMulti
+            );
+            syncClarifyCardUi(cid);
+        }
+
+        function updateClarifyText(inputEl) {
+            if (!inputEl || !inputEl.dataset) return;
+            const cid = String(inputEl.dataset.clarifyId || "");
+            const qid = String(inputEl.dataset.clarifyQid || "");
+            if (!cid || !qid) return;
+            const draft = ensureClarifyDraft(cid, qid);
+            draft.customText = String(inputEl.value || "");
+            syncClarifyCardUi(cid);
+        }
+
+        function handleClarifyInputKeydown(event, inputEl) {
+            if (!event || event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
+                return;
+            }
+            if (!inputEl || !inputEl.dataset) return;
+            const cid = String(inputEl.dataset.clarifyId || "");
+            if (!cid || clarifySubmitting.has(cid)) return;
+            const meta = clarifyMetaById[cid];
+            const qs = Array.isArray(meta && meta.questions) ? meta.questions : [];
+            const payload = window.HermesChatStream.buildClarifyAnswersPayload(qs, clarifyDrafts[cid] || {});
+            event.preventDefault();
+            if (qs.length === 1 && payload.answeredCount > 0) {
+                submitClarifyAnswers(cid);
+            }
+        }
+
+        async function refreshPendingRequests() {
+            const overlay = document.getElementById("pending-requests-overlay");
+            const list = document.getElementById("pending-requests-list");
+            const inlineBar = document.getElementById("hermes-inline-approval-bar");
+            const clarifyBar = document.getElementById("hermes-inline-clarify-bar");
+            if (!overlay || !list) return;
+            let clarifies = [], approvals = [];
+            try {
+                const [cr, ar] = await Promise.all([
+                    fetch(`${API_BASE}/api/clarify/pending`).then(r => r.json()),
+                    fetch(`${API_BASE}/api/approvals/pending`).then(r => r.json())
+                ]);
+                clarifies = cr.pending || [];
+                approvals = ar.pending || [];
+            } catch (e) { return; }
+
+            const activeClarifyIds = new Set();
+            for (const c of clarifies) {
+                if (c && c.id) {
+                    const cid = String(c.id);
+                    activeClarifyIds.add(cid);
+                    clarifyMetaById[cid] = c;
+                }
+            }
+            for (const cid of Object.keys(clarifyDrafts)) {
+                if (!activeClarifyIds.has(cid)) delete clarifyDrafts[cid];
+            }
+            for (const cid of Object.keys(clarifyMetaById)) {
+                if (!activeClarifyIds.has(cid)) delete clarifyMetaById[cid];
+            }
+
+            const curTab = (Array.isArray(chatTabs) && activeChatTabIndex >= 0) ? chatTabs[activeChatTabIndex] : null;
+            const curSid = (curTab && curTab.sessionId) ? String(curTab.sessionId) : "";
+            const activeSessionClarifies = [];
+            const otherClarifies = [];
+            for (const c of clarifies) {
+                const sid = c && c.session_id ? String(c.session_id) : "";
+                if (!curSid || !sid || sid === curSid) {
+                    activeSessionClarifies.push(c);
+                } else {
+                    otherClarifies.push(c);
+                }
+            }
+
+            const activeSessionApprovals = [];
+            const otherApprovals = [];
+            for (const a of approvals) {
+                const sid = a && a.session_id ? String(a.session_id) : "";
+                if (!curSid || !sid || sid === curSid) {
+                    activeSessionApprovals.push(a);
+                } else {
+                    otherApprovals.push(a);
+                }
+            }
+
+            if (clarifyBar) {
+                if (activeSessionClarifies.length === 0) {
+                    if (clarifyBar.style.display !== "none" || clarifyBar.innerHTML !== "") {
+                        clarifyBar.style.display = "none";
+                        clarifyBar.innerHTML = "";
+                        delete clarifyBar.dataset.lastIds;
+                        if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
+                    }
+                } else {
+                    const clarifyIdsSig = `${curSid}::${activeSessionClarifies.map(c => String(c.id || "")).join(",")}`;
+                    if (clarifyBar.dataset.lastIds !== clarifyIdsSig) {
+                        clarifyBar.innerHTML = activeSessionClarifies.map(c => renderClarifyCardHtml(c, true)).join("");
+                        clarifyBar.dataset.lastIds = clarifyIdsSig;
+                        clarifyBar.style.display = "flex";
+                        if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
+                    }
+                }
+            }
+
+            if (inlineBar) {
+                if (activeSessionApprovals.length === 0) {
+                    if (inlineBar.style.display !== "none" || inlineBar.innerHTML !== "") {
+                        inlineBar.style.display = "none";
+                        inlineBar.innerHTML = "";
+                        delete inlineBar.dataset.lastHtml;
+                        if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
+                    }
+                } else {
+                    const inlineHtml = activeSessionApprovals.map(a => {
+                        const riskBadge = formatApprovalRiskBadge(a.risk_level);
+                        const dangerCls = a.risk_level === "dangerous" ? " risk-dangerous" : "";
+                        const aid = escapeHtml(String(a.id || ""));
+                        return `<div class="inline-approval-card${dangerCls}">
+                            <div class="inline-approval-header">
+                                <span>🔐 <strong>Freigabe erforderlich</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
+                                ${riskBadge}
+                            </div>
+                            <div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
+                            ${renderApprovalDiffHtml(a.details)}
+                            <div class="pending-actions">
+                                <button class="btn-approve" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
+                                <button class="btn-secondary" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
+                                <button class="btn-danger" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                            </div>
+                        </div>`;
+                    }).join("");
+                    if (inlineBar.dataset.lastHtml !== inlineHtml) {
+                        inlineBar.innerHTML = inlineHtml;
+                        inlineBar.dataset.lastHtml = inlineHtml;
+                        inlineBar.style.display = "flex";
+                        if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
+                    }
+                }
+            }
+
+            if (otherClarifies.length === 0 && otherApprovals.length === 0) {
+                overlay.classList.remove("open");
+                if (list.innerHTML !== "") list.innerHTML = "";
+                delete list.dataset.lastSignature;
+                return;
+            }
+
+            const overlaySig = `${otherClarifies.map(c => String(c.id || "")).join(",")}::${otherApprovals.map(a => String(a.id || "")).join(",")}`;
+            if (list.dataset.lastSignature !== overlaySig) {
+                let html = "";
+                for (const c of otherClarifies) {
+                    html += renderClarifyCardHtml(c, false);
+                }
+                for (const a of otherApprovals) {
+                    const risk = formatApprovalRiskBadge(a.risk_level);
+                    const aid = escapeHtml(String(a.id || ""));
+                    const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${escapeHtml(String(a.session_id))})</span>` : "";
+                    html += `<div class="pending-card">
+                        <div class="pending-card-title">🔐 Freigabe erforderlich ${risk}${sessHint}</div>
+                        <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
+                        <div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
+                        ${renderApprovalDiffHtml(a.details)}
+                        <div class="pending-actions">
+                            <button class="btn-approve" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
+                            <button class="btn-secondary" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
+                            <button class="btn-danger" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                        </div></div>`;
+                }
+                list.innerHTML = html;
+                list.dataset.lastSignature = overlaySig;
+            }
+            overlay.classList.add("open");
+        }
+
+        async function submitClarifyAnswers(id) {
+            const cid = String(id || "");
+            if (!cid || clarifySubmitting.has(cid)) return;
+            const meta = clarifyMetaById[cid];
+            const qs = Array.isArray(meta && meta.questions) ? meta.questions : [];
+            const payload = window.HermesChatStream.buildClarifyAnswersPayload(qs, clarifyDrafts[cid] || {});
+            if (payload.answeredCount === 0) return;
+            clarifySubmitting.add(cid);
+            syncClarifyCardUi(cid);
+            try {
+                const resp = await fetch(`${API_BASE}/api/clarify/${encodeURIComponent(cid)}/answer`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ answers: payload.answers })
+                });
+                const data = await resp.json().catch(() => ({ ok: resp.ok }));
+                if (data && data.ok !== false) {
+                    delete clarifyDrafts[cid];
+                    delete clarifyMetaById[cid];
+                }
+            } catch (e) {} finally {
+                clarifySubmitting.delete(cid);
+                await refreshPendingRequests();
+            }
+        }
+
+        async function skipClarify(id) {
+            const cid = String(id || "");
+            if (!cid || clarifySubmitting.has(cid)) return;
+            clarifySubmitting.add(cid);
+            syncClarifyCardUi(cid);
+            try {
+                await fetch(`${API_BASE}/api/clarify/${encodeURIComponent(cid)}/answer`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ answers: {} })
+                });
+                delete clarifyDrafts[cid];
+                delete clarifyMetaById[cid];
+            } catch (e) {} finally {
+                clarifySubmitting.delete(cid);
+                await refreshPendingRequests();
+            }
+        }
+
+        async function answerApproval(id, decision) {
+            try {
+                await fetch(`${API_BASE}/api/approvals/${id}/answer`, {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ decision })
+                });
+            } catch (e) {}
+            refreshPendingRequests();
+        }
+
+        // Phase 2.6: Fallback-Polling (falls WS-Events verloren gehen) + Initial-State
+        setInterval(() => { if (!document.hidden) refreshPendingRequests(); }, 3000);
+        // Geladene Modelle alle 10 s aktualisieren (Picker + Badge bleiben aktuell)
+        refreshLoadedModels();
+        refreshAllModels();
+        setInterval(() => { if (!document.hidden) refreshLoadedModels(); }, 10000);
+        refreshPendingRequests();
+
+        // Realer Statusbar Git-Ticker (nutzt aktuelles CWD via ?path=...)
+        async function refreshGitStatusBar() {
+            const el = document.getElementById("sb-git");
+            if (!el) return;
+            const cwdText = (document.getElementById("sb-cwd")?.innerText || "").trim();
+            const pathParam = (cwdText && cwdText !== "—") ? cwdText : ".";
+            try {
+                const res = await fetch(`${API_BASE}/api/git/status?path=${encodeURIComponent(pathParam)}`);
+                if (!res.ok) {
+                    el.innerText = "kein Git-Repo";
+                    return;
+                }
+                const data = await res.json();
+                if (!data) {
+                    el.innerText = "kein Git-Repo";
+                    return;
+                }
+                const branch = data.detached ? "detached" : (data.branch || "HEAD");
+                const changed = Number(data.changed || 0);
+                el.innerText = changed === 0 ? `${branch} [clean]` : `${branch} [${changed} modified]`;
+            } catch {}
+        }
+        setTimeout(refreshGitStatusBar, 350);
+        setInterval(() => { if (!document.hidden) refreshGitStatusBar(); }, 5000);
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) {
+                refreshPendingRequests();
+                refreshLoadedModels();
+                refreshGitStatusBar();
+            }
+        });
+
+        function scanDirectInferenceHost(type) {
+            const inp = document.getElementById("lan-direct-host-input");
+            const host = inp ? inp.value.trim() : "";
+            if (!host) {
+                if (inp) inp.focus();
+                showButterbarNotice("Bitte zuerst IP-Adresse, Hostname oder URL eingeben.");
+                return;
+            }
+            scanLocalInferenceServers(type || 'localInference', { host });
+        }
+
+        async function scanLocalInferenceServers(type, options = {}) {
+            const container = document.getElementById("local-inference-detected-card");
+            if (!container) return;
+            const directHost = (options && options.host) ? String(options.host).trim() : '';
+            const lanMode = !directHost && Boolean(options && options.lan);
+            container.innerHTML = directHost
+                ? `<div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">🔎 Prüfe Host <code>${escapeHtml(directHost)}</code> auf :1234, :11434, :8000, :8080…</div>`
+                : (lanMode
+                    ? `<div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">📡 Scanne LAN &amp; Tailscale auf :1234, :11434, :8000, :8080 (ca. 1–3 Sek.)…</div>`
+                    : `<div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">Scanne Ports :1234, :11434, :8000, :8080...</div>`);
+            try {
+                const url = directHost
+                    ? `${API_BASE}/api/providers/local-inference/discover?host=${encodeURIComponent(directHost)}`
+                    : (lanMode
+                        ? `${API_BASE}/api/providers/local-inference/discover?lan=true`
+                        : `${API_BASE}/api/providers/local-inference/discover`);
+                const res = await fetch(url);
+                const data = await res.json();
+                const servers = data.servers || [];
+                const subnets = Array.isArray(data.scanned_subnets) ? data.scanned_subnets : [];
+                if (servers.length > 0) {
+                    let cardsHtml = '';
+                    if ((lanMode || directHost) && subnets.length > 0) {
+                        cardsHtml += `<div style="color:var(--text-secondary); font-size:0.74rem; margin-bottom:0.55rem;">📡 Scan abgeschlossen (${escapeHtml(subnets.join(', '))}) — ${servers.length} Server gefunden.</div>`;
+                    }
+                    ingestServerContextMetadata(servers);
+                    servers.forEach(s => {
+                        const modelsArr = s.models || [];
+                        const sCtx = (s.model_context_lengths && typeof s.model_context_lengths === 'object') ? s.model_context_lengths : {};
+                        // 1. Registriere alle Modelle sofort in AVAILABLE_MODELS
+                        modelsArr.forEach(m => {
+                            registerDiscoveredModel(m, s.name, s.base_url, { contextInfo: sCtx[m] || null });
+                        });
+
+                        let modelsListHtml = '';
+                        if (modelsArr.length > 0) {
+                            modelsListHtml = '<div style="margin-top:0.5rem; display:flex; flex-wrap:wrap; gap:0.35rem;">';
+                            modelsArr.forEach(m => {
+                                const mEnc = encodeURIComponent(String(m || ''));
+                                const uEnc = encodeURIComponent(String(s.base_url || ''));
+                                const nEnc = encodeURIComponent(String(s.name || ''));
+                                const listEnc = encodeURIComponent(JSON.stringify(modelsArr));
+                                modelsListHtml += `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" onclick="quickConnectDiscoveredServer(decodeURIComponent('${mEnc}'), decodeURIComponent('${uEnc}'), decodeURIComponent('${nEnc}'), decodeURIComponent('${listEnc}'))">Modell: ${escapeHtml(m)}</button>`;
+                            });
+                            modelsListHtml += '</div>';
+                        }
+
+                        const defEnc = encodeURIComponent(String(s.default_model || ''));
+                        const urlEnc = encodeURIComponent(String(s.base_url || ''));
+                        const nameEnc = encodeURIComponent(String(s.name || ''));
+                        const listEncAll = encodeURIComponent(JSON.stringify(modelsArr));
+                        const lanBadge = s.is_lan
+                            ? `<span class="badge-status" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,189,248,0.18); color:#38bdf8; border-color:rgba(56,189,248,0.4);">LAN</span>`
+                            : '';
+                        cardsHtml += `
+                            <div style="background:rgba(16, 185, 129, 0.1); border:1px solid rgba(16, 185, 129, 0.35); border-radius:12px; padding:1.25rem; margin-bottom:1rem;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:1rem; flex-wrap:wrap;">
+                                    <div style="display:flex; align-items:flex-start; gap:0.85rem;">
+                                        <div style="width:42px; height:42px; border-radius:10px; background:rgba(16, 185, 129, 0.2); color:#10b981; display:flex; align-items:center; justify-content:center; font-size:1.3rem; flex-shrink:0;">${s.is_lan ? '📡' : '⚡'}</div>
+                                        <div>
+                                            <div style="display:flex; align-items:center; gap:0.5rem;">
+                                                <span style="font-size:0.7rem; font-weight:700; text-transform:uppercase; color:#34d399; letter-spacing:0.05em;">${s.is_lan ? 'LAN-Inferenz erkannt' : 'Laufende Inferenz erkannt'}</span>
+                                                <span class="badge-status" style="font-size:0.65rem; padding:1px 6px;">Sofort startklar</span>
+                                                ${lanBadge}
+                                            </div>
+                                            <div style="font-size:1.05rem; font-weight:700; color:#f8fafc; margin-top:2px;">
+                                                ${escapeHtml(s.name)} <span style="font-size:0.75rem; color:#94a3b8; font-family:monospace;">(${escapeHtml(s.base_url)})</span>
+                                            </div>
+                                            <div style="font-size:0.78rem; color:#94a3b8; margin-top:3px;">
+                                                Standardmodell: <code style="color:#f8fafc; background:rgba(0,0,0,0.3); padding:2px 6px; border-radius:4px; border:1px solid rgba(255,255,255,0.1); font-weight:600;">${escapeHtml(s.default_model)}</code>
+                                                <span style="margin-left:8px; opacity:0.8;">(${modelsArr.length} Modelle gefunden)</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <button type="button" class="btn-send" style="background:#10b981; color:#041019; font-weight:700;" onclick="quickConnectDiscoveredServer(decodeURIComponent('${defEnc}'), decodeURIComponent('${urlEnc}'), decodeURIComponent('${nameEnc}'), decodeURIComponent('${listEncAll}'))">
+                                        ⚡ Sofort verbinden &amp; aktivieren
+                                    </button>
+                                </div>
+                                ${modelsListHtml}
+                            </div>
+                        `;
+                    });
+                    container.innerHTML = cardsHtml;
+                } else {
+                    const subnetInfo = subnets.length > 0 ? ` (${escapeHtml(subnets.join(', '))})` : '';
+                    container.innerHTML = directHost
+                        ? `
+                        <div style="background:rgba(255, 255, 255, 0.03); border:1px dashed var(--border); border-radius:10px; padding:1.25rem; text-align:center;">
+                            <div style="font-size:1.1rem; margin-bottom:0.35rem;">🔎 Kein Inferenz-Server unter <code>${escapeHtml(directHost)}</code> erreichbar</div>
+                            <div style="font-size:0.8rem; color:var(--text-secondary); line-height:1.45;">
+                                Prüfe Ziel-IP/Port, <em>„Serve on Local Network“</em> (LM Studio) bzw. <code>OLLAMA_HOST=0.0.0.0</code> sowie die Firewall auf dem Zielrechner.
+                            </div>
+                        </div>
+                        `
+                        : (lanMode
+                            ? `
+                            <div style="background:rgba(255, 255, 255, 0.03); border:1px dashed var(--border); border-radius:10px; padding:1.25rem; text-align:center;">
+                                <div style="font-size:1.1rem; margin-bottom:0.35rem;">📡 Kein LAN-Inferenz-Server gefunden${subnetInfo}</div>
+                                <div style="font-size:0.8rem; color:var(--text-secondary); line-height:1.45;">
+                                    Prüfe auf dem Inferenz-PC: In <strong>LM Studio</strong> muss <em>„Serve on Local Network“</em> aktiv sein (bei Ollama <code>OLLAMA_HOST=0.0.0.0</code>) und die Windows-Firewall muss Port <code>1234</code> bzw. <code>11434</code> im privaten Netzwerk erlauben. Alternativ oben eine IP/Tailscale-Adresse direkt prüfen.
+                                </div>
+                            </div>
+                            `
+                            : `
+                            <div style="background:rgba(255, 255, 255, 0.03); border:1px dashed var(--border); border-radius:10px; padding:1.25rem; text-align:center;">
+                                <div style="font-size:1.1rem; margin-bottom:0.35rem;">⚡ Lokale Inferenz bereit</div>
+                                <div style="font-size:0.8rem; color:var(--text-secondary); line-height:1.4;">
+                                    Starte LM Studio (:1234) oder Ollama (:11434) lokal — oder nutze <strong>„📡 LAN scannen“</strong> bzw. das Direkt-Host-Feld, falls die Inferenz auf einem anderen PC läuft.
+                                </div>
+                            </div>
+                            `);
+                }
+            } catch {
+                container.innerHTML = `<div style="color:var(--text-secondary); font-size:0.8rem;">Kein Server auf :1234/:11434 antwortet zurzeit.</div>`;
+            }
+        }
+
+        function syncCustomEndpointFormFields(ep, options = {}) {
+            const force = Boolean(options && options.force);
+            const cfg = (window.__configCache && typeof window.__configCache === 'object') ? window.__configCache : {};
+            const activeId = document.activeElement && document.activeElement.id;
+            const editingForm = !force && ['ce-name', 'ce-id', 'ce-url', 'ce-model', 'ce-ctx'].includes(activeId);
+            if (editingForm) return;
+
+            const nameEl = document.getElementById("ce-name");
+            const idEl = document.getElementById("ce-id");
+            const urlEl = document.getElementById("ce-url");
+            const modelEl = document.getElementById("ce-model");
+            const ctxEl = document.getElementById("ce-ctx");
+
+            const nextName = (ep && ep.name) || cfg['custom.endpoint.name'] || '';
+            const nextId = (ep && ep.id && ep.id !== 'direct-custom') ? ep.id : (cfg['model.provider'] && cfg['model.provider'] !== 'custom' ? cfg['model.provider'] : 'local-lmstudio');
+            const nextUrl = (ep && ep.base_url) || cfg['custom.endpoint.url'] || '';
+            const nextModel = (ep && ep.model) || currentSelectedModel || cfg['model'] || cfg['model.default'] || '';
+            const nextCtx = (ep && ep.context_length) || cfg['model_context_length'] || '';
+
+            if (nameEl && nextName) nameEl.value = nextName;
+            if (idEl && nextId) idEl.value = nextId;
+            if (urlEl && nextUrl) urlEl.value = nextUrl;
+            if (modelEl && nextModel) modelEl.value = nextModel;
+            if (ctxEl && nextCtx) ctxEl.value = String(nextCtx);
+        }
+
+        function applyActiveModelUi(model, providerName, endpointUrl) {
+            if (!model) return;
+            currentSelectedModel = model;
+            delete window.__composerModelBaseLabel;
+            const activeModelEl = document.getElementById("active-model-name");
+            if (activeModelEl) activeModelEl.innerText = model;
+            const compModelEl = document.getElementById("composer-model-pill-name");
+            if (compModelEl) compModelEl.innerText = model.length > 25 ? model.slice(0, 25) + '...' : model;
+            if (window.__configCache && typeof window.__configCache === 'object') {
+                window.__configCache['model'] = model;
+                window.__configCache['model.default'] = model;
+                if (endpointUrl) window.__configCache['custom.endpoint.url'] = endpointUrl;
+                if (providerName) window.__configCache['custom.endpoint.name'] = providerName;
+            }
+            if (typeof syncContextControlsUi === 'function') syncContextControlsUi();
+        }
+
+        async function quickConnectDiscoveredServer(model, url, name, modelsListJson) {
+            let modelsList = [];
+            if (modelsListJson) {
+                try {
+                    modelsList = typeof modelsListJson === 'string' ? JSON.parse(modelsListJson) : modelsListJson;
+                } catch {
+                    modelsList = [model];
+                }
+            } else {
+                modelsList = [model];
+            }
+            if (model && !modelsList.includes(model)) modelsList.unshift(model);
+
+            // 1. Alle Modelle dieses Inferenz-Anbieters umgehend in die Modellauswahl (AVAILABLE_MODELS) einbinden
+            modelsList.forEach(m => {
+                registerDiscoveredModel(m, name, url);
+            });
+
+            // 2. Formularfelder + aktives Modell in Header & Composer-Pill sofort übernehmen
+            const existingEndpoints = Array.isArray(window.__savedCustomEndpoints) ? window.__savedCustomEndpoints : [];
+            const matched = existingEndpoints.find(ep => ep && String(ep.base_url || '').replace(/\/+$/, '') === String(url || '').replace(/\/+$/, ''));
+            let isLocalUrl = true;
+            let hostSlug = '';
+            try {
+                const parsedUrl = new URL(String(url || 'http://127.0.0.1:1234/v1'));
+                const h = parsedUrl.hostname.toLowerCase();
+                isLocalUrl = (h === '127.0.0.1' || h === 'localhost' || h === '::1');
+                const portPart = parsedUrl.port ? `-${parsedUrl.port}` : '';
+                hostSlug = h.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') + portPart;
+            } catch (_) {}
+            const isOllama = /ollama/i.test(name) || /:11434\b/.test(url);
+            const guessedId = (matched && matched.id && matched.id !== 'direct-custom')
+                ? matched.id
+                : (isLocalUrl
+                    ? (isOllama ? 'local-ollama' : 'local-lmstudio')
+                    : `lan-${isOllama ? 'ollama' : 'lmstudio'}${hostSlug ? '-' + hostSlug : ''}`);
+            const ctxMeta = (typeof getModelContextMeta === 'function') ? getModelContextMeta(model) : null;
+            const ctxLen = (ctxMeta && (ctxMeta.max_context_length || ctxMeta.loaded_context_length))
+                || (document.getElementById("ce-ctx")?.value || '').trim()
+                || '32768';
+
+            syncCustomEndpointFormFields({
+                id: guessedId,
+                name,
+                base_url: url,
+                model,
+                context_length: ctxLen
+            }, { force: true });
+            applyActiveModelUi(model, name, url);
+
+            // 3. Endpunkt & Standardmodell sauber über /api/providers/custom-endpoints + Config persistieren
+            try {
+                await fetch(`${API_BASE}/api/providers/custom-endpoints`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id: guessedId,
+                        name,
+                        base_url: url,
+                        model,
+                        models: modelsList,
+                        context_length: Number.isFinite(parseInt(ctxLen, 10)) ? parseInt(ctxLen, 10) : undefined,
+                        discover_models: true,
+                        make_default: true
+                    })
+                });
+            } catch (_) { /* Fallback über saveConfigField folgt */ }
+
+            await saveConfigField('model', model, { silent: true });
+            await saveConfigField('custom.endpoint.url', url, { silent: true });
+            await saveConfigField('custom.endpoint.name', name, { silent: true });
+            await saveConfigField('provider.name', name, { silent: true });
+            await saveConfigField('providers.active_account', name, { silent: true });
+            const ctxStr = String(ctxLen || '32768');
+            await saveConfigField('model_context_length', ctxStr, { silent: true });
+            await saveConfigField('compression.context_length', ctxStr, { silent: true });
+            await saveConfigField('agent.ctx', ctxStr, { silent: true });
+            if (window.__configCache && typeof window.__configCache === 'object') {
+                window.__configCache['model_context_length'] = ctxStr;
+                window.__configCache['compression.context_length'] = ctxStr;
+                window.__configCache['agent.ctx'] = ctxStr;
+            }
+            if (typeof syncContextControlsUi === 'function') syncContextControlsUi(Number(ctxStr));
+
+            // 4. Liste gespeicherter Endpunkte sauber aus Backend neu laden
+            if (typeof loadSavedCustomEndpoints === 'function') await loadSavedCustomEndpoints();
+
+            // 5. Modell-Picker Modal (falls geöffnet) umgehend aktualisieren
+            filterModelPicker(document.getElementById("model-picker-search")?.value || "");
+
+            // 6. Bestätigungsmeldung in Butterbar anzeigen
+            showButterbarNotice(`✔ Modell '${model}' für '${name}' übernommen & als Standard gespeichert!`);
+        }
+
+        async function loadSavedCustomEndpoints() {
+            const list = document.getElementById("custom-endpoints-list");
+            try {
+                const res = await fetch(`${API_BASE}/api/providers/custom-endpoints`);
+                const data = await res.json();
+                const eps = (data && Array.isArray(data.endpoints)) ? data.endpoints : [];
+                window.__savedCustomEndpoints = eps;
+                const activeEp = eps.find(ep => Boolean(ep && ep.is_current)) || eps[0] || null;
+                if (typeof syncCustomEndpointFormFields === 'function') syncCustomEndpointFormFields(activeEp);
+                if (!list) return;
+                if (eps.length === 0) {
+                    list.innerHTML = `<div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Noch keine benutzerdefinierten Endpunkte gespeichert</div><div class="card-hint">Nutze „Lokale Server scannen“ oder lege unten einen Endpunkt an.</div></div></div></div>`;
+                    return;
+                }
+                list.innerHTML = eps.map(ep => {
+                    const active = Boolean(ep.is_current);
+                    const modelsCount = Array.isArray(ep.models) ? ep.models.length : 0;
+                    const eid = escapeHtml(ep.id || ep.name || '');
+                    return `
+                        <div class="card" style="${active ? 'border:1px solid #10b981; background:rgba(16,185,129,0.08);' : ''}">
+                            <div class="card-row">
+                                <div class="card-info">
+                                    <div class="card-label" style="${active ? 'color:#10b981; font-weight:700;' : ''}">${active ? '● ' : ''}${escapeHtml(ep.name || ep.id)}${active ? ' (Aktiv)' : ''}</div>
+                                    <div class="card-hint">${escapeHtml(ep.base_url || '')} • Modell: <strong>${escapeHtml(ep.model || '—')}</strong>${modelsCount ? ` • ${modelsCount} Modell(e)` : ''}</div>
+                                </div>
+                                <div style="display:flex; gap:0.4rem; align-items:center;">
+                                    ${active ? '<span class="badge-status">Aktiv</span>' : `<button type="button" class="btn-outline" onclick="activateCustomEndpoint('${eid}')">Aktivieren</button>`}
+                                    ${ep.source === 'direct-config' ? '' : `<button type="button" class="btn-outline" style="color:var(--danger); border-color:rgba(239,68,68,0.35);" onclick="deleteCustomEndpoint('${eid}')" title="Endpunkt löschen">🗑️</button>`}
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            } catch (err) {
+                if (list) {
+                    list.innerHTML = `<div style="color:var(--danger); font-size:0.8rem;">Endpunkte konnten nicht geladen werden: ${escapeHtml(err && err.message ? err.message : 'Offline')}</div>`;
+                }
+            }
+        }
+
+        async function activateCustomEndpoint(endpointId) {
+            try {
+                const res = await fetch(`${API_BASE}/api/providers/custom-endpoints/${encodeURIComponent(endpointId)}/activate`, { method: 'POST' });
+                const data = await res.json();
+                if (data.ok) {
+                    showButterbarNotice(`✔ Endpunkt aktiviert: ${endpointId}`);
+                    await loadSavedConfigs();
+                    loadSavedCustomEndpoints();
+                } else {
+                    showButterbarNotice(`✖ Aktivierung fehlgeschlagen: ${data.error || data.message || '?'}`);
+                }
+            } catch (err) {
+                showButterbarNotice(`✖ Netzwerkfehler beim Aktivieren: ${err.message}`);
+            }
+        }
+
+        async function deleteCustomEndpoint(endpointId) {
+            try {
+                const res = await fetch(`${API_BASE}/api/providers/custom-endpoints/${encodeURIComponent(endpointId)}`, { method: 'DELETE' });
+                const data = await res.json();
+                if (data.ok) {
+                    showButterbarNotice(`🗑️ Endpunkt entfernt: ${endpointId}`);
+                    loadSavedCustomEndpoints();
+                } else {
+                    showButterbarNotice(`✖ Löschen fehlgeschlagen: ${data.error || '?'}`);
+                }
+            } catch (err) {
+                showButterbarNotice(`✖ Fehler beim Löschen: ${err.message}`);
+            }
+        }
+
+        async function testCustomEndpoint() {
+            const url = (document.getElementById("ce-url")?.value || "").trim();
+            if (!url) {
+                showButterbarNotice("⚠️ Bitte zuerst eine Endpunkt-URL eingeben.");
+                return;
+            }
+            showButterbarNotice(`Prüfe Verbindung zu ${url}…`);
+            try {
+                const res = await fetch(`${API_BASE}/api/providers/custom-endpoints/validate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ base_url: url })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    const count = Array.isArray(data.models) ? data.models.length : 0;
+                    if (count > 0 && Array.isArray(data.models)) {
+                        const name = (document.getElementById("ce-name")?.value || "").trim() || "Custom Endpoint";
+                        data.models.forEach(m => registerDiscoveredModel(m, name, url));
+                    }
+                    showButterbarNotice(`✔ Verbindung erfolgreich! ${count} Modell(e) erkannt.`);
+                } else {
+                    showButterbarNotice(`✖ Test fehlgeschlagen: ${(data && data.message) || 'Endpunkt nicht erreichbar'}`);
+                }
+            } catch (err) {
+                showButterbarNotice(`✖ Verbindungstest fehlgeschlagen: ${err && err.message ? err.message : 'Gateway offline'}`);
+            }
+        }
+
+        async function saveCustomEndpointForm() {
+            const id = (document.getElementById("ce-id")?.value || "").trim();
+            const name = (document.getElementById("ce-name")?.value || "").trim() || "Local Endpoint";
+            const url = (document.getElementById("ce-url")?.value || "").trim() || "http://127.0.0.1:1234/v1";
+            const model = (document.getElementById("ce-model")?.value || "").trim();
+            const ctx = (document.getElementById("ce-ctx")?.value || "").trim() || "32768";
+            if (!model) {
+                showButterbarNotice("⚠️ Bitte ein Standard-Modell (Model ID) eingeben oder oben auswählen.");
+                return;
+            }
+
+            try {
+                const res = await fetch(`${API_BASE}/api/providers/custom-endpoints`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id: id || undefined,
+                        name,
+                        base_url: url,
+                        model,
+                        context_length: Number.isFinite(parseInt(ctx, 10)) ? parseInt(ctx, 10) : undefined,
+                        discover_models: true,
+                        make_default: true
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.ok === false) {
+                    showButterbarNotice(`✖ Speichern fehlgeschlagen: ${data.error || res.statusText}`);
+                    return;
+                }
+            } catch (err) {
+                showButterbarNotice(`✖ Gateway nicht erreichbar: ${err.message}`);
+                return;
+            }
+
+            applyActiveModelUi(model, name, url);
+            await saveConfigField('model', model, { silent: true });
+            await saveConfigField('custom.endpoint.url', url, { silent: true });
+            await saveConfigField('custom.endpoint.name', name, { silent: true });
+            await saveConfigField('model_context_length', ctx, { silent: true });
+            await saveConfigField('compression.context_length', ctx, { silent: true });
+            await saveConfigField('agent.ctx', ctx, { silent: true });
+            await saveConfigField('providers.active_account', name, { silent: true });
+            if (window.__configCache && typeof window.__configCache === 'object') {
+                window.__configCache['model_context_length'] = ctx;
+                window.__configCache['compression.context_length'] = ctx;
+                window.__configCache['agent.ctx'] = ctx;
+                window.__configCache['providers.active_account'] = name;
+            }
+            if (typeof syncContextControlsUi === 'function') syncContextControlsUi(Number(ctx));
+
+            // Registriere das Modell sofort in der Modellauswahl
+            registerDiscoveredModel(model, name, url);
+            showButterbarNotice(`✔ Inferenz-Anbieter '${name}' (${model}) gespeichert & aktiviert!`);
+            await loadSavedCustomEndpoints();
+            filterModelPicker("");
+        }
+
+        let allSkillsData = [];
+        let activeSkillFilter = 'all'; // 'all', 'active', 'disabled'
+
+        async function loadSkillsCatalog() {
+            const mount = document.getElementById("skills-panel-mount");
+            if (mount && window.HermesCapabilities) {
+                return window.HermesCapabilities.renderSkillsTab(mount);
+            }
+            const container = document.getElementById("skills-grid-container");
+            const badge = document.getElementById("skills-count-badge");
+            try {
+                const res = await fetch(`${API_BASE}/api/skills/list`);
+                const data = await res.json();
+                allSkillsData = data.skills || [];
+                const activeCount = allSkillsData.filter(s => s.enabled).length;
+                if (badge) badge.innerText = `${allSkillsData.length} Skills (${activeCount} Aktiv)`;
+                applySkillFilters();
+            } catch (err) {
+                if (badge) badge.innerText = "Offline";
+                if (container) container.innerHTML = `<div style="color:var(--text-secondary);">Skills konnten nicht geladen werden.</div>`;
+            }
+        }
+
+        function setSkillStatusFilter(status) {
+            activeSkillFilter = status;
+            document.querySelectorAll('.skill-filter-btn').forEach(b => b.classList.remove('active'));
+            const activeBtn = document.getElementById(`btn-skill-filter-${status}`);
+            if (activeBtn) activeBtn.classList.add('active');
+            applySkillFilters();
+        }
+
+        function applySkillFilters() {
+            const query = (document.getElementById("skills-search-input")?.value || "").toLowerCase();
+            let filtered = allSkillsData;
+
+            if (activeSkillFilter === 'active') {
+                filtered = filtered.filter(s => s.enabled);
+            } else if (activeSkillFilter === 'disabled') {
+                filtered = filtered.filter(s => !s.enabled);
+            }
+
+            if (query) {
+                filtered = filtered.filter(s => 
+                    s.name.toLowerCase().includes(query) || 
+                    (s.description && s.description.toLowerCase().includes(query)) ||
+                    (s.path && s.path.toLowerCase().includes(query))
+                );
+            }
+
+            renderSkillsList(filtered);
+        }
+
+        function filterSkillsCatalog(query) {
+            applySkillFilters();
+        }
+
+        function renderSkillsList(skills) {
+            const container = document.getElementById("skills-grid-container");
+            if (!container) return;
+            if (skills.length === 0) {
+                container.innerHTML = `<div style="color:var(--text-secondary); padding:1rem;">Keine Skills für den aktuellen Filter gefunden.</div>`;
+                return;
+            }
+            let html = '';
+            skills.forEach(s => {
+                const icon = s.name.includes("wiki") ? '📖' : s.name.includes("ghidra") ? '🔬' : s.name.includes("graph") ? '🕸️' : s.name.includes("history") ? '📜' : s.name.includes("timeline") ? '🏢' : '🛠️';
+                const isEnabled = s.enabled !== false;
+                const statusBadge = isEnabled
+                    ? `<span class="badge-status" style="font-size:0.65rem; padding:1px 6px; background:rgba(16,185,129,0.15); color:#10b981;">Aktiv</span>`
+                    : `<span class="badge-status" style="font-size:0.65rem; padding:1px 6px; background:rgba(239,68,68,0.15); color:#ef4444;">Deaktiviert</span>`;
+
+                html += `
+                    <div class="card" style="margin-bottom:0; display:flex; flex-direction:column; justify-content:space-between; opacity:${isEnabled ? '1' : '0.65'}; transition:opacity 0.2s ease;">
+                        <div>
+                            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.35rem;">
+                                <div style="font-weight:700; font-size:0.85rem; color:var(--text-primary); display:flex; align-items:center; gap:0.4rem; overflow:hidden;">
+                                    <span>${icon}</span>
+                                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</span>
+                                </div>
+                                <div style="display:flex; align-items:center; gap:0.4rem;">
+                                    ${statusBadge}
+                                    <label class="switch" style="transform:scale(0.8); margin:0;">
+                                        <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleSkillActive('${escapeHtml(s.name)}', this.checked)">
+                                        <span class="slider"></span>
+                                    </label>
+                                </div>
+                            </div>
+                            <div style="font-size:0.75rem; color:var(--text-secondary); line-height:1.4; margin-bottom:0.5rem; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;" title="${escapeHtml(s.description || '')}">
+                                ${escapeHtml(s.description || 'Autonomes Skill-Modul')}
+                            </div>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid rgba(255,255,255,0.05); padding-top:0.4rem; font-size:0.68rem; color:#64748b;">
+                            <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;" title="${escapeHtml(s.path)}">${escapeHtml(s.path || 'skills/' + s.name)}</span>
+                            <span style="color:var(--accent); cursor:pointer; font-weight:600;" onclick="viewSkillDocDetails('${escapeHtml(s.name)}')">📄 Details</span>
+                        </div>
+                    </div>
+                `;
+            });
+            container.innerHTML = html;
+        }
+
+        function captureAncestorsScroll(el) {
+            const chain = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+                if (cur.scrollTop > 0) chain.push([cur, cur.scrollTop]);
+                cur = cur.parentElement;
+            }
+            return chain;
+        }
+
+        function restoreAncestorsScroll(chain) {
+            if (!chain || !chain.length) return;
+            const apply = () => { for (const [n, t] of chain) n.scrollTop = t; };
+            apply();
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+        }
+
+        async function toggleSkillActive(skillName, enabled) {
+            const grid = document.getElementById("skills-grid-container");
+            const scrollChain = captureAncestorsScroll(grid);
+            try {
+                const res = await fetch(`${API_BASE}/api/skills/toggle`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: skillName, enabled: enabled })
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    showButterbarNotice(`Skill '${skillName}' ${enabled ? 'aktiviert' : 'deaktiviert'}`);
+                    const idx = allSkillsData.findIndex(s => s.name === skillName);
+                    if (idx !== -1) {
+                        allSkillsData[idx].enabled = enabled;
+                    }
+                    const badge = document.getElementById("skills-count-badge");
+                    const activeCount = allSkillsData.filter(s => s.enabled).length;
+                    if (badge) badge.innerText = `${allSkillsData.length} Skills (${activeCount} Aktiv)`;
+                    applySkillFilters();
+                    restoreAncestorsScroll(scrollChain);
+                } else {
+                    showButterbarNotice(`Fehler: ${data.error || 'Umschalten fehlgeschlagen'}`);
+                    await loadSkillsCatalog();
+                    restoreAncestorsScroll(scrollChain);
+                }
+            } catch (err) {
+                showButterbarNotice(`Netzwerkfehler: ${err.message}`);
+                await loadSkillsCatalog();
+                restoreAncestorsScroll(scrollChain);
+            }
+        }
+
+        async function viewSkillDocDetails(skillName) {
+            if (window.HermesCapabilities) {
+                return window.HermesCapabilities.openSkillDetails(skillName, false);
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/skills/details?name=${encodeURIComponent(skillName)}`);
+                const data = await res.json();
+                if (data.ok) {
+                    const modal = document.getElementById("modal-skill-details");
+                    if (modal) {
+                        document.getElementById("modal-skill-details-title").innerText = `Skill: ${data.name}`;
+                        document.getElementById("modal-skill-details-path").innerText = data.path;
+                        document.getElementById("modal-skill-details-content").innerText = data.content;
+                        modal.classList.add("open");
+                    } else {
+                        alert(`--- ${data.name} ---\n\nPfad: ${data.path}\n\n${data.content.slice(0, 1000)}...`);
+                    }
+                } else {
+                    showButterbarNotice("Skill-Details konnten nicht geladen werden.");
+                }
+            } catch (err) {
+                showButterbarNotice(`Fehler beim Laden der Details: ${err.message}`);
+            }
+        }
+
+        function closeSkillDetailsModal() {
+            const modal = document.getElementById("modal-skill-details");
+            if (modal) modal.classList.remove("open");
+        }
+
+        function toggleSkillImportPanel() {
+            const panel = document.getElementById("skill-import-panel");
+            if (!panel) return;
+            const isHidden = panel.style.display === 'none';
+            panel.style.display = isHidden ? 'block' : 'none';
+            if (isHidden) {
+                const el = document.getElementById("import-skill-name");
+                if (el) el.focus();
+            }
+        }
+
+        async function executeSkillImport() {
+            const nameInput = document.getElementById("import-skill-name");
+            const pathInput = document.getElementById("import-skill-path");
+            const contentInput = document.getElementById("import-skill-content");
+
+            const name = nameInput ? nameInput.value.trim() : "";
+            const source_path = pathInput ? pathInput.value.trim() : "";
+            const content = contentInput ? contentInput.value.trim() : "";
+
+            if (!name) {
+                showButterbarNotice("Bitte gib einen Skill-Namen ein!");
+                return;
+            }
+            if (!source_path && !content) {
+                showButterbarNotice("Bitte gib einen Quellpfad an oder füge SKILL.md Markdown ein!");
+                return;
+            }
+
+            showButterbarNotice(`Importiere Skill '${name}'...`);
+            try {
+                const res = await fetch(`${API_BASE}/api/skills/import`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: name,
+                        source_path: source_path || null,
+                        content: content || null
+                    })
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    showButterbarNotice(`✔ ${data.message}`);
+                    toggleSkillImportPanel();
+                    if (nameInput) nameInput.value = '';
+                    if (pathInput) pathInput.value = '';
+                    if (contentInput) contentInput.value = '';
+                    loadSkillsCatalog();
+                } else {
+                    showButterbarNotice(`Fehler: ${data.error || 'Import fehlgeschlagen'}`);
+                }
+            } catch (e) {
+                showButterbarNotice(`Import-Fehler: ${e.message}`);
+            }
+        }
+
+        let currentPluginsData = { installed: [], marketplace: [] };
+        let activePluginsSubTab = 'installed';
+
+        async function renderPluginsComponent(container, defaultTab) {
+            if (!container) return;
+            if (window.HermesCapabilities) {
+                return window.HermesCapabilities.renderPluginsTab(container, defaultTab);
+            }
+            if (defaultTab) activePluginsSubTab = defaultTab;
+
+            container.innerHTML = `
+                <div class="page-header">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:gap:0.5rem;">
+                        <div>
+                            <h1 class="page-title">📦 Desktop-Plugins &amp; Marktplatz</h1>
+                            <p class="page-desc">Erweitere Rainbow Hermes mit Plugins, Entwickler-Modulen und Community-Erweiterungen.</p>
+                        </div>
+                        <div style="display:flex; gap:0.5rem;">
+                            <button class="profile-pill-btn ${activePluginsSubTab === 'installed' ? 'active' : ''}" id="btn-plugins-installed" onclick="switchPluginsSubTab('installed')">📦 Installiert (<span id="installed-count-pill">...</span>)</button>
+                            <button class="profile-pill-btn ${activePluginsSubTab === 'marketplace' ? 'active' : ''}" id="btn-plugins-marketplace" onclick="switchPluginsSubTab('marketplace')">🌐 Marktplatz &amp; Store</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="plugins-view-body">
+                    <div style="color:var(--text-secondary); padding:1rem;">Lade Plugins...</div>
+                </div>
+            `;
+
+            await loadPluginsData();
+            renderPluginsSubTabContent();
+        }
+
+        async function loadPluginsData() {
+            try {
+                const res = await fetch(`${API_BASE}/api/plugins/list`);
+                const data = await res.json();
+                currentPluginsData = data;
+                const countPill = document.getElementById("installed-count-pill");
+                if (countPill) countPill.innerText = (data.installed || []).length;
+            } catch (e) {
+                currentPluginsData = { installed: [], marketplace: [] };
+            }
+        }
+
+        function switchPluginsSubTab(tab) {
+            activePluginsSubTab = tab;
+            const btnInst = document.getElementById("btn-plugins-installed");
+            const btnMkt = document.getElementById("btn-plugins-marketplace");
+            if (btnInst) btnInst.classList.toggle("active", tab === 'installed');
+            if (btnMkt) btnMkt.classList.toggle("active", tab === 'marketplace');
+            renderPluginsSubTabContent();
+        }
+
+        function renderPluginsSubTabContent() {
+            const body = document.getElementById("plugins-view-body");
+            if (!body) return;
+
+            if (activePluginsSubTab === 'installed') {
+                let html = `
+                    <div class="card" style="border-left: 3px solid var(--accent); background:rgba(30, 41, 59, 0.25); margin-bottom:1.25rem;">
+                        <div style="font-weight:700; font-size:0.85rem; color:var(--text-primary); margin-bottom:0.4rem; display:flex; align-items:center; gap:0.4rem;">
+                            <span>🛠️</span> <span>Lokales Entwickler-Plugin laden</span>
+                        </div>
+                        <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.75rem;">
+                            Lade ein lokales Plugin direkt aus dem Entwickler-Verzeichnis mit automatischer Live-Aktualisierung.
+                        </div>
+                        <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+                            <input type="text" id="dev-plugin-path" class="input-text" placeholder="Pfad zur plugin.json (z. B. .\plugins\mein-plugin\plugin.json)" style="flex:1; min-width:280px;">
+                            <button class="btn-send" style="padding:0.4rem 1rem;" onclick="loadDeveloperPlugin()">Laden</button>
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom:0.75rem; display:flex; justify-content:space-between; align-items:center;">
+                        <div style="font-size:0.8rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.04em;">Aktive &amp; Installierte Plugins</div>
+                        <input type="text" class="input-text" placeholder="Plugins filtern..." oninput="filterInstalledPlugins(this.value)" style="width:220px; font-size:0.78rem;">
+                    </div>
+                    <div id="installed-plugins-list">
+                `;
+
+                const installed = currentPluginsData.installed || [];
+                if (installed.length === 0) {
+                    html += `<div style="color:var(--text-secondary); padding:1rem;">Keine Plugins installiert. Besuche den Marktplatz!</div>`;
+                } else {
+                    installed.forEach(p => {
+                        const isChecked = p.enabled ? 'checked' : '';
+                        const badge = p.is_builtin ? '<span class="badge-status" style="font-size:0.65rem; padding:1px 6px;">Eingebaut</span>' : '<span class="badge-status" style="font-size:0.65rem; padding:1px 6px;">Community</span>';
+                        const statusBadge = ({
+                            'rust-native': '<span class="badge-status" title="Nativ in Rust im Desktop-Core implementiert." style="font-size:0.62rem; padding:1px 6px; background:rgba(16,185,129,0.16); color:#34d399;">🦀 Rust-Nativ</span>',
+                            'frontend-native': '<span class="badge-status" title="Direkt im Desktop-UI integriert." style="font-size:0.62rem; padding:1px 6px; background:rgba(6,182,212,0.16); color:#22d3ee;">🎨 Frontend-Nativ</span>',
+                            'python-bridge': '<span class="badge-status" title="Ausführbar über die Python-Plugin-Bridge." style="font-size:0.62rem; padding:1px 6px; background:rgba(99,102,241,0.16); color:#a5b4fc;">🐍 Python-Bridge</span>',
+                            'mcp-bridge': '<span class="badge-status" title="Über MCP-Server angebunden." style="font-size:0.62rem; padding:1px 6px; background:rgba(16,185,129,0.15); color:#6ee7b7;">🔌 MCP-Bridge</span>',
+                            'requires-config': '<span class="badge-status" title="Externe Abhängigkeit/Konfiguration erforderlich." style="font-size:0.62rem; padding:1px 6px; background:rgba(245,158,11,0.15); color:#fbbf24;">⚙️ Einrichtung nötig</span>',
+                            'requires-python': '<span class="badge-status" title="Benötigt eine lokale Python-Runtime für die Plugin-Bridge." style="font-size:0.62rem; padding:1px 6px; background:rgba(245,158,11,0.15); color:#fbbf24;">🐍 Python benötigt</span>',
+                            'config-only': '<span class="badge-status" title="Steuert Integrations-Konfiguration." style="font-size:0.62rem; padding:1px 6px; background:rgba(245,158,11,0.15); color:#f59e0b;">⚙ Konfiguration</span>',
+                            'legacy-python': '<span class="badge-status" title="Legacy Python-Plugin über Python-Bridge." style="font-size:0.62rem; padding:1px 6px; background:rgba(99,102,241,0.15); color:#a5b4fc;">🐍 Python-Plugin</span>',
+                            'catalog': '<span class="badge-status" title="Katalog-Eintrag." style="font-size:0.62rem; padding:1px 6px; background:rgba(56,189,248,0.15); color:#38bdf8;">📋 Katalog</span>',
+                            'dev': '<span class="badge-status" title="Lokales Entwickler-Plugin aus Manifest (plugin.json) registriert." style="font-size:0.62rem; padding:1px 6px; background:rgba(168,85,247,0.15); color:#a855f7;">🔧 Dev-Plugin</span>'
+                        })[p.status] || '';
+                        html += `
+                            <div class="card" style="margin-bottom:0.75rem;">
+                                <div class="card-row">
+                                    <div class="card-info">
+                                        <div style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.25rem;">
+                                            <div class="card-label">${escapeHtml(p.name)} <span style="font-size:0.75rem; color:var(--text-secondary); font-weight:normal;">v${escapeHtml(p.version)}</span></div>
+                                            ${badge}${statusBadge ? ' ' + statusBadge : ''}
+                                        </div>
+                                        <div class="card-hint">${escapeHtml(p.description)}</div>
+                                        <div style="font-size:0.7rem; color:#64748b; margin-top:0.35rem;">Kategorie: ${escapeHtml(p.category)} • Autor: ${escapeHtml(p.author)}</div>
+                                    </div>
+                                    <div style="display:flex; align-items:center; gap:0.6rem;">
+                                        <button type="button" class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-plugin-id="${escapeHtml(p.id)}" onclick="window.HermesCapabilities && window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
+                                        <label class="switch"><input type="checkbox" ${isChecked} onchange="togglePlugin('${p.id}', this.checked)"><span class="slider"></span></label>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                    });
+                }
+                html += `</div>`;
+                body.innerHTML = html;
+            } else {
+                let html = `
+                    <div style="margin-bottom:1rem; display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+                        <input type="text" class="input-text" placeholder="Marktplatz durchsuchen (z. B. SQLite, GitHub, Mermaid)..." oninput="filterMarketplacePlugins(this.value)" style="flex:1; min-width:240px;">
+                        <select class="input-select" onchange="filterMarketplaceCategory(this.value)" style="width:160px;">
+                            <option value="all">Alle Kategorien</option>
+                            <option value="Database">Database</option>
+                            <option value="Code Quality">Code Quality</option>
+                            <option value="Terminal">Terminal</option>
+                            <option value="Visualization">Visualization</option>
+                            <option value="Security">Security</option>
+                        </select>
+                    </div>
+                    <div id="marketplace-plugins-grid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:0.75rem;">
+                `;
+
+                const marketplace = currentPluginsData.marketplace || [];
+                const mktBadgeMap = {
+                    'rust-native': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(16,185,129,0.16); color:#34d399;">🦀 Rust-Nativ</span>',
+                    'frontend-native': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(6,182,212,0.16); color:#22d3ee;">🎨 Frontend-Nativ</span>',
+                    'mcp-bridge': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(16,185,129,0.15); color:#6ee7b7;">🔌 MCP-Bridge</span>',
+                    'python-bridge': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(99,102,241,0.16); color:#a5b4fc;">🐍 Python-Bridge</span>',
+                    'requires-config': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(245,158,11,0.15); color:#fbbf24;">⚙️ Einrichtung nötig</span>',
+                    'requires-python': '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(245,158,11,0.15); color:#fbbf24;">🐍 Python benötigt</span>',
+                };
+                marketplace.forEach(p => {
+                    const isInstalled = p.is_installed || (currentPluginsData.installed && currentPluginsData.installed.some(i => i.id === p.id));
+                    const actionBtn = isInstalled 
+                        ? `<span class="badge-status" style="background:rgba(34, 197, 94, 0.15); color:#22c55e; border:1px solid rgba(34, 197, 94, 0.3);">✔ Installiert</span>`
+                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="installPlugin('${p.id}')">Installieren</button>`;
+                    const mktPill = mktBadgeMap[p.status] || '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(56,189,248,0.15); color:#38bdf8;">📋 Katalog</span>';
+
+                    html += `
+                        <div class="card" style="margin-bottom:0; display:flex; flex-direction:column; justify-content:space-between;">
+                            <div>
+                                <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:0.4rem;">
+                                    <div style="font-weight:700; font-size:0.88rem; color:var(--text-primary);">${escapeHtml(p.name)}</div>
+                                    <span style="font-size:0.7rem; color:var(--text-secondary); background:rgba(255,255,255,0.05); padding:1px 6px; border-radius:4px;">${escapeHtml(p.category)}</span>
+                                </div>
+                                <div style="font-size:0.78rem; color:var(--text-secondary); line-height:1.4; margin-bottom:0.75rem;">
+                                    ${escapeHtml(p.description)}
+                                </div>
+                            </div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid rgba(255,255,255,0.05); padding-top:0.5rem; font-size:0.7rem; color:#64748b;">
+                                <div>${mktPill}</div>
+                                ${actionBtn}
+                            </div>
+                        </div>
+                    `;
+                });
+                html += `</div>`;
+                body.innerHTML = html;
+            }
+        }
+
+        async function installPlugin(id) {
+            showButterbarNotice(`Installiere Plugin ${id}...`);
+            try {
+                const res = await fetch(`${API_BASE}/api/plugins/install`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: id })
+                });
+                const data = await res.json();
+                showButterbarNotice(`✔ ${data.message || 'Plugin erfolgreich installiert!'}`);
+                await loadPluginsData();
+                renderPluginsSubTabContent();
+            } catch (e) {
+                showButterbarNotice(`Fehler bei Plugin-Installation: ${e.message}`);
+            }
+        }
+
+        async function togglePlugin(id, enabled) {
+            try {
+                const res = await fetch(`${API_BASE}/api/plugins/toggle`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: id, enabled: enabled })
+                });
+                const data = await res.json();
+                showButterbarNotice(`✔ ${data.message || 'Plugin-Status aktualisiert'}`);
+            } catch (e) {
+                showButterbarNotice(`Fehler bei Plugin-Statusänderung`);
+            }
+        }
+
+        async function loadDeveloperPlugin() {
+            const pathInput = document.getElementById("dev-plugin-path");
+            if (!pathInput || !pathInput.value.trim()) {
+                showButterbarNotice("Bitte gib den Pfad zur plugin.json an");
+                return;
+            }
+            const val = pathInput.value.trim();
+            try {
+                const res = await fetch(`${API_BASE}/api/plugins/dev-load`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: val })
+                });
+                const data = await res.json();
+                if (data.ok) showButterbarNotice(`✔ ${data.message || 'Entwickler-Plugin registriert.'}`);
+                else showButterbarNotice(`Fehler: ${data.error || 'plugin.json konnte nicht geladen werden.'}`);
+            } catch (e) {
+                showButterbarNotice(`Fehler beim Laden des Entwickler-Plugins: ${e.message}`);
+            }
+        }
+
+        function filterInstalledPlugins(q) {
+            const query = q.toLowerCase();
+            const cards = document.querySelectorAll("#installed-plugins-list .card");
+            cards.forEach(c => {
+                c.style.display = c.innerText.toLowerCase().includes(query) ? "" : "none";
+            });
+        }
+
+        function filterMarketplacePlugins(q) {
+            const query = q.toLowerCase();
+            const cards = document.querySelectorAll("#marketplace-plugins-grid .card");
+            cards.forEach(c => {
+                c.style.display = c.innerText.toLowerCase().includes(query) ? "" : "none";
+            });
+        }
+
+        function filterMarketplaceCategory(cat) {
+            const cards = document.querySelectorAll("#marketplace-plugins-grid .card");
+            cards.forEach(c => {
+                if (cat === 'all') {
+                    c.style.display = "";
+                } else {
+                    c.style.display = c.innerText.includes(cat) ? "" : "none";
+                }
+            });
+        }
+
+        /* ==========================================================================
+           7. SCREENSHOT 1 PARITÄT: HAUPTMODELL EINSTELLUNGEN
+           ========================================================================== */
+        function renderMainModelPage(body) {
+            const cfg = window.__configCache || {};
+            const savedProvider = cfg['model.provider'] || 'lmstudio';
+            const savedModel = cfg['model'] || cfg['model.default'] || currentSelectedModel;
+            const savedPreset = cfg['model.preset'] || 'Standard Assistant';
+            const savedEffort = String(cfg['agent.reasoning_effort'] || 'medium').toLowerCase();
+            const savedAutoCtx = cfg['model.auto_context_window'] !== 'false';
+
+            const favSet = new Set(getFavoriteModelIds());
+            const blockedSet = new Set(getBlockedModelIds());
+            let modelOptionsHtml = '';
+            const hasSavedInList = AVAILABLE_MODELS.some(m => m.id === savedModel);
+            if (savedModel && !hasSavedInList) {
+                modelOptionsHtml += `<option value="${escapeHtml(savedModel)}" selected>${escapeHtml(savedModel)}</option>`;
+            }
+            const sortedModels = [...AVAILABLE_MODELS]
+                .filter(m => !blockedSet.has(m.id) || m.id === savedModel)
+                .sort((a, b) => (favSet.has(a.id) ? 0 : 1) - (favSet.has(b.id) ? 0 : 1));
+            sortedModels.forEach(m => {
+                const isSelected = m.id === savedModel;
+                const prefix = favSet.has(m.id) ? '⭐ ' : '';
+                modelOptionsHtml += `<option value="${escapeHtml(m.id)}" ${isSelected ? 'selected' : ''}>${prefix}${escapeHtml(m.name || m.id)}</option>`;
+            });
+
+            const profiles = (Array.isArray(window.__profiles) && window.__profiles.length > 0)
+                ? window.__profiles
+                : [{ name: 'default', is_default: true, active: true }];
+            const profilePillsHtml = profiles.map(p => {
+                const label = p.is_default ? 'Standard' : p.name;
+                return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" onclick="switchProfile(decodeURIComponent('${encodeURIComponent(p.name)}'))">${escapeHtml(label)}</button>`;
+            }).join('')
+                + `<button type="button" class="profile-pill-btn" onclick="createProfilePrompt()" title="Neues Profil anlegen">➕ Neu</button>`
+                + `<button type="button" class="profile-pill-btn" onclick="openProfilePersonaSettings()" title="Profile, SOUL.md &amp; AGENTS.md in Einstellungen verwalten">🧠 Persona…</button>`;
+
+            const providers = [
+                ['lmstudio', 'LM Studio (Lokal :1234)'],
+                ['ollama', 'Ollama (Lokal :11434)'],
+                ['openrouter', 'OpenRouter (Multi-Provider Aggregator)'],
+                ['deepseek', 'DeepSeek AI (api.deepseek.com)'],
+                ['anthropic', 'Anthropic (Claude 4 / 3.7)'],
+                ['openai', 'OpenAI (GPT-4.1 / GPT-4o / o3-mini)'],
+                ['gemini', 'Google Gemini (Gemini 2.5 / 2.0)'],
+                ['groq', 'Groq (Ultra-Fast LPU Inferenz)'],
+                ['mistral', 'Mistral AI (Large / Codestral)'],
+                ['together', 'Together AI'],
+                ['xai', 'xAI (Grok)'],
+                ['vllm', 'vLLM / llama.cpp (:8000/:8080)'],
+                ['custom', 'Benutzerdefiniert (Eigener Endpoint)']
+            ];
+            if (Array.isArray(window.__savedCustomEndpoints)) {
+                window.__savedCustomEndpoints.forEach(ep => {
+                    const eid = String(ep?.id || '').trim();
+                    if (!eid || providers.some(([v]) => v === eid)) return;
+                    const label = ep.base_url
+                        ? `${ep.name || eid} (${ep.base_url})`
+                        : (ep.name || eid);
+                    providers.push([eid, label]);
+                });
+            }
+            if (savedProvider && !providers.some(([v]) => v === savedProvider)) {
+                providers.push([savedProvider, savedProvider]);
+            }
+            const providerOptsHtml = providers.map(([val, lbl]) =>
+                `<option value="${escapeHtml(val)}" ${savedProvider === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
+            ).join('');
+
+            const efforts = [['none', 'Aus'], ['low', 'Niedrig'], ['medium', 'Mittel'], ['high', 'Hoch']];
+            const effortOptsHtml = efforts.map(([val, lbl]) =>
+                `<option value="${val}" ${savedEffort === val ? 'selected' : ''}>${lbl}</option>`
+            ).join('');
+
+            body.innerHTML = `
+                <div class="page-header" style="margin-bottom:1.5rem; display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
+                    <div>
+                        <div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.5rem;">
+                            Einstellungen &gt; Modell &gt; <strong style="color:var(--text-primary);">Hauptmodell</strong>
+                        </div>
+                        <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.35rem;">Gilt für Profil:</div>
+                        <div class="profile-pills-row">${profilePillsHtml}</div>
+                        <p style="font-size:0.75rem; color:var(--text-secondary); line-height:1.5; margin-top:0.35rem;">
+                            Gilt für neue Sessions. Verwenden Sie die Modellauswahl im Composer, um im aktiven Chat schnell zu wechseln.
+                        </p>
+                    </div>
+                    <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" onclick="saveAllSettingsInCurrentView()">
+                        <span>💾</span> Einstellungen speichern
+                    </button>
+                </div>
+
+                <div class="card">
+                    <div class="card-row">
+                        <div class="card-info">
+                            <div class="card-label">Anbieter</div>
+                            <div class="card-hint">Inferenz-Backend für das primäre Sprachmodell.</div>
+                        </div>
+                        <select class="input-select" id="setting-input-model-provider" data-config-key="model.provider" onchange="saveConfigField('model.provider', this.value)" style="min-width:240px;">
+                            ${providerOptsHtml}
+                        </select>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-row">
+                        <div class="card-info">
+                            <div class="card-label">Modell</div>
+                            <div class="card-hint">Das Hauptmodell, das standardmäßig für Agenten-Entwicklungsaufgaben ausgeführt wird.</div>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                            <select class="input-select" id="setting-input-model" data-config-key="model" onchange="changeMainModel(this.value)" style="min-width:300px; font-family:monospace; font-size:0.78rem;">
+                                ${modelOptionsHtml}
+                            </select>
+                            <button type="button" class="btn-outline" id="btn-refresh-models-settings" onclick="refreshAllModels({ notify: true })" style="white-space:nowrap;">↻ Aktualisieren</button>
+                        </div>
+                    </div>
+                    <div style="margin-top:0.55rem; padding-top:0.55rem; border-top:1px solid var(--border);">
+                        <div style="font-size:0.72rem; color:var(--text-secondary); margin-bottom:0.2rem;">Schnellauswahl, ⭐ Favoriten &amp; 🔒 Modell-Freigaben:</div>
+                        ${buildModelSuggestionChipsHtml('model')}
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-row">
+                        <div class="card-info">
+                            <div class="card-label">Voreinstellungen</div>
+                            <div class="card-hint">System-Prompt Preset oder Verhaltensrichtlinien.</div>
+                        </div>
+                        <input type="text" class="input-text" id="setting-input-model-preset" data-config-key="model.preset" value="${escapeHtml(savedPreset)}" onchange="saveConfigField('model.preset', this.value)" style="min-width:240px;">
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-row">
+                        <div class="card-info">
+                            <div class="card-label">Denken</div>
+                            <div class="card-hint">Denkaufwand und CoT-Reflexion für unterstützte Modelle.</div>
+                        </div>
+                        <select class="input-select" id="setting-input-agent-reasoning-effort" data-config-key="agent.reasoning_effort" onchange="saveConfigField('agent.reasoning_effort', this.value)" style="min-width:180px;">
+                            ${effortOptsHtml}
+                        </select>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-row has-switch">
+                        <div class="card-info">
+                            <div class="card-label">Kontextfenster</div>
+                            <div class="card-hint">Aktivieren, um das erkannte Kontextfenster des gewählten Modells zu verwenden.</div>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} onchange="saveConfigField('model.auto_context_window', this.checked)">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+            `;
+        }
+
+        function changeMainModel(modelId) {
+            currentSelectedModel = modelId;
+            delete window.__composerModelBaseLabel;
+            window.__configCache = window.__configCache || {};
+            window.__configCache['model'] = modelId;
+            window.__configCache['model.default'] = modelId;
+            saveConfigField('model.default', modelId);
+            saveConfigField('model', modelId);
+            const activeModelEl = document.getElementById("active-model-name");
+            if (activeModelEl) activeModelEl.innerText = modelId;
+            const compModelEl = document.getElementById("composer-model-pill-name");
+            if (compModelEl) compModelEl.innerText = modelId.length > 25 ? modelId.slice(0, 25) + '...' : modelId;
+            showButterbarNotice(`✔ Hauptmodell gesetzt: ${modelId}`);
+        }
+
+        /* ==========================================================================
+           8. SCREENSHOT 2 PARITÄT: SESSIONS DYNAMISCH AUS SQLITE LADEN
+           ========================================================================== */
+        let allDbSessions = [];
+        let activeSessionId = 'default';
+        let sessionFilterText = '';
+
+        async function loadSessions() {
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions`);
+                const data = await res.json();
+                const incoming = data.sessions || [];
+                const genericTitleRe = /^Chat(?:\s+\d+(?:-\d+)?)?$|^Neuer?(?:\s+Chat)?$|^default/i;
+                chatTabs.forEach(tab => {
+                    const m = incoming.find(s => s && s.id === tab.sessionId);
+                    if (m && (!m.title || !m.title.trim()) && tab.title && !genericTitleRe.test(tab.title.trim()) && !tab.ephemeral) {
+                        m.title = tab.title.trim();
+                    }
+                });
+                allDbSessions = incoming;
+                let tabChanged = false;
+                chatTabs.forEach(tab => {
+                    const m = allDbSessions.find(s => s && s.id === tab.sessionId);
+                    if (m && m.title && m.title.trim() && tab.title !== m.title.trim()) {
+                        tab.title = m.title.trim();
+                        tabChanged = true;
+                    }
+                });
+                renderSessionTree();
+                if (tabChanged) {
+                    renderChatTabs();
+                    persistOpenTabs();
+                }
+                if (window.HermesQueue && typeof window.HermesQueue.rerender === 'function') {
+                    window.HermesQueue.rerender();
+                }
+            } catch (e) {
+                console.warn("Konnte Sessions nicht von Gateway abrufen:", e);
+            }
+        }
+
+        async function togglePinSession(id, pinned) {
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/pin`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id, pinned })
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    showButterbarNotice(`Session ${pinned ? 'angepinnt' : 'gelöst'}.`);
+                    await loadSessions();
+                } else {
+                    showButterbarNotice(`Fehler: ${data.error || 'Pin fehlgeschlagen'}`);
+                }
+            } catch (e) {
+                console.error("Fehler beim Anpinnen:", e);
+            }
+        }
+
+        function handleSessionSearch(val) {
+            sessionFilterText = (val || "").trim().toLowerCase();
+            renderSessionTree();
+        }
+
+        function toggleSessionsSidebar(forceState) {
+            const pane = document.getElementById("pane-sessions");
+            const backdrop = document.getElementById("sidebar-drawer-backdrop");
+            if (!pane) return;
+            const shouldOpen = forceState !== undefined ? forceState : !pane.classList.contains("drawer-open");
+            if (shouldOpen) {
+                pane.classList.add("drawer-open");
+                if (backdrop) backdrop.classList.add("open");
+            } else {
+                pane.classList.remove("drawer-open");
+                if (backdrop) backdrop.classList.remove("open");
+            }
+        }
+
+        function switchSidebarTab(tab) {
+            document.querySelectorAll(".sidebar-toggle-btn").forEach(b => b.classList.remove("active"));
+            const btn = document.getElementById("btn-toggle-" + tab);
+            if (btn) btn.classList.add("active");
+            if (tab === 'bots') {
+                renderBotsSidebar();
+            } else {
+                renderSessionTree();
+            }
+        }
+
+        function renderBotsSidebar() {
+            const container = document.getElementById("sessions-container");
+            if (!container) return;
+            container.innerHTML = `
+                <div class="session-group-header"><span>▼</span> BOT-INTEGRATIONEN</div>
+                <div class="session-item active" onclick="switchNav('messaging')">
+                    <div class="session-item-title">✈️ Telegram Relay Bot</div>
+                    <span class="session-count-badge">Bereit</span>
+                </div>
+                <div class="session-item" onclick="switchNav('messaging')">
+                    <div class="session-item-title">🎮 Discord Gateway Bot</div>
+                    <span class="session-count-badge">Bereit</span>
+                </div>
+                <div class="session-item" onclick="switchNav('messaging')">
+                    <div class="session-item-title">💼 Slack App Bot</div>
+                    <span class="session-count-badge">Bereit</span>
+                </div>
+            `;
+        }
+
+        function renderSessionTree(force) {
+            if (!force && document.querySelector('.session-rename-input')) return;
+            const container = document.getElementById("sessions-container");
+            if (!container) return;
+
+            let filtered = allDbSessions;
+            if (sessionFilterText) {
+                filtered = allDbSessions.filter(s =>
+                    (s.title || s.id).toLowerCase().includes(sessionFilterText) ||
+                    (s.model || "").toLowerCase().includes(sessionFilterText)
+                );
+            }
+
+            const pinnedList = [];
+            const todayList = [];
+            const yesterdayList = [];
+            const monthBuckets = new Map();
+            const telegramList = [];
+
+            const now = Date.now() / 1000;
+            const oneDay = 86400;
+
+            filtered.forEach(s => {
+                if (s.pinned) {
+                    pinnedList.push(s);
+                    return;
+                }
+                if (s.source === 'telegram' || s.source === 'discord' || s.source === 'slack' || s.source === 'bot') {
+                    telegramList.push(s);
+                    return;
+                }
+                const ts = s.last_activity || 0;
+                const age = now - ts;
+                if (age < oneDay) {
+                    todayList.push(s);
+                } else if (age < 2 * oneDay) {
+                    yesterdayList.push(s);
+                } else {
+                    const label = ts > 0
+                        ? new Date(ts * 1000).toLocaleString('de', { month: 'long', year: 'numeric' }).toUpperCase()
+                        : 'ÄLTER';
+                    if (!monthBuckets.has(label)) monthBuckets.set(label, []);
+                    monthBuckets.get(label).push(s);
+                }
+            });
+
+            function renderItem(s) {
+                const curTabSid = chatTabs[activeChatTabIndex]?.sessionId || activeSessionId;
+                const isActive = s.id === curTabSid;
+                const title = getSessionDisplayTitle(s.id, s.title);
+                const badge = s.message_count ? `<span class="session-count-badge">${s.message_count}</span>` : '';
+                const pinTitle = s.pinned ? 'Lösen' : 'Anpinnen';
+                const pinIcon = s.pinned ? '📌' : '📍';
+                const jsId = escAttrJs(s.id);
+                return `
+                    <div class="session-item ${isActive ? 'active' : ''}" data-sid="${escHtmlAttr(s.id)}" onclick="selectSession('${jsId}', this)" title="${escHtmlAttr(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
+                        <div style="display:flex; align-items:center; width:100%; justify-content:space-between; gap:4px;">
+                            <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" ondblclick="event.stopPropagation(); startInlineRenameSession('${jsId}')">${escapeHtml(title)}</div>
+                            <div class="session-item-actions" style="display:flex; align-items:center; gap:2px; flex-shrink:0;">
+                                ${badge}
+                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); startInlineRenameSession('${jsId}')" title="Umbenennen">✎</button>
+                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); togglePinSession('${jsId}', ${!s.pinned})" title="${pinTitle}">${pinIcon}</button>
+                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); openSessionContextMenuFromBtn(event, '${jsId}')" title="Weitere Aktionen">⋯</button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
+
+            let html = '';
+
+            // Group 1: ANGEPINNT (Matching Screenshot 2: Analyse der Auto-Compaction)
+            if (pinnedList.length > 0) {
+                html += `
+                    <div class="session-group-header">
+                        <span>▼</span> ANGEPINNT
+                    </div>
+                    <div>
+                        ${pinnedList.map(renderItem).join('')}
+                    </div>
+                `;
+            }
+
+            // Group 2: SESSIONS
+            html += `
+                <div class="session-group-header">
+                    <span>▼</span> SESSIONS
+                </div>
+            `;
+
+            if (todayList.length > 0) {
+                html += `<div class="session-subdate-header">HEUTE</div>` + todayList.map(renderItem).join('');
+            }
+            if (yesterdayList.length > 0) {
+                html += `<div class="session-subdate-header">GESTERN</div>` + yesterdayList.map(renderItem).join('');
+            }
+            for (const [monthLabel, items] of monthBuckets.entries()) {
+                html += `<div class="session-subdate-header">${escapeHtml(monthLabel)}</div>` + items.slice(0, 30).map(renderItem).join('');
+            }
+            if (todayList.length === 0 && yesterdayList.length === 0 && monthBuckets.size === 0 && pinnedList.length === 0) {
+                html += `<div style="padding:0.45rem 0.75rem; font-size:0.75rem; color:var(--text-secondary);">Noch keine lokalen Sessions vorhanden.</div>`;
+            }
+
+            // Group 3: BOT-SESSIONS (Telegram / Discord / Slack)
+            html += `
+                <div class="session-group-header">
+                    <span>▼</span> BOT-SESSIONS
+                </div>
+                <div>
+                    ${telegramList.length > 0 ? telegramList.map(renderItem).join('') : `
+                        <div class="session-item" onclick="switchNav('messaging')" style="opacity:0.72;" title="Messaging-Gateways konfigurieren">
+                            <div class="session-item-title" style="font-size:0.75rem; color:var(--text-secondary);">Keine Bot-Sessions — Einrichten →</div>
+                        </div>
+                    `}
+                </div>
+            `;
+
+            container.innerHTML = html;
+        }
+
+        function selectSession(id, el, opts) {
+            if (!id) return;
+            if (window.innerWidth <= 820) {
+                toggleSessionsSidebar(false);
+            }
+            const existingIdx = chatTabs.findIndex(t => t.sessionId === id);
+            if (!opts?.inNewTab && existingIdx >= 0) {
+                switchChatTab(existingIdx);
+                return;
+            }
+
+            let targetTab = chatTabs[activeChatTabIndex];
+            const mustOpenNew = !targetTab || opts?.inNewTab || isSessionTurnRunning(targetTab.sessionId);
+            if (mustOpenNew) {
+                targetTab = {
+                    id: 'tab-' + id + '-' + Date.now(),
+                    title: getSessionDisplayTitle(id),
+                    sessionId: id,
+                    messages: [],
+                    ephemeral: false,
+                    loadedFromDb: false
+                };
+                chatTabs.push(targetTab);
+                activeChatTabIndex = chatTabs.length - 1;
+            } else {
+                targetTab.id = 'tab-' + id;
+                targetTab.sessionId = id;
+                targetTab.title = getSessionDisplayTitle(id);
+                targetTab.customTitle = false;
+                targetTab.ephemeral = false;
+                targetTab.loadedFromDb = false;
+                targetTab.messages = [];
+            }
+
+            syncActiveSessionHighlight();
+            renderChatTabs();
+            renderActiveTabMessages({ forceBottom: true });
+            renderSplitView();
+            persistOpenTabs();
+            hydrateTabMessages(targetTab);
+            if (window.HermesSubagents) {
+                window.HermesSubagents.setActiveSession(targetTab ? targetTab.sessionId : null);
+            }
+        }
+
+        async function renameSession(sid, newTitle) {
+            const clean = String(newTitle || '').trim();
+            if (!clean) {
+                showButterbarNotice('Session-Titel darf nicht leer sein.');
+                renderSessionTree();
+                renderChatTabs();
+                return false;
+            }
+            await ensureSessionInDb(sid, clean);
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: clean })
+                });
+                const d = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showButterbarNotice(`Umbenennen fehlgeschlagen: ${d.error || ('HTTP ' + res.status)}`);
+                    return false;
+                }
+                applySessionTitleLocally(sid, clean);
+                showToast(`✎ Umbenannt: ${clean}`);
+                await loadSessions();
+                return true;
+            } catch (e) {
+                showButterbarNotice(`Umbenennen fehlgeschlagen: ${e.message}`);
+                return false;
+            }
+        }
+
+        function attachInlineRenameInput(containerEl, initialValue, onCommit, onCancel) {
+            if (!containerEl || containerEl.querySelector('input')) return;
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.className = containerEl.classList.contains('tab-title') ? 'chat-tab-rename-input' : 'session-rename-input';
+            inp.value = initialValue;
+            inp.setAttribute('aria-label', 'Session umbenennen');
+            let settled = false;
+            const finishCommit = async () => {
+                if (settled) return;
+                settled = true;
+                const val = inp.value.trim();
+                inp.remove();
+                if (!val || val === initialValue.trim()) {
+                    containerEl.textContent = initialValue;
+                    onCancel();
+                    return;
+                }
+                containerEl.textContent = val;
+                await onCommit(val);
+            };
+            const finishCancel = () => {
+                if (settled) return;
+                settled = true;
+                inp.remove();
+                containerEl.textContent = initialValue;
+                onCancel();
+            };
+            inp.addEventListener('click', ev => ev.stopPropagation());
+            inp.addEventListener('dblclick', ev => ev.stopPropagation());
+            inp.addEventListener('keydown', ev => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    finishCommit();
+                } else if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    finishCancel();
+                }
+            });
+            inp.addEventListener('blur', () => {
+                finishCommit();
+            });
+            containerEl.textContent = '';
+            containerEl.appendChild(inp);
+            inp.focus();
+            inp.select();
+        }
+
+        function startInlineRenameSession(sid) {
+            if (!sid) return;
+            const items = Array.from(document.querySelectorAll('.session-item[data-sid]'));
+            const item = items.find(el => el.dataset.sid === sid);
+            const titleEl = item ? item.querySelector('.session-item-title') : null;
+            const current = getSessionDisplayTitle(sid);
+            if (!titleEl) {
+                const tabIdx = chatTabs.findIndex(t => t.sessionId === sid);
+                if (tabIdx >= 0) startInlineRenameTab(tabIdx);
+                return;
+            }
+            attachInlineRenameInput(
+                titleEl,
+                current,
+                (val) => renameSession(sid, val),
+                () => renderSessionTree(true)
+            );
+        }
+
+        function startInlineRenameTab(tabIdx) {
+            const tab = chatTabs[tabIdx];
+            if (!tab) return;
+            const tabEl = document.querySelector(`.chat-tab[data-tab-idx="${tabIdx}"] .tab-title`);
+            const current = getSessionDisplayTitle(tab.sessionId, tab.title);
+            if (!tabEl) return;
+            tab._renaming = true;
+            attachInlineRenameInput(
+                tabEl,
+                current,
+                async (val) => {
+                    tab._renaming = false;
+                    await renameSession(tab.sessionId, val);
+                },
+                () => {
+                    tab._renaming = false;
+                    renderChatTabs(true);
+                }
+            );
+        }
+
+        let sessionCtxTarget = null;
+        function openSessionContextMenu(clientX, clientY, sid, tabIdx) {
+            if (!sid) return;
+            const dbEntry = allDbSessions.find(s => s && s.id === sid);
+            sessionCtxTarget = { sid, tabIdx: Number.isInteger(tabIdx) ? tabIdx : null, pinned: !!(dbEntry && dbEntry.pinned) };
+            const pinBtn = document.getElementById('sctx-pin');
+            if (pinBtn) pinBtn.textContent = sessionCtxTarget.pinned ? '📍 Aus angepinnt lösen' : '📌 Anpinnen';
+            const msgMenu = document.getElementById('msg-context-menu');
+            if (msgMenu) msgMenu.style.display = 'none';
+            const menu = document.getElementById('session-context-menu');
+            if (!menu) return;
+            menu.style.display = 'block';
+            menu.style.left = Math.min(clientX, window.innerWidth - 210) + 'px';
+            menu.style.top = Math.min(clientY, window.innerHeight - 210) + 'px';
+        }
+
+        function openSessionContextMenuFromBtn(e, sid) {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            const btn = e && e.currentTarget ? e.currentTarget : null;
+            const r = btn ? btn.getBoundingClientRect() : { right: 200, bottom: 200 };
+            openSessionContextMenu(r.right - 160, r.bottom + 4, sid, null);
+        }
+
+        function closeSessionContextMenu() {
+            const menu = document.getElementById('session-context-menu');
+            if (menu) menu.style.display = 'none';
+        }
+
+        function ctxRenameSession() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target) return;
+            if (target.tabIdx !== null) startInlineRenameTab(target.tabIdx);
+            else startInlineRenameSession(target.sid);
+        }
+
+        async function ctxTogglePinSession() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target) return;
+            await ensureSessionInDb(target.sid);
+            await togglePinSession(target.sid, !target.pinned);
+        }
+
+        function ctxOpenSessionInNewTab() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target) return;
+            selectSession(target.sid, null, { inNewTab: true });
+        }
+
+        async function ctxDuplicateSession() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target) return;
+            const existingTab = chatTabs.find(t => t.sessionId === target.sid);
+            if (existingTab && existingTab.ephemeral && existingTab.messages.length === 0) {
+                createNewChatTab();
+                return;
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(target.sid)}/fork`, { method: 'POST' });
+                const d = await res.json().catch(() => ({}));
+                if (d.ok && d.session_id) {
+                    await loadSessions();
+                    selectSession(d.session_id, null, { inNewTab: true });
+                    showToast('🧬 Session dupliziert');
+                } else {
+                    showButterbarNotice(`Duplizieren fehlgeschlagen: ${d.error || ('HTTP ' + res.status)}`);
+                }
+            } catch (e) {
+                showButterbarNotice(`Duplizieren fehlgeschlagen: ${e.message}`);
+            }
+        }
+
+        async function ctxDeleteSession() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target) return;
+            const title = getSessionDisplayTitle(target.sid);
+            if (!window.confirm(`Session "${title}" wirklich dauerhaft löschen?`)) return;
+            const targetTab = chatTabs.find(t => t.sessionId === target.sid);
+            if (targetTab && targetTab.ephemeral && !allDbSessions.some(s => s.id === target.sid)) {
+                removeSessionTabsAndSync(target.sid);
+                showToast('🗑 Tab verworfen');
+                return;
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(target.sid)}`, { method: 'DELETE' });
+                if (!res.ok && res.status !== 404) {
+                    const d = await res.json().catch(() => ({}));
+                    showButterbarNotice(`Löschen fehlgeschlagen: ${d.error || ('HTTP ' + res.status)}`);
+                    return;
+                }
+                allDbSessions = allDbSessions.filter(s => s && s.id !== target.sid);
+                removeSessionTabsAndSync(target.sid);
+                renderSessionTree();
+                showToast(`🗑 Gelöscht: ${title}`);
+                await loadSessions();
+            } catch (e) {
+                showButterbarNotice(`Löschen fehlgeschlagen: ${e.message}`);
+            }
+        }
+
+        function removeSessionTabsAndSync(sid) {
+            chatTabs = chatTabs.filter(t => t.sessionId !== sid);
+            if (chatTabs.length === 0) {
+                chatTabs = [makeFreshEphemeralTab('Chat 1')];
+            }
+            if (activeChatTabIndex >= chatTabs.length) {
+                activeChatTabIndex = chatTabs.length - 1;
+            }
+            syncActiveSessionHighlight();
+            renderChatTabs();
+            renderActiveTabMessages({ forceBottom: true });
+            renderSplitView();
+            persistOpenTabs();
+            const cur = chatTabs[activeChatTabIndex];
+            if (cur && !cur.loadedFromDb && cur.messages.length === 0) {
+                hydrateTabMessages(cur);
+            }
+        }
+
+        function restoreOrInitTabsForProfile(profileName) {
+            const pname = profileName || window.__activeProfileName || 'default';
+            let saved = null;
+            try {
+                const raw = localStorage.getItem(getTabsStorageKey(pname));
+                if (raw) saved = JSON.parse(raw);
+            } catch (_) { saved = null; }
+
+            const dbIds = new Set((allDbSessions || []).map(s => s.id));
+            let restoredTabs = [];
+            if (saved && Array.isArray(saved.tabs)) {
+                restoredTabs = saved.tabs
+                    .filter(t => t && t.sessionId && (dbIds.has(t.sessionId) || !t.ephemeral))
+                    .map(t => ({
+                        id: t.id || ('tab-' + t.sessionId),
+                        sessionId: t.sessionId,
+                        title: getSessionDisplayTitle(t.sessionId, t.title),
+                        customTitle: !!t.customTitle,
+                        ephemeral: !dbIds.has(t.sessionId) && !!t.ephemeral,
+                        loadedFromDb: false,
+                        messages: []
+                    }));
+            }
+
+            if (restoredTabs.length > 0) {
+                chatTabs = restoredTabs;
+                const savedIdx = Number.isInteger(saved?.activeIndex) ? saved.activeIndex : 0;
+                activeChatTabIndex = Math.max(0, Math.min(savedIdx, chatTabs.length - 1));
+            } else if (Array.isArray(allDbSessions) && allDbSessions.length > 0) {
+                const best = allDbSessions.find(s => (s.message_count || 0) > 0 && s.source !== 'cron') || allDbSessions[0];
+                chatTabs = [{
+                    id: 'tab-' + best.id,
+                    title: getSessionDisplayTitle(best.id, best.title),
+                    sessionId: best.id,
+                    ephemeral: false,
+                    loadedFromDb: false,
+                    messages: []
+                }];
+                activeChatTabIndex = 0;
+            } else {
+                chatTabs = [makeFreshEphemeralTab('Chat 1')];
+                activeChatTabIndex = 0;
+            }
+
+            syncActiveSessionHighlight();
+            renderChatTabs();
+            renderActiveTabMessages({ forceBottom: true });
+            renderSplitView();
+            persistOpenTabs(pname);
+            const curTab = chatTabs[activeChatTabIndex];
+            if (curTab && !curTab.ephemeral) {
+                hydrateTabMessages(curTab);
+            }
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'F2' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                const tag = (document.activeElement && document.activeElement.tagName) || '';
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return;
+                const curSid = chatTabs[activeChatTabIndex]?.sessionId || activeSessionId;
+                if (curSid) {
+                    e.preventDefault();
+                    startInlineRenameSession(curSid);
+                }
+            }
+        });
+
+        function createNewSession() {
+            createNewChatTab();
+        }
+
+        /* ==========================================================================
+           9. SCREENSHOT 3 PARITÄT: COMMAND CENTER & NUTZUNGSANALYSE
+           ========================================================================== */
+        let activeCcDays = 30;
+        async function renderCommandCenter(days) {
+            if (days !== undefined) activeCcDays = days;
+            const pane = document.getElementById("cc-content-pane");
+            if (!pane) return;
+
+            pane.innerHTML = `<div style="color:var(--text-secondary); padding:2rem; text-align:center;">Lade Nutzungsanalysen aus SQLite-Datenbank...</div>`;
+
+            try {
+                const res = await fetch(`${API_BASE}/api/analytics/usage?days=${activeCcDays}`);
+                const data = await res.json();
+
+                const sessCount = data.sessions || 49;
+                const apiCalls = data.api_calls > 1000 ? (data.api_calls / 1000).toFixed(1) + 'k' : data.api_calls;
+                const inTokensM = (data.input_tokens / 1000000).toFixed(1) + 'M';
+                const outTokensM = (data.output_tokens / 1000000).toFixed(1) + 'M';
+
+                const daily = data.daily || [];
+                let maxDaily = 1;
+                daily.forEach(d => {
+                    const tot = (d.input_tokens || 0) + (d.output_tokens || 0);
+                    if (tot > maxDaily) maxDaily = tot;
+                });
+
+                let barsSvg = '';
+                const svgW = 860;
+                const svgH = 160;
+                const barSlotW = daily.length > 0 ? svgW / Math.max(daily.length, 12) : 28;
+                const barWidth = Math.max(barSlotW * 0.7, 6);
+
+                daily.forEach((d, idx) => {
+                    const inH = Math.max(((d.input_tokens || 0) / maxDaily) * (svgH - 30), 4);
+                    const outH = Math.max(((d.output_tokens || 0) / maxDaily) * (svgH - 30), 2);
+                    const x = idx * barSlotW + (barSlotW - barWidth) / 2;
+                    const inY = svgH - 24 - inH;
+                    const outY = inY - outH;
+
+                    barsSvg += `
+                        <rect x="${x}" y="${inY}" width="${barWidth}" height="${inH}" fill="#3b82f6" rx="2" />
+                        <rect x="${x}" y="${outY}" width="${barWidth}" height="${outH}" fill="#06b6d4" rx="2" />
+                    `;
+                });
+
+                let topModelsHtml = '';
+                (data.top_models || []).forEach(m => {
+                    const tokM = m.tokens > 1000000 ? (m.tokens / 1000000).toFixed(1) + 'M' : (m.tokens / 1000).toFixed(0) + 'k';
+                    topModelsHtml += `
+                        <div class="cc-rank-row">
+                            <span class="cc-rank-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
+                            <span class="cc-rank-val">${tokM}</span>
+                        </div>
+                    `;
+                });
+
+                let topSkillsHtml = '';
+                (data.top_skills || []).forEach(s => {
+                    topSkillsHtml += `
+                        <div class="cc-rank-row">
+                            <span class="cc-rank-name">${escapeHtml(s.name)}</span>
+                            <span class="cc-rank-val">${s.actions} Aktionen</span>
+                        </div>
+                    `;
+                });
+
+                pane.innerHTML = `
+                    <div class="cc-header-row">
+                        <div class="cc-breadcrumb">Command Center &gt; <strong>Nutzung</strong></div>
+                        <div class="cc-time-pills">
+                            <button class="cc-time-btn ${activeCcDays === 7 ? 'active' : ''}" onclick="renderCommandCenter(7)">7 T</button>
+                            <button class="cc-time-btn ${activeCcDays === 14 ? 'active' : ''}" onclick="renderCommandCenter(14)">14 T</button>
+                            <button class="cc-time-btn ${activeCcDays === 30 ? 'active' : ''}" onclick="renderCommandCenter(30)">30 T</button>
+                        </div>
+                    </div>
+
+                    <div class="cc-stat-cards">
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">SESSIONS</span>
+                            <span class="cc-stat-value">${sessCount}</span>
+                        </div>
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">API-AUFRUFE</span>
+                            <span class="cc-stat-value">${apiCalls}</span>
+                        </div>
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">TOKEN (IN/AUS)</span>
+                            <span class="cc-stat-value">${inTokensM} / ${outTokensM}</span>
+                        </div>
+                    </div>
+
+                    <div class="cc-chart-card">
+                        <div class="cc-chart-header">
+                            <span class="cc-chart-title">TÄGLICHE TOKEN</span>
+                            <div class="cc-chart-legend">
+                                <div class="cc-legend-item">
+                                    <div class="cc-legend-dot" style="background:#3b82f6;"></div>
+                                    <span>Eingang</span>
+                                </div>
+                                <div class="cc-legend-item">
+                                    <div class="cc-legend-dot" style="background:#06b6d4;"></div>
+                                    <span>Ausgang</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div style="width:100%; overflow-x:auto;">
+                            <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%; height:160px; display:block;">
+                                <line x1="0" y1="${svgH - 24}" x2="${svgW}" y2="${svgH - 24}" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+                                ${barsSvg}
+                                <text x="10" y="${svgH - 8}" fill="#64748b" font-size="11" font-family="monospace">${daily[0]?.date || '2025-10-01'}</text>
+                                <text x="${svgW - 80}" y="${svgH - 8}" fill="#64748b" font-size="11" font-family="monospace">${daily[daily.length - 1]?.date || '2025-10-31'}</text>
+                            </svg>
+                        </div>
+                    </div>
+
+                    <div class="cc-two-cols">
+                        <div class="cc-rank-card">
+                            <div class="cc-rank-title">TOP-MODELLE</div>
+                            ${topModelsHtml}
+                        </div>
+                        <div class="cc-rank-card">
+                            <div class="cc-rank-title">TOP-SKILLS</div>
+                            ${topSkillsHtml}
+                        </div>
+                    </div>
+                `;
+                // Phase 4: Maintenance-Karte (FTS-Reindex, Integrität, Session-Import)
+                if (typeof ccAppendMaintenanceCard === 'function') ccAppendMaintenanceCard(pane);
+            } catch (e) {
+                pane.innerHTML = `<div style="color:var(--danger); padding:2rem;">Fehler beim Laden der Analysen: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        function escapeHtml(text) {
+            if (!text) return "";
+            return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        }
+
+        // Initialisierung beim Laden (in separaten Begleitfenstern ?win=... deaktiviert)
+        if (!window.__HERMES_AUX_WIN) {
+            renderSettingsNav();
+            renderChatTabs();
+            loadSavedConfigs();
+            Promise.allSettled([
+                typeof loadProfiles === 'function' ? loadProfiles() : Promise.resolve(),
+                loadSessions()
+            ]).then(() => {
+                restoreOrInitTabsForProfile(window.__activeProfileName || 'default');
+            });
+            loadInitialCwd();
+            initEventWebSocket();
+            if (window.HermesStatusMetrics) window.HermesStatusMetrics.start(3000);
+
+            // Automatische lokale Inferenz-Erkennung beim Start (lädt Modelle aus LM Studio :1234 & Ollama :11434 in die Auswahlliste)
+            setTimeout(async () => {
+                try {
+                    const res = await fetch(`${API_BASE}/api/providers/local-inference/discover`);
+                    const data = await res.json();
+                    if (data.servers && data.servers.length > 0) {
+                        const collectedRunning = new Set(RUNNING_MODEL_IDS);
+                        const collectedLoaded = new Set(LOADED_MODEL_IDS);
+                        data.servers.forEach(s => {
+                            const runningList = Array.isArray(s.running_models) ? s.running_models : (Array.isArray(s.vram_loaded) ? s.vram_loaded : []);
+                            const sCtx = (s.model_context_lengths && typeof s.model_context_lengths === 'object') ? s.model_context_lengths : {};
+                            if (window.HermesStatusMetrics && typeof window.HermesStatusMetrics.setModelContextMap === 'function') {
+                                window.HermesStatusMetrics.setModelContextMap(sCtx);
+                            }
+                            runningList.forEach(m => collectedRunning.add(m));
+                            if (s.models && s.models.length > 0) {
+                                // Umgekehrt einfügen per unshift oder direkt anhängen nach Server-Sortierung: laufende bleiben ganz vorn
+                                [...s.models].reverse().forEach(m => {
+                                    collectedLoaded.add(m);
+                                    registerDiscoveredModel(m, s.name, s.base_url, { contextInfo: sCtx[m] || null });
+                                });
+                            }
+                        });
+                        RUNNING_MODEL_IDS = collectedRunning;
+                        LOADED_MODEL_IDS = collectedLoaded;
+                        syncContextControlsUi();
+                        await refreshLoadedModels();
+                    }
+                } catch (e) {
+                    // Offline oder Server noch im Startprozess
+                }
+            }, 500);
+        }

@@ -199,6 +199,31 @@ async fn test_agent_run_turn_persists_history() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_exec_shortcut_enforces_guardrails_and_blocked_paths() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.create_session("exec_guard_test", "test", None)?;
+    let agent = AgentLoop::new(db);
+
+    let destructive = agent.run_turn("exec_guard_test", "exec: rm -rf /").await?;
+    assert!(
+        destructive.response.contains("blockiert"),
+        "destructive exec: must be blocked by guardrails, got: {}",
+        destructive.response
+    );
+
+    let secret_read = agent
+        .run_turn("exec_guard_test", "exec: cat ~/.ssh/id_rsa")
+        .await?;
+    assert!(
+        secret_read.response.contains("blockiert"),
+        "blocked path read via exec: must be blocked by guardrails, got: {}",
+        secret_read.response
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_session_search_shapes() -> Result<()> {
     let db = Arc::new(StateDb::open_in_memory()?);
     db.create_session("ss_s1", "test", None)?;

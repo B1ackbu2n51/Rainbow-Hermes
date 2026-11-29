@@ -748,20 +748,9 @@ pub async fn voice_live_session_handler(
     let body = json!({ "session": session_cfg, "transport": { "type": "webrtc", "sdp": sdp } });
 
     // Upstream: vendor failure → RuntimeError → 502 with status/detail.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build();
-    let client = match client {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("HTTP-Client-Fehler: {e}") })),
-            );
-        }
-    };
-    let result = client
+    let result = hermes_tools::shared_http_client()
         .post(format!("{base_url}/live/sessions"))
+        .timeout(Duration::from_secs(30))
         .bearer_auth(&api_key)
         .json(&body)
         .send()
@@ -841,20 +830,9 @@ pub async fn elevenlabs_voices_handler(
         );
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build();
-    let client = match client {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("HTTP-Client-Fehler: {e}") })),
-            );
-        }
-    };
-    let request = client
+    let request = hermes_tools::shared_http_client()
         .get("https://api.elevenlabs.io/v1/voices")
+        .timeout(Duration::from_secs(10))
         .header("Accept", "application/json")
         .header("xi-api-key", &api_key);
     match request.send().await {

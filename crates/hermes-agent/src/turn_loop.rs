@@ -20,7 +20,6 @@ use crate::{
 };
 use anyhow::Result;
 use hermes_providers::InferenceProvider;
-use hermes_tools::ToolExecutor;
 use hermes_types::{Message, Role, ToolCall};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -144,16 +143,71 @@ impl AgentLoop {
             None
         };
 
-        // 2. Direkte CLI-Ausführung unterstützen ("exec: ...")
+        // 2. Konfiguration und Tool-Guardrails ermitteln (greifen auch für den direkten exec:-Pfad)
+        let mut configs = self.db.get_all_configs().unwrap_or_default();
+        // Phase 2.7: Per-Aufruf-Overrides (Subagent-Modell/-Provider) überschreiben die DB-Config
+        for (k, v) in config_overrides {
+            configs.insert(k.clone(), v.clone());
+        }
+        // M-07: Output-Limit und Freigabemodus aus den Einstellungen
+        let max_bytes = configs
+            .get("tool_output.max_bytes")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n >= 1024)
+            .unwrap_or(hermes_tools::DEFAULT_MAX_BYTES);
+        let approval_mode = configs
+            .get("security.approval_mode")
+            .or_else(|| configs.get("permissions.approval_mode"))
+            .or_else(|| configs.get("approvals.mode"))
+            .cloned()
+            .unwrap_or_else(|| "smart".to_string());
+        // Phase 2.6: Yolo-Mode + Approval-Wartezeit aus der Config
+        let yolo = configs
+            .get("security.yolo_mode")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let approval_timeout_secs = configs
+            .get("security.approval_timeout")
+            .or_else(|| configs.get("approvals.timeout"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
+        // WP-0.1: config-gesteuerte Guardrails für die Tool-Ausführung (Permissions/Security/Browser-Einstellungen)
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        // M-07 + WP-1.1: Toolset-Toggles und optionales Upstream-Toolset aus den Einstellungen
+        let selection = Self::select_run_tools(&configs)?;
+        let mut allowed_tools = selection.allowed_tools;
+        let mut tools = selection.tools;
+
+        // 2b. Direkte CLI-Ausführung unterstützen ("exec: ...") — strikt über execute_tool_guarded
         if effective_prompt.starts_with("exec:") {
             let cmd = effective_prompt.trim_start_matches("exec:").trim();
-            let raw_output = ToolExecutor::execute_command(cmd, None).await?;
+            let args_json = json!({ "cmd": cmd }).to_string();
+            let (input_summary, guarded_output) = execute_tool_guarded(
+                "terminal_exec",
+                &args_json,
+                &allowed_tools,
+                max_bytes,
+                &approval_mode,
+                &self.db.current(),
+                session_id,
+                yolo,
+                approval_timeout_secs,
+                &guardrails,
+            )
+            .await;
             let is_ro = self.is_read_only_shell_command(cmd);
-            // M-02: Exit-Status wird jetzt mit ausgegeben (fehlgeschlagene Befehle sind sichtbar)
-            let response_text = format!(
-                "Befehl ausgeführt (Read-Only: {}, Exit-Code: {}):\n{}",
-                is_ro, raw_output.exit_code, raw_output.output
-            );
+            let response_text = if is_tool_failure(&input_summary, &guarded_output) {
+                format!(
+                    "Befehl blockiert oder fehlgeschlagen (Read-Only: {}):\n{}",
+                    is_ro, guarded_output
+                )
+            } else {
+                format!(
+                    "Befehl ausgeführt (Read-Only: {}):\n{}",
+                    is_ro, guarded_output
+                )
+            };
 
             let assistant_msg = Message {
                 reasoning: None,
@@ -174,7 +228,7 @@ impl AgentLoop {
                 tool_calls: vec![ToolCallRecord {
                     name: "terminal_exec".to_string(),
                     input: cmd.to_string(),
-                    output: raw_output.output,
+                    output: guarded_output,
                 }],
                 aborted: false,
                 prompt_tokens: 0,
@@ -186,12 +240,7 @@ impl AgentLoop {
             });
         }
 
-        // 3. Konfiguration und Inferenz-Endpoint ermitteln
-        let mut configs = self.db.get_all_configs().unwrap_or_default();
-        // Phase 2.7: Per-Aufruf-Overrides (Subagent-Modell/-Provider) überschreiben die DB-Config
-        for (k, v) in config_overrides {
-            configs.insert(k.clone(), v.clone());
-        }
+        // 3. Inferenz-Endpoint ermitteln
         // Phase 2.2: Endpoint-Auflösung (inkl. custom.endpoint.url-Override)
         let (provider_name, base_url, api_key) = Self::resolve_primary_endpoint(&configs);
 
@@ -264,11 +313,7 @@ impl AgentLoop {
             }
         }
 
-        // M-07 + WP-1.1: Toolset-Toggles und optionales Upstream-Toolset aus den Einstellungen
-        // werden jetzt wirksam (früher nur UI-Deko) — Set-Memberschaft als zusätzliche Filter-Ebene.
-        let selection = Self::select_run_tools(&configs)?;
-        let mut allowed_tools = selection.allowed_tools;
-        let mut tools = selection.tools;
+        // MCP-Tools ergänzen, falls aktiviert
         if hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "mcp") {
             for mcp_tool in list_bridged_mcp_tools().await {
                 if let Some(name) = mcp_tool["function"]["name"].as_str()
@@ -279,29 +324,6 @@ impl AgentLoop {
             }
         }
 
-        // M-07: Output-Limit und Freigabemodus aus den Einstellungen werden jetzt wirksam
-        let max_bytes = configs
-            .get("tool_output.max_bytes")
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n >= 1024)
-            .unwrap_or(hermes_tools::DEFAULT_MAX_BYTES);
-        let approval_mode = configs
-            .get("security.approval_mode")
-            .or_else(|| configs.get("permissions.approval_mode"))
-            .or_else(|| configs.get("approvals.mode"))
-            .cloned()
-            .unwrap_or_else(|| "smart".to_string());
-        // Phase 2.6: Yolo-Mode + Approval-Wartezeit aus der Config
-        let yolo = configs
-            .get("security.yolo_mode")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-        let approval_timeout_secs = configs
-            .get("security.approval_timeout")
-            .or_else(|| configs.get("approvals.timeout"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
         let stagnation_enabled = configs
             .get("permissions.stagnation_detection")
             .or_else(|| configs.get("agent.stagnation_detection"))
@@ -312,8 +334,6 @@ impl AgentLoop {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.min(10))
             .unwrap_or(3);
-        // WP-0.1: config-gesteuerte Guardrails für die Tool-Ausführung (Permissions/Security/Browser-Einstellungen)
-        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
 
         // Phase 4: max_tokens parametrisierbar & standardmäßig mit Kontextlänge abgeglichen (max_tokens = Kontextlänge)
         let max_tokens = Self::resolve_max_tokens(&configs);

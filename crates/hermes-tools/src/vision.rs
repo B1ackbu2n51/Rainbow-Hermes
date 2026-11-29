@@ -488,12 +488,9 @@ pub async fn resolve_image_source(image_url: &str) -> Result<ResolvedImage, Stri
     let bytes = if let Some(data_url) = image_url.strip_prefix("data:") {
         decode_data_url(data_url)?
     } else if image_url.starts_with("http://") || image_url.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {e}"))?;
-        let resp = client
+        let resp = crate::shared_http_client()
             .get(image_url)
+            .timeout(std::time::Duration::from_secs(60))
             .send()
             .await
             .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?;

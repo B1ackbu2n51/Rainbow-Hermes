@@ -62,7 +62,13 @@ mod tests {
         let ct_root = res_root.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
         assert!(ct_root.contains("text/html"), "unexpected content-type: {ct_root}");
         let body_root = to_bytes(res_root.into_body(), 1024 * 1024).await.unwrap();
-        assert!(std::str::from_utf8(&body_root).unwrap().contains("HERMES AGENT"));
+        assert!(std::str::from_utf8(&body_root).unwrap().contains("RAINBOW HERMES"));
+
+        let req_js = Request::builder().uri("/js/app-core.js").body(Body::empty()).unwrap();
+        let res_js = static_or_index_handler(req_js).await.into_response();
+        assert_eq!(res_js.status(), StatusCode::OK);
+        let ct_js = res_js.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct_js.contains("javascript"), "unexpected js content-type: {ct_js}");
 
         let req_css = Request::builder().uri("/css/app.css").body(Body::empty()).unwrap();
         let res_css = static_or_index_handler(req_css).await.into_response();

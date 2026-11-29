@@ -218,7 +218,9 @@ pub fn write_preferences_at(
     // Atomares Schreiben: Temp + rename.
     let tmp = path.with_extension("json.tmp");
     let doc = json!({ "version": 1, "generation": generation, "revision": revision, "values": values });
-    std::fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap())
+    let serialized = serde_json::to_string_pretty(&doc)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("preferences serialize failed: {e}")))?;
+    std::fs::write(&tmp, serialized)
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("preferences store write failed: {}", e)))?;
     Ok(json!({ "exists": true, "revision": revision, "values": values, "generation": generation }))
@@ -226,10 +228,14 @@ pub fn write_preferences_at(
 
 /// GET /api/ui-preferences — Snapshot des Stores.
 pub async fn get_ui_preferences() -> Result<Json<Value>, (StatusCode, String)> {
-    let path = store_path();
-    read(&path)
-        .map(|(snap, _)| Json(snap))
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
+    tokio::task::spawn_blocking(|| {
+        let path = store_path();
+        read(&path)
+            .map(|(snap, _)| Json(snap))
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")))?
 }
 
 /// PATCH /api/ui-preferences — {values: {key: string|null}, seed?: bool}.
@@ -239,7 +245,9 @@ pub async fn patch_ui_preferences(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let values = req.get("values").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let seed = req.get("seed").and_then(|v| v.as_bool()).unwrap_or(false);
-    write_preferences(&values, seed).map(Json)
+    tokio::task::spawn_blocking(move || write_preferences(&values, seed).map(Json))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("task join error: {e}")))?
 }
 
 pub fn routes() -> axum::Router<crate::gateway_server::AppState> {

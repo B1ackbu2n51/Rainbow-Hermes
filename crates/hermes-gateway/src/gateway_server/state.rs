@@ -669,7 +669,14 @@ impl AppState {
                 }
             }
             let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                || state
+                    .db
+                    .current()
+                    .get_config("gateway.require_loopback_token")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
             if require_loopback_token && state.api_token.is_some() && !has_valid_token {
                 return axum::response::Response::builder()
                     .status(401)

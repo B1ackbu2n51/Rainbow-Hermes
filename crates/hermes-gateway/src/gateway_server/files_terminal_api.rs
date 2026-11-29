@@ -225,6 +225,14 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(req): Json<SetCwdRequest>,
     ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        if guardrails.path_blocked(&req.cwd) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", req.cwd)
+            }));
+        }
         let target = std::path::Path::new(&req.cwd);
         if !target.exists() || !target.is_dir() {
             return Json(json!({

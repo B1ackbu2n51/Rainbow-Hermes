@@ -60,6 +60,8 @@ pub struct JobInfo {
     /// Unix-Timestamp (Sekunden) des Starts.
     pub started_at: f64,
     pub status: JobStatus,
+    /// Eigentümer-Session (für Cross-Session-/Subagent-Isolation).
+    pub owner_session: Option<String>,
 }
 
 struct ManagedJob {
@@ -107,9 +109,17 @@ impl ProcessRegistry {
     }
 
     /// Startet einen Hintergrund-Job (gleiche Shell wie `terminal_exec`) und liefert seine Info.
-    /// Alle Methoden der Registry operieren auf dem geteilten globalen Registry-Zustand;
-    /// `&self` dient nur der Aufruf-Ergonomie über Deref (`PROCESS_REGISTRY.spawn(...)`).
     pub fn spawn(&self, cmd: &str, working_dir: Option<&str>) -> anyhow::Result<JobInfo> {
+        self.spawn_for_session(cmd, working_dir, None)
+    }
+
+    /// Startet einen Hintergrund-Job mit expliziter Eigentümer-Session für Cross-Task-Isolation.
+    pub fn spawn_for_session(
+        &self,
+        cmd: &str,
+        working_dir: Option<&str>,
+        owner_session: Option<&str>,
+    ) -> anyhow::Result<JobInfo> {
         let ps_script;
         let mut c = if cfg!(target_os = "windows") {
             ps_script = crate::ToolExecutor::build_powershell_utf8_script(cmd);
@@ -125,6 +135,7 @@ impl ProcessRegistry {
             c.current_dir(dir);
         }
         c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        crate::sanitize_child_env(&mut c);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
 
@@ -148,6 +159,7 @@ impl ProcessRegistry {
             cmd: cmd.to_string(),
             started_at: now,
             status: JobStatus::Running,
+            owner_session: owner_session.map(str::to_string),
         };
 
         PROCESS_REGISTRY.jobs.lock().insert(
@@ -228,6 +240,22 @@ impl ProcessRegistry {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         infos
+    }
+
+    /// Listet nur Hintergrund-Jobs, die zu `session_id` gehören.
+    pub fn list_for_session(&self, session_id: &str) -> Vec<JobInfo> {
+        self.list()
+            .into_iter()
+            .filter(|j| j.owner_session.as_deref() == Some(session_id))
+            .collect()
+    }
+
+    /// Prüft, ob Job `id` existiert und `session_id` gehört.
+    pub fn is_owned_by(&self, id: &str, session_id: &str) -> bool {
+        self.jobs
+            .lock()
+            .get(id)
+            .is_some_and(|j| j.info.owner_session.as_deref() == Some(session_id))
     }
 
     /// Liefert Status + neue Ausgabe seit dem letzten `poll` (Cursor wird vorgerückt).
@@ -339,6 +367,29 @@ mod tests {
         let (polled, _) = PROCESS_REGISTRY.poll(&info.id).unwrap();
         assert_eq!(polled.status, JobStatus::Killed);
 
+        PROCESS_REGISTRY.remove(&info.id);
+    }
+
+    #[tokio::test]
+    async fn session_isolation_hides_and_protects_other_session_jobs() {
+        let info = PROCESS_REGISTRY
+            .spawn_for_session("echo isolated_job", None, Some("sess-owner-a"))
+            .unwrap();
+        assert!(PROCESS_REGISTRY.is_owned_by(&info.id, "sess-owner-a"));
+        assert!(!PROCESS_REGISTRY.is_owned_by(&info.id, "sess-other-b"));
+        assert!(
+            PROCESS_REGISTRY
+                .list_for_session("sess-owner-a")
+                .iter()
+                .any(|j| j.id == info.id)
+        );
+        assert!(
+            !PROCESS_REGISTRY
+                .list_for_session("sess-other-b")
+                .iter()
+                .any(|j| j.id == info.id)
+        );
+        let _ = PROCESS_REGISTRY.wait(&info.id, 5).await;
         PROCESS_REGISTRY.remove(&info.id);
     }
 }

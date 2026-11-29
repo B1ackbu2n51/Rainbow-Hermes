@@ -50,7 +50,9 @@ const EVENT_RING_MAX: usize = 100;
 
 /// hex(HMAC-SHA256(secret, data)) — upstream `_hex_hmac`.
 pub fn hex_hmac_sha256(secret: &str, data: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC key length");
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return String::new();
+    };
     mac.update(data);
     hex_lower(&mac.finalize().into_bytes())
 }
@@ -119,7 +121,9 @@ pub fn validate_svix_signature(
     signed.push(b'.');
     signed.extend_from_slice(body);
 
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC key length");
+    let Ok(mut mac) = HmacSha256::new_from_slice(&key) else {
+        return false;
+    };
     mac.update(&signed);
     let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
 
@@ -254,9 +258,9 @@ impl WebhookState {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(256);
         let worker_targets = outbound_targets.clone();
         tokio::spawn(async move {
-            let client = reqwest::Client::builder().build().expect("reqwest client");
+            let client = hermes_tools::shared_http_client();
             while let Some(event) = rx.recv().await {
-                outbound_deliver(&client, &worker_targets, &event).await;
+                outbound_deliver(client, &worker_targets, &event).await;
             }
         });
         Self {
@@ -277,7 +281,7 @@ impl WebhookState {
         let Ok(obj) = serde_json::from_str::<Value>(&raw) else {
             return;
         };
-        let mut routes = self.routes.lock().unwrap();
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         routes.clear();
         if let Some(map) = obj.as_object() {
             for (name, cfg) in map {
@@ -301,7 +305,7 @@ impl WebhookState {
         let Some(items) = arr.as_array() else {
             return;
         };
-        let mut targets = self.outbound_targets.lock().unwrap();
+        let mut targets = self.outbound_targets.lock().unwrap_or_else(|e| e.into_inner());
         for item in items {
             if let Some(t) = OutboundTarget::from_value(item) {
                 let dup = t.events.iter().any(|e| {
@@ -316,7 +320,7 @@ impl WebhookState {
 
     /// Test-/Ops-Helfer: Route direkt setzen (umgeht den KV-Store).
     pub fn set_route(&self, name: &str, secret: &str) {
-        self.routes.lock().unwrap().insert(
+        self.routes.lock().unwrap_or_else(|e| e.into_inner()).insert(
             name.to_string(),
             RouteConfig { secret: secret.to_string() },
         );
@@ -324,7 +328,7 @@ impl WebhookState {
 
     /// Test-/Ops-Helfer: Outbound-Ziel direkt setzen.
     pub fn add_outbound_target(&self, target: OutboundTarget) {
-        self.outbound_targets.lock().unwrap().push(target);
+        self.outbound_targets.lock().unwrap_or_else(|e| e.into_inner()).push(target);
     }
 }
 
@@ -341,7 +345,7 @@ async fn outbound_deliver(
         return;
     };
     // Ziele kurz lesen (Lock nie über .await halten).
-    let snapshot: Vec<OutboundTarget> = targets.lock().unwrap().clone();
+    let snapshot: Vec<OutboundTarget> = targets.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for target in &snapshot {
         if !target.events.iter().any(|e| e == event_name) {
             continue;
@@ -384,7 +388,7 @@ pub async fn webhook_ingress_handler(
     }
 
     let wh = &state.webhooks;
-    let Some(route_cfg) = wh.routes.lock().unwrap().get(&route_name).cloned() else {
+    let Some(route_cfg) = wh.routes.lock().unwrap_or_else(|e| e.into_inner()).get(&route_name).cloned() else {
         return Json(json!({ "ok": false, "error": format!("unknown webhook route '{route_name}'") })).into_response();
     };
 
@@ -405,7 +409,7 @@ pub async fn webhook_ingress_handler(
     .find(|s| !s.is_empty());
 
     if let Some(id) = delivery_id {
-        let mut seen = wh.seen.lock().unwrap();
+        let mut seen = wh.seen.lock().unwrap_or_else(|e| e.into_inner());
         now_prune(&mut seen);
         if seen.contains_key(id) {
             return Json(json!({ "ok": true, "duplicate": true })).into_response();
@@ -418,7 +422,7 @@ pub async fn webhook_ingress_handler(
 
     // Rate-Limit: max. RATE_LIMIT_PER_MINUTE pro Route pro Minute.
     {
-        let mut hits = wh.rate_hits.lock().unwrap();
+        let mut hits = wh.rate_hits.lock().unwrap_or_else(|e| e.into_inner());
         let window = hits.entry(route_name.clone()).or_default();
         window.retain(|t| t.elapsed() < Duration::from_secs(60));
         if window.len() >= RATE_LIMIT_PER_MINUTE as usize {
@@ -430,7 +434,7 @@ pub async fn webhook_ingress_handler(
     // Akzeptiert: Event in den Ring-Buffer legen (Inspektion/Tests).
     let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     {
-        let mut ring = wh.events.lock().unwrap();
+        let mut ring = wh.events.lock().unwrap_or_else(|e| e.into_inner());
         ring.push_back(json!({
             "route": route_name,
             "event": payload.get("event").cloned().unwrap_or(Value::Null),
@@ -446,7 +450,7 @@ pub async fn webhook_ingress_handler(
 
 /// GET /api/webhooks/events — Ring-Buffer der zuletzt akzeptierten Events (Inspektion/Tests).
 pub async fn webhook_events_handler(State(state): State<crate::AppState>) -> Response {
-    let events = state.webhooks.events.lock().unwrap();
+    let events = state.webhooks.events.lock().unwrap_or_else(|e| e.into_inner());
     let list: Vec<Value> = events.iter().cloned().collect();
     Json(json!({ "ok": true, "events": list })).into_response()
 }
@@ -470,14 +474,16 @@ pub async fn webhook_outbound_handler(
 /// Persistiert die In-Memory-Routentabelle in den KV-Store (`webhook_routes`, JSON-Object
 /// `name -> {secret}` — identisches Format wie `load_routes` beim Start erwartet).
 fn persist_routes(state: &crate::AppState) -> Result<(), String> {
-    let routes = state.webhooks.routes.lock().unwrap();
+    let routes = state.webhooks.routes.lock().unwrap_or_else(|e| e.into_inner());
     let mut obj = serde_json::Map::new();
     for (name, cfg) in routes.iter() {
         obj.insert(name.clone(), json!({ "secret": cfg.secret }));
     }
+    let encoded = serde_json::to_string(&Value::Object(obj))
+        .map_err(|e| format!("JSON-Serialisierung fehlgeschlagen: {e}"))?;
     state
         .db
-        .set_config("webhook_routes", &serde_json::to_string(&Value::Object(obj)).unwrap())
+        .set_config("webhook_routes", &encoded)
         .map_err(|e| format!("KV-Persistenz fehlgeschlagen: {e}"))
 }
 
@@ -485,7 +491,7 @@ fn persist_routes(state: &crate::AppState) -> Result<(), String> {
 /// zurückgesendet (auch nicht maskiert) — ein Reveal-Endpunkt existiert bewusst noch nicht,
 /// um Klartext-Secrets nie über den Bus/Logpfad zu schleusen; die SPA zeigt nur Auth-Status.
 pub async fn webhook_routes_list_handler(State(state): State<crate::AppState>) -> Response {
-    let routes = state.webhooks.routes.lock().unwrap();
+    let routes = state.webhooks.routes.lock().unwrap_or_else(|e| e.into_inner());
     let list: Vec<Value> = routes
         .iter()
         .map(|(name, cfg)| {
@@ -525,7 +531,7 @@ pub async fn webhook_routes_create_handler(
         .webhooks
         .routes
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(name.clone(), RouteConfig { secret });
     if let Err(e) = persist_routes(&state) {
         return Json(json!({ "ok": false, "error": e })).into_response();
@@ -538,7 +544,7 @@ pub async fn webhook_routes_delete_handler(
     State(state): State<crate::AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let removed = state.webhooks.routes.lock().unwrap().remove(&name).is_some();
+    let removed = state.webhooks.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&name).is_some();
     if !removed {
         return Json(json!({ "ok": false, "error": format!("unknown webhook route '{name}'") })).into_response();
     }
@@ -735,7 +741,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        rcv.lock().unwrap().push((sig, String::from_utf8_lossy(&body).into_owned()));
+        rcv.lock().unwrap_or_else(|e| e.into_inner()).push((sig, String::from_utf8_lossy(&body).into_owned()));
         Json(json!({ "ok": true }))
     }
 
@@ -763,11 +769,11 @@ mod tests {
         // Worker liefert asynchron — kurz warten.
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if !received.lock().unwrap().is_empty() {
+            if !received.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                 break;
             }
         }
-        let got = received.lock().unwrap();
+        let got = received.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!got.is_empty(), "outbound delivery did not arrive");
         let (sig, body) = &got[0];
         assert!(body.contains("test_event"));
@@ -797,6 +803,6 @@ mod tests {
 
         state.outbound_tx.try_send(json!({ "event": "test_event" })).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(received.lock().unwrap().is_empty(), "non-matching event was delivered");
+        assert!(received.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "non-matching event was delivered");
     }
 }

@@ -5,7 +5,8 @@
 //! - Der Interpreter-Zustand (Variablen, Imports) bleibt zwischen Aufrufen erhalten.
 //! - Fällt der Kernel aus, wird er automatisch neu gestartet und der Aufruf einmal wiederholt.
 
-use std::sync::{LazyLock, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::Duration;
@@ -54,12 +55,71 @@ struct KernelState {
     stdout_buf: Vec<u8>,
 }
 
-static CODE_KERNEL: LazyLock<tokio::sync::Mutex<Option<KernelState>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(None));
+const MAX_SESSION_KERNELS: usize = 8;
+const DEFAULT_KERNEL_SESSION: &str = "__default__";
 
-/// Lock auf den Kernel-Zustand (tokio-Mutex: Guard darf über Await-Punkte gehalten werden).
-async fn kernel_lock() -> tokio::sync::MutexGuard<'static, Option<KernelState>> {
-    CODE_KERNEL.lock().await
+struct SessionKernelEntry {
+    lock: Arc<tokio::sync::Mutex<Option<KernelState>>>,
+    last_used_seq: u64,
+}
+
+struct KernelPool {
+    entries: HashMap<String, SessionKernelEntry>,
+    seq: u64,
+}
+
+static CODE_KERNELS: LazyLock<tokio::sync::Mutex<KernelPool>> = LazyLock::new(|| {
+    tokio::sync::Mutex::new(KernelPool {
+        entries: HashMap::new(),
+        seq: 0,
+    })
+});
+
+/// Liefert den per-Session-Kernel-Mutex (evictet ggf. den ältesten inaktiven Kernel > MAX_SESSION_KERNELS).
+async fn session_kernel_mutex(
+    session_id: &str,
+) -> Arc<tokio::sync::Mutex<Option<KernelState>>> {
+    let key = if session_id.trim().is_empty() {
+        DEFAULT_KERNEL_SESSION
+    } else {
+        session_id
+    };
+    let evicted = {
+        let mut pool = CODE_KERNELS.lock().await;
+        pool.seq = pool.seq.saturating_add(1);
+        let seq = pool.seq;
+        if let Some(entry) = pool.entries.get_mut(key) {
+            entry.last_used_seq = seq;
+            return Arc::clone(&entry.lock);
+        }
+        let mut to_evict = None;
+        if pool.entries.len() >= MAX_SESSION_KERNELS
+            && let Some(oldest_key) = pool
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone())
+        {
+            to_evict = pool.entries.remove(&oldest_key).map(|e| e.lock);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(None));
+        pool.entries.insert(
+            key.to_string(),
+            SessionKernelEntry {
+                lock: Arc::clone(&lock),
+                last_used_seq: seq,
+            },
+        );
+        (lock, to_evict)
+    };
+    if let Some(old_lock) = evicted.1 {
+        let mut guard = old_lock.lock().await;
+        if let Some(state) = guard.as_mut() {
+            let _ = state.child.kill().await;
+        }
+        *guard = None;
+    }
+    evicted.0
 }
 
 /// Erkannter Python-Binary-Name (gecacht).
@@ -82,11 +142,13 @@ pub fn find_python() -> Option<&'static str> {
         .map(|s| s.as_str())
 }
 
-/// Startet (neu) den Kernel-Prozess.
+/// Startet (neu) den Kernel-Prozess (mit bereinigtem Environment).
 fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
-    let mut child = Command::new(python)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
+    let mut cmd = Command::new(python);
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    crate::sanitize_child_env(&mut cmd);
+    let mut child = cmd
         .arg("-X")
         .arg("utf8")
         .arg("-u")
@@ -120,9 +182,10 @@ fn kernel_alive(state: &mut KernelState) -> bool {
     state.child.try_wait().map(|s| s.is_none()).unwrap_or(false)
 }
 
-/// Startet den Kernel, falls nicht vorhanden oder tot.
-async fn ensure_kernel(python: &str) -> anyhow::Result<()> {
-    let mut guard = kernel_lock().await;
+/// Startet den Kernel für `session_id`, falls nicht vorhanden oder tot.
+async fn ensure_kernel_for_session(session_id: &str, python: &str) -> anyhow::Result<()> {
+    let k_lock = session_kernel_mutex(session_id).await;
+    let mut guard = k_lock.lock().await;
     let alive = if let Some(s) = guard.as_mut() {
         kernel_alive(s)
     } else {
@@ -134,9 +197,15 @@ async fn ensure_kernel(python: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Beendet den Kernel (nächster Aufruf startet frisch).
+/// Beendet den Default-Kernel (nächster Aufruf startet frisch).
 pub async fn reset_kernel() {
-    let mut guard = kernel_lock().await;
+    reset_kernel_for_session(DEFAULT_KERNEL_SESSION).await;
+}
+
+/// Beendet den Kernel einer bestimmten Session (nächster Aufruf startet frisch).
+pub async fn reset_kernel_for_session(session_id: &str) {
+    let k_lock = session_kernel_mutex(session_id).await;
+    let mut guard = k_lock.lock().await;
     if let Some(state) = guard.as_mut() {
         let _ = state.child.kill().await;
     }
@@ -185,16 +254,26 @@ fn parse_response(line: &str) -> anyhow::Result<(String, String, Option<String>)
     ))
 }
 
-/// Führt Python-Code im persistenten Kernel aus und liefert (stdout, stderr, error).
+/// Führt Python-Code im Default-Kernel aus und liefert (stdout, stderr, error).
 pub async fn execute_code(
     code: &str,
     reset: bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
-    execute_code_with_timeout(code, reset, CODE_TIMEOUT_SECS).await
+    execute_code_with_timeout(DEFAULT_KERNEL_SESSION, code, reset, CODE_TIMEOUT_SECS).await
 }
 
-/// Wie `execute_code`, aber mit konfigurierbarem Timeout in Sekunden.
+/// Führt Python-Code im isolierten Session-Kernel aus und liefert (stdout, stderr, error).
+pub async fn execute_code_for_session(
+    session_id: &str,
+    code: &str,
+    reset: bool,
+) -> anyhow::Result<(String, String, Option<String>)> {
+    execute_code_with_timeout(session_id, code, reset, CODE_TIMEOUT_SECS).await
+}
+
+/// Wie `execute_code_for_session`, aber mit konfigurierbarem Timeout in Sekunden.
 pub async fn execute_code_with_timeout(
+    session_id: &str,
     code: &str,
     reset: bool,
     timeout_secs: u64,
@@ -204,15 +283,17 @@ pub async fn execute_code_with_timeout(
     })?;
 
     if reset {
-        reset_kernel().await;
+        reset_kernel_for_session(session_id).await;
     }
-    ensure_kernel(python).await?;
+    ensure_kernel_for_session(session_id, python).await?;
 
+    let k_lock = session_kernel_mutex(session_id).await;
     let mut attempts = 0u32;
     loop {
         attempts += 1;
+        let mut stdin_broken = false;
         let outcome: anyhow::Result<(String, String, Option<String>)> = {
-            let mut guard = kernel_lock().await;
+            let mut guard = k_lock.lock().await;
             let state = match guard.as_mut() {
                 Some(s) => s,
                 None => return Err(anyhow::anyhow!("Kernel nicht verfügbar")),
@@ -220,6 +301,7 @@ pub async fn execute_code_with_timeout(
 
             let payload = serde_json::json!({ "code": code }).to_string() + "\n";
             if let Err(e) = state.stdin.write_all(payload.as_bytes()).await {
+                stdin_broken = true;
                 Err(anyhow::anyhow!(
                     "Kernel-stdin-Schreiben fehlgeschlagen: {}",
                     e
@@ -232,22 +314,22 @@ pub async fn execute_code_with_timeout(
         match outcome {
             Ok(r) => return Ok(r),
             Err(e) => {
-                // Kernel gestorben? → neu starten und einmal erneut versuchen
-                let mut guard = kernel_lock().await;
+                // Kernel gestorben oder Reactor-Handle veraltet? → neu starten und einmal erneut versuchen
+                let mut guard = k_lock.lock().await;
                 let dead = guard
                     .as_mut()
                     .and_then(|s| s.child.try_wait().ok())
                     .flatten()
                     .is_some();
                 drop(guard);
-                if dead && attempts < 2 {
-                    reset_kernel().await;
-                    ensure_kernel(python).await?;
+                if (dead || stdin_broken) && attempts < 2 {
+                    reset_kernel_for_session(session_id).await;
+                    ensure_kernel_for_session(session_id, python).await?;
                     continue;
                 }
                 // Bei Timeout / hängendem oder desynchronisiertem Kernel Prozess sauber beenden,
                 // damit nachfolgende Aufrufe mit einem frischen Kernel starten.
-                reset_kernel().await;
+                reset_kernel_for_session(session_id).await;
                 return Err(e);
             }
         }
@@ -347,7 +429,7 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
         if !require_python() {
             return;
         }
-        let err = execute_code_with_timeout("import time; time.sleep(10)", true, 1)
+        let err = execute_code_with_timeout(DEFAULT_KERNEL_SESSION, "import time; time.sleep(10)", true, 1)
             .await
             .expect_err("sleeping kernel must time out");
         assert!(err.to_string().contains("überschritten"));
@@ -355,5 +437,28 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
         let (stdout, _, error) = execute_code("print(123)", false).await.unwrap();
         assert_eq!(stdout.trim(), "123");
         assert!(error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_execute_code_sessions_are_isolated() {
+        if !require_python() {
+            return;
+        }
+        let (_, _, err_a) = execute_code_for_session("sess-iso-a", "secret_var = 99", true)
+            .await
+            .unwrap();
+        assert!(err_a.is_none());
+
+        let (_, _, err_b) = execute_code_for_session("sess-iso-b", "print(secret_var)", true)
+            .await
+            .unwrap();
+        assert!(
+            err_b.as_deref().unwrap_or("").contains("NameError"),
+            "Session B must not see variables from Session A: {:?}",
+            err_b
+        );
+
+        reset_kernel_for_session("sess-iso-a").await;
+        reset_kernel_for_session("sess-iso-b").await;
     }
 }

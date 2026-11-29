@@ -132,9 +132,9 @@ pub fn render_command_template(
                         out.push('{');
                         out.push_str(&name);
                         out.push('}');
-                    } else {
+                    } else if let Some(val) = placeholders.get(&name) {
                         let quoted = quote_command_placeholder(
-                            placeholders.get(&name).expect("name checked"),
+                            val,
                             shell_quote_context(command_template, i),
                         );
                         out.push_str(&quoted);
@@ -730,11 +730,10 @@ fn tts_http_post_audio(
     output: &Path,
 ) -> Result<String, String> {
     let bytes = tts_run_future(async {
-        let client = reqwest::Client::builder()
+        let mut req = crate::shared_http_client()
+            .post(url)
             .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("TTS HTTP-Client Fehler: {e}"))?;
-        let mut req = client.post(url).json(body);
+            .json(body);
         for (k, v) in headers {
             req = req.header(*k, v.as_str());
         }
@@ -1231,27 +1230,64 @@ pub fn prepare_spoken_text(text: &str, max_chars: Option<usize>) -> String {
 
 /// Upstream `strip_nonspoken_blocks`: remove think blocks and the file-mutation verifier footer.
 pub fn strip_nonspoken_blocks(text: &str) -> String {
+    use std::sync::LazyLock;
+    static RE_THINK_CLOSED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<think[\s>].*?</think>").expect("valid regex"));
+    static RE_THINK_OPEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("(?is)<think[\\s>]\\S.*$").expect("valid regex"));
+    static RE_VERIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*⚠️?\s*File-mutation verifier:.*(?:\n[ \t]+•.*)*")
+            .expect("valid regex")
+    });
     if text.is_empty() {
         return String::new();
     }
-    let mut out = text.to_string();
-    // <think ...>...</think> (case-insensitive, DOTALL).
-    if let Ok(re) = Regex::new(r"(?is)<think[\s>].*?</think>") {
-        out = re.replace_all(&out, " ").to_string();
-    }
-    // Opened-but-unclosed think block to end of text.
-    if let Ok(re) = Regex::new("(?is)<think[\\s>]\\S.*$") {
-        out = re.replace_all(&out, " ").to_string();
-    }
-    // Verifier footer: ⚠️ File-mutation verifier: ... (with optional bullet lines).
-    if let Ok(re) = Regex::new(r"(?m)^\s*⚠️?\s*File-mutation verifier:.*(?:\n[ \t]+•.*)*") {
-        out = re.replace_all(&out, " ").to_string();
-    }
-    out
+    let out = RE_THINK_CLOSED.replace_all(text, " ");
+    let out = RE_THINK_OPEN.replace_all(&out, " ");
+    RE_VERIFIER.replace_all(&out, " ").into_owned()
 }
 
 /// Upstream `strip_markdown_for_tts`: strip Markdown/Telegram formatting while preserving words.
 pub fn strip_markdown_for_tts(text: &str) -> String {
+    use std::sync::LazyLock;
+    static RE_CODE_BLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"```[\s\S]*?```").expect("valid regex"));
+    static RE_DIRECTIVES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"::(?:preview|artifact|mermaid)\{[^}]*\}").expect("valid regex"));
+    static RE_HR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*[-*_]{3,}\s*$").expect("valid regex"));
+    static RE_IMG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"!\[([^\]]*)\]\((?:[^()]|\([^)]*\))*\)").expect("valid regex")
+    });
+    static RE_LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)").expect("valid regex")
+    });
+    static RE_URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"https?://\S+").expect("valid regex"));
+    static RE_MEDIA: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"MEDIA:[^.,;:!?)\]\s]*").expect("valid regex"));
+    static RE_INLINE_CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"`([^`]+)`").expect("valid regex"));
+    static RE_BOLD_STAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*").expect("valid regex"));
+    static RE_BOLD_UNDER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"__(.+?)__").expect("valid regex"));
+    static RE_ITALIC_STAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)\*([^\*\n]+?)\*").expect("valid regex"));
+    static RE_ITALIC_UNDER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)_([^_\n]+?)_").expect("valid regex"));
+    static RE_STRIKE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"~~(.+?)~~").expect("valid regex"));
+    static RE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$").expect("valid regex")
+    });
+    static RE_QUOTE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("(?m)^\\s*>\\s?").expect("valid regex"));
+    static RE_LIST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("(?m)^\\s*(?:[-*+]|\\d+[.)])\\s+").expect("valid regex"));
+    static RE_PIPE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s*\|\s*").expect("valid regex"));
+
     if text.is_empty() {
         return String::new();
     }
@@ -1259,75 +1295,59 @@ pub fn strip_markdown_for_tts(text: &str) -> String {
 
     // Code blocks → space; UI preview/artifact directives drop; images keep alt text; links keep label; URLs and MEDIA paths drop.
     for (re, repl) in [
-        (r"```[\s\S]*?```", " "),
-        (r"::(?:preview|artifact|mermaid)\{[^}]*\}", " "),
-        (r"(?m)^\s*[-*_]{3,}\s*$", ""), // horizontal rules
+        (&*RE_CODE_BLOCK, " "),
+        (&*RE_DIRECTIVES, " "),
+        (&*RE_HR, ""),
     ] {
-        if let Ok(r) = Regex::new(re) {
-            t = r.replace_all(&t, repl).to_string();
-        }
+        t = re.replace_all(&t, repl).into_owned();
     }
-    if let Ok(re) = Regex::new(r"!\[([^\]]*)\]\((?:[^()]|\([^)]*\))*\)") {
-        t = re
-            .replace_all(&t, |c: &regex::Captures| {
-                c.get(1)
-                    .map(|m| format!(" {} ", m.as_str()))
-                    .unwrap_or_else(|| " ".into())
-            })
-            .to_string();
-    }
-    if let Ok(re) = Regex::new(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)") {
-        t = re.replace_all(&t, "$1").to_string();
-    }
-    if let Ok(re) = Regex::new(r"https?://\S+") {
-        t = re.replace_all(&t, "").to_string();
-    }
-    if let Ok(re) = Regex::new(r"MEDIA:[^.,;:!?)\]\s]*") {
-        t = re.replace_all(&t, " ").to_string();
-    }
+    t = RE_IMG
+        .replace_all(&t, |c: &regex::Captures| {
+            c.get(1)
+                .map(|m| format!(" {} ", m.as_str()))
+                .unwrap_or_else(|| " ".into())
+        })
+        .into_owned();
+    t = RE_LINK.replace_all(&t, "$1").into_owned();
+    t = RE_URL.replace_all(&t, "").into_owned();
+    t = RE_MEDIA.replace_all(&t, " ").into_owned();
     // Inline code / bold / italic / strike keep their content. (Upstream's lookaround-guarded
     // italic patterns are approximated without nesting — the Rust `regex` crate has no
     // lookarounds; bold/underscore-bold run first so single markers only see plain text.)
     for (re, repl) in [
-        (r"`([^`]+)`", "$1"),
-        (r"\*\*(.+?)\*\*", "$1"),
-        (r"__(.+?)__", "$1"),
-        (r"(?m)\*([^\*\n]+?)\*", "$1"),
-        (r"(?m)_([^_\n]+?)_", "$1"),
-        (r"~~(.+?)~~", "$1"),
+        (&*RE_INLINE_CODE, "$1"),
+        (&*RE_BOLD_STAR, "$1"),
+        (&*RE_BOLD_UNDER, "$1"),
+        (&*RE_ITALIC_STAR, "$1"),
+        (&*RE_ITALIC_UNDER, "$1"),
+        (&*RE_STRIKE, "$1"),
     ] {
-        if let Ok(r) = Regex::new(re) {
-            t = r.replace_all(&t, repl).to_string();
-        }
+        t = re.replace_all(&t, repl).into_owned();
     }
     // Headings keep their text and mark a sentence break; blockquotes/list markers/HR drop.
     const HEAD: &str = "\u{0000}";
-    if let Ok(re) = Regex::new(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$") {
-        t = re
-            .replace_all(&t, |c: &regex::Captures| {
-                format!(
-                    "{}{}",
-                    c.get(1).map(|m| m.as_str().trim_end()).unwrap_or(""),
-                    HEAD
-                )
-            })
-            .to_string();
-    }
-    if let Ok(re) = Regex::new("(?m)^\\s*>\\s?") {
-        t = re.replace_all(&t, "").to_string();
-    }
-    if let Ok(re) = Regex::new("(?m)^\\s*(?:[-*+]|\\d+[.)])\\s+") {
-        t = re.replace_all(&t, "").to_string();
-    }
+    t = RE_HEADING
+        .replace_all(&t, |c: &regex::Captures| {
+            format!(
+                "{}{}",
+                c.get(1).map(|m| m.as_str().trim_end()).unwrap_or(""),
+                HEAD
+            )
+        })
+        .into_owned();
+    t = RE_QUOTE.replace_all(&t, "").into_owned();
+    t = RE_LIST.replace_all(&t, "").into_owned();
     // Table pipes → "; ".
-    if let Ok(re) = Regex::new(r"\s*\|\s*") {
-        t = re.replace_all(&t, "; ").to_string();
-    }
+    t = RE_PIPE.replace_all(&t, "; ").into_owned();
     t
 }
 
 /// Minimal HTML entity unescape (upstream uses html.unescape; the fork covers the common set).
 fn html_unescape_basic(text: &str) -> String {
+    use std::sync::LazyLock;
+    static RE_NUM_ENTITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&#(\d+);|&#x([0-9a-fA-F]+);").expect("valid regex"));
+
     let mut out = text.to_string();
     for (entity, ch) in [
         ("&amp;", "&"),
@@ -1342,41 +1362,39 @@ fn html_unescape_basic(text: &str) -> String {
         }
     }
     // Numeric references: &#123; / &#x1F600;
-    if let Ok(re) = Regex::new(r"&#(\d+);|&#x([0-9a-fA-F]+);") {
-        out = re
-            .replace_all(&out, |c: &regex::Captures| {
-                let codepoint = c
-                    .get(1)
-                    .and_then(|m| m.as_str().parse::<u32>().ok())
-                    .or_else(|| {
-                        c.get(2)
-                            .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
-                    });
-                codepoint
-                    .and_then(char::from_u32)
-                    .map(|ch| ch.to_string())
-                    .unwrap_or_default()
-            })
-            .to_string();
-    }
+    out = RE_NUM_ENTITY
+        .replace_all(&out, |c: &regex::Captures| {
+            let codepoint = c
+                .get(1)
+                .and_then(|m| m.as_str().parse::<u32>().ok())
+                .or_else(|| {
+                    c.get(2)
+                        .and_then(|m| u32::from_str_radix(m.as_str(), 16).ok())
+                });
+            codepoint
+                .and_then(char::from_u32)
+                .map(|ch| ch.to_string())
+                .unwrap_or_default()
+        })
+        .into_owned();
     out
 }
 
 /// Apply replacements with an upstream-style `(?<!\w)` guard (the Rust `regex` crate has no
 /// lookbehind): matches whose start is preceded by a word character are skipped.
 fn replace_with_word_boundary(
-    re_src: &str,
+    re: &Regex,
     text: &str,
     repl: impl Fn(&regex::Captures) -> String,
 ) -> String {
-    let Ok(re) = Regex::new(re_src) else {
-        return text.to_string();
-    };
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for caps in re.captures_iter(text) {
-        if caps.get(0).unwrap().start() > 0
-            && text[..caps.get(0).unwrap().start()]
+        let Some(m0) = caps.get(0) else {
+            continue;
+        };
+        if m0.start() > 0
+            && text[..m0.start()]
                 .chars()
                 .next_back()
                 .map(|c| c.is_alphanumeric() || c == '_')
@@ -1384,9 +1402,9 @@ fn replace_with_word_boundary(
         {
             continue;
         }
-        out.push_str(&text[last..caps.get(0).unwrap().start()]);
+        out.push_str(&text[last..m0.start()]);
         out.push_str(&repl(&caps));
-        last = caps.get(0).unwrap().end();
+        last = m0.end();
     }
     out.push_str(&text[last..]);
     out
@@ -1394,6 +1412,56 @@ fn replace_with_word_boundary(
 
 /// Upstream `normalize_symbols_for_tts`: expand symbols/shorthand into speakable words.
 pub fn normalize_symbols_for_tts(text: &str) -> String {
+    use std::sync::LazyLock;
+    static RE_TEMP_RANGE_C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([-+]?\d+(?:\.\d+)?)\s*[–—-]\s*([-+]?\d+(?:\.\d+)?)\s*°\s*C\b")
+            .expect("valid regex")
+    });
+    static RE_TEMP_RANGE_F: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([-+]?\d+(?:\.\d+)?)\s*[–—-]\s*([-+]?\d+(?:\.\d+)?)\s*°\s*F\b")
+            .expect("valid regex")
+    });
+    static RE_TEMP_C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([-+]?\d+(?:\.\d+)?)\s*°\s*C\b").expect("valid regex")
+    });
+    static RE_TEMP_F: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([-+]?\d+(?:\.\d+)?)\s*°\s*F\b").expect("valid regex")
+    });
+    static RE_TEMP_DEG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([-+]?\d+(?:\.\d+)?)\s*°").expect("valid regex"));
+    static RE_KMH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\d)\s*km\s*/\s*h\b").expect("valid regex"));
+    static RE_MM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\d)\s*mm\b").expect("valid regex"));
+    static RE_CM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\d)\s*cm\b").expect("valid regex"));
+    static RE_M: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\d)\s*m\b").expect("valid regex"));
+    static RE_PER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d)\s*/\s*([A-Za-z])").expect("valid regex"));
+    static RE_CUR_NZ: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)NZ\$\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_CUR_AU: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)A\$\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_CUR_US: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)US\$\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_CUR_EUR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"€\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_CUR_GBP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"£\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_CUR_USD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$\s*([\d,]*\d(?:\.\d+)?)").expect("valid regex"));
+    static RE_PERCENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d)\s*%").expect("valid regex"));
+    static RE_EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            "[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1F5FF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FAFF}\u{2600}-\u{27BF}]",
+        )
+        .expect("valid regex")
+    });
+    static RE_VAR_SEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[\u{FE0F}\u{FE0E}]").expect("valid regex"));
+
     if text.is_empty() {
         return String::new();
     }
@@ -1406,75 +1474,57 @@ pub fn normalize_symbols_for_tts(text: &str) -> String {
 
     // Temperature ranges: 11-17°C → 11 to 17 degrees Celsius (word-boundary guard replaces the
     // upstream `(?<!\w)` lookbehind).
-    for (unit, word) in [("C", "Celsius"), ("F", "Fahrenheit")] {
-        let re_src = format!(
-            "(?i)([-+]?\\d+(?:\\.\\d+)?)\\s*[–—-]\\s*([-+]?\\d+(?:\\.\\d+)?)\\s*°\\s*{unit}\\b"
-        );
-        t = replace_with_word_boundary(&re_src, &t, |c: &regex::Captures| {
+    for (re, word) in [(&*RE_TEMP_RANGE_C, "Celsius"), (&*RE_TEMP_RANGE_F, "Fahrenheit")] {
+        t = replace_with_word_boundary(re, &t, |c: &regex::Captures| {
             format!(
                 "{} to {} degrees {}",
-                c.get(1).unwrap().as_str(),
-                c.get(2).unwrap().as_str(),
+                c.get(1).map(|m| m.as_str()).unwrap_or(""),
+                c.get(2).map(|m| m.as_str()).unwrap_or(""),
                 word
             )
         });
     }
     // Single temperatures and bare degree signs.
-    for (unit, word) in [("C", "Celsius"), ("F", "Fahrenheit")] {
-        t = replace_with_word_boundary(
-            &format!(r"(?i)([-+]?\d+(?:\.\d+)?)\s*°\s*{unit}\b"),
-            &t,
-            |c: &regex::Captures| format!("{} degrees {}", c.get(1).unwrap().as_str(), word),
-        );
+    for (re, word) in [(&*RE_TEMP_C, "Celsius"), (&*RE_TEMP_F, "Fahrenheit")] {
+        t = replace_with_word_boundary(re, &t, |c: &regex::Captures| {
+            format!("{} degrees {}", c.get(1).map(|m| m.as_str()).unwrap_or(""), word)
+        });
     }
-    t = replace_with_word_boundary(r"([-+]?\d+(?:\.\d+)?)\s*°", &t, |c: &regex::Captures| {
-        format!("{} degrees", c.get(1).unwrap().as_str())
+    t = replace_with_word_boundary(&RE_TEMP_DEG, &t, |c: &regex::Captures| {
+        format!("{} degrees", c.get(1).map(|m| m.as_str()).unwrap_or(""))
     });
     t = t.replace('°', " degrees");
 
     // Unit words after digits (digit-anchored capture groups replace upstream `(?<=\d)` lookbehinds).
-    for (pattern, word) in [
-        (r"(?i)(\d)\s*km\s*/\s*h\b", "$1 kilometres per hour"),
-        (r"(?i)(\d)\s*mm\b", "$1 millimetres"),
-        (r"(?i)(\d)\s*cm\b", "$1 centimetres"),
-        (r"(?i)(\d)\s*m\b", "$1 metres"),
+    for (re, word) in [
+        (&*RE_KMH, "$1 kilometres per hour"),
+        (&*RE_MM, "$1 millimetres"),
+        (&*RE_CM, "$1 centimetres"),
+        (&*RE_M, "$1 metres"),
     ] {
-        if let Ok(re) = Regex::new(pattern) {
-            t = re.replace_all(&t, word).to_string();
-        }
+        t = re.replace_all(&t, word).into_owned();
     }
     // "X / Y" → "X per Y".
-    if let Ok(re) = Regex::new(r"(\d)\s*/\s*([A-Za-z])") {
-        t = re.replace_all(&t, "$1 per $2").to_string();
-    }
+    t = RE_PER.replace_all(&t, "$1 per $2").into_owned();
 
     // Currency words.
-    for (pattern, word, ignore_case) in [
-        (r"NZ\$", "New Zealand dollars", true),
-        (r"A\$", "Australian dollars", true),
-        (r"US\$", "US dollars", true),
-        ("€", "euros", false),
-        ("£", "pounds", false),
-        (r"\$", "dollars", false),
+    for (re, word) in [
+        (&*RE_CUR_NZ, "New Zealand dollars"),
+        (&*RE_CUR_AU, "Australian dollars"),
+        (&*RE_CUR_US, "US dollars"),
+        (&*RE_CUR_EUR, "euros"),
+        (&*RE_CUR_GBP, "pounds"),
+        (&*RE_CUR_USD, "dollars"),
     ] {
-        let re_src = if ignore_case {
-            format!("(?i){pattern}\\s*([\\d,]*\\d(?:\\.\\d+)?)")
-        } else {
-            format!("{pattern}\\s*([\\d,]*\\d(?:\\.\\d+)?)")
-        };
-        if let Ok(re) = Regex::new(&re_src) {
-            t = re
-                .replace_all(&t, |c: &regex::Captures| {
-                    format!("{} {}", c.get(1).unwrap().as_str(), word)
-                })
-                .to_string();
-        }
+        t = re
+            .replace_all(&t, |c: &regex::Captures| {
+                format!("{} {}", c.get(1).map(|m| m.as_str()).unwrap_or(""), word)
+            })
+            .into_owned();
     }
 
     // Percent (digit-anchored capture group replaces upstream `(?<=\d)` lookbehind).
-    if let Ok(re) = Regex::new(r"(\d)\s*%") {
-        t = re.replace_all(&t, "$1 percent").to_string();
-    }
+    t = RE_PERCENT.replace_all(&t, "$1 percent").into_owned();
     for ch in ['•', '◦', '▪', '▫'] {
         t = t.replace(ch, " ");
     }
@@ -1489,42 +1539,35 @@ pub fn normalize_symbols_for_tts(text: &str) -> String {
     }
 
     // Emoji ranges + variation selectors.
-    if let Ok(re) = Regex::new(
-        "[\u{1F1E6}-\u{1F1FF}\u{1F300}-\u{1F5FF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FAFF}\u{2600}-\u{27BF}]",
-    ) {
-        t = re.replace_all(&t, "").to_string();
-    }
-    if let Ok(re) = Regex::new("[\u{FE0F}\u{FE0E}]") {
-        t = re.replace_all(&t, "").to_string();
-    }
-    t
+    t = RE_EMOJI.replace_all(&t, "").into_owned();
+    RE_VAR_SEL.replace_all(&t, "").into_owned()
 }
 
 /// Upstream `prune_identifier_tokens_for_tts`: silence identifier-dense tokens (paths, model
 /// IDs, hashes) that a voice would spell out character by character.
 pub fn prune_identifier_tokens_for_tts(text: &str) -> String {
+    use std::sync::LazyLock;
+    static RE_HASH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:sha(?:-?256|-?512|-?1|3)?|blake2[ab]?|md5|crc32?)[:\s]+[0-9a-fA-F]{7,64}")
+            .expect("valid regex")
+    });
+    static RE_TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./~@-]+").expect("valid regex"));
+
     if text.is_empty() {
         return String::new();
     }
-    let mut t = text.to_string();
-    // Hash-prefixed hex runs (sha256:abc..., md5 abc...).
-    if let Ok(re) = Regex::new(
-        r"(?i)\b(?:sha(?:-?256|-?512|-?1|3)?|blake2[ab]?|md5|crc32?)[:\s]+[0-9a-fA-F]{7,64}",
-    ) {
-        t = re.replace_all(&t, " ").to_string();
-    }
-    if let Ok(re) = Regex::new(r"[A-Za-z0-9_./~@-]+") {
-        t = re
-            .replace_all(&t, |c: &regex::Captures| {
-                if dense_identifier_check(c.get(0).unwrap().as_str()) {
-                    " ".to_string()
-                } else {
-                    c.get(0).unwrap().as_str().to_string()
-                }
-            })
-            .to_string();
-    }
-    t
+    let t = RE_HASH_PREFIX.replace_all(text, " ");
+    RE_TOKEN
+        .replace_all(&t, |c: &regex::Captures| {
+            let tok = c.get(0).map(|m| m.as_str()).unwrap_or("");
+            if dense_identifier_check(tok) {
+                " ".to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .into_owned()
 }
 
 /// Upstream `_is_dense_identifier`: true for machine tokens a voice would spell out.
@@ -1688,13 +1731,13 @@ pub fn flatten_newlines_for_payload(text: &str) -> String {
             i += 1;
         }
     }
-    let mut t = out;
-    if let Ok(re) = Regex::new(r"\.\s*\.") {
-        t = re.replace_all(&t, ".").to_string();
-    }
-    if let Ok(re) = Regex::new(r"[ \t]{2,}") {
-        t = re.replace_all(&t, " ").to_string();
-    }
+    use std::sync::LazyLock;
+    static RE_DBL_DOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.\s*\.").expect("valid regex"));
+    static RE_MULTI_SPACE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[ \t]{2,}").expect("valid regex"));
+    let t = RE_DBL_DOT.replace_all(&out, ".");
+    let t = RE_MULTI_SPACE.replace_all(&t, " ");
     t.trim().to_string()
 }
 
@@ -1895,7 +1938,10 @@ pub fn run_text_to_speech(
     };
     let backend: &dyn TtsProvider = match provider {
         Some(p) => p,
-        None => owned_provider.as_ref().expect("provider set").as_ref(),
+        None => match owned_provider.as_deref() {
+            Some(p) => p,
+            None => return tts_tool_error("TTS provider unavailable"),
+        },
     };
 
     if !backend.is_available() {

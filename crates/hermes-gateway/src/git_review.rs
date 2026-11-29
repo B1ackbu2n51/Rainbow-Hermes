@@ -995,11 +995,15 @@ const BRANCH_SANITIZERS: [(&str, &str); 6] = [
 ];
 
 fn sanitize_branch(name: &str) -> String {
+    static SANITIZERS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        BRANCH_SANITIZERS
+            .iter()
+            .filter_map(|(pat, repl)| Regex::new(pat).ok().map(|re| (re, *repl)))
+            .collect()
+    });
     let mut value = name.to_string();
-    for (pattern, repl) in BRANCH_SANITIZERS {
-        if let Ok(re) = Regex::new(pattern) {
-            value = re.replace_all(&value, repl).to_string();
-        }
+    for (re, repl) in SANITIZERS.iter() {
+        value = re.replace_all(&value, *repl).into_owned();
     }
     value
 }
@@ -1013,10 +1017,14 @@ fn fetch_tracking_ref(root: &Path, remote: &str, branch: &str) -> bool {
 }
 
 fn slugify(name: &str) -> String {
-    let re_non_alnum = Regex::new(r"[^a-z0-9]+").unwrap();
-    let re_edges = Regex::new(r"^-+|-+$").unwrap();
-    let mut slug = re_non_alnum.replace_all(&name.trim().to_lowercase(), "-").to_string();
-    slug = re_edges.replace_all(&slug, "").to_string();
+    static RE_NON_ALNUM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("valid regex"));
+    static RE_EDGES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^-+|-+$").expect("valid regex"));
+    let mut slug = RE_NON_ALNUM
+        .replace_all(&name.trim().to_lowercase(), "-")
+        .to_string();
+    slug = RE_EDGES.replace_all(&slug, "").to_string();
     if slug.len() > 40 {
         slug.truncate(40);
     }

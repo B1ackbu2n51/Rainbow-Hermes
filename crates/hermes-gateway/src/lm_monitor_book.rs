@@ -50,13 +50,28 @@ pub fn now_ms() -> i64 {
 fn ledger_path() -> PathBuf {
     let base = std::env::var("RUSTY_HERMES_HOME")
         .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var("LOCALAPPDATA")
                 .ok()
+                .filter(|s| !s.trim().is_empty())
                 .map(|p| PathBuf::from(p).join("rusty-hermes"))
         })
-        .unwrap_or_else(|| PathBuf::from("."));
+        .or_else(|| {
+            std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| PathBuf::from(p).join("rusty-hermes"))
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| PathBuf::from(p).join(".local").join("share").join("rusty-hermes"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("rusty-hermes"));
+    let _ = std::fs::create_dir_all(&base);
     base.join("lm_monitor_verkehr.jsonl")
 }
 
@@ -642,14 +657,15 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
     let mut seen_urls = std::collections::HashSet::new();
     specs.retain(|(_, _, u)| seen_urls.insert(u.clone()));
 
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(600))
-        .timeout(Duration::from_millis(1200))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+    static FAST_PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(600))
+                .timeout(Duration::from_millis(1200))
+                .build()
+                .unwrap_or_default()
+        });
+    let client = FAST_PROBE_CLIENT.clone();
 
     let futs = specs.into_iter().map(|(name, title, url)| {
         let c = client.clone();
@@ -714,11 +730,14 @@ pub async fn run_benchmark_with_opts(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("Ungültige Backend-URL für Benchmark.".to_string());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("HTTP-Client Fehler: {e}"))?;
+    static BENCH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_default()
+    });
+    let client = BENCH_CLIENT.clone();
 
     let mut chosen_model = model_opt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if chosen_model.is_none() {
@@ -903,17 +922,15 @@ pub async fn run_benchmark_streaming(
         emit("error", json!({ "error": "Ungültige Backend-URL für Messung." }));
         return;
     }
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(180))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            emit("error", json!({ "error": format!("HTTP-Client Fehler: {e}") }));
-            return;
-        }
-    };
+    static STREAM_BENCH_CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(180))
+                .build()
+                .unwrap_or_default()
+        });
+    let client = STREAM_BENCH_CLIENT.clone();
 
     let mut chosen_model = model_opt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if chosen_model.is_none() {

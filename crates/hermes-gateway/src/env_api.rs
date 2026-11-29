@@ -241,12 +241,38 @@ pub async fn set_env_var(
     Ok(Json(row(&key, value.as_deref(), description, is_password, known.is_none())))
 }
 
+/// Prüft, ob ein Key für `/api/env/reveal` freigegeben ist (KNOWN oder explizit im Vault, niemals HERMES_GATEWAY_TOKEN).
+pub(crate) fn is_revealable_env_key(path: &std::path::Path, key: &str) -> bool {
+    if key.trim().is_empty() || key.eq_ignore_ascii_case("HERMES_GATEWAY_TOKEN") {
+        return false;
+    }
+    if KNOWN.iter().any(|(n, _, _)| *n == key) {
+        return true;
+    }
+    parse_env_file(path)
+        .into_iter()
+        .any(|l| matches!(l, EnvLine::Var(k, _) if k == key))
+}
+
 /// GET /api/env/reveal?key=X — echter Wert eines einzelnen Keys (lokal-only; SPA-Copy-Button).
 pub async fn reveal_env_var(
     State(_state): State<crate::gateway_server::AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Query(q): Query<RevealQuery>,
 ) -> (StatusCode, Json<Value>) {
+    if !addr.ip().is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Secret-Reveal ist nur über Loopback (127.0.0.1) erlaubt" })),
+        );
+    }
     let path = env_file_path();
+    if !is_revealable_env_key(&path, &q.key) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": format!("Env-Var '{}' darf nicht über /api/env/reveal abgefragt werden", q.key) })),
+        );
+    }
     match effective_value(&path, &q.key) {
         Some(v) => (StatusCode::OK, Json(json!({ "ok": true, "key": q.key, "value": v }))),
         None => (
@@ -331,5 +357,18 @@ mod tests {
         let custom = &result["MY_CUSTOM_TOKEN"];
         assert_eq!(custom["custom"], true);
         assert_eq!(custom["is_password"], true);
+    }
+
+    #[test]
+    fn reveal_gate_blocks_gateway_token_and_unlisted_process_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".env");
+        std::fs::write(&path, "MY_CUSTOM_SECRET=val\nHERMES_GATEWAY_TOKEN=tok\n").unwrap();
+
+        assert!(!is_revealable_env_key(&path, "HERMES_GATEWAY_TOKEN"));
+        assert!(!is_revealable_env_key(&path, "PATH"));
+        assert!(!is_revealable_env_key(&path, "AWS_SECRET_ACCESS_KEY"));
+        assert!(is_revealable_env_key(&path, "OPENAI_API_KEY"));
+        assert!(is_revealable_env_key(&path, "MY_CUSTOM_SECRET"));
     }
 }

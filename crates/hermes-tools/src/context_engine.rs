@@ -139,15 +139,15 @@ impl ContextEngineRegistry {
     pub fn register(&self, name: &str, engine: Box<dyn ContextEngine>) {
         self.engines
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(name.to_string(), engine);
     }
 
     /// Set the active engine; false when the name is not registered.
     pub fn set_active(&self, name: &str) -> bool {
-        let engines = self.engines.lock().unwrap();
+        let engines = self.engines.lock().unwrap_or_else(|e| e.into_inner());
         if engines.contains_key(name) {
-            *self.active.lock().unwrap() = name.to_string();
+            *self.active.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
             true
         } else {
             false
@@ -156,12 +156,18 @@ impl ContextEngineRegistry {
 
     /// The active engine's name.
     pub fn active_name(&self) -> String {
-        self.active.lock().unwrap().clone()
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Names of all registered engines (sorted for stable output).
     pub fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.engines.lock().unwrap().keys().cloned().collect();
+        let mut names: Vec<String> = self
+            .engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         names.sort();
         names
     }
@@ -172,7 +178,7 @@ impl ContextEngineRegistry {
         F: FnOnce(&mut dyn ContextEngine) -> R,
     {
         let name = self.active_name();
-        let mut engines = self.engines.lock().unwrap();
+        let mut engines = self.engines.lock().unwrap_or_else(|e| e.into_inner());
         let engine = engines.get_mut(&name)?;
         Some(f(engine.as_mut()))
     }

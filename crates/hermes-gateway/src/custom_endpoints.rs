@@ -785,14 +785,15 @@ pub async fn validate_handler(Json(body): Json<ValidateBody>) -> Response {
         candidates.push(format!("{base_url}/v1/models"));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
     let mut outcome: Option<(u16, Value)> = None;
     for (i, url) in candidates.iter().enumerate() {
-        match client.get(url).headers(headers.clone()).send().await {
+        match hermes_tools::shared_http_client()
+            .get(url)
+            .timeout(std::time::Duration::from_secs(8))
+            .headers(headers.clone())
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let status = resp.status();
                 let value: Value = resp.json().await.unwrap_or(Value::Null);

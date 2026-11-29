@@ -36,10 +36,14 @@ impl GatewayServer {
             };
             (eps, scopes)
         };
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(1800))
-            .build()
-            .unwrap_or_default();
+        static DISCOVER_CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(1800))
+                    .build()
+                    .unwrap_or_default()
+            });
+        let client = &*DISCOVER_CLIENT;
         let mut servers: Vec<serde_json::Value> = Vec::with_capacity(endpoints.len());
         for ep in &endpoints {
             let root = format!("http://{}:{}", ep.host, ep.port);
@@ -355,12 +359,15 @@ impl GatewayServer {
             }));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(7))
-            .build()
-            .unwrap_or_default();
+        static PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(7))
+                    .build()
+                    .unwrap_or_default()
+            });
 
-        match Self::fetch_provider_models_live(&client, &base_url, api_key.as_deref(), kind).await {
+        match Self::fetch_provider_models_live(&PROBE_CLIENT, &base_url, api_key.as_deref(), kind).await {
             Ok((status, models)) => Json(json!({
                 "ok": true,
                 "reachable": true,
@@ -466,10 +473,14 @@ impl GatewayServer {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .unwrap_or_default();
+        static BATCH_PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(6))
+                    .build()
+                    .unwrap_or_default()
+            });
+        let client = BATCH_PROBE_CLIENT.clone();
 
         struct ProbeOutcome {
             idx: usize,

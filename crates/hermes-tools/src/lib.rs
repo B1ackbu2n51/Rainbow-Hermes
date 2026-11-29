@@ -45,7 +45,9 @@ pub mod vision;
 pub mod web;
 pub mod x_search;
 pub use clarify::{ClarifyQuestion, format_result, normalize_questions};
-pub use code_kernel::{execute_code, find_python, reset_kernel};
+pub use code_kernel::{
+    execute_code, execute_code_for_session, find_python, reset_kernel, reset_kernel_for_session,
+};
 // WP-1.2: agent-core tools (todo_list, desktop_project, manage_connections, context engines).
 pub use connectors::{ConnectorRegistry, HostedTarget, run_manage_connections};
 pub use context_engine::{
@@ -118,6 +120,107 @@ pub const TAIL_RATIO: f64 = 0.60; // 60% Tail
 
 /// Default wall-clock timeout for shell commands (seconds).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+/// Returns true for environment variable names carrying sensitive API keys, bot tokens,
+/// or gateway credentials that must never be inherited by child shells, PTYs, or Python kernels.
+pub fn is_sensitive_child_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "HERMES_GATEWAY_TOKEN"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "OPENROUTER_API_KEY"
+            | "NOUS_API_KEY"
+            | "XAI_API_KEY"
+            | "GEMINI_API_KEY"
+            | "GOOGLE_API_KEY"
+            | "GROQ_API_KEY"
+            | "DEEPSEEK_API_KEY"
+            | "MISTRAL_API_KEY"
+            | "ELEVENLABS_API_KEY"
+            | "TELEGRAM_BOT_TOKEN"
+            | "DISCORD_BOT_TOKEN"
+            | "SLACK_BOT_TOKEN"
+            | "SLACK_SIGNING_SECRET"
+            | "BRAVE_API_KEY"
+            | "TAVILY_API_KEY"
+            | "FIRECRAWL_API_KEY"
+            | "EXA_API_KEY"
+            | "GH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+    ) {
+        return true;
+    }
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_BOT_TOKEN")
+        || upper.ends_with("_SIGNING_SECRET")
+        || (upper.starts_with("HERMES_")
+            && (upper.ends_with("_TOKEN")
+                || upper.ends_with("_SECRET")
+                || upper.ends_with("_KEY")))
+}
+
+/// Removes sensitive credential/token env vars from a `tokio::process::Command`.
+pub fn sanitize_child_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str()
+            && is_sensitive_child_env_key(ks)
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// Removes sensitive credential/token env vars from a `std::process::Command`.
+pub fn sanitize_std_child_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str()
+            && is_sensitive_child_env_key(ks)
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// Builds a double-null-terminated UTF-16 environment block (`CREATE_UNICODE_ENVIRONMENT`)
+/// for Win32 `CreateProcessW`, stripping all sensitive keys.
+#[cfg(windows)]
+pub fn build_sanitized_windows_env_block() -> Vec<u16> {
+    let mut pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !is_sensitive_child_env_key(k))
+        .collect();
+    pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut block: Vec<u16> = Vec::with_capacity(4096);
+    for (k, v) in pairs {
+        if k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Geteilter HTTP-Client-Pool für Tool-Aufrufe (Keep-Alive & TLS-Session-Reuse;
+/// Timeouts werden pro Request über `RequestBuilder::timeout` gesetzt).
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    });
+    &CLIENT
+}
 
 /// Result of a command execution, including the process exit status.
 #[derive(Debug, Clone)]
@@ -339,6 +442,7 @@ impl ToolExecutor {
         };
 
         process.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        sanitize_child_env(&mut process);
 
         if let Some(dir) = working_dir {
             process.current_dir(dir);
@@ -563,6 +667,40 @@ mod tests {
             started.elapsed() < Duration::from_secs(6),
             "timeout kill took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn sensitive_child_env_keys_are_identified() {
+        assert!(is_sensitive_child_env_key("HERMES_GATEWAY_TOKEN"));
+        assert!(is_sensitive_child_env_key("OPENAI_API_KEY"));
+        assert!(is_sensitive_child_env_key("TELEGRAM_BOT_TOKEN"));
+        assert!(is_sensitive_child_env_key("CUSTOM_SERVICE_API_KEY"));
+        assert!(is_sensitive_child_env_key("HERMES_MY_SECRET"));
+        assert!(!is_sensitive_child_env_key("PATH"));
+        assert!(!is_sensitive_child_env_key("HOME"));
+        assert!(!is_sensitive_child_env_key("USERPROFILE"));
+        assert!(!is_sensitive_child_env_key("CARGO_HOME"));
+        assert!(!is_sensitive_child_env_key("TERM"));
+    }
+
+    #[tokio::test]
+    async fn sanitize_child_env_strips_secrets_from_terminal_exec() {
+        static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("HERMES_TEST_API_KEY", "super-secret-leak-check") };
+        let cmd = if cfg!(target_os = "windows") {
+            "Write-Output \"VAL=$($env:HERMES_TEST_API_KEY)\""
+        } else {
+            "printf 'VAL=%s\n' \"$HERMES_TEST_API_KEY\""
+        };
+        let out = ToolExecutor::execute_command(cmd, None).await;
+        unsafe { std::env::remove_var("HERMES_TEST_API_KEY") };
+        let res = out.unwrap();
+        assert!(
+            !res.output.contains("super-secret-leak-check"),
+            "secret env var leaked to child process: {:?}",
+            res.output
         );
     }
 }

@@ -41,6 +41,20 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     r"*\.hermes\vault*",
     r"*\rusty-hermes\auth.json",
     r"*\.hermes\auth.json",
+    r"*\.config\google-chrome*",
+    r"*\.config\chromium*",
+    r"*\.config\BraveSoftware*",
+    r"*\.mozilla\firefox*",
+    r"*\.local\share\keyrings*",
+    r"*\Library\Keychains*",
+    r"*\Library\Application Support\Google\Chrome*",
+    r"*\.kube",
+    r"*\.kube\*",
+    r"*\.docker\config.json",
+    r"*\.git-credentials",
+    r"*\.netrc",
+    r"*\.npmrc",
+    r"*\.pypirc",
 ];
 
 /// Destruktive Terminal-Patterns (case-insensitive, Defense-in-Depth / Best-Effort).
@@ -1137,6 +1151,20 @@ mod tests {
         assert!(g.command_blocked_path_reason(r"type $env:APPDATA\Microsoft\Protect\masterkey").is_some());
         assert!(g.command_blocked_path_reason(r"cat %LOCALAPPDATA%\rusty-hermes\vault\k").is_some());
         assert!(g.command_blocked_path_reason(r#"cat "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Login Data""#).is_some());
+    }
+
+    #[test]
+    fn default_blocked_paths_cover_linux_and_macos_profiles_and_cli_creds() {
+        let g = GuardrailConfig::from_configs(&HashMap::new());
+        assert!(g.path_blocked("/home/alice/.config/google-chrome/Default/Login Data"));
+        assert!(g.path_blocked("/home/alice/.mozilla/firefox/abc.default/logins.json"));
+        assert!(g.path_blocked("/home/alice/.kube/config"));
+        assert!(g.path_blocked("/home/alice/.docker/config.json"));
+        assert!(g.path_blocked("/home/alice/.git-credentials"));
+        assert!(g.path_blocked("/home/alice/.netrc"));
+        assert!(g.path_blocked("/home/alice/.npmrc"));
+        assert!(g.path_blocked("/home/alice/.pypirc"));
+        assert!(g.path_blocked("/Users/alice/Library/Keychains/login.keychain-db"));
     }
 
 }

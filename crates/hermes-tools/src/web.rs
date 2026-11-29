@@ -18,13 +18,19 @@ pub struct SearchResult {
 
 // ─────────────────────────────── web_search ───────────────────────────────
 
+static WEB_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+});
+
 /// Sucht im Web über DuckDuckGo HTML und fällt bei Rate-Limit/Blockade automatisch auf
 /// DuckDuckGo Lite, Bing RSS und Wikipedia OpenSearch zurück.
 pub async fn web_search(query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = &*WEB_HTTP_CLIENT;
     let encoded = urlencode(query);
     let urls = SearchEndpoints {
         ddg_html: format!("https://html.duckduckgo.com/html/?q={}", encoded),
@@ -36,7 +42,7 @@ pub async fn web_search(query: &str, limit: usize) -> Result<Vec<SearchResult>> 
             encoded
         ),
     };
-    web_search_with_endpoints(&client, query, limit, &urls).await
+    web_search_with_endpoints(client, query, limit, &urls).await
 }
 
 struct SearchEndpoints {
@@ -269,12 +275,9 @@ fn decode_ddg_redirect(href: &str) -> String {
 
 /// Ruft eine URL ab und konvertiert HTML in lesbaren Text (MVP: html2text).
 pub async fn web_extract(url: &str, char_limit: usize) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(45))
-        .build()?;
-    let resp = client
+    let resp = WEB_HTTP_CLIENT
         .get(url)
+        .timeout(std::time::Duration::from_secs(45))
         .send()
         .await
         .with_context(|| format!("Request fehlgeschlagen: {}", url))?;

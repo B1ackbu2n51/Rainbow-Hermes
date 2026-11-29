@@ -592,15 +592,19 @@ impl PtySession {
         let _ = command;
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
             use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
             use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
             use windows_sys::Win32::System::Pipes::CreatePipe;
             use windows_sys::Win32::System::Threading::{
-                CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOEXW, UpdateProcThreadAttribute,
+                CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, STARTUPINFOEXW, UpdateProcThreadAttribute,
             };
 
-            // Pipes: Input (Parent→Console) + Output (Console→Parent), beide inheritable.
+            static WIN_PTY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+            let _spawn_guard = WIN_PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Pipes: Input (Parent→Console) + Output (Console→Parent), beide inheritable,
+            // aber Parent-Enden werden sofort via HANDLE_FLAG_INHERIT=0 vor Vererbung geschützt.
             let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
             let mut h_in_read: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_in_write: HANDLE = INVALID_HANDLE_VALUE;
@@ -611,6 +615,11 @@ impl PtySession {
                 || unsafe { CreatePipe(&mut h_out_read, &mut h_out_write, &sa, 0) } == 0
             {
                 return Err("CreatePipe für ConPTY fehlgeschlagen".into());
+            }
+            // SAFETY: Parent-Pipe-Enden dürfen nicht an Kindprozesse/andere Tasks vererbt werden.
+            unsafe {
+                SetHandleInformation(h_in_write, HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(h_out_read, HANDLE_FLAG_INHERIT, 0);
             }
 
             // Backend-Auswahl: Standard = Pipe-Mode (explizite std-Handles), ConPTY opt-in via
@@ -666,7 +675,8 @@ impl PtySession {
 
             let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
             let cmd_wide = format!("{command}\0").encode_utf16().collect::<Vec<u16>>();
-            // SAFETY: Alle Pointer valid; CommandLine wird von CreateProcess kopiert.
+            let mut env_block = hermes_tools::build_sanitized_windows_env_block();
+            // SAFETY: Alle Pointer valid; CommandLine und UTF-16-Env-Block werden von CreateProcess kopiert.
             let created = unsafe {
                 if use_conpty {
                     CreateProcessW(
@@ -675,8 +685,8 @@ impl PtySession {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         1, // bInheritHandles — Pipes müssen geerbt werden.
-                        EXTENDED_STARTUPINFO_PRESENT,
-                        std::ptr::null_mut(),
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                        env_block.as_mut_ptr() as *mut std::ffi::c_void,
                         std::ptr::null(),
                         &si_ex as *const STARTUPINFOEXW as *const _,
                         &mut pi,
@@ -688,8 +698,8 @@ impl PtySession {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         1, // bInheritHandles — Pipes müssen geerbt werden.
-                        0,
-                        std::ptr::null_mut(),
+                        CREATE_UNICODE_ENVIRONMENT,
+                        env_block.as_mut_ptr() as *mut std::ffi::c_void,
                         std::ptr::null(),
                         &si_pipe,
                         &mut pi,
@@ -812,10 +822,14 @@ impl PtySession {
                 }
             };
 
-            // SAFETY: POSIX PTY-Master öffnen, berechtigen, entsperren und Slave-Pfad kopieren.
+            // SAFETY: POSIX PTY-Master öffnen, FD_CLOEXEC setzen, berechtigen, entsperren und Slave-Pfad kopieren.
             let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
             if master_fd < 0 {
                 return Err(format!("posix_openpt fehlgeschlagen: {}", std::io::Error::last_os_error()));
+            }
+            // SAFETY: FD_CLOEXEC verhindert Vererbung an gleichzeitig gestartete Tasks.
+            unsafe {
+                libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
 
             let slave_cstr = {
@@ -837,8 +851,8 @@ impl PtySession {
                 }
             };
 
-            // SAFETY: Slave-TTY öffnen und Startgröße setzen.
-            let slave_fd = unsafe { libc::open(slave_cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            // SAFETY: Slave-TTY mit O_CLOEXEC öffnen und Startgröße setzen.
+            let slave_fd = unsafe { libc::open(slave_cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
             if slave_fd < 0 {
                 let err = std::io::Error::last_os_error();
                 unsafe { libc::close(master_fd) };
@@ -875,8 +889,9 @@ impl PtySession {
             let mut cmd = Command::new(bin);
             cmd.arg(arg)
                 .env("TERM", "xterm-256color")
-                .env("COLORTERM", "truecolor")
-                .stdin(unsafe { Stdio::from_raw_fd(fd_in) })
+                .env("COLORTERM", "truecolor");
+            hermes_tools::sanitize_std_child_env(&mut cmd);
+            cmd.stdin(unsafe { Stdio::from_raw_fd(fd_in) })
                 .stdout(unsafe { Stdio::from_raw_fd(fd_out) })
                 .stderr(unsafe { Stdio::from_raw_fd(fd_err) });
 

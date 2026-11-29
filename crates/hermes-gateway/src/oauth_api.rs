@@ -1130,7 +1130,7 @@ async fn run_device_poller(state: OauthState, sid: String, configs: HashMap<Stri
     let Some(sess_arc) = state.sessions.lock().await.get(&sid).cloned() else {
         return; // vanished before the poller started — no-op (upstream `_oauth_poller`)
     };
-    let client = reqwest::Client::new();
+    let client = hermes_tools::shared_http_client().clone();
 
     let result: Result<(), ApiError> = async {
         let s0 = sess_arc.lock().await;
@@ -1405,7 +1405,7 @@ pub async fn start_oauth_login(
         );
     }
 
-    let client = reqwest::Client::new();
+    let client = hermes_tools::shared_http_client().clone();
     match meta.flow {
         Flow::DeviceCode => {
             let (user_code, verification_url, expires_in, interval, extra) =
@@ -1619,7 +1619,7 @@ pub async fn submit_oauth_code(
     let token_url = config_str(&configs, "oauth.anthropic.token_url", ANTHROPIC_TOKEN_URL);
 
     // Anthropic's token endpoint takes a JSON body (upstream `_post_oauth_token`).
-    let client = reqwest::Client::new();
+    let client = hermes_tools::shared_http_client().clone();
     let payload = json!({
         "grant_type": "authorization_code",
         "client_id": ANTHROPIC_CLIENT_ID,

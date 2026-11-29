@@ -7,6 +7,7 @@ __pycache__/
 crates/hermes-desktop/gen/
 /crates/hermes-installer/payload/
 /crates/hermes-installer/payload-linux/
+lm_monitor_verkehr.jsonl
 _audit/
 _harness_audit/
 _junk_*/
