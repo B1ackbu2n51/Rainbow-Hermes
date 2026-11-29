@@ -3513,21 +3513,88 @@
             } catch (err) { showButterbarNotice("⚠ Löschen fehlgeschlagen: " + err.message); }
         }
 
-        /* ── WP-8.2b: Update-Flow gegen /api/update/run (Git-Kanal) ─────────── */
+        /* ── WP-8.2b: Update-Flow gegen /api/update/run (GitHub Releases & Git-Kanal) ── */
+        async function loadUpdateSettings() {
+            let cfg = window.__configCache || {};
+            if (!Object.keys(cfg).length) {
+                try {
+                    const res = await fetch(`${API_BASE}/api/config`);
+                    if (res.ok) cfg = await res.json();
+                } catch {}
+            }
+            const chEl = document.getElementById("update-channel-select");
+            const ghEl = document.getElementById("update-github-repo");
+            const rpEl = document.getElementById("update-repo-path");
+            if (chEl) chEl.value = cfg['update.channel'] || 'auto';
+            if (ghEl) ghEl.value = cfg['update.github_repo'] || 'B1ackbu2n51/Rainbow-Hermes';
+            if (rpEl) rpEl.value = cfg['update.repo_path'] || '';
+        }
+
+        async function saveUpdateSettings() {
+            const chEl = document.getElementById("update-channel-select");
+            const ghEl = document.getElementById("update-github-repo");
+            const rpEl = document.getElementById("update-repo-path");
+            const entries = [
+                ['update.channel', chEl ? chEl.value : 'auto'],
+                ['update.github_repo', ghEl ? (ghEl.value.trim() || 'B1ackbu2n51/Rainbow-Hermes') : 'B1ackbu2n51/Rainbow-Hermes'],
+                ['update.repo_path', rpEl ? rpEl.value.trim() : ''],
+            ];
+            try {
+                for (const [key, value] of entries) {
+                    const res = await fetch(`${API_BASE}/api/config`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ key, value })
+                    });
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    if (window.__configCache) window.__configCache[key] = value;
+                }
+                showButterbarNotice("✔ Update-Einstellungen gespeichert.");
+            } catch (err) {
+                showButterbarNotice("⚠ Speichern fehlgeschlagen: " + err.message);
+            }
+        }
+
         async function runUpdateCheck(dryRun) {
             const statusEl = document.getElementById("update-status");
             const resultEl = document.getElementById("update-result");
             const btnDry = document.getElementById("update-btn-dryrun");
             const btnRun = document.getElementById("update-btn-run");
+            const chEl = document.getElementById("update-channel-select");
+            const ghEl = document.getElementById("update-github-repo");
+            const rpEl = document.getElementById("update-repo-path");
             if (!statusEl || !resultEl) return;
-            statusEl.textContent = dryRun ? "Prüfe Git-Kanal (Dryrun)…" : "Führe Update aus (fetch → ff-only merge + Backup)…";
+            statusEl.textContent = dryRun ? "Prüfe Updates (Dryrun)…" : "Führe Update aus…";
+            statusEl.style.color = 'var(--text-secondary)';
             resultEl.style.display = 'none';
             const busy = (b, on) => { if (b) { b.disabled = on; b.style.opacity = on ? '0.5' : ''; } };
             busy(btnDry, true); busy(btnRun, true);
             try {
-                const res = await fetch(`${API_BASE}/api/update/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dry_run: !!dryRun }) });
+                const payload = {
+                    dry_run: !!dryRun,
+                    save_config: true,
+                    channel: chEl ? chEl.value : 'auto',
+                    github_repo: ghEl ? (ghEl.value.trim() || 'B1ackbu2n51/Rainbow-Hermes') : 'B1ackbu2n51/Rainbow-Hermes',
+                    repo_path: rpEl ? rpEl.value.trim() : ''
+                };
+                const res = await fetch(`${API_BASE}/api/update/run`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
                 const data = await res.json();
-                if (data.ok && !data.updated) {
+                if (data.ok && data.channel === 'github') {
+                    if (data.updated) {
+                        statusEl.textContent = `✔ Heruntergeladen: v${data.from} → v${data.to} (${data.asset_name || 'Installer'})` + (data.launched ? ' — Installer gestartet.' : '.');
+                        statusEl.style.color = '#10b981';
+                    } else if (data.update_available) {
+                        statusEl.textContent = `⬆ Update verfügbar auf GitHub: v${data.current_version} → v${data.latest_version} (${data.tag || ''}).`;
+                        statusEl.style.color = '#f59e0b';
+                    } else {
+                        statusEl.textContent = `✔ Aktuell (v${data.current_version} — GitHub: v${data.latest_version}).`;
+                        statusEl.style.color = '#10b981';
+                    }
+                } else if (data.ok && !data.updated && !data.dry_run) {
                     statusEl.textContent = "✔ Aktuell — keine ausstehenden Commits.";
                     statusEl.style.color = '#10b981';
                 } else if (data.ok && data.dry_run) {
@@ -3537,7 +3604,7 @@
                     statusEl.textContent = `✔ Aktualisiert: ${data.commits} Commit(s), ${data.from} → ${data.to}. Backup: ${data.backup_dir}`;
                     statusEl.style.color = '#10b981';
                 } else {
-                    statusEl.textContent = "✖ Update fehlgeschlagen.";
+                    statusEl.textContent = "✖ Update fehlgeschlagen: " + (data.error || "Unbekannter Fehler");
                     statusEl.style.color = '#ef4444';
                 }
                 resultEl.textContent = JSON.stringify(data, null, 2);

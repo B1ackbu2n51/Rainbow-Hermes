@@ -33,3 +33,15 @@ This project and workspace supports Graphify knowledge graphs at `graphify-out/`
   3. **Nachfragen:** Vor jedem Patch ausdrücklich die Freigabe des Nutzers einholen.
 - **Keine EOL-Runtimes / ungeprüfte Vendor-Dateien:** Keine End-of-Life-Versionen empfehlen; bei vendored Libraries (z. B. `purify.min.js`) Version und Integritäts-Hash prüfen.
 - **Detail-Anleitung:** Lade bei Audits oder nach Freigabe für Updates den Skill `dependency-security-hygiene`.
+
+## Host Environment (OS-spezifisch)
+
+<!-- os:windows -->
+- **Plattform:** Windows — `terminal_exec` nutzt PowerShell (UTF-8), das UI-Terminal läuft über ConPTY/Pipe (`PowerShell`, `CMD`, `PowerShell 7`).
+- **Standardpfade:** Benutzer-State unter `%LOCALAPPDATA%\rusty-hermes\` (Profile unter `profiles\<name>\`), Binaries in `%LOCALAPPDATA%\rusty-hermes\bin\`.
+<!-- /os:windows -->
+
+<!-- os:linux -->
+- **Plattform:** Linux — `terminal_exec` nutzt `bash -c` (UTF-8), das UI-Terminal läuft über POSIX PTY (`bash`, `zsh`, `sh`). Nutze POSIX-Pfade und Linux-Tools (`ls`, `grep`, `find`, `systemctl`, `ip`).
+- **Standardpfade:** Benutzer-State unter `~/.hermes/` (oder `$RUSTY_HERMES_HOME`), CLI/Binaries unter `~/.local/bin/` oder `/usr/bin/`.
+<!-- /os:linux -->

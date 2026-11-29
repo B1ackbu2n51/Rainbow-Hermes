@@ -499,10 +499,23 @@
                             </ul>
                         </details>
                     </div>
-                    <!-- WP-8.2b: Echter Update-Flow gegen /api/update/run (Git-Kanal) -->
+                    <!-- WP-8.2b: Echter Update-Flow gegen /api/update/run (GitHub Releases & Git-Kanal) -->
                     <div class="card" id="about-update-card">
-                        <div style="font-weight:700; font-size:0.85rem; margin-bottom:0.4rem;">🔄 Updates (Git-Kanal)</div>
-                        <p style="font-size:0.72rem; color:var(--text-secondary); margin:0 0 0.6rem;">Automatische Updates laufen über den Git-Kanal (fetch → ff-only merge) mit Pre-Update-Backup (für Git-Checkouts; Installer-Installationen über den jeweiligen Release-Installer aktualisieren).</p>
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.4rem;">
+                            <div style="font-weight:700; font-size:0.85rem;">🔄 Updates (GitHub Releases &amp; Git-Kanal)</div>
+                            <a href="https://github.com/B1ackbu2n51/Rainbow-Hermes/releases" target="_blank" rel="noopener" style="font-size:0.72rem; color:var(--accent);">GitHub Releases ↗</a>
+                        </div>
+                        <p style="font-size:0.72rem; color:var(--text-secondary); margin:0 0 0.6rem;">Im Modus <code>auto</code> prüft Rusty Hermes bei Installer-Installationen direkt <code>B1ackbu2n51/Rainbow-Hermes</code> (GitHub Releases + SHA-256) und bei lokalen Git-Checkouts den Git-Kanal (<code>fetch → ff-only merge</code> mit Backup).</p>
+                        <div style="display:grid; grid-template-columns:130px 1fr 1fr auto; gap:0.45rem; align-items:center; margin-bottom:0.6rem;">
+                            <select id="update-channel-select" class="input-field" style="font-size:0.74rem; padding:0.35rem 0.45rem;">
+                                <option value="auto">auto (empfohlen)</option>
+                                <option value="github">github (Releases)</option>
+                                <option value="git">git (Checkout)</option>
+                            </select>
+                            <input id="update-github-repo" class="input-field" type="text" placeholder="B1ackbu2n51/Rainbow-Hermes" style="font-size:0.74rem; padding:0.35rem 0.5rem;">
+                            <input id="update-repo-path" class="input-field" type="text" placeholder="Optional: lokaler Git-Pfad" style="font-size:0.74rem; padding:0.35rem 0.5rem;">
+                            <button class="btn-outline" id="update-btn-save" onclick="saveUpdateSettings()">💾 Speichern</button>
+                        </div>
                         <div id="update-status" style="font-size:0.78rem; color:var(--text-secondary); margin-bottom:0.6rem;">Status: noch keine Prüfung durchgeführt.</div>
                         <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
                             <button class="btn-outline" id="update-btn-dryrun" onclick="runUpdateCheck(true)">🔍 Nur prüfen (Dryrun)</button>

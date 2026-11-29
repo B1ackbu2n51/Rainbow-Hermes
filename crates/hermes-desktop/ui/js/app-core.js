@@ -140,7 +140,10 @@
                 if (typeof stopCenterPolling === 'function') stopCenterPolling();
             }
             if (viewId === 'settings') renderSettingsNav();
-            if (viewId === 'about' && typeof loadSystemDiagnostics === 'function') loadSystemDiagnostics();
+            if (viewId === 'about') {
+                if (typeof loadSystemDiagnostics === 'function') loadSystemDiagnostics();
+                if (typeof loadUpdateSettings === 'function') loadUpdateSettings();
+            }
         }
 
         /* ── WP-8.3b: Deep-Link-Einstiegspunkt (hermes://) — vom nativen Shell-Faden per JS-eval aufgerufen ──

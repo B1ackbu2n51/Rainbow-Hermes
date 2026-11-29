@@ -1156,11 +1156,44 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
 
 // ─────────────────────────────── update ────────────────────────────────
 
-/// `hermes update` — wrappt den WP-4.5 Git-Kanal (hermes_gateway::updater).
+/// `hermes update` — wrappt den WP-4.5 Update-Flow (GitHub Releases & Git-Kanal).
 pub fn cmd_update(db: &StateDb, check: bool) -> Result<i32> {
     let result = hermes_gateway::updater::run_update(db, check);
+    let channel = result.get("channel").and_then(Value::as_str).unwrap_or("?");
 
     match result.get("ok").and_then(Value::as_bool) {
+        Some(true) if channel == "github" => {
+            let repo = result.get("repo").and_then(Value::as_str).unwrap_or("B1ackbu2n51/Rainbow-Hermes");
+            let cur = result.get("current_version").or_else(|| result.get("from")).and_then(Value::as_str).unwrap_or("?");
+            let latest = result.get("latest_version").or_else(|| result.get("to")).and_then(Value::as_str).unwrap_or("?");
+            let url = result.get("release_url").and_then(Value::as_str).unwrap_or("");
+            if result.get("updated").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "{} GitHub-Update ({}): v{} → v{}",
+                    "✔".green(),
+                    repo,
+                    cur,
+                    latest
+                );
+                if let Some(p) = result.get("downloaded_path").and_then(Value::as_str) {
+                    println!("  Installer: {p}");
+                }
+                if let Some(s) = result.get("sha256").and_then(Value::as_str) {
+                    let verified = result.get("checksum_verified").and_then(Value::as_bool);
+                    println!("  SHA-256: {s} (verifiziert: {:?})", verified);
+                }
+                if result.get("launched").and_then(Value::as_bool) == Some(true) {
+                    println!("  {} Installer wurde gestartet.", "▶".cyan());
+                }
+            } else if result.get("update_available").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "Update verfügbar auf GitHub ({repo}): v{cur} → v{latest} ({url})"
+                );
+            } else {
+                println!("Bereits aktuell (v{cur}, GitHub: {repo} / v{latest}).");
+            }
+            Ok(0)
+        }
         Some(true) => {
             if result.get("updated").and_then(Value::as_bool) == Some(true) {
                 println!(
