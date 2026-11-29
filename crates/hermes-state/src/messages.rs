@@ -420,6 +420,21 @@ impl StateDb {
         Ok(())
     }
 
+    /// Marks any `running` delegations left over from a prior crash/restart as `interrupted`.
+    pub fn recover_orphaned_running_delegations(&self) -> Result<usize> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let updated = conn.execute(
+            r#"UPDATE async_delegations
+               SET status = 'interrupted',
+                   error = COALESCE(error, 'Gateway restarted before delegation completed'),
+                   finished_at = COALESCE(finished_at, ?1)
+               WHERE status = 'running'"#,
+            params![now],
+        )?;
+        Ok(updated)
+    }
+
     /// Liest eine Delegation aus (None = unbekannt).
     pub fn get_delegation(&self, id: &str) -> Result<Option<Delegation>> {
         let conn = self.conn.lock();

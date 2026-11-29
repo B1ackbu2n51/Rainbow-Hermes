@@ -69,6 +69,7 @@ impl GatewayServer {
         Router::new()
             .route("/api/status", get(Self::status_handler))
             // WP-4.4: Portal-Status (read-only) — Port von upstream `GET /api/portal`.
+            .route("/api/auth/bootstrap", get(Self::auth_bootstrap_handler))
             .route("/api/portal", get(Self::portal_status_handler))
             .route(
                 "/api/providers/local-inference/discover",
@@ -140,6 +141,18 @@ impl GatewayServer {
             .route(
                 "/api/sessions/{id}/messages",
                 get(Self::session_messages_handler),
+            )
+            .route(
+                "/api/sessions/{id}/inbox",
+                get(Self::session_inbox_list_handler).post(Self::session_inbox_post_handler),
+            )
+            .route(
+                "/api/platforms/pairings",
+                get(Self::platforms_pairings_list_handler),
+            )
+            .route(
+                "/api/platforms/pairings/{code}/approve",
+                post(Self::platforms_pairing_approve_handler),
             )
             .route("/api/analytics/usage", get(Self::analytics_usage_handler))
             .route("/api/chat", post(Self::chat_prompt_handler))
@@ -718,6 +731,7 @@ impl GatewayServer {
             // WP-8.2b: PTY-Terminals (ConPTY via WebSocket) + Browser Real-Profile-Panel.
             .merge(crate::pty_api::routes())
             .merge(crate::browser_profile_api::routes())
+            .merge(crate::goals_api::routes())
             // K-01: Permissives CORS entfernt (SPA ist same-origin, Script-Clients brauchen kein CORS).
             // Eingebettete Web-UI + SPA-Fallback direkt im Gateway (für `serve`, `gateway` & `desktop`).
             .fallback(web_ui::static_or_index_handler)

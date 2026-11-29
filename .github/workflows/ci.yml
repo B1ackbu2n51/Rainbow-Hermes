@@ -5,13 +5,36 @@ on:
     branches: [main, rust-all]
   pull_request:
 
+env:
+  RUSTY_HERMES_NO_BROWSER: "1"
+
 jobs:
-  rust-and-ui:
+  ui-tests:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check UI JS syntax
+        run: |
+          for f in crates/hermes-desktop/ui/js/*.js; do
+            node --check "$f"
+          done
+      - name: Run UI controller tests
+        run: node crates/hermes-desktop/tests/ui_controllers_test.mjs
+
+  rust-workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -24,13 +47,16 @@ jobs:
             librsvg2-dev
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          components: clippy
 
-      - name: Run UI controller tests
-        run: node crates/hermes-desktop/tests/ui_controllers_test.mjs
+      - uses: Swatinem/rust-cache@v2
 
       - name: Check Rust workspace
-        run: cargo check --workspace --exclude hermes-installer
+        run: cargo check --workspace --all-targets --exclude hermes-installer
+
+      - name: Run Rust workspace unit & library tests
+        run: cargo test --workspace --lib --exclude hermes-installer
+
+      - name: Run Clippy correctness checks
+        run: cargo clippy --workspace --exclude hermes-installer -- -W clippy::correctness

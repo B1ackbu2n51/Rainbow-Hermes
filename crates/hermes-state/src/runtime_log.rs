@@ -96,6 +96,101 @@ pub fn append_log(level: &str, target: &str, message: &str) {
             let _ = writeln!(file, "{line}");
         }
     }
+    if std::env::var_os("HERMES_LOG_JSON").is_some_and(|v| v == "1" || v == "true") {
+        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+        eprintln!("{{\"ts\":\"{ts}\",\"level\":\"{lvl}\",\"target\":\"{tgt}\",\"msg\":\"{escaped}\"}}");
+    }
+}
+
+/// Zero-dep `tracing::Subscriber` forwarding crate logs into `runtime_log::append_log`.
+struct RuntimeLogSubscriber {
+    max_level: tracing::Level,
+}
+
+impl RuntimeLogSubscriber {
+    fn from_env() -> Self {
+        let raw = std::env::var("HERMES_LOG_LEVEL")
+            .or_else(|_| std::env::var("RUST_LOG"))
+            .unwrap_or_else(|_| "info".to_string())
+            .to_ascii_lowercase();
+        let max_level = if raw.contains("trace") {
+            tracing::Level::TRACE
+        } else if raw.contains("debug") {
+            tracing::Level::DEBUG
+        } else if raw.contains("warn") {
+            tracing::Level::WARN
+        } else if raw.contains("error") {
+            tracing::Level::ERROR
+        } else {
+            tracing::Level::INFO
+        };
+        Self { max_level }
+    }
+}
+
+#[derive(Default)]
+struct FieldBuf {
+    msg: Option<String>,
+    fields: Vec<String>,
+}
+
+impl tracing::field::Visit for FieldBuf {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.msg = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.msg = Some(value.to_string());
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl tracing::Subscriber for RuntimeLogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= self.max_level
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let meta = event.metadata();
+        if !self.enabled(meta) {
+            return;
+        }
+        let mut buf = FieldBuf::default();
+        event.record(&mut buf);
+        let text = match (buf.msg, buf.fields.is_empty()) {
+            (Some(m), true) => m,
+            (Some(m), false) => format!("{m} ({})", buf.fields.join(", ")),
+            (None, false) => buf.fields.join(", "),
+            (None, true) => String::new(),
+        };
+        append_log(meta.level().as_str(), meta.target(), &text);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Installs the global `tracing` subscriber forwarding into `runtime_log` (idempotent).
+pub fn init_tracing_subscriber() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(RuntimeLogSubscriber::from_env());
+    });
 }
 
 /// Returns up to `limit` most recent log lines in chronological order, optionally filtered by level.

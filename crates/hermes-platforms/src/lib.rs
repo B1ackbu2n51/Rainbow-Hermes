@@ -128,29 +128,84 @@ impl BotRunner {
             }));
         }
 
-        // Consumer: eingehende Messages → Agent-Turn → Relay.
+        // Consumer: eingehende Messages → Authorization/Pairing → Stop/Live-Steer oder paralleler Session-Turn.
         let runner = Arc::clone(self);
         let mut rx = rx;
         handles.push(tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                runner.handle_message(msg).await;
+                if !runner.authorize_or_pair(&msg).await {
+                    continue;
+                }
+                let session_id = msg.session_id();
+                let trimmed = msg.text.trim();
+                if trimmed.eq_ignore_ascii_case("/stop") || trimmed.eq_ignore_ascii_case("/abort") {
+                    let stopped = hermes_agent::request_abort(&session_id);
+                    if stopped {
+                        let _ = runner.send(&msg.platform, &msg.chat_id, "⏹️ Gestoppt.").await;
+                    }
+                    continue;
+                }
+                if hermes_agent::is_turn_active(&session_id) {
+                    let (interrupt, steer_text) = if let Some(rest) = trimmed.strip_prefix("/steer! ") {
+                        (true, rest.trim().to_string())
+                    } else if let Some(rest) = trimmed.strip_prefix('!') {
+                        (true, rest.trim().to_string())
+                    } else {
+                        (false, msg.text.clone())
+                    };
+                    if !steer_text.is_empty()
+                        && hermes_agent::steer_turn_with_options(
+                            &session_id,
+                            steer_text,
+                            Vec::new(),
+                            interrupt,
+                        )
+                    {
+                        emit_agent_event(json!({
+                            "type": "platform_message",
+                            "session_id": session_id,
+                            "platform": msg.platform,
+                            "chat_id": msg.chat_id,
+                            "user": msg.username.clone().unwrap_or_else(|| msg.user_id.clone()),
+                            "steered": true,
+                            "interrupt": interrupt,
+                            "text_preview": msg.text.chars().take(200).collect::<String>(),
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }));
+                        continue;
+                    }
+                }
+                let r = Arc::clone(&runner);
+                tokio::spawn(async move {
+                    r.handle_authorized_message(msg).await;
+                });
+            }
+        }));
+
+        // Hintergrund-Retry-Worker für fehlgeschlagene Delivery-Ledger-Einträge (letzte 60 Min).
+        let retry_runner = Arc::clone(self);
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Ok(pending) = retry_runner.db.list_retryable_platform_deliveries(3600.0, 20) {
+                    for d in pending {
+                        if retry_runner.send(&d.platform, &d.chat_id, &d.content).await.is_ok() {
+                            let _ = retry_runner.db.finish_platform_delivery(&d.id, true, None);
+                        }
+                    }
+                }
             }
         }));
 
         handles
     }
 
-    /// Verarbeitet ein eingehendes Message: Session sicherstellen, Agent-Turn, Antwort relayen.
-    async fn handle_message(&self, msg: PlatformMessage) {
-        let session_id = msg.session_id();
-
-        // Allowlist-Filter (messaging.{platform}.allowlist): leere Liste = alle erlaubt.
-        if let Some(raw) = self
-            .db
-            .get_all_configs()
-            .unwrap_or_default()
-            .get(&format!("messaging.{}.allowlist", msg.platform))
-        {
+    /// Prüft Allowlist, Open-Access oder DB-Pairing (Fail-Closed).
+    async fn authorize_or_pair(&self, msg: &PlatformMessage) -> bool {
+        let configs = self.db.get_all_configs().unwrap_or_default();
+        if let Some(raw) = configs.get(&format!("messaging.{}.allowlist", msg.platform)) {
             let entries: Vec<String> = raw
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -167,10 +222,47 @@ impl BotRunner {
                         msg.platform,
                         msg.username.clone().unwrap_or_else(|| msg.user_id.clone())
                     );
-                    return;
                 }
+                return allowed;
             }
         }
+
+        if config_bool(&configs, &format!("messaging.{}.open_access", msg.platform))
+            || self
+                .db
+                .is_platform_user_paired(&msg.platform, &msg.user_id)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+
+        if let Ok(rec) = self.db.get_or_create_pairing_code(
+            &msg.platform,
+            &msg.user_id,
+            &msg.chat_id,
+            msg.username.as_deref(),
+        ) {
+            emit_agent_event(json!({
+                "type": "platform_pairing_requested",
+                "session_id": msg.session_id(),
+                "platform": msg.platform,
+                "user_id": msg.user_id,
+                "chat_id": msg.chat_id,
+                "code": rec.code,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+            let notice = format!(
+                "🔐 Pairing erforderlich (Fail-Closed).\nDein Pairing-Code lautet: `{}`\nBitte in der Rusty-Hermes UI oder via `POST /api/platforms/pairings/{}/approve` freigeben.",
+                rec.code, rec.code
+            );
+            let _ = self.send(&msg.platform, &msg.chat_id, &notice).await;
+        }
+        false
+    }
+
+    /// Verarbeitet ein autorisiertes Message: Session sicherstellen, Agent-Turn, Antwort relayen.
+    async fn handle_authorized_message(&self, msg: PlatformMessage) {
+        let session_id = msg.session_id();
 
         // Event für die Desktop-UI (WS-Broadcast via Gateway-Hook).
         emit_agent_event(json!({
@@ -408,6 +500,8 @@ mod tests {
         )
         .unwrap();
         db.set_config("model", "test-model").unwrap();
+        db.set_config("messaging.telegram.open_access", "true")
+            .unwrap();
 
         let agent = Arc::new(AgentLoop::new(db.clone()));
         let runner = Arc::new(BotRunner::new(db.clone(), agent));
@@ -475,6 +569,8 @@ mod tests {
         )
         .unwrap();
         db.set_config("model", "test-model").unwrap();
+        db.set_config("messaging.telegram.open_access", "true")
+            .unwrap();
         db.set_config("messaging.telegram.allowlist", "alice, 42")
             .unwrap();
 
@@ -531,6 +627,122 @@ mod tests {
             .unwrap();
         assert_eq!(deliveries.len(), 1);
 
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_fail_closed_pairing_and_approval() {
+        let port =
+            start_mock_provider(r#"{"choices":[{"message":{"role":"assistant","content":"Freigeschaltet!"}}]}"#)
+                .await;
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("model.provider", "lmstudio").unwrap();
+        db.set_config("LMSTUDIO_BASE_URL", &format!("http://127.0.0.1:{}/v1", port))
+            .unwrap();
+        db.set_config("model", "test-model").unwrap();
+
+        let agent = Arc::new(AgentLoop::new(db.clone()));
+        let runner = Arc::new(BotRunner::new(db.clone(), agent));
+        let sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.add_adapter(Arc::new(RecordingAdapter {
+            sent: Arc::clone(&sent),
+        }));
+        let handles = runner.start();
+
+        // Unbekannter Nutzer ohne Allowlist & ohne open_access -> Pairing-Code statt Agent-Turn
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-pair".into(),
+            user_id: "u-stranger".into(),
+            username: Some("bob".into()),
+            text: "Hi".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        let mut code = None;
+        for _ in 0..100 {
+            let pending = db.list_pending_pairings(Some("telegram")).unwrap();
+            if let Some(p) = pending.first() {
+                code = Some(p.code.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let code = code.expect("Pairing-Code erwartet");
+        assert!(db.get_messages("telegram:chat-pair").unwrap().is_empty());
+
+        db.approve_pairing_code(&code).unwrap().unwrap();
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-pair".into(),
+            user_id: "u-stranger".into(),
+            username: Some("bob".into()),
+            text: "Jetzt aber!".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        let mut ok = false;
+        for _ in 0..200 {
+            if sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(c, m)| c == "chat-pair" && m == "Freigeschaltet!")
+            {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        assert!(ok, "Freigeschalteter Nutzer muss Antwort erhalten");
+
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_live_steer_while_busy() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("messaging.telegram.open_access", "true")
+            .unwrap();
+        let agent = Arc::new(AgentLoop::new(db.clone()));
+        let runner = Arc::new(BotRunner::new(db.clone(), agent));
+        let sent: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.add_adapter(Arc::new(RecordingAdapter {
+            sent: Arc::clone(&sent),
+        }));
+        let handles = runner.start();
+
+        let (handle, mut steer_rx) = hermes_agent::register_turn("telegram:chat-steer");
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-steer".into(),
+            user_id: "u1".into(),
+            username: None,
+            text: "!Sofort stoppen und Tests prüfen".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+
+        let payload = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            steer_rx.recv(),
+        )
+        .await
+        .expect("Timeout beim Warten auf Live-Steer")
+        .expect("SteerPayload erwartet");
+        assert!(payload.interrupt);
+        assert_eq!(payload.text, "Sofort stoppen und Tests prüfen");
+        assert!(handle.interrupt_steer.load(std::sync::atomic::Ordering::SeqCst));
+
+        hermes_agent::unregister_turn("telegram:chat-steer");
         for h in handles {
             h.abort();
         }

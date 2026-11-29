@@ -16,14 +16,13 @@
 //!   expansion (degrees/units/currency/percent/arrows), identifier-dense token pruning,
 //!   whitespace smoothing and newline flattening.
 //!
-//! Documented deviations (fork constraints):
-//! - Built-in cloud providers (edge/openai/elevenlabs/minimax/xai/gemini/mistral/deepinfra/neutts/
-//!   kittentts/piper) are provider plugins upstream — here they sit behind the [`TtsProvider`]
-//!   seam as a documented not-available stub returning a clear German error. The command-provider
-//!   path is fully functional locally (no network needed).
-//! - Platform audio-delivery profiles (Telegram/WhatsApp byte limits, opus conversion, file
-//!   combining) are platform plumbing; the fork returns one file per chunk with a `local`
-//!   delivery profile and no byte cap.
+//! Active providers in this crate:
+//! - Cloud HTTP providers: `openai` / `nous` (`POST /audio/speech`) and `elevenlabs`
+//!   (`POST /v1/text-to-speech/{voice_id}`), plus local OpenAI-compatible HTTP endpoints
+//!   (`kokoro` / `piper-http`, configurable via `tts.kokoro.base_url`).
+//! - Local CLI & OS-native providers: `edge` (`edge-tts`), `piper` (bundled/local binary),
+//!   and OS-native speech (`Windows SAPI`, `macOS say`, Linux `espeak-ng`/`espeak`), plus
+//!   custom command providers under `tts.providers.<name>`.
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -791,6 +790,33 @@ fn synthesize_openai_tts(text: &str, base_path: &Path, tts_config: &Value) -> Re
     )
 }
 
+fn synthesize_kokoro_http_tts(
+    text: &str,
+    base_path: &Path,
+    tts_config: &Value,
+) -> Result<String, String> {
+    let base_url = tts_config_str(tts_config, &["kokoro", "base_url"])
+        .unwrap_or("http://127.0.0.1:8880/v1")
+        .trim_end_matches('/');
+    let model = tts_config_str(tts_config, &["kokoro", "model"]).unwrap_or("kokoro");
+    let voice = tts_config_str(tts_config, &["kokoro", "voice"])
+        .or_else(|| tts_config_str(tts_config, &["voice"]))
+        .unwrap_or("af_heart");
+    let output = base_path.with_extension("mp3");
+    let url = format!("{base_url}/audio/speech");
+    let body = json!({
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3"
+    });
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if let Some(key) = tts_config_str(tts_config, &["kokoro", "api_key"]) {
+        headers.push(("Authorization", format!("Bearer {key}")));
+    }
+    tts_http_post_audio(&url, &headers, &body, &output)
+}
+
 fn synthesize_elevenlabs_tts(
     text: &str,
     base_path: &Path,
@@ -1168,6 +1194,9 @@ impl TtsProvider for BuiltinTtsProvider {
         match prov.as_str() {
             "openai" | "nous" => synthesize_openai_tts(text, base_path, tts_config),
             "elevenlabs" => synthesize_elevenlabs_tts(text, base_path, tts_config),
+            "kokoro" | "piper-http" => synthesize_kokoro_http_tts(text, base_path, tts_config)
+                .or_else(|_| synthesize_piper_cli_tts(text, base_path, tts_config))
+                .or_else(|_| synthesize_os_native_tts(text, base_path, tts_config)),
             "piper" => synthesize_piper_cli_tts(text, base_path, tts_config)
                 .or_else(|_| synthesize_os_native_tts(text, base_path, tts_config)),
             "windows" | "sapi" | "local" => synthesize_os_native_tts(text, base_path, tts_config),

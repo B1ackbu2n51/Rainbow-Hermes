@@ -4,6 +4,28 @@ use serde_json::json;
 use axum::Router;
 use hermes_types::{JsonRpcRequest, JsonRpcResponse};
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 impl GatewayServer {
     pub async fn handle_rpc_request(state: &AppState, raw_json: &str) -> Result<String> {
         let req: JsonRpcRequest = serde_json::from_str(raw_json)?;
@@ -90,6 +112,7 @@ impl GatewayServer {
                 5 * 1024 * 1024,
             );
         }
+        hermes_state::runtime_log::init_tracing_subscriber();
         if let Ok(local_addr) = listener.local_addr() {
             hermes_state::runtime_log::append_log(
                 "INFO",
@@ -101,7 +124,9 @@ impl GatewayServer {
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
+        hermes_state::runtime_log::append_log("INFO", "gateway", "Gateway sauber beendet");
         Ok(())
     }
 

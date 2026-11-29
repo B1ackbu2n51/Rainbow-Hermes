@@ -1809,6 +1809,7 @@ fn cmd_auth(action: AuthAction) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    hermes_state::runtime_log::init_tracing_subscriber();
     let cli = Cli::parse();
 
     let db = match StateDb::open_default() {

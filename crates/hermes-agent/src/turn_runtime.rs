@@ -144,11 +144,23 @@ pub async fn call_bridged_mcp_tool(name: &str, args: Value) -> Result<String, St
     }
 }
 
-/// Handle eines aktiven Turns (Phase 2.4 Stop/Steering + kooperative Notify-Auslösung).
+/// Payload für Out-of-Band-Steering (optional multimodal + Interrupt).
+#[derive(Debug, Clone)]
+pub struct SteerPayload {
+    pub text: String,
+    pub attachments: Vec<hermes_types::Attachment>,
+    pub interrupt: bool,
+}
+
+/// Handle eines aktiven Turns (Phase 2.4 Stop/Steering + Interrupt-Steer + Pause/Resume).
 pub struct TurnHandle {
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
-    steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    pub interrupt_steer: Arc<std::sync::atomic::AtomicBool>,
+    interrupt_notify: Arc<tokio::sync::Notify>,
+    pub paused: Arc<std::sync::atomic::AtomicBool>,
+    pause_notify: Arc<tokio::sync::Notify>,
+    steer_tx: tokio::sync::mpsc::UnboundedSender<SteerPayload>,
 }
 
 static ACTIVE_TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<TurnHandle>>>> =
@@ -158,18 +170,22 @@ fn turn_lock() -> std::sync::MutexGuard<'static, HashMap<String, Arc<TurnHandle>
     clarify_lock(&ACTIVE_TURNS)
 }
 
-/// Registriert einen neuen aktiven Turn für die Session (ersetzt ein bestehendes Eintrag).
-/// Liefert Handle (Cancel-Flag) + Receiver für Out-of-Band-Steering-Nachrichten.
+/// Registriert einen neuen aktiven Turn für die Session (ersetzt einen bestehenden Eintrag).
+/// Liefert Handle (Cancel/Interrupt/Pause-Flags) + Receiver für Out-of-Band-Steering-Nachrichten.
 pub fn register_turn(
     session_id: &str,
 ) -> (
     Arc<TurnHandle>,
-    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::sync::mpsc::UnboundedReceiver<SteerPayload>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = Arc::new(TurnHandle {
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        interrupt_steer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        interrupt_notify: Arc::new(tokio::sync::Notify::new()),
+        paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pause_notify: Arc::new(tokio::sync::Notify::new()),
         steer_tx: tx,
     });
     turn_lock().insert(session_id.to_string(), handle.clone());
@@ -201,6 +217,34 @@ pub(crate) async fn wait_for_turn_cancel(handle: &TurnHandle) {
     }
 }
 
+pub(crate) async fn wait_for_interrupt_steer(handle: &TurnHandle) {
+    loop {
+        let notified = handle.interrupt_notify.notified();
+        if handle.interrupt_steer.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) async fn wait_while_paused(handle: &TurnHandle) {
+    loop {
+        let notified = handle.pause_notify.notified();
+        if !handle.paused.load(std::sync::atomic::Ordering::SeqCst)
+            || handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) enum TurnWait<T> {
+    Done(T),
+    Cancelled,
+    InterruptedBySteer,
+}
+
 pub(crate) async fn await_or_cancel<F, T>(handle: &TurnHandle, fut: F) -> Option<T>
 where
     F: std::future::Future<Output = T>,
@@ -209,6 +253,18 @@ where
         biased;
         _ = wait_for_turn_cancel(handle) => None,
         res = fut => Some(res),
+    }
+}
+
+pub(crate) async fn await_or_cancel_or_interrupt<F, T>(handle: &TurnHandle, fut: F) -> TurnWait<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_for_turn_cancel(handle) => TurnWait::Cancelled,
+        _ = wait_for_interrupt_steer(handle) => TurnWait::InterruptedBySteer,
+        res = fut => TurnWait::Done(res),
     }
 }
 
@@ -262,6 +318,8 @@ pub fn request_abort(session_id: &str) -> bool {
         Some(h) => {
             h.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             h.cancel_notify.notify_waiters();
+            h.pause_notify.notify_waiters();
+            h.interrupt_notify.notify_waiters();
             true
         }
         None => false,
@@ -271,16 +329,72 @@ pub fn request_abort(session_id: &str) -> bool {
 /// Stellt eine Out-of-Band-Nutzer-Nachricht für den nächsten Tool-Schritt eines aktiven Turns ein.
 /// Lehnt ab (`false`), wenn kein aktiver Turn läuft oder bereits abgebrochen wird.
 pub fn steer_turn(session_id: &str, message: String) -> bool {
+    steer_turn_with_options(session_id, message, Vec::new(), false)
+}
+
+/// Erweiterte Out-of-Band-Steuerung mit optionalen Anhängen und `interrupt` (bricht laufendes LLM-Streaming ab).
+pub fn steer_turn_with_options(
+    session_id: &str,
+    text: String,
+    attachments: Vec<hermes_types::Attachment>,
+    interrupt: bool,
+) -> bool {
     let guard = turn_lock();
     match guard.get(session_id) {
         Some(h) => {
             if h.cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
             }
-            h.steer_tx.send(message).is_ok()
+            let ok = h
+                .steer_tx
+                .send(SteerPayload {
+                    text,
+                    attachments,
+                    interrupt,
+                })
+                .is_ok();
+            if ok && interrupt {
+                h.interrupt_steer
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                h.interrupt_notify.notify_waiters();
+            }
+            ok
         }
         None => false,
     }
+}
+
+/// Pausiert einen aktiven Turn kooperativ vor dem nächsten Schritt.
+pub fn pause_turn(session_id: &str) -> bool {
+    let guard = turn_lock();
+    match guard.get(session_id) {
+        Some(h) => {
+            if h.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            h.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Setzt einen pausierten Turn fort.
+pub fn resume_turn(session_id: &str) -> bool {
+    let guard = turn_lock();
+    match guard.get(session_id) {
+        Some(h) => {
+            h.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+            h.pause_notify.notify_waiters();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Prüft, ob für die Session aktuell ein aktiver Turn registriert ist.
+pub fn is_turn_active(session_id: &str) -> bool {
+    turn_lock().contains_key(session_id)
 }
 
 /// Stage B: One-shot-Completion OHNE Session-Kontext — JSON-RPC-Backend für `llm.oneshot`
@@ -505,5 +619,45 @@ pub(crate) struct TurnGuard(pub(crate) String, pub(crate) Arc<TurnHandle>);
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         unregister_turn_if_same(&self.0, &self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupt_steer_and_pause_resume_work_cooperatively() {
+        let sid = "sess-steer-unit";
+        let (handle, mut rx) = register_turn(sid);
+        assert!(is_turn_active(sid));
+
+        // Interrupt-Steer bricht wartendes Future sofort ab
+        let h2 = Arc::clone(&handle);
+        let waiter = tokio::spawn(async move {
+            await_or_cancel_or_interrupt(&h2, std::future::pending::<()>()).await
+        });
+        tokio::task::yield_now().await;
+        assert!(steer_turn_with_options(sid, "Stopp & umsteuern".into(), Vec::new(), true));
+        let outcome = waiter.await.unwrap();
+        assert!(matches!(outcome, TurnWait::InterruptedBySteer));
+        let payload = rx.try_recv().unwrap();
+        assert!(payload.interrupt);
+        assert_eq!(payload.text, "Stopp & umsteuern");
+
+        // Pause & Resume
+        assert!(pause_turn(sid));
+        let h3 = Arc::clone(&handle);
+        let pause_waiter = tokio::spawn(async move {
+            wait_while_paused(&h3).await;
+            42u8
+        });
+        tokio::task::yield_now().await;
+        assert!(!pause_waiter.is_finished());
+        assert!(resume_turn(sid));
+        assert_eq!(pause_waiter.await.unwrap(), 42);
+
+        unregister_turn(sid);
+        assert!(!is_turn_active(sid));
     }
 }

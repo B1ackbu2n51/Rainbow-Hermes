@@ -1118,4 +1118,19 @@ use hermes_types::{Message, Role, ToolCall};
         assert!(!arc4.contains_key("test.cache.key"));
         Ok(())
     }
+
+    #[test]
+    fn recover_orphaned_running_delegations_marks_interrupted() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("parent_rec", "test", None)?;
+        db.create_delegation("del_run", "parent_rec", "child_1", "work", None)?;
+        db.create_delegation("del_done", "parent_rec", "child_2", "done", None)?;
+        db.finish_delegation("del_done", "completed", Some("ok"), None)?;
+
+        let recovered = db.recover_orphaned_running_delegations()?;
+        assert_eq!(recovered, 1);
+        assert_eq!(db.get_delegation("del_run")?.unwrap().status, "interrupted");
+        assert_eq!(db.get_delegation("del_done")?.unwrap().status, "completed");
+        Ok(())
+    }
 }

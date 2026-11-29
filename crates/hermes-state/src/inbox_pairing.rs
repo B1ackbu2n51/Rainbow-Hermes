@@ -1,0 +1,348 @@
+use anyhow::Result;
+use rusqlite::{OptionalExtension, params};
+
+use crate::{PlatformDelivery, StateDb};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InboxMessage {
+    pub id: i64,
+    pub to_session_id: String,
+    pub from_session_id: Option<String>,
+    pub content: String,
+    pub attachments_json: Option<String>,
+    pub status: String,
+    pub created_at: f64,
+    pub delivered_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PairingRecord {
+    pub code: String,
+    pub platform: String,
+    pub user_id: String,
+    pub chat_id: String,
+    pub username: Option<String>,
+    pub approved: bool,
+    pub created_at: f64,
+}
+
+fn now_unix_secs() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn generate_pairing_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    (0..6)
+        .map(|i| {
+            let idx = (bytes[i] as usize) % ALPHABET.len();
+            ALPHABET[idx] as char
+        })
+        .collect()
+}
+
+impl StateDb {
+    pub fn enqueue_inbox_message(
+        &self,
+        to_session_id: &str,
+        from_session_id: Option<&str>,
+        content: &str,
+        attachments_json: Option<&str>,
+    ) -> Result<i64> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO session_inbox (to_session_id, from_session_id, content, attachments_json, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'unread', ?5)",
+            params![to_session_id, from_session_id, content, attachments_json, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn drain_unread_inbox(&self, to_session_id: &str) -> Result<Vec<InboxMessage>> {
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let items = {
+            let mut stmt = tx.prepare(
+                "SELECT id, to_session_id, from_session_id, content, attachments_json, status, created_at, delivered_at
+                 FROM session_inbox
+                 WHERE to_session_id = ?1 AND status = 'unread'
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![to_session_id], |r| {
+                Ok(InboxMessage {
+                    id: r.get(0)?,
+                    to_session_id: r.get(1)?,
+                    from_session_id: r.get(2)?,
+                    content: r.get(3)?,
+                    attachments_json: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: r.get(6)?,
+                    delivered_at: r.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        if !items.is_empty() {
+            tx.execute(
+                "UPDATE session_inbox SET status = 'delivered', delivered_at = ?2
+                 WHERE to_session_id = ?1 AND status = 'unread'",
+                params![to_session_id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(items)
+    }
+
+    pub fn list_inbox_messages(
+        &self,
+        to_session_id: &str,
+        unread_only: bool,
+    ) -> Result<Vec<InboxMessage>> {
+        let conn = self.read_conn();
+        let sql = if unread_only {
+            "SELECT id, to_session_id, from_session_id, content, attachments_json, status, created_at, delivered_at
+             FROM session_inbox WHERE to_session_id = ?1 AND status = 'unread' ORDER BY id ASC"
+        } else {
+            "SELECT id, to_session_id, from_session_id, content, attachments_json, status, created_at, delivered_at
+             FROM session_inbox WHERE to_session_id = ?1 ORDER BY id DESC LIMIT 100"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![to_session_id], |r| {
+            Ok(InboxMessage {
+                id: r.get(0)?,
+                to_session_id: r.get(1)?,
+                from_session_id: r.get(2)?,
+                content: r.get(3)?,
+                attachments_json: r.get(4)?,
+                status: r.get(5)?,
+                created_at: r.get(6)?,
+                delivered_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_or_create_pairing_code(
+        &self,
+        platform: &str,
+        user_id: &str,
+        chat_id: &str,
+        username: Option<&str>,
+    ) -> Result<PairingRecord> {
+        let conn = self.conn.lock();
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT code, platform, user_id, chat_id, username, approved, created_at
+                 FROM platform_pairing
+                 WHERE platform = ?1 AND user_id = ?2 AND approved = 0
+                 ORDER BY created_at DESC LIMIT 1",
+                params![platform, user_id],
+                |r| {
+                    Ok(PairingRecord {
+                        code: r.get(0)?,
+                        platform: r.get(1)?,
+                        user_id: r.get(2)?,
+                        chat_id: r.get(3)?,
+                        username: r.get(4)?,
+                        approved: r.get::<_, i64>(5)? != 0,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+
+        let code = generate_pairing_code();
+        let now = now_unix_secs();
+        conn.execute(
+            "INSERT INTO platform_pairing (code, platform, user_id, chat_id, username, approved, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![code, platform, user_id, chat_id, username, now],
+        )?;
+        Ok(PairingRecord {
+            code,
+            platform: platform.to_string(),
+            user_id: user_id.to_string(),
+            chat_id: chat_id.to_string(),
+            username: username.map(String::from),
+            approved: false,
+            created_at: now,
+        })
+    }
+
+    pub fn approve_pairing_code(&self, code: &str) -> Result<Option<PairingRecord>> {
+        let norm = code.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE platform_pairing SET approved = 1 WHERE UPPER(code) = ?1",
+            params![norm],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT code, platform, user_id, chat_id, username, approved, created_at
+             FROM platform_pairing WHERE UPPER(code) = ?1",
+            params![norm],
+            |r| {
+                Ok(PairingRecord {
+                    code: r.get(0)?,
+                    platform: r.get(1)?,
+                    user_id: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    username: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn is_platform_user_paired(&self, platform: &str, user_id: &str) -> Result<bool> {
+        let conn = self.read_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM platform_pairing WHERE platform = ?1 AND user_id = ?2 AND approved = 1",
+            params![platform, user_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn list_pending_pairings(&self, platform: Option<&str>) -> Result<Vec<PairingRecord>> {
+        let conn = self.read_conn();
+        let mut out = Vec::new();
+        if let Some(p) = platform {
+            let mut stmt = conn.prepare(
+                "SELECT code, platform, user_id, chat_id, username, approved, created_at
+                 FROM platform_pairing WHERE approved = 0 AND platform = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![p], |r| {
+                Ok(PairingRecord {
+                    code: r.get(0)?,
+                    platform: r.get(1)?,
+                    user_id: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    username: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT code, platform, user_id, chat_id, username, approved, created_at
+                 FROM platform_pairing WHERE approved = 0 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PairingRecord {
+                    code: r.get(0)?,
+                    platform: r.get(1)?,
+                    user_id: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    username: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_retryable_platform_deliveries(
+        &self,
+        max_age_secs: f64,
+        limit: i64,
+    ) -> Result<Vec<PlatformDelivery>> {
+        let cutoff = now_unix_secs() - max_age_secs.max(0.0);
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, platform, chat_id, user_id, content, status, error, created_at, delivered_at
+             FROM platform_deliveries
+             WHERE status = 'failed' AND created_at >= ?1
+             ORDER BY created_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cutoff, limit.max(1)], |r| {
+            Ok(PlatformDelivery {
+                id: r.get(0)?,
+                platform: r.get(1)?,
+                chat_id: r.get(2)?,
+                user_id: r.get(3)?,
+                content: r.get(4)?,
+                status: r.get(5)?,
+                error: r.get(6)?,
+                created_at: r.get(7)?,
+                delivered_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_enqueue_and_drain_once() {
+        let db = StateDb::open_in_memory().unwrap();
+        let id = db
+            .enqueue_inbox_message("sess-b", Some("sess-a"), "Hallo B", None)
+            .unwrap();
+        assert!(id > 0);
+        let drained = db.drain_unread_inbox("sess-b").unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].content, "Hallo B");
+        assert_eq!(drained[0].from_session_id.as_deref(), Some("sess-a"));
+        // Zweites Drain liefert leer (bereits zugestellt)
+        assert!(db.drain_unread_inbox("sess-b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_code_create_reuse_and_approve() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert!(!db.is_platform_user_paired("telegram", "u42").unwrap());
+        let p1 = db
+            .get_or_create_pairing_code("telegram", "u42", "c42", Some("alice"))
+            .unwrap();
+        let p2 = db
+            .get_or_create_pairing_code("telegram", "u42", "c42", Some("alice"))
+            .unwrap();
+        assert_eq!(p1.code, p2.code);
+        assert_eq!(db.list_pending_pairings(Some("telegram")).unwrap().len(), 1);
+
+        let approved = db
+            .approve_pairing_code(&p1.code.to_lowercase())
+            .unwrap()
+            .expect("approved record");
+        assert!(approved.approved);
+        assert!(db.is_platform_user_paired("telegram", "u42").unwrap());
+        assert!(db.list_pending_pairings(None).unwrap().is_empty());
+    }
+}

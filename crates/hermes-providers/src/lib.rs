@@ -765,6 +765,39 @@ impl InferenceProvider {
         Value::Array(converted)
     }
 
+    /// Ruft ein OpenAI-kompatibles `/v1/embeddings`-Endpoint für lokales Hybrid-RAG auf.
+    pub async fn embed_text(&self, model: &str, input: &str) -> Result<Vec<f32>> {
+        let base = self.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{}/embeddings", base)
+        } else {
+            format!("{}/v1/embeddings", base)
+        };
+        let mut req = self.client.post(&url).json(&serde_json::json!({
+            "model": model,
+            "input": input,
+        }));
+        if let Some(ref key) = self.api_key
+            && !key.trim().is_empty()
+        {
+            req = req.bearer_auth(key.trim());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("Embeddings HTTP {}: {}", status, txt));
+        }
+        let val: Value = resp.json().await?;
+        let arr = val["data"][0]["embedding"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Embeddings-Antwort enthält kein data[0].embedding"))?;
+        Ok(arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|x| x as f32))
+            .collect())
+    }
+
     fn build_anthropic_request(
         &self,
         model: &str,

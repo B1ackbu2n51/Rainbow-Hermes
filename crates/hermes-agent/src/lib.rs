@@ -11,6 +11,8 @@ pub mod compression;
 pub mod approval;
 /// Paket 3: Guardrail-geschützte `@`-Kontext-Mentions (`@file:...`, `@git:status`, `@git:diff`)
 pub mod context_mentions;
+/// Autonome Langzeit-Ziele mit Budget & unabhängigem Verifier-Gate.
+pub mod goals;
 /// Phase 3: Platform-Sender-Registry für `send_message` / `react_to_message`.
 pub mod platform_registry;
 /// Paket 3: Provider-Health & Circuit-Breaker Cooldown für automatisches Fallback-Routing
@@ -53,11 +55,12 @@ pub use skills_runtime::{
     resolve_active_skills_with_paths_from_roots,
 };
 pub use turn_runtime::{
-    CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn, McpToolBridge, TurnHandle,
-    answer_clarify, call_bridged_mcp_tool, cancel_clarify, compress_session_manual,
-    emit_agent_event, list_bridged_mcp_tools, oneshot_completion, pending_clarifies, register_turn,
-    request_abort, set_agent_event_hook, set_clarify_event_hook, set_mcp_tool_bridge, steer_turn,
-    take_session_bg_jobs, unregister_turn,
+    CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn, McpToolBridge,
+    SteerPayload, TurnHandle, answer_clarify, call_bridged_mcp_tool, cancel_clarify,
+    compress_session_manual, emit_agent_event, is_turn_active, list_bridged_mcp_tools,
+    oneshot_completion, pause_turn, pending_clarifies, register_turn, request_abort, resume_turn,
+    set_agent_event_hook, set_clarify_event_hook, set_mcp_tool_bridge, steer_turn,
+    steer_turn_with_options, take_session_bg_jobs, unregister_turn,
 };
 pub(crate) use turn_runtime::clarify_lock;
 

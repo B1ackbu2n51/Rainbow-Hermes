@@ -552,6 +552,22 @@ impl AgentLoop {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "send_session_message",
+                    "description": "Sendet eine direkte Nachricht (Inter-Agent-DM) an eine andere Session oder einen laufenden Subagenten. Ist die Ziel-Session aktiv, wird sie live gesteuert; andernfalls landet die Nachricht in ihrer persistenten Inbox.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target_session_id": {"type": "string", "description": "ID der Ziel-Session (z. B. child_session_id einer Delegation)"},
+                            "message": {"type": "string", "description": "Nachrichtentext an die Ziel-Session"},
+                            "interrupt": {"type": "boolean", "description": "Optional: true bricht laufendes LLM-Streaming der Ziel-Session sofort zugunsten dieser Nachricht ab."}
+                        },
+                        "required": ["target_session_id", "message"]
+                    }
+                }
+            }),
         ];
         // ── WP-1.4: Kanban tool suite — Upstream-format schemas (upstream canonical names) ──
         for s in hermes_tools::all_kanban_tool_schemas() {
@@ -635,8 +651,8 @@ impl AgentLoop {
                 | Some("browser_cdp")
                 | Some("browser_dialog")
                 | Some("browser_vault") => ts_enabled("toolset.browser"),
-                // Phase 2.7: Subagent-Delegation (Default an)
-                Some("delegate_task") => ts_enabled("toolset.delegation"),
+                // Phase 2.7: Subagent-Delegation & Inter-Agent-DMs (Default an)
+                Some("delegate_task") | Some("send_session_message") => ts_enabled("toolset.delegation"),
                 // Phase 3: Chat-Plattform-Tools (Default an; nur wirksam, wenn Plattformen aktiv sind)
                 Some("send_message") | Some("react_to_message") => ts_enabled("toolset.platform"),
                 // WP-1.4: Kanban tool suite (config-gated, Default an)

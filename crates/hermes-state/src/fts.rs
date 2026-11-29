@@ -63,7 +63,7 @@ impl StateDb {
             );
         }
         {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             if let Some(raw_path) = conn.path()
                 && !raw_path.is_empty()
                 && let Some(db_dir) = Path::new(raw_path).parent()
@@ -281,7 +281,7 @@ impl StateDb {
             })
             .unwrap_or_default();
 
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut sql = String::from(
             r#"SELECT m.id, m.session_id, m.role, m.tool_name, m.timestamp,
                       snippet(messages_fts, 0, '[', ']', '…', 16) AS snip
@@ -348,7 +348,7 @@ impl StateDb {
 
     /// Upstream `get_session`: full metadata for one session; None when it does not exist.
     pub fn get_session_meta(&self, session_id: &str) -> Option<SessionMeta> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             r#"SELECT id, title, source, model, started_at, end_reason, parent_session_id
                FROM sessions WHERE id = ?1"#,
@@ -374,7 +374,7 @@ impl StateDb {
         if title_query.trim().is_empty() {
             return None;
         }
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let exact: Option<String> = conn
             .query_row(
                 "SELECT id FROM sessions WHERE title = ?1 ORDER BY started_at DESC LIMIT 1",
@@ -419,7 +419,7 @@ impl StateDb {
         if sanitized_query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
 
         // Role whitelist (protects the dynamic IN from injection).
         let roles: Vec<String> = role_filter
@@ -595,7 +595,7 @@ impl StateDb {
         around_message_id: i64,
         window: usize,
     ) -> Result<MessagesAround> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
@@ -681,7 +681,7 @@ impl StateDb {
         let mut bookend_start = Vec::new();
         let mut bookend_end = Vec::new();
         if bookend > 0 {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let cols = "id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp";
             match keep_roles {
                 Some(roles) => {
@@ -764,7 +764,7 @@ impl StateDb {
         limit: i64,
         exclude_sources: &[String],
     ) -> Vec<RecentSession> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut sql = String::from(
             r#"SELECT s.id, s.title, s.source, s.started_at,
                       COALESCE(s.last_activity_at, s.started_at) AS last_active,
@@ -824,7 +824,7 @@ impl StateDb {
     /// Message storage state for the scroll guard (upstream `_get_message_storage_state`;
     /// the fork has no `compacted` column, so only `(session_id, active)` is available).
     pub fn get_message_storage_state(&self, message_id: i64) -> Option<(String, bool)> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT session_id, active FROM messages WHERE id = ?1",
             params![message_id],

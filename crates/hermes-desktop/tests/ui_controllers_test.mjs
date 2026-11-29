@@ -9,6 +9,24 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const jsDir = path.resolve(__dirname, '../ui/js');
 
+function readUiBundle() {
+    const uiRoot = path.resolve(__dirname, '../ui');
+    const parts = [fs.readFileSync(path.join(uiRoot, 'index.html'), 'utf8')];
+    for (const file of [
+        'bootstrap-early.js',
+        'version-banner.js',
+        'app-core.js',
+        'app-composer.js',
+        'app-panels.js',
+        'app-events.js',
+        'app-extras.js'
+    ]) {
+        const p = path.join(jsDir, file);
+        if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8'));
+    }
+    return parts.join('\n');
+}
+
 function createClassList(initial = []) {
     const set = new Set(initial);
     return {
@@ -887,7 +905,7 @@ function loadController(ctx, filename) {
 
 // --- Test 9: Composer Resize, Toolcalls-Before-Result + Group Option, Quick-Entry/Pet Close, No Pre-populated Model ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const queueJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'queue-panel.js'), 'utf8');
     const bridgeJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'native-bridge.js'), 'utf8');
@@ -933,7 +951,7 @@ function loadController(ctx, filename) {
 
 // --- Test 10: Desktop Plugins Schema & Styling, Safe Artifacts Actions & Clear Buttons, Clear Chat History ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
     const artJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
@@ -976,7 +994,7 @@ function loadController(ctx, filename) {
 
 // --- Test 11: Inline ::preview{file="..."} & MEDIA: Directives + Hydration ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const artCode = fs.readFileSync(path.join(jsDir, 'artifacts-preview.js'), 'utf8');
 
@@ -1198,7 +1216,7 @@ function loadController(ctx, filename) {
     assert.equal(HermesStatusMetrics.getSessionUsage('s_tok').total_tokens, 1735);
 
     // 13e. Static guards for CSS flicker/scroll fix, collapsible tool cards, meta footer, and chat model pass-through
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
 
@@ -1286,7 +1304,7 @@ function loadController(ctx, filename) {
 
 // --- Test 15: Responsive Chat Layout, Stream Button Click Protection, Python Console Install & Capability Seed ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const subagentJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'subagent-panel.js'), 'utf8');
     const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
@@ -1386,7 +1404,7 @@ function loadController(ctx, filename) {
     assert.match(todoHtml, /Tasks vom Tool-Noise trennen/);
 
     // 16d. Static check: index.html renders taskSectionHtml & toolSectionHtml cleanly in logical order before contentHtml
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     assert.match(indexHtml, /function formatToolArgsPreview/);
     const idxReasoning = indexHtml.indexOf('${reasoningHtml}');
@@ -1444,7 +1462,7 @@ function loadController(ctx, filename) {
     assert.equal(normalized[3].turnUsage, undefined);
 
     // 17b. Static assertions for Paket 1 UI controls, shortcuts, lazy windowing & inline approvals
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.match(indexHtml, /const CHAT_RENDER_WINDOW_SIZE\s*=\s*40/);
@@ -1470,7 +1488,7 @@ function loadController(ctx, filename) {
 
 // --- Test 18: Paket 2 (Persistent Approvals, DPAPI Secrets, Security Audit/Logs & Terminal Backend Settings) ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
 
@@ -1541,7 +1559,7 @@ function loadController(ctx, filename) {
     HermesStatusMetrics.refreshContextMeter(10000, [], 's_p3_high', ctx.document);
     assert.equal(compactBtn.style.display, 'inline-flex');
 
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     assert.match(indexHtml, /const CONTEXT_MENTION_PRESETS\s*=/);
     assert.match(indexHtml, /id="sb-compact-btn"/);
@@ -1551,7 +1569,7 @@ function loadController(ctx, filename) {
 
 // --- Test 20: Paket 4 (Diagnostics Dashboard, Backup/Optimize, Command Palette & Shortcuts Help) ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.match(indexHtml, /id="about-diagnostics-card"/);
@@ -1573,7 +1591,7 @@ function loadController(ctx, filename) {
 
 // --- Test 21: LAN Inference Discovery Fixes (Direct Host Probe, LAN IDs, Header Fallback) ---
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     assert.match(indexHtml, /id="lan-direct-host-input"/);
     assert.match(indexHtml, /function scanDirectInferenceHost/);
@@ -1682,7 +1700,7 @@ function loadController(ctx, filename) {
     assert.deepEqual(sent, ['Nicht automatisch senden nach Stop']);
 
     // 22d. index.html contains clean DOM/state extraction, queue-park on stop, and multi-step context pill
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     assert.match(indexHtml, /resolveMessageActionPayload/);
     assert.match(indexHtml, /class="msg-user-text"/);
     assert.match(indexHtml, /data-msg-idx="/);
@@ -1762,7 +1780,7 @@ function loadController(ctx, filename) {
     assert.equal(norm[1].finalText, 'Endergebnis');
 
     // 23c. index.html and app.css include interleaved timeline markup, attributes, and styles
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     assert.match(indexHtml, /class="msg-timeline"/);
     assert.match(indexHtml, /data-r-idx="/);
@@ -1828,7 +1846,7 @@ function loadController(ctx, filename) {
     assert.equal(Object.prototype.hasOwnProperty.call(payload.answers, 'q4'), false);
 
     // UI + CSS markup checks
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
     assert.match(indexHtml, /id="hermes-inline-clarify-bar"/);
     assert.match(indexHtml, /data-slot="composer-clarify"/);
@@ -1847,7 +1865,7 @@ function loadController(ctx, filename) {
 // ---------------------------------------------------------------------------
 {
     const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     // MCP installed vs catalog filter + keepalive count + bridge_supported guard
     assert.match(capJs, /!s\.is_catalog_entry/);
@@ -1872,7 +1890,7 @@ function loadController(ctx, filename) {
 // Test 26: Bottom horizontal nav rail (4 items) & unified Command Center sidebar
 // ---------------------------------------------------------------------------
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     // Bottom horizontal #nav-rail directly above #statusbar with exactly 4 buttons
@@ -1929,7 +1947,7 @@ function loadController(ctx, filename) {
 // ---------------------------------------------------------------------------
 {
     const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.match(settingsJs, /id:\s*'behavior'/);
@@ -1971,7 +1989,7 @@ function loadController(ctx, filename) {
 // ---------------------------------------------------------------------------
 {
     const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.match(settingsJs, /key:\s*'memory\.auto_extract'/);
@@ -2037,7 +2055,7 @@ function loadController(ctx, filename) {
 // ---------------------------------------------------------------------------
 {
     const uiDir = path.join(__dirname, '..', 'ui');
-    const indexHtml = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     let scriptIdx = 0;
     const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -2049,7 +2067,7 @@ function loadController(ctx, filename) {
         scriptIdx += 1;
         new vm.Script(body, { filename: `index.html#inline-script-${scriptIdx}` });
     }
-    assert.ok(scriptIdx >= 1, 'at least one inline <script> must be syntax-checked');
+    assert.strictEqual(scriptIdx, 0, 'all inline <script> blocks should be extracted to ui/js/');
 
     const jsDir = path.join(uiDir, 'js');
     const jsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
@@ -2189,7 +2207,7 @@ function loadController(ctx, filename) {
 // Test 33: Slash/mention suggestion arrow-key scrolling & selection highlight
 // ---------------------------------------------------------------------------
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.match(appCss, /\.slash-item\s*\{[^}]*flex-shrink:\s*0;/);
@@ -2285,7 +2303,7 @@ function loadController(ctx, filename) {
     const repoRoot = path.join(__dirname, '..', '..', '..');
     const cargoToml = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
     const tauriConf = JSON.parse(fs.readFileSync(path.join(repoRoot, 'crates', 'hermes-desktop', 'tauri.conf.json'), 'utf8'));
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     const wsMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"(\d+\.\d+\.\d+)"/m);
     assert.ok(wsMatch, 'Cargo.toml must define [workspace.package] version');
@@ -2305,7 +2323,7 @@ function loadController(ctx, filename) {
 // 35. Theme-Engine: 8 Helle Themes, kein Rekursions-Flackern, CSS-Kaskade
 // ---------------------------------------------------------------------------
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 
     assert.ok(
@@ -2401,7 +2419,7 @@ function loadController(ctx, filename) {
 {
     const petMascotSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'pet-mascot.js'), 'utf8');
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     const settingsJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
 
@@ -2471,7 +2489,7 @@ function loadController(ctx, filename) {
     for (const quietMood of ['idle', 'thinking', 'streaming', 'working', 'error']) {
         assert.strictEqual(mascot.shouldShowSpeechBubble(quietMood), false, `${quietMood} must not trigger speech bubble`);
     }
-    const petIndexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const petIndexHtml = readUiBundle();
     assert.ok(petIndexHtml.includes('shouldShowSpeechBubble'), 'index.html setPetMood must gate speech bubbles via shouldShowSpeechBubble');
     assert.ok(petIndexHtml.includes('hidePetSpeech()'), 'index.html setPetMood must hide speech bubble for non-bubble moods');
     assert.ok(petIndexHtml.includes('id="about-license-card"'), 'About view must include #about-license-card');
@@ -2496,7 +2514,7 @@ function loadController(ctx, filename) {
 // ---------------------------------------------------------------------------
 {
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     assert.ok(appCss.includes('.split-row { flex: 1 1 0%; min-width: 0;'), 'app.css .split-row must use flex: 1 1 0% and min-width: 0');
     assert.ok(appCss.includes('.split-pane { flex: 1 1 0%; min-width: 0;'), 'app.css .split-pane must use flex: 1 1 0% and min-width: 0');
@@ -2553,7 +2571,7 @@ function loadController(ctx, filename) {
     const capJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
     const artJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
 
     assert.ok(!/background:\s*#060911/i.test(capJs), 'capabilities-panel.js must not hardcode background:#060911');
     assert.ok(!/background:\s*#0b1120/i.test(capJs), 'capabilities-panel.js must not hardcode background:#0b1120');
@@ -2575,7 +2593,7 @@ function loadController(ctx, filename) {
 // 40. Skill-Modal, Auxiliary Windows Theme-Sync & Begleiter Pop-out SVG
 // ---------------------------------------------------------------------------
 {
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const indexHtml = readUiBundle();
     const bridgeJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'native-bridge.js'), 'utf8');
     const appCss = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
 

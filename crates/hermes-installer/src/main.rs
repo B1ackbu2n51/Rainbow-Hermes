@@ -20,28 +20,20 @@ pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Embedded payloads written out during install; each entry is (target file name, bytes),
 /// with aliases reusing the same binary bytes under a second name.
 #[cfg(windows)]
+static DESKTOP_EXE_BYTES: &[u8] = include_bytes!(env!("HERMES_DESKTOP_EXE"));
+#[cfg(windows)]
+static CLI_EXE_BYTES: &[u8] = include_bytes!(env!("HERMES_CLI_EXE"));
+
+#[cfg(windows)]
 const EMBEDDED: &[(&str, &[u8])] = &[
-    (
-        "hermes-desktop.exe",
-        include_bytes!(env!("HERMES_DESKTOP_EXE")),
-    ),
-    // Alias (bestehende Namenskonvention)
-    (
-        "rusty-hermes-desktop.exe",
-        include_bytes!(env!("HERMES_DESKTOP_EXE")),
-    ),
-    ("hermes-cli.exe", include_bytes!(env!("HERMES_CLI_EXE"))),
-    // Alias (bestehende Namenskonvention)
-    ("hermes.exe", include_bytes!(env!("HERMES_CLI_EXE"))),
-    // Runtime-DLL: liblzma wird dynamisch gelinkt (xz2/zip). Windows löst DLLs zuerst aus dem
-    // Anwendungsverzeichnis auf — neben den EXEs liegt sie damit auf JEDEM PC, ohne PATH/Registry.
+    ("hermes-desktop.exe", DESKTOP_EXE_BYTES),
+    ("rusty-hermes-desktop.exe", DESKTOP_EXE_BYTES),
+    ("hermes-cli.exe", CLI_EXE_BYTES),
+    ("hermes.exe", CLI_EXE_BYTES),
     (
         "liblzma-5.dll",
         include_bytes!("../../../dlls/x86_64-pc-windows-msvc/liblzma-5.dll"),
     ),
-    // Runtime-DLL: WebView2Loader ist fuer das native Desktop-Fenster erforderlich (Tauri/wry).
-    // Ohne sie neben der EXE scheitert der Start ("WebView2Loader.dll nicht gefunden").
-    // Repo-committed Kopie in dlls/ (gleiche Quelle wie liblzma) -> deterministisch in jedem Build.
     (
         "WebView2Loader.dll",
         include_bytes!("../../../dlls/x86_64-pc-windows-msvc/WebView2Loader.dll"),
@@ -50,14 +42,16 @@ const EMBEDDED: &[(&str, &[u8])] = &[
 
 /// Self-Contained Linux-Komponenten (ohne Windows-DLLs; systemweite WebKitGTK/GTK3-Libs via Distro/.deb).
 #[cfg(not(windows))]
+static DESKTOP_EXE_BYTES: &[u8] = include_bytes!(env!("HERMES_DESKTOP_EXE"));
+#[cfg(not(windows))]
+static CLI_EXE_BYTES: &[u8] = include_bytes!(env!("HERMES_CLI_EXE"));
+
+#[cfg(not(windows))]
 const EMBEDDED: &[(&str, &[u8])] = &[
-    ("hermes-desktop", include_bytes!(env!("HERMES_DESKTOP_EXE"))),
-    (
-        "rusty-hermes-desktop",
-        include_bytes!(env!("HERMES_DESKTOP_EXE")),
-    ),
-    ("hermes-cli", include_bytes!(env!("HERMES_CLI_EXE"))),
-    ("hermes", include_bytes!(env!("HERMES_CLI_EXE"))),
+    ("hermes-desktop", DESKTOP_EXE_BYTES),
+    ("rusty-hermes-desktop", DESKTOP_EXE_BYTES),
+    ("hermes-cli", CLI_EXE_BYTES),
+    ("hermes", CLI_EXE_BYTES),
 ];
 
 #[cfg(not(windows))]

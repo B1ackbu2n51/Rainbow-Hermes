@@ -11,8 +11,9 @@ use crate::tool_dispatch::{
     build_step_budget_hint, execute_tool_guarded, is_tool_failure, tool_batch_signature,
 };
 use crate::turn_runtime::{
-    CompSummaryOutcome, TurnGuard, await_or_cancel, emit_agent_event, emit_stream_delta,
-    list_bridged_mcp_tools, register_turn, request_compression_summary,
+    CompSummaryOutcome, SteerPayload, TurnGuard, TurnWait, await_or_cancel,
+    await_or_cancel_or_interrupt, emit_agent_event, emit_stream_delta, list_bridged_mcp_tools,
+    register_turn, request_compression_summary, wait_while_paused,
 };
 use crate::{
     AgentLoop, ToolCallRecord, TurnOutput, approval, compression, context_mentions, moa,
@@ -230,6 +231,50 @@ impl AgentLoop {
                     input: cmd.to_string(),
                     output: guarded_output,
                 }],
+                aborted: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                last_prompt_tokens: 0,
+                api_calls: 0,
+                tps: None,
+                duration_secs: None,
+            });
+        }
+
+        // 2c. /goal <objective> — legt ein autonomes Langzeitziel für diese Session an
+        if let Some(goal_obj) = effective_prompt.strip_prefix("/goal ").map(str::trim)
+            && !goal_obj.is_empty()
+        {
+            let title: String = goal_obj.chars().take(60).collect();
+            let goal = self.db.current().create_goal(&hermes_state::CreateGoalInput {
+                session_id: session_id.to_string(),
+                title,
+                objective: goal_obj.to_string(),
+                definition_of_done: String::new(),
+                verify_command: None,
+                ..Default::default()
+            })?;
+            crate::goals::emit_goal_updated(&goal);
+            let response_text = format!(
+                "🎯 Autonomes Ziel angelegt: **{}** (`{}`)\nStatus: `{}` | Budget: {} Steps / {} Tokens\nStarte einen Zyklus über `POST /api/goals/{}/step` oder den Supervisor.",
+                goal.title, goal.id, goal.status, goal.max_steps, goal.max_tokens, goal.id
+            );
+            let assistant_msg = Message {
+                reasoning: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                role: Role::Assistant,
+                content: Some(response_text.clone()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            self.db.append_message(session_id, &assistant_msg)?;
+            return Ok(TurnOutput {
+                response: response_text,
+                reasoning: Some("Autonomes Ziel über /goal registriert".to_string()),
+                tool_calls: Vec::new(),
                 aborted: false,
                 prompt_tokens: 0,
                 completion_tokens: 0,
@@ -901,32 +946,103 @@ impl AgentLoop {
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
         let mut stagnation_fallback_msg: Option<String> = None;
+        let apply_pending_steers_and_inbox =
+            |steer_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SteerPayload>,
+             api_messages: &mut Vec<Value>,
+             step: usize| {
+                let mut items: Vec<(SteerPayload, Option<String>)> = Vec::new();
+                while let Ok(oob) = steer_rx.try_recv() {
+                    items.push((oob, None));
+                }
+                if let Ok(inbox_msgs) = self.db.drain_unread_inbox(session_id) {
+                    for m in inbox_msgs {
+                        let atts: Vec<hermes_types::Attachment> = m
+                            .attachments_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str(raw).ok())
+                            .unwrap_or_default();
+                        items.push((
+                            SteerPayload {
+                                text: m.content,
+                                attachments: atts,
+                                interrupt: false,
+                            },
+                            m.from_session_id,
+                        ));
+                    }
+                }
+                for (oob, from_sid) in items {
+                    let prepared_atts = if oob.attachments.is_empty() {
+                        Vec::new()
+                    } else {
+                        prepare_attachments_for_turn(&self.db, session_id, &oob.attachments)
+                    };
+                    let att_count = prepared_atts.len();
+                    let opt_atts = if prepared_atts.is_empty() {
+                        None
+                    } else {
+                        Some(prepared_atts)
+                    };
+                    let wrapped = if let Some(ref sender) = from_sid {
+                        format!(
+                            "[SESSION-INBOX von {} — direkte Nachricht]\n{}\n[/SESSION-INBOX]",
+                            sender,
+                            oob.text.trim()
+                        )
+                    } else {
+                        format!(
+                            "[OUT-OF-BAND USER MESSAGE — direct message from the user, delivered once at this position]\n{}\n[/OUT-OF-BAND USER MESSAGE]",
+                            oob.text.trim()
+                        )
+                    };
+                    let api_msg = Message {
+                        reasoning: None,
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: Role::User,
+                        content: Some(wrapped),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        attachments: opt_atts.clone(),
+                        timestamp: chrono::Utc::now(),
+                    };
+                    push_history_message_with_mode(api_messages, &api_msg, use_native_images);
+
+                    let persist_msg = Message {
+                        reasoning: None,
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: Role::User,
+                        content: Some(oob.text.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        attachments: opt_atts,
+                        timestamp: chrono::Utc::now(),
+                    };
+                    self.db.append_message(session_id, &persist_msg).ok();
+
+                    emit_agent_event(json!({
+                        "type": "steer_applied",
+                        "session_id": session_id,
+                        "interrupt": oob.interrupt,
+                        "step": step,
+                        "from_session_id": from_sid,
+                        "attachments_count": att_count,
+                        "text_preview": Self::safe_preview(&oob.text, 200),
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+            };
+
         for step in 0..=max_steps {
             last_step_reasoning.clear();
-            // Phase 2.4: Stop-Anfrage + Out-of-Band-Steering an den Tool-Schritt-Grenzen prüfen
+            // Kooperative Pause (z. B. delegation.pause) + Stop-Anfrage + Out-of-Band-Steering/Inbox
+            wait_while_paused(&turn_handle).await;
             if turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 aborted = true;
                 break;
             }
-            while let Ok(oob) = steer_rx.try_recv() {
-                let oob_text = format!(
-                    "[OUT-OF-BAND USER MESSAGE — direct message from the user, delivered once at this position]\n{}\n[/OUT-OF-BAND USER MESSAGE]",
-                    oob.trim()
-                );
-                api_messages.push(json!({ "role": "user", "content": oob_text }));
-                let steer_msg = Message {
-                    reasoning: None,
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: Role::User,
-                    content: Some(oob),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                    attachments: None,
-                    timestamp: chrono::Utc::now(),
-                };
-                self.db.append_message(session_id, &steer_msg).ok();
-            }
+            apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, step);
 
             let is_final_summary_step = step == max_steps || force_summary_next_step;
             // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen)
@@ -1053,6 +1169,7 @@ impl AgentLoop {
                 .map(|(p, _, m)| (p.clone(), m.clone()))
                 .collect();
             let mut call_result: Result<Value, String> = Err(String::new());
+            let mut interrupted_by_steer = false;
             'retry_rounds: for round in 0..=api_max_retries {
                 let mut only_non_retryable = true;
                 let ordered_indices = provider_health::select_ordered_indices(&cand_keys);
@@ -1069,7 +1186,9 @@ impl AgentLoop {
                         let sid_content = session_id.to_string();
                         let sid_reason = session_id.to_string();
                         let sid_tool = session_id.to_string();
-                        let cand_res = await_or_cancel(
+                        let partial_streamed = Arc::new(std::sync::Mutex::new(String::new()));
+                        let partial_cb = Arc::clone(&partial_streamed);
+                        let cand_res = match await_or_cancel_or_interrupt(
                             &turn_handle,
                             cand_provider.chat_completion_stream_with_options(
                                 cand_model,
@@ -1078,6 +1197,9 @@ impl AgentLoop {
                                 inf_options.clone(),
                                 hermes_providers::StreamCallbacks {
                                     on_content: Some(Box::new(move |chunk: &str| {
+                                        if let Ok(mut buf) = partial_cb.lock() {
+                                            buf.push_str(chunk);
+                                        }
                                         emit_stream_delta("assistant_delta", &sid_content, chunk);
                                     })),
                                     on_reasoning: Some(Box::new(move |chunk: &str| {
@@ -1100,10 +1222,34 @@ impl AgentLoop {
                                 },
                             ),
                         )
-                        .await;
-                        let Some(cand_res) = cand_res else {
-                            aborted = true;
-                            break 'retry_rounds;
+                        .await
+                        {
+                            TurnWait::Cancelled => {
+                                aborted = true;
+                                break 'retry_rounds;
+                            }
+                            TurnWait::InterruptedBySteer => {
+                                turn_handle
+                                    .interrupt_steer
+                                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                                let partial_txt = partial_streamed
+                                    .lock()
+                                    .map(|s| s.trim().to_string())
+                                    .unwrap_or_default();
+                                if !partial_txt.is_empty() {
+                                    api_messages.push(json!({
+                                        "role": "assistant",
+                                        "content": format!(
+                                            "[Unterbrochen durch Nutzer-Steuerung — Zwischenstand]:\n{}",
+                                            partial_txt
+                                        )
+                                    }));
+                                }
+                                apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, step);
+                                interrupted_by_steer = true;
+                                break 'retry_rounds;
+                            }
+                            TurnWait::Done(res) => res,
                         };
                         match cand_res {
                             Ok(v) => {
@@ -1204,6 +1350,10 @@ impl AgentLoop {
                     aborted = true;
                     break 'retry_rounds;
                 }
+            }
+
+            if interrupted_by_steer {
+                continue;
             }
 
             match call_result {

@@ -377,6 +377,8 @@ impl AppState {
             // extend (nicht ersetzen): WP-2.3 Bridge-Handles aus build() bleiben erhalten.
             platform_state.handles.extend(runner.start());
         }
+        // Crash recovery: any prior `running` delegations from an abrupt shutdown become `interrupted`.
+        let _ = db.recover_orphaned_running_delegations();
         // K-01: Optionales API-Token zur Härtung des Gateways (Opt-in via Env-Variablen).
         let api_token = std::env::var("HERMES_GATEWAY_TOKEN")
             .ok()
@@ -436,6 +438,9 @@ impl AppState {
         let profile_pool = Arc::new(crate::profile_pool::ProfileRuntimePool::new());
         let seed_name = db.profile_name();
         profile_pool.seed(&seed_name, Arc::clone(&db), Arc::clone(&agent), Arc::clone(&cron_scheduler));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::kanban_supervisor::spawn(sw_db.clone(), Arc::clone(&agent), tx.clone());
+        }
         Self {
             agent,
             db: sw_db,
@@ -592,6 +597,7 @@ impl AppState {
             || (path.starts_with("/api/pty/") && path.ends_with("/ws"))
             || path == "/api/remote/installer.cmd"
             || path == "/api/remote/session"
+            || path == "/api/auth/bootstrap"
     }
 
     fn forbidden_json(msg: &str) -> axum::response::Response {
@@ -635,8 +641,22 @@ impl AppState {
         } else {
             None
         };
-        let used_query_token = header_token.is_none() && query_token.is_some();
-        let provided = header_token.or(query_token);
+        let cookie_token = req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                raw.split(';').find_map(|pair| {
+                    let (k, v) = pair.trim().split_once('=')?;
+                    if k.trim() == "hermes_session" && !v.trim().is_empty() {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+        let used_query_token = header_token.is_none() && cookie_token.is_none() && query_token.is_some();
+        let provided = header_token.or(cookie_token).or(query_token);
 
         let has_valid_token = match (&state.api_token, &provided) {
             (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),

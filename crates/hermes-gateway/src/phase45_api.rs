@@ -610,6 +610,136 @@ pub async fn openai_chat_completions_handler(
 
     // 3. Turn ausführen (Session anlegen falls nicht existent)
     let _ = state.db.create_session(&session_id, "openai-api", None);
+    let created = chrono::Utc::now().timestamp();
+    let model_name = match model {
+        Some(m) => m,
+        None => state
+            .db
+            .get_config("model")
+            .ok()
+            .flatten()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "hermes".to_string()),
+    };
+
+    if stream {
+        use axum::body::Bytes;
+        let id = format!("chatcmpl-{}", session_id);
+        let mut rx_bus = state.event_bus.subscribe();
+        let (done_tx, mut done_rx) =
+            tokio::sync::oneshot::channel::<Result<hermes_agent::TurnOutput, String>>();
+        {
+            let state_bg = state.clone();
+            let sid = session_id.clone();
+            let prompt_bg = prompt.clone();
+            let atts_bg = attachments.clone();
+            tokio::spawn(async move {
+                let res = state_bg
+                    .active_agent()
+                    .run_turn_with_attachments(&sid, &prompt_bg, &atts_bg)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = done_tx.send(res);
+            });
+        }
+
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let sid_pump = session_id.clone();
+        let model_pump = model_name.clone();
+        let id_pump = id.clone();
+        tokio::spawn(async move {
+            let mk_chunk = |delta: Value, finish: Option<&str>| -> Bytes {
+                let payload = json!({
+                    "id": id_pump,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_pump,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": finish
+                    }]
+                });
+                Bytes::from(format!("data: {}\n\n", payload))
+            };
+            let _ = frame_tx.send(mk_chunk(json!({ "role": "assistant", "content": "" }), None));
+            let mut emitted_content = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = rx_bus.recv() => {
+                        match msg {
+                            Ok(raw) => {
+                                if let Ok(ev) = serde_json::from_str::<Value>(&raw)
+                                    && ev.get("session_id").and_then(|s| s.as_str()) == Some(sid_pump.as_str())
+                                {
+                                    match ev.get("type").and_then(|t| t.as_str()) {
+                                        Some("assistant_delta") => {
+                                            if let Some(d) = ev.get("delta").and_then(|v| v.as_str())
+                                                && !d.is_empty()
+                                            {
+                                                emitted_content = true;
+                                                let _ = frame_tx.send(mk_chunk(json!({ "content": d }), None));
+                                            }
+                                        }
+                                        Some("reasoning_delta") => {
+                                            if let Some(d) = ev.get("delta").and_then(|v| v.as_str())
+                                                && !d.is_empty()
+                                            {
+                                                let _ = frame_tx.send(mk_chunk(json!({ "reasoning_content": d }), None));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    done = &mut done_rx => {
+                        while let Ok(raw) = rx_bus.try_recv() {
+                            if let Ok(ev) = serde_json::from_str::<Value>(&raw)
+                                && ev.get("session_id").and_then(|s| s.as_str()) == Some(sid_pump.as_str())
+                                && ev.get("type").and_then(|t| t.as_str()) == Some("assistant_delta")
+                                && let Some(d) = ev.get("delta").and_then(|v| v.as_str())
+                                && !d.is_empty()
+                            {
+                                emitted_content = true;
+                                let _ = frame_tx.send(mk_chunk(json!({ "content": d }), None));
+                            }
+                        }
+                        if let Ok(Ok(turn)) = done
+                            && !emitted_content
+                            && !turn.response.is_empty()
+                        {
+                            let _ = frame_tx.send(mk_chunk(json!({ "content": turn.response }), None));
+                        }
+                        break;
+                    }
+                }
+            }
+            let _ = frame_tx.send(mk_chunk(json!({}), Some("stop")));
+            let _ = frame_tx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+        });
+
+        let body_stream = futures_util::stream::unfold(frame_rx, |mut rx| async move {
+            rx.recv()
+                .await
+                .map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), rx))
+        });
+        let mut resp = Response::new(axum::body::Body::from_stream(body_stream));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        );
+        return resp;
+    }
+
     let turn = match state
         .active_agent()
         .run_turn_with_attachments(&session_id, &prompt, &attachments)
@@ -626,52 +756,9 @@ pub async fn openai_chat_completions_handler(
     };
 
     // 4. OpenAI-Antwort bauen
-    let created = chrono::Utc::now().timestamp();
-    let model_name = match model {
-        Some(m) => m,
-        None => state
-            .db
-            .get_config("model")
-            .ok()
-            .flatten()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "hermes".to_string()),
-    };
     let content = turn.response.clone();
     let completion_tokens = est_tokens(&content);
     let prompt_tokens = est_tokens(&prompt);
-
-    if stream {
-        // Lean-Port: kein Token-Level-Streaming (run_turn ist Batch) —
-        // protokollkompatible Chunk-Sequenz statt.
-        let id = format!("chatcmpl-{}", session_id);
-        let c1 = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
-            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": null }]
-        });
-        let c2 = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
-            "choices": [{ "index": 0, "delta": { "content": content }, "finish_reason": null }]
-        });
-        let c3 = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
-            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
-        });
-        let body = format!(
-            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            c1, c2, c3
-        );
-        let mut resp = Response::new(axum::body::Body::from(body));
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/event-stream"),
-        );
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-cache"),
-        );
-        return resp;
-    }
 
     let resp_body = json!({
         "id": format!("chatcmpl-{}", session_id),

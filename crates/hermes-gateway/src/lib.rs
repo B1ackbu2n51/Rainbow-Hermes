@@ -15,6 +15,10 @@ pub mod bots_and_cron;
 pub mod custom_endpoints;
 /// WP-4.3: Git-Review-Suite (upstream hermes_cli/web_routers/git.py + web_git.py) — 21 Routen, Shell-Out an git/gh.
 pub mod git_review;
+/// Autonome Langzeit-Ziele (`/api/goals`).
+pub mod goals_api;
+/// Hintergrund-Supervisor für Live-Kanban-Dispatch & Goal-Wakeups.
+pub mod kanban_supervisor;
 /// WP-4.1: Skills Hub + Curator routes (pluggable source adapters, local store, curator workflow).
 pub mod skills_hub;
 /// Nutzungs-Center: LM Studio Monitor (GPU, lms-log-stream, Modell-Poller).

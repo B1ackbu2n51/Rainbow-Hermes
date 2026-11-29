@@ -413,10 +413,15 @@ impl GatewayServer {
         Json(json!({ "ok": true, "aborted": aborted }))
     }
 
-    // Phase 2.4: Mid-Turn-Steering — stellt eine Out-of-Band-Nutzer-Nachricht für den nächsten Tool-Schritt ein.
+    // Phase 2.4: Mid-Turn-Steering — stellt eine Out-of-Band-Nutzer-Nachricht für den nächsten Tool-Schritt (oder per Interrupt sofort) ein.
     pub(super) async fn chat_steer_handler(Json(req): Json<ChatSteerRequest>) -> Json<Value> {
-        let queued = hermes_agent::steer_turn(&req.session_id, req.message);
-        Json(json!({ "ok": true, "queued": queued }))
+        let queued = hermes_agent::steer_turn_with_options(
+            &req.session_id,
+            req.message,
+            req.attachments,
+            req.interrupt,
+        );
+        Json(json!({ "ok": true, "queued": queued, "interrupt": req.interrupt }))
     }
 
     pub(super) async fn ssh_tunnel_handler(Json(req): Json<SshTunnelRequest>) -> Json<Value> {

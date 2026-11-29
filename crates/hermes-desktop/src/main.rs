@@ -77,8 +77,10 @@ fn decide_ui_mode() -> UiMode {
 ///    das eigenständige Browser-App-Fenster zurück
 #[tokio::main]
 async fn main() -> Result<()> {
+    hermes_state::runtime_log::init_tracing_subscriber();
     println!("==========================================");
     println!("   ☤ Rusty Hermes Desktop App gestartet   ");
+    hermes_state::runtime_log::init_tracing_subscriber();
     println!("==========================================");
 
     // WP-8.1: Single-Instance — ein zweiter Start fokussiert das bestehende Fenster und beendet sich.
@@ -252,10 +254,20 @@ async fn main() -> Result<()> {
     // Kombinierter Router: API + eingebettetes Web-/Desktop-UI kommen direkt aus hermes-gateway
     let app = GatewayServer::create_router(state);
 
-    let url = format!("http://127.0.0.1:{}", port);
+    let url = if require_loopback_token {
+        if let Ok(tok) = std::env::var("HERMES_GATEWAY_TOKEN")
+            && !tok.trim().is_empty()
+        {
+            format!("http://127.0.0.1:{}/api/auth/bootstrap?token={}", port, tok.trim())
+        } else {
+            format!("http://127.0.0.1:{}", port)
+        }
+    } else {
+        format!("http://127.0.0.1:{}", port)
+    };
     println!(
-        "✔ Desktop-Anwendung läuft auf: {} (Bind: {}:{})",
-        url, bind_host, port
+        "✔ Desktop-Anwendung läuft auf: http://127.0.0.1:{} (Bind: {}:{})",
+        port, bind_host, port
     );
 
     // WP-8.1: UI-Fenster öffnen — natives WebView2-Fenster (Tauri v2) oder Browser-Fallback.

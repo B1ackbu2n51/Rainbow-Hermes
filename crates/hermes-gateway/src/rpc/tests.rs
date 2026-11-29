@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(resp["result"]["ok"], true);
         assert_eq!(resp["result"]["delegations"].as_array().unwrap().len(), 0);
 
-        // delegation.pause → -32602 (nicht unterstützt)
+        // delegation.pause ohne id/session_id → -32602
         let resp: Value = serde_json::from_str(
             &dispatch_rpc(
                 &state,
@@ -558,6 +558,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resp["error"]["code"], -32602);
+
+        // delegation.pause / delegation.resume gegen aktiven Turn
+        let (handle, _rx) = hermes_agent::register_turn("sess-rpc-pause");
+        let p_resp: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                152,
+                &json!({ "id": 152, "method": "delegation.pause", "params": { "session_id": "sess-rpc-pause" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(p_resp["result"]["applied"], true);
+        assert!(handle.paused.load(std::sync::atomic::Ordering::SeqCst));
+
+        let r_resp: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                153,
+                &json!({ "id": 153, "method": "delegation.resume", "params": { "session_id": "sess-rpc-pause" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(r_resp["result"]["applied"], true);
+        assert!(!handle.paused.load(std::sync::atomic::Ordering::SeqCst));
+        hermes_agent::unregister_turn("sess-rpc-pause");
     }
 
     #[tokio::test]

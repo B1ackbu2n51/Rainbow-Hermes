@@ -53,6 +53,7 @@ struct KernelState {
     stdout: tokio::process::ChildStdout,
     /// Rest-Bytes zwischen JSON-Zeilen (Antwort kann in mehreren Chunks ankommen).
     stdout_buf: Vec<u8>,
+    _job_guard: Option<crate::sandbox::ChildJobGuard>,
 }
 
 const MAX_SESSION_KERNELS: usize = 8;
@@ -148,6 +149,9 @@ fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
     cmd.env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8");
     crate::sanitize_child_env(&mut cmd);
+    let limits = crate::sandbox::SandboxLimits::default();
+    crate::sandbox::configure_unix_process_group(&mut cmd, &limits);
+    let mut job_guard = crate::sandbox::ChildJobGuard::new(&limits);
     let mut child = cmd
         .arg("-X")
         .arg("utf8")
@@ -160,6 +164,9 @@ fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("Python-Kernel-Start fehlgeschlagen: {}", e))?;
+    if let (Some(g), Some(pid)) = (job_guard.as_mut(), child.id()) {
+        let _ = g.assign_pid(pid);
+    }
 
     let stdin = child
         .stdin
@@ -174,6 +181,7 @@ fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
         stdin,
         stdout,
         stdout_buf: Vec::new(),
+        _job_guard: job_guard,
     })
 }
 

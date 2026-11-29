@@ -8,6 +8,41 @@ use serde_json::json;
 use super::types::ConfigSetRequest;
 
 impl GatewayServer {
+    /// Zero-Trust Desktop Bootstrap: tauscht `?token=` gegen ein `HttpOnly; SameSite=Strict`-Cookie ein
+    /// und leitet auf `/` weiter, sodass das Token nie im WebView-JS/localStorage liegen muss.
+    pub(super) async fn auth_bootstrap_handler(
+        State(state): State<AppState>,
+        Query(q): Query<std::collections::HashMap<String, String>>,
+    ) -> axum::response::Response {
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+
+        if let Some(expected) = state.api_token.as_deref() {
+            let got = q.get("token").map(String::as_str).unwrap_or("");
+            if !AppState::constant_time_eq(got, expected) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "Unauthorized: invalid bootstrap token" })),
+                )
+                    .into_response();
+            }
+        }
+        let mut resp = axum::response::Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/")
+            .header(header::REFERRER_POLICY, "no-referrer")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::FOUND.into_response());
+        if let Some(tok) = state.api_token.as_deref()
+            && let Ok(cookie) = HeaderValue::from_str(&format!(
+                "hermes_session={tok}; HttpOnly; SameSite=Strict; Path=/"
+            ))
+        {
+            resp.headers_mut().insert(header::SET_COOKIE, cookie);
+        }
+        resp
+    }
+
     /// WP-4.4: Portal-Status (read-only) — Port von upstream `GET /api/portal` (status.py).
     /// Liefert Auth-/Provider-Snapshot aus dem KV-Store; ohne Nous-OAuth im Port ist
     /// `logged_in` ehrlich false (kein Refresh, kein Netzwerk-Zugriff beim Polling).

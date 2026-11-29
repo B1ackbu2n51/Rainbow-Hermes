@@ -231,26 +231,49 @@ impl GatewayServer {
         }
         match state.db.get_delegation(id.trim()) {
             Ok(Some(d)) => {
-                let applied = hermes_agent::steer_turn(&d.child_session_id, text.clone());
-                if !applied && d.status == "running" {
-                    let steer_msg = hermes_types::Message {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: hermes_types::Role::User,
-                        content: Some(format!("[STEER / NUTZER-HINWEIS]: {}", text)),
-                        reasoning: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        attachments: None,
-                        timestamp: chrono::Utc::now(),
+                let applied = hermes_agent::steer_turn_with_options(
+                    &d.child_session_id,
+                    text.clone(),
+                    payload.attachments.clone(),
+                    payload.interrupt,
+                );
+                let mut queued_inbox = false;
+                if !applied {
+                    let att_json = if payload.attachments.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&payload.attachments).ok()
                     };
-                    let _ = state.db.append_message(&d.child_session_id, &steer_msg);
+                    if state
+                        .db
+                        .enqueue_inbox_message(
+                            &d.child_session_id,
+                            Some(&d.parent_session_id),
+                            &text,
+                            att_json.as_deref(),
+                        )
+                        .is_ok()
+                    {
+                        queued_inbox = true;
+                        let _ = state.event_bus.send(
+                            json!({
+                                "type": "session_inbox_message",
+                                "session_id": d.child_session_id,
+                                "from_session_id": d.parent_session_id,
+                                "delivered_live": false,
+                                "text_preview": text.chars().take(160).collect::<String>(),
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            })
+                            .to_string(),
+                        );
+                    }
                 }
                 Json(json!({
                     "ok": true,
                     "id": d.id,
-                    "applied": applied || d.status == "running",
-                    "status": if applied || d.status == "running" { "queued" } else { d.status.as_str() }
+                    "applied": applied,
+                    "queued_inbox": queued_inbox,
+                    "status": if applied { "steered" } else if queued_inbox { "queued_inbox" } else { d.status.as_str() }
                 }))
             }
             Ok(None) => Json(json!({ "ok": false, "error": format!("Delegation not found: {}", id) })),
@@ -382,6 +405,127 @@ impl GatewayServer {
             .list_platform_deliveries(&q.platform, q.chat_id.as_deref(), limit)
         {
             Ok(deliveries) => Json(json!({ "ok": true, "deliveries": deliveries })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn session_inbox_list_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+    ) -> Json<serde_json::Value> {
+        match state.db.list_inbox_messages(id.trim(), false) {
+            Ok(messages) => Json(json!({ "ok": true, "messages": messages })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn session_inbox_post_handler(
+        State(state): State<AppState>,
+        Path(id): Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let target = id.trim();
+        let content = body["content"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if target.is_empty() || content.is_empty() {
+            return Json(json!({ "ok": false, "error": "session_id und content erforderlich" }));
+        }
+        let from_sid = body["from_session_id"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let interrupt = body["interrupt"].as_bool().unwrap_or(false);
+        let attachments: Vec<hermes_types::Attachment> = body
+            .get("attachments")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let formatted = if let Some(from) = from_sid {
+            format!("[DM von Session '{}']: {}", from, content)
+        } else {
+            content.clone()
+        };
+        let delivered_live = hermes_agent::steer_turn_with_options(
+            target,
+            formatted,
+            attachments.clone(),
+            interrupt,
+        );
+        if delivered_live {
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "session_inbox_message",
+                    "session_id": target,
+                    "from_session_id": from_sid,
+                    "delivered_live": true,
+                    "interrupt": interrupt,
+                    "text_preview": content.chars().take(160).collect::<String>(),
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                })
+                .to_string(),
+            );
+            return Json(json!({ "ok": true, "delivered_live": true }));
+        }
+
+        let att_json = if attachments.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&attachments).ok()
+        };
+        match state
+            .db
+            .enqueue_inbox_message(target, from_sid, &content, att_json.as_deref())
+        {
+            Ok(msg_id) => {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "session_inbox_message",
+                        "session_id": target,
+                        "from_session_id": from_sid,
+                        "delivered_live": false,
+                        "inbox_id": msg_id,
+                        "text_preview": content.chars().take(160).collect::<String>(),
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+                Json(json!({ "ok": true, "delivered_live": false, "inbox_id": msg_id }))
+            }
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn platforms_pairings_list_handler(
+        State(state): State<AppState>,
+        Query(params): Query<std::collections::HashMap<String, String>>,
+    ) -> Json<serde_json::Value> {
+        let platform = params.get("platform").map(|s| s.trim()).filter(|s| !s.is_empty());
+        match state.db.list_pending_pairings(platform) {
+            Ok(pairings) => Json(json!({ "ok": true, "pairings": pairings })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn platforms_pairing_approve_handler(
+        State(state): State<AppState>,
+        Path(code): Path<String>,
+    ) -> Json<serde_json::Value> {
+        match state.db.approve_pairing_code(code.trim()) {
+            Ok(Some(rec)) => {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "platform_pairing_approved",
+                        "platform": rec.platform,
+                        "user_id": rec.user_id,
+                        "code": rec.code,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+                Json(json!({ "ok": true, "pairing": rec }))
+            }
+            Ok(None) => Json(json!({ "ok": false, "error": format!("Pairing-Code '{}' nicht gefunden", code.trim()) })),
             Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
         }
     }

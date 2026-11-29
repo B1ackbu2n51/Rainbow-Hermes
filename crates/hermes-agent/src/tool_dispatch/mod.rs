@@ -370,7 +370,25 @@ async fn execute_tool_guarded_inner(
                             Err(e) => (format!("Befehl: {}", raw_cmd), format!("Fehler: {}", e)),
                         }
                     } else {
-                        match ToolExecutor::execute_command(&cmd_to_run, dir).await {
+                        let configs = db.get_all_configs().unwrap_or_default();
+                        let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+                        let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
+                        let exec_res = if !matches!(sb_backend, hermes_tools::sandbox::SandboxBackend::Os)
+                            || sb_limits.max_memory_mb.is_some()
+                            || sb_limits.max_processes.is_some()
+                        {
+                            ToolExecutor::execute_sandboxed_command(
+                                &cmd_to_run,
+                                dir,
+                                &sb_backend,
+                                &sb_limits,
+                                hermes_tools::DEFAULT_TIMEOUT_SECS,
+                            )
+                            .await
+                        } else {
+                            ToolExecutor::execute_command(&cmd_to_run, dir).await
+                        };
+                        match exec_res {
                             Ok(out) => {
                                 if out.exit_code == 0 && persistent_shell {
                                     persist_session_shell_updates(session_id, db, raw_cmd, dir);
@@ -1898,6 +1916,62 @@ async fn execute_tool_guarded_inner(
             }
         }
 
+        "send_session_message" => {
+            let target = args["target_session_id"].as_str().unwrap_or("").trim();
+            let message = args["message"].as_str().unwrap_or("").trim();
+            let interrupt = args["interrupt"].as_bool().unwrap_or(false);
+            if target.is_empty() || message.is_empty() {
+                (
+                    name.to_string(),
+                    "Fehlende Argumente: target_session_id und message sind Pflichtfelder.".to_string(),
+                )
+            } else {
+                let formatted = format!("[DM von Session '{}']: {}", session_id, message);
+                let live = crate::turn_runtime::steer_turn_with_options(
+                    target,
+                    formatted,
+                    Vec::new(),
+                    interrupt,
+                );
+                if live {
+                    emit_agent_event(json!({
+                        "type": "session_inbox_message",
+                        "session_id": target,
+                        "from_session_id": session_id,
+                        "delivered_live": true,
+                        "interrupt": interrupt,
+                        "text_preview": message.chars().take(160).collect::<String>(),
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                    (
+                        name.to_string(),
+                        format!("Direktnachricht live an aktive Session '{}' zugestellt.", target),
+                    )
+                } else {
+                    match db.enqueue_inbox_message(target, Some(session_id), message, None) {
+                        Ok(msg_id) => {
+                            emit_agent_event(json!({
+                                "type": "session_inbox_message",
+                                "session_id": target,
+                                "from_session_id": session_id,
+                                "delivered_live": false,
+                                "inbox_id": msg_id,
+                                "text_preview": message.chars().take(160).collect::<String>(),
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
+                            (
+                                name.to_string(),
+                                format!(
+                                    "Session '{}' ist nicht aktiv — Nachricht in persistente Inbox (#{}) eingereiht.",
+                                    target, msg_id
+                                ),
+                            )
+                        }
+                        Err(e) => (name.to_string(), format!("Inbox-Fehler: {}", e)),
+                    }
+                }
+            }
+        }
         // Phase 3: Chat-Plattform-Tools (Telegram/Discord/Slack)
         "send_message" => {
             let platform = args["platform"].as_str().unwrap_or("").trim();

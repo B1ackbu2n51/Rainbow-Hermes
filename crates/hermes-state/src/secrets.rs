@@ -3,15 +3,21 @@
 use anyhow::Result;
 
 pub const DPAPI_PREFIX: &str = "enc:dpapi:v1:";
+pub const AEAD_PREFIX: &str = "enc:aead:v1:";
 
-/// Returns true when a persisted value uses the DPAPI ciphertext envelope.
+/// Returns true when a persisted value uses a supported ciphertext envelope (DPAPI or AEAD).
 pub fn is_encrypted_value(v: &str) -> bool {
-    v.starts_with(DPAPI_PREFIX)
+    v.starts_with(DPAPI_PREFIX) || v.starts_with(AEAD_PREFIX)
 }
 
-/// Returns true when the current host platform supports Windows DPAPI user-scope encryption.
+/// Returns true when at-rest secret encryption is supported on the current host platform.
+/// (Windows uses DPAPI; Linux/macOS use ChaCha20-Poly1305 AEAD with `HERMES_MASTER_KEY` or `.master.key`).
 pub fn dpapi_supported() -> bool {
-    cfg!(windows)
+    true
+}
+
+pub fn encryption_supported() -> bool {
+    true
 }
 
 /// Identifies config keys holding credentials/pins/tokens while excluding flags & numeric budgets.
@@ -89,6 +95,7 @@ mod win_dpapi {
         fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn protect(plain: &str) -> Result<String> {
         let bytes = plain.as_bytes();
         let in_blob = DataBlob {
@@ -179,7 +186,105 @@ mod win_dpapi {
     }
 }
 
-/// Encrypts a plaintext secret for at-rest storage on Windows using DPAPI.
+mod aead_box {
+    use super::AEAD_PREFIX;
+    use anyhow::{Result, anyhow};
+    use base64::Engine;
+    use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+    use ring::digest;
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn master_key_path() -> PathBuf {
+        crate::StateDb::state_root_dir().join(".master.key")
+    }
+
+    fn load_or_create_key_bytes() -> Result<[u8; 32]> {
+        if let Ok(env_key) = std::env::var("HERMES_MASTER_KEY")
+            && !env_key.trim().is_empty()
+        {
+            let d = digest::digest(&digest::SHA256, env_key.trim().as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(d.as_ref());
+            return Ok(out);
+        }
+        let path = master_key_path();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw.trim())
+            && bytes.len() == 32
+        {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let rng = SystemRandom::new();
+        let mut key = [0u8; 32];
+        rng.fill(&mut key)
+            .map_err(|_| anyhow!("SystemRandom failed generating master key"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&path) {
+            let _ = writeln!(f, "{encoded}");
+        }
+        Ok(key)
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn protect(plain: &str) -> Result<String> {
+        let key_bytes = load_or_create_key_bytes()?;
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+            .map_err(|_| anyhow!("Invalid AEAD key"))?;
+        let key = LessSafeKey::new(unbound);
+        let rng = SystemRandom::new();
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut nonce_bytes)
+            .map_err(|_| anyhow!("SystemRandom failed generating nonce"))?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut in_out = plain.as_bytes().to_vec();
+        key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .map_err(|_| anyhow!("AEAD seal failed"))?;
+        let mut blob = Vec::with_capacity(12 + in_out.len());
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&in_out);
+        Ok(format!(
+            "{AEAD_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        ))
+    }
+
+    pub fn unprotect(encoded_payload: &str) -> Result<String> {
+        let key_bytes = load_or_create_key_bytes()?;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(encoded_payload.trim())
+            .map_err(|e| anyhow!("Ungültige Base64-AEAD-Daten: {e}"))?;
+        if blob.len() < 12 + 16 {
+            return Err(anyhow!("AEAD-Payload zu kurz"));
+        }
+        let (nonce_bytes, ct) = blob.split_at(12);
+        let mut nonce_arr = [0u8; 12];
+        nonce_arr.copy_from_slice(nonce_bytes);
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+            .map_err(|_| anyhow!("Invalid AEAD key"))?;
+        let key = LessSafeKey::new(unbound);
+        let mut buf = ct.to_vec();
+        let plain = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf)
+            .map_err(|_| anyhow!("AEAD-Entschlüsselung fehlgeschlagen (falscher Key oder manipuliert)"))?;
+        String::from_utf8(plain.to_vec()).map_err(|e| anyhow!("AEAD-Klartext ist kein UTF-8: {e}"))
+    }
+}
+
+/// Encrypts a plaintext secret for at-rest storage (Windows: DPAPI, Unix: ChaCha20-Poly1305 AEAD).
 pub fn protect_secret(plain: &str) -> Result<String> {
     #[cfg(windows)]
     {
@@ -187,15 +292,15 @@ pub fn protect_secret(plain: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = plain;
-        Err(anyhow::anyhow!(
-            "Windows DPAPI is only available on Windows"
-        ))
+        aead_box::protect(plain)
     }
 }
 
-/// Decrypts a stored secret when prefixed with `enc:dpapi:v1:`, passing plaintext through.
+/// Decrypts a stored secret (`enc:dpapi:v1:` or `enc:aead:v1:`), passing plaintext through.
 pub fn unprotect_secret(stored: &str) -> Result<String> {
+    if let Some(payload) = stored.strip_prefix(AEAD_PREFIX) {
+        return aead_box::unprotect(payload);
+    }
     let Some(payload) = stored.strip_prefix(DPAPI_PREFIX) else {
         return Ok(stored.to_string());
     };
@@ -215,6 +320,22 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aead_box_roundtrip_and_tamper_rejection() {
+        let secret = "sk-cross-platform-aead-ümlaut-123";
+        let enc = aead_box::protect(secret).unwrap();
+        assert!(enc.starts_with(AEAD_PREFIX));
+        assert!(is_encrypted_value(&enc));
+        assert!(!enc.contains(secret));
+        assert_eq!(unprotect_secret(&enc).unwrap(), secret);
+
+        // Tampered payload must fail closed
+        let mut tampered = enc.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(unprotect_secret(&tampered).is_err());
+    }
 
     #[test]
     fn sensitive_config_key_classifier_distinguishes_secrets_from_flags() {

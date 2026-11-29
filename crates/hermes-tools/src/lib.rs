@@ -29,6 +29,7 @@ pub mod mcp_and_browser;
 pub mod memory;
 pub mod process_registry;
 pub mod projects;
+pub mod sandbox;
 pub mod session_search;
 pub mod tool_call_parser;
 // WP-1.3a: Yuanbao platform tools (upstream tools/yuanbao_tools.py).
@@ -429,8 +430,33 @@ impl ToolExecutor {
         working_dir: Option<&str>,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
+        Self::execute_sandboxed_command(
+            cmd,
+            working_dir,
+            &sandbox::SandboxBackend::Os,
+            &sandbox::SandboxLimits::default(),
+            timeout_secs,
+        )
+        .await
+    }
+
+    /// Führt einen Shell-Befehl mit optionalem OS-/Container-Sandbox-Backend (`bwrap`, `docker`, `podman`)
+    /// und Ressourcen-Limits (`ChildJobGuard` / Unix `setpgid` + `RLIMIT_AS`) aus.
+    pub async fn execute_sandboxed_command(
+        cmd: &str,
+        working_dir: Option<&str>,
+        backend: &sandbox::SandboxBackend,
+        limits: &sandbox::SandboxLimits,
+        timeout_secs: u64,
+    ) -> Result<ExecOutput> {
         let ps_script;
-        let mut process = if cfg!(target_os = "windows") {
+        let mut process = if let Some((prog, args)) =
+            sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+        {
+            let mut c = Command::new(prog);
+            c.args(args);
+            c
+        } else if cfg!(target_os = "windows") {
             ps_script = Self::build_powershell_utf8_script(cmd);
             let mut c = Command::new("powershell");
             c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
@@ -450,10 +476,16 @@ impl ToolExecutor {
 
         process.stdout(Stdio::piped()).stderr(Stdio::piped());
         process.kill_on_drop(true);
+        sandbox::configure_unix_process_group(&mut process, limits);
+        let mut job_guard = sandbox::ChildJobGuard::new(limits);
 
         let mut child = process
             .spawn()
             .context("Fehler beim Starten des Befehls")?;
+        let child_pid = child.id();
+        if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
+            let _ = g.assign_pid(pid);
+        }
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
 
@@ -479,6 +511,9 @@ impl ToolExecutor {
         {
             Ok(res) => res.context("Fehler beim Warten auf den Befehl")?,
             Err(_) => {
+                if let Some(pid) = child_pid {
+                    sandbox::kill_process_group(pid);
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 stdout_task.abort();

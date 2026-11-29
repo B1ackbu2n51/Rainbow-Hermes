@@ -70,6 +70,8 @@ struct ManagedJob {
     /// Cursor für `poll()`: neue Ausgabe seit letztem Abruf.
     read_pos: usize,
     child: Option<tokio::process::Child>,
+    _job_guard: Option<crate::sandbox::ChildJobGuard>,
+    pgid: Option<u32>,
 }
 
 pub struct ProcessRegistry {
@@ -138,10 +140,17 @@ impl ProcessRegistry {
         crate::sanitize_child_env(&mut c);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
+        let limits = crate::sandbox::SandboxLimits::default();
+        crate::sandbox::configure_unix_process_group(&mut c, &limits);
+        let mut job_guard = crate::sandbox::ChildJobGuard::new(&limits);
 
         let mut child = c
             .spawn()
             .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
+        let pid = child.id();
+        if let (Some(g), Some(p)) = (job_guard.as_mut(), pid) {
+            let _ = g.assign_pid(p);
+        }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
@@ -169,6 +178,8 @@ impl ProcessRegistry {
                 output: Vec::new(),
                 read_pos: 0,
                 child: Some(child),
+                _job_guard: job_guard,
+                pgid: pid,
             },
         );
 
@@ -295,7 +306,17 @@ impl ProcessRegistry {
     /// Tötet einen laufenden Job. Liefert true bei Erfolg.
     pub async fn kill(&self, id: &str) -> bool {
         // Child aus der Map nehmen (nicht Clone-able), dann killen
-        let child = self.jobs.lock().get_mut(id).and_then(|j| j.child.take());
+        let (child, pgid, guard) = {
+            let mut jobs = self.jobs.lock();
+            match jobs.get_mut(id) {
+                Some(j) => (j.child.take(), j.pgid.take(), j._job_guard.take()),
+                None => (None, None, None),
+            }
+        };
+        drop(guard);
+        if let Some(p) = pgid {
+            crate::sandbox::kill_process_group(p);
+        }
         if let Some(mut child) = child {
             let ok = child.kill().await.is_ok();
             if ok && let Some(job) = self.jobs.lock().get_mut(id) {
@@ -303,7 +324,7 @@ impl ProcessRegistry {
             }
             return ok;
         }
-        false
+        pgid.is_some()
     }
 
     /// Kompletter Output-Buffer des Jobs (lossy UTF-8).

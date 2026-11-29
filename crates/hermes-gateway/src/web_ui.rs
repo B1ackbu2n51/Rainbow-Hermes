@@ -32,6 +32,18 @@ pub async fn static_or_index_handler(req: Request) -> impl IntoResponse {
                 HeaderValue::from_str(mime.as_ref())
                     .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
             );
+            res.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            res.headers_mut().insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            res.headers_mut().insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            );
             res
         }
         None => {

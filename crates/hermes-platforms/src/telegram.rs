@@ -89,6 +89,54 @@ impl TelegramAdapter {
         })
     }
 
+    /// Extrahiert eine Inline-Approval-Entscheidung aus einem Telegram `callback_query`.
+    /// Erwartetes Format: `approve:<req_id>:<once|session|approve|deny|approve_pattern>`.
+    /// Liefert `(callback_query_id, req_id, decision_str)`.
+    pub fn parse_approval_callback(update: &Value) -> Option<(String, String, String)> {
+        let cb = update.get("callback_query")?;
+        let cb_id = cb["id"].as_str()?.trim().to_string();
+        let data = cb["data"].as_str()?.trim();
+        let rest = data.strip_prefix("approve:")?;
+        let (req_id, raw_dec) = rest.rsplit_once(':')?;
+        if req_id.trim().is_empty() {
+            return None;
+        }
+        let decision = match raw_dec.trim().to_ascii_lowercase().as_str() {
+            "once" | "approve" => "approve",
+            "session" | "approve_pattern" => "approve_pattern",
+            "deny" | "reject" => "deny",
+            _ => return None,
+        };
+        Some((cb_id, req_id.trim().to_string(), decision.to_string()))
+    }
+
+    /// Sendet eine Nachricht mit Telegram Inline-Buttons (`[[(label, callback_data)]]`).
+    pub async fn send_inline_buttons(
+        &self,
+        chat_id: &str,
+        text: &str,
+        buttons: &[(&str, &str)],
+    ) -> Result<String, String> {
+        let row: Vec<Value> = buttons
+            .iter()
+            .map(|(label, data)| json!({ "text": label, "callback_data": data }))
+            .collect();
+        let result = self
+            .call(
+                "sendMessage",
+                json!({
+                    "chat_id": chat_id,
+                    "text": text,
+                    "reply_markup": { "inline_keyboard": [row] }
+                }),
+            )
+            .await?;
+        Ok(result["message_id"]
+            .as_i64()
+            .map(|i| i.to_string())
+            .unwrap_or_default())
+    }
+
     /// Sendet mit Markdown; bei Parse-Fehler automatisch als Plain-Text (Telegram-Legacy-Markdown ist empfindlich).
     async fn send_with_markdown_fallback(
         &self,
@@ -128,11 +176,15 @@ impl PlatformAdapter for TelegramAdapter {
     async fn run(self: Arc<Self>, inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>) {
         let mut offset: i64 = 0;
         loop {
-            // Long-Polling: 50 s Server-Timeout, nur Message-Updates.
+            // Long-Polling: 50 s Server-Timeout, Message + Inline-Callback-Updates.
             match self
                 .call(
                     "getUpdates",
-                    json!({ "offset": offset, "timeout": 50, "allowed_updates": ["message"] }),
+                    json!({
+                        "offset": offset,
+                        "timeout": 50,
+                        "allowed_updates": ["message", "callback_query"]
+                    }),
                 )
                 .await
             {
@@ -140,6 +192,26 @@ impl PlatformAdapter for TelegramAdapter {
                     for update in updates.as_array().cloned().unwrap_or_default() {
                         if let Some(id) = update["update_id"].as_i64() {
                             offset = id + 1;
+                        }
+                        if let Some((cb_id, req_id, decision_str)) =
+                            Self::parse_approval_callback(&update)
+                        {
+                            let ok = hermes_agent::approval::ApprovalDecision::parse(&decision_str)
+                                .is_some_and(|d| {
+                                    hermes_agent::approval::answer_approval(&req_id, d)
+                                });
+                            let ack = if ok {
+                                format!("Entscheidung '{}' übernommen.", decision_str)
+                            } else {
+                                "Anfrage bereits abgelaufen oder unbekannt.".to_string()
+                            };
+                            let _ = self
+                                .call(
+                                    "answerCallbackQuery",
+                                    json!({ "callback_query_id": cb_id, "text": ack }),
+                                )
+                                .await;
+                            continue;
                         }
                         if let Some(msg) = Self::normalize_update(&update) {
                             let _ = inbound.send(msg);
@@ -232,5 +304,23 @@ mod tests {
         .unwrap();
         let msg = TelegramAdapter::normalize_update(&update).unwrap();
         assert_eq!(msg.reply_to_message_id.as_deref(), Some("55"));
+    }
+
+    #[test]
+    fn test_parse_approval_callback() {
+        let update: Value = serde_json::from_str(
+            r#"{
+                "update_id": 200,
+                "callback_query": {
+                    "id": "cb-99",
+                    "data": "approve:req-123:session"
+                }
+            }"#,
+        )
+        .unwrap();
+        let (cb_id, req_id, decision) = TelegramAdapter::parse_approval_callback(&update).unwrap();
+        assert_eq!(cb_id, "cb-99");
+        assert_eq!(req_id, "req-123");
+        assert_eq!(decision, "approve_pattern");
     }
 }

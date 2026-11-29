@@ -40,6 +40,16 @@ futures-util = "0.3"
 # WP-1.3b (run B): browser_vault reads/writes the credential pool (no cycle — hermes-auth depends only on serde/serde_json/thiserror/chrono/uuid/sha2).
 hermes-auth = { path = "../hermes-auth" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # WP-K1: property tests for the vendored tool-call parser (test-only).
 proptest = "1"

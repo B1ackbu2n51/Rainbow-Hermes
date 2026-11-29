@@ -2084,6 +2084,7 @@ dependencies = [
  "chrono",
  "hermes-types",
  "parking_lot",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2125,6 +2126,7 @@ dependencies = [
  "hermes-state",
  "hermes-types",
  "html2text",
+ "libc",
  "parking_lot",
  "proptest",
  "regex",
@@ -2141,6 +2143,7 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+ "windows-sys 0.52.0",
  "zip",
 ]
 

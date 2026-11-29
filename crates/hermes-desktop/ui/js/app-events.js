@@ -284,6 +284,30 @@
                 if (window.HermesSubagents) window.HermesSubagents.onEvent(data);
                 const agentsView = document.getElementById('view-agents');
                 if (agentsView && agentsView.style.display !== 'none' && typeof renderAgentsPanel === 'function') renderAgentsPanel();
+            } else if (data.type === 'steer_applied') {
+                const icon = data.interrupt ? '⚡' : '🧭';
+                const label = data.interrupt ? 'Interrupt-Steuerung angewendet' : 'Kurskorrektur angewendet';
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(`${icon} ${label}: ${data.text_preview || ''}`);
+                }
+            } else if (data.type === 'goal_updated') {
+                if (typeof refreshGoalsPanel === 'function') refreshGoalsPanel();
+                if (data.status === 'achieved' && typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(`🎯 Ziel erreicht: ${data.title || data.goal_id || ''}`);
+                } else if (data.status === 'paused_budget' && typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(`⏸️ Ziel pausiert (Budget): ${data.title || data.goal_id || ''}`);
+                }
+            } else if (data.type === 'platform_pairing_requested') {
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(`🔐 Pairing-Anfrage (${data.platform || '?'}): Code ${data.code || '?'}`);
+                }
+                if (typeof pushNotification === 'function') {
+                    pushNotification('🔐', 'Plattform-Pairing erforderlich', `${data.platform || 'Plattform'} Code: ${data.code || '?'}`, data.session_id);
+                }
+            } else if (data.type === 'session_inbox_message') {
+                if (typeof showButterbarNotice === 'function' && !data.delivered_live) {
+                    showButterbarNotice(`📨 Neue Inbox-Nachricht für ${data.session_id || 'Session'}`);
+                }
             } else if (data.type === 'turn_started' || data.type === 'message.start') {
                 // WP-8.3a: Wake-Indicator — ehrliche Seam: in-Fenster-Badge statt nativem OS-Overlay
                 if (typeof showWakeBadge === 'function') showWakeBadge(data.session_id || '');

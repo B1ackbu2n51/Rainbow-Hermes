@@ -27,6 +27,10 @@ pub(super) struct DelegationSteerRequest {
     pub(super) text: String,
     #[serde(default)]
     pub(super) message: String,
+    #[serde(default)]
+    pub(super) interrupt: bool,
+    #[serde(default)]
+    pub(super) attachments: Vec<hermes_types::Attachment>,
 }
 
 // Phase 2.4: Stop-Generation & Mid-Turn-Steering
@@ -39,6 +43,10 @@ pub(super) struct ChatAbortRequest {
 pub(super) struct ChatSteerRequest {
     pub(super) session_id: String,
     pub(super) message: String,
+    #[serde(default)]
+    pub(super) interrupt: bool,
+    #[serde(default)]
+    pub(super) attachments: Vec<hermes_types::Attachment>,
 }
 
 // Phase 3: Delivery-Ledger-Query für die Plattform-Ansicht

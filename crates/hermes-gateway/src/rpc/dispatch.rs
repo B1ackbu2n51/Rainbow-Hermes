@@ -405,11 +405,20 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
         "prompt.steer" => {
             let sid = params.get("session_id").and_then(|t| t.as_str()).unwrap_or("");
             let text = params.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let interrupt = params
+                .get("interrupt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if sid.is_empty() || text.is_empty() {
                 return rpc_error(id, -32602, "prompt.steer: session_id und text erforderlich");
             }
-            let steered = hermes_agent::steer_turn(sid, text.to_string());
-            rpc_result(id, json!({ "ok": true, "steered": steered }))
+            let steered = hermes_agent::steer_turn_with_options(
+                sid,
+                text.to_string(),
+                Vec::new(),
+                interrupt,
+            );
+            rpc_result(id, json!({ "ok": true, "steered": steered, "interrupt": interrupt }))
         }
 
         // ── Approval (TUI/Client-Answer für den Approval-Flow) ────────────────
@@ -724,11 +733,52 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 Err(e) => rpc_error(id, -32603, &format!("{method}: {e}")),
             }
         }
-        "delegation.pause" => rpc_error(
-            id,
-            -32602,
-            "delegation.pause: nicht in diesem Build unterstützt (nutze subagent.interrupt)",
-        ),
+        "delegation.pause" | "delegation.resume" => {
+            let did = param_str(&params, "id");
+            let sid_param = param_str(&params, "session_id");
+            if did.is_empty() && sid_param.is_empty() {
+                return rpc_error(
+                    id,
+                    -32602,
+                    &format!("{method}: id oder session_id erforderlich"),
+                );
+            }
+            let target_sid = if !did.is_empty() {
+                match state.db.get_delegation(&did) {
+                    Ok(Some(d)) => d.child_session_id,
+                    Ok(None) => return rpc_error(id, 4064, &format!("Delegation not found: {did}")),
+                    Err(e) => return rpc_error(id, -32603, &format!("{method}: {e}")),
+                }
+            } else {
+                sid_param
+            };
+            let is_pause = method == "delegation.pause";
+            let applied = if is_pause {
+                hermes_agent::pause_turn(&target_sid)
+            } else {
+                hermes_agent::resume_turn(&target_sid)
+            };
+            if applied {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": if is_pause { "delegation_paused" } else { "delegation_resumed" },
+                        "session_id": target_sid,
+                        "delegation_id": did,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+            }
+            rpc_result(
+                id,
+                json!({
+                    "ok": true,
+                    "session_id": target_sid,
+                    "applied": applied,
+                    "paused": is_pause
+                }),
+            )
+        }
 
         // ── Onboarding (config-backed State-Machine) ────────────────────────
         "onboarding.state" => {

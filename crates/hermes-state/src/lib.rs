@@ -1,14 +1,18 @@
 use anyhow::{Context, Result};
-use parking_lot::Mutex;
-use rusqlite::Connection;
+use parking_lot::{Mutex, MutexGuard};
+use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod ledger;
 pub mod runtime_log;
 pub mod secrets;
 mod configs;
+mod embeddings;
 mod fts;
+mod goals;
+mod inbox_pairing;
 mod messages;
 mod schema;
 mod sessions_vault;
@@ -17,21 +21,69 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use embeddings::{cosine_similarity, decode_f32_le, encode_f32_le};
+pub use goals::{CreateGoalInput, GoalRecord};
+pub use inbox_pairing::{InboxMessage, PairingRecord};
 pub use schema::SCHEMA_SQL;
 pub use swapped::{SwappedDb, current_scoped_profile_db, scope_profile_db, sync_scope_profile_db};
 pub use types::*;
 
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+const READ_POOL_SIZE: usize = 4;
+
+fn run_migrations(conn: &Connection) -> Result<()> {
+    let ver: i64 = conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if ver < 1 {
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT;", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT;", []);
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0;",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT;", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN prompt_tokens INTEGER;", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN completion_tokens INTEGER;", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN tps REAL;", []);
+    }
+    if ver < CURRENT_SCHEMA_VERSION {
+        conn.execute("DELETE FROM schema_version", [])?;
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [CURRENT_SCHEMA_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct StateDb {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) read_pool: Arc<Vec<Mutex<Connection>>>,
+    pub(crate) read_rr: Arc<AtomicUsize>,
     pub(crate) profile_name: String,
     pub(crate) config_cache: Arc<parking_lot::RwLock<Option<Arc<std::collections::HashMap<String, String>>>>>,
     pub(crate) config_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 impl StateDb {
+    /// Returns a read-only pooled connection for file-backed DBs (WAL concurrency), falling back to writer lock.
+    pub(crate) fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        if !self.read_pool.is_empty() {
+            let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+            return self.read_pool[idx].lock();
+        }
+        self.conn.lock()
+    }
+
     /// Öffnet oder erstellt eine SQLite-Datenbank im WAL-Modus
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref)?;
 
         // WAL Modus & Performance Pragmas
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -43,22 +95,7 @@ impl StateDb {
 
         conn.execute_batch(SCHEMA_SQL)
             .context("Fehler beim Initialisieren des Hermes SQLite Schemas")?;
-
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
-            [],
-        );
-        // Phase 4: Denkprozess/CoT persistieren (Legacy-DBs migrieren idempotent)
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT;", []);
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0;",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN prompt_tokens INTEGER;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN completion_tokens INTEGER;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN tps REAL;", []);
+        run_migrations(&conn)?;
 
         // FTS5-Konsistenz: Index neu aufbauen, falls er mit der messages-Tabelle nicht
         // übereinstimmt (Migration bestehender DBs, manuelle Änderungen, Korruption).
@@ -99,8 +136,24 @@ impl StateDb {
             }
         }
 
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            if let Ok(rconn) = Connection::open_with_flags(
+                path_ref,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = rconn.pragma_update(None, "busy_timeout", 5000);
+                let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
+                let _ = rconn.pragma_update(None, "cache_size", -8000);
+                let _ = rconn.pragma_update(None, "query_only", "ON");
+                readers.push(Mutex::new(rconn));
+            }
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(readers),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             profile_name: "default".to_string(),
             config_cache: Arc::new(parking_lot::RwLock::new(None)),
             config_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -272,8 +325,12 @@ impl StateDb {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        run_migrations(&conn)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(Vec::new()),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             profile_name: "default".to_string(),
             config_cache: Arc::new(parking_lot::RwLock::new(None)),
             config_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),

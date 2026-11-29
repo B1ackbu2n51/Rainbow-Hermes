@@ -224,4 +224,58 @@ BEGIN
             CASE WHEN new.role = 'tool' THEN substr(COALESCE(new.content, ''), 1, 8192) ELSE new.content END,
             new.tool_name, new.tool_calls);
 END;
+
+CREATE TABLE IF NOT EXISTS message_embeddings (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_session_id TEXT NOT NULL,
+    from_session_id TEXT,
+    content TEXT NOT NULL,
+    attachments_json TEXT,
+    status TEXT NOT NULL DEFAULT 'unread',
+    created_at REAL NOT NULL,
+    delivered_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_session_inbox_target ON session_inbox(to_session_id, status, id);
+
+CREATE TABLE IF NOT EXISTS platform_pairing (
+    code TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    username TEXT,
+    approved INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_platform_pairing_user ON platform_pairing(platform, user_id, approved);
+
+CREATE TABLE IF NOT EXISTS goals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    definition_of_done TEXT NOT NULL DEFAULT '',
+    verify_command TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    max_steps INTEGER NOT NULL DEFAULT 25,
+    max_tokens INTEGER NOT NULL DEFAULT 500000,
+    max_duration_secs INTEGER NOT NULL DEFAULT 3600,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    steps_used INTEGER NOT NULL DEFAULT 0,
+    worktree_path TEXT,
+    wake_at REAL,
+    wake_event TEXT,
+    last_verification TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status_wake ON goals(status, wake_at);
 "#;
