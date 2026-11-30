@@ -11,6 +11,33 @@ use super::types::{
 };
 
 impl GatewayServer {
+    /// Liefert das Ergebnis eines Cron-Laufs optional an einen konfigurierten Plattform-Kanal (`<platform>:<chat_id>`).
+    async fn deliver_cron_output(target_channel: &str, title: &str, response: &str) {
+        let trimmed = target_channel.trim();
+        let Some((platform, chat_id)) = trimmed.split_once(':') else {
+            return;
+        };
+        let platform = platform.trim().to_ascii_lowercase();
+        let chat_id = chat_id.trim();
+        if platform.is_empty() || chat_id.is_empty() {
+            return;
+        }
+        if let Some(sender) = hermes_agent::platform_registry::find_sender(&platform) {
+            let body = format!(
+                "⏱️ Cron '{}':\n{}",
+                title,
+                response.chars().take(3500).collect::<String>()
+            );
+            if let Err(e) = (sender.send_fn)(chat_id, &body).await {
+                tracing::warn!(
+                    platform = %platform,
+                    chat_id = %chat_id,
+                    "Cron-Auslieferung fehlgeschlagen: {e}"
+                );
+            }
+        }
+    }
+
     /// K-03: Echter Cron-Scheduler-Task. Alle 20 s werden fällige Jobs ermittelt und
     /// sequenziell über den Agenten ausgeführt; Ergebnis landet in der echten History.
     pub(super) async fn cron_scheduler_task(state: AppState) {
@@ -59,6 +86,7 @@ impl GatewayServer {
                                 rt_c.cron_scheduler
                                     .record_run(&job.id, &job.title, "success", duration, &turn.response)
                                     .await;
+                                Self::deliver_cron_output(&job.target_channel, &job.title, &turn.response).await;
                             }
                             Err(e) => {
                                 let duration = t0.elapsed().as_millis() as u64;
@@ -301,6 +329,7 @@ impl GatewayServer {
                         .active_cron_scheduler()
                         .record_run(&j.id, &j.title, "success", duration, &turn.response)
                         .await;
+                    Self::deliver_cron_output(&j.target_channel, &j.title, &turn.response).await;
                     json!({ "success": true, "output": turn.response, "duration_ms": duration })
                 }
                 Err(e) => {

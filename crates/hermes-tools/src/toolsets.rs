@@ -828,6 +828,7 @@ pub fn fork_tool_upstream_name(fork_name: &str) -> &str {
         "terminal_exec" => "terminal",
         "fs_read" => "read_file",
         "fs_write" => "write_file",
+        "send_session_message" | "goal_manage" => "delegate_task",
         other => other,
     }
 }

@@ -1817,6 +1817,7 @@ async fn main() -> Result<()> {
         Err(_) => Arc::new(StateDb::open("hermes.db")?),
     };
     let agent = Arc::new(AgentLoop::new(db.clone()));
+    hermes_agent::start_delegation_supervisor(hermes_state::SwappedDb::new(db.clone()));
     hermes_gateway::audio_api::install_builtin_audio_providers();
 
     match cli.command {

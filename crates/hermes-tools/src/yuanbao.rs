@@ -90,20 +90,20 @@ static YUANBAO_ADAPTER: Mutex<Option<Arc<dyn YuanbaoAdapter>>> = Mutex::new(None
 pub fn set_yuanbao_adapter(adapter: Arc<dyn YuanbaoAdapter>) {
     *YUANBAO_ADAPTER
         .lock()
-        .expect("yuanbao adapter lock poisoned") = Some(adapter);
+        .unwrap_or_else(|e| e.into_inner()) = Some(adapter);
 }
 
 /// Clear the registered Yuanbao adapter (test seam / session teardown).
 pub fn clear_yuanbao_adapter() {
     *YUANBAO_ADAPTER
         .lock()
-        .expect("yuanbao adapter lock poisoned") = None;
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn active_adapter() -> Option<Arc<dyn YuanbaoAdapter>> {
     YUANBAO_ADAPTER
         .lock()
-        .expect("yuanbao adapter lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 

@@ -38,7 +38,17 @@ impl GatewayServer {
                 "code": -1
             }));
         }
-        match hermes_tools::ToolExecutor::execute_command(&req.cmd, req.dir.as_deref()).await {
+        let backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+        let limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
+        match hermes_tools::ToolExecutor::execute_sandboxed_command(
+            &req.cmd,
+            req.dir.as_deref(),
+            &backend,
+            &limits,
+            hermes_tools::DEFAULT_TIMEOUT_SECS,
+        )
+        .await
+        {
             // M-02: Echter Exit-Code statt immer 0 + Secret-Redaction im Output
             Ok(out) => Json(json!({
                 "ok": out.exit_code == 0,

@@ -350,6 +350,8 @@ pub struct MessagingSavePayload {
     pub id: String,
     pub token: Option<String>,
     pub allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    pub signing_secret: Option<String>,
 }
 
 #[derive(Deserialize)]

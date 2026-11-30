@@ -7,12 +7,14 @@
 use anyhow::Result;
 use hermes_testkit::GoldenRun;
 
-/// Runs `tools list` with a generous budget and NO_COLOR for deterministic output.
+/// Runs `tools list` in an isolated `RUSTY_HERMES_HOME` with a generous budget and NO_COLOR.
 async fn run_tools_list() -> Result<hermes_testkit::GoldenOutput> {
+    let tmp_home = tempfile::tempdir()?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         GoldenRun::new()
             .args(["tools", "list"])
             .env("NO_COLOR", "1")
+            .env("RUSTY_HERMES_HOME", tmp_home.path().to_string_lossy().as_ref())
             .run()
             .await
     })
@@ -66,18 +68,22 @@ async fn tools_list_shows_all_sets_section_and_legacy_toggles() -> Result<()> {
     // WP-1.3a: +30 Tools Batch B (vision/image/video/tts/x_search/computer_use/discord/feishu/yuanbao/desktop_ui) → 49.
     // WP-1.3b (run B): +browser tool suite (browser_exec/browser_cdp/browser_dialog/browser_vault) → 53.
     // WP-1.4: +kanban tool suite (15 tools, upstream plugins/kanban canonical names) → 68.
-    // +memory, +skills_list, +skill_view → 71 registered fork tools.
-    output.assert_stdout_contains("Verfügbare Tools (71):");
+    // +memory, +skills_list, +skill_view → 71; +send_session_message, +goal_manage → 73 registered fork tools.
+    output.assert_stdout_contains("Verfügbare Tools (73):");
+    output.assert_stdout_contains("send_session_message");
+    output.assert_stdout_contains("goal_manage");
     Ok(())
 }
 
 /// `tools show <real set>` exits 0 and lists the resolved tools (German header).
 #[tokio::test]
 async fn tools_show_real_set_lists_resolved_tools() -> Result<()> {
+    let tmp_home = tempfile::tempdir()?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         GoldenRun::new()
             .args(["tools", "show", "file"])
             .env("NO_COLOR", "1")
+            .env("RUSTY_HERMES_HOME", tmp_home.path().to_string_lossy().as_ref())
             .run()
             .await
     })
@@ -99,10 +105,12 @@ async fn tools_show_real_set_lists_resolved_tools() -> Result<()> {
 /// `tools show <unknown>` exits non-zero with a German error message.
 #[tokio::test]
 async fn tools_show_unknown_set_fails_with_german_error() -> Result<()> {
+    let tmp_home = tempfile::tempdir()?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         GoldenRun::new()
             .args(["tools", "show", "definitely-not-a-set"])
             .env("NO_COLOR", "1")
+            .env("RUSTY_HERMES_HOME", tmp_home.path().to_string_lossy().as_ref())
             .run()
             .await
     })
@@ -121,10 +129,12 @@ async fn tools_show_unknown_set_fails_with_german_error() -> Result<()> {
 /// Env override RUSTY_HERMES_TOOLSET marks the active set in `tools list`.
 #[tokio::test]
 async fn tools_list_marks_active_set_from_env_override() -> Result<()> {
+    let tmp_home = tempfile::tempdir()?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         GoldenRun::new()
             .args(["tools", "list"])
             .env("NO_COLOR", "1")
+            .env("RUSTY_HERMES_HOME", tmp_home.path().to_string_lossy().as_ref())
             .env("RUSTY_HERMES_TOOLSET", "file")
             .run()
             .await

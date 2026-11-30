@@ -496,14 +496,27 @@ fn review_result(cwd: &Path, files: &mut Vec<Value>, base: Option<String>) -> Va
     json!({ "files": files, "base": base })
 }
 
+/// Reject option-injection refs (leading `-`) or control/NUL characters.
+fn is_safe_git_ref(r: &str) -> bool {
+    let t = r.trim();
+    !t.is_empty()
+        && !t.starts_with('-')
+        && !t.contains('\0')
+        && !t.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Changed files for a scope. Mirrors the Electron reviewList shapes.
 pub fn review_list(cwd: &Path, scope: &str, base_ref: Option<&str>) -> Value {
     if !is_dir(cwd) {
         return json!({ "files": [], "base": null });
     }
     if matches!(scope, "branch" | "lastTurn") {
-        let base = if scope == "branch" { branch_base(cwd) } else { base_ref.map(str::to_string) };
-        let Some(base) = base else {
+        let base = if scope == "branch" {
+            branch_base(cwd)
+        } else {
+            base_ref.filter(|r| is_safe_git_ref(r)).map(str::to_string)
+        };
+        let Some(base) = base.filter(|b| is_safe_git_ref(b)) else {
             return json!({ "files": [], "base": null });
         };
         let rng = if scope == "branch" { format!("{base}...HEAD") } else { base.clone() };
@@ -597,7 +610,7 @@ pub fn review_diff(cwd: &Path, file_path: &str, scope: &str, base_ref: Option<&s
             let rng = format!("{base}...HEAD");
             single_file_diff(cwd, &[rng.as_str()], file_path).unwrap_or_default()
         }
-        "lastTurn" => match base_ref.filter(|s| !s.is_empty()) {
+        "lastTurn" => match base_ref.filter(|s| is_safe_git_ref(s)) {
             Some(ref_name) => single_file_diff(cwd, &[ref_name], file_path).unwrap_or_default(),
             None => String::new(),
         },
@@ -659,10 +672,11 @@ pub fn review_revert(cwd: &Path, file_path: Option<&str>) -> Result<(), String> 
 
 pub fn review_rev_parse(cwd: &Path, ref_name: Option<&str>) -> Option<String> {
     let r = match ref_name.filter(|s| !s.is_empty()) {
-        Some(r) => r.to_string(),
+        Some(r) if is_safe_git_ref(r) => r.to_string(),
+        Some(_) => return None,
         None => "HEAD".to_string(),
     };
-    let sha = git_line(cwd, &["rev-parse", r.as_str()]);
+    let sha = git_line(cwd, &["rev-parse", "--verify", r.as_str()]);
     if sha.is_empty() { None } else { Some(sha) }
 }
 
@@ -753,9 +767,10 @@ pub fn review_commit_context(cwd: &Path) -> Value {
     let args: Vec<&str> = if has_staged(&raw) { vec!["diff", "--cached"] } else { vec!["diff", "HEAD"] };
     let diff = git_out(cwd, &args);
     if diff.len() > COMMIT_CONTEXT_DIFF_MAX_CHARS {
-        let omitted = diff.len() - COMMIT_CONTEXT_DIFF_MAX_CHARS;
+        let cut = diff.floor_char_boundary(COMMIT_CONTEXT_DIFF_MAX_CHARS);
+        let omitted = diff.len() - cut;
         return json!({
-            "diff": format!("{}\n# diff truncated: {omitted} chars omitted\n", &diff[..COMMIT_CONTEXT_DIFF_MAX_CHARS]),
+            "diff": format!("{}\n# diff truncated: {omitted} bytes omitted\n", &diff[..cut]),
             "recent": git_line(cwd, &["log", "-n", "10", "--pretty=format:%s"]),
         });
     }
@@ -1210,12 +1225,21 @@ pub fn worktree_add(cwd: &Path, options: &Value) -> Result<Value, String> {
     let branch_opt = options.get("branch").and_then(|v| v.as_str()).unwrap_or("");
     let branch = {
         let s = sanitize_branch(branch_opt);
-        if s.is_empty() { format!("hermes/{slug}") } else { s }
+        if s.is_empty() {
+            format!("hermes/{slug}")
+        } else if !is_safe_git_ref(&s) {
+            return Err("Invalid branch name".into());
+        } else {
+            s
+        }
     };
     let target = unique_dir(&root.join(".worktrees").join(slug.clone()).to_string_lossy());
 
     let mut args: Vec<String> = vec!["worktree".into(), "add".into(), "-b".into(), branch.clone(), target.clone()];
     if let Some(base) = options.get("base").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if !is_safe_git_ref(base) {
+            return Err("Invalid base ref".into());
+        }
         // Fetch just that branch so a stale remote-tracking ref is fresh; fetch failures are ignored.
         if let Some(remote_branch) = base.strip_prefix("origin/") {
             // `base` comes straight from the API — inside a refspec a glob would fetch every branch:
@@ -1234,7 +1258,7 @@ pub fn worktree_add(cwd: &Path, options: &Value) -> Result<Value, String> {
         if !p.stderr.to_lowercase().contains("already exists") {
             return Err(p.stderr.trim().to_string());
         }
-        git_ok(&root, &["worktree", "add", target.as_str(), branch.as_str()])?;
+        git_ok(&root, &["worktree", "add", "--", target.as_str(), branch.as_str()])?;
     }
     record_worktree_repo(&root);
     Ok(json!({ "path": target, "branch": branch, "repoRoot": root.to_string_lossy() }))
@@ -1245,11 +1269,14 @@ fn hex_of(bytes: &[u8]) -> String {
 }
 
 pub fn worktree_remove(cwd: &Path, worktree_path: &str, force: bool) -> Result<String, String> {
+    if worktree_path.trim().is_empty() || worktree_path.trim().starts_with('-') || worktree_path.contains('\0') {
+        return Err("Invalid worktree path".into());
+    }
     let root = main_root(cwd);
     if force {
-        git_ok(&root, &["worktree", "remove", "--force", worktree_path])?;
+        git_ok(&root, &["worktree", "remove", "--force", "--", worktree_path])?;
     } else {
-        git_ok(&root, &["worktree", "remove", worktree_path])?;
+        git_ok(&root, &["worktree", "remove", "--", worktree_path])?;
     }
     Ok(worktree_path.to_string())
 }
@@ -1302,8 +1329,8 @@ pub fn branch_list(cwd: &Path) -> Vec<Value> {
 
 pub fn branch_switch(cwd: &Path, branch: &str) -> Result<String, String> {
     let target = sanitize_branch(branch);
-    if target.is_empty() {
-        return Err("Branch name is required.".into());
+    if target.is_empty() || !is_safe_git_ref(&target) {
+        return Err("Valid branch name is required.".into());
     }
     git_ok(cwd, &["switch", target.as_str()])?;
     Ok(target)
@@ -1337,8 +1364,8 @@ pub fn base_branch_list(cwd: &Path) -> Vec<Value> {
 
 // ─────────────── API layer (port of `web_routers/git.py`) ───────────────
 
-/// Hardened API path (compact port of upstream `_fs_path`): rejects empty/NUL, resolves
-/// `file:` URLs and Git-Bash-style `/x/...` paths on Windows.
+/// Hardened API path (compact port of upstream `_fs_path`): rejects empty/NUL/blocked paths,
+/// resolves `file:` URLs and Git-Bash-style `/x/...` paths on Windows.
 fn git_path(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -1364,6 +1391,10 @@ fn git_path(raw: &str) -> Result<PathBuf, String> {
         // MEDIA links can reuse Git Bash paths; native Path would read /c/ as C:\c\.
         let drive = s.chars().nth(1).unwrap().to_uppercase();
         s = format!("{drive}:{}", &s[2..]);
+    }
+    let guardrails = hermes_tools::GuardrailConfig::default();
+    if guardrails.path_blocked(&s) {
+        return Err("Path is blocked by security guardrails".to_string());
     }
     Ok(PathBuf::from(s))
 }
@@ -2069,6 +2100,7 @@ mod tests {
             let p = git_path("/some/repo").unwrap();
             assert_eq!(p, PathBuf::from("/some/repo"));
         }
+        #[cfg(windows)]
         {
             // Git Bash style: /c/Users/x → C:\Users\x
             let p = git_path("/c/Users/example/proj").unwrap();

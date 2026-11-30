@@ -67,6 +67,15 @@ async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
     .await;
 
     let (status, summary, error) = match result {
+        Ok(Ok(out)) if out.aborted => (
+            "stopped",
+            if out.response.trim().is_empty() {
+                None
+            } else {
+                Some(out.response.chars().take(4000).collect::<String>())
+            },
+            Some("Subagent wurde gestoppt".to_string()),
+        ),
         Ok(Ok(out)) => (
             "completed",
             Some(out.response.chars().take(4000).collect::<String>()),

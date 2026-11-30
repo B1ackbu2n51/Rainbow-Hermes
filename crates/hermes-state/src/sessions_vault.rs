@@ -452,6 +452,8 @@ impl StateDb {
         let _ = conn.execute("DELETE FROM checkpoints", []);
         let _ = conn.execute("DELETE FROM todos", []);
         let _ = conn.execute("DELETE FROM async_delegations", []);
+        let _ = conn.execute("DELETE FROM goals", []);
+        let _ = conn.execute("DELETE FROM session_inbox", []);
         conn.execute("DELETE FROM messages", [])?;
         conn.execute("DELETE FROM sessions", [])?;
         let _ = conn.execute(

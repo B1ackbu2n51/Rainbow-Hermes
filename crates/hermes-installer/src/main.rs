@@ -17,6 +17,12 @@ mod gui;
 
 pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Pinned SHA-256 checksums for the bundled German offline Piper voice model (`de_DE-thorsten-medium`).
+const PIPER_VOICE_ONNX_SHA256: &str =
+    "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f";
+const PIPER_VOICE_JSON_SHA256: &str =
+    "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9";
+
 /// Embedded payloads written out during install; each entry is (target file name, bytes),
 /// with aliases reusing the same binary bytes under a second name.
 #[cfg(windows)]
@@ -1610,10 +1616,6 @@ fn install_voice_venv(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str)) 
             .status()
             .is_ok_and(|s| s.success());
     if has_piper_pkg {
-        const PIPER_VOICE_ONNX_SHA256: &str =
-            "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f";
-        const PIPER_VOICE_JSON_SHA256: &str =
-            "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9";
         let voices_dir = state_root.join("voices");
         let _ = fs::create_dir_all(&voices_dir);
         let dl_py = "import hashlib, json, os, sys, urllib.request; \
@@ -2499,12 +2501,13 @@ mod wp71b_tests {
 
     #[test]
     fn piper_voice_hashes_are_pinned_64_hex() {
-        for sha in [
-            "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f",
-            "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9",
-        ] {
+        for sha in [PIPER_VOICE_ONNX_SHA256, PIPER_VOICE_JSON_SHA256] {
             assert_eq!(sha.len(), 64);
-            assert!(sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(
+                sha.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
         }
+        assert_ne!(PIPER_VOICE_ONNX_SHA256, PIPER_VOICE_JSON_SHA256);
     }
 }

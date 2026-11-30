@@ -75,18 +75,18 @@ static FEISHU_CLIENT: Mutex<Option<Arc<dyn FeishuLarkClient>>> = Mutex::new(None
 
 /// Register the process-wide lark client (upstream `set_client`, per-thread → global seam).
 pub fn set_feishu_client(client: Arc<dyn FeishuLarkClient>) {
-    *FEISHU_CLIENT.lock().expect("feishu client lock poisoned") = Some(client);
+    *FEISHU_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
 }
 
 /// Clear the registered lark client (test seam / session teardown).
 pub fn clear_feishu_client() {
-    *FEISHU_CLIENT.lock().expect("feishu client lock poisoned") = None;
+    *FEISHU_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn active_client() -> Option<Arc<dyn FeishuLarkClient>> {
     FEISHU_CLIENT
         .lock()
-        .expect("feishu client lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 

@@ -203,12 +203,25 @@ if ($Variant -eq "Both") {
     Remove-Item Env:HERMES_TL_DIR -ErrorAction SilentlyContinue
     Write-Host ""
 }
-# WP-9.3: SHA-256-Manifest fuer den manuellen Update-/Distributions-Flow (kein Signing im Repo).
+# WP-9.3: SHA-256-Manifest fuer den Update-/Distributions-Flow (+ optionale Ed25519-Signatur via HERMES_SIGNING_KEY).
 $manifest = Join-Path $projectBinDir "SHA256SUMS.txt"
-Get-ChildItem -Path $projectBinDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+Get-ChildItem -Path $projectBinDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | ForEach-Object {
     (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name
 } | Set-Content $manifest -Encoding ascii
 Write-Host "  [OK] Manifest: $manifest" -ForegroundColor Cyan
+if ($env:HERMES_SIGNING_KEY -and $env:HERMES_SIGNING_KEY.Trim().Length -gt 0) {
+    $devToolsExe = Join-Path $projectBinDir "hermes-dev-tools.exe"
+    if (Test-Path $devToolsExe) {
+        & $devToolsExe sign-file --key $env:HERMES_SIGNING_KEY --file $manifest
+    } else {
+        & cargo run --quiet --release -p hermes-dev-tools --target $Target -- sign-file --key $env:HERMES_SIGNING_KEY --file $manifest
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Fehler: Ed25519-Signierung von SHA256SUMS.txt fehlgeschlagen (Exit $LASTEXITCODE)." -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host "  [OK] Signatur: $manifest.sig" -ForegroundColor Green
+}
 
 Write-Host "[OK] Alle gebauten Dateien liegen abholbereit im Projektordner: $projectBinDir" -ForegroundColor Yellow
 Write-Host ""

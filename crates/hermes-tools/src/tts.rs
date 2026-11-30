@@ -710,10 +710,24 @@ fn tts_config_str<'a>(tts_config: &'a Value, path: &[&str]) -> Option<&'a str> {
 
 pub(crate) fn tts_run_future<F, T>(fut: F) -> Result<T, String>
 where
-    F: std::future::Future<Output = Result<T, String>>,
+    F: std::future::Future<Output = Result<T, String>> + Send,
+    T: Send,
 {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        return tokio::task::block_in_place(|| handle.block_on(fut));
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+        return std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Tokio-Runtime für TTS fehlgeschlagen: {e}"))?;
+                rt.block_on(fut)
+            })
+            .join()
+            .unwrap_or_else(|_| Err("TTS-Worker-Thread abgebrochen".to_string()))
+        });
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1918,7 +1932,8 @@ pub fn text_to_speech_schema() -> Value {
 fn tts_tool_error(message: &str) -> String {
     let mut msg = message.to_string();
     if msg.len() > 2000 {
-        msg.truncate(2000);
+        let cut = msg.floor_char_boundary(2000);
+        msg.truncate(cut);
     }
     json!({"error": msg, "success": false}).to_string()
 }

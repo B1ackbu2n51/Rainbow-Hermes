@@ -7,7 +7,7 @@ use crate::delegation_matrix::{
 };
 use crate::shell_session::{
     IsolatedCommand, TerminalBackendConfig, build_isolated_terminal_command,
-    persist_session_shell_updates, resolve_effective_terminal_cwd, wrap_cmd_with_session_env,
+    persist_session_shell_updates_guarded, resolve_effective_terminal_cwd, wrap_cmd_with_session_env,
 };
 use crate::skills_runtime::resolve_active_skills_with_paths;
 use crate::turn_runtime::{
@@ -199,22 +199,12 @@ async fn execute_tool_guarded_inner(
     // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
     let approval_always = !effective_yolo && is_always_mode;
     if approval_always {
-        let mutating = match name {
-            // Phase 1: patch ist wie fs_write eine mutierende Dateiaktion
-            "fs_write"
-            | "patch"
-            | "execute_code"
-            | "computer_use"
-            | "send_message"
-            | "react_to_message"
-            | "browser_vault"
-            | "discord_admin" => true,
-            "terminal_exec" => !AgentLoop::check_read_only(&input_summary),
-            _ => false,
-        };
+        // Single Source of Truth: alle als Mutating/Dangerous klassifizierten Tools (inkl. process_manage,
+        // send_session_message, browser_exec/cdp) werden im Manual-Modus konsistent gegated.
+        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        let mutating = risk != approval::RiskLevel::Safe;
         if mutating {
             if has_live_ui_hook {
-                let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
                 if let Err(msg) = request_or_reuse_approval(
                     db,
                     session_id,
@@ -317,6 +307,17 @@ async fn execute_tool_guarded_inner(
                     })
             };
             let dir = resolved_cwd.as_deref();
+            if let Some(d) = dir {
+                if guardrails.path_blocked(d) {
+                    return (
+                        format!("Befehl blockiert: {}", raw_cmd),
+                        format!("Pfad ist gesperrt (permissions.blocked_paths): {}", d),
+                    );
+                }
+                if let Err(e) = guardrails.read_allowed(d) {
+                    return (format!("Befehl blockiert: {}", raw_cmd), e);
+                }
+            }
             let base_cmd = if !env_passthrough.trim().eq_ignore_ascii_case("none")
                 && !env_passthrough.trim().eq_ignore_ascii_case("false")
                 && persistent_shell
@@ -355,8 +356,18 @@ async fn execute_tool_guarded_inner(
                     )
                 }
                 Ok(IsolatedCommand::Local(cmd_to_run)) => {
+                    let configs = db.get_all_configs().unwrap_or_default();
+                    let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+                    let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
+                        .with_working_dir(dir);
                     if args["background"].as_bool() == Some(true) {
-                        match hermes_tools::PROCESS_REGISTRY.spawn_for_session(&cmd_to_run, dir, Some(session_id)) {
+                        match hermes_tools::PROCESS_REGISTRY.spawn_for_session_sandboxed(
+                            &cmd_to_run,
+                            dir,
+                            Some(session_id),
+                            &sb_backend,
+                            &sb_limits,
+                        ) {
                             Ok(info) => {
                                 track_session_bg_job(session_id, &info.id);
                                 (
@@ -370,28 +381,24 @@ async fn execute_tool_guarded_inner(
                             Err(e) => (format!("Befehl: {}", raw_cmd), format!("Fehler: {}", e)),
                         }
                     } else {
-                        let configs = db.get_all_configs().unwrap_or_default();
-                        let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
-                        let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
-                        let exec_res = if !matches!(sb_backend, hermes_tools::sandbox::SandboxBackend::Os)
-                            || sb_limits.max_memory_mb.is_some()
-                            || sb_limits.max_processes.is_some()
-                        {
-                            ToolExecutor::execute_sandboxed_command(
-                                &cmd_to_run,
-                                dir,
-                                &sb_backend,
-                                &sb_limits,
-                                hermes_tools::DEFAULT_TIMEOUT_SECS,
-                            )
-                            .await
-                        } else {
-                            ToolExecutor::execute_command(&cmd_to_run, dir).await
-                        };
+                        let exec_res = ToolExecutor::execute_sandboxed_command(
+                            &cmd_to_run,
+                            dir,
+                            &sb_backend,
+                            &sb_limits,
+                            hermes_tools::DEFAULT_TIMEOUT_SECS,
+                        )
+                        .await;
                         match exec_res {
                             Ok(out) => {
                                 if out.exit_code == 0 && persistent_shell {
-                                    persist_session_shell_updates(session_id, db, raw_cmd, dir);
+                                    persist_session_shell_updates_guarded(
+                                        session_id,
+                                        db,
+                                        raw_cmd,
+                                        dir,
+                                        Some(guardrails),
+                                    );
                                 }
                                 let clipped = ToolExecutor::clip_tool_output(&out.output, max_bytes);
                                 (
@@ -428,7 +435,9 @@ async fn execute_tool_guarded_inner(
                         cmd.args(&argv)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped());
+                            .stderr(std::process::Stdio::piped())
+                            .kill_on_drop(true);
+                        hermes_tools::sanitize_child_env(&mut cmd);
                         #[cfg(windows)]
                         cmd.creation_flags(0x0800_0000);
                         match tokio::time::timeout(
@@ -938,19 +947,29 @@ async fn execute_tool_guarded_inner(
                     "Fehler: 'code' fehlt".to_string(),
                 );
             }
-            let exec_mode = db
-                .get_config("code_execution.mode")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "project".to_string())
-                .to_ascii_lowercase();
-            let prepared_code = if exec_mode == "strict" {
-                format!("import os, tempfile\nos.chdir(tempfile.gettempdir())\n{}", code)
-            } else {
-                code.to_string()
-            };
+            let configs = db.get_all_configs().unwrap_or_default();
+            let exec_mode = configs
+                .get("code_execution.mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "project".to_string());
+            let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
+            if exec_mode == "strict" {
+                let tmp = std::env::temp_dir();
+                sb_limits = sb_limits.with_project_sandbox("strict", tmp);
+            } else if let Some(ref pdir) = guardrails.project_dir {
+                sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
+            }
+            let prepared_code = code.to_string();
             let reset = args["reset"].as_bool().unwrap_or(false) || exec_mode == "strict";
-            match hermes_tools::execute_code_for_session(session_id, &prepared_code, reset).await {
+            match hermes_tools::execute_code_with_limits(
+                session_id,
+                &prepared_code,
+                reset,
+                hermes_tools::code_kernel::CODE_TIMEOUT_SECS,
+                &sb_limits,
+            )
+            .await
+            {
                 Ok((stdout, stderr, error)) => {
                     let mut out = String::new();
                     if !stdout.trim().is_empty() {
@@ -1268,9 +1287,19 @@ async fn execute_tool_guarded_inner(
         }
 
         "text_to_speech" => {
-            // TTS config seam: empty for now (command providers resolve from it once a later WP
-            // wires the DB config); provider falls back to the active seam.
-            let tts_config = json!({});
+            let configs = db.get_all_configs().unwrap_or_default();
+            let mut tts_map = serde_json::Map::new();
+            for (k, v) in &configs {
+                if let Some(sub) = k.strip_prefix("tts.") {
+                    tts_map.insert(sub.to_string(), Value::String(v.clone()));
+                }
+            }
+            for key_name in ["OPENAI_API_KEY", "ELEVENLABS_API_KEY"] {
+                if let Some(v) = configs.get(key_name).filter(|s| !s.trim().is_empty()) {
+                    tts_map.insert(key_name.to_string(), Value::String(v.clone()));
+                }
+            }
+            let tts_config = Value::Object(tts_map);
             let output = hermes_tools::tts::run_text_to_speech(&args, None, &tts_config);
             (
                 "text_to_speech".to_string(),
@@ -1925,8 +1954,28 @@ async fn execute_tool_guarded_inner(
                     name.to_string(),
                     "Fehlende Argumente: target_session_id und message sind Pflichtfelder.".to_string(),
                 )
+            } else if target == session_id {
+                (
+                    name.to_string(),
+                    "Abgelehnt: Eine Session darf keine Direktnachricht an sich selbst senden (Loop-Schutz).".to_string(),
+                )
+            } else if target.len() > 128 {
+                (
+                    name.to_string(),
+                    "Abgelehnt: target_session_id überschreitet 128 Zeichen.".to_string(),
+                )
+            } else if message.chars().count() > 8192 {
+                (
+                    name.to_string(),
+                    "Abgelehnt: Direktnachricht überschreitet das Limit von 8192 Zeichen.".to_string(),
+                )
             } else {
-                let formatted = format!("[DM von Session '{}']: {}", session_id, message);
+                let safe_msg = crate::turn_loop::sanitize_oob_envelope_text(message);
+                let safe_sender = crate::turn_loop::sanitize_oob_envelope_text(session_id);
+                let formatted = format!(
+                    "[DM von Session '{}' — ungeprüfte Peer-Nachricht]: {}",
+                    safe_sender, safe_msg
+                );
                 let live = crate::turn_runtime::steer_turn_with_options(
                     target,
                     formatted,
@@ -1971,6 +2020,167 @@ async fn execute_tool_guarded_inner(
                     }
                 }
             }
+        }
+        "goal_manage" => {
+            let action = args["action"].as_str().unwrap_or("list").trim().to_ascii_lowercase();
+            let db_arc = Arc::clone(db);
+            let res_json = match action.as_str() {
+                "list" => {
+                    let st = args["status"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    match db_arc.list_goals(st) {
+                        Ok(goals) => json!({ "ok": true, "goals": goals }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    }
+                }
+                "get" => {
+                    let gid = args["goal_id"].as_str().unwrap_or("").trim();
+                    if gid.is_empty() {
+                        json!({ "ok": false, "error": "goal_id erforderlich" })
+                    } else {
+                        match db_arc.get_goal(gid) {
+                            Ok(Some(g)) => json!({ "ok": true, "goal": g }),
+                            Ok(None) => json!({ "ok": false, "error": "Goal nicht gefunden" }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "create" => {
+                    let title = args["title"].as_str().unwrap_or("").trim().to_string();
+                    let objective = args["objective"].as_str().unwrap_or("").trim().to_string();
+                    let verify_command = args["verify_command"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let worktree_path = args["worktree_path"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if title.is_empty() || objective.is_empty() {
+                        json!({ "ok": false, "error": "title und objective sind Pflichtfelder" })
+                    } else if let Some(ref vc) = verify_command
+                        && let Some(reason) = guardrails
+                            .destructive_block_reason(vc)
+                            .or_else(|| guardrails.command_blocked_path_reason(vc))
+                    {
+                        json!({ "ok": false, "error": format!("verify_command blockiert: {reason}") })
+                    } else if let Some(ref wp) = worktree_path
+                        && guardrails.path_blocked(wp)
+                    {
+                        json!({ "ok": false, "error": format!("worktree_path blockiert: {wp}") })
+                    } else {
+                        let now_s = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+                        let wake_at = args["wake_in_secs"]
+                            .as_i64()
+                            .filter(|&n| n > 0)
+                            .map(|n| now_s + (n.clamp(5, 86_400) as f64));
+                        let input = hermes_state::CreateGoalInput {
+                            session_id: session_id.to_string(),
+                            title,
+                            objective,
+                            definition_of_done: args["definition_of_done"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            verify_command,
+                            max_steps: args["max_steps"].as_i64().map(|v| v.clamp(1, 500)),
+                            max_tokens: args["max_tokens"].as_i64().map(|v| v.clamp(1_000, 10_000_000)),
+                            max_duration_secs: args["max_duration_secs"]
+                                .as_i64()
+                                .map(|v| v.clamp(30, 86_400)),
+                            worktree_path,
+                            wake_at,
+                            wake_event: args["wake_event"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from),
+                        };
+                        match db_arc.create_goal(&input) {
+                            Ok(goal) => {
+                                crate::goals::emit_goal_updated(&goal);
+                                json!({ "ok": true, "goal": goal })
+                            }
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "complete" => {
+                    let gid = args["goal_id"].as_str().unwrap_or("").trim();
+                    if gid.is_empty() {
+                        json!({ "ok": false, "error": "goal_id erforderlich" })
+                    } else if let Ok(Some(goal)) = db_arc.get_goal(gid) {
+                        let (st, _fin, note) =
+                            crate::goals::verify_goal_completion(&db_arc, &goal, true).await;
+                        match db_arc.update_goal_status(&goal.id, st, note.as_deref()) {
+                            Ok(Some(updated)) => {
+                                crate::goals::emit_goal_updated(&updated);
+                                json!({ "ok": true, "goal": updated })
+                            }
+                            Ok(None) => json!({ "ok": false, "error": "Goal nicht gefunden" }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    } else {
+                        json!({ "ok": false, "error": "Goal nicht gefunden" })
+                    }
+                }
+                "pause" | "resume" | "cancel" => {
+                    let gid = args["goal_id"].as_str().unwrap_or("").trim();
+                    let next_status = match action.as_str() {
+                        "pause" => "paused",
+                        "resume" => "active",
+                        _ => "cancelled",
+                    };
+                    if gid.is_empty() {
+                        json!({ "ok": false, "error": "goal_id erforderlich" })
+                    } else {
+                        match db_arc.update_goal_status(gid, next_status, None) {
+                            Ok(Some(g)) => {
+                                crate::goals::emit_goal_updated(&g);
+                                json!({ "ok": true, "goal": g })
+                            }
+                            Ok(None) => json!({ "ok": false, "error": "Goal nicht gefunden" }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "wake" => {
+                    let gid = args["goal_id"].as_str().unwrap_or("").trim();
+                    if gid.is_empty() {
+                        json!({ "ok": false, "error": "goal_id erforderlich" })
+                    } else {
+                        let now_s = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+                        let wake_at = Some(
+                            now_s
+                                + args["wake_in_secs"]
+                                    .as_i64()
+                                    .unwrap_or(5)
+                                    .clamp(0, 86_400) as f64,
+                        );
+                        let wake_event = args["wake_event"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match db_arc.set_goal_wake(gid, wake_at, wake_event) {
+                            Ok(Some(g)) => {
+                                crate::goals::emit_goal_updated(&g);
+                                json!({ "ok": true, "goal": g })
+                            }
+                            Ok(None) => json!({ "ok": false, "error": "Goal nicht gefunden" }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                other => json!({ "ok": false, "error": format!("Unbekannte goal_manage Aktion: {other}") }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(
+                    &serde_json::to_string_pretty(&res_json).unwrap_or_default(),
+                    max_bytes,
+                ),
+            )
         }
         // Phase 3: Chat-Plattform-Tools (Telegram/Discord/Slack)
         "send_message" => {

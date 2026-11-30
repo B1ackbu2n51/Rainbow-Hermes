@@ -11,6 +11,13 @@ impl StateDb {
 
     /// Wurzelverzeichnis für benannte Profiles (%LOCALAPPDATA%\rusty-hermes\profiles bzw. ~/.hermes/profiles).
     pub fn profiles_root() -> std::path::PathBuf {
+        if let Ok(explicit_home) = std::env::var("RUSTY_HERMES_HOME")
+            && !explicit_home.trim().is_empty()
+        {
+            let mut p = std::path::PathBuf::from(explicit_home.trim());
+            p.push("profiles");
+            return p;
+        }
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let mut p = std::path::PathBuf::from(local_app_data);
             p.push("rusty-hermes");
@@ -332,6 +339,11 @@ impl StateDb {
             .unwrap_or_default();
         if !profile_name.is_empty() && !profile_name.eq_ignore_ascii_case("default") {
             return Self::profiles_root().join(Self::sanitize_profile_name(&profile_name));
+        }
+        if let Ok(explicit_home) = std::env::var("RUSTY_HERMES_HOME")
+            && !explicit_home.trim().is_empty()
+        {
+            return std::path::PathBuf::from(explicit_home.trim());
         }
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let mut p = std::path::PathBuf::from(local_app_data);
@@ -682,7 +694,7 @@ impl StateDb {
         let mut bookend_end = Vec::new();
         if bookend > 0 {
             let conn = self.read_conn();
-            let cols = "id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp";
+            let cols = "id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp";
             match keep_roles {
                 Some(roles) => {
                     let placeholders: Vec<String> =
@@ -831,5 +843,72 @@ impl StateDb {
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? == 1)),
         )
         .ok()
+    }
+}
+
+#[cfg(test)]
+mod fts_anchored_tests {
+    use super::*;
+    use hermes_types::Attachment;
+
+    #[test]
+    fn get_anchored_view_preserves_attachments_column_without_index_error() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.create_session("s_att", "chat", Some("qwen3")).unwrap();
+
+        let mk = |uid: &str, role: Role, text: &str, att: Option<Vec<Attachment>>| Message {
+            id: uid.to_string(),
+            role,
+            content: Some(text.to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: att,
+            timestamp: chrono::Utc::now(),
+        };
+
+        let _id1 = db
+            .append_message("s_att", &mk("m1", Role::User, "opening message", None))
+            .unwrap();
+        let id2 = db
+            .append_message(
+                "s_att",
+                &mk(
+                    "m2",
+                    Role::User,
+                    "anchored with file",
+                    Some(vec![Attachment {
+                        name: Some("shot.png".into()),
+                        mime: Some("image/png".into()),
+                        data_url: "data:image/png;base64,AA==".into(),
+                        text_content: None,
+                        size: Some(42),
+                        local_path: None,
+                    }]),
+                ),
+            )
+            .unwrap();
+        let _id3 = db
+            .append_message("s_att", &mk("m3", Role::Assistant, "closing reply", None))
+            .unwrap();
+
+        let view = db
+            .get_anchored_view("s_att", id2, 1, 1, None)
+            .expect("get_anchored_view must parse all 10 columns including attachments");
+        let anchor = view
+            .window
+            .iter()
+            .find(|(rid, _)| *rid == id2)
+            .expect("anchor present");
+        let atts = anchor
+            .1
+            .attachments
+            .as_ref()
+            .expect("attachments preserved");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].name.as_deref(), Some("shot.png"));
+        assert_eq!(view.bookend_start.len(), 0);
+        assert_eq!(view.bookend_end.len(), 0);
     }
 }

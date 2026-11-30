@@ -99,17 +99,18 @@ fn runtime_state_path(profile: Option<&str>) -> PathBuf {
 /// The suffix `-NNNNN-of-MMMMM` is fixed-length, so it is checked by hand (no regex dependency).
 pub fn model_id_from_stem(stem: &str) -> String {
     const SUFFIX_LEN: usize = 15; // "-NNNNN-of-MMMMM"
-    if stem.len() >= SUFFIX_LEN {
-        let tail = &stem[stem.len() - SUFFIX_LEN..];
-        let b = tail.as_bytes();
-        let is_suffix = b[0] == b'-'
-            && b[1..6].iter().all(|c| c.is_ascii_digit())
-            && b[6] == b'-'
-            && &tail[7..9] == "of"
-            && b[9] == b'-'
-            && b[10..15].iter().all(|c| c.is_ascii_digit());
-        if is_suffix {
-            return stem[..stem.len() - SUFFIX_LEN].to_string();
+    let b = stem.as_bytes();
+    if b.len() >= SUFFIX_LEN {
+        let start = b.len() - SUFFIX_LEN;
+        let tail = &b[start..];
+        let is_suffix = tail[0] == b'-'
+            && tail[1..6].iter().all(|c| c.is_ascii_digit())
+            && tail[6] == b'-'
+            && &tail[7..9] == b"of"
+            && tail[9] == b'-'
+            && tail[10..15].iter().all(|c| c.is_ascii_digit());
+        if is_suffix && stem.is_char_boundary(start) {
+            return stem[..start].to_string();
         }
     }
     stem.to_string()
@@ -133,22 +134,23 @@ pub fn split_parts(gguf: &Path) -> Option<Vec<PathBuf>> {
     let name = gguf.file_name()?.to_str()?;
     // Upstream `SPLIT_PART_RE`: "-(\d{5})-of-(\d{5})\.gguf$" (case-sensitive), fixed-length.
     const SUFFIX_LEN: usize = 20; // "-NNNNN-of-MMMMM.gguf"
-    if name.len() < SUFFIX_LEN {
+    let raw = name.as_bytes();
+    if raw.len() < SUFFIX_LEN {
         return None;
     }
-    let tail = &name[name.len() - SUFFIX_LEN..];
-    let b = tail.as_bytes();
+    let start = raw.len() - SUFFIX_LEN;
+    let b = &raw[start..];
     let is_suffix = b[0] == b'-'
         && b[1..6].iter().all(|c| c.is_ascii_digit())
         && b[6] == b'-'
-        && &tail[7..9] == "of"
+        && &b[7..9] == b"of"
         && b[9] == b'-'
         && b[10..15].iter().all(|c| c.is_ascii_digit())
-        && &tail[15..] == ".gguf";
-    if !is_suffix {
+        && &b[15..] == b".gguf";
+    if !is_suffix || !name.is_char_boundary(start) {
         return None;
     }
-    let stem = &name[..name.len() - SUFFIX_LEN];
+    let stem = &name[..start];
     let total: u32 = std::str::from_utf8(&b[10..15]).ok()?.parse().ok()?;
     let mut parts = Vec::new();
     for i in 1..=total {
@@ -543,20 +545,13 @@ pub async fn eject_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serializes the env-mutating tests (process-global `RUSTY_HERMES_HOME`).
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn with_home<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::TempDir::new().unwrap();
-        // Edition 2024: env mutation is unsafe (process-global, racy under parallel tests).
-        unsafe { std::env::set_var("RUSTY_HERMES_HOME", tmp.path()) };
-        let out = f();
-        unsafe { std::env::remove_var("RUSTY_HERMES_HOME") };
-        drop(tmp);
-        out
+        crate::test_env::with_var("RUSTY_HERMES_HOME", tmp.path(), f)
     }
 
     #[test]

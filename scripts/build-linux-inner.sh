@@ -205,12 +205,16 @@ if [ "$LINUX_VARIANT" = "tl" ] || [ "$LINUX_VARIANT" = "both" ]; then
 fi
 
 echo ""
-echo "[5/6] Erzeuge SHA256SUMS.txt..."
+echo "[5/6] Erzeuge SHA256SUMS.txt (+ optionale Ed25519-Signatur)..."
 (
     cd "$OUT_DIR"
-    rm -f SHA256SUMS.txt
+    rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
     sha256sum * > SHA256SUMS.txt
 )
+if [ -n "${HERMES_SIGNING_KEY:-}" ]; then
+    cargo run --quiet -p hermes-dev-tools -- sign-file --key "$HERMES_SIGNING_KEY" --file "$OUT_DIR/SHA256SUMS.txt"
+    echo "[OK] Signatur erzeugt: $OUT_DIR/SHA256SUMS.txt.sig"
+fi
 
 echo ""
 echo "[6/6] [OK] Linux-Build abgeschlossen: $OUT_DIR"

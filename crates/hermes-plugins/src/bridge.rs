@@ -66,6 +66,7 @@ impl BridgeClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::runtime::sanitize_plugin_child_env(&mut cmd);
         for (key, value) in envs {
             cmd.env(key, value);
         }
@@ -281,11 +282,21 @@ mod tests {
 
     #[test]
     fn resolve_python_finds_vendored_interpreter() {
-        let root = repo_root().expect("repo root");
-        if !root.join("tools").is_dir() {
-            return; // vendored interpreter not present in this checkout
-        }
-        let python = resolve_python(&root).expect("vendored Python");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Empty root without tools/python-* fails cleanly
+        assert!(resolve_python(tmp.path()).is_err());
+
+        // Seed two vendored versions and verify newest wins
+        let bin = if cfg!(windows) { "python.exe" } else { "python3" };
+        let v1 = tmp.path().join("tools").join("python-3.11.9");
+        let v2 = tmp.path().join("tools").join("python-3.12.4");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v1.join(bin), b"").unwrap();
+        std::fs::write(v2.join(bin), b"").unwrap();
+
+        let python = resolve_python(tmp.path()).expect("vendored Python");
+        assert_eq!(python, v2.join(bin));
         assert!(python.is_file(), "Interpreter fehlt: {}", python.display());
     }
 

@@ -85,14 +85,65 @@ pub fn classify_risk(
         "fs_read" | "search_files" | "session_search" | "web_search" | "web_extract" => {
             RiskLevel::Safe
         }
-        // Datei-Mutationen & Computer/UI/Messenger-Eingriffe
+        // Datei-Mutationen & Computer/UI/Messenger/Browser/Inter-Agent-Eingriffe
         "fs_write"
         | "patch"
         | "computer_use"
         | "send_message"
+        | "send_session_message"
         | "react_to_message"
+        | "browser_exec"
+        | "browser_cdp"
+        | "browser_dialog"
         | "browser_vault"
-        | "discord_admin" => RiskLevel::Mutating,
+        | "delegate_task"
+        | "desktop_project"
+        | "manage_connections"
+        | "discord"
+        | "discord_admin"
+        | "feishu_drive_reply_comment"
+        | "feishu_drive_add_comment"
+        | "yb_send_dm"
+        | "yb_send_sticker"
+        | "image_generate"
+        | "video_generate"
+        | "xai_video_edit"
+        | "xai_video_extend"
+        | "kanban_create"
+        | "kanban_update"
+        | "kanban_move"
+        | "kanban_complete"
+        | "kanban_block"
+        | "kanban_unblock"
+        | "kanban_delete"
+        | "kanban_attach"
+        | "kanban_attach_url"
+        | "kanban_handoff"
+        | "kanban_reconcile"
+        | "kanban_comment"
+        | "kanban_claim"
+        | "kanban_request_review"
+        | "kanban_request_changes"
+        | "kanban_link"
+        | "kanban_schedule" => RiskLevel::Mutating,
+        // Persistentes Gedächtnis: nur Lesen ist Safe, Schreiben ist Mutating
+        "memory" => {
+            let action = args["action"].as_str().unwrap_or("read").to_ascii_lowercase();
+            match action.as_str() {
+                "read" | "list" | "get" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
+        // Autonome Goals: list/get sind Safe, Mutationen sind Mutating
+        "goal_manage" => {
+            let action = args["action"].as_str().unwrap_or("list").to_ascii_lowercase();
+            match action.as_str() {
+                "list" | "get" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
+        // Externe MCP-Tools können beliebige Seiteneffekte haben
+        name if name.starts_with("mcp__") => RiskLevel::Mutating,
         // Code-Ausführung kann das Dateisystem ändern
         "execute_code" => RiskLevel::Mutating,
         // Prozess-Steuerung (kill/close verändert Zustand)
@@ -239,10 +290,44 @@ pub fn pending_approvals() -> Vec<Value> {
         .collect()
 }
 
+/// Callback-Signatur für externe Approval-Notifier (z. B. Telegram Inline-Buttons).
+pub type ApprovalNotifier = std::sync::Arc<
+    dyn Fn(String, String, String, String, RiskLevel) + Send + Sync,
+>;
+
+static APPROVAL_NOTIFIER: std::sync::LazyLock<std::sync::Mutex<Option<ApprovalNotifier>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Registriert einen globalen Notifier, der bei neuen Approval-Anfragen (z. B. für `telegram:<chat_id>`)
+/// aufgerufen wird.
+pub fn register_approval_notifier(notifier: ApprovalNotifier) {
+    *approval_lock(&APPROVAL_NOTIFIER) = Some(notifier);
+}
+
 /// Beantwortet eine ausstehende Approval-Anfrage. `false` = unbekannt/abgelaufen.
 pub fn answer_approval(id: &str, decision: ApprovalDecision) -> bool {
     let entry = approval_lock(&APPROVAL_PENDING).remove(id);
     match entry {
+        Some(e) => e.tx.send(decision).is_ok(),
+        None => false,
+    }
+}
+
+/// Beantwortet eine ausstehende Approval-Anfrage nur dann, wenn sie genau zur `expected_session_id`
+/// gehört (verhindert Cross-Chat-/Cross-Session-Approval-Hijacking z. B. über Telegram-Callbacks).
+pub fn answer_approval_for_session(
+    id: &str,
+    expected_session_id: &str,
+    decision: ApprovalDecision,
+) -> bool {
+    let mut guard = approval_lock(&APPROVAL_PENDING);
+    let matches_session = guard
+        .get(id)
+        .is_some_and(|p| p.session_id == expected_session_id);
+    if !matches_session {
+        return false;
+    }
+    match guard.remove(id) {
         Some(e) => e.tx.send(decision).is_ok(),
         None => false,
     }
@@ -364,6 +449,17 @@ pub async fn request_approval_with_details(
         "details": details,
         "timestamp": chrono::Utc::now().to_rfc3339()
     }));
+
+    // Optionaler Plattform-Notifier (z. B. Telegram Inline-Keyboard für `telegram:<chat_id>`).
+    if let Some(notifier) = approval_lock(&APPROVAL_NOTIFIER).clone() {
+        notifier(
+            id.clone(),
+            session_id.to_string(),
+            tool_name.to_string(),
+            input_summary.to_string(),
+            risk,
+        );
+    }
 
     tokio::select! {
         // Sender dropped (z. B. Turn-Abort) → res.ok() = None → als Deny behandeln

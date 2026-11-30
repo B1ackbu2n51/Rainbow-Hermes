@@ -33,6 +33,8 @@ hmac = { workspace = true }
 reqwest = { workspace = true }
 # WP-3.2: local-models download engine — partial-file identity keys (already in the lockfile).
 sha2 = { workspace = true }
+# Ed25519 release signature verification in updater (already in Cargo.lock via hermes-state).
+ring = "0.17"
 # WP-4.2: MCP security validation layer (IOC + shell-egress patterns) — already locked via hermes-agent/hermes-tools.
 regex = "1.11"
 # WP-8.2a: incremental SSE for `chat/stream` (Stream impl) — same locked 0.3.x as the dev-dep, no new packages.

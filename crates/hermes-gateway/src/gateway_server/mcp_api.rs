@@ -14,8 +14,26 @@ impl GatewayServer {
     /* ----------------------------------------------------------------------
     MCP (MODEL CONTEXT PROTOCOL) HANDLERS
     ---------------------------------------------------------------------- */
-    pub(super) async fn mcp_servers_handler() -> Json<serde_json::Value> {
-        let servers = McpManager::list_all();
+    fn mask_mcp_map(map: &mut std::collections::HashMap<String, String>) {
+        for (k, v) in map.iter_mut() {
+            if !v.trim().is_empty()
+                && (hermes_state::secrets::is_sensitive_config_key(k)
+                    || k.to_ascii_lowercase().contains("authorization")
+                    || k.to_ascii_lowercase().contains("api-key")
+                    || k.to_ascii_lowercase().contains("x-api-key")
+                    || k.to_ascii_lowercase().contains("bearer"))
+            {
+                *v = crate::env_api::redacted_preview(v);
+            }
+        }
+    }
+
+    pub(super) async fn mcp_servers_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let mut servers = McpManager::list_all_with_keepalive(Some(&state.mcp_keepalive));
+        for srv in &mut servers {
+            Self::mask_mcp_map(&mut srv.env);
+            Self::mask_mcp_map(&mut srv.headers);
+        }
         Json(json!({ "servers": servers }))
     }
 
@@ -38,13 +56,32 @@ impl GatewayServer {
     }
 
     pub(super) async fn mcp_add_handler(Json(p): Json<McpAddPayload>) -> Json<serde_json::Value> {
+        let existing = McpManager::load_config().mcp_servers.remove(&p.id);
+        let mut env = p.env.unwrap_or_default();
+        let mut headers = p.headers.unwrap_or_default();
+        if let Some(prev) = existing {
+            for (k, v) in env.iter_mut() {
+                if crate::env_api::is_redacted_preview(v)
+                    && let Some(orig) = prev.env.get(k)
+                {
+                    *v = orig.clone();
+                }
+            }
+            for (k, v) in headers.iter_mut() {
+                if crate::env_api::is_redacted_preview(v)
+                    && let Some(orig) = prev.headers.get(k)
+                {
+                    *v = orig.clone();
+                }
+            }
+        }
         let entry = McpServerEntry {
             command: p.command,
             args: p.args.unwrap_or_default(),
-            env: p.env.unwrap_or_default(),
+            env,
             url: p.url,
             tools: p.tools,
-            headers: p.headers.unwrap_or_default(),
+            headers,
             auth: p.auth,
             enabled: p.enabled.unwrap_or(true),
         };
@@ -71,14 +108,49 @@ impl GatewayServer {
     }
 
     pub(super) async fn mcp_config_get_handler() -> Json<serde_json::Value> {
-        let content = McpManager::read_raw_json();
+        let mut cfg = McpManager::load_config();
+        for entry in cfg.mcp_servers.values_mut() {
+            Self::mask_mcp_map(&mut entry.env);
+            Self::mask_mcp_map(&mut entry.headers);
+        }
+        let content = serde_json::to_string_pretty(&cfg)
+            .unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}".to_string());
         Json(json!({ "content": content }))
     }
 
     pub(super) async fn mcp_config_save_handler(
         Json(payload): Json<ContentPayload>,
     ) -> Json<serde_json::Value> {
-        match McpManager::save_raw_json(&payload.content) {
+        let prev = McpManager::load_config();
+        let Ok(mut parsed) = serde_json::from_str::<crate::mcp::McpConfigFile>(&payload.content) else {
+            return match McpManager::save_raw_json(&payload.content) {
+                Ok(_) => Json(json!({ "success": true })),
+                Err(e) => Json(json!({ "success": false, "error": e })),
+            };
+        };
+        for (id, entry) in parsed.mcp_servers.iter_mut() {
+            if let Some(old) = prev.mcp_servers.get(id) {
+                for (k, v) in entry.env.iter_mut() {
+                    if crate::env_api::is_redacted_preview(v)
+                        && let Some(orig) = old.env.get(k)
+                    {
+                        *v = orig.clone();
+                    }
+                }
+                for (k, v) in entry.headers.iter_mut() {
+                    if crate::env_api::is_redacted_preview(v)
+                        && let Some(orig) = old.headers.get(k)
+                    {
+                        *v = orig.clone();
+                    }
+                }
+            }
+        }
+        let merged = match serde_json::to_string_pretty(&parsed) {
+            Ok(s) => s,
+            Err(e) => return Json(json!({ "success": false, "error": e.to_string() })),
+        };
+        match McpManager::save_raw_json(&merged) {
             Ok(_) => Json(json!({ "success": true })),
             Err(e) => Json(json!({ "success": false, "error": e })),
         }

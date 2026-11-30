@@ -240,6 +240,10 @@ impl RemoteSessionManager {
 
         Self::enforce_expiry(session)?;
 
+        if session.status != SessionStatus::AwaitingConsent {
+            return Err("Zustimmung kann nur für verbundene Sitzungen im Status AwaitingConsent erteilt werden.".to_string());
+        }
+
         if approved {
             session.consent_granted = true;
             session.status = SessionStatus::Active;
@@ -282,6 +286,9 @@ impl RemoteSessionManager {
 
         if session.status != SessionStatus::Active || !session.consent_granted {
             return Err("Aktion verweigert: Sitzung ist nicht aktiv autorisiert oder Benutzer-Zustimmung fehlt.".to_string());
+        }
+        if session.pending_command.is_some() {
+            return Err("Ein anderer Befehl wartet in dieser Sitzung bereits auf Ausführung.".to_string());
         }
 
         let cmd_id = uuid::Uuid::new_v4().to_string();
@@ -410,9 +417,16 @@ impl RemoteSessionManager {
             "alert",
         );
 
-        // Alle wartenden Responders verwerfen
+        // Nur wartende Responder dieser Session verwerfen (andere aktive Sessions bleiben unberührt)
+        let cmd_ids: std::collections::HashSet<String> = session
+            .command_history
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
         let mut responders = self.command_responders.write().await;
-        responders.clear();
+        for cid in &cmd_ids {
+            responders.remove(cid);
+        }
 
         Ok(session.clone())
     }

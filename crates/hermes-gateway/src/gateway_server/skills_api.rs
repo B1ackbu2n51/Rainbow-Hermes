@@ -330,10 +330,34 @@ impl GatewayServer {
     }
 
     pub(super) async fn skills_import_handler(
+        State(state): State<AppState>,
         Json(req): Json<SkillImportRequest>,
     ) -> Json<serde_json::Value> {
         if req.name.trim().is_empty() {
             return Json(json!({ "ok": false, "error": "Skill-Name darf nicht leer sein" }));
+        }
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        if let Some(ref source) = req.source_path {
+            if guardrails.path_blocked(source) {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Quellpfad ist durch Sicherheits-Guardrails gesperrt: {}", source)
+                }));
+            }
+            let src_path = std::path::Path::new(source);
+            if src_path.is_dir()
+                && let Ok(entries) = std::fs::read_dir(src_path)
+            {
+                for entry in entries.flatten() {
+                    if guardrails.path_blocked(&entry.path().to_string_lossy()) {
+                        return Json(json!({
+                            "ok": false,
+                            "error": format!("Quellverzeichnis enthält gesperrte Datei: {}", entry.path().display())
+                        }));
+                    }
+                }
+            }
         }
         let sanitized_name = req
             .name

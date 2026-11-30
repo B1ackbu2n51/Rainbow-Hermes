@@ -60,6 +60,9 @@
             { cmd: '/export', label: 'Chat exportieren (/export · /export json)', icon: '📥' },
             { cmd: '/clear', label: 'Chat-Verlauf dieser Session leeren', icon: '🧹' },
             { cmd: '/abort', label: 'Aktuellen Turn abbrechen', icon: '⏹️' },
+            { cmd: '/steer', label: 'Laufenden Turn sanft umlenken (/steer <hinweis>)', icon: '🧭' },
+            { cmd: '/steer!', label: 'Laufendes Streaming sofort unterbrechen & umlenken (/steer! <hinweis>)', icon: '⚡' },
+            { cmd: '/goal', label: 'Autonomes Ziel öffnen oder anlegen (/goal <titel> | <ziel>)', icon: '🎯' },
             // Modell & Parameter
             { cmd: '/model', label: 'Inferenz-Modell auswählen', icon: '⚡' },
             { cmd: '/params', label: 'Inferenz-Parameter anpassen', icon: '🎛️' },
@@ -444,6 +447,21 @@
             }
             if (!curTab) curTab = activeTab;
 
+            // v0.2.5: Live-Steering direkt über /steer, /steer! oder !<text> (auch mit Anhängen)
+            const lowerText = text.toLowerCase();
+            if (!isFromQueue && (lowerText.startsWith('/steer!') || lowerText.startsWith('/steer ') || (text.startsWith('!') && text.length > 1 && !text.startsWith('!=')))) {
+                const isInterrupt = lowerText.startsWith('/steer!') || text.startsWith('!');
+                const steerBody = lowerText.startsWith('/steer!')
+                    ? text.slice(7).trim()
+                    : (lowerText.startsWith('/steer ') ? text.slice(6).trim() : text.slice(1).trim());
+                if (isSessionTurnRunning(curTab.sessionId)) {
+                    await sendLiveSteer(isInterrupt, steerBody, attachmentsForSend);
+                    if (!isFromSplit && inp) { inp.value = ""; resizeComposerInput(); }
+                    if (!isFromSplit) { pendingAttachments = []; renderAttachmentPills(); }
+                    return;
+                }
+            }
+
             if (!isFromQueue && isSessionTurnRunning(curTab.sessionId) && (text || attachmentsForSend.length > 0) && !text.startsWith('/') && window.HermesQueue) {
                 window.HermesQueue.enqueue(text, curTab.sessionId, { attachments: attachmentsForSend });
                 if (!isFromSplit && inp) { inp.value = ""; resizeComposerInput(); }
@@ -516,6 +534,35 @@
                         renderActiveTabMessages();
                     } catch {
                         showButterbarNotice('Checkpoints konnten nicht geladen werden (Gateway offline?).');
+                    }
+                    return;
+                } else if (command === '/goal') {
+                    const argStr = text.slice(5).trim();
+                    if (!argStr) {
+                        if (typeof switchNav === 'function') switchNav('agents');
+                        if (typeof renderGoalsPanel === 'function') renderGoalsPanel();
+                        return;
+                    }
+                    const [rawTitle, ...restObj] = argStr.split('|');
+                    const title = rawTitle.trim();
+                    const objective = (restObj.join('|').trim()) || title;
+                    try {
+                        const res = await fetch(`${API_BASE}/api/goals`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ title, objective, session_id: curTab.sessionId })
+                        });
+                        const data = await res.json();
+                        if (data && data.ok && data.goal) {
+                            curTab.messages.push({ role: 'assistant', text: `🎯 **Autonomes Ziel angelegt:** ${data.goal.title} (\`${data.goal.id}\`)\nVerwaltung unter **Command Center → Agents → Autonome Ziele**.` });
+                            renderActiveTabMessages();
+                            if (typeof refreshGoalsPanel === 'function') refreshGoalsPanel();
+                            showButterbarNotice(`🎯 Ziel '${data.goal.title}' angelegt.`);
+                        } else {
+                            showButterbarNotice(`⚠ ${(data && data.error) || 'Ziel konnte nicht angelegt werden.'}`);
+                        }
+                    } catch (e) {
+                        showButterbarNotice(`⚠ Ziel-Fehler: ${e.message || e}`);
                     }
                     return;
                 } else if (command === '/model') {
@@ -1111,6 +1158,8 @@
 
         function updateTurnUiForActiveTab() {
             const btn = document.getElementById("btn-stop-turn");
+            const steerBtn = document.getElementById("btn-steer-turn");
+            const intBtn = document.getElementById("btn-interrupt-steer");
             const curSid = chatTabs[activeChatTabIndex]?.sessionId || null;
             const curBusy = isSessionTurnRunning(curSid);
             if (curBusy) {
@@ -1125,7 +1174,67 @@
                 window.__activeTurnSessionId = null;
             }
             if (btn) btn.style.display = curBusy ? "" : "none";
+            if (steerBtn) steerBtn.style.display = curBusy ? "" : "none";
+            if (intBtn) intBtn.style.display = curBusy ? "" : "none";
         }
+
+        async function sendLiveSteer(interrupt, overrideMessage, overrideAttachments) {
+            const inp = document.getElementById("chat-input");
+            const curTab = chatTabs[activeChatTabIndex];
+            const sid = (curTab && curTab.sessionId) || activeTurnSessionId;
+            if (!sid || !isSessionTurnRunning(sid)) {
+                showButterbarNotice("ℹ️ Derzeit läuft kein aktiver Turn zum Umlenken.");
+                return false;
+            }
+            const message = typeof overrideMessage === 'string'
+                ? overrideMessage.trim()
+                : (inp ? inp.value.trim() : '');
+            const attachments = Array.isArray(overrideAttachments)
+                ? overrideAttachments
+                : [...pendingAttachments];
+            if (!message && attachments.length === 0) {
+                showButterbarNotice("⚠ Bitte einen Hinweis oder Anhang für das Live-Steering eingeben.");
+                return false;
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/chat/steer`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        session_id: sid,
+                        message,
+                        attachments,
+                        interrupt: !!interrupt
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data && data.queued) {
+                    if (typeof overrideMessage !== 'string' && inp) {
+                        inp.value = "";
+                        resizeComposerInput();
+                    }
+                    if (!Array.isArray(overrideAttachments)) {
+                        pendingAttachments = [];
+                        renderAttachmentPills();
+                    }
+                    if (typeof window.appendQueuedSteerMessage === 'function') {
+                        window.appendQueuedSteerMessage(
+                            sid,
+                            message || `[${attachments.length} Anhang/Anhänge]`,
+                            !!interrupt
+                        );
+                    }
+                    showButterbarNotice(interrupt ? "⚡ Interrupt-Steuerung gesendet — Streaming wird umgelenkt." : "🧭 Kurskorrektur in laufenden Turn eingespeist.");
+                    return true;
+                }
+                showButterbarNotice(`⚠ Live-Steering fehlgeschlagen: ${(data && data.error) || ('HTTP ' + res.status)}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`⚠ Live-Steering fehlgeschlagen: ${e.message || e}`);
+                return false;
+            }
+        }
+        window.sendLiveSteer = sendLiveSteer;
 
         function setTurnRunning(running, sessionId, opts) {
             const targetSid = sessionId || activeTurnSessionId;
@@ -1180,10 +1289,11 @@
             renderAttachmentPills();
         };
 
-        window.appendQueuedSteerMessage = function (sid, text) {
+        window.appendQueuedSteerMessage = function (sid, text, interrupt) {
             const tab = chatTabs.find(t => t.sessionId === sid);
             if (!tab || !text) return;
-            tab.messages.push({ role: 'user', text: '⚡ ' + text, attachments: [] });
+            const prefix = interrupt ? '⚡ ' : '🧭 ';
+            tab.messages.push({ role: 'user', text: prefix + text, attachments: [] });
             if (chatTabs[activeChatTabIndex] === tab) renderActiveTabMessages();
             else renderSplitView();
         };

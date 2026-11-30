@@ -1,20 +1,97 @@
 //! WP-4.5 — `hermes update` (GitHub Releases + Git-Kanal) mit Pre-Update-Backup & Dryrun.
 //!
 //! Standard-Repository: `https://github.com/B1ackbu2n51/Rainbow-Hermes`.
-//! - `github`-Kanal: Prüft GitHub Releases, vergleicht SemVer, lädt den passenden Plattform-Installer
-//!   herunter, verifiziert `SHA256SUMS.txt` (sofern vorhanden), sichert `hermes.db` und startet den Installer.
+//! - `github`-Kanal: Prüft GitHub Releases, vergleicht SemVer, verifiziert **fail-closed**
+//!   `SHA256SUMS.txt` sowie standardmäßig die Ed25519-Signatur `SHA256SUMS.txt.sig`
+//!   (`update.require_signature`, Default `true`), lädt den Plattform-Installer herunter,
+//!   legt ein DB-Backup an und **stellt den Installer nur bereit (Staging, kein Autostart)**.
+//!   Der Start erfordert eine explizite Bestätigung über `POST /api/update/launch { "confirm": true }`
+//!   mit erneuter SHA-256-Prüfung (TOCTOU-Schutz).
 //! - `git`-Kanal: `fetch origin` → `merge --ff-only` mit Pre-Update-Backup.
 //! - `auto` (Default): Nutzt `git`, wenn `update.repo_path` gesetzt ist oder die Binary in einem
 //!   Git-Working-Tree liegt; andernfalls `github` (ideal für Installer-Installationen).
 
 use axum::extract::{Json, State};
+use base64::Engine;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 
 pub const DEFAULT_GITHUB_REPO: &str = "B1ackbu2n51/Rainbow-Hermes";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+/// Standard Ed25519 Release-Public-Key (32 Bytes, Base64, generiert via `hermes-dev-tools sign-keygen`).
+/// Kann in eigenen Builds über `HERMES_RELEASE_SIGNING_PUBKEY` / `HERMES_UPDATE_SIGNING_PUBKEY` überschrieben werden.
+pub const DEFAULT_RELEASE_SIGNING_PUBKEY_B64: &str =
+    "R8ZLdDhT5UAf7ojpB3Aazecx55CnujRA58vJamu6Z/k=";
+const MAX_INSTALLER_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct StagedInstaller {
+    path: PathBuf,
+    asset_name: String,
+    sha256: String,
+}
+
+/// Prozess-interner Staging-Speicher (niemals aus beschreibbarer SQLite-Config `configs` geladen,
+/// damit keine Config-Mutation einen ungeprüften Installer einschleusen kann).
+static STAGED_INSTALLER: LazyLock<Mutex<Option<StagedInstaller>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn decode_b64_or_hex(raw: &str, expected_len: usize, label: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} ist leer"));
+    }
+    if trimmed.len() == expected_len * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = Vec::with_capacity(expected_len);
+        for pair in trimmed.as_bytes().chunks_exact(2) {
+            let s = std::str::from_utf8(pair).map_err(|_| format!("{label}: ungültiges Hex"))?;
+            let byte = u8::from_str_radix(s, 16)
+                .map_err(|_| format!("{label}: ungültiges Hex-Byte"))?;
+            out.push(byte);
+        }
+        return Ok(out);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|e| format!("{label}: ungültige Base64-/Hex-Kodierung ({e})"))?;
+    if decoded.len() != expected_len {
+        return Err(format!(
+            "{label}: unerwartete Länge ({} Bytes, erwartet {} Bytes)",
+            decoded.len(),
+            expected_len
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Verifiziert eine abgetrennte Ed25519-Signatur (`SHA256SUMS.txt.sig`) über `message`.
+pub fn verify_ed25519_signature(
+    message: &[u8],
+    sig_text: &str,
+    pubkey_b64_or_hex: &str,
+) -> Result<(), String> {
+    let pubkey_bytes = decode_b64_or_hex(pubkey_b64_or_hex, 32, "Ed25519 Public-Key")?;
+    let sig_bytes = decode_b64_or_hex(sig_text, 64, "Ed25519 Signatur")?;
+    let verifier = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
+    verifier
+        .verify(message, &sig_bytes)
+        .map_err(|_| "Ed25519-Signaturprüfung für SHA256SUMS.txt fehlgeschlagen".to_string())
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// Extrahiert das erste `X.Y.Z`-SemVer-Tripel aus einem Tag-/Release-Namen
 /// (z. B. `"Rainbow-Hermes-Rust-V0.2.2"` -> `(0, 2, 2)`, `"v0.2.4"` -> `(0, 2, 4)`).
@@ -143,17 +220,28 @@ pub fn verify_sha256sums(sums_text: &str, asset_name: &str, actual_hex: &str) ->
     None
 }
 
-fn is_allowed_download_url(url: &str, api_base: &str) -> bool {
+fn is_loopback_base(base: &str) -> bool {
+    let b = base.trim().to_ascii_lowercase();
+    b.starts_with("http://127.0.0.1:")
+        || b.starts_with("http://localhost:")
+        || b.starts_with("http://[::1]:")
+}
+
+fn is_github_official_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://github.com/")
+    trimmed.starts_with("https://github.com/")
         || trimmed.starts_with("https://objects.githubusercontent.com/")
         || trimmed.starts_with("https://release-assets.githubusercontent.com/")
         || trimmed.starts_with("https://api.github.com/")
-    {
+}
+
+fn is_allowed_download_url(url: &str, api_base: &str) -> bool {
+    let trimmed = url.trim();
+    if is_github_official_url(trimmed) {
         return true;
     }
     let base_prefix = api_base.trim_end_matches('/');
-    !base_prefix.is_empty() && trimmed.starts_with(base_prefix)
+    !base_prefix.is_empty() && is_loopback_base(base_prefix) && trimmed.starts_with(base_prefix)
 }
 
 /// Git-Aufruf im Working Tree; liefert trimmed stdout oder eine Fehlermeldung.
@@ -332,12 +420,23 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         Ok(r) => r,
         Err(e) => return json!({ "ok": false, "channel": "github", "error": e }),
     };
-    let api_base = db
-        .get_config("update.github_api_base")
+    // Sicherheitskritische Update-Endpunkte nicht aus beschreibbarer SQLite-Config übernehmen
+    // (nur Env `HERMES_UPDATE_API_BASE` oder Test-Overrides auf Loopback).
+    let api_base = std::env::var("HERMES_UPDATE_API_BASE")
         .ok()
-        .flatten()
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && (is_github_official_url(&format!("{s}/")) || is_loopback_base(s)))
+        .or_else(|| {
+            if cfg!(test) {
+                db.get_config("update.github_api_base")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty() && is_loopback_base(s))
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string());
     let want_tl = db
         .get_config("update.variant")
@@ -371,7 +470,10 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         let mut req = client
             .get(url)
             .header("Accept", "application/vnd.github+json");
-        if let Some(ref tok) = token {
+        // GITHUB_TOKEN niemals an Dritt-Hosts senden — nur an offizielle api.github.com-Endpunkte.
+        if let Some(ref tok) = token
+            && url.trim().starts_with("https://api.github.com/")
+        {
             req = req.bearer_auth(tok.trim());
         }
         req
@@ -513,6 +615,179 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         });
     }
 
+    // Fail-closed: SHA256SUMS.txt MUSS im Release vorhanden und abrufbar sein.
+    let Some(sums_url) = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some("SHA256SUMS.txt"))
+        .and_then(|a| a["browser_download_url"].as_str())
+    else {
+        return json!({
+            "ok": false,
+            "channel": "github",
+            "repo": repo,
+            "tag": tag,
+            "error": "Release abgelehnt (Fail-Closed): Pflicht-Asset 'SHA256SUMS.txt' fehlt."
+        });
+    };
+    if !is_allowed_download_url(sums_url, &api_base) {
+        return json!({
+            "ok": false,
+            "channel": "github",
+            "repo": repo,
+            "error": format!("SHA256SUMS-URL abgelehnt (nicht vertrauenswürdiger Host): {}", sums_url)
+        });
+    }
+    let sums_bytes = match build_req(sums_url).send().await {
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(b) if !b.is_empty() && b.len() <= 2 * 1024 * 1024 => b,
+            Ok(_) => {
+                return json!({
+                    "ok": false,
+                    "channel": "github",
+                    "repo": repo,
+                    "error": "Release abgelehnt (Fail-Closed): SHA256SUMS.txt ist leer oder zu groß."
+                });
+            }
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "channel": "github",
+                    "repo": repo,
+                    "error": format!("SHA256SUMS.txt konnte nicht gelesen werden: {}", e)
+                });
+            }
+        },
+        Ok(r) => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": format!("SHA256SUMS.txt Download HTTP {} (Fail-Closed).", r.status())
+            });
+        }
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": format!("SHA256SUMS.txt Download fehlgeschlagen (Fail-Closed): {}", e)
+            });
+        }
+    };
+    let sums_txt = match std::str::from_utf8(&sums_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": "Release abgelehnt: SHA256SUMS.txt ist kein gültiges UTF-8."
+            });
+        }
+    };
+
+    // Fail-closed Ed25519-Signaturprüfung: in Produktion immer aktiv (nicht über beschreibbare
+    // SQLite-Config abschaltbar; nur explizite Dev-Env auf Loopback erlaubt unsigned).
+    let allow_unsigned_dev = is_loopback_base(&api_base)
+        && std::env::var("HERMES_UPDATE_ALLOW_UNSIGNED_DEV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let require_sig = !allow_unsigned_dev;
+    let mut signature_verified = false;
+    if require_sig {
+        let Some(sig_url) = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some("SHA256SUMS.txt.sig"))
+            .and_then(|a| a["browser_download_url"].as_str())
+        else {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "tag": tag,
+                "error": "Release abgelehnt (Fail-Closed): Ed25519-Signatur 'SHA256SUMS.txt.sig' fehlt."
+            });
+        };
+        if !is_allowed_download_url(sig_url, &api_base) {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": format!("Signatur-URL abgelehnt (nicht vertrauenswürdiger Host): {}", sig_url)
+            });
+        }
+        let sig_txt = match build_req(sig_url).send().await {
+            Ok(r) if r.status().is_success() => match r.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "channel": "github",
+                        "repo": repo,
+                        "error": format!("SHA256SUMS.txt.sig nicht lesbar: {}", e)
+                    });
+                }
+            },
+            Ok(r) => {
+                return json!({
+                    "ok": false,
+                    "channel": "github",
+                    "repo": repo,
+                    "error": format!("SHA256SUMS.txt.sig Download HTTP {} (Fail-Closed).", r.status())
+                });
+            }
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "channel": "github",
+                    "repo": repo,
+                    "error": format!("SHA256SUMS.txt.sig Download fehlgeschlagen: {}", e)
+                });
+            }
+        };
+        let pubkey = std::env::var("HERMES_RELEASE_SIGNING_PUBKEY")
+            .ok()
+            .or_else(|| std::env::var("HERMES_UPDATE_SIGNING_PUBKEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if cfg!(test) {
+                    db.get_config("update.signing_pubkey")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| DEFAULT_RELEASE_SIGNING_PUBKEY_B64.to_string());
+        if let Err(err) = verify_ed25519_signature(&sums_bytes, &sig_txt, &pubkey) {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "tag": tag,
+                "error": format!("Release abgelehnt (Fail-Closed): {}", err)
+            });
+        }
+        signature_verified = true;
+    }
+
+    let safe_name = Path::new(&a_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hermes-installer");
+    if verify_sha256sums(sums_txt, safe_name, &"0".repeat(64)).is_none() {
+        return json!({
+            "ok": false,
+            "channel": "github",
+            "repo": repo,
+            "tag": tag,
+            "error": format!("Release abgelehnt (Fail-Closed): Asset '{}' ist nicht in SHA256SUMS.txt gelistet.", safe_name)
+        });
+    }
+
     let backup_dir = backup_db_snapshot();
     let dl_resp = match build_req(&dl_url).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -534,7 +809,15 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         }
     };
     let bytes = match dl_resp.bytes().await {
-        Ok(b) => b,
+        Ok(b) if !b.is_empty() && b.len() <= MAX_INSTALLER_DOWNLOAD_BYTES => b,
+        Ok(_) => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": "Installer-Download abgelehnt: Datei leer oder überschreitet Größenlimit."
+            });
+        }
         Err(e) => {
             return json!({
                 "ok": false,
@@ -545,18 +828,29 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         }
     };
 
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let sha256_hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha256_hex = sha256_hex_bytes(&bytes);
+    match verify_sha256sums(sums_txt, safe_name, &sha256_hex) {
+        Some(true) => {}
+        Some(false) => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": format!("SHA-256-Prüfung fehlgeschlagen für '{}' (Datei verworfen).", safe_name),
+                "sha256": sha256_hex,
+            });
+        }
+        None => {
+            return json!({
+                "ok": false,
+                "channel": "github",
+                "repo": repo,
+                "error": format!("Release abgelehnt (Fail-Closed): Asset '{}' ist nicht in SHA256SUMS.txt gelistet.", safe_name),
+                "sha256": sha256_hex,
+            });
+        }
+    }
 
-    let safe_name = Path::new(&a_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("hermes-installer");
     let updates_dir = state_root_dir().join("updates");
     if let Err(e) = std::fs::create_dir_all(&updates_dir) {
         return json!({
@@ -567,7 +861,8 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         });
     }
     let dest_path = updates_dir.join(safe_name);
-    if let Err(e) = std::fs::write(&dest_path, &bytes) {
+    let part_path = updates_dir.join(format!("{safe_name}.part"));
+    if let Err(e) = std::fs::write(&part_path, &bytes) {
         return json!({
             "ok": false,
             "channel": "github",
@@ -575,34 +870,137 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
             "error": format!("Installer konnte nicht gespeichert werden: {}", e)
         });
     }
-
-    let mut checksum_verified: Option<bool> = None;
-    if let Some(sums_url) = assets
-        .iter()
-        .find(|a| a["name"].as_str() == Some("SHA256SUMS.txt"))
-        .and_then(|a| a["browser_download_url"].as_str())
-        && is_allowed_download_url(sums_url, &api_base)
-        && let Ok(s_resp) = build_req(sums_url).send().await
-        && s_resp.status().is_success()
-        && let Ok(sums_txt) = s_resp.text().await
+    #[cfg(unix)]
     {
-        checksum_verified = verify_sha256sums(&sums_txt, safe_name, &sha256_hex);
-        if checksum_verified == Some(false) {
-            let _ = std::fs::remove_file(&dest_path);
+        use std::os::unix::fs::PermissionsExt;
+        // Nicht ausführbar bis zur expliziten Nutzerbestätigung via POST /api/update/launch.
+        let _ = std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&part_path, &dest_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return json!({
+            "ok": false,
+            "channel": "github",
+            "repo": repo,
+            "error": format!("Installer konnte nicht atomar bereitgestellt werden: {}", e)
+        });
+    }
+
+    *STAGED_INSTALLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(StagedInstaller {
+        path: dest_path.clone(),
+        asset_name: safe_name.to_string(),
+        sha256: sha256_hex.clone(),
+    });
+
+    json!({
+        "ok": true,
+        "channel": "github",
+        "repo": repo,
+        "updated": false,
+        "staged": true,
+        "launched": false,
+        "requires_confirmation": true,
+        "from": current_ver_str,
+        "to": latest_ver_str,
+        "tag": tag,
+        "release_url": release_url,
+        "asset_name": safe_name,
+        "downloaded_path": dest_path.display().to_string(),
+        "sha256": sha256_hex,
+        "checksum_verified": true,
+        "signature_verified": signature_verified,
+        "backup_dir": backup_dir,
+    })
+}
+
+/// Startet einen zuvor verifizierten & bereitgestellten Installer erst nach expliziter
+/// Nutzerbestätigung (`confirm == true`) und erneuter SHA-256-Prüfung (TOCTOU-Schutz).
+pub fn launch_staged_update(db: &hermes_state::StateDb, confirm: bool) -> Value {
+    if !confirm {
+        return json!({
+            "ok": false,
+            "error": "Explizite Bestätigung erforderlich ({\"confirm\": true})."
+        });
+    }
+    let staged = match STAGED_INSTALLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        Some(s) => s,
+        None => {
             return json!({
                 "ok": false,
-                "channel": "github",
-                "repo": repo,
-                "error": format!("SHA-256-Prüfung fehlgeschlagen für '{}' (Datei gelöscht).", safe_name),
-                "sha256": sha256_hex,
+                "error": "Kein geprüfter Installer bereitgestellt. Bitte zuerst ein Update herunterladen."
             });
         }
+    };
+    let clear_staged = || {
+        *STAGED_INSTALLER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    };
+    let expected_sha = staged.sha256.as_str();
+    let asset_name = staged.asset_name.as_str();
+    let updates_dir = state_root_dir().join("updates");
+    let Ok(canon_updates) = std::fs::canonicalize(&updates_dir) else {
+        return json!({ "ok": false, "error": "Update-Verzeichnis existiert nicht." });
+    };
+    let staged_path = staged.path;
+    let Ok(link_meta) = std::fs::symlink_metadata(&staged_path) else {
+        clear_staged();
+        return json!({ "ok": false, "error": "Bereitgestellter Installer nicht mehr vorhanden." });
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        clear_staged();
+        return json!({ "ok": false, "error": "Start abgelehnt: Staged-Pfad ist keine reguläre Datei." });
+    }
+    let Ok(canon_path) = std::fs::canonicalize(&staged_path) else {
+        return json!({ "ok": false, "error": "Staged-Pfad konnte nicht kanonisiert werden." });
+    };
+    if canon_path.parent() != Some(canon_updates.as_path()) {
+        clear_staged();
+        return json!({
+            "ok": false,
+            "error": "Start abgelehnt: Staged-Installer liegt außerhalb des Update-Verzeichnisses."
+        });
+    }
+
+    // TOCTOU-Schutz: Datei unmittelbar vor dem Start erneut hashen.
+    let bytes = match std::fs::read(&canon_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "error": format!("Staged-Installer nicht lesbar: {}", e)
+            });
+        }
+    };
+    let actual_sha = sha256_hex_bytes(&bytes);
+    if actual_sha != expected_sha.to_ascii_lowercase() {
+        let _ = std::fs::remove_file(&canon_path);
+        clear_staged();
+        return json!({
+            "ok": false,
+            "error": "TOCTOU-Integritätsfehler: Datei wurde nach der Prüfung verändert (gelöscht).",
+            "expected_sha256": expected_sha,
+            "actual_sha256": actual_sha,
+        });
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest_path, std::fs::Permissions::from_mode(0o755));
+        if let Err(e) =
+            std::fs::set_permissions(&canon_path, std::fs::Permissions::from_mode(0o755))
+        {
+            return json!({
+                "ok": false,
+                "error": format!("Ausführungsrechte (0755) konnten nicht gesetzt werden: {}", e)
+            });
+        }
     }
 
     let no_launch = db
@@ -611,27 +1009,38 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
         .flatten()
         .is_some_and(|v| v.trim() == "true" || v.trim() == "1")
         || std::env::var("HERMES_UPDATE_NO_LAUNCH").as_deref() == Ok("1");
+
     let launched = if no_launch {
         false
     } else {
-        Command::new(&dest_path).spawn().is_ok()
+        match Command::new(&canon_path).spawn() {
+            Ok(_) => true,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "error": format!("Installer konnte nicht gestartet werden: {}", e)
+                });
+            }
+        }
     };
+
+    clear_staged();
+    let _ = db.record_audit_event(
+        None,
+        "updater",
+        if launched { "launch" } else { "verified_no_launch" },
+        None,
+        None,
+        &format!("Staged Installer {} (sha256={}) bestätigt", asset_name, actual_sha),
+    );
 
     json!({
         "ok": true,
-        "channel": "github",
-        "repo": repo,
-        "updated": true,
         "launched": launched,
-        "from": current_ver_str,
-        "to": latest_ver_str,
-        "tag": tag,
-        "release_url": release_url,
-        "asset_name": safe_name,
-        "downloaded_path": dest_path.display().to_string(),
-        "sha256": sha256_hex,
-        "checksum_verified": checksum_verified,
-        "backup_dir": backup_dir,
+        "verified_ready": true,
+        "asset_name": asset_name,
+        "path": canon_path.display().to_string(),
+        "sha256": actual_sha,
     })
 }
 
@@ -765,6 +1174,16 @@ pub async fn update_run_handler(
     Json(run_update_async(&db, dry_run).await)
 }
 
+/// POST /api/update/launch { confirm: true } — startet erst nach Bestätigung und TOCTOU-SHA-256-Re-Check.
+pub async fn update_launch_handler(
+    State(state): State<crate::gateway_server::AppState>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    let confirm = req.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+    let db = state.db.current();
+    Json(launch_staged_update(&db, confirm))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,7 +1214,13 @@ mod tests {
 
         // Seed-Commit im Remote via temporärem Clone.
         let seed = tmp.join("seed");
-        C::new("git").arg("clone").arg(&remote).arg(&seed).output().unwrap();
+        C::new("git")
+            .current_dir(tmp)
+            .arg("clone")
+            .arg(&remote)
+            .arg(&seed)
+            .output()
+            .unwrap();
         std::fs::write(seed.join("app.txt"), "v1\n").unwrap();
         gitc(&seed, &["add", "-A"]);
         gitc(
@@ -813,7 +1238,13 @@ mod tests {
         gitc(&seed, &["push", "origin", "main"]);
 
         let work = tmp.join("install");
-        C::new("git").arg("clone").arg(&remote).arg(&work).output().unwrap();
+        C::new("git")
+            .current_dir(tmp)
+            .arg("clone")
+            .arg(&remote)
+            .arg(&work)
+            .output()
+            .unwrap();
         (remote, work)
     }
 
@@ -854,17 +1285,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_channel_dry_run_download_and_sha256_verification() {
+    async fn github_channel_fail_closed_ed25519_staging_and_toctou_launch() {
         use axum::routing::get;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::sync::atomic::{AtomicU8, Ordering};
 
         let _env_guard = crate::test_env::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let payload = b"fake-installer-binary-v9.9.9".to_vec();
-        let mut h = Sha256::new();
-        h.update(&payload);
-        let good_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let good_hex = sha256_hex_bytes(&payload);
 
         let asset_name = if cfg!(windows) {
             "hermes-installer-v9.9.9.exe"
@@ -872,16 +1304,35 @@ mod tests {
             "hermes-installer-linux-x86_64-v9.9.9"
         };
 
+        // Real Ed25519 keypair + valid & forged signatures
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+
+        let sums_good = format!("{good_hex}  {asset_name}\n");
+        let sums_unlisted = format!("{good_hex}  some-other-file.bin\n");
+        let sums_bad = format!("{}  {asset_name}\n", "0".repeat(64));
+
+        let sig_good = base64::engine::general_purpose::STANDARD.encode(kp.sign(sums_good.as_bytes()).as_ref());
+        let sig_unlisted = base64::engine::general_purpose::STANDARD.encode(kp.sign(sums_unlisted.as_bytes()).as_ref());
+        let sig_bad = base64::engine::general_purpose::STANDARD.encode(kp.sign(sums_bad.as_bytes()).as_ref());
+        let sig_forged = base64::engine::general_purpose::STANDARD.encode([0xAAu8; 64]);
+
+        // mode:
+        // 0 = valid sums + valid sig
+        // 1 = missing SHA256SUMS.txt asset
+        // 2 = missing SHA256SUMS.txt.sig asset
+        // 3 = valid sums + forged sig
+        // 4 = signed sums without this asset listed
+        // 5 = signed sums with mismatched SHA-256
+        let mode = std::sync::Arc::new(AtomicU8::new(0));
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let base = format!("http://127.0.0.1:{port}");
-        let sums_good = format!("{good_hex}  {asset_name}\n");
-        let sums_bad = format!(
-            "{}  {asset_name}\n",
-            "0".repeat(64)
-        );
-        let sums_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let sums_flag_srv = std::sync::Arc::clone(&sums_flag);
+        let mode_rel = std::sync::Arc::clone(&mode);
+        let mode_sums = std::sync::Arc::clone(&mode);
+        let mode_sig = std::sync::Arc::clone(&mode);
         let payload_srv = payload.clone();
         let base_srv = base.clone();
         let asset_srv = asset_name.to_string();
@@ -892,23 +1343,32 @@ mod tests {
                 get(move || {
                     let base_srv = base_srv.clone();
                     let asset_srv = asset_srv.clone();
+                    let m = mode_rel.load(Ordering::SeqCst);
                     async move {
+                        let mut assets = vec![json!({
+                            "name": asset_srv,
+                            "size": 28,
+                            "browser_download_url": format!("{base_srv}/dl/{asset_srv}")
+                        })];
+                        if m != 1 {
+                            assets.push(json!({
+                                "name": "SHA256SUMS.txt",
+                                "size": 90,
+                                "browser_download_url": format!("{base_srv}/dl/SHA256SUMS.txt")
+                            }));
+                        }
+                        if m != 2 {
+                            assets.push(json!({
+                                "name": "SHA256SUMS.txt.sig",
+                                "size": 90,
+                                "browser_download_url": format!("{base_srv}/dl/SHA256SUMS.txt.sig")
+                            }));
+                        }
                         Json(json!({
                             "tag_name": "Rainbow-Hermes-Rust-V9.9.9",
                             "name": "V9.9.9",
                             "html_url": format!("{base_srv}/releases/V9.9.9"),
-                            "assets": [
-                                {
-                                    "name": asset_srv,
-                                    "size": 28,
-                                    "browser_download_url": format!("{base_srv}/dl/{asset_srv}")
-                                },
-                                {
-                                    "name": "SHA256SUMS.txt",
-                                    "size": 90,
-                                    "browser_download_url": format!("{base_srv}/dl/SHA256SUMS.txt")
-                                }
-                            ]
+                            "assets": assets
                         }))
                     }
                 }),
@@ -923,14 +1383,33 @@ mod tests {
             .route(
                 "/dl/SHA256SUMS.txt",
                 get(move || {
-                    let good = sums_good.clone();
-                    let bad = sums_bad.clone();
-                    let flag = std::sync::Arc::clone(&sums_flag_srv);
+                    let g = sums_good.clone();
+                    let u = sums_unlisted.clone();
+                    let b = sums_bad.clone();
+                    let m = mode_sums.load(Ordering::SeqCst);
                     async move {
-                        if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                            good
-                        } else {
-                            bad
+                        match m {
+                            4 => u,
+                            5 => b,
+                            _ => g,
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/dl/SHA256SUMS.txt.sig",
+                get(move || {
+                    let g = sig_good.clone();
+                    let u = sig_unlisted.clone();
+                    let b = sig_bad.clone();
+                    let f = sig_forged.clone();
+                    let m = mode_sig.load(Ordering::SeqCst);
+                    async move {
+                        match m {
+                            3 => f,
+                            4 => u,
+                            5 => b,
+                            _ => g,
                         }
                     }
                 }),
@@ -945,26 +1424,80 @@ mod tests {
         let db = StateDb::open_in_memory().unwrap();
         db.set_config("update.channel", "github").unwrap();
         db.set_config("update.github_api_base", &base).unwrap();
+        db.set_config("update.signing_pubkey", &pub_b64).unwrap();
         db.set_config("update.no_launch", "true").unwrap();
 
+        // 1. Dry-run discovers update
         let dry = run_update_async(&db, true).await;
         assert_eq!(dry["ok"], true, "{dry}");
-        assert_eq!(dry["channel"], "github");
         assert_eq!(dry["update_available"], true);
         assert_eq!(dry["latest_version"], "9.9.9");
 
-        let real = run_update_async(&db, false).await;
-        assert_eq!(real["ok"], true, "{real}");
-        assert_eq!(real["updated"], true);
-        assert_eq!(real["checksum_verified"], true);
-        assert_eq!(real["launched"], false);
-        assert!(Path::new(real["downloaded_path"].as_str().unwrap()).is_file());
+        // 2. Fail-closed when SHA256SUMS.txt is missing
+        mode.store(1, Ordering::SeqCst);
+        let res_no_sums = run_update_async(&db, false).await;
+        assert_eq!(res_no_sums["ok"], false, "{res_no_sums}");
+        assert!(res_no_sums["error"].as_str().unwrap().contains("SHA256SUMS.txt"));
 
-        // Mismatch must fail and delete the file
-        sums_flag.store(false, std::sync::atomic::Ordering::SeqCst);
-        let bad_res = run_update_async(&db, false).await;
-        assert_eq!(bad_res["ok"], false, "{bad_res}");
-        assert!(bad_res["error"].as_str().unwrap().contains("SHA-256"));
+        // 3. Fail-closed when SHA256SUMS.txt.sig is missing (default require_signature=true)
+        mode.store(2, Ordering::SeqCst);
+        let res_no_sig = run_update_async(&db, false).await;
+        assert_eq!(res_no_sig["ok"], false, "{res_no_sig}");
+        assert!(res_no_sig["error"].as_str().unwrap().contains("SHA256SUMS.txt.sig"));
+
+        // 4. Fail-closed on forged Ed25519 signature
+        mode.store(3, Ordering::SeqCst);
+        let res_forged = run_update_async(&db, false).await;
+        assert_eq!(res_forged["ok"], false, "{res_forged}");
+        assert!(res_forged["error"].as_str().unwrap().contains("Ed25519"));
+
+        // 5. Fail-closed when asset is unlisted in signed SHA256SUMS.txt
+        mode.store(4, Ordering::SeqCst);
+        let res_unlisted = run_update_async(&db, false).await;
+        assert_eq!(res_unlisted["ok"], false, "{res_unlisted}");
+        assert!(res_unlisted["error"].as_str().unwrap().contains("nicht in SHA256SUMS.txt"));
+
+        // 6. Fail-closed on SHA-256 mismatch
+        mode.store(5, Ordering::SeqCst);
+        let res_bad_sha = run_update_async(&db, false).await;
+        assert_eq!(res_bad_sha["ok"], false, "{res_bad_sha}");
+        assert!(res_bad_sha["error"].as_str().unwrap().contains("SHA-256"));
+
+        // 7. Valid signed release stages ONLY (no auto-launch)
+        mode.store(0, Ordering::SeqCst);
+        let staged = run_update_async(&db, false).await;
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert_eq!(staged["staged"], true);
+        assert_eq!(staged["launched"], false);
+        assert_eq!(staged["requires_confirmation"], true);
+        assert_eq!(staged["checksum_verified"], true);
+        assert_eq!(staged["signature_verified"], true);
+        let staged_path = PathBuf::from(staged["downloaded_path"].as_str().unwrap());
+        assert!(staged_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = std::fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm, 0o600, "staged installer must not be executable before confirmation");
+        }
+
+        // 8. Launch without confirm=true is rejected
+        let no_confirm = launch_staged_update(&db, false);
+        assert_eq!(no_confirm["ok"], false);
+
+        // 9. TOCTOU tamper between stage and launch is detected and file deleted
+        std::fs::write(&staged_path, b"tampered-after-stage").unwrap();
+        let toctou = launch_staged_update(&db, true);
+        assert_eq!(toctou["ok"], false, "{toctou}");
+        assert!(toctou["error"].as_str().unwrap().contains("TOCTOU"));
+        assert!(!staged_path.exists(), "tampered file must be deleted");
+
+        // 10. Re-stage cleanly and confirm launch (no_launch=true verifies ready without spawning)
+        let staged2 = run_update_async(&db, false).await;
+        assert_eq!(staged2["ok"], true, "{staged2}");
+        let confirmed = launch_staged_update(&db, true);
+        assert_eq!(confirmed["ok"], true, "{confirmed}");
+        assert_eq!(confirmed["verified_ready"], true);
 
         match old_home {
             Some(v) => unsafe { std::env::set_var("RUSTY_HERMES_HOME", v) },
@@ -975,59 +1508,70 @@ mod tests {
 
     #[test]
     fn update_dry_run_and_apply() {
+        let _env_guard = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
-        let (remote, work) = make_git_install(tmp.path());
+        crate::test_env::with_var("RUSTY_HERMES_HOME", tmp.path(), || {
+            let (remote, work) = make_git_install(tmp.path());
 
-        // Upstream-Commit im Remote erzeugen.
-        let seed2 = tmp.path().join("seed2");
-        C::new("git").arg("clone").arg(&remote).arg(&seed2).output().unwrap();
-        std::fs::write(seed2.join("app.txt"), "v2\n").unwrap();
-        gitc(
-            &seed2,
-            &[
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "commit",
-                "-am",
-                "v2",
-            ],
-        );
-        gitc(&seed2, &["push", "origin", "main"]);
+            // Upstream-Commit im Remote erzeugen.
+            let seed2 = tmp.path().join("seed2");
+            C::new("git")
+                .current_dir(tmp.path())
+                .arg("clone")
+                .arg(&remote)
+                .arg(&seed2)
+                .output()
+                .unwrap();
+            std::fs::write(seed2.join("app.txt"), "v2\n").unwrap();
+            gitc(
+                &seed2,
+                &[
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-am",
+                    "v2",
+                ],
+            );
+            gitc(&seed2, &["push", "origin", "main"]);
 
-        let db = StateDb::open_in_memory().unwrap();
-        db.set_config("update.repo_path", work.to_string_lossy().as_ref()).ok();
+            let db = StateDb::open_in_memory().unwrap();
+            db.set_config("update.repo_path", work.to_string_lossy().as_ref()).ok();
 
-        // 1) Dryrun: meldet ausstehendes Update, ändert nichts.
-        let dry = run_update(&db, true);
-        assert_eq!(dry["ok"], true);
-        assert_eq!(dry["dry_run"], true);
-        assert_eq!(dry["would_update"], 1);
-        assert_eq!(dry["files_changed"], 1);
-        assert_eq!(read_norm(&work.join("app.txt")), "v1\n");
+            // 1) Dryrun: meldet ausstehendes Update, ändert nichts.
+            let dry = run_update(&db, true);
+            assert_eq!(dry["ok"], true);
+            assert_eq!(dry["dry_run"], true);
+            assert_eq!(dry["would_update"], 1);
+            assert_eq!(dry["files_changed"], 1);
+            assert_eq!(read_norm(&work.join("app.txt")), "v1\n");
 
-        // 2) Real run: ff-only merge + Backup mit altem Inhalt.
-        let res = run_update(&db, false);
-        assert_eq!(res["ok"], true, "update failed: {}", res);
-        assert_eq!(res["updated"], true);
-        assert_eq!(res["commits"], 1);
-        assert_eq!(read_norm(&work.join("app.txt")), "v2\n");
+            // 2) Real run: ff-only merge + Backup mit altem Inhalt.
+            let res = run_update(&db, false);
+            assert_eq!(res["ok"], true, "update failed: {}", res);
+            assert_eq!(res["updated"], true);
+            assert_eq!(res["commits"], 1);
+            assert_eq!(read_norm(&work.join("app.txt")), "v2\n");
 
-        let backup_dir = PathBuf::from(res["backup_dir"].as_str().unwrap());
-        assert!(backup_dir.is_dir(), "Backup-Dir fehlt");
-        assert_eq!(
-            read_norm(&backup_dir.join("app.txt")),
-            "v1\n",
-            "Backup muss den PRE-Update-Stand enthalten"
-        );
-        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["files_backed_up"], 1);
+            let backup_dir = PathBuf::from(res["backup_dir"].as_str().unwrap());
+            assert!(backup_dir.is_dir(), "Backup-Dir fehlt");
+            assert_eq!(
+                read_norm(&backup_dir.join("app.txt")),
+                "v1\n",
+                "Backup muss den PRE-Update-Stand enthalten"
+            );
+            let manifest: Value = serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["files_backed_up"], 1);
 
-        // 3) Zweiter Run: already up to date.
-        let again = run_update(&db, false);
-        assert_eq!(again["ok"], true);
-        assert_eq!(again["updated"], false);
+            // 3) Zweiter Run: already up to date.
+            let again = run_update(&db, false);
+            assert_eq!(again["ok"], true);
+            assert_eq!(again["updated"], false);
+        });
     }
 
     #[test]

@@ -63,7 +63,11 @@
     function renderMdSafe(mdText) {
         if (typeof renderMarkdown === 'function') return renderMarkdown(mdText || '');
         if (window.marked && window.DOMPurify) {
-            return window.DOMPurify.sanitize(window.marked.parse(String(mdText || '')));
+            const raw = window.marked.parse(String(mdText || ''));
+            if (typeof window.sanitizeHermesMarkdownHtml === 'function') {
+                return window.sanitizeHermesMarkdownHtml(raw);
+            }
+            return window.DOMPurify.sanitize(raw);
         }
         return `<pre style="white-space:pre-wrap;">${esc(mdText || '')}</pre>`;
     }

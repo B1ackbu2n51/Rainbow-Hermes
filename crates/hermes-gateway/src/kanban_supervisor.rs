@@ -26,6 +26,11 @@ pub fn spawn(
                 .max(2);
             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
+            // Globaler Not-Aus / Pause-Flag respektieren (ESTOP)
+            if hermes_agent::goals::is_system_paused(&cur_db) {
+                continue;
+            }
+
             // 1. Live-Kanban-Dispatcher (Opt-in über `kanban.auto_dispatch=true`)
             let auto_dispatch = configs
                 .get("kanban.auto_dispatch")
@@ -40,15 +45,25 @@ pub fn spawn(
                 {
                     let now_secs = chrono::Utc::now().timestamp();
                     let cfg = hermes_tools::DispatcherConfig::default();
-                    let mut spawned_tasks: Vec<(String, String, String)> = Vec::new();
+                    let mut spawned_tasks: Vec<(String, String, Option<String>, String)> = Vec::new();
                     let _res = board.dispatch_tick(now_secs, &cfg, &mut |task| {
                         let sid = format!("kanban-{}", task.id);
-                        spawned_tasks.push((task.id.clone(), task.title.clone(), sid));
-                        Ok(None)
+                        if hermes_agent::is_turn_active(&sid) {
+                            return Ok(None);
+                        }
+                        spawned_tasks.push((
+                            task.id.clone(),
+                            task.title.clone(),
+                            Some(task.body.clone()),
+                            sid,
+                        ));
+                        // Echte Worker-PID zurückgeben (nie Ok(None)!), damit der Claim aktiv bleibt.
+                        Ok(Some(std::process::id() as i64))
                     });
-                    for (task_id, title, sid) in spawned_tasks {
+                    for (task_id, title, body, sid) in spawned_tasks {
                         let a = Arc::clone(&agent_tick);
                         let b = bus_tick.clone();
+                        let bname = board_name.clone();
                         let _ = b.send(
                             json!({
                                 "type": "kanban_dispatched",
@@ -60,11 +75,65 @@ pub fn spawn(
                             .to_string(),
                         );
                         tokio::spawn(async move {
+                            let body_block = body
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("\nDetails:\n{s}\n"))
+                                .unwrap_or_default();
                             let prompt = format!(
-                                "[KANBAN-TASK {}]\n{}\nFühre diese Aufgabe aus und fasse das Ergebnis knapp zusammen.",
-                                task_id, title
+                                "[KANBAN-TASK {}]\nTitel: {}\n{}\nFühre diese Aufgabe aus, dokumentiere Ergebnisse und schließe sie über `kanban_complete` oder `kanban_block` ab (oder fasse das Ergebnis knapp zusammen).",
+                                task_id, title, body_block
                             );
-                            let _ = a.run_turn(&sid, &prompt).await;
+                            let turn_res = a.run_turn(&sid, &prompt).await;
+                            let finished_now = chrono::Utc::now().timestamp();
+                            if let Ok(mut post_board) =
+                                hermes_tools::KanbanBoard::open_for_board(bname.as_deref())
+                            {
+                                let still_running = post_board
+                                    .get_task(&task_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|t| t.status == "running");
+                                if still_running {
+                                    match turn_res {
+                                        Ok(turn) => {
+                                            let summary: String = turn.response.chars().take(1200).collect();
+                                            let _ = post_board.complete_task(
+                                                &task_id,
+                                                &hermes_tools::kanban::CompleteOpts {
+                                                    result: Some("Abgeschlossen durch Kanban-Supervisor".to_string()),
+                                                    summary: Some(if summary.trim().is_empty() {
+                                                        "Turn ohne Textausgabe abgeschlossen".to_string()
+                                                    } else {
+                                                        summary
+                                                    }),
+                                                    metadata: None,
+                                                    expected_run_id: None,
+                                                    force: true,
+                                                },
+                                                finished_now,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let active_run_id = post_board
+                                                .get_task(&task_id)
+                                                .ok()
+                                                .flatten()
+                                                .and_then(|t| t.current_run_id);
+                                            let _ = post_board.block_task(
+                                                &task_id,
+                                                &hermes_tools::kanban::BlockOpts {
+                                                    reason: format!("Worker-Turn fehlgeschlagen: {e}"),
+                                                    kind: Some("transient".to_string()),
+                                                    expected_run_id: active_run_id,
+                                                },
+                                                finished_now,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         });
                     }
                 }
@@ -105,6 +174,9 @@ pub fn spawn(
                         continue;
                     }
                     let cur_db = db.current();
+                    if hermes_agent::goals::is_system_paused(&cur_db) {
+                        continue;
+                    }
                     if let Ok(waiting) = cur_db.list_goals_waiting_for_event(evt_type) {
                         for g in waiting {
                             if hermes_agent::is_turn_active(&g.session_id) {

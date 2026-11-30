@@ -14,6 +14,27 @@ use rust_embed::Embed;
 #[folder = "../hermes-desktop/ui/"]
 struct Asset;
 
+const UI_CSP: &str = "default-src 'self' http://127.0.0.1:* http://localhost:*; script-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+fn apply_ui_security_headers(res: &mut Response) {
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(UI_CSP),
+    );
+}
+
 /// Liefert statische UI-Dateien aus oder fällt für SPA-Routen auf `index.html` zurück.
 pub async fn static_or_index_handler(req: Request) -> impl IntoResponse {
     let raw_path = req.uri().path().trim_start_matches('/');
@@ -32,18 +53,7 @@ pub async fn static_or_index_handler(req: Request) -> impl IntoResponse {
                 HeaderValue::from_str(mime.as_ref())
                     .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
             );
-            res.headers_mut().insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            res.headers_mut().insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            res.headers_mut().insert(
-                header::X_FRAME_OPTIONS,
-                HeaderValue::from_static("DENY"),
-            );
+            apply_ui_security_headers(&mut res);
             res
         }
         None => {
@@ -53,6 +63,7 @@ pub async fn static_or_index_handler(req: Request) -> impl IntoResponse {
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/html; charset=utf-8"),
                 );
+                apply_ui_security_headers(&mut res);
                 res
             } else {
                 (StatusCode::NOT_FOUND, "404 Nicht gefunden").into_response()
@@ -71,7 +82,8 @@ mod tests {
         let req_root = Request::builder().uri("/").body(Body::empty()).unwrap();
         let res_root = static_or_index_handler(req_root).await.into_response();
         assert_eq!(res_root.status(), StatusCode::OK);
-        let ct_root = res_root.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        let hdrs_root = res_root.headers().clone();
+        let ct_root = hdrs_root.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
         assert!(ct_root.contains("text/html"), "unexpected content-type: {ct_root}");
         let body_root = to_bytes(res_root.into_body(), 1024 * 1024).await.unwrap();
         assert!(std::str::from_utf8(&body_root).unwrap().contains("RAINBOW HERMES"));
@@ -91,7 +103,34 @@ mod tests {
         let req_spa = Request::builder().uri("/settings/unknown").body(Body::empty()).unwrap();
         let res_spa = static_or_index_handler(req_spa).await.into_response();
         assert_eq!(res_spa.status(), StatusCode::OK);
-        let ct_spa = res_spa.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        let hdrs_spa = res_spa.headers().clone();
+        let ct_spa = hdrs_spa.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
         assert!(ct_spa.contains("text/html"));
+
+        // Both static root and SPA fallback must carry strict CSP (no https: in img-src) & security headers.
+        for (label, hdrs) in [("root", &hdrs_root), ("spa", &hdrs_spa)] {
+            assert_eq!(
+                hdrs.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{label} missing nosniff"
+            );
+            assert_eq!(
+                hdrs.get(header::X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "{label} missing DENY"
+            );
+            assert_eq!(
+                hdrs.get(header::REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "{label} missing no-referrer"
+            );
+            let csp = hdrs
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("img-src 'self' data: blob:"), "{label} CSP: {csp}");
+            assert!(!csp.contains("https:"), "{label} CSP must not allow external https: images: {csp}");
+            assert!(csp.contains("object-src 'none'"), "{label} CSP: {csp}");
+        }
     }
 }

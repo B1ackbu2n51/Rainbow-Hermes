@@ -576,12 +576,6 @@ impl Drop for SessionGateGuard {
 /// den nächsten starten. Wird von RPC-Turns UND dem REST-`/api/chat`-Pfad aufgerufen,
 /// damit die FIFO über beide Eintritte funktioniert.
 pub fn finish_turn_and_drain(state: &AppState, session_id: &str) {
-    if let Some(next) = state.turn_gate.release(session_id) {
-        let _ = hermes_agent::take_session_bg_jobs(session_id);
-        let _ = hermes_agent::take_session_delegations(session_id);
-        spawn_turn(state.clone(), next);
-        return;
-    }
     let pending_jobs = hermes_agent::take_session_bg_jobs(session_id);
     let pending_delegations = hermes_agent::take_session_delegations(session_id);
     if (!pending_jobs.is_empty() || !pending_delegations.is_empty())
@@ -593,6 +587,9 @@ pub fn finish_turn_and_drain(state: &AppState, session_id: &str) {
             pending_jobs,
             pending_delegations,
         );
+    }
+    if let Some(next) = state.turn_gate.release(session_id) {
+        spawn_turn(state.clone(), next);
     }
 }
 
@@ -606,7 +603,18 @@ fn spawn_bg_job_watcher(
 ) {
     let scoped_db = hermes_state::current_scoped_profile_db();
     tokio::spawn(async move {
+        let scoped_db_inner = scoped_db.clone();
         let work = async move {
+            let active_db = scoped_db_inner
+                .unwrap_or_else(|| state.db.current());
+            let timeout_secs = active_db
+                .get_config("delegation.child_timeout_seconds")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(300)
+                .clamp(30, 3600);
+            let max_polls = ((timeout_secs * 1000) / 400).max(1) as usize;
             let total_count = job_ids.len() + delegation_ids.len();
             let _ = state.event_bus.send(
                 json!({
@@ -621,10 +629,10 @@ fn spawn_bg_job_watcher(
             );
             let mut summaries = Vec::new();
             for id in &job_ids {
-                let status_str = match hermes_tools::PROCESS_REGISTRY.wait(id, 300).await {
+                let status_str = match hermes_tools::PROCESS_REGISTRY.wait(id, timeout_secs).await {
                     Some((info, timed_out)) => {
                         if timed_out {
-                            format!("Timeout (>300s) — {}", info.status.label())
+                            format!("Timeout (>{timeout_secs}s) — {}", info.status.label())
                         } else {
                             info.status.label()
                         }
@@ -649,8 +657,8 @@ fn spawn_bg_job_watcher(
             }
             for del_id in &delegation_ids {
                 let mut resolved = None;
-                for _ in 0..750 {
-                    match state.db.get_delegation(del_id) {
+                for _ in 0..max_polls {
+                    match active_db.get_delegation(del_id) {
                         Ok(Some(d)) if d.status != "running" => {
                             resolved = Some(d);
                             break;
@@ -661,7 +669,7 @@ fn spawn_bg_job_watcher(
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 }
                 if resolved.is_none() {
-                    resolved = state.db.get_delegation(del_id).ok().flatten();
+                    resolved = active_db.get_delegation(del_id).ok().flatten();
                 }
                 match resolved {
                     Some(d) => summaries.push(format!(

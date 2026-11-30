@@ -24,7 +24,34 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+static BROWSER_USER_DATA_DIR_OVERRIDE: LazyLock<Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Setzt oder löscht den thread-sicheren In-Memory-Override für das Chrome/Edge User-Data-Dir.
+pub fn set_user_data_dir_override(path: Option<PathBuf>) {
+    *BROWSER_USER_DATA_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Liest das aktive Browser-User-Data-Dir (In-Memory-Override vor Env-Fallback).
+pub fn get_user_data_dir_override() -> Option<PathBuf> {
+    if let Some(p) = BROWSER_USER_DATA_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(p);
+    }
+    std::env::var("RUSTY_HERMES_BROWSER_USER_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
@@ -393,12 +420,9 @@ impl BrowserSession {
             .chrome_path
             .clone()
             .unwrap_or_else(resolve_chrome_path);
-        // WP-8.2b: Real-Profile-Snapshot-Override — wenn `RUSTY_HERMES_BROWSER_USER_DATA_DIR`
-        // auf ein existierendes Verzeichnis zeigt, startet Chrome mit dem echten Profil
-        // (persistent: wird beim Close NICHT gelöscht). Sonst frische Temp-Dir wie bisher.
-        let persistent_user_data_dir = std::env::var("RUSTY_HERMES_BROWSER_USER_DATA_DIR")
-            .ok()
-            .map(PathBuf::from)
+        // WP-8.2b: Real-Profile-Snapshot-Override — bevorzugt thread-sicheren In-Memory-Override,
+        // Fallback auf Env `RUSTY_HERMES_BROWSER_USER_DATA_DIR` (kein Multi-Thread `set_var` UB).
+        let persistent_user_data_dir = get_user_data_dir_override()
             .filter(|p| p.is_dir());
         let uses_persistent_profile = persistent_user_data_dir.is_some();
         let user_data_dir = match persistent_user_data_dir {
@@ -877,7 +901,7 @@ mod tests {
             .launch()
             .await
             .expect("launch must succeed on this host");
-        let pid = {
+        let _pid = {
             let s = session.state.as_ref().expect("launched");
             s.chrome_pid
         };
@@ -892,6 +916,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         #[cfg(windows)]
         {
+            let pid = _pid;
             let out = Command::new("tasklist")
                 .args(["/FI", &format!("PID eq {pid}"), "/NH"])
                 .output()

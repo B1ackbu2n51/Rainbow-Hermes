@@ -568,6 +568,36 @@ impl AgentLoop {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "goal_manage",
+                    "description": "Verwaltet autonome Langzeit-Ziele (Goals) mit Budget-Grenzen, Verifikationsbefehl und zeit-/eventgesteuertem Wakeup. Aktionen: list, get, create, complete, pause, resume, wake, cancel.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "get", "create", "complete", "pause", "resume", "wake", "cancel"],
+                                "description": "Auszuführende Goal-Aktion"
+                            },
+                            "goal_id": {"type": "string", "description": "Ziel-ID (für get, complete, pause, resume, wake, cancel)"},
+                            "status": {"type": "string", "description": "Optionaler Status-Filter für list (z. B. active, paused, achieved)"},
+                            "title": {"type": "string", "description": "Kurztitel des Ziels (für create)"},
+                            "objective": {"type": "string", "description": "Konkrete Zielbeschreibung (für create)"},
+                            "definition_of_done": {"type": "string", "description": "Abnahmekriterien (optional für create)"},
+                            "verify_command": {"type": "string", "description": "Optionaler Shell-Verifikationsbefehl (läuft durch Guardrails + Sandbox)"},
+                            "worktree_path": {"type": "string", "description": "Optionales Arbeitsverzeichnis für verify_command"},
+                            "max_steps": {"type": "integer", "description": "Maximale Zyklen (1–500, Standard: 25)"},
+                            "max_tokens": {"type": "integer", "description": "Token-Budget (1000–10000000, Standard: 500000)"},
+                            "max_duration_secs": {"type": "integer", "description": "Maximale Laufzeit in Sekunden (30–86400)"},
+                            "wake_in_secs": {"type": "integer", "description": "Optional: Wakeup in N Sekunden planen (für create/wake)"},
+                            "wake_event": {"type": "string", "description": "Optional: Event-Name für Wakeup (z. B. webhook:ci)"}
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }),
         ];
         // ── WP-1.4: Kanban tool suite — Upstream-format schemas (upstream canonical names) ──
         for s in hermes_tools::all_kanban_tool_schemas() {
@@ -590,7 +620,7 @@ impl AgentLoop {
             let id = key.strip_prefix("toolset.").unwrap_or(key);
             hermes_tools::toolsets::is_toolset_toggle_enabled(configs, id)
         };
-        let allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
+        let mut allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
             .iter()
             .filter(|t| match t["function"]["name"].as_str() {
                 Some("terminal_exec") => ts_enabled("toolset.terminal"),
@@ -651,8 +681,10 @@ impl AgentLoop {
                 | Some("browser_cdp")
                 | Some("browser_dialog")
                 | Some("browser_vault") => ts_enabled("toolset.browser"),
-                // Phase 2.7: Subagent-Delegation & Inter-Agent-DMs (Default an)
-                Some("delegate_task") | Some("send_session_message") => ts_enabled("toolset.delegation"),
+                // Phase 2.7: Subagent-Delegation, Inter-Agent-DMs & Autonome Goals (Default an)
+                Some("delegate_task") | Some("send_session_message") | Some("goal_manage") => {
+                    ts_enabled("toolset.delegation")
+                }
                 // Phase 3: Chat-Plattform-Tools (Default an; nur wirksam, wenn Plattformen aktiv sind)
                 Some("send_message") | Some("react_to_message") => ts_enabled("toolset.platform"),
                 // WP-1.4: Kanban tool suite (config-gated, Default an)
@@ -677,22 +709,21 @@ impl AgentLoop {
             .collect();
 
         // WP-1.1: Set-Memberschaft als zusätzliche Filter-Ebene (nur wenn ein Toolset konfiguriert ist).
+        // Security-Fix v0.2.5: Sowohl `tools` (Schema) als auch `allowed_tools` (Dispatch-Gate) filtern,
+        // damit eingeschränkte Toolsets (`hermes-webhook`, `safe`) nicht via direkte Tool-Calls umgangen werden.
         let resolved_set = match hermes_tools::toolsets::configured_toolset(configs) {
             Some(name) => Some(hermes_tools::toolsets::resolve_toolset(&name)?),
             None => None,
         };
+        if let Some(ref list) = resolved_set {
+            allowed_tools.retain(|name| hermes_tools::toolsets::fork_tool_in_resolved_set(list, name));
+        }
 
         let tools = Self::get_tools_schema()
             .into_iter()
             .filter(|t| {
                 let name = t["function"]["name"].as_str().unwrap_or("");
-                if !allowed_tools.contains(name) {
-                    return false;
-                }
-                match &resolved_set {
-                    Some(list) => hermes_tools::toolsets::fork_tool_in_resolved_set(list, name),
-                    None => true, // Default: unverändertes Verhalten (nur M-07-Toggles)
-                }
+                allowed_tools.contains(name)
             })
             .collect();
 

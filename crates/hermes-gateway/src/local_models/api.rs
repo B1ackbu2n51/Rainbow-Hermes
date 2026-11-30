@@ -895,11 +895,14 @@ fn catalog_row(
     });
 
     let Some(choice) = choice else {
-        let smallest = entry
-            .variants
-            .iter()
-            .min_by_key(|v| v.size_bytes())
-            .expect("variants non-empty");
+        let Some(smallest) = entry.variants.iter().min_by_key(|v| v.size_bytes()) else {
+            row["fits"] = json!(false);
+            row["size_bytes"] = json!(0);
+            row["size_label"] = json!("0 GB");
+            row["fit_summary"] = json!("Keine GGUF-Varianten im Katalog hinterlegt");
+            row["fit_detail"] = json!("Dieser Katalog-Eintrag enthält derzeit keine herunterladbare Variante.");
+            return row;
+        };
         let smallest_total = entry.download_bytes(smallest);
         row["fits"] = json!(false);
         row["size_bytes"] = json!(smallest_total);
@@ -1405,23 +1408,44 @@ pub async fn search_files_handler(
 fn browsed_model_id(base: &str) -> String {
     let lower = base.to_ascii_lowercase();
     let stem = match lower.rfind(".gguf") {
-        Some(pos) => &base[..pos],
-        None => base,
+        Some(pos) if base.is_char_boundary(pos) => &base[..pos],
+        _ => base,
     };
     // Split part "model-00001-of-00003" → "model".
     if let Some(pos) = stem.rfind('-') {
         let tail = &stem[pos + 1..];
-        let is_split_suffix = tail.len() == 14
-            && tail[..5].bytes().all(|b| b.is_ascii_digit())
-            && tail.as_bytes()[5] == b'-'
-            && &tail[6..8] == "of"
-            && tail.as_bytes()[8] == b'-'
-            && tail[9..].bytes().all(|b| b.is_ascii_digit());
+        let tb = tail.as_bytes();
+        let is_split_suffix = tb.len() == 14
+            && tb[..5].iter().all(|b| b.is_ascii_digit())
+            && tb[5] == b'-'
+            && &tb[6..8] == b"of"
+            && tb[8] == b'-'
+            && tb[9..].iter().all(|b| b.is_ascii_digit());
         if is_split_suffix {
             return stem[..pos].to_string();
         }
     }
     stem.to_string()
+}
+
+/// Sanitized single-segment GGUF filename preventing path traversal (`..`, `/`, `\`, drive prefixes).
+fn safe_gguf_basename(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains(':')
+        || name.starts_with('.')
+        || !name.to_ascii_lowercase().ends_with(".gguf")
+    {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Download an arbitrary HF GGUF into the managed models dir (upstream `local_models_download_browsed`).
@@ -1441,9 +1465,27 @@ pub async fn download_browsed_handler(
         );
     }
 
+    let models_root = runtime::models_dir(None);
+    let mut validated: Vec<(String, String, PathBuf)> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let Some(base_name) = safe_gguf_basename(p) else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("Ungültiger GGUF-Dateiname: {p}"),
+            );
+        };
+        let dest = models_root.join(&base_name);
+        if dest.parent() != Some(models_root.as_path()) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("Zielpfad verlässt das Modell-Verzeichnis: {p}"),
+            );
+        }
+        validated.push((p.clone(), base_name, dest));
+    }
+
     // Upstream: strip an optional split suffix + the .gguf from the first path's basename.
-    let base = paths[0].rsplit('/').next().unwrap_or(&paths[0]);
-    let model_id = browsed_model_id(base);
+    let model_id = browsed_model_id(&validated[0].1);
 
     if runtime::staged_model_ids(None).contains(&model_id) {
         return Json(
@@ -1454,11 +1496,11 @@ pub async fn download_browsed_handler(
 
     let configs = read_configs(&state, None).unwrap_or_default();
     let client = hf_client(&configs);
-    let plan: Vec<PlanRow> = paths
-        .iter()
-        .map(|path| PlanRow {
-            url: client.resolve_url(&body.repo, path, "main"),
-            dest: runtime::models_dir(None).join(path.rsplit('/').next().unwrap_or(path)),
+    let plan: Vec<PlanRow> = validated
+        .into_iter()
+        .map(|(path, _base_name, dest)| PlanRow {
+            url: client.resolve_url(&body.repo, &path, "main"),
+            dest,
             size_bytes: 0, // browsed downloads have no declared size — the probe is the authority
         })
         .collect();

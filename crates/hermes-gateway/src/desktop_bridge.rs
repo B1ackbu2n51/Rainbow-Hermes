@@ -111,6 +111,10 @@ impl GatewayDesktopBridge {
         } else {
             path
         };
+        let guardrails = hermes_tools::GuardrailConfig::default();
+        if guardrails.path_blocked(&resolved.to_string_lossy()) {
+            return None;
+        }
         let meta = std::fs::metadata(&resolved).ok()?;
         if !meta.is_file() || meta.len() > MAX_LOCAL_PREVIEW_BYTES {
             return None;

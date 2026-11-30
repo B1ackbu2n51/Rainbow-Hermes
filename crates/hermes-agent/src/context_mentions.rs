@@ -127,12 +127,48 @@ fn run_git_cmd(base_dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Optionen zur Freigabe einzelner `@`-Mention-Kategorien (Toolset- & Policy-Gate).
+#[derive(Debug, Clone, Copy)]
+pub struct ResolveMentionsOptions {
+    pub allow_files: bool,
+    pub allow_git: bool,
+}
+
+impl Default for ResolveMentionsOptions {
+    fn default() -> Self {
+        Self {
+            allow_files: true,
+            allow_git: true,
+        }
+    }
+}
+
+const MAX_FILE_READ_BYTES: u64 = 256 * 1024;
+
+fn read_file_bounded_utf8(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_FILE_READ_BYTES).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Resolves mentions under `GuardrailConfig` path blocking and secret redaction.
 /// Returns `None` when no mentions exist; otherwise returns `(context_block, mention_labels)`.
 pub fn resolve_mentions_block(
     prompt: &str,
     base_dir: &Path,
     guardrails: &hermes_tools::GuardrailConfig,
+) -> Option<(String, Vec<String>)> {
+    resolve_mentions_block_with_options(prompt, base_dir, guardrails, ResolveMentionsOptions::default())
+}
+
+/// Resolves mentions under `GuardrailConfig` and explicit toolset/policy gates.
+pub fn resolve_mentions_block_with_options(
+    prompt: &str,
+    base_dir: &Path,
+    guardrails: &hermes_tools::GuardrailConfig,
+    opts: ResolveMentionsOptions,
 ) -> Option<(String, Vec<String>)> {
     let mentions = extract_mentions(prompt);
     if mentions.is_empty() {
@@ -150,6 +186,9 @@ pub fn resolve_mentions_block(
         let remaining = MAX_TOTAL_CHARS - total_chars;
         let section = match mention {
             ContextMention::File(raw_path) => {
+                if !opts.allow_files {
+                    continue;
+                }
                 labels.push(format!("@file:{raw_path}"));
                 let p = Path::new(&raw_path);
                 let resolved = if p.is_absolute() {
@@ -162,8 +201,12 @@ pub fn resolve_mentions_block(
                     format!(
                         "### @file:{raw_path}\n[Blockiert durch Guardrails (permissions.blocked_paths): {raw_path}]\n"
                     )
+                } else if let Err(reason) = guardrails.read_allowed(&resolved_str) {
+                    format!(
+                        "### @file:{raw_path}\n[Blockiert durch Sandbox ({reason}): {raw_path}]\n"
+                    )
                 } else {
-                    match std::fs::read_to_string(&resolved) {
+                    match read_file_bounded_utf8(&resolved) {
                         Ok(raw) => {
                             let redacted = guardrails.redact_output(&raw);
                             let clipped = clip_utf8(&redacted, MAX_FILE_CHARS.min(remaining));
@@ -176,6 +219,9 @@ pub fn resolve_mentions_block(
                 }
             }
             ContextMention::GitStatus => {
+                if !opts.allow_git {
+                    continue;
+                }
                 labels.push("@git:status".to_string());
                 match run_git_cmd(base_dir, &["status", "--short", "-b"]) {
                     Ok(txt) => {
@@ -187,6 +233,9 @@ pub fn resolve_mentions_block(
                 }
             }
             ContextMention::GitDiff => {
+                if !opts.allow_git {
+                    continue;
+                }
                 labels.push("@git:diff".to_string());
                 let stat = run_git_cmd(base_dir, &["diff", "--stat"]).unwrap_or_default();
                 match run_git_cmd(base_dir, &["diff"]) {
@@ -209,6 +258,9 @@ pub fn resolve_mentions_block(
         sections.push(sec_clipped);
     }
 
+    if sections.is_empty() {
+        return None;
+    }
     let body = sections.join("\n");
     Some((
         format!("[ANGEHÄNGTER KONTEXT (@-Mentions)]\n{body}[/ANGEHÄNGTER KONTEXT]"),

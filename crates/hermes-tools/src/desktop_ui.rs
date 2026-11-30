@@ -32,12 +32,12 @@ static EMITTER: Mutex<Option<DesktopEmitter>> = Mutex::new(None);
 
 /// Upstream `desktop_ui.set_emitter` — install (or clear with `None`) the renderer-event sink.
 pub fn set_desktop_emitter(emitter: Option<DesktopEmitter>) {
-    *EMITTER.lock().expect("emitter lock poisoned") = emitter;
+    *EMITTER.lock().unwrap_or_else(|e| e.into_inner()) = emitter;
 }
 
 /// Upstream `desktop_ui.available()` — true when running under the desktop app (an emitter is wired).
 pub fn desktop_ui_available() -> bool {
-    EMITTER.lock().expect("emitter lock poisoned").is_some()
+    EMITTER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Session env lookup (upstream `gateway.session_context.get_session_env` → process environment).
@@ -51,7 +51,7 @@ const SESSION_SCOPED_EVENTS: [&str; 1] = ["message.reaction"];
 /// Upstream `desktop_ui.emit` — route `event` to the window owning the current turn.
 /// `Ok(false)` when no emitter is installed; `Err` when the sink raised (upstream Exception).
 pub fn emit(event: &str, payload: &Value) -> Result<bool, String> {
-    let Some(emitter) = EMITTER.lock().expect("emitter lock poisoned").clone() else {
+    let Some(emitter) = EMITTER.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return Ok(false);
     };
     let sid = if SESSION_SCOPED_EVENTS.contains(&event) {
@@ -135,7 +135,7 @@ static DISPLAY_SETTINGS: Mutex<Option<Value>> = Mutex::new(None);
 pub fn set_desktop_display_settings(config: Option<Value>) {
     *DISPLAY_SETTINGS
         .lock()
-        .expect("display settings lock poisoned") = config;
+        .unwrap_or_else(|e| e.into_inner()) = config;
 }
 
 /// Upstream `desktop_ui.user_enabled(setting, default)` — read `display.<setting>`; unreadable
@@ -143,7 +143,7 @@ pub fn set_desktop_display_settings(config: Option<Value>) {
 pub fn user_enabled(setting: &str, default: bool) -> bool {
     let Some(display) = DISPLAY_SETTINGS
         .lock()
-        .expect("display settings lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .and_then(|v| v.get("display").cloned())
         .and_then(|d| d.as_object().cloned())
@@ -201,13 +201,13 @@ pub trait DesktopUiBridge: Send + Sync {
 static BRIDGE: Mutex<Option<Arc<dyn DesktopUiBridge>>> = Mutex::new(None);
 
 pub fn set_desktop_ui_bridge(bridge: Option<Arc<dyn DesktopUiBridge>>) {
-    *BRIDGE.lock().expect("desktop ui bridge lock poisoned") = bridge;
+    *BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = bridge;
 }
 
 fn active_bridge() -> Option<Arc<dyn DesktopUiBridge>> {
     BRIDGE
         .lock()
-        .expect("desktop ui bridge lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 

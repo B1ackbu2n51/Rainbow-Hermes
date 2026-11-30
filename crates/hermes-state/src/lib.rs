@@ -23,7 +23,7 @@ mod tests;
 
 pub use embeddings::{cosine_similarity, decode_f32_le, encode_f32_le};
 pub use goals::{CreateGoalInput, GoalRecord};
-pub use inbox_pairing::{InboxMessage, PairingRecord};
+pub use inbox_pairing::{InboxMessage, PAIRING_CODE_TTL_SECS, PairingRecord};
 pub use schema::SCHEMA_SQL;
 pub use swapped::{SwappedDb, current_scoped_profile_db, scope_profile_db, sync_scope_profile_db};
 pub use types::*;
@@ -160,8 +160,16 @@ impl StateDb {
         })
     }
 
-    /// Standard-DB-Pfad (%LOCALAPPDATA%\rusty-hermes\hermes.db bzw. ~/.hermes/hermes.db).
+    /// Standard-DB-Pfad (`RUSTY_HERMES_HOME/hermes.db` oder `%LOCALAPPDATA%\rusty-hermes\hermes.db` bzw. `~/.hermes/hermes.db`).
     pub fn default_db_path() -> std::path::PathBuf {
+        if let Ok(explicit_home) = std::env::var("RUSTY_HERMES_HOME")
+            && !explicit_home.trim().is_empty()
+        {
+            let mut p = std::path::PathBuf::from(explicit_home.trim());
+            std::fs::create_dir_all(&p).ok();
+            p.push("hermes.db");
+            return p;
+        }
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let mut p = std::path::PathBuf::from(local_app_data);
             p.push("rusty-hermes");
@@ -202,6 +210,16 @@ impl StateDb {
             db.profile_name = profile_name;
         }
         db.apply_capability_seed_if_needed(&db_path);
+        // v0.2.5: At-Rest-Verschlüsselung für echte Benutzer-Installationen automatisch aktivieren,
+        // sofern der Nutzer sie nicht explizit auf `false` gestellt hat.
+        if db
+            .get_config("security.encrypt_secrets")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = db.migrate_secrets_encryption(true);
+        }
 
         // Auto-Import aus lokaler hermes/state.db falls die Datenbank leer ist (nur Default-Profil)
         if !is_profile
@@ -248,6 +266,14 @@ impl StateDb {
             clean.to_string()
         };
         db.apply_capability_seed_if_needed(path.as_ref());
+        if db
+            .get_config("security.encrypt_secrets")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = db.migrate_secrets_encryption(true);
+        }
         Ok(db)
     }
 

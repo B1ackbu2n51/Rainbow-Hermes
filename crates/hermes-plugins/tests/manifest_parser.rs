@@ -57,12 +57,11 @@ fn fixtures_contain_all_107_upstream_manifests() {
     );
 }
 
-/// Parser against ALL 107 real manifests: ≥90 % must parse clean; every failure is listed with
-/// its reason in the test output. (Known-limitation log: none — all 107 fixtures parse clean.)
+/// Parser against ALL 107 real manifests: 100% (107/107) must parse clean with zero failures.
 #[test]
 fn parse_all_107_fixtures_at_least_90_percent_clean() {
     let files = fixture_manifest_files();
-    assert!(!files.is_empty());
+    assert_eq!(files.len(), 107);
 
     let mut failures: Vec<(String, String)> = Vec::new();
     for file in &files {
@@ -83,9 +82,10 @@ fn parse_all_107_fixtures_at_least_90_percent_clean() {
     println!("parse-clean: {clean}/{}", files.len());
 
     assert!(
-        clean as f64 / files.len() as f64 >= 0.9,
-        "only {clean}/{} fixtures parsed clean (failures listed above)",
-        files.len()
+        failures.is_empty(),
+        "expected all {} fixtures to parse clean, got {} failures (listed above)",
+        files.len(),
+        failures.len()
     );
 }
 
@@ -296,4 +296,16 @@ mystery_block:
     // And the unknown keys do not leak into known fields or break roundtripping of known ones.
     let value = serde_json::to_value(&parsed.manifest).expect("serialize");
     assert!(value.get("brand_new_feature").is_none());
+}
+
+#[test]
+fn multibyte_utf8_description_and_long_fields_parse_without_panic() {
+    let long_utf8 = "Übung 🚀 — 日本語テスト — ".repeat(60);
+    let text = format!(
+        "name: utf8-plugin\nversion: 0.2.5\ndescription: \"{long_utf8}\"\n"
+    );
+    let parsed = parse_manifest_text(&text, "utf8-plugin").expect("UTF-8 manifest must parse");
+    assert_eq!(parsed.manifest.name, "utf8-plugin");
+    assert!(parsed.manifest.description.contains("🚀"));
+    assert!(parsed.manifest.description.contains("日本語テスト"));
 }

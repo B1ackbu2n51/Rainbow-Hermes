@@ -17,10 +17,16 @@ use std::collections::HashMap;
 /// Windows DPAPI/Credential-Manager, Hermes-Vault). Wird automatisch mit `permissions.blocked_paths`
 /// zusammengeführt (abschaltbar via `permissions.disable_default_blocked_paths=true`).
 pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
+    ".ssh",
+    r".ssh\*",
     r"*\.ssh",
     r"*\.ssh\*",
+    ".aws",
+    r".aws\*",
     r"*\.aws",
     r"*\.aws\*",
+    ".gnupg",
+    r".gnupg\*",
     r"*\.gnupg",
     r"*\.gnupg\*",
     ".env",
@@ -29,6 +35,27 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     ".env.*",
     r"*\.env.*",
     "*.env.*",
+    ".master.key",
+    r"*\.master.key",
+    "master.key",
+    r"*\master.key",
+    r"*\rusty-hermes-keystore*",
+    r"*\.rusty-hermes-keystore*",
+    "hermes.db",
+    "hermes.db-*",
+    "hermes.db.*",
+    r"*\hermes.db",
+    r"*\hermes.db-*",
+    r"*\hermes.db.*",
+    "hermes_desktop_fallback.db*",
+    r"*\hermes_desktop_fallback.db*",
+    "auth.json",
+    r"*\auth.json",
+    "mcp.json",
+    r"*\mcp.json",
+    "*/mcp.json",
+    r"*\mcp-tokens*",
+    "*/mcp-tokens*",
     r"*\AppData\Local\Google\Chrome\User Data*",
     r"*\AppData\Local\Microsoft\Edge\User Data*",
     r"*\AppData\Roaming\Mozilla\Firefox\Profiles*",
@@ -48,13 +75,32 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     r"*\.local\share\keyrings*",
     r"*\Library\Keychains*",
     r"*\Library\Application Support\Google\Chrome*",
+    ".kube",
+    r".kube\*",
     r"*\.kube",
     r"*\.kube\*",
+    ".docker",
+    r".docker\*",
+    r"*\.docker",
+    r"*\.docker\*",
     r"*\.docker\config.json",
+    ".git-credentials",
     r"*\.git-credentials",
+    ".netrc",
     r"*\.netrc",
+    ".npmrc",
     r"*\.npmrc",
+    ".pypirc",
     r"*\.pypirc",
+    "*.pem",
+    "*.pfx",
+    "*.p12",
+    "*.kdbx",
+    "*.jks",
+    "*id_rsa*",
+    "*id_ed25519*",
+    "*id_ecdsa*",
+    "*id_dsa*",
 ];
 
 /// Destruktive Terminal-Patterns (case-insensitive, Defense-in-Depth / Best-Effort).
@@ -132,6 +178,12 @@ pub struct GuardrailConfig {
     pub url_domain_whitelist: Vec<String>,
 }
 
+impl Default for GuardrailConfig {
+    fn default() -> Self {
+        Self::from_configs(&HashMap::new())
+    }
+}
+
 impl GuardrailConfig {
     /// Baut die Guardrails aus der Config-Map. Fehlende Keys → Legacy-Verhalten bzw. UI-Default,
     /// dokumentiert pro Feld (safety-increasing Defaults werden aktiviert, Verhaltensänderungen nicht).
@@ -182,7 +234,10 @@ impl GuardrailConfig {
         };
 
         let mut blocked_paths = Vec::new();
-        if !bool_cfg("permissions.disable_default_blocked_paths", false) {
+        let allow_disable_env = std::env::var("HERMES_ALLOW_DISABLE_DEFAULT_BLOCKED_PATHS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        if !(allow_disable_env && bool_cfg("permissions.disable_default_blocked_paths", false)) {
             blocked_paths.extend(DEFAULT_BLOCKED_PATHS.iter().map(|s| (*s).to_string()));
         }
         for entry in list("permissions.blocked_paths") {
@@ -191,11 +246,19 @@ impl GuardrailConfig {
             }
         }
 
+        let project_dir = configs
+            .get("terminal.cwd")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
+
+        let explicit_allow_private = bool_cfg("security.allow_private_urls", false)
+            || bool_cfg("browser.allow_private_urls", false);
         GuardrailConfig {
             command_allowlist: list("permissions.command_allowlist"),
             blocked_paths,
             sandbox_mode,
-            project_dir: configs.get("terminal.cwd").cloned(),
+            project_dir,
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
             auto_approve_readonly: bool_cfg("permissions.auto_approve_readonly", true),
             redact_secrets,
@@ -208,11 +271,9 @@ impl GuardrailConfig {
                 "browser.auto_local_for_private_urls",
                 true,
             ),
-            allow_private_urls: bool_cfg("security.allow_private_urls", true)
-                && (bool_cfg("browser.allow_private_urls", true)
-                    || bool_cfg("browser.auto_local_for_private_urls", true)),
-            allow_lan: bool_cfg("permissions.allow_lan", true),
-            allow_localhost: bool_cfg("permissions.allow_localhost", true),
+            allow_private_urls: explicit_allow_private,
+            allow_lan: bool_cfg("permissions.allow_lan", false),
+            allow_localhost: bool_cfg("permissions.allow_localhost", false),
             url_domain_whitelist: list("permissions.url_domain_whitelist"),
         }
     }
@@ -363,7 +424,9 @@ impl GuardrailConfig {
         }
         self.blocked_paths.iter().any(|entry| {
             let e_raw = entry.trim();
-            if Self::glob_match(e_raw, &Self::normalize_path(path)) {
+            let e_slash_norm = e_raw.replace('/', "\\");
+            let path_norm = Self::normalize_path(path);
+            if Self::glob_match(&e_slash_norm, &path_norm) {
                 return true;
             }
             let en = Self::normalize_path(e_raw).to_lowercase();
@@ -575,44 +638,76 @@ impl GuardrailConfig {
         None
     }
 
-    /// Sandbox-Check für Schreiboperationen: "project" → unter project_dir; "home" → unter $HOME.
-    pub fn write_allowed(&self, path: &str) -> Result<(), String> {
+    fn path_within_root(candidate: &str, root: &str) -> bool {
+        let root_l = Self::normalize_path(root).to_lowercase();
+        let cand_l = Self::normalize_path(candidate).to_lowercase();
+        cand_l == root_l || cand_l.starts_with(&(root_l + "\\"))
+    }
+
+    fn canonical_or_normalized(path: &str) -> String {
+        Self::canonicalize_best_effort(path).unwrap_or_else(|| Self::normalize_path(path))
+    }
+
+    fn check_sandbox_containment(&self, path: &str, verb: &str) -> Result<(), String> {
         if self.path_blocked(path) {
             return Err(format!(
                 "Pfad ist gesperrt (permissions.blocked_paths): {}",
                 path
             ));
         }
+        let target_real = Self::canonical_or_normalized(path);
+        let tmp_real = Self::canonical_or_normalized(&std::env::temp_dir().to_string_lossy());
         match self.sandbox_mode.as_str() {
             "project" => {
                 let Some(base) = &self.project_dir else {
-                    return Ok(()); // kein Projektordner konfiguriert → keine Einschränkung
+                    return Ok(());
                 };
-                // F-02: Basis und Request-Pfad kanonisieren (`..` entkommt nicht mehr); die Trenner-Grenze
-                // verhindert, dass Geschwisterordner (C:\projectX) als Teil von C:\proj gelten.
-                let base_l = Self::normalize_path(base).to_lowercase();
-                let p_l = Self::normalize_path(path).to_lowercase();
-                if p_l != base_l && !p_l.starts_with(&(base_l + "\\")) {
-                    return Err(format!(
-                        "Schreibzugriff außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: {})",
-                        base
-                    ));
+                let base_real = Self::canonical_or_normalized(base);
+                let in_project_lex = Self::path_within_root(path, base);
+                let in_project_real = Self::path_within_root(&target_real, &base_real);
+                let in_tmp_real = Self::path_within_root(&target_real, &tmp_real);
+                // Symlink-Escape: Ziel muss kanonisch im Projektordner (oder Temp-Dir) liegen.
+                if in_tmp_real || (in_project_real && (in_project_lex || std::path::Path::new(path).is_relative())) {
+                    return Ok(());
                 }
-                Ok(())
+                if in_project_real {
+                    return Ok(());
+                }
+                Err(format!(
+                    "{verb} außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: {})",
+                    base
+                ))
             }
             "home" => {
                 let home = std::env::var("USERPROFILE")
                     .or_else(|_| std::env::var("HOME"))
                     .unwrap_or_default();
-                let p_l = Self::normalize_path(path).to_lowercase();
-                let home_l = home.trim().trim_end_matches(['/', '\\']).to_lowercase();
-                if !home.is_empty() && p_l != home_l && !p_l.starts_with(&(home_l + "\\")) {
-                    return Err("Schreibzugriff außerhalb des Benutzerprofils blockiert (permissions.sandbox_mode=home)".to_string());
+                if home.is_empty() {
+                    return Ok(());
                 }
-                Ok(())
+                let home_real = Self::canonical_or_normalized(&home);
+                if Self::path_within_root(&target_real, &home_real)
+                    || Self::path_within_root(&target_real, &tmp_real)
+                {
+                    return Ok(());
+                }
+                Err(format!(
+                    "{verb} außerhalb des Benutzerprofils blockiert (permissions.sandbox_mode=home)"
+                ))
             }
-            _ => Ok(()), // unrestricted (Legacy-Default)
+            _ => Ok(()),
         }
+    }
+
+    /// Sandbox-Check für Lese-/Kontextoperationen (z. B. `@file:` & Terminal-CWD): verhindert
+    /// Symlink-Escapes aus `project`/`home` sowie Zugriffe auf `blocked_paths`.
+    pub fn read_allowed(&self, path: &str) -> Result<(), String> {
+        self.check_sandbox_containment(path, "Lesezugriff")
+    }
+
+    /// Sandbox-Check für Schreiboperationen: "project" → unter project_dir (oder Temp-Dir); "home" → unter $HOME.
+    pub fn write_allowed(&self, path: &str) -> Result<(), String> {
+        self.check_sandbox_containment(path, "Schreibzugriff")
     }
 
     /// Maskiert Secrets in Tool-Outputs (API-Keys, Tokens, Bearer, Passwort-Parameter).
@@ -674,60 +769,167 @@ impl GuardrailConfig {
         }
     }
 
-    /// URL-Guard für Web-Tools: private/LAN/Localhost-Zugriffe + Domain-Whitelist.
-    pub fn check_url(&self, url: &str) -> Result<(), String> {
-        let lower = url.trim().to_lowercase();
-        // Host extrahieren (ohne Scheme, Port, Pfad)
-        let host_part = lower
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or(&lower);
-        let host: String = host_part
-            .chars()
-            .take_while(|c| *c != '/' && *c != '?' && *c != '#')
-            .collect();
-        let host_no_port: String = host.split(':').next().unwrap_or("").to_string();
+    /// Klassifiziert eine IP-Adresse für SSRF-Schutz (Loopback, Unspecified `0.0.0.0`,
+    /// Link-Local/Metadata `169.254.0.0/16`, RFC1918, CGNAT `100.64.0.0/10`, IPv6 ULA/Link-Local/Mapped).
+    pub fn is_ssrf_blocked_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || o[0] == 0
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return Self::is_ssrf_blocked_ip(std::net::IpAddr::V4(mapped));
+                }
+                let seg = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                    || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+            }
+        }
+    }
 
-        if host_no_port.is_empty() {
-            return Ok(()); // keine URL erkennbar → nicht blockieren (z. B. Suchbegriffe)
+    fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0,
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|m| m.is_loopback() || m.is_unspecified() || m.octets()[0] == 0)
+            }
+        }
+    }
+
+    fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|m| m.octets() == [169, 254, 169, 254]),
+        }
+    }
+
+    /// Strenger Redirect-Hop-Guard für `WEB_HTTP_CLIENT` (`web_extract`): blockiert JEDEN
+    /// HTTP-Redirect auf Nicht-HTTP(S), Userinfo-URLs, Localhost oder private/Link-Local/Metadata-IPs.
+    pub fn check_redirect_url(url: &reqwest::Url) -> Result<(), String> {
+        let scheme = url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(format!("Redirect-Scheme blockiert: {scheme}"));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Redirect mit URL-Userinfo (@) aus SSRF-Gründen blockiert".to_string());
+        }
+        if let Some(host_str) = url.host_str() {
+            let h = host_str.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+            if h.is_empty()
+                || h == "localhost"
+                || h.ends_with(".localhost")
+                || h == "metadata.google.internal"
+                || h == "metadata"
+            {
+                return Err(format!("SSRF-Redirect auf internen Host blockiert: {h}"));
+            }
+            if let Ok(ip) = h.parse::<std::net::IpAddr>()
+                && Self::is_ssrf_blocked_ip(ip)
+            {
+                return Err(format!("SSRF-Redirect auf private/lokale IP blockiert: {ip}"));
+            }
+        } else {
+            return Err("Redirect ohne gültigen Host blockiert".to_string());
+        }
+        Ok(())
+    }
+
+    /// URL-Guard für Web-Tools: parst strikt via `reqwest::Url` (verhindert `@`-Userinfo- & IPv6-`[::1]`-Bypässe),
+    /// blockiert Cloud-Metadata `169.254.169.254`, Localhost/LAN/Private-Netze (standardmäßig Fail-Closed) und prüft Domain-Whitelist.
+    pub fn check_url(&self, raw_url: &str) -> Result<(), String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let parsed = if trimmed.contains("://") {
+            reqwest::Url::parse(trimmed).map_err(|e| format!("Ungültige URL '{}': {}", raw_url, e))?
+        } else {
+            // Suchbegriffe ohne Scheme nicht fälschlich parsen; nur domainartige Strings prüfen
+            if trimmed.contains(char::is_whitespace) {
+                return Ok(());
+            }
+            match reqwest::Url::parse(&format!("https://{trimmed}")) {
+                Ok(u) => u,
+                Err(_) => return Ok(()),
+            }
+        };
+
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "URL-Scheme '{}' ist nicht erlaubt (nur http/https): {}",
+                parsed.scheme(),
+                raw_url
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!(
+                "URL mit eingebetteten Zugangsdaten (@-Authority) aus SSRF-Gründen blockiert: {}",
+                raw_url
+            ));
+        }
+        let Some(host_raw) = parsed.host_str() else {
+            return Err(format!("URL ohne Host abgelehnt: {}", raw_url));
+        };
+        let host = host_raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(format!("URL ohne Host abgelehnt: {}", raw_url));
         }
 
-        // IP-Adressen & localhost
-        let is_localhost =
-            host_no_port == "localhost" || host_no_port == "127.0.0.1" || host_no_port == "::1";
-        if is_localhost {
+        // Cloud-Metadata-Endpunkte sind immer blockiert
+        if host == "metadata.google.internal" || host == "metadata" {
+            return Err(format!("Cloud-Metadata-Zugriff blockiert: {}", raw_url));
+        }
+
+        // Hostname `localhost` / `*.localhost`
+        if host == "localhost" || host.ends_with(".localhost") {
             if !(self.allow_private_urls && self.allow_localhost) {
                 return Err(format!(
                     "Localhost-Zugriff blockiert (permissions.allow_localhost / security.allow_private_urls): {}",
-                    url
+                    raw_url
                 ));
             }
             return Ok(());
         }
 
-        let ip: Option<std::net::Ipv4Addr> = host_no_port.parse().ok();
-        if let Some(a) = ip {
-            let o = a.octets();
-            // Loopback-Bereich (127.0.0.0/8)
-            if o[0] == 127 {
+        // IPv4 / IPv6 (Url::parse normalisiert auch Integer-/Oktal-/Hex-IPs wie 2130706433 → 127.0.0.1!)
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if Self::is_cloud_metadata_ip(ip) {
+                return Err(format!("Cloud-Metadata-IP blockiert: {}", raw_url));
+            }
+            if Self::is_loopback_ip(ip) {
                 if !(self.allow_private_urls && self.allow_localhost) {
                     return Err(format!(
                         "Localhost-Zugriff blockiert (permissions.allow_localhost / security.allow_private_urls): {}",
-                        url
+                        raw_url
                     ));
                 }
                 return Ok(());
             }
-            // LAN-/Intranet-Bereiche
-            let is_lan = (o[0] == 192 && o[1] == 168)
-                || o[0] == 10
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 169 && o[1] == 254);
-            if is_lan && !(self.allow_private_urls && self.allow_lan) {
-                return Err(format!(
-                    "LAN-Zugriff blockiert (permissions.allow_lan): {}",
-                    url
-                ));
+            if Self::is_ssrf_blocked_ip(ip) {
+                if !(self.allow_private_urls && self.allow_lan) {
+                    return Err(format!(
+                        "LAN-/Private-IP-Zugriff blockiert (permissions.allow_lan / security.allow_private_urls): {}",
+                        raw_url
+                    ));
+                }
+                return Ok(());
             }
             return Ok(());
         }
@@ -736,12 +938,12 @@ impl GuardrailConfig {
         if !self.url_domain_whitelist.is_empty() {
             let allowed = self.url_domain_whitelist.iter().any(|d| {
                 let d = d.trim().trim_end_matches('/').to_lowercase();
-                host_no_port == d || host_no_port.ends_with(&format!(".{}", d))
+                host == d || host.ends_with(&format!(".{}", d))
             });
             if !allowed {
                 return Err(format!(
                     "Domain nicht in der Whitelist (permissions.url_domain_whitelist): {}",
-                    host_no_port
+                    host
                 ));
             }
         }
@@ -855,8 +1057,13 @@ mod tests {
         assert!(g.auto_approve_readonly);
         assert!(g.redact_secrets && g.redact_passwords);
         assert_eq!(g.sandbox_mode, "project", "fehlend = UI-Default project");
-        assert!(g.write_allowed(r"C:\workspace\project\foo.txt").is_ok());
-        assert!(g.allow_private_urls && g.allow_lan && g.allow_localhost);
+        assert!(g.project_dir.is_some(), "project_dir fällt auf current_dir zurück");
+        let in_cwd = std::env::current_dir().unwrap().join("foo.txt");
+        assert!(g.write_allowed(&in_cwd.to_string_lossy()).is_ok());
+        let in_tmp = std::env::temp_dir().join("hermes_guardrail_tmp_ok.txt");
+        assert!(g.write_allowed(&in_tmp.to_string_lossy()).is_ok());
+        assert!(g.write_allowed(r"C:\Windows\evil.txt").is_err());
+        assert!(!g.allow_private_urls && !g.allow_lan && !g.allow_localhost);
     }
 
     #[test]
@@ -994,9 +1201,23 @@ mod tests {
 
     #[test]
     fn url_guards() {
-        let g = cfg(); // Defaults: alles erlaubt
-        assert!(g.check_url("http://127.0.0.1:1234/v1").is_ok());
+        let g = cfg(); // v0.2.5 Fail-Closed Default: lokale/private IPs blockiert, öffentliche erlaubt
+        assert!(g.check_url("http://127.0.0.1:1234/v1").is_err());
+        assert!(g.check_url("http://[::1]:8808/api").is_err());
+        assert!(g.check_url("http://[::ffff:127.0.0.1]:8808/api").is_err());
+        assert!(g.check_url("http://0.0.0.0:8808/api").is_err());
+        assert!(g.check_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(g.check_url("http://example.com:80@127.0.0.1:8808/").is_err());
         assert!(g.check_url("https://example.com/x?q=1").is_ok());
+
+        let mut c_allow: HashMap<String, String> = HashMap::new();
+        c_allow.insert("security.allow_private_urls".into(), "true".into());
+        c_allow.insert("permissions.allow_localhost".into(), "true".into());
+        let g_local = GuardrailConfig::from_configs(&c_allow);
+        assert!(g_local.check_url("http://127.0.0.1:1234/v1").is_ok());
+        assert!(g_local.check_url("http://[::1]:1234/v1").is_ok());
+        // Cloud-Metadata bleibt selbst mit allow_localhost/allow_private_urls gesperrt
+        assert!(g_local.check_url("http://169.254.169.254/latest/meta-data/").is_err());
 
         let mut c: HashMap<String, String> = HashMap::new();
         c.insert("permissions.allow_lan".into(), "false".into());
@@ -1018,6 +1239,7 @@ mod tests {
         let g4 = GuardrailConfig::from_configs(&c);
         assert!(g4.check_url("https://sub.example.com/page").is_ok());
         assert!(g4.check_url("https://evil.com").is_err());
+        assert!(g4.check_url("http://example.com@evil.com/").is_err());
     }
 
     #[test]
@@ -1165,6 +1387,189 @@ mod tests {
         assert!(g.path_blocked("/home/alice/.npmrc"));
         assert!(g.path_blocked("/home/alice/.pypirc"));
         assert!(g.path_blocked("/Users/alice/Library/Keychains/login.keychain-db"));
+    }
+
+    #[test]
+    fn default_blocked_paths_block_hermes_db_master_key_bare_creds_and_key_files() {
+        let g = GuardrailConfig::from_configs(&HashMap::new());
+        // Hermes DB, WAL/SHM, master keys & external keystore
+        for p in [
+            ".master.key",
+            "/home/alice/.hermes/.master.key",
+            "/home/alice/.config/rusty-hermes-keystore/master-1234.key",
+            "hermes.db",
+            "hermes.db-wal",
+            "hermes.db-shm",
+            r"C:\Users\alice\AppData\Local\rusty-hermes\hermes.db",
+            "/home/alice/.hermes/hermes.db",
+            // Bare relative credential paths when cwd == $HOME
+            ".npmrc",
+            ".netrc",
+            ".git-credentials",
+            ".pypirc",
+            ".kube/config",
+            ".docker/config.json",
+            ".ssh/id_rsa",
+            // Private key / vault extensions
+            "server.pem",
+            "/etc/ssl/private/cert.pfx",
+            "wallet.p12",
+            "passwords.kdbx",
+            "id_ed25519",
+            "my_id_rsa_backup",
+        ] {
+            assert!(g.path_blocked(p), "must block sensitive path: {p}");
+        }
+
+        // Shell command bypasses flagged in external audit ("cat .master.key" + "grep -a ... hermes.db")
+        for cmd in [
+            "cat .master.key",
+            "cat ~/.hermes/.master.key",
+            "grep -a sk- hermes.db",
+            "grep -a enc:aead ~/.hermes/hermes.db",
+            "cat .npmrc",
+            "cat .netrc",
+            "cat .git-credentials",
+            "cat .kube/config",
+            "cat .docker/config.json",
+            "cat server.pem",
+            "cat secrets.kdbx",
+            "cat id_ed25519",
+        ] {
+            assert!(
+                g.command_blocked_path_reason(cmd).is_some(),
+                "shell command must be blocked: {cmd}"
+            );
+        }
+
+        // Normal code files remain allowed
+        assert!(!g.path_blocked("src/main.rs"));
+        assert!(!g.path_blocked("Cargo.toml"));
+        assert!(g.command_blocked_path_reason("cargo test --lib").is_none());
+    }
+
+    #[test]
+    fn ssrf_and_redirect_guards_block_bypass_variants() {
+        let g = GuardrailConfig::default();
+
+        // Blocked URLs: loopback, IPv4-mapped IPv6, metadata, CGNAT, octal/hex/decimal loopback,
+        // non-HTTP(S) schemes, and @-userinfo authority spoofing.
+        for bad in [
+            "http://127.0.0.1:8080/secret",
+            "http://[::1]:8808/api/config",
+            "http://[::ffff:127.0.0.1]/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.64.0.1/internal",
+            "http://0177.0.0.1/octal",
+            "http://0x7f000001/hex",
+            "http://2130706433/decimal",
+            "http://10.0.0.1/lan",
+            "http://192.168.1.1/router",
+            "http://example.com@127.0.0.1/",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+            "http://sub.localhost/api",
+        ] {
+            assert!(
+                g.check_url(bad).is_err(),
+                "SSRF guard must reject URL: {bad}"
+            );
+        }
+
+        // Public HTTPS URLs remain allowed by default
+        assert!(g.check_url("https://example.com/docs").is_ok());
+
+        // Redirect hop guard blocks internal targets and non-http(s) even when invoked standalone
+        for bad_redir in [
+            "http://127.0.0.1/internal",
+            "http://[::ffff:127.0.0.1]/internal",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.1.2/cgnat",
+            "http://metadata.google.internal/",
+            "https://user:pass@example.com/",
+            "file:///etc/shadow",
+        ] {
+            let u = reqwest::Url::parse(bad_redir).expect("parse bad redirect URL");
+            assert!(
+                GuardrailConfig::check_redirect_url(&u).is_err(),
+                "redirect guard must reject: {bad_redir}"
+            );
+        }
+        let ok_redir = reqwest::Url::parse("https://docs.rs/reqwest").unwrap();
+        assert!(GuardrailConfig::check_redirect_url(&ok_redir).is_ok());
+    }
+
+    #[test]
+    fn canonical_path_guard_blocks_outside_project_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("hermes-gr-sym-{}", uuid::Uuid::new_v4()));
+        let proj = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join(".master.key");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let inside = proj.join("ok.txt");
+        std::fs::write(&inside, "hello").unwrap();
+
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
+        let g = GuardrailConfig::from_configs(&cfg);
+
+        assert!(g.read_allowed(&inside.to_string_lossy()).is_ok());
+        assert!(g.read_allowed(&secret.to_string_lossy()).is_err());
+
+        // Path outside project_dir & temp_dir must be rejected in project sandbox
+        let sys_outside = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        };
+        assert!(
+            g.write_allowed(sys_outside).is_err(),
+            "write outside project_dir must be rejected"
+        );
+
+        // Symlink inside project pointing to a blocked secret file must be rejected via canonicalization
+        let link_path = proj.join("innocent_readme.txt");
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&secret, &link_path).is_ok();
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_file(&secret, &link_path).is_ok();
+        if sym_ok {
+            assert!(
+                g.path_blocked(&link_path.to_string_lossy()),
+                "symlink pointing to blocked .master.key must be blocked"
+            );
+            assert!(
+                g.read_allowed(&link_path.to_string_lossy()).is_err(),
+                "read_allowed must reject symlink to blocked .master.key"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guardrails_cannot_be_disabled_via_config_without_env_opt_in() {
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.disable_default_blocked_paths".into(), "true".into());
+        // Without HERMES_ALLOW_DISABLE_DEFAULT_BLOCKED_PATHS=1, default blocked paths stay active.
+        if !matches!(
+            std::env::var("HERMES_ALLOW_DISABLE_DEFAULT_BLOCKED_PATHS")
+                .ok()
+                .as_deref(),
+            Some("1" | "true")
+        ) {
+            let g = GuardrailConfig::from_configs(&cfg);
+            assert!(
+                g.path_blocked(".master.key"),
+                "DB config alone must not disable DEFAULT_BLOCKED_PATHS"
+            );
+            assert!(g.path_blocked("hermes.db"));
+        }
     }
 
 }

@@ -261,12 +261,24 @@ impl GatewayServer {
     }
 
     pub(super) fn resolve_config_secret(configs: &std::collections::HashMap<String, String>, key: &str) -> Option<String> {
+        let trimmed_key = key.trim();
+        if matches!(
+            trimmed_key.to_ascii_uppercase().as_str(),
+            "HERMES_GATEWAY_TOKEN"
+                | "HERMES_MASTER_KEY"
+                | "HERMES_SIGNING_KEY"
+                | "HERMES_KEYSTORE_PATH"
+                | "HERMES_RELEASE_SIGNING_PUBKEY"
+                | "HERMES_UPDATE_SIGNING_PUBKEY"
+        ) {
+            return None;
+        }
         configs
-            .get(key)
+            .get(trimmed_key)
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty() && !Self::is_masked_secret(v))
+            .filter(|v| !v.is_empty() && !Self::is_masked_secret(v) && !crate::env_api::is_redacted_preview(v))
             .or_else(|| {
-                std::env::var(key)
+                std::env::var(trimmed_key)
                     .ok()
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
@@ -316,12 +328,12 @@ impl GatewayServer {
             ),
         };
 
-        let base_url = body["base_url"]
+        let caller_base_url = body["base_url"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(default_url);
+            .map(str::to_string);
+        let base_url = caller_base_url.clone().unwrap_or_else(|| default_url.clone());
         if base_url.trim().is_empty() {
             return Json(json!({
                 "ok": false,
@@ -336,8 +348,9 @@ impl GatewayServer {
         let raw_key = body["api_key"]
             .as_str()
             .map(str::trim)
-            .filter(|k| !k.is_empty() && !Self::is_masked_secret(k))
+            .filter(|k| !k.is_empty() && !Self::is_masked_secret(k) && !crate::env_api::is_redacted_preview(k))
             .map(str::to_string);
+        let using_stored_key = raw_key.is_none();
         let api_key = raw_key.or_else(|| {
             if !key_name.is_empty() && !key_name.ends_with("_BASE_URL") {
                 Self::resolve_config_secret(&configs, key_name)
@@ -347,6 +360,27 @@ impl GatewayServer {
                 Self::resolve_config_secret(&configs, "CUSTOM_API_KEY")
             }
         });
+
+        // SSRF-Exfiltrationsschutz: Ein bereits gespeicherter API-Key darf nie an einen
+        // abweichenden Caller-Host geschickt werden (nur an den konfigurierten Provider-Host).
+        if using_stored_key && api_key.is_some() && caller_base_url.is_some() {
+            let default_host = reqwest::Url::parse(&default_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+            let req_host = reqwest::Url::parse(&base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+            if default_host.is_none() || req_host != default_host {
+                return Json(json!({
+                    "ok": false,
+                    "reachable": false,
+                    "provider": provider_id,
+                    "model_count": 0,
+                    "models": [],
+                    "message": "Gespeicherte API-Schlüssel dürfen nicht an einen abweichenden Host gesendet werden. Bitte api_key explizit übergeben."
+                }));
+            }
+        }
 
         if key_required && api_key.as_deref().unwrap_or("").is_empty() {
             return Json(json!({

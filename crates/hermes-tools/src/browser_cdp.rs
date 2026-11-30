@@ -150,7 +150,7 @@ impl CdpClient {
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
-            .expect("pending map poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
 
         let cmd = json!({ "id": id, "method": method, "params": params });
@@ -158,7 +158,7 @@ impl CdpClient {
             // Reader task is gone → connection already closed.
             self.pending
                 .lock()
-                .expect("pending map poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
             return Err(anyhow!("CDP connection is closed"));
         }
@@ -237,7 +237,7 @@ impl CdpClient {
                 }
                 None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
             };
-            if let Some(tx) = pending.lock().expect("pending map poisoned").remove(&id) {
+            if let Some(tx) = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                 let _ = tx.send(result); // caller may have cancelled — fine
             } else {
                 tracing::debug!("browser_cdp: response for unknown command id {id}");
@@ -261,7 +261,7 @@ impl CdpClient {
 
     /// Fails all in-flight commands with a connection-closed error.
     fn fail_pending(pending: &Arc<Mutex<PendingMap>>) {
-        for (id, tx) in pending.lock().expect("pending map poisoned").drain() {
+        for (id, tx) in pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             let _ = tx.send(Err(anyhow!(
                 "CDP connection closed while awaiting response to command id {id}"
             )));

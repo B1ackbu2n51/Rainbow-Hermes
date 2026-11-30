@@ -167,7 +167,8 @@ pub async fn browser_profile_status(State(state): State<crate::gateway_server::A
         }
     };
 
-    let active_override = std::env::var(BROWSER_PROFILE_ENV_VAR).ok().filter(|v| !v.trim().is_empty());
+    let active_override = hermes_tools::browser_session::get_user_data_dir_override()
+        .map(|p| p.display().to_string());
 
     Json(json!({
         "ok": true,
@@ -231,12 +232,12 @@ pub async fn browser_profile_snapshot(
                     });
                     let _ = std::fs::write(dst.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap_or_default());
 
-                    // Override aktivieren, wenn Real-Profile-Modus an ist.
+                    // Override aktivieren, wenn Real-Profile-Modus an ist (thread-sicher ohne set_var UB).
                     let enabled = db.get_config("browser.use_real_profile").ok().flatten().map(|v| v == "true" || v.eq_ignore_ascii_case("1")).unwrap_or(false);
                     if enabled {
-                        unsafe { std::env::set_var(BROWSER_PROFILE_ENV_VAR, &dst) };
+                        hermes_tools::browser_session::set_user_data_dir_override(Some(dst.clone()));
                     } else {
-                        unsafe { std::env::remove_var(BROWSER_PROFILE_ENV_VAR) };
+                        hermes_tools::browser_session::set_user_data_dir_override(None);
                     }
                     Json(json!({
                         "ok": true,
@@ -244,7 +245,7 @@ pub async fn browser_profile_snapshot(
                         "files": files,
                         "bytes": bytes,
                         "snapshot_path": dst.display().to_string(),
-                        "active_user_data_dir": std::env::var(BROWSER_PROFILE_ENV_VAR).ok(),
+                        "active_user_data_dir": hermes_tools::browser_session::get_user_data_dir_override().map(|p| p.display().to_string()),
                     }))
                 }
                 Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -258,7 +259,7 @@ pub async fn browser_profile_snapshot(
                     removed_any = true;
                 }
             }
-            unsafe { std::env::remove_var(BROWSER_PROFILE_ENV_VAR) };
+            hermes_tools::browser_session::set_user_data_dir_override(None);
             Json(json!({ "ok": true, "removed": removed_any }))
         }
         // WP-8.2b: Toggle-Aktionen für das Real-Profile-Panel (SPA): Override aktivieren/
@@ -268,7 +269,7 @@ pub async fn browser_profile_snapshot(
             match resolve_activate_target(preferred.as_deref()) {
                 Err(e) => Json(json!({ "ok": false, "error": e })),
                 Ok((target, has_snapshot)) => {
-                    unsafe { std::env::set_var(BROWSER_PROFILE_ENV_VAR, &target) };
+                    hermes_tools::browser_session::set_user_data_dir_override(Some(target.clone()));
                     Json(json!({
                         "ok": true,
                         "source": if has_snapshot { "snapshot" } else { "live-profile" },
@@ -278,7 +279,7 @@ pub async fn browser_profile_snapshot(
             }
         }
         "deactivate" => {
-            unsafe { std::env::remove_var(BROWSER_PROFILE_ENV_VAR) };
+            hermes_tools::browser_session::set_user_data_dir_override(None);
             Json(json!({ "ok": true, "active_user_data_dir": null }))
         }
         other => Json(json!({ "ok": false, "error": format!("Unbekannte Aktion '{other}' (erwartet: create | reset | activate | deactivate)") })),

@@ -387,7 +387,7 @@
         return true;
     }
 
-    async function sendNow(index) {
+    async function sendNow(index, opts) {
         if (!Number.isInteger(index) || index < 0 || index >= queue.length) return false;
         if (!isGatewayOnline()) {
             notify('Gateway offline — Nachricht verbleibt in der Warteschlange.', 'warning');
@@ -400,20 +400,26 @@
         render();
 
         const targetSid = item.sessionId || getActiveSessionId();
-        const hasAtts = Array.isArray(item.attachments) && item.attachments.length > 0;
-        if (!hasAtts && isTargetSessionBusy(targetSid) && targetSid && typeof fetch === 'function') {
+        const atts = Array.isArray(item.attachments) ? item.attachments : [];
+        const interrupt = !!(opts && opts.interrupt);
+        if (isTargetSessionBusy(targetSid) && targetSid && typeof fetch === 'function') {
             try {
                 const res = await fetch(`${getApiBase()}/api/chat/steer`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ session_id: targetSid, message: item.text })
+                    body: JSON.stringify({
+                        session_id: targetSid,
+                        message: item.text || '',
+                        attachments: atts,
+                        interrupt
+                    })
                 });
                 const data = res && res.ok ? await res.json().catch(() => ({})) : null;
                 if (data && data.queued) {
                     if (typeof window.appendQueuedSteerMessage === 'function') {
-                        window.appendQueuedSteerMessage(targetSid, item.text);
+                        window.appendQueuedSteerMessage(targetSid, item.text || (atts.length ? `[${atts.length} Anhang/Anhänge]` : ''), interrupt);
                     }
-                    notify('Nachricht in laufenden Turn eingespeist (Steering).', 'success');
+                    notify(interrupt ? 'Interrupt-Steuerung an laufenden Turn gesendet.' : 'Nachricht in laufenden Turn eingespeist (Steering).', 'success');
                     return true;
                 }
                 if (res && !res.ok) {

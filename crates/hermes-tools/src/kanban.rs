@@ -428,11 +428,16 @@ pub fn kanban_state_root() -> PathBuf {
 pub fn kanban_db_path(board: Option<&str>) -> PathBuf {
     let root = kanban_state_root();
     match board.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(slug) if slug != DEFAULT_BOARD => root
-            .join("kanban")
-            .join("boards")
-            .join(slug)
-            .join("kanban.db"),
+        Some(slug)
+            if slug != DEFAULT_BOARD
+                && !slug.contains("..")
+                && !slug.contains(['/', '\\', ':', '\0']) =>
+        {
+            root.join("kanban")
+                .join("boards")
+                .join(slug)
+                .join("kanban.db")
+        }
         _ => root.join("kanban.db"),
     }
 }
@@ -1744,15 +1749,20 @@ impl KanbanBoard {
         Ok(landing.to_string())
     }
 
-    /// Heartbeat: append a progress note (upstream `kanban_heartbeat`).
+    /// Heartbeat: append a progress note AND extend active lease (upstream `kanban_heartbeat`).
     pub fn heartbeat(&mut self, task_id: &str, note: Option<&str>, now: i64) -> Result<bool> {
         let task = self.require_task(task_id)?;
-        if !matches!(task.status.as_str(), "running" | "ready") {
+        if !matches!(task.status.as_str(), "running" | "ready" | "claimed") {
             return Ok(false);
         }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_expires = now + DEFAULT_CLAIM_TTL_SECONDS;
+        tx.execute(
+            "UPDATE tasks SET claim_expires = MAX(COALESCE(claim_expires, 0), ?2), last_heartbeat_at = ?3 WHERE id = ?1",
+            params![task_id, new_expires, now],
+        )?;
         Self::append_event(&tx, task_id, None, "heartbeat", json!({"note": note}), now)?;
         tx.commit()?;
         Ok(true)
@@ -1776,16 +1786,40 @@ impl KanbanBoard {
                 KANBAN_ATTACHMENT_MAX_BYTES
             ))));
         }
+        // Security: Verhindert Path-Traversal (`../` oder absolute Pfade) in `filename` & `task_id`.
+        if task_id.contains("..") || task_id.contains(['/', '\\', ':', '\0']) {
+            return Err(anyhow::anyhow!(KanbanError::Other(
+                "invalid task_id for attachment storage".into()
+            )));
+        }
+        let raw_name = filename.trim();
+        if raw_name.is_empty()
+            || raw_name.contains("..")
+            || raw_name.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(anyhow::anyhow!(KanbanError::Other(format!(
+                "invalid attachment filename (path traversal rejected): {filename}"
+            ))));
+        }
+        let safe_filename = std::path::Path::new(raw_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                anyhow::anyhow!(KanbanError::Other(format!(
+                    "invalid attachment filename: {filename}"
+                )))
+            })?;
         self.require_task(task_id)?;
         let stored_path = match &self.attachments_root {
             Some(root) => {
                 let dir = root.join(task_id);
                 std::fs::create_dir_all(&dir)?;
-                let path = dir.join(filename);
+                let path = dir.join(safe_filename);
                 std::fs::write(&path, data)?;
                 path
             }
-            None => PathBuf::from(format!("<memory>/{task_id}/{filename}")),
+            None => PathBuf::from(format!("<memory>/{task_id}/{safe_filename}")),
         };
 
         let tx = self
@@ -1793,7 +1827,7 @@ impl KanbanBoard {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO task_attachments (task_id, filename, stored_path, content_type, size, uploaded_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![task_id, filename, stored_path.to_string_lossy(), content_type, data.len() as i64, uploaded_by, now],
+            params![task_id, safe_filename, stored_path.to_string_lossy(), content_type, data.len() as i64, uploaded_by, now],
         )?;
         let id = tx.last_insert_rowid();
         Self::append_event(
@@ -2861,6 +2895,12 @@ pub fn run_kanban_tool(name: &str, args: &Value) -> String {
             if task_id.is_empty() || path.is_empty() {
                 return tool_error("task_id and path are required");
             }
+            let guard = crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+            if guard.path_blocked(path) {
+                return tool_error(&format!(
+                    "Pfad ist gesperrt (permissions.blocked_paths): {path}"
+                ));
+            }
             let data = match std::fs::read(path) {
                 Ok(d) => d,
                 Err(e) => return tool_error(&format!("cannot read {path}: {e}")),
@@ -3717,5 +3757,87 @@ mod tests {
                 .join("kanban.db")
                 .exists()
         );
+    }
+
+    #[test]
+    fn store_attachment_rejects_path_traversal_and_accepts_safe_names() {
+        let mut b = KanbanBoard::open_in_memory().unwrap();
+        let tid = b
+            .create_task(
+                &CreateTaskOpts {
+                    title: "Attach test".into(),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+
+        for bad in [
+            "../evil.txt",
+            "..\\evil.txt",
+            "sub/dir.txt",
+            "sub\\dir.txt",
+            "C:evil.txt",
+            "",
+            "   ",
+            "foo\0bar.txt",
+        ] {
+            assert!(
+                b.store_attachment(&tid, bad, b"payload", None, None, 101)
+                    .is_err(),
+                "must reject dangerous attachment filename: {bad:?}"
+            );
+        }
+
+        // Bad task_id with traversal is also rejected
+        assert!(
+            b.store_attachment("../escape", "ok.txt", b"payload", None, None, 101)
+                .is_err()
+        );
+
+        let id = b
+            .store_attachment(&tid, "report-v1.txt", b"hello", Some("text/plain"), Some("bot"), 102)
+            .unwrap();
+        assert!(id > 0);
+        let list = b.list_attachments(&tid).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].filename, "report-v1.txt");
+    }
+
+    #[test]
+    fn heartbeat_extends_claim_expires_and_updates_task_heartbeat_timestamp() {
+        let mut b = KanbanBoard::open_in_memory().unwrap();
+        let tid = b
+            .create_task(
+                &CreateTaskOpts {
+                    title: "Long job".into(),
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+        b.assign_task(&tid, Some("worker")).unwrap();
+        let run_id = b.claim_task(&tid, Some("worker"), 60, 100).unwrap();
+        assert!(run_id.is_some(), "task must be claimed");
+
+        let before = b.get_task(&tid).unwrap().unwrap();
+        assert_eq!(before.claim_expires, Some(160));
+
+        // Heartbeat at t=150 extends lease by DEFAULT_CLAIM_TTL_SECONDS & sets last_heartbeat_at
+        let ok = b.heartbeat(&tid, Some("still working"), 150).unwrap();
+        assert!(ok);
+
+        let after = b.get_task(&tid).unwrap().unwrap();
+        assert_eq!(after.claim_expires, Some(150 + DEFAULT_CLAIM_TTL_SECONDS));
+
+        let hb_ts: Option<i64> = b
+            .conn
+            .query_row(
+                "SELECT last_heartbeat_at FROM tasks WHERE id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hb_ts, Some(150));
     }
 }

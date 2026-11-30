@@ -378,10 +378,17 @@ async fn outbound_deliver(
 /// POST /api/webhooks/{route} — Ingress mit Signaturprüfung, Idempotency und Rate-Limit.
 pub async fn webhook_ingress_handler(
     State(state): State<crate::AppState>,
-    headers: HeaderMap,
     AxumPath(route_name): AxumPath<String>,
-    body: axum::body::Bytes,
+    req: axum::extract::Request,
 ) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let headers = req.headers().clone();
+    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES + 1).await else {
+        return Json(json!({ "ok": false, "error": "payload too large" })).into_response();
+    };
     // Body-Cap vor der Verarbeitung.
     if body.len() > MAX_BODY_BYTES {
         return Json(json!({ "ok": false, "error": "payload too large" })).into_response();
@@ -392,9 +399,22 @@ pub async fn webhook_ingress_handler(
         return Json(json!({ "ok": false, "error": format!("unknown webhook route '{route_name}'") })).into_response();
     };
 
-    // Signaturprüfung (außer INSECURE_NO_AUTH-Sentinel).
-    if !route_cfg.insecure_no_auth() && !validate_webhook_signature(&headers, &body, &route_cfg.secret) {
-        return Json(json!({ "ok": false, "error": "invalid signature" })).into_response();
+    // INSECURE_NO_AUTH ist ausschließlich auf Loopback erlaubt (niemals auf LAN/Internet).
+    if route_cfg.insecure_no_auth() {
+        let is_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(true);
+        if !is_loopback {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "INSECURE_NO_AUTH is restricted to loopback requests" })),
+            )
+                .into_response();
+        }
+    } else if !validate_webhook_signature(&headers, &body, &route_cfg.secret) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid signature" })),
+        )
+            .into_response();
     }
 
     // Idempotency: Delivery-ID aus den Provider-Headern.
@@ -431,8 +451,12 @@ pub async fn webhook_ingress_handler(
         window.push(Instant::now());
     }
 
-    // Akzeptiert: Event in den Ring-Buffer legen (Inspektion/Tests).
+    // Akzeptiert: Event in den Ring-Buffer legen (Inspektion/Tests) + Event-Bus & Goal-Wakeups auslösen.
     let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let event_name = payload
+        .get("event")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     {
         let mut ring = wh.events.lock().unwrap_or_else(|e| e.into_inner());
         ring.push_back(json!({
@@ -444,8 +468,36 @@ pub async fn webhook_ingress_handler(
             ring.pop_front();
         }
     }
+    let _ = state.event_bus.send(
+        json!({
+            "type": "webhook_received",
+            "route": route_name,
+            "event": event_name,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+        .to_string(),
+    );
+    // Autonome Goals wecken, die auf `webhook:<route>` oder das empfangene `event` warten.
+    let db = state.db.current();
+    let route_event_key = format!("webhook:{route_name}");
+    let mut woken_goals = 0usize;
+    if let Ok(active_goals) = db.list_goals(Some("active")) {
+        let now_ts = chrono::Utc::now().timestamp() as f64;
+        for g in active_goals {
+            let matches_wake = g.wake_event.as_deref().is_some_and(|we| {
+                let wt = we.trim();
+                wt.eq_ignore_ascii_case(&route_event_key)
+                    || event_name
+                        .as_deref()
+                        .is_some_and(|en| !en.is_empty() && wt.eq_ignore_ascii_case(en))
+            });
+            if matches_wake && db.set_goal_wake(&g.id, Some(now_ts), None).is_ok() {
+                woken_goals += 1;
+            }
+        }
+    }
 
-    Json(json!({ "ok": true })).into_response()
+    Json(json!({ "ok": true, "woken_goals": woken_goals })).into_response()
 }
 
 /// GET /api/webhooks/events — Ring-Buffer der zuletzt akzeptierten Events (Inspektion/Tests).

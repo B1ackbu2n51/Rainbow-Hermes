@@ -527,7 +527,8 @@ impl std::fmt::Display for PluginKind {
 /// `register_provider` + `ProviderProfile` → `"model-provider"`; else `None`.
 pub fn detect_upstream_kind_from_source(source_text: &str) -> Option<&'static str> {
     const HEAD: usize = 8192;
-    let head = &source_text[..source_text.len().min(HEAD)];
+    let end = source_text.floor_char_boundary(source_text.len().min(HEAD));
+    let head = &source_text[..end];
     if head.contains("register_memory_provider")
         || head.contains("MemoryProvider")
         || head.contains("register_cron_scheduler")

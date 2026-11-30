@@ -84,6 +84,7 @@ pub fn search_files(opts: &SearchOptions) -> Result<String> {
 fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
     let re = regex::Regex::new(&glob_to_regex(&opts.pattern))
         .with_context(|| format!("Ungültiges Glob-Pattern: {}", opts.pattern))?;
+    let default_guard = crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
     let mut hits: Vec<String> = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
@@ -93,6 +94,9 @@ fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
             continue;
         }
         let p = entry.path();
+        if default_guard.path_blocked(&p.to_string_lossy()) {
+            continue;
+        }
         // Junk-Verzeichnisse überspringen
         let rel = p.strip_prefix(base).unwrap_or(p);
         if rel
@@ -140,6 +144,7 @@ fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
         .transpose()
         .context("Ungültiger file_glob")?;
 
+    let default_guard = crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
     let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
 
     for entry in walkdir::WalkDir::new(base)
@@ -150,6 +155,9 @@ fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
             continue;
         }
         let p = entry.path();
+        if default_guard.path_blocked(&p.to_string_lossy()) {
+            continue;
+        }
         let rel = p.strip_prefix(base).unwrap_or(p);
         if rel
             .components()
@@ -324,22 +332,29 @@ pub fn patch_file(
         ));
     }
 
+    // Exakte Byte-Spans pro Zeile aus `split_inclusive('\n')` berechnen — stabil bei CRLF (`\r\n`)
+    // und Mehrbyte-UTF-8-Zeichen (keine Byte-Shift-Korruption / Char-Boundary-Panics).
+    let mut line_spans: Vec<(usize, usize)> = Vec::with_capacity(file_lines.len());
+    let mut offset = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let mut end = offset + raw_line.len();
+        if end > offset && content.as_bytes()[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > offset && content.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        line_spans.push((offset, end));
+        offset += raw_line.len();
+    }
+
     // Von hinten nach vorn ersetzen, damit Offsets stabil bleiben.
     let mut new_content = content.clone();
     for (start, end) in matches.iter().rev() {
-        let start_byte: usize = file_lines[..*start].iter().map(|l| l.len() + 1).sum();
-        let end_line_idx = (*end).saturating_sub(1).min(file_lines.len() - 1);
-        let mut end_byte: usize = file_lines[..=end_line_idx]
-            .iter()
-            .map(|l| l.len() + 1)
-            .sum();
-        // EOF-Clamp (lines() zählt kein Phantom-Zeilenende) + trailing \n nicht mit-ersetzen
-        end_byte = end_byte.min(new_content.len());
-        if end_byte > start_byte
-            && new_content.as_bytes().get(end_byte.saturating_sub(1)) == Some(&b'\n')
-        {
-            end_byte -= 1;
-        }
+        let start_idx = (*start).min(line_spans.len().saturating_sub(1));
+        let end_line_idx = (*end).saturating_sub(1).min(line_spans.len().saturating_sub(1));
+        let start_byte = line_spans[start_idx].0;
+        let end_byte = line_spans[end_line_idx].1;
         // Indentation der ersten Match-Zeile erhalten, wenn new_string keine eigene mitbringt
         let indent: String = file_lines[*start]
             .chars()
@@ -350,7 +365,12 @@ pub fn patch_file(
         } else {
             new_string.to_string()
         };
-        new_content.replace_range(start_byte..end_byte, &replacement);
+        if new_content.is_char_boundary(start_byte)
+            && new_content.is_char_boundary(end_byte)
+            && start_byte <= end_byte
+        {
+            new_content.replace_range(start_byte..end_byte, &replacement);
+        }
     }
 
     std::fs::write(path, &new_content)
@@ -445,6 +465,33 @@ mod tests {
         // replace_all
         let out = patch_file(p.to_str().unwrap(), "dup", "x", true).unwrap();
         assert!(out.contains("2 Stelle(n)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_patch_fuzzy_crlf_and_multibyte_utf8_offsets() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("utf8_crlf.txt");
+        // Prefix contains multi-byte German umlauts & 4-byte emoji + CRLF line endings
+        let original = "Kopfzeile: äöüß 🚀 日本語\r\n  erste   Zeile   mit  Ümlauten  \r\nFußzeile ✓\r\n";
+        std::fs::write(&p, original).unwrap();
+
+        let out = patch_file(
+            p.to_str().unwrap(),
+            "erste Zeile mit Ümlauten",
+            "ERSETZT 🎯",
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("fuzzy"), "expected fuzzy match: {out}");
+
+        let updated = std::fs::read_to_string(&p).unwrap();
+        assert!(updated.contains("Kopfzeile: äöüß 🚀 日本語"), "{updated}");
+        assert!(updated.contains("ERSETZT 🎯"), "{updated}");
+        assert!(updated.contains("Fußzeile ✓"), "{updated}");
+        assert!(!updated.contains("erste   Zeile"), "{updated}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

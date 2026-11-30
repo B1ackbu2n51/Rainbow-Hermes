@@ -298,9 +298,56 @@ pub async fn responses_delete_handler(Path(id): Path<String>) -> (StatusCode, Js
 /// eigener Route); externe Plattformen besitzen keinen API-Server-Key.
 pub async fn platform_events_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(platform): Path<String>,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let platform_lower = platform.trim().to_ascii_lowercase();
+    // Native Plattformen (Telegram, Discord, Slack) nutzen ihre eigenen signierten Adapter/Routen
+    // — niemals ungesicherten Bypass über `/api/platforms/SLACK/events` zulassen.
+    if matches!(platform_lower.as_str(), "slack" | "telegram" | "discord") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "Native Plattform '{platform}' darf nicht über die generische Bridge-Route eingespeist werden"
+                )
+            })),
+        );
+    }
+
+    // Fail-Closed Secret-/Signaturprüfung für generische Plattform-Event-Webhooks.
+    let secret = state
+        .db
+        .get_config(&format!("messaging.{platform_lower}.webhook_secret"))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(secret) = secret else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "Plattform-Ingress abgelehnt (Fail-Closed): 'messaging.{platform_lower}.webhook_secret' ist nicht konfiguriert"
+                )
+            })),
+        );
+    };
+    let header_secret_ok = headers
+        .get("x-hermes-platform-secret")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|got| crate::webhooks::ct_eq(got.trim(), &secret));
+    let sig_ok = crate::webhooks::validate_webhook_signature(&headers, &body, &secret);
+    if !header_secret_ok && !sig_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Ungültige Plattform-Webhook-Signatur oder fehlendes X-Hermes-Platform-Secret" })),
+        );
+    }
+
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {

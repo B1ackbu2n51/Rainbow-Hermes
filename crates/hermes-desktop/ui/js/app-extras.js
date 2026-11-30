@@ -865,10 +865,16 @@ function renderSubagentMatrix(mountId) {
     `;
 }
 
-// ── Agents-Panel (4.6) ───────────────────────
+// ── Agents-Panel (4.6) + Autonome Ziele (Goals) & Session-Inbox (v0.2.5) ───────
 async function renderAgentsPanel() {
     if (typeof renderSubagentMatrix === 'function') {
         renderSubagentMatrix('agents-subagent-matrix-mount');
+    }
+    if (typeof renderGoalsPanel === 'function') {
+        renderGoalsPanel();
+    }
+    if (typeof renderSessionInboxPanel === 'function') {
+        renderSessionInboxPanel();
     }
     const tree = document.getElementById('agents-tree'); if (!tree) return;
     // Session-Auswahl füllen (einmalig)
@@ -902,6 +908,232 @@ async function renderAgentsPanel() {
 }
 function agentStatusIcon(s) { return s === 'running' ? '🔄' : ((s === 'completed' || s === 'success') ? '✅' : ((s === 'failed' || s === 'error') ? '❌' : '⏳')); }
 function openAgentSession(sid) { if (!sid) return; switchNav('chat'); selectSession(sid); }
+
+// ── Autonome Ziele (Goals) Panel im Agents-View (v0.2.5) ───────────────────
+function goalStatusBadge(status) {
+    const st = String(status || 'active').toLowerCase();
+    const map = {
+        active: { icon: '🎯', cls: 'diag-pill-ok', label: 'Aktiv' },
+        achieved: { icon: '✅', cls: 'diag-pill-ok', label: 'Erreicht' },
+        paused: { icon: '⏸️', cls: 'diag-pill-warn', label: 'Pausiert' },
+        paused_budget: { icon: '💰', cls: 'diag-pill-warn', label: 'Budget-Pause' },
+        blocked: { icon: '⛔', cls: 'diag-pill-err', label: 'Blockiert' },
+        cancelled: { icon: '🚫', cls: 'diag-pill-err', label: 'Abgebrochen' },
+        failed: { icon: '❌', cls: 'diag-pill-err', label: 'Fehlgeschlagen' },
+    };
+    const m = map[st] || { icon: '•', cls: 'diag-pill-warn', label: st };
+    return `<span class="${m.cls}">${m.icon} ${escapeHtml(m.label)}</span>`;
+}
+
+async function renderGoalsPanel() {
+    const mount = document.getElementById('agents-goals-mount');
+    if (!mount) return;
+    try {
+        const res = await fetch(`${API_BASE}/api/goals`);
+        const d = await res.json();
+        const goals = Array.isArray(d && d.goals) ? d.goals : [];
+        const rowsHtml = goals.length === 0
+            ? `<div style="color:var(--text-secondary); font-size:0.8rem;">Noch keine autonomen Ziele angelegt.</div>`
+            : goals.map(g => {
+                const stepsPct = g.max_steps > 0 ? Math.min(100, Math.round((g.steps_used / g.max_steps) * 100)) : 0;
+                const verif = g.last_verification ? `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.25rem; white-space:pre-wrap;">🧪 ${escapeHtml(String(g.last_verification).slice(0, 220))}</div>` : '';
+                const vcmd = g.verify_command ? `<div style="font-size:0.7rem; color:var(--accent); font-family:monospace; margin-top:0.2rem;">$ ${escapeHtml(g.verify_command)}</div>` : '';
+                const isDone = ['achieved', 'cancelled', 'failed'].includes(g.status);
+                const isPaused = g.status === 'paused' || g.status === 'paused_budget';
+                return `
+                    <div class="card" style="padding:0.7rem 0.85rem; margin-bottom:0.5rem;">
+                        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem; flex-wrap:wrap;">
+                            <div style="flex:1; min-width:200px;">
+                                <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                                    <strong style="font-size:0.88rem; color:var(--text-primary);">${escapeHtml(g.title || g.id)}</strong>
+                                    ${goalStatusBadge(g.status)}
+                                    <code style="font-size:0.68rem; color:var(--text-secondary);">${escapeHtml(g.id)}</code>
+                                </div>
+                                <div style="font-size:0.78rem; color:var(--text-secondary); margin-top:0.25rem;">${escapeHtml(g.objective || '')}</div>
+                                <div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.3rem;">
+                                    Schritte: <strong>${g.steps_used || 0}/${g.max_steps || 25}</strong> (${stepsPct}%) · Tokens: <strong>${(g.tokens_used || 0).toLocaleString('de-DE')}/${(g.max_tokens || 500000).toLocaleString('de-DE')}</strong>
+                                </div>
+                                ${vcmd}
+                                ${verif}
+                            </div>
+                            <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+                                ${!isDone ? `<button class="btn-send" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'step')">▶ Schritt</button>` : ''}
+                                ${!isDone ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'complete')">✅ Abschließen</button>` : ''}
+                                ${!isDone && !isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'pause')">⏸ Pause</button>` : ''}
+                                ${isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'resume')">▶ Fortsetzen</button>` : ''}
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gsid="${escapeHtml(g.session_id || '')}" onclick="openAgentSession(this.dataset.gsid)">↗ Session</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem; color:var(--danger);" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'delete')">🗑️</button>
+                            </div>
+                        </div>
+                    </div>`;
+            }).join('');
+
+        mount.innerHTML = `
+            <div style="border-top:1px solid var(--border); padding-top:1rem;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.65rem;">
+                    <div>
+                        <h3 style="margin:0; font-size:1rem;">🎯 Autonome Ziele (Goals)</h3>
+                        <p style="margin:0.15rem 0 0; font-size:0.76rem; color:var(--text-secondary);">Langzeit-Ziele mit Budget-Grenzen, optionalem Verifikationsbefehl und automatischem Wakeup.</p>
+                    </div>
+                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" onclick="refreshGoalsPanel()">🔄 Ziele aktualisieren</button>
+                </div>
+                <div class="card" style="padding:0.75rem; margin-bottom:0.75rem;">
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.5rem; margin-bottom:0.5rem;">
+                        <input type="text" id="goal-new-title" class="input-text" placeholder="Titel (z. B. Tests reparieren)">
+                        <input type="text" id="goal-new-verify" class="input-text" placeholder="Optional: Verify-Command (z. B. cargo test)">
+                    </div>
+                    <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+                        <input type="text" id="goal-new-objective" class="input-text" placeholder="Konkrete Zielsetzung / Definition of Done" style="flex:1; min-width:220px;" onkeydown="if(event.key==='Enter') createGoalFromPanel()">
+                        <input type="number" id="goal-new-steps" class="input-text" value="10" min="1" max="500" style="width:76px;" title="Max. Schritte">
+                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" onclick="createGoalFromPanel()">➕ Ziel anlegen</button>
+                    </div>
+                </div>
+                <div id="agents-goals-list">${rowsHtml}</div>
+            </div>`;
+    } catch (e) {
+        mount.innerHTML = `<div style="color:var(--danger); font-size:0.8rem;">Ziele nicht ladbar: ${escapeHtml(String(e.message || e))}</div>`;
+    }
+}
+window.refreshGoalsPanel = renderGoalsPanel;
+
+async function createGoalFromPanel() {
+    const titleEl = document.getElementById('goal-new-title');
+    const objEl = document.getElementById('goal-new-objective');
+    const verEl = document.getElementById('goal-new-verify');
+    const stepsEl = document.getElementById('goal-new-steps');
+    const title = titleEl ? titleEl.value.trim() : '';
+    const objective = objEl ? objEl.value.trim() : '';
+    if (!title || !objective) {
+        showButterbarNotice('⚠ Bitte Titel und Zielsetzung ausfüllen.');
+        return;
+    }
+    const verify_command = verEl && verEl.value.trim() ? verEl.value.trim() : null;
+    const max_steps = stepsEl ? Math.max(1, Math.min(500, parseInt(stepsEl.value, 10) || 10)) : 10;
+    try {
+        const res = await fetch(`${API_BASE}/api/goals`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title, objective, verify_command, max_steps })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+            if (titleEl) titleEl.value = '';
+            if (objEl) objEl.value = '';
+            if (verEl) verEl.value = '';
+            showButterbarNotice(`✔ Ziel '${title}' angelegt.`);
+            renderGoalsPanel();
+        } else {
+            showButterbarNotice(`⚠ ${(d && d.error) || 'Ziel konnte nicht angelegt werden.'}`);
+        }
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler: ${e.message || e}`);
+    }
+}
+window.createGoalFromPanel = createGoalFromPanel;
+
+async function goalAction(goalId, action) {
+    if (!goalId) return;
+    if (action === 'delete' && !confirm(`Ziel '${goalId}' wirklich löschen?`)) return;
+    try {
+        const isDelete = action === 'delete';
+        const url = isDelete
+            ? `${API_BASE}/api/goals/${encodeURIComponent(goalId)}`
+            : `${API_BASE}/api/goals/${encodeURIComponent(goalId)}/${encodeURIComponent(action)}`;
+        showButterbarNotice(action === 'step' ? `🎯 Führe Ziel-Schritt für ${goalId} aus…` : `🎯 Aktualisiere Ziel ${goalId}…`);
+        const res = await fetch(url, { method: isDelete ? 'DELETE' : 'POST' });
+        const d = await res.json();
+        if (d && d.ok) {
+            showButterbarNotice(`✔ Ziel-Aktion '${action}' erfolgreich.`);
+            renderGoalsPanel();
+        } else {
+            showButterbarNotice(`⚠ ${(d && d.error) || 'Aktion fehlgeschlagen.'}`);
+        }
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler: ${e.message || e}`);
+    }
+}
+window.goalAction = goalAction;
+
+// ── Session-Inbox Panel (Inter-Agent-DMs, v0.2.5) ──────────────────────────
+async function renderSessionInboxPanel() {
+    const mount = document.getElementById('agents-inbox-mount');
+    if (!mount) return;
+    const sel = document.getElementById('agents-session-select');
+    const activeTabSid = (typeof chatTabs !== 'undefined' && typeof activeChatTabIndex !== 'undefined' && chatTabs[activeChatTabIndex])
+        ? chatTabs[activeChatTabIndex].sessionId
+        : '';
+    const targetSid = (sel && sel.value) || activeTabSid || 'default_session';
+    try {
+        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(targetSid)}/inbox`);
+        const d = await res.json();
+        const msgs = Array.isArray(d && d.messages) ? d.messages : [];
+        const listHtml = msgs.length === 0
+            ? `<div style="color:var(--text-secondary); font-size:0.78rem;">Keine Inbox-Nachrichten für Session <code>${escapeHtml(targetSid)}</code>.</div>`
+            : msgs.slice(0, 15).map(m => `
+                <div class="vault-card" style="padding:0.45rem 0.65rem; margin-bottom:0.35rem;">
+                    <div style="display:flex; justify-content:space-between; font-size:0.72rem; color:var(--text-secondary);">
+                        <span>Von: <code>${escapeHtml(m.from_session_id || 'UI/System')}</code></span>
+                        <span>${m.status === 'unread' ? '🟡 Ungelesen' : '✅ Zugestellt'}</span>
+                    </div>
+                    <div style="font-size:0.8rem; color:var(--text-primary); margin-top:0.2rem; white-space:pre-wrap;">${escapeHtml(m.content || '')}</div>
+                </div>`).join('');
+        mount.innerHTML = `
+            <div style="border-top:1px solid var(--border); padding-top:1rem;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.55rem;">
+                    <div>
+                        <h3 style="margin:0; font-size:1rem;">📨 Session-Inbox &amp; Inter-Agent-DM</h3>
+                        <p style="margin:0.15rem 0 0; font-size:0.76rem; color:var(--text-secondary);">Nachrichten an laufende Sessions werden live eingespeist; sonst persistent in die Inbox zugestellt.</p>
+                    </div>
+                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" onclick="refreshSessionInbox()">🔄 Aktualisieren</button>
+                </div>
+                <div class="card" style="padding:0.7rem; margin-bottom:0.65rem;">
+                    <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+                        <input type="text" id="inbox-target-sid" class="input-text" value="${escapeHtml(targetSid)}" placeholder="Ziel-Session-ID" style="width:190px; font-family:monospace;">
+                        <input type="text" id="inbox-msg-input" class="input-text" placeholder="Nachricht / Hinweis an Ziel-Session…" style="flex:1; min-width:200px;" onkeydown="if(event.key==='Enter') sendSessionInboxFromPanel()">
+                        <label style="font-size:0.74rem; color:var(--text-secondary); display:flex; align-items:center; gap:0.25rem; cursor:pointer;">
+                            <input type="checkbox" id="inbox-interrupt-chk"> ⚡ Interrupt
+                        </label>
+                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" onclick="sendSessionInboxFromPanel()">📨 Senden</button>
+                    </div>
+                </div>
+                <div id="agents-inbox-list">${listHtml}</div>
+            </div>`;
+    } catch (e) {
+        mount.innerHTML = `<div style="color:var(--danger); font-size:0.8rem;">Session-Inbox nicht ladbar: ${escapeHtml(String(e.message || e))}</div>`;
+    }
+}
+window.refreshSessionInbox = renderSessionInboxPanel;
+
+async function sendSessionInboxFromPanel() {
+    const sidEl = document.getElementById('inbox-target-sid');
+    const msgEl = document.getElementById('inbox-msg-input');
+    const intEl = document.getElementById('inbox-interrupt-chk');
+    const target = sidEl ? sidEl.value.trim() : '';
+    const content = msgEl ? msgEl.value.trim() : '';
+    const interrupt = !!(intEl && intEl.checked);
+    if (!target || !content) {
+        showButterbarNotice('⚠ Ziel-Session und Nachricht erforderlich.');
+        return;
+    }
+    try {
+        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(target)}/inbox`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content, interrupt })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+            if (msgEl) msgEl.value = '';
+            showButterbarNotice(d.delivered_live ? `⚡ Live an '${target}' zugestellt.` : `📨 In Inbox von '${target}' eingereiht.`);
+            renderSessionInboxPanel();
+        } else {
+            showButterbarNotice(`⚠ ${(d && d.error) || 'Zustellung fehlgeschlagen.'}`);
+        }
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler: ${e.message || e}`);
+    }
+}
+window.sendSessionInboxFromPanel = sendSessionInboxFromPanel;
 
 // ── Onboarding / Tips (4.5) ───────────────────────
 const ONBOARDING_STEPS = [
@@ -1130,6 +1362,10 @@ async function loadSystemDiagnostics() {
         const phBadge = phOpen > 0
             ? `<span class="diag-pill-warn">${phOpen} Cooldown(s) aktiv</span>`
             : `<span class="diag-pill-ok">${providers.length === 0 ? 'Alle bereit' : `${providers.length} gesund`}</span>`;
+        const secBackend = sec.backend === 'chacha20-poly1305-aead' ? 'AEAD' : 'DPAPI';
+        const secEncTotal = (sec.encrypted_config_keys || 0) + (sec.encrypted_vault_items || 0);
+        const secPlainTotal = (sec.plaintext_sensitive_keys || 0) + (sec.plaintext_vault_items || 0);
+        const needsEncryptBtn = !sec.enabled || secPlainTotal > 0;
         grid.innerHTML = `
             <div class="diag-tile">
                 <span class="diag-tile-label">SQLite Integrität</span>
@@ -1142,9 +1378,10 @@ async function loadSystemDiagnostics() {
                 <span style="font-size:0.7rem;color:var(--text-secondary);">Audit: ${db.audit_count || 0} · Patterns: ${db.approved_pattern_count || 0}</span>
             </div>
             <div class="diag-tile">
-                <span class="diag-tile-label">DPAPI Secrets</span>
-                <span class="${sec.enabled ? 'diag-pill-ok' : 'diag-pill-warn'}">${sec.enabled ? '🔐 Aktiv' : '🔓 Klartext'}</span>
-                <span style="font-size:0.7rem;color:var(--text-secondary);">Verschl.: ${(sec.encrypted_config_keys || 0) + (sec.encrypted_vault_items || 0)}</span>
+                <span class="diag-tile-label">At-Rest Secrets</span>
+                <span class="${sec.enabled && secPlainTotal === 0 ? 'diag-pill-ok' : 'diag-pill-warn'}">${sec.enabled ? `🔐 Aktiv (${secBackend})` : '🔓 Klartext'}</span>
+                <span style="font-size:0.7rem;color:var(--text-secondary);">Verschl.: ${secEncTotal} · Klartext: ${secPlainTotal}</span>
+                ${needsEncryptBtn ? `<button class="btn-outline" style="margin-top:0.25rem; font-size:0.7rem; padding:2px 8px;" onclick="encryptSecretsNow()">🔒 Jetzt verschlüsseln</button>` : ''}
             </div>
             <div class="diag-tile">
                 <span class="diag-tile-label">Provider Health</span>
@@ -1160,6 +1397,29 @@ async function loadSystemDiagnostics() {
         grid.innerHTML = `<div class="diag-tile"><span class="diag-tile-label">Diagnose-Fehler</span><span class="diag-pill-err">${escapeHtml(String(e.message || e))}</span></div>`;
     }
 }
+
+async function encryptSecretsNow() {
+    showButterbarNotice('🔐 Verschlüssele gespeicherte API-Keys & Vault-Einträge...');
+    try {
+        const res = await fetch(`${API_BASE}/api/security/secrets/migrate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ encrypt: true })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+            const backend = d.backend === 'chacha20-poly1305-aead' ? 'AEAD' : 'DPAPI';
+            showButterbarNotice(`✔ At-Rest-Verschlüsselung (${backend}) aktiv — ${d.migrated || 0} Eintrag/Einträge migriert.`);
+            if (window.__configCache) window.__configCache['security.encrypt_secrets'] = 'true';
+            await loadSystemDiagnostics();
+        } else {
+            showButterbarNotice(`⚠ Verschlüsselung fehlgeschlagen: ${(d && d.error) || 'Unbekannter Fehler'}`);
+        }
+    } catch (e) {
+        showButterbarNotice(`⚠ Verschlüsselung fehlgeschlagen: ${e.message || e}`);
+    }
+}
+window.encryptSecretsNow = encryptSecretsNow;
 
 async function runMaintenanceBackup(outputId) {
     const outEl = document.getElementById(outputId || 'about-diagnostics-output');

@@ -61,6 +61,20 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $linuxOutDir = Join-Path $projectRoot "bin\linux"
+$linuxManifest = Join-Path $linuxOutDir "SHA256SUMS.txt"
+if ($env:HERMES_SIGNING_KEY -and $env:HERMES_SIGNING_KEY.Trim().Length -gt 0 -and (Test-Path $linuxManifest)) {
+    $devToolsExe = Join-Path $projectRoot "bin\hermes-dev-tools.exe"
+    if (Test-Path $devToolsExe) {
+        & $devToolsExe sign-file --key $env:HERMES_SIGNING_KEY --file $linuxManifest
+    } else {
+        & cargo run --quiet --release -p hermes-dev-tools --target x86_64-pc-windows-gnu -- sign-file --key $env:HERMES_SIGNING_KEY --file $linuxManifest
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Fehler: Ed25519-Signierung von bin\linux\SHA256SUMS.txt fehlgeschlagen (Exit $LASTEXITCODE)." -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host "  [OK] Signatur: $linuxManifest.sig" -ForegroundColor Green
+}
 Write-Host "`n[OK] Linux-Installer & Pakete abholbereit unter: $linuxOutDir" -ForegroundColor Green
 if (Test-Path $linuxOutDir) {
     Get-ChildItem $linuxOutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize

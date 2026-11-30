@@ -49,7 +49,22 @@ impl GatewayServer {
                 json!({ "ok": false, "error": "Sitzung mit angegebenem Token nicht gefunden" }),
             );
         }
-        let list = state.remote_manager.list_sessions().await;
+        let list: Vec<serde_json::Value> = state
+            .remote_manager
+            .list_sessions()
+            .await
+            .into_iter()
+            .map(|s| {
+                let mut val = serde_json::to_value(&s).unwrap_or(json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "token".to_string(),
+                        json!(crate::env_api::redacted_preview(&s.token)),
+                    );
+                }
+                val
+            })
+            .collect();
         Json(json!({ "ok": true, "sessions": list }))
     }
 
@@ -132,6 +147,53 @@ impl GatewayServer {
             }));
         }
 
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        if let Some(reason) = guardrails.destructive_block_reason(&req.cmd) {
+            let _ = state.db.record_audit_event(
+                None,
+                "remote_exec",
+                "blocked",
+                Some("remote_exec"),
+                Some("dangerous"),
+                &format!("Remote-Befehl blockiert: {reason}"),
+            );
+            return Json(json!({ "ok": false, "error": reason, "code": -1 }));
+        }
+        if let Some(reason) = guardrails.command_blocked_path_reason(&req.cmd) {
+            let _ = state.db.record_audit_event(
+                None,
+                "remote_exec",
+                "blocked",
+                Some("remote_exec"),
+                Some("dangerous"),
+                &format!("Remote-Pfad blockiert: {reason}"),
+            );
+            return Json(json!({ "ok": false, "error": reason, "code": -1 }));
+        }
+        if let Some(ref d) = req.dir
+            && !d.trim().is_empty()
+            && guardrails.path_blocked(d)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Remote-Arbeitsverzeichnis ist gesperrt: {}", d),
+                "code": -1
+            }));
+        }
+        let _ = state.db.record_audit_event(
+            None,
+            "remote_exec",
+            "queued",
+            Some("remote_exec"),
+            Some("mutating"),
+            &format!(
+                "Remote-Befehl eingereiht ({}): {}",
+                crate::env_api::redacted_preview(&req.token),
+                req.cmd.chars().take(160).collect::<String>()
+            ),
+        );
+
         match state
             .remote_manager
             .queue_command(&req.token, &req.cmd, req.dir)
@@ -143,14 +205,14 @@ impl GatewayServer {
                         let _ = state.event_bus.send(
                             json!({
                                 "event": "remote_exec_finished",
-                                "token": req.token,
+                                "token": crate::env_api::redacted_preview(&req.token),
                                 "exit_code": res.exit_code,
                             })
                             .to_string(),
                         );
                         Json(json!({
                             "ok": res.exit_code == 0,
-                            "output": res.output,
+                            "output": guardrails.redact_output(&res.output),
                             "code": res.exit_code
                         }))
                     }

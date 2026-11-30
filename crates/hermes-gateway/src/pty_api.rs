@@ -25,7 +25,7 @@
 //! Console-Host, `resize` ist ein No-op (xterm.js toleriert fehlende Resize-Antworten).
 
 use std::collections::HashMap;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -117,6 +117,17 @@ pub fn profile_command(profile: &str) -> Option<&'static str> {
     }
 }
 
+static ENRICHED_CONSOLE_PATH: std::sync::LazyLock<Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// Liefert den zuletzt ermittelten angereicherten `PATH` für Kindprozesse (ohne `std::env::set_var` UB).
+pub fn enriched_console_path() -> Option<String> {
+    ENRICHED_CONSOLE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 fn prepend_dirs_to_process_path(
     extra_dirs: Vec<std::path::PathBuf>,
     sep: char,
@@ -133,7 +144,9 @@ fn prepend_dirs_to_process_path(
             trimmed.to_string()
         }
     };
-    let current_path = std::env::var("PATH").unwrap_or_default();
+    let current_path = enriched_console_path()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
     let existing: Vec<String> = current_path
         .split(sep)
         .map(norm_entry)
@@ -156,10 +169,9 @@ fn prepend_dirs_to_process_path(
         } else {
             format!("{joined}{sep}{current_path}")
         };
-        // SAFETY: Best-effort PATH-Ergänzung für neue Kindprozesse.
-        unsafe {
-            std::env::set_var("PATH", new_path);
-        }
+        *ENRICHED_CONSOLE_PATH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(new_path);
     }
 }
 
@@ -370,7 +382,8 @@ struct WindowsHandles {
 #[cfg(unix)]
 #[derive(Clone)]
 struct UnixHandles {
-    master_fd: std::os::fd::RawFd,
+    /// Referenzgezählter PTY-Master-FD — verhindert FD-Close-/Reuse-Race zwischen Reader, Writer und Drop.
+    master: Arc<std::os::fd::OwnedFd>,
     child_pid: libc::pid_t,
 }
 
@@ -397,11 +410,14 @@ pub struct PtySession {
     /// ClosePseudoConsole nur einmal (kill() kann mehrfach aufgerufen werden).
     #[cfg(windows)]
     pc_closed: AtomicBool,
+    /// SIGKILL-Eskalations-Timer pro Unix-Session nur einmal starten.
+    #[cfg(unix)]
+    kill_escalated: AtomicBool,
 }
 
 impl PtySession {
     pub fn describe(&self) -> Value {
-        let code = self.exit_code.load(Ordering::Relaxed);
+        let code = self.exit_code.load(Ordering::Acquire);
         json!({
             "id": self.id,
             "profile": self.profile,
@@ -414,7 +430,7 @@ impl PtySession {
 
     /// Exit-Code (None = läuft noch).
     pub fn exit_code(&self) -> Option<i32> {
-        let v = self.exit_code.load(Ordering::Relaxed);
+        let v = self.exit_code.load(Ordering::Acquire);
         if v >= 0 { Some(v) } else { None }
     }
 
@@ -465,17 +481,19 @@ impl PtySession {
         }
         #[cfg(all(unix, not(windows)))]
         {
+            use std::os::fd::AsRawFd;
             let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
             if data.is_empty() {
                 return Ok(());
             }
+            let fd = h.master.as_raw_fd();
             let mut offset = 0usize;
             while offset < data.len() {
-                // SAFETY: gültiger PTY-Master-FD und gültiger Slice.
+                // SAFETY: `h.master` (Arc<OwnedFd>) hält den FD über den gesamten write-Aufruf offen.
                 let n = unsafe {
                     libc::write(
-                        h.master_fd,
+                        fd,
                         data[offset..].as_ptr() as *const libc::c_void,
                         data.len() - offset,
                     )
@@ -520,6 +538,7 @@ impl PtySession {
         }
         #[cfg(all(unix, not(windows)))]
         {
+            use std::os::fd::AsRawFd;
             let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(h) = h else { return Err("Session bereits geschlossen".into()) };
             let cols = cols.clamp(1, 500);
@@ -530,8 +549,8 @@ impl PtySession {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
-            // SAFETY: gültiger PTY-Master-FD und initialisierte winsize-Struktur.
-            let rc = unsafe { libc::ioctl(h.master_fd, libc::TIOCSWINSZ as _, &ws) };
+            // SAFETY: `h.master` hält den PTY-Master-FD sicher offen; winsize ist initialisiert.
+            let rc = unsafe { libc::ioctl(h.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
             if rc != 0 {
                 return Err(format!("PTY-Resize fehlgeschlagen: {}", std::io::Error::last_os_error()));
             }
@@ -575,11 +594,36 @@ impl PtySession {
         {
             let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(h) = h {
-                // SAFETY: Session-eigene PID/Prozessgruppe beenden.
+                let child_pid = h.child_pid;
+                // SAFETY: Session-eigene PID/Prozessgruppe zunächst sauber beenden (SIGHUP + SIGTERM).
                 unsafe {
-                    libc::kill(-h.child_pid, libc::SIGHUP);
-                    libc::kill(-h.child_pid, libc::SIGTERM);
-                    libc::kill(h.child_pid, libc::SIGTERM);
+                    libc::kill(-child_pid, libc::SIGHUP);
+                    libc::kill(-child_pid, libc::SIGTERM);
+                    libc::kill(child_pid, libc::SIGTERM);
+                }
+                // Eskalation auf SIGKILL nach ~350 ms, falls der Kindprozess SIGHUP/SIGTERM ignoriert/trapped.
+                if self.exit_code.load(Ordering::Acquire) < 0
+                    && self
+                        .kill_escalated
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    let exit_code = Arc::clone(&self.exit_code);
+                    std::thread::spawn(move || {
+                        for _ in 0..14 {
+                            if exit_code.load(Ordering::Acquire) >= 0 {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        if exit_code.load(Ordering::Acquire) < 0 {
+                            // SAFETY: Prozessgruppe und Kindprozess dieser Session erzwingend beenden.
+                            unsafe {
+                                libc::kill(-child_pid, libc::SIGKILL);
+                                libc::kill(child_pid, libc::SIGKILL);
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -800,14 +844,7 @@ impl PtySession {
         }
         #[cfg(all(unix, not(windows)))]
         {
-            use std::ffi::CString;
-            use std::os::fd::FromRawFd;
-            use std::os::unix::process::CommandExt;
-            use std::process::{Command, Stdio};
-
             let _ = command;
-            static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
-
             let (bin, arg) = match profile.to_ascii_lowercase().as_str() {
                 "zsh" => ("zsh", "-i"),
                 "sh" => ("/bin/sh", "-i"),
@@ -821,179 +858,209 @@ impl PtySession {
                     }
                 }
             };
-
-            // SAFETY: POSIX PTY-Master öffnen, FD_CLOEXEC setzen, berechtigen, entsperren und Slave-Pfad kopieren.
-            let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-            if master_fd < 0 {
-                return Err(format!("posix_openpt fehlgeschlagen: {}", std::io::Error::last_os_error()));
-            }
-            // SAFETY: FD_CLOEXEC verhindert Vererbung an gleichzeitig gestartete Tasks.
-            unsafe {
-                libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-
-            let slave_cstr = {
-                let _pts_guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: gültiger master_fd; ptsname-Puffer ist durch PTSNAME_LOCK geschützt.
-                unsafe {
-                    if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        libc::close(master_fd);
-                        return Err(format!("grantpt/unlockpt fehlgeschlagen: {err}"));
-                    }
-                    let ptr = libc::ptsname(master_fd);
-                    if ptr.is_null() {
-                        let err = std::io::Error::last_os_error();
-                        libc::close(master_fd);
-                        return Err(format!("ptsname fehlgeschlagen: {err}"));
-                    }
-                    std::ffi::CStr::from_ptr(ptr).to_owned()
-                }
-            };
-
-            // SAFETY: Slave-TTY mit O_CLOEXEC öffnen und Startgröße setzen.
-            let slave_fd = unsafe { libc::open(slave_cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
-            if slave_fd < 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe { libc::close(master_fd) };
-                return Err(format!("PTY-Slave öffnen fehlgeschlagen: {err}"));
-            }
-
-            let ws = libc::winsize {
-                ws_row: 30,
-                ws_col: 100,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            // SAFETY: gültiger master_fd.
-            unsafe {
-                libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
-            }
-
-            // SAFETY: slave_fd für stdin/stdout/stderr duplizieren.
-            let (fd_in, fd_out, fd_err) = unsafe {
-                let f0 = libc::dup(slave_fd);
-                let f1 = libc::dup(slave_fd);
-                let f2 = libc::dup(slave_fd);
-                if f0 < 0 || f1 < 0 || f2 < 0 {
-                    if f0 >= 0 { libc::close(f0); }
-                    if f1 >= 0 { libc::close(f1); }
-                    if f2 >= 0 { libc::close(f2); }
-                    libc::close(slave_fd);
-                    libc::close(master_fd);
-                    return Err("dup für PTY-Slave fehlgeschlagen".into());
-                }
-                (f0, f1, f2)
-            };
-
-            let mut cmd = Command::new(bin);
-            cmd.arg(arg)
-                .env("TERM", "xterm-256color")
-                .env("COLORTERM", "truecolor");
-            hermes_tools::sanitize_std_child_env(&mut cmd);
-            cmd.stdin(unsafe { Stdio::from_raw_fd(fd_in) })
-                .stdout(unsafe { Stdio::from_raw_fd(fd_out) })
-                .stderr(unsafe { Stdio::from_raw_fd(fd_err) });
-
-            // SAFETY: setsid + TIOCSCTTY im frisch geforkten Kindprozess vor exec.
-            unsafe {
-                cmd.pre_exec(move || {
-                    libc::close(master_fd);
-                    libc::close(slave_fd);
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-                    Ok(())
-                });
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    unsafe {
-                        libc::close(slave_fd);
-                        libc::close(master_fd);
-                    }
-                    return Err(format!("Shell '{bin}' konnte nicht gestartet werden: {e}"));
-                }
-            };
-
-            // Parent schließt Slave-FD, damit EOF beim Shell-Exit sauber am Master ankommt.
-            unsafe {
-                libc::close(slave_fd);
-            }
-            let _ = CString::default(); // keep import used cleanly if needed
-
-            let pid = child.id();
-            let (out_tx, _rx) = tokio::sync::broadcast::channel(4096);
-            let (exit_tx, _rx) = tokio::sync::broadcast::channel(4);
-            let exit_code = Arc::new(AtomicI32::new(-1));
-
-            let session = Arc::new(Self {
-                id: uuid::Uuid::new_v4().to_string(),
-                profile: profile.to_ascii_lowercase(),
-                pid,
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0),
-                exit_code: Arc::clone(&exit_code),
-                out_tx,
-                exit_tx,
-                replay: Mutex::new(Vec::with_capacity(16 * 1024)),
-                handles: Mutex::new(Some(UnixHandles {
-                    master_fd,
-                    child_pid: pid as libc::pid_t,
-                })),
-            });
-
-            let reader_session = Arc::clone(&session);
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 16 * 1024];
-                loop {
-                    let Some(h) = reader_session.handles.lock().unwrap_or_else(|e| e.into_inner()).clone() else { break };
-                    // SAFETY: gültiger master_fd und Stack-Puffer.
-                    let n = unsafe {
-                        libc::read(
-                            h.master_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
-                    };
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break;
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = buf[..n as usize].to_vec();
-                    reader_session.push_replay(&chunk);
-                    let _ = reader_session.out_tx.send(chunk);
-                }
-            });
-
-            let watcher_session = Arc::clone(&session);
-            std::thread::spawn(move || {
-                let code = match child.wait() {
-                    Ok(status) => status.code().unwrap_or(0),
-                    Err(_) => 1,
-                };
-                watcher_session.exit_code.store(code, Ordering::Relaxed);
-                let _ = watcher_session.exit_tx.send(code);
-            });
-
-            Ok(session)
+            Self::spawn_unix_command(profile, bin, &[arg])
         }
         #[cfg(not(any(windows, unix)))]
         {
             let _ = command;
             Err("PTY wird auf dieser Plattform nicht unterstützt".into())
         }
+    }
+
+    #[cfg(all(unix, not(windows)))]
+    fn spawn_unix_command(profile: &str, bin: &str, args: &[&str]) -> Result<Arc<Self>, String> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::{Command, Stdio};
+
+        static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+        // SAFETY: POSIX PTY-Master öffnen, FD_CLOEXEC setzen und sofort in RAII OwnedFd kapseln.
+        let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master_raw < 0 {
+            return Err(format!(
+                "posix_openpt fehlgeschlagen: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        unsafe {
+            libc::fcntl(master_raw, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        // SAFETY: master_raw ist exklusiv in unserem Besitz; jeder Early-Return schließt ihn sauber.
+        let master_owned = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let master_fd_num = master_owned.as_raw_fd();
+
+        let slave_cstr = {
+            let _pts_guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: gültiger master_fd; ptsname-Puffer ist durch PTSNAME_LOCK geschützt.
+            unsafe {
+                if libc::grantpt(master_fd_num) != 0 || libc::unlockpt(master_fd_num) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!("grantpt/unlockpt fehlgeschlagen: {err}"));
+                }
+                let ptr = libc::ptsname(master_fd_num);
+                if ptr.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!("ptsname fehlgeschlagen: {err}"));
+                }
+                std::ffi::CStr::from_ptr(ptr).to_owned()
+            }
+        };
+
+        // SAFETY: Slave-TTY mit O_CLOEXEC öffnen und in OwnedFd kapseln.
+        let slave_raw = unsafe {
+            libc::open(
+                slave_cstr.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if slave_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("PTY-Slave öffnen fehlgeschlagen: {err}"));
+        }
+        let slave_owned = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        let slave_fd_num = slave_owned.as_raw_fd();
+
+        let ws = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(master_fd_num, libc::TIOCSWINSZ as _, &ws);
+        }
+
+        // SAFETY: slave_fd für stdin/stdout/stderr duplizieren (OwnedFd schließt bei Fehler automatisch).
+        let (fd_in, fd_out, fd_err) = unsafe {
+            let f0 = libc::dup(slave_fd_num);
+            let f1 = libc::dup(slave_fd_num);
+            let f2 = libc::dup(slave_fd_num);
+            if f0 < 0 || f1 < 0 || f2 < 0 {
+                if f0 >= 0 {
+                    libc::close(f0);
+                }
+                if f1 >= 0 {
+                    libc::close(f1);
+                }
+                if f2 >= 0 {
+                    libc::close(f2);
+                }
+                return Err("dup für PTY-Slave fehlgeschlagen".into());
+            }
+            (f0, f1, f2)
+        };
+
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor");
+        if let Some(p) = enriched_console_path() {
+            cmd.env("PATH", p);
+        }
+        hermes_tools::sanitize_std_child_env(&mut cmd);
+        cmd.stdin(unsafe { Stdio::from_raw_fd(fd_in) })
+            .stdout(unsafe { Stdio::from_raw_fd(fd_out) })
+            .stderr(unsafe { Stdio::from_raw_fd(fd_err) });
+
+        // SAFETY: setsid + TIOCSCTTY im frisch geforkten Kindprozess vor exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::close(master_fd_num);
+                libc::close(slave_fd_num);
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(format!("Shell '{bin}' konnte nicht gestartet werden: {e}"));
+            }
+        };
+
+        // Parent schließt Slave-FD sofort via Drop, damit EOF beim Shell-Exit sauber am Master ankommt.
+        drop(slave_owned);
+
+        let pid = child.id();
+        let (out_tx, _rx) = tokio::sync::broadcast::channel(4096);
+        let (exit_tx, _rx) = tokio::sync::broadcast::channel(4);
+        let exit_code = Arc::new(AtomicI32::new(-1));
+        let master = Arc::new(master_owned);
+
+        let session = Arc::new(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            profile: profile.to_ascii_lowercase(),
+            pid,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+            exit_code: Arc::clone(&exit_code),
+            out_tx,
+            exit_tx,
+            replay: Mutex::new(Vec::with_capacity(16 * 1024)),
+            handles: Mutex::new(Some(UnixHandles {
+                master: Arc::clone(&master),
+                child_pid: pid as libc::pid_t,
+            })),
+            kill_escalated: AtomicBool::new(false),
+        });
+
+        let reader_session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                let Some(h) = reader_session
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                else {
+                    break;
+                };
+                // SAFETY: `h.master` (Arc<OwnedFd>) garantiert gültigen FD über gesamten read-Aufruf.
+                let n = unsafe {
+                    libc::read(
+                        h.master.as_raw_fd(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                let chunk = buf[..n as usize].to_vec();
+                reader_session.push_replay(&chunk);
+                let _ = reader_session.out_tx.send(chunk);
+            }
+        });
+
+        let watcher_session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => status
+                    .code()
+                    .or_else(|| status.signal().map(|sig| 128 + sig))
+                    .unwrap_or(1),
+                Err(_) => 1,
+            };
+            watcher_session.exit_code.store(code, Ordering::Release);
+            let _ = watcher_session.exit_tx.send(code);
+        });
+
+        Ok(session)
     }
 }
 
@@ -1014,12 +1081,11 @@ impl Drop for PtySession {
         }
         #[cfg(all(unix, not(windows)))]
         {
-            if let Some(h) = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                // SAFETY: master_fd gehört exklusiv zu dieser Session.
-                unsafe {
-                    libc::close(h.master_fd);
-                }
+            if self.exit_code.load(Ordering::Acquire) < 0 {
+                self.kill();
             }
+            // OwnedFd schließt master_fd exakt einmal, sobald Reader/Writer ihre Arc-Klone droppen.
+            let _ = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 }
@@ -1210,6 +1276,8 @@ mod tests {
             handles: Mutex::new(None),
             #[cfg(windows)]
             pc_closed: AtomicBool::new(false),
+            #[cfg(unix)]
+            kill_escalated: AtomicBool::new(false),
         })
     }
 
@@ -1291,7 +1359,72 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            let _ = s;
+            assert!(s.write_input(b"x").is_err());
+            assert!(s.resize(80, 24).is_err());
         }
+    }
+
+    #[cfg(all(unix, not(windows)))]
+    #[tokio::test]
+    async fn unix_pty_kill_escalates_to_sigkill_and_reports_exit_code_137() {
+        // Real POSIX PTY trapping SIGHUP and SIGTERM so only SIGKILL can terminate it.
+        let s = PtySession::spawn_unix_command(
+            "sh",
+            "/bin/sh",
+            &["-c", "trap '' TERM HUP; echo pty_trap_ready; sleep 30"],
+        )
+        .expect("unix pty spawn");
+        let mut out_rx = s.subscribe_output();
+        let mut exit_rx = s.subscribe_exit();
+
+        // Wait until shell confirms traps are armed
+        let mut seen = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !seen.contains("pty_trap_ready") && std::time::Instant::now() < deadline {
+            if let Ok(Ok(chunk)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), out_rx.recv()).await
+            {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            if s.replay_chunks(4096)
+                .into_iter()
+                .any(|c| String::from_utf8_lossy(&c).contains("pty_trap_ready"))
+            {
+                break;
+            }
+        }
+
+        s.kill();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("SIGKILL escalation must terminate trapped shell within 5s")
+            .expect("exit channel value");
+        assert_eq!(
+            code,
+            128 + libc::SIGKILL,
+            "Signal kill must report 128 + SIGKILL (137), never 0"
+        );
+        assert_eq!(s.exit_code(), Some(128 + libc::SIGKILL));
+    }
+
+    #[cfg(all(unix, not(windows)))]
+    #[tokio::test]
+    async fn unix_pty_concurrent_io_resize_and_drop_is_fd_race_free() {
+        let s = PtySession::spawn("sh").expect("sh session");
+        let s1 = Arc::clone(&s);
+        let s2 = Arc::clone(&s);
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let _ = s1.write_input(b"echo ok\n");
+                let _ = s1.resize(90, 30);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            s2.kill();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        drop(s);
     }
 }

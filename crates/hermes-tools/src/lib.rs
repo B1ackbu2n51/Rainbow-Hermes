@@ -47,7 +47,8 @@ pub mod web;
 pub mod x_search;
 pub use clarify::{ClarifyQuestion, format_result, normalize_questions};
 pub use code_kernel::{
-    execute_code, execute_code_for_session, find_python, reset_kernel, reset_kernel_for_session,
+    execute_code, execute_code_for_session, execute_code_with_limits, execute_code_with_timeout,
+    find_python, reset_kernel, reset_kernel_for_session,
 };
 // WP-1.2: agent-core tools (todo_list, desktop_project, manage_connections, context engines).
 pub use connectors::{ConnectorRegistry, HostedTarget, run_manage_connections};
@@ -449,10 +450,16 @@ impl ToolExecutor {
         limits: &sandbox::SandboxLimits,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
+        let effective_limits = limits.clone().with_working_dir(working_dir);
         let ps_script;
-        let mut process = if let Some((prog, args)) =
-            sandbox::wrap_command_for_backend(backend, cmd, working_dir)
-        {
+        let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
+            let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+            else {
+                anyhow::bail!(
+                    "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",
+                    backend
+                );
+            };
             let mut c = Command::new(prog);
             c.args(args);
             c
@@ -476,8 +483,19 @@ impl ToolExecutor {
 
         process.stdout(Stdio::piped()).stderr(Stdio::piped());
         process.kill_on_drop(true);
-        sandbox::configure_unix_process_group(&mut process, limits);
-        let mut job_guard = sandbox::ChildJobGuard::new(limits);
+        // Landlock gilt für direkte OS-Kindprozesse (Container-CLI wie docker/bwrap braucht Docker-Socket/Mount-Rechte).
+        let child_limits = if matches!(backend, sandbox::SandboxBackend::Os) {
+            effective_limits
+        } else {
+            sandbox::SandboxLimits {
+                max_memory_mb: effective_limits.max_memory_mb,
+                max_processes: effective_limits.max_processes,
+                sandbox_mode: None,
+                project_dir: None,
+            }
+        };
+        sandbox::configure_unix_process_group(&mut process, &child_limits);
+        let mut job_guard = sandbox::ChildJobGuard::new(&child_limits);
 
         let mut child = process
             .spawn()
@@ -664,11 +682,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_command_python_utf8_umlauts_and_emojis() {
-        if crate::find_python().is_none() {
+        let Some(py) = crate::find_python() else {
             return;
-        }
-        let cmd = r#"python -c "print('Wetter Solingen: 9,7 °C · 20,0 l/m² · Böen 48 km/h · 🌡️ ⚠️')""#;
-        let out = ToolExecutor::execute_command(cmd, None).await.unwrap();
+        };
+        let cmd = format!(
+            r#"{} -c "print('Wetter Solingen: 9,7 °C · 20,0 l/m² · Böen 48 km/h · 🌡️ ⚠️')""#,
+            py
+        );
+        let out = ToolExecutor::execute_command(&cmd, None).await.unwrap();
         assert_eq!(out.exit_code, 0, "python UTF-8 via terminal_exec failed: {}", out.output);
         assert!(
             !out.output.starts_with('\u{FEFF}'),

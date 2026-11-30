@@ -299,18 +299,62 @@ impl GatewayServer {
     }
 
 
+    pub(crate) fn is_http_blocked_config_key(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "update.staged_installer_json"
+                | "update.require_signature"
+                | "update.signing_pubkey"
+                | "update.github_api_base"
+                | "permissions.disable_default_blocked_paths"
+        )
+    }
+
+    pub(crate) fn mask_config_value_if_sensitive(key: &str, value: &str) -> String {
+        if hermes_state::secrets::is_sensitive_config_key(key) && !value.trim().is_empty() {
+            crate::env_api::redacted_preview(value)
+        } else {
+            value.to_string()
+        }
+    }
+
     pub(super) async fn config_get_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
         let all = state.db.get_all_configs().unwrap_or_default();
-        Json(json!(all))
+        let masked: std::collections::HashMap<String, String> = all
+            .into_iter()
+            .map(|(k, v)| {
+                let mv = Self::mask_config_value_if_sensitive(&k, &v);
+                (k, mv)
+            })
+            .collect();
+        Json(json!(masked))
     }
 
     pub(super) async fn config_set_handler(
         State(state): State<AppState>,
         Json(req): Json<ConfigSetRequest>,
     ) -> Json<serde_json::Value> {
+        if Self::is_http_blocked_config_key(&req.key) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", req.key)
+            }));
+        }
+        if hermes_state::secrets::is_sensitive_config_key(&req.key)
+            && (crate::env_api::is_redacted_preview(&req.value) || Self::is_masked_secret(&req.value))
+        {
+            return Json(json!({ "ok": true, "skipped_redacted": true }));
+        }
         // WP-0.1: kanonische Zwillinge für UI-Alias-Keys persistieren (approvals.* → security.*, toolsets → toolset.*)
         let pairs = hermes_state::StateDb::config_write_pairs(&req.key, &req.value);
         for (k, v) in &pairs {
+            if Self::is_http_blocked_config_key(k) {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", k)
+                }));
+            }
             if let Err(e) = state.db.set_config(k, v) {
                 return Json(json!({ "ok": false, "error": e.to_string() }));
             }

@@ -49,11 +49,10 @@ impl SlackAdapter {
         }
     }
 
-    /// Berechnet die erwartete X-Slack-Signature ("v0=<hex>").
+    /// Berechnet die erwartete X-Slack-Signature ("v0=<hex>") gemäß Slack Signing-Spec (`v0:{ts}:{body}`).
     pub fn compute_signature(signing_secret: &str, timestamp: &str, body: &[u8]) -> String {
         let mut mac = HmacSha256::new_from_slice(signing_secret.as_bytes()).expect("HMAC-Key");
-        mac.update(format!("v0.{}", timestamp).as_bytes());
-        mac.update(b".");
+        mac.update(format!("v0:{}:", timestamp).as_bytes());
         mac.update(body);
         let hex: String = mac
             .finalize()
@@ -64,14 +63,14 @@ impl SlackAdapter {
         format!("v0={}", hex)
     }
 
-    /// Verifiziert Signature + Timestamp-Fenster (±30 s gegen Replay-Angriffe).
+    /// Verifiziert Signature + Timestamp-Fenster (±300 s gemäß Slack-Spezifikation gegen Replay-Angriffe).
     pub fn verify_signature(&self, timestamp: &str, signature: &str, body: &[u8]) -> bool {
         let ts: i64 = match timestamp.parse() {
             Ok(t) => t,
             Err(_) => return false,
         };
         let now = chrono::Utc::now().timestamp();
-        if (now - ts).abs() > 30 {
+        if (now - ts).abs() > 300 {
             return false;
         }
         let expected = Self::compute_signature(&self.signing_secret, timestamp, body);
@@ -217,7 +216,7 @@ mod tests {
 
     #[test]
     fn test_signature_rejects_stale_timestamp() {
-        let ts = (chrono::Utc::now().timestamp() - 120).to_string(); // 2 min alt → außerhalb des 30-s-Fensters
+        let ts = (chrono::Utc::now().timestamp() - 400).to_string(); // > 300-s-Fenster
         let sig = SlackAdapter::compute_signature("test-signing-secret", &ts, b"body");
         assert!(!adapter().verify_signature(&ts, &sig, b"body"));
     }

@@ -51,7 +51,8 @@ pub fn video_error_response(
 pub fn tool_error(message: &str) -> String {
     let mut msg = message.to_string();
     if msg.len() > 2000 {
-        msg.truncate(2000);
+        let cut = msg.floor_char_boundary(2000);
+        msg.truncate(cut);
     }
     json!({"error": msg}).to_string()
 }

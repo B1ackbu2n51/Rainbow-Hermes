@@ -19,8 +19,18 @@ pub struct SearchResult {
 // ─────────────────────────────── web_search ───────────────────────────────
 
 static WEB_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Zu viele HTTP-Redirects (max. 5)");
+        }
+        if let Err(reason) = crate::guardrails::GuardrailConfig::check_redirect_url(attempt.url()) {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .redirect(policy)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -362,7 +372,16 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Percent-Decoding ohne externe Dependency.
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-Decoding ohne externe Dependency (panic-frei bei ungültigen UTF-8-Bytegrenzen nach `%`).
 fn urldecode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -370,8 +389,8 @@ fn urldecode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
                     i += 3;
                 } else {
                     out.push(b'%');

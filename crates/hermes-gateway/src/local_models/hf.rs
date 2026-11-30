@@ -261,14 +261,18 @@ fn quant_label(filename: &str) -> String {
     let b = lower.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        if !lower.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         if lower[i..].starts_with("bf16") {
-            return filename[i..i + 4].to_uppercase();
+            return lower[i..i + 4].to_ascii_uppercase();
         }
         if lower[i..].starts_with("f16") || lower[i..].starts_with("f32") {
-            return filename[i..i + 3].to_uppercase();
+            return lower[i..i + 3].to_ascii_uppercase();
         }
         // (IQ|Q)\d followed by the quant token's [_A-Z0-9] run.
-        let digit_at = if i + 2 < b.len() && &lower[i..i + 2] == "iq" {
+        let digit_at = if i + 2 < b.len() && b[i] == b'i' && b[i + 1] == b'q' {
             Some(i + 2)
         } else if b[i] == b'q' {
             Some(i + 1)
@@ -280,7 +284,7 @@ fn quant_label(filename: &str) -> String {
             while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
                 end += 1;
             }
-            return filename[i..end].to_uppercase();
+            return lower[i..end].to_ascii_uppercase();
         }
         i += 1;
     }
@@ -352,24 +356,25 @@ pub fn group_repo_files(files: &[serde_json::Value]) -> Vec<HfFileGroup> {
 /// Ported without a regex dependency: the suffix is fixed-length, so it is checked by hand.
 fn split_suffix(path: &str) -> Option<(String, u32, u32)> {
     const SUFFIX_LEN: usize = 20; // "-NNNNN-of-MMMMM.gguf"
-    if path.len() < SUFFIX_LEN {
+    let raw = path.as_bytes();
+    if raw.len() < SUFFIX_LEN {
         return None;
     }
-    let tail = &path[path.len() - SUFFIX_LEN..];
-    let b = tail.as_bytes();
+    let start = raw.len() - SUFFIX_LEN;
+    let b = &raw[start..];
     let is_suffix = b[0] == b'-'
         && b[1..6].iter().all(|c| c.is_ascii_digit())
         && b[6] == b'-'
-        && (&tail[7..9] == "of" || &tail[7..9] == "OF")
+        && b[7..9].eq_ignore_ascii_case(b"of")
         && b[9] == b'-'
         && b[10..15].iter().all(|c| c.is_ascii_digit())
-        && tail[15..].eq_ignore_ascii_case(".gguf");
-    if !is_suffix {
+        && b[15..].eq_ignore_ascii_case(b".gguf");
+    if !is_suffix || !path.is_char_boundary(start) {
         return None;
     }
     let index: u32 = std::str::from_utf8(&b[1..6]).ok()?.parse().ok()?;
     let total: u32 = std::str::from_utf8(&b[10..15]).ok()?.parse().ok()?;
-    Some((path[..path.len() - SUFFIX_LEN].to_string(), index, total))
+    Some((path[..start].to_string(), index, total))
 }
 
 // ── download engine: ranged parallel streams with pause/resume ───────────────────────

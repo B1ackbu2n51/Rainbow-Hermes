@@ -239,7 +239,7 @@
                         <div style="display:flex; justify-content:space-between; align-items:center;">
                             <div>
                                 <h1 class="page-title">🔑 Gespeicherte Zugangsdaten</h1>
-                                <p class="page-desc">Env-Vars &amp; Secrets aus dem lokalen .env-Tresor (Windows DPAPI SafeStorage). Werte werden maskiert gelistet und erst beim Kopieren aufgelöst.</p>
+                                <p class="page-desc">Env-Vars &amp; Secrets aus dem lokalen .env-Tresor (At-Rest-Verschlüsselung: Windows DPAPI / Linux AEAD + OS-Keyring). Werte werden maskiert gelistet und erst beim Kopieren aufgelöst.</p>
                             </div>
                             <button class="btn-send" onclick="vaultToggleAddForm()">➕ Neuer Eintrag</button>
                         </div>
@@ -1896,6 +1896,13 @@
                     `;
                 }
 
+                let allowLiveSteer = true;
+                try {
+                    const cfgAll = window.__configCache || await (await fetch(`${API_BASE}/api/config`)).json();
+                    const rawSteer = cfgAll[`messaging.${tab}.allow_live_steer`];
+                    allowLiveSteer = rawSteer !== 'false' && rawSteer !== false;
+                } catch {}
+
                 body.innerHTML = `
                     <div class="page-header">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
@@ -1918,6 +1925,14 @@
                             </div>
                             <label class="switch"><input type="checkbox" ${isRunning ? 'checked' : ''} onchange="toggleMessagingDaemon('${tab}', this.checked)"><span class="slider"></span></label>
                         </div>
+                        ${tab !== 'webhooks' ? `
+                        <div class="card-row" style="margin-top:0.6rem; padding-top:0.6rem; border-top:1px solid var(--border);">
+                            <div class="card-info">
+                                <div class="card-label">Live-Steering (<code>/steer</code>, <code>/steer!</code>, <code>!</code>)</div>
+                                <div class="card-hint">Erlaubt autorisierten Nutzern, laufende Agent-Turns über ${escapeHtml(p.name)} live umzulenken oder zu unterbrechen.</div>
+                            </div>
+                            <label class="switch"><input type="checkbox" ${allowLiveSteer ? 'checked' : ''} onchange="saveConfigField('messaging.${tab}.allow_live_steer', this.checked ? 'true' : 'false')"><span class="slider"></span></label>
+                        </div>` : ''}
                     </div>
 
                     <div class="card">
@@ -1939,20 +1954,20 @@
 
                     ${extraSection}
 
-                    <!-- WP-8.2b: Pairing-Freigaben (DM-Zugang) gegen /api/pairing/* -->
+                    <!-- WP-8.2b: Pairing-Freigaben (DM-Zugang) gegen /api/pairing/* + SQLite -->
                     <div class="card" style="margin-top:0.75rem;">
                         <div style="font-weight:700; font-size:0.85rem; color:var(--text-primary); margin-bottom:0.35rem;">🤝 Pairing-Freigaben (DM-Zugang)</div>
                         <p style="font-size:0.78rem; color:var(--text-secondary); line-height:1.4; margin-bottom:0.6rem;">
-                            Neue Nutzer erhalten einen 8-stelligen Code per DM und müssen hier freigegeben werden (Code-Validität: 1 h, max. 3 Pending pro Plattform).
+                            Neue Nutzer erhalten einen 6–8-stelligen Code per DM und müssen hier freigegeben werden (Gültigkeit: 15 Min. für Bot-DMs / 1 h für CLI-Codes).
                         </p>
                         <div id="pairing-pending-list" style="margin-bottom:0.6rem;">Lade Pending-Codes...</div>
                         <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
                             <select class="input-select" id="pairing-platform-select" style="width:auto;">
-                                <option value="telegram">Telegram</option>
-                                <option value="discord">Discord</option>
-                                <option value="slack">Slack</option>
+                                <option value="telegram" ${tab === 'telegram' ? 'selected' : ''}>Telegram</option>
+                                <option value="discord" ${tab === 'discord' ? 'selected' : ''}>Discord</option>
+                                <option value="slack" ${tab === 'slack' ? 'selected' : ''}>Slack</option>
                             </select>
-                            <input type="text" class="input-text" id="pairing-code-input" placeholder="Code (z. B. AB23CD45)" maxlength="8" style="width:170px; font-family:monospace;" onkeydown="if(event.key==='Enter') approvePairing()">
+                            <input type="text" class="input-text" id="pairing-code-input" placeholder="Code (6–8 Zeichen)" maxlength="8" style="width:170px; font-family:monospace;" onkeydown="if(event.key==='Enter') approvePairing()">
                             <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="approvePairing()">✔ Freigeben</button>
                         </div>
                         <div id="pairing-approved-list" style="margin-top:0.75rem;"></div>
@@ -2055,14 +2070,19 @@
                     const nowSecs = Date.now() / 1000;
                     pendingEl.innerHTML = pending.map(e => {
                         const ttlMin = Math.max(0, Math.round(((e.expires_at || 0) - nowSecs) / 60));
+                        const codeStr = e.code ? String(e.code) : '';
+                        const quickBtn = codeStr
+                            ? `<button class="btn-send" style="padding:2px 10px; font-size:0.72rem;" data-pair-platform="${escapeHtml(e.platform || '')}" data-pair-code="${escapeHtml(codeStr)}" onclick="approvePairing(this.dataset.pairPlatform, this.dataset.pairCode)">✔ Freigeben (${escapeHtml(codeStr)})</button>`
+                            : '';
                         return `
                             <div class="vault-card" style="padding:0.5rem;">
                                 <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
                                     <span class="vault-kind-badge vault-kind-login">${escapeHtml(e.platform || '?')}</span>
                                     <div style="flex:1; min-width:140px;">
                                         <div style="font-weight:600; font-size:0.82rem; color:var(--text-primary);">${escapeHtml(e.user_name || 'Unbekannter Nutzer')} <code style="font-size:0.72rem; color:#94a3b8;">(${escapeHtml(String(e.user_id))})</code></div>
-                                        <div style="font-size:0.72rem; color:var(--text-secondary);">Code läuft in ~${ttlMin} min ab — Code wird dem Nutzer per DM angezeigt.</div>
+                                        <div style="font-size:0.72rem; color:var(--text-secondary);">Code läuft in ~${ttlMin} min ab${codeStr ? '' : ' — Code wird dem Nutzer per DM angezeigt'}.</div>
                                     </div>
+                                    ${quickBtn}
                                 </div>
                             </div>`;
                     }).join('');
@@ -2080,7 +2100,7 @@
                                     <div style="flex:1; min-width:140px;">
                                         <div style="font-weight:600; font-size:0.82rem; color:var(--text-primary);">${escapeHtml(e.user_name || 'Unbekannter Nutzer')} <code style="font-size:0.72rem; color:#94a3b8;">(${escapeHtml(String(e.user_id))})</code></div>
                                     </div>
-                                    <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" onclick="revokePairing('${escapeHtml(e.platform)}', '${escapeHtml(String(e.user_id))}')">Entziehen</button>
+                                    <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-revoke-platform="${escapeHtml(e.platform)}" data-revoke-user="${escapeHtml(String(e.user_id))}" onclick="revokePairing(this.dataset.revokePlatform, this.dataset.revokeUser)">✕ Widerrufen</button>
                                 </div>
                             </div>`).join('')}
                     `;
@@ -2090,18 +2110,18 @@
             }
         }
 
-        async function approvePairing() {
+        async function approvePairing(platformOverride, codeOverride) {
             const platformSel = document.getElementById("pairing-platform-select");
             const codeInput = document.getElementById("pairing-code-input");
-            if (!platformSel || !codeInput) return;
-            const code = codeInput.value.trim().toUpperCase();
-            if (code.length !== 8) { showButterbarNotice("⚠ Code muss 8 Zeichen lang sein."); return; }
+            const platform = String(platformOverride || (platformSel ? platformSel.value : '')).trim();
+            const code = String(codeOverride || (codeInput ? codeInput.value : '')).trim().toUpperCase();
+            if (code.length < 6 || code.length > 8) { showButterbarNotice("⚠ Code muss 6 bis 8 Zeichen lang sein."); return; }
             try {
-                const res = await fetch(`${API_BASE}/api/pairing/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ platform: platformSel.value, code }) });
+                const res = await fetch(`${API_BASE}/api/pairing/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ platform, code }) });
                 const data = await res.json();
                 if (data.ok) {
                     showButterbarNotice(`✔ Freigegeben: ${data.user && data.user.user_name ? data.user.user_name : data.user && data.user.user_id}`);
-                    codeInput.value = '';
+                    if (codeInput && !codeOverride) codeInput.value = '';
                     loadPairingLists();
                 } else {
                     showButterbarNotice("⚠ " + (data.error || "Freigabe fehlgeschlagen."));
@@ -3560,13 +3580,16 @@
             const resultEl = document.getElementById("update-result");
             const btnDry = document.getElementById("update-btn-dryrun");
             const btnRun = document.getElementById("update-btn-run");
+            const btnLaunch = document.getElementById("update-btn-launch");
             const chEl = document.getElementById("update-channel-select");
             const ghEl = document.getElementById("update-github-repo");
             const rpEl = document.getElementById("update-repo-path");
             if (!statusEl || !resultEl) return;
-            statusEl.textContent = dryRun ? "Prüfe Updates (Dryrun)…" : "Führe Update aus…";
+            statusEl.textContent = dryRun ? "Prüfe Updates (Dryrun)…" : "Lade Update & prüfe Signatur/SHA-256…";
             statusEl.style.color = 'var(--text-secondary)';
             resultEl.style.display = 'none';
+            if (btnLaunch) btnLaunch.style.display = 'none';
+            window.__stagedUpdateInfo = null;
             const busy = (b, on) => { if (b) { b.disabled = on; b.style.opacity = on ? '0.5' : ''; } };
             busy(btnDry, true); busy(btnRun, true);
             try {
@@ -3584,7 +3607,14 @@
                 });
                 const data = await res.json();
                 if (data.ok && data.channel === 'github') {
-                    if (data.updated) {
+                    if (data.staged) {
+                        const shaShort = String(data.sha256 || '').slice(0, 16);
+                        const sigLabel = data.signature_verified ? 'Ed25519 ✔' : 'Signatur aus';
+                        statusEl.textContent = `✔ Verifiziert & bereitgestellt: v${data.from} → v${data.to} (${data.asset_name || 'Installer'}, SHA-256 ${shaShort}…, ${sigLabel}) — bitte Start bestätigen.`;
+                        statusEl.style.color = '#10b981';
+                        window.__stagedUpdateInfo = data;
+                        if (btnLaunch) btnLaunch.style.display = '';
+                    } else if (data.updated) {
                         statusEl.textContent = `✔ Heruntergeladen: v${data.from} → v${data.to} (${data.asset_name || 'Installer'})` + (data.launched ? ' — Installer gestartet.' : '.');
                         statusEl.style.color = '#10b981';
                     } else if (data.update_available) {
@@ -3614,6 +3644,50 @@
                 statusEl.style.color = '#ef4444';
             } finally {
                 busy(btnDry, false); busy(btnRun, false);
+            }
+        }
+
+        async function launchStagedUpdate() {
+            const statusEl = document.getElementById("update-status");
+            const resultEl = document.getElementById("update-result");
+            const btnLaunch = document.getElementById("update-btn-launch");
+            const info = window.__stagedUpdateInfo || {};
+            const summary = `Geprüften Installer jetzt starten?\n\nDatei: ${info.asset_name || 'Installer'}\nVersion: v${info.from || '?'} → v${info.to || '?'}\nSHA-256: ${String(info.sha256 || '').slice(0, 24)}…\nEd25519-Signatur: ${info.signature_verified ? 'verifiziert' : 'deaktiviert'}`;
+            if (typeof window.confirm === 'function' && !window.confirm(summary)) {
+                return;
+            }
+            if (btnLaunch) { btnLaunch.disabled = true; btnLaunch.style.opacity = '0.5'; }
+            try {
+                const res = await fetch(`${API_BASE}/api/update/launch`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ confirm: true })
+                });
+                const data = await res.json();
+                if (data.ok) {
+                    if (statusEl) {
+                        statusEl.textContent = data.launched
+                            ? `▶ Installer nach erneuter SHA-256-Prüfung gestartet (${data.asset_name || 'Installer'}).`
+                            : `✔ Installer erneut verifiziert (Start unterdrückt): ${data.path || ''}`;
+                        statusEl.style.color = '#10b981';
+                    }
+                    if (btnLaunch) btnLaunch.style.display = 'none';
+                    window.__stagedUpdateInfo = null;
+                } else if (statusEl) {
+                    statusEl.textContent = "✖ Start abgebrochen: " + (data.error || "Unbekannter Fehler");
+                    statusEl.style.color = '#ef4444';
+                }
+                if (resultEl) {
+                    resultEl.textContent = JSON.stringify(data, null, 2);
+                    resultEl.style.display = '';
+                }
+            } catch (err) {
+                if (statusEl) {
+                    statusEl.textContent = "✖ Gateway nicht erreichbar: " + err.message;
+                    statusEl.style.color = '#ef4444';
+                }
+            } finally {
+                if (btnLaunch) { btnLaunch.disabled = false; btnLaunch.style.opacity = ''; }
             }
         }
 

@@ -3,10 +3,38 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.2.5] - 2026-11-30
+
+### Security
+- **Fail-Closed & Ed25519-signierter Staged Updater (`updater.rs`, `hermes-dev-tools`, `build.ps1`, `scripts/build-linux-inner.sh`)**: Downloads aus GitHub Releases verlangen zwingend `SHA256SUMS.txt`, einen passenden Hash-Eintrag für das Asset sowie standardmäßig eine gültige **Ed25519-Signatur** (`SHA256SUMS.txt.sig`) gegen den eingebetteten Release-Public-Key (`ring`). Verifizierte Installer werden nur noch im Speicher bereitgestellt (`STAGED_INSTALLER`, kein SQLite-Spoofing) und **niemals** automatisch ausgeführt — erst nach expliziter Nutzerbestätigung über `POST /api/update/launch` bzw. den UI-Button „Geprüften Installer starten“.
+- **Echtes Linux Landlock LSM & gehärtete Container-Sandboxen (`hermes-tools/src/sandbox.rs`, `process_registry.rs`, `code_kernel.rs`)**: `PreparedLandlock` wird async-signal-sicher direkt im `pre_exec`-Hook von `configure_unix_process_group` angewendet (inkl. `ACCESS_FS_RX` + Projekt-Verzeichnis-Read/Write-Rules); `bwrap` nutzt `--unshare-all`, `--tmpfs /root`, `--tmpfs /home`, `--dir`; `docker`/`podman` erzwingen `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user=65534:65534` und kanonische Projektpfade (Fail-Closed). Auch Hintergrund-Jobs (`spawn_for_session_sandboxed`), `execute_code` (`execute_code_with_limits`), `terminal_exec_handler` und RPC `shell.exec` laufen durch die Sandbox.
+- **At-Rest-Verschlüsselung standardmäßig aktiv + OS-Keyring & erweiterte Sperrpfade (`hermes-state/src/secrets.rs`, `hermes-tools/src/guardrails.rs`, `env_api.rs`)**: `StateDb::open_default()` / `open_for_profile()` migrieren sensible Keys beim Start automatisch (Windows DPAPI bzw. Linux/macOS ChaCha20-Poly1305 AEAD mit OS-Keyring + isoliertem externen Keystore `0o600`). `DEFAULT_BLOCKED_PATHS` sperrt zusätzlich `.master.key`, `hermes.db*`, `.kube`, `.docker`, `.npmrc`, `.netrc`, `.git-credentials`, `mcp.json`, `mcp-tokens*`, `*.pem`, `*.pfx`, `*.kdbx`. `.env`-Secrets werden verschlüsselt gespeichert und mit `0o600` geschrieben; `HERMES_GATEWAY_TOKEN`/`HERMES_MASTER_KEY`/Signing-Keys sind gegen HTTP-Überschreiben geschützt.
+- **Tauri-/Web-UI-CSP & Schutz vor Markdown-Bild-Exfiltration (`tauri.conf.json`, `web_ui.rs`, `app-core.js`)**: `https:` aus `img-src` entfernt, strikte CSP + Security-Header auf Static- und SPA-Fallback-Antworten, und `sanitizeHermesMarkdownHtml` entfernt externe Remote-Medien-URLs (`data-blocked-external-src="1"`).
+- **Unix PTY-Lifecycle (`pty_api.rs`)**: `Arc<OwnedFd>` beseitigt den FD-Close-Race; `kill()` eskaliert nach 350 ms von `SIGTERM` zu `SIGKILL`; Signal-Abbrüche liefern POSIX-Exit-Code `128 + sig` statt `0`.
+- **OOB-Prompt-Injection, Toolset-, SSRF- & Plattform-Härtung**:
+  - `sanitize_oob_envelope_text` neutralisiert System-Delimiter in Live-Steers & Inter-Agent-Inbox-Nachrichten; `@file:`/`@git:`-Mentions respektieren Toolset, `manual`-Modus, Guardrails und 256-KiB-Limit.
+  - `select_run_tools` schneidet `allowed_tools` mit dem konfigurierten Toolset (`hermes-webhook`, `safe`); mutating Tools (`memory` write, `delegate_task`, `goal_manage` write, `kanban_*`, `mcp__*`, Messenger/Medien) erfordern korrekte Approvals.
+  - Vollständige `reqwest::Url`-basierte SSRF-Prüfung (`is_ssrf_blocked_ip` inkl. IPv6-mapped IPv4, CGNAT, Oktal/Hex-Hosts) plus `reqwest::redirect::Policy::custom` (max. 5 Hops) in `web.rs`.
+  - Slack-Signaturprüfung exakt nach `v0:{ts}:{body}` + 300-Sek.-Replay-Fenster; Discord-Allowlist lehnt spoofbare `global_name`-Anzeigenamen ab; Telegram-Approval-Callbacks prüfen Session-/Chat-Zugehörigkeit (`answer_approval_for_session`) und redigieren Bot-Tokens aus Fehlern.
+  - Gateway `token_gate` blockt Nicht-Loopback ohne Token Fail-Closed (`401`) und prüft `Origin`/`Sec-Fetch-Site` auch bei Cookie-Sessions; `GET /api/config` & `GET /api/mcp/*` maskieren Secrets; `provider_test_key_handler` blockt SSRF-Exfiltration gespeicherter API-Keys an fremde Hosts; `mcp_oauth` lehnt fehlenden `state` Fail-Closed ab und nutzt `ring::rand::SystemRandom`; `git_review`, `remote_support`, `kanban`, `browser_vault`, `local_models`, `pairing` und `hermes-plugins` gegen Traversal, Option-Injection und Cross-Origin-Autofill gehärtet.
+  - `unsafe { std::env::set_var/remove_var }` aus Multi-Thread-Serverpfaden (`env_api`, `browser_session`, `pty_api`) sowie Produktions-UTF-8-Slicing-/Tokio-`block_in_place`-Panic-Risiken beseitigt.
+- **CI Security Audit (`.github/workflows/ci.yml`)**: Neuer `security-audit`-Job (`rustsec/audit-check@v2`) prüft `Cargo.lock` automatisch auf bekannte RUSTSEC-Advisories.
+
+### Added
+- **Vollständige Autonome Goals & Session-Inbox (`goal_manage`, `goals_api.rs`, `#view-agents`)**: Neues Agent-Tool `goal_manage` (`list|get|create|complete|pause|resume|wake|cancel`), `DELETE /api/goals/{id}`, `POST /api/goals/{id}/complete`, Per-Goal-Concurrency-Guard (`ACTIVE_GOAL_STEPS`), `pause.active`-ESTOP, Auto-Run-Scheduling (`wake_at`), sowie vollwertige **Autonome Ziele**- und **Session-Inbox**-Panels im Command Center (`Agents`) und `/goal`, `/steer`, `/steer!`-Slash-Befehle.
+- **Telegram Inline-Approval-Buttons (`gateway_server/state.rs`, `approval.rs`)**: Ausstehende Freigaben für `telegram:<chat_id>` senden automatisch interaktive `✅ Einmal` / `🔁 Session` / `⛔ Ablehnen`-Buttons direkt in den Telegram-Chat.
+- **Einheitliches Plattform-Pairing (`inbox_pairing.rs`, `pairing.rs`, `ws_control_api.rs`, UI)**: 15-Minuten-TTL, `POST /api/platforms/pairings/revoke`, Vereinigung von CLI (`/api/pairing/*`) und SQLite-Bot-Pairings, 1-Klick-Freigabe & Widerruf in der Desktop-UI mit Live-WebSocket-Updates.
+- **Über-Diagnose & Settings-Parität**: Kachel **At-Rest Secrets** mit Backend-Anzeige (`DPAPI` / `AEAD`), Klartext-Zähler und direktem `🔒 Jetzt verschlüsseln`-Button; Sandbox-Backend/-Image/-Speicher-/-PID-Einstellungen in den Einstellungen; `allow_live_steer`-Schalter pro Messaging-Plattform; Composer-Buttons (`🧭 Steer`, `⚡ Interrupt`) und Subagent-Interrupt-Steer.
+
+### Fixed
+- **Live-Kanban-Supervisor (`kanban_supervisor.rs`)**: `dispatch_tick`-Spawner gibt jetzt eine gültige Worker-PID zurück (behebt sofortiges Zurücksetzen auf `ready`/`spawn_failed`), respektiert `pause.active`, übergibt `task.body` und schreibt Ergebnisse/Fehler zurück ans `KanbanBoard`.
+- **Anthropic Multi-Turn Tool-Calls (`hermes-providers`)**: `tool_calls` und `role: "tool"` werden korrekt in Anthropic-`tool_use`- bzw. `tool_result`-Blöcke übersetzt.
+- **Hybrid Memory & FTS5 (`turn_loop.rs`, `phase45_api.rs`, `fts.rs`)**: Hintergrund-Embedding-Indexierung nach gespeicherten Nachrichten, Hybrid-RRF-Suche in `GET /api/sessions/search`, fehlende `attachments`-Spalte in `get_anchored_view` behoben, Cron-Channel-Delivery (`<platform>:<chat_id>`), `delegation.rs` erhält `"stopped"`-Status bei Abbruch, `rpc/hub.rs` bewahrt Delegation-Watcher bei Queue-on-Busy, und `patch_file` Fuzzy-Mode arbeitet CRLF- und UTF-8-sicher.
+
 ## [0.2.4] - 2026-11-29
 
 ### Security
-- **OS-Kernel-Sandboxing (`hermes-tools/src/sandbox.rs`)**: Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Speicher-/Prozesslimits), Unix Process-Groups (`setpgid(0, 0)` + `RLIMIT_AS` + `kill_process_group`), Linux Landlock LSM (Syscalls `444`–`446` + `PR_SET_NO_NEW_PRIVS`) sowie optionale `bwrap`/`docker`/`podman`-Backends (`permissions.sandbox_backend`).
+- **OS-Kernel-Sandboxing (`hermes-tools/src/sandbox.rs`)**: Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Speicher-/Prozesslimits), Unix Process-Groups (`setpgid(0, 0)` + `RLIMIT_AS` + `kill_process_group`), Grundstruktur für Linux Landlock sowie optionale `bwrap`/`docker`/`podman`-Backends (`permissions.sandbox_backend`).
 - **Cross-Platform At-Rest-Verschlüsselung (`hermes-state/src/secrets.rs`)**: `CHACHA20_POLY1305` AEAD (`ring`, Präfix `enc:aead:v1:`) über `HERMES_MASTER_KEY` oder `<state_root>/.master.key` (`0o600`).
 - **Zero-Trust-Desktop & Gateway-Härtung**: `/api/auth/bootstrap` setzt `HttpOnly; SameSite=Strict`-Cookie (`hermes_session`), Security-Header (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`), Child-Env-Sanitization (`sanitize_child_env`), Session-isolierte `ProcessRegistry`/`code_kernel`, `127.0.0.1` Default-Bind, `/api/env/reveal` + `/api/system/cwd`-Guards und Fail-Closed Plattform-Pairing.
 
@@ -36,26 +64,6 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
 - **`<think>`-Trennung (`attachments.rs`, `hermes-providers`)**: Verwaistes `</think>` am Turn-Anfang wird als Reasoning extrahiert; ASCII-case-insensitives Tag-Matching im Batch- und Stream-Splitter (`ThinkStreamSplitter`).
 - **Cross-Platform-Hygiene**: Ungenutzte Workspace-Dependency `tracing-subscriber` entfernt; Linux-`cfg`-Warnungen in `pty_api.rs`, `ops_cli.rs` und `hermes-installer` bereinigt.
 
-## [0.2.4] - 2026-11-29
-
-### Security
-- **OS-Kernel-Sandboxing (`hermes-tools/src/sandbox.rs`)**: Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Speicher-/Prozesslimits), Unix Process-Groups (`setpgid(0, 0)` + `RLIMIT_AS` + `kill_process_group`), Linux Landlock LSM (Syscalls `444`–`446` + `PR_SET_NO_NEW_PRIVS`) sowie optionale `bwrap`/`docker`/`podman`-Backends (`permissions.sandbox_backend`).
-- **Cross-Platform At-Rest-Verschlüsselung (`hermes-state/src/secrets.rs`)**: `CHACHA20_POLY1305` AEAD (`ring`, Präfix `enc:aead:v1:`) über `HERMES_MASTER_KEY` oder `<state_root>/.master.key` (`0o600`).
-- **Zero-Trust-Desktop & Gateway-Härtung**: `/api/auth/bootstrap` setzt `HttpOnly; SameSite=Strict`-Cookie (`hermes_session`), Security-Header (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`), Child-Env-Sanitization (`sanitize_child_env`), Session-isolierte `ProcessRegistry`/`code_kernel`, `127.0.0.1` Default-Bind, `/api/env/reveal` + `/api/system/cwd`-Guards und Fail-Closed Plattform-Pairing.
-
-### Added
-- **Interrupt- & Multimodales Steering**: `steer_turn_with_options` (Text + Attachments + `interrupt`), `pause_turn`/`resume_turn`, `await_or_cancel_or_interrupt` (bricht laufendes LLM-Streaming sofort ab und sichert Teil-Output), `steer_applied`-Event sowie `delegation.pause`/`delegation.resume` im JSON-RPC.
-- **Direktnachrichten (Plattform- & Inter-Agent-DMs)**: Neues Tool `send_session_message` + persistente `session_inbox` (`/api/sessions/{id}/inbox`), Per-Session-Concurrency im `BotRunner`, Live-Steer-on-Busy (`!` / `/steer! `), `/stop`/`/abort`, Delivery-Retry-Worker, `/api/platforms/pairings` und Telegram `callback_query`-Inline-Approvals.
-- **Autonome Goals & Live-Kanban-Supervisor (`goals.rs`, `goals_api.rs`, `kanban_supervisor.rs`)**: `/goal <objective>`, `/api/goals`-REST-API, Budget-Limits (`paused_budget`), Checkpoints, unabhängiges `verify_command`-Gate unter Guardrails, Live-`KanbanBoard::dispatch_tick` (`kanban.auto_dispatch=true`) sowie zeit- und eventbasierte Wakeups.
-- **Echtes OpenAI-API-Streaming & Hybrid Memory**: Token-level SSE (`chat.completion.chunk` + `[DONE]`) auf `POST /v1/chat/completions`, `InferenceProvider::embed_text` + Hybrid-Suche (FTS5 + Cosine-Similarity mit RRF `k=60`), lokales `kokoro`/`piper-http`-HTTP-TTS, strukturierter `tracing`-Subscriber (`HERMES_LOG_JSON=1`), Graceful Shutdown (`Ctrl+C`/`SIGTERM`) und Crash-Recovery verwaister Delegationen.
-- **GitHub-Releases-Updater (`B1ackbu2n51/Rainbow-Hermes`)**: `updater.rs`, `hermes update` und die Desktop-UI („Über → Updates“) unterstützen neben dem Git-Kanal den direkten `github`-Kanal inkl. SemVer-Vergleich, Asset-Auswahl, `SHA256SUMS.txt`-Prüfung und DB-Backup.
-
-### Changed
-- **Datenbank- & Runtime-Skalierung**: SQLite WAL Read-Pool (4 Read-Connections), versionierte Schema-Migrationen (`CURRENT_SCHEMA_VERSION = 2`), `config_cache`, geteilte `reqwest::Client`-Pools, `lto = "thin"` + `codegen-units = 1`, `tokio-tungstenite = "0.29"`, Extraktion von `index.html`-Skripten in 7 `/js/*.js`-Module, CI/CD-Matrix (`ubuntu-latest` + `windows-latest` + UI-Tests) und deduplizierte Installer-Payloads.
-
-### Fixed
-- **Subagent-Steering & Guardrail-Pfade**: Subagent-Steering nutzt `session_inbox` statt doppelter `Role::User`-DB-Einträge; `exec:`-Shortcut läuft strikt durch `execute_tool_guarded`; plattformübergreifende `DEFAULT_BLOCKED_PATHS`; `ui_controllers_test.mjs` an `/js/*.js`-Bundle angepasst; Linux-PTY/Terminal, OS-abhängige Prompt-Ladung und Chat-Scroll-Wiederherstellung beim Tab-Wechsel.
-
 ## [0.2.1] - 2026-11-26
 
 ### Security
@@ -71,26 +79,6 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
 ### Changed
 - **Installer-Laufzeit-Pins aktualisiert**: Python `3.14` (`Python.Python.3.14` / Fallback `python-3.14.10-amd64.exe`), Node.js Active-LTS-Fallback `v26.13.1` sowie automatisches `pip install --upgrade pip` in `ensure_hermes_venv`.
 - **UI-Regressionstests**: `ui_controllers_test.mjs` auf 40 Tests erweitert (inkl. DOMPurify `3.5.0`, Light-Themes, Split-View, 4 Katzen-Begleiter und Sprechblasen-Gate).
-
-## [0.2.4] - 2026-11-29
-
-### Security
-- **OS-Kernel-Sandboxing (`hermes-tools/src/sandbox.rs`)**: Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Speicher-/Prozesslimits), Unix Process-Groups (`setpgid(0, 0)` + `RLIMIT_AS` + `kill_process_group`), Linux Landlock LSM (Syscalls `444`–`446` + `PR_SET_NO_NEW_PRIVS`) sowie optionale `bwrap`/`docker`/`podman`-Backends (`permissions.sandbox_backend`).
-- **Cross-Platform At-Rest-Verschlüsselung (`hermes-state/src/secrets.rs`)**: `CHACHA20_POLY1305` AEAD (`ring`, Präfix `enc:aead:v1:`) über `HERMES_MASTER_KEY` oder `<state_root>/.master.key` (`0o600`).
-- **Zero-Trust-Desktop & Gateway-Härtung**: `/api/auth/bootstrap` setzt `HttpOnly; SameSite=Strict`-Cookie (`hermes_session`), Security-Header (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`), Child-Env-Sanitization (`sanitize_child_env`), Session-isolierte `ProcessRegistry`/`code_kernel`, `127.0.0.1` Default-Bind, `/api/env/reveal` + `/api/system/cwd`-Guards und Fail-Closed Plattform-Pairing.
-
-### Added
-- **Interrupt- & Multimodales Steering**: `steer_turn_with_options` (Text + Attachments + `interrupt`), `pause_turn`/`resume_turn`, `await_or_cancel_or_interrupt` (bricht laufendes LLM-Streaming sofort ab und sichert Teil-Output), `steer_applied`-Event sowie `delegation.pause`/`delegation.resume` im JSON-RPC.
-- **Direktnachrichten (Plattform- & Inter-Agent-DMs)**: Neues Tool `send_session_message` + persistente `session_inbox` (`/api/sessions/{id}/inbox`), Per-Session-Concurrency im `BotRunner`, Live-Steer-on-Busy (`!` / `/steer! `), `/stop`/`/abort`, Delivery-Retry-Worker, `/api/platforms/pairings` und Telegram `callback_query`-Inline-Approvals.
-- **Autonome Goals & Live-Kanban-Supervisor (`goals.rs`, `goals_api.rs`, `kanban_supervisor.rs`)**: `/goal <objective>`, `/api/goals`-REST-API, Budget-Limits (`paused_budget`), Checkpoints, unabhängiges `verify_command`-Gate unter Guardrails, Live-`KanbanBoard::dispatch_tick` (`kanban.auto_dispatch=true`) sowie zeit- und eventbasierte Wakeups.
-- **Echtes OpenAI-API-Streaming & Hybrid Memory**: Token-level SSE (`chat.completion.chunk` + `[DONE]`) auf `POST /v1/chat/completions`, `InferenceProvider::embed_text` + Hybrid-Suche (FTS5 + Cosine-Similarity mit RRF `k=60`), lokales `kokoro`/`piper-http`-HTTP-TTS, strukturierter `tracing`-Subscriber (`HERMES_LOG_JSON=1`), Graceful Shutdown (`Ctrl+C`/`SIGTERM`) und Crash-Recovery verwaister Delegationen.
-- **GitHub-Releases-Updater (`B1ackbu2n51/Rainbow-Hermes`)**: `updater.rs`, `hermes update` und die Desktop-UI („Über → Updates“) unterstützen neben dem Git-Kanal den direkten `github`-Kanal inkl. SemVer-Vergleich, Asset-Auswahl, `SHA256SUMS.txt`-Prüfung und DB-Backup.
-
-### Changed
-- **Datenbank- & Runtime-Skalierung**: SQLite WAL Read-Pool (4 Read-Connections), versionierte Schema-Migrationen (`CURRENT_SCHEMA_VERSION = 2`), `config_cache`, geteilte `reqwest::Client`-Pools, `lto = "thin"` + `codegen-units = 1`, `tokio-tungstenite = "0.29"`, Extraktion von `index.html`-Skripten in 7 `/js/*.js`-Module, CI/CD-Matrix (`ubuntu-latest` + `windows-latest` + UI-Tests) und deduplizierte Installer-Payloads.
-
-### Fixed
-- **Subagent-Steering & Guardrail-Pfade**: Subagent-Steering nutzt `session_inbox` statt doppelter `Role::User`-DB-Einträge; `exec:`-Shortcut läuft strikt durch `execute_tool_guarded`; plattformübergreifende `DEFAULT_BLOCKED_PATHS`; `ui_controllers_test.mjs` an `/js/*.js`-Bundle angepasst; Linux-PTY/Terminal, OS-abhängige Prompt-Ladung und Chat-Scroll-Wiederherstellung beim Tab-Wechsel.
 
 ## [0.2.0] - 2026-11-26
 
@@ -109,26 +97,6 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
 ### Fixed
 - **Slash- & `@`-Menü-Scrolling**: Pfeiltasten (`ArrowUp`/`ArrowDown`), `PageUp`/`PageDown`, `Home`/`End` aktualisieren die Auswahl im bestehenden DOM und scrollen das aktive Element sauber in den sichtbaren Bereich.
 - **Whisper PyAV >= 19**: Kompatibilitäts-Shim für `av.open(..., metadata_errors=...)` in `hermes-tools`.
-
-## [0.2.4] - 2026-11-29
-
-### Security
-- **OS-Kernel-Sandboxing (`hermes-tools/src/sandbox.rs`)**: Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Speicher-/Prozesslimits), Unix Process-Groups (`setpgid(0, 0)` + `RLIMIT_AS` + `kill_process_group`), Linux Landlock LSM (Syscalls `444`–`446` + `PR_SET_NO_NEW_PRIVS`) sowie optionale `bwrap`/`docker`/`podman`-Backends (`permissions.sandbox_backend`).
-- **Cross-Platform At-Rest-Verschlüsselung (`hermes-state/src/secrets.rs`)**: `CHACHA20_POLY1305` AEAD (`ring`, Präfix `enc:aead:v1:`) über `HERMES_MASTER_KEY` oder `<state_root>/.master.key` (`0o600`).
-- **Zero-Trust-Desktop & Gateway-Härtung**: `/api/auth/bootstrap` setzt `HttpOnly; SameSite=Strict`-Cookie (`hermes_session`), Security-Header (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`), Child-Env-Sanitization (`sanitize_child_env`), Session-isolierte `ProcessRegistry`/`code_kernel`, `127.0.0.1` Default-Bind, `/api/env/reveal` + `/api/system/cwd`-Guards und Fail-Closed Plattform-Pairing.
-
-### Added
-- **Interrupt- & Multimodales Steering**: `steer_turn_with_options` (Text + Attachments + `interrupt`), `pause_turn`/`resume_turn`, `await_or_cancel_or_interrupt` (bricht laufendes LLM-Streaming sofort ab und sichert Teil-Output), `steer_applied`-Event sowie `delegation.pause`/`delegation.resume` im JSON-RPC.
-- **Direktnachrichten (Plattform- & Inter-Agent-DMs)**: Neues Tool `send_session_message` + persistente `session_inbox` (`/api/sessions/{id}/inbox`), Per-Session-Concurrency im `BotRunner`, Live-Steer-on-Busy (`!` / `/steer! `), `/stop`/`/abort`, Delivery-Retry-Worker, `/api/platforms/pairings` und Telegram `callback_query`-Inline-Approvals.
-- **Autonome Goals & Live-Kanban-Supervisor (`goals.rs`, `goals_api.rs`, `kanban_supervisor.rs`)**: `/goal <objective>`, `/api/goals`-REST-API, Budget-Limits (`paused_budget`), Checkpoints, unabhängiges `verify_command`-Gate unter Guardrails, Live-`KanbanBoard::dispatch_tick` (`kanban.auto_dispatch=true`) sowie zeit- und eventbasierte Wakeups.
-- **Echtes OpenAI-API-Streaming & Hybrid Memory**: Token-level SSE (`chat.completion.chunk` + `[DONE]`) auf `POST /v1/chat/completions`, `InferenceProvider::embed_text` + Hybrid-Suche (FTS5 + Cosine-Similarity mit RRF `k=60`), lokales `kokoro`/`piper-http`-HTTP-TTS, strukturierter `tracing`-Subscriber (`HERMES_LOG_JSON=1`), Graceful Shutdown (`Ctrl+C`/`SIGTERM`) und Crash-Recovery verwaister Delegationen.
-- **GitHub-Releases-Updater (`B1ackbu2n51/Rainbow-Hermes`)**: `updater.rs`, `hermes update` und die Desktop-UI („Über → Updates“) unterstützen neben dem Git-Kanal den direkten `github`-Kanal inkl. SemVer-Vergleich, Asset-Auswahl, `SHA256SUMS.txt`-Prüfung und DB-Backup.
-
-### Changed
-- **Datenbank- & Runtime-Skalierung**: SQLite WAL Read-Pool (4 Read-Connections), versionierte Schema-Migrationen (`CURRENT_SCHEMA_VERSION = 2`), `config_cache`, geteilte `reqwest::Client`-Pools, `lto = "thin"` + `codegen-units = 1`, `tokio-tungstenite = "0.29"`, Extraktion von `index.html`-Skripten in 7 `/js/*.js`-Module, CI/CD-Matrix (`ubuntu-latest` + `windows-latest` + UI-Tests) und deduplizierte Installer-Payloads.
-
-### Fixed
-- **Subagent-Steering & Guardrail-Pfade**: Subagent-Steering nutzt `session_inbox` statt doppelter `Role::User`-DB-Einträge; `exec:`-Shortcut läuft strikt durch `execute_tool_guarded`; plattformübergreifende `DEFAULT_BLOCKED_PATHS`; `ui_controllers_test.mjs` an `/js/*.js`-Bundle angepasst; Linux-PTY/Terminal, OS-abhängige Prompt-Ladung und Chat-Scroll-Wiederherstellung beim Tab-Wechsel.
 
 ## [0.1.0] - 2026-11-01
 

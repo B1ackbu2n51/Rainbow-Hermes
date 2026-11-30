@@ -9,11 +9,14 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::{PlatformAdapter, PlatformMessage};
+use hermes_state::StateDb;
 
 pub struct TelegramAdapter {
     client: reqwest::Client,
     api_base: String,
     bot_token: String,
+    /// StateDb für Fail-Closed-Autorisierungsprüfung bei `callback_query`-Approvals.
+    db: Option<Arc<StateDb>>,
 }
 
 impl TelegramAdapter {
@@ -25,10 +28,19 @@ impl TelegramAdapter {
                 .trim_end_matches('/')
                 .to_string(),
             bot_token: bot_token.to_string(),
+            db: None,
         }
     }
 
+    /// Bindet die `StateDb` an den Adapter, damit Inline-Approval-Callbacks (`callback_query`)
+    /// strikt gegen Allowlist/Pairing geprüft werden können (Fail-Closed ohne DB).
+    pub fn with_db(mut self, db: Arc<StateDb>) -> Self {
+        self.db = Some(db);
+        self
+    }
+
     /// Ruft eine Bot-API-Methode auf und liefert das `result`-Feld zurück.
+    /// Maskiert das Bot-Token in Netzwerkfehlern (`without_url()`), damit es nie in Logs/DB landet.
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let url = format!("{}/bot{}/{}", self.api_base, self.bot_token, method);
         let resp = self
@@ -37,12 +49,19 @@ impl TelegramAdapter {
             .json(&params)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let sanitized = e.without_url().to_string();
+                if !self.bot_token.is_empty() {
+                    sanitized.replace(&self.bot_token, "<REDACTED_TOKEN>")
+                } else {
+                    sanitized
+                }
+            })?;
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Telegram-Antwort nicht parsbar ({}): {}", status, e))?;
+            .map_err(|e| format!("Telegram-Antwort nicht parsbar ({}): {}", status, e.without_url()))?;
         if body["ok"].as_bool() != Some(true) {
             return Err(format!(
                 "Telegram API-Fehler ({}): {}",
@@ -108,6 +127,65 @@ impl TelegramAdapter {
             _ => return None,
         };
         Some((cb_id, req_id.trim().to_string(), decision.to_string()))
+    }
+
+    /// Wie `parse_approval_callback`, liefert zusätzlich `(user_id, username)` des klickenden Absenders.
+    pub fn parse_approval_callback_with_sender(
+        update: &Value,
+    ) -> Option<(String, String, String, String, Option<String>)> {
+        let (cb_id, req_id, decision) = Self::parse_approval_callback(update)?;
+        let cb = update.get("callback_query")?;
+        let user_id = cb["from"]["id"]
+            .as_i64()
+            .map(|i| i.to_string())
+            .or_else(|| cb["from"]["id"].as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let username = cb["from"]["username"].as_str().map(String::from);
+        Some((cb_id, req_id, decision, user_id, username))
+    }
+
+    /// Verarbeitet ein eingehendes Telegram `callback_query` Fail-Closed:
+    /// Nur per Allowlist, Open-Access oder DB-Pairing autorisierte Nutzer dürfen Approvals beantworten.
+    /// Liefert `Some((callback_query_id, ack_text))`, wenn das Update ein Approval-Callback war.
+    pub fn process_approval_callback(&self, update: &Value) -> Option<(String, String)> {
+        let (cb_id, req_id, decision_str, user_id, username) =
+            Self::parse_approval_callback_with_sender(update)?;
+        let authorized = self.db.as_ref().is_some_and(|db| {
+            crate::is_platform_sender_authorized(db, "telegram", &user_id, username.as_deref())
+        });
+        if !authorized {
+            tracing::warn!(
+                "telegram approval callback denied (unauthorized user_id='{}', req_id='{}')",
+                user_id,
+                req_id
+            );
+            return Some((
+                cb_id,
+                "⛔ Nicht autorisiert: Approval-Entscheidung verweigert.".to_string(),
+            ));
+        }
+        let chat_id = update
+            .get("callback_query")
+            .and_then(|cb| cb.get("message"))
+            .and_then(|m| m.get("chat"))
+            .and_then(|c| c.get("id"))
+            .and_then(|id| {
+                id.as_i64()
+                    .map(|i| i.to_string())
+                    .or_else(|| id.as_str().map(|s| s.trim().to_string()))
+            })
+            .unwrap_or_default();
+        let expected_session = format!("telegram:{}", chat_id);
+        let ok = !chat_id.is_empty()
+            && hermes_agent::approval::ApprovalDecision::parse(&decision_str).is_some_and(|d| {
+                hermes_agent::approval::answer_approval_for_session(&req_id, &expected_session, d)
+            });
+        let ack = if ok {
+            format!("Entscheidung '{}' übernommen.", decision_str)
+        } else {
+            "Anfrage bereits abgelaufen oder unbekannt.".to_string()
+        };
+        Some((cb_id, ack))
     }
 
     /// Sendet eine Nachricht mit Telegram Inline-Buttons (`[[(label, callback_data)]]`).
@@ -193,18 +271,7 @@ impl PlatformAdapter for TelegramAdapter {
                         if let Some(id) = update["update_id"].as_i64() {
                             offset = id + 1;
                         }
-                        if let Some((cb_id, req_id, decision_str)) =
-                            Self::parse_approval_callback(&update)
-                        {
-                            let ok = hermes_agent::approval::ApprovalDecision::parse(&decision_str)
-                                .is_some_and(|d| {
-                                    hermes_agent::approval::answer_approval(&req_id, d)
-                                });
-                            let ack = if ok {
-                                format!("Entscheidung '{}' übernommen.", decision_str)
-                            } else {
-                                "Anfrage bereits abgelaufen oder unbekannt.".to_string()
-                            };
+                        if let Some((cb_id, ack)) = self.process_approval_callback(&update) {
                             let _ = self
                                 .call(
                                     "answerCallbackQuery",
@@ -322,5 +389,98 @@ mod tests {
         assert_eq!(cb_id, "cb-99");
         assert_eq!(req_id, "req-123");
         assert_eq!(decision, "approve_pattern");
+    }
+
+    #[tokio::test]
+    async fn test_approval_callback_enforces_sender_authorization_fail_closed() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        // Only user 42 (@owner) is allowlisted; user 999 (@mallory) is NOT authorized.
+        db.set_config("messaging.telegram.allowlist", "42").unwrap();
+
+        let adapter_no_db = TelegramAdapter::new("tok", None);
+        let adapter = TelegramAdapter::new("tok", None).with_db(Arc::clone(&db));
+
+        // Spawn a real pending approval waiter
+        let waiter = tokio::spawn(async {
+            hermes_agent::approval::request_approval(
+                "telegram:chat-auth",
+                "terminal_exec",
+                "rm -rf /tmp/x",
+                hermes_agent::approval::RiskLevel::Dangerous,
+                5,
+            )
+            .await
+        });
+
+        let mut req_id = None;
+        for _ in 0..50 {
+            let list = hermes_agent::approval::pending_approvals();
+            if let Some(item) = list
+                .iter()
+                .find(|v| v["session_id"].as_str() == Some("telegram:chat-auth"))
+            {
+                req_id = item["id"].as_str().map(String::from);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let req_id = req_id.expect("pending approval id");
+
+        // 1. Adapter without DB rejects fail-closed
+        let cb_unauth_no_db = json!({
+            "callback_query": {
+                "id": "cb-1",
+                "from": { "id": 42, "username": "owner" },
+                "message": { "chat": { "id": "chat-auth" } },
+                "data": format!("approve:{req_id}:session")
+            }
+        });
+        let (_, ack0) = adapter_no_db.process_approval_callback(&cb_unauth_no_db).unwrap();
+        assert!(ack0.contains("Nicht autorisiert"), "{ack0}");
+
+        // 2. Unauthorized user (999) is rejected and pending approval stays untouched!
+        let cb_mallory = json!({
+            "callback_query": {
+                "id": "cb-2",
+                "from": { "id": 999, "username": "mallory" },
+                "message": { "chat": { "id": "chat-auth" } },
+                "data": format!("approve:{req_id}:session")
+            }
+        });
+        let (_, ack1) = adapter.process_approval_callback(&cb_mallory).unwrap();
+        assert!(ack1.contains("Nicht autorisiert"), "{ack1}");
+        assert!(
+            hermes_agent::approval::pending_approvals()
+                .iter()
+                .any(|v| v["id"].as_str() == Some(req_id.as_str())),
+            "unauthorized callback must not consume pending approval"
+        );
+
+        // 2b. Authorized user from a DIFFERENT chat cannot resolve another chat's approval
+        let cb_wrong_chat = json!({
+            "callback_query": {
+                "id": "cb-2b",
+                "from": { "id": 42, "username": "owner" },
+                "message": { "chat": { "id": "other-chat" } },
+                "data": format!("approve:{req_id}:approve")
+            }
+        });
+        let (_, ack_wrong) = adapter.process_approval_callback(&cb_wrong_chat).unwrap();
+        assert!(ack_wrong.contains("abgelaufen") || ack_wrong.contains("unbekannt"), "{ack_wrong}");
+
+        // 3. Authorized user (42) in the matching chat resolves the pending approval
+        let cb_owner = json!({
+            "callback_query": {
+                "id": "cb-3",
+                "from": { "id": 42, "username": "owner" },
+                "message": { "chat": { "id": "chat-auth" } },
+                "data": format!("approve:{req_id}:approve")
+            }
+        });
+        let (_, ack2) = adapter.process_approval_callback(&cb_owner).unwrap();
+        assert!(ack2.contains("übernommen"), "{ack2}");
+
+        let decision = waiter.await.unwrap();
+        assert_eq!(decision, Some(hermes_agent::approval::ApprovalDecision::Approve));
     }
 }

@@ -53,6 +53,7 @@ fn extract_shell_state_updates(
     let mut dir_changed = false;
     let mut envs: Vec<(String, String)> = Vec::new();
     let env_re = Regex::new(r#"^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|"([^"]*)")$"#).ok();
+    let posix_env_re = Regex::new(r#"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(?:'([^']*)'|"([^"]*)"|([^\s;&|]+))$"#).ok();
 
     for raw_part in cmd.split([';', '\n']).flat_map(|s| s.split("&&")) {
         let stmt = raw_part.trim();
@@ -64,6 +65,20 @@ fn extract_shell_state_updates(
         {
             let key = cap[1].to_string();
             let val = cap.get(2).or_else(|| cap.get(3)).map(|m| m.as_str()).unwrap_or("").to_string();
+            envs.push((key, val));
+            continue;
+        }
+        if let Some(re) = posix_env_re.as_ref()
+            && let Some(cap) = re.captures(stmt)
+        {
+            let key = cap[1].to_string();
+            let val = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
             envs.push((key, val));
             continue;
         }
@@ -133,17 +148,42 @@ pub(crate) fn wrap_cmd_with_session_env(session_id: &str, cmd: &str) -> String {
     };
     let mut prefix = String::new();
     for (k, v) in envs {
-        let escaped = v.replace('\'', "''");
-        prefix.push_str(&format!("$env:{} = '{}'; ", k, escaped));
+        #[cfg(windows)]
+        {
+            let escaped = v.replace('\'', "''");
+            prefix.push_str(&format!("$env:{} = '{}'; ", k, escaped));
+        }
+        #[cfg(not(windows))]
+        {
+            let escaped = v.replace('\'', "'\\''");
+            prefix.push_str(&format!("export {}='{}'; ", k, escaped));
+        }
     }
     format!("{}{}", prefix, cmd)
 }
 
+#[allow(dead_code)]
 pub(crate) fn persist_session_shell_updates(session_id: &str, db: &Arc<StateDb>, cmd: &str, base_dir: Option<&str>) {
+    persist_session_shell_updates_guarded(session_id, db, cmd, base_dir, None);
+}
+
+pub(crate) fn persist_session_shell_updates_guarded(
+    session_id: &str,
+    db: &Arc<StateDb>,
+    cmd: &str,
+    base_dir: Option<&str>,
+    guardrails: Option<&hermes_tools::GuardrailConfig>,
+) {
     let (new_dir, new_envs) = extract_shell_state_updates(cmd, base_dir);
     if let Some(dir) = new_dir {
-        clarify_lock(&SESSION_SHELL_CWDS).insert(session_id.to_string(), dir.clone());
-        let _ = db.update_session_cwd(session_id, &dir);
+        let allowed = match guardrails {
+            Some(g) => !g.path_blocked(&dir) && g.read_allowed(&dir).is_ok(),
+            None => true,
+        };
+        if allowed {
+            clarify_lock(&SESSION_SHELL_CWDS).insert(session_id.to_string(), dir.clone());
+            let _ = db.update_session_cwd(session_id, &dir);
+        }
     }
     if !new_envs.is_empty() {
         let mut guard = clarify_lock(&SESSION_SHELL_ENVS);
@@ -279,6 +319,7 @@ pub(crate) fn build_isolated_terminal_command(
                 argv.push("-i".to_string());
                 argv.push(ident.to_string());
             }
+            argv.push("--".to_string());
             argv.push(host.to_string());
             argv.push(raw_cmd.to_string());
             Ok(IsolatedCommand::Direct {

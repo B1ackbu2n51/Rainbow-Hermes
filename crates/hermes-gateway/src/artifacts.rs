@@ -427,6 +427,7 @@ impl ArtifactsManager {
         static MEDIA_RE: OnceLock<Regex> = OnceLock::new();
         static FENCE_RE: OnceLock<Regex> = OnceLock::new();
         static WIN_PATH_RE: OnceLock<Regex> = OnceLock::new();
+        static POSIX_PATH_RE: OnceLock<Regex> = OnceLock::new();
 
         let md_re = MD_LINK_RE
             .get_or_init(|| Regex::new(r#"!?\[([^\]]*)\]\(([^)\s]+)\)"#).expect("valid regex"));
@@ -439,6 +440,10 @@ impl ArtifactsManager {
         });
         let win_path_re = WIN_PATH_RE.get_or_init(|| {
             Regex::new(r#"(?i)([A-Z]:\\[^\s<>"'`)\]]+\.(?:html|htm|svg|pdf|png|jpg|jpeg|webp))"#)
+                .expect("valid regex")
+        });
+        let posix_path_re = POSIX_PATH_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(/(?:[^\s<>"'`)\]/]+/)+[^\s<>"'`)\]/]+\.(?:html|htm|svg|pdf|png|jpg|jpeg|webp))"#)
                 .expect("valid regex")
         });
 
@@ -462,7 +467,12 @@ impl ArtifactsManager {
                 .title
                 .clone()
                 .filter(|t| !t.trim().is_empty())
-                .or_else(|| Some(format!("Session {}", &sess.id[..sess.id.len().min(8)])));
+                .or_else(|| {
+                    Some(format!(
+                        "Session {}",
+                        sess.id.chars().take(8).collect::<String>()
+                    ))
+                });
             let fallback_time = chrono::DateTime::from_timestamp_millis(
                 (sess.last_activity_at * 1000.0) as i64,
             )
@@ -552,7 +562,9 @@ impl ArtifactsManager {
                         let ext = if is_svg { "svg" } else { "html" };
                         let title_hint = Self::extract_title_hint(code, ext)
                             .or_else(|| sess_title.clone())
-                            .unwrap_or_else(|| format!("chat-{}", &sess.id[..sess.id.len().min(8)]));
+                            .unwrap_or_else(|| {
+                                format!("chat-{}", sess.id.chars().take(8).collect::<String>())
+                            });
                         let slug = Self::slugify_title(&title_hint);
                         let hash8 = format!("{:08x}", stable_hash(code) & 0xffff_ffff);
                         let dest = gen_dir.join(format!("{slug}-{hash8}.{ext}"));
@@ -581,9 +593,27 @@ impl ArtifactsManager {
                     }
                 }
 
-                // 5) Direkte lokale Windows-Dateipfade (*.html, *.svg, *.pdf, Bilder) in Nachrichten
+                // 5) Direkte lokale Dateipfade (Windows `C:\...` & POSIX `/...`) (*.html, *.svg, *.pdf, Bilder) in Nachrichten
+                let mut local_candidates: Vec<&str> = Vec::new();
                 for cap in win_path_re.captures_iter(content) {
-                    let raw = cap[1].trim_end_matches(['.', ',', ';', ':']);
+                    if let Some(m) = cap.get(1) {
+                        local_candidates.push(m.as_str());
+                    }
+                }
+                for cap in posix_path_re.captures_iter(content) {
+                    if let Some(m) = cap.get(1) {
+                        let valid_prefix = m.start() == 0
+                            || content[..m.start()]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
+                        if valid_prefix {
+                            local_candidates.push(m.as_str());
+                        }
+                    }
+                }
+                for cand in local_candidates {
+                    let raw = cand.trim_end_matches(['.', ',', ';', ':']);
                     let p = Path::new(raw);
                     if !p.is_file() {
                         continue;

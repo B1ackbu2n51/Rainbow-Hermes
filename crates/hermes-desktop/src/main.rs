@@ -80,7 +80,6 @@ async fn main() -> Result<()> {
     hermes_state::runtime_log::init_tracing_subscriber();
     println!("==========================================");
     println!("   ☤ Rusty Hermes Desktop App gestartet   ");
-    hermes_state::runtime_log::init_tracing_subscriber();
     println!("==========================================");
 
     // WP-8.1: Single-Instance — ein zweiter Start fokussiert das bestehende Fenster und beendet sich.

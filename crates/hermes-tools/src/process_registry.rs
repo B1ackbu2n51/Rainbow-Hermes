@@ -122,8 +122,49 @@ impl ProcessRegistry {
         working_dir: Option<&str>,
         owner_session: Option<&str>,
     ) -> anyhow::Result<JobInfo> {
+        let limits = crate::sandbox::SandboxLimits::default().with_working_dir(working_dir);
+        self.spawn_for_session_with_limits(cmd, working_dir, owner_session, &limits)
+    }
+
+    /// Startet einen Hintergrund-Job mit expliziten OS-Sandbox-Limits (Job Objects / Landlock / RLIMIT_AS).
+    pub fn spawn_for_session_with_limits(
+        &self,
+        cmd: &str,
+        working_dir: Option<&str>,
+        owner_session: Option<&str>,
+        limits: &crate::sandbox::SandboxLimits,
+    ) -> anyhow::Result<JobInfo> {
+        self.spawn_for_session_sandboxed(
+            cmd,
+            working_dir,
+            owner_session,
+            &crate::sandbox::SandboxBackend::Os,
+            limits,
+        )
+    }
+
+    /// Startet einen Hintergrund-Job unter `SandboxBackend` (`os`/`bwrap`/`docker`/`podman`) und `SandboxLimits`.
+    pub fn spawn_for_session_sandboxed(
+        &self,
+        cmd: &str,
+        working_dir: Option<&str>,
+        owner_session: Option<&str>,
+        backend: &crate::sandbox::SandboxBackend,
+        limits: &crate::sandbox::SandboxLimits,
+    ) -> anyhow::Result<JobInfo> {
         let ps_script;
-        let mut c = if cfg!(target_os = "windows") {
+        let mut c = if let Some((prog, args)) =
+            crate::sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+        {
+            let mut c = Command::new(prog);
+            c.args(args);
+            c
+        } else if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
+            anyhow::bail!(
+                "Sandbox-Backend {:?} konnte Hintergrund-Befehl nicht kapseln (Fail-Closed, Arbeitsverzeichnis ungültig?)",
+                backend
+            );
+        } else if cfg!(target_os = "windows") {
             ps_script = crate::ToolExecutor::build_powershell_utf8_script(cmd);
             let mut c = Command::new("powershell");
             c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
@@ -133,16 +174,18 @@ impl ProcessRegistry {
             c.args(["-c", cmd]);
             c
         };
-        if let Some(dir) = working_dir {
+        if matches!(backend, crate::sandbox::SandboxBackend::Os)
+            && let Some(dir) = working_dir
+        {
             c.current_dir(dir);
         }
         c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         crate::sanitize_child_env(&mut c);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
-        let limits = crate::sandbox::SandboxLimits::default();
-        crate::sandbox::configure_unix_process_group(&mut c, &limits);
-        let mut job_guard = crate::sandbox::ChildJobGuard::new(&limits);
+        let effective_limits = limits.clone().with_working_dir(working_dir);
+        crate::sandbox::configure_unix_process_group(&mut c, &effective_limits);
+        let mut job_guard = crate::sandbox::ChildJobGuard::new(&effective_limits);
 
         let mut child = c
             .spawn()

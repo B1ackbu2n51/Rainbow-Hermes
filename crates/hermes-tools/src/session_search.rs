@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 /// Hidden from browsing/searching — integrations, delegate subagent runs, kanban workers.
-const HIDDEN_SESSION_SOURCES: &[&str] = &["kanban", "subagent", "tool"];
+const HIDDEN_SESSION_SOURCES: &[&str] = &["kanban", "subagent", "delegation", "tool"];
 /// Searchable but demoted below interactive sessions in discover ranking (upstream #19434).
 const DEMOTED_SESSION_SOURCES: &[&str] = &["cron"];
 /// Read-shape per-message content cap.
@@ -42,7 +42,12 @@ const BOUNDARY_END_REASONS: &[&str] = &[
     "new_session",
 ];
 /// Compaction handoff summaries; excluded from bookends.
-const COMPACTION_PREFIXES: &[&str] = &["[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:"];
+const COMPACTION_PREFIXES: &[&str] = &[
+    "[CONTEXT COMPACTION",
+    "[CONTEXT-COMPACTION]",
+    "[MICRO-COMPACTION]",
+    "[CONTEXT SUMMARY]:",
+];
 
 static RELATIVE_BOUND_RE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"^(\d+)\s*([hdwHDW])$").unwrap());

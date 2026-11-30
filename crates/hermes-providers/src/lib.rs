@@ -767,6 +767,10 @@ impl InferenceProvider {
 
     /// Ruft ein OpenAI-kompatibles `/v1/embeddings`-Endpoint für lokales Hybrid-RAG auf.
     pub async fn embed_text(&self, model: &str, input: &str) -> Result<Vec<f32>> {
+        let trimmed_input: String = input.chars().take(8192).collect();
+        if trimmed_input.trim().is_empty() {
+            return Err(anyhow::anyhow!("Embeddings-Eingabe darf nicht leer sein"));
+        }
         let base = self.base_url.trim_end_matches('/');
         let url = if base.ends_with("/v1") {
             format!("{}/embeddings", base)
@@ -775,7 +779,7 @@ impl InferenceProvider {
         };
         let mut req = self.client.post(&url).json(&serde_json::json!({
             "model": model,
-            "input": input,
+            "input": trimmed_input,
         }));
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
@@ -792,10 +796,19 @@ impl InferenceProvider {
         let arr = val["data"][0]["embedding"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Embeddings-Antwort enthält kein data[0].embedding"))?;
-        Ok(arr
-            .iter()
-            .filter_map(|v| v.as_f64().map(|x| x as f32))
-            .collect())
+        if arr.is_empty() {
+            return Err(anyhow::anyhow!("Embeddings-Vektor ist leer"));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let Some(f) = v.as_f64().map(|x| x as f32).filter(|x| x.is_finite()) else {
+                return Err(anyhow::anyhow!(
+                    "Embeddings-Vektor enthält ungültigen/nicht-endlichen Float-Wert"
+                ));
+            };
+            out.push(f);
+        }
+        Ok(out)
     }
 
     fn build_anthropic_request(
@@ -814,6 +827,84 @@ impl InferenceProvider {
                 Some("system") => {
                     if let Some(c) = m["content"].as_str() {
                         system_parts.push(c.to_string());
+                    }
+                }
+                Some("assistant") => {
+                    let mut blocks = Vec::new();
+                    if let Some(txt) = m.get("content").and_then(|v| v.as_str())
+                        && !txt.is_empty()
+                    {
+                        blocks.push(json!({ "type": "text", "text": txt }));
+                    } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+                        for b in arr {
+                            blocks.push(b.clone());
+                        }
+                    }
+                    if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let id = tc["id"].as_str().unwrap_or("toolu_0");
+                            let name = tc["function"]["name"]
+                                .as_str()
+                                .or_else(|| tc["name"].as_str())
+                                .unwrap_or("tool");
+                            let input: Value = tc["function"]["arguments"]
+                                .as_str()
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .or_else(|| tc["function"]["arguments"].clone().as_object().map(|o| Value::Object(o.clone())))
+                                .unwrap_or_else(|| json!({}));
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": input,
+                            }));
+                        }
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": "" }));
+                    }
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": blocks,
+                    }));
+                }
+                Some("tool") => {
+                    let tool_use_id = m["tool_call_id"].as_str().unwrap_or("toolu_0");
+                    let content_str = m["content"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| m["content"].to_string());
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": content_str,
+                    });
+                    // Aufeinanderfolgende Tool-Ergebnisse in einer einzelnen Anthropic-User-Nachricht bündeln.
+                    let can_merge = msgs
+                        .last()
+                        .is_some_and(|prev| {
+                            prev["role"].as_str() == Some("user")
+                                && prev["content"]
+                                    .as_array()
+                                    .is_some_and(|arr| {
+                                        arr.first()
+                                            .and_then(|b| b["type"].as_str())
+                                            == Some("tool_result")
+                                    })
+                        });
+                    if can_merge {
+                        if let Some(arr) = msgs
+                            .last_mut()
+                            .and_then(|p| p.get_mut("content"))
+                            .and_then(|c| c.as_array_mut())
+                        {
+                            arr.push(block);
+                        }
+                    } else {
+                        msgs.push(json!({
+                            "role": "user",
+                            "content": [block],
+                        }));
                     }
                 }
                 _ => msgs.push(json!({

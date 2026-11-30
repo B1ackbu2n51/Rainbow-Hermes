@@ -140,14 +140,15 @@
         }
     }
 
-    async function steer(id, rawText) {
+    async function steer(id, rawText, interruptFlag) {
         const text = String(rawText !== undefined ? rawText : (drafts.get(id) || '')).trim();
         if (!id || !text || typeof fetch !== 'function') return false;
+        const interrupt = !!interruptFlag;
         try {
             const res = await fetch(`${getApiBase()}/api/delegations/${encodeURIComponent(id)}/steer`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text })
+                body: JSON.stringify({ text, interrupt })
             });
             const data = res ? await res.json().catch(() => null) : null;
             if (!res || !res.ok || !data || !data.ok) {
@@ -156,7 +157,7 @@
                 return false;
             }
             drafts.set(id, '');
-            feedbackMap.set(id, { msg: 'Steering an Subagent gesendet ✓', error: false });
+            feedbackMap.set(id, { msg: interrupt ? 'Interrupt-Steer an Subagent gesendet ⚡' : 'Steering an Subagent gesendet ✓', error: false });
             render();
             fetchTail(id);
             return true;
@@ -347,7 +348,8 @@
                 const controlsHtml = isLive ? `
                     <div class="h-subagent-controls">
                         <input type="text" class="h-queue-edit-input h-subagent-steer-input" data-sub-id="${esc(it.id)}" value="${esc(draftVal)}" placeholder="Hinweis / Steer an Subagent senden…" />
-                        <button type="button" class="h-subagent-btn-primary" data-sub-action="steer" data-sub-id="${esc(it.id)}">⚡ Steer</button>
+                        <button type="button" class="h-subagent-btn-primary" data-sub-action="steer" data-sub-id="${esc(it.id)}" title="Sanfte Kurskorrektur einspeisen">🧭 Steer</button>
+                        <button type="button" class="h-subagent-btn-primary" style="background:#d97706;" data-sub-action="steer-interrupt" data-sub-id="${esc(it.id)}" title="Laufendes Streaming sofort unterbrechen und umlenken">⚡ Interrupt</button>
                         <button type="button" class="h-subagent-btn-danger" data-sub-action="interrupt" data-sub-id="${esc(it.id)}">⏹ Stop</button>
                     </div>
                     ${fb ? `<div class="h-subagent-feedback ${fb.error ? 'is-error' : ''}">${esc(fb.msg)}</div>` : ''}
@@ -428,7 +430,10 @@
                         render();
                     } else if (act === 'steer' && id) {
                         const inp = bar.querySelector(`.h-subagent-steer-input[data-sub-id="${id}"]`);
-                        steer(id, inp ? inp.value : '');
+                        steer(id, inp ? inp.value : '', false);
+                    } else if (act === 'steer-interrupt' && id) {
+                        const inp = bar.querySelector(`.h-subagent-steer-input[data-sub-id="${id}"]`);
+                        steer(id, inp ? inp.value : '', true);
                     } else if (act === 'interrupt' && id) {
                         interrupt(id);
                     } else if (act === 'open-child') {

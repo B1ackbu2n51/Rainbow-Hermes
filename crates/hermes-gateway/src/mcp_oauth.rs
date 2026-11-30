@@ -266,14 +266,18 @@ impl McpOAuthRegistry {
         if candidates.is_empty() {
             return Err(CallbackError::Expired);
         }
-        // Match by constant-time state comparison when both sides carry a state.
+        // Require a valid constant-time state match on every callback (fail-closed on missing state).
         let flow_id = match &state {
-            Some(s) => candidates
+            Some(s) if !s.trim().is_empty() => candidates
                 .into_iter()
                 .find(|f| f.state_matches(s))
                 .map(|f| f.flow_id.clone())
                 .ok_or(CallbackError::Rejected("state mismatch".to_string()))?,
-            None => candidates.into_iter().next().unwrap().flow_id.clone(),
+            _ => {
+                return Err(CallbackError::Rejected(
+                    "missing oauth state parameter".to_string(),
+                ));
+            }
         };
         let Some(tx) = self.flows.get_mut(&flow_id).and_then(|f| f.take_callback_tx()) else {
             return Err(CallbackError::Rejected(
@@ -327,32 +331,18 @@ pub fn random_token(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
-/// Fills `buf` with OS entropy (urandom on Unix, SplitMix fallback seeded from clock + pid on
-/// Windows — adequate for PKCE verifiers and state nonces).
+/// Fills `buf` with cryptographically secure OS entropy via `ring::rand::SystemRandom`.
 fn fill_random(buf: &mut [u8]) {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(buf).is_ok() {
-                return;
-            }
-        }
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    if rng.fill(buf).is_ok() {
+        return;
     }
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0x9e3779b97f4a7c15)
-        ^ ((std::process::id() as u128) << 64);
-    let mut state = seed | 1;
-    for b in buf.iter_mut() {
-        // SplitMix64 step.
-        state = state.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^= z >> 31;
-        *b = (z & 0xff) as u8;
+    // Defensive fallback via UUID v4 OS CSPRNG if ring ever fails.
+    for chunk in buf.chunks_mut(16) {
+        let u = uuid::Uuid::new_v4();
+        let bytes = u.as_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
 }
 
@@ -821,6 +811,15 @@ mod tests {
         reg.install_callback(&id, tx, Some("state-abc".into()));
         reg.with_flow(&id, |f| f.publish_authorization_url("https://auth/x".into()));
 
+        // Missing or blank state → rejected fail-closed (channel untouched).
+        assert!(matches!(
+            reg.deliver_callback("srv", Some("code".into()), None, None),
+            Err(CallbackError::Rejected(_))
+        ));
+        assert!(matches!(
+            reg.deliver_callback("srv", Some("code".into()), Some("   ".into()), None),
+            Err(CallbackError::Rejected(_))
+        ));
         // Wrong state → rejected (channel untouched).
         assert!(matches!(
             reg.deliver_callback("srv", Some("code".into()), Some("wrong".into()), None),

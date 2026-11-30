@@ -2027,6 +2027,62 @@
         }
 
         /* ── WP-8.2a: Markdown (marked + DOMPurify) & Code-Highlighting (highlight.js) ── */
+        function isAllowedMarkdownMediaUrl(rawUrl) {
+            const u = String(rawUrl || '').trim();
+            if (!u || u.startsWith('#')) return true;
+            // Relative local paths (excluding protocol-relative //evil.example)
+            if ((u.startsWith('/') && !u.startsWith('//')) || u.startsWith('./') || u.startsWith('../')) {
+                return true;
+            }
+            const lower = u.toLowerCase();
+            if (lower.startsWith('data:image/') || lower.startsWith('blob:') || lower.startsWith('tauri://')) {
+                return true;
+            }
+            if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(u)) {
+                return true;
+            }
+            // Reject external https://, http://, //, javascript:, file:, etc. (prevents Markdown image exfiltration).
+            return false;
+        }
+
+        function sanitizeHermesMarkdownHtml(rawHtml) {
+            const clean = (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function')
+                ? window.DOMPurify.sanitize(String(rawHtml || ''), {
+                    ADD_ATTR: ['target', 'data-preview-target', 'data-preview-title', 'data-preview-height', 'data-preview-kind', 'data-media-target']
+                })
+                : String(rawHtml || '');
+            // Strip external media attributes on img/source/video/audio/image tags (defense-in-depth beyond CSP).
+            return clean.replace(/<(img|source|video|audio|image)\b([^>]*)>/gi, (full, tag, attrs) => {
+                let blocked = false;
+                const safeAttrs = attrs.replace(
+                    /\s+(src|srcset|poster|xlink:href|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+                    (attrMatch, attrName, dq, sq, bare) => {
+                        const val = dq !== undefined ? dq : (sq !== undefined ? sq : (bare || ''));
+                        const lowerAttr = attrName.toLowerCase();
+                        if (lowerAttr === 'srcset') {
+                            const candidates = val.split(',').map(s => s.trim()).filter(Boolean);
+                            const allOk = candidates.every(part => isAllowedMarkdownMediaUrl(part.split(/\s+/)[0]));
+                            if (!allOk) {
+                                blocked = true;
+                                return '';
+                            }
+                            return attrMatch;
+                        }
+                        if (!isAllowedMarkdownMediaUrl(val)) {
+                            blocked = true;
+                            return '';
+                        }
+                        return attrMatch;
+                    }
+                );
+                return blocked
+                    ? `<${tag}${safeAttrs} data-blocked-external-src="1">`
+                    : `<${tag}${safeAttrs}>`;
+            });
+        }
+        window.isAllowedMarkdownMediaUrl = isAllowedMarkdownMediaUrl;
+        window.sanitizeHermesMarkdownHtml = sanitizeHermesMarkdownHtml;
+
         function renderMarkdown(text) {
             if (!text) return '';
             try {
@@ -2035,8 +2091,8 @@
                         ? window.HermesArtifacts.preprocessMarkdownDirectives(String(text))
                         : String(text);
                     const raw = marked.parse(preparedText, { breaks: true });
-                    // Sanitize: kein rohes HTML/Scripting aus Modell-Ausgaben.
-                    return DOMPurify.sanitize(raw, { ADD_ATTR: ['target', 'data-preview-target', 'data-preview-title', 'data-preview-height', 'data-preview-kind', 'data-media-target'] });
+                    // Sanitize: kein rohes HTML/Scripting und keine externen Markdown-Tracking-Bilder aus Modell-Ausgaben.
+                    return sanitizeHermesMarkdownHtml(raw);
                 }
             } catch (e) {
                 console.warn('[markdown] render failed:', e);

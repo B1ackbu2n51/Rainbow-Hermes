@@ -4,7 +4,50 @@ use anyhow::{Context, Result};
 use hermes_state::{GoalRecord, StateDb};
 use hermes_tools::{GuardrailConfig, ToolExecutor};
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// Per-Goal Concurrency-Guard verhindert parallele Doppel-Schritte auf demselben Ziel.
+static ACTIVE_GOAL_STEPS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct GoalStepGuard {
+    goal_id: String,
+}
+
+impl GoalStepGuard {
+    fn try_acquire(goal_id: &str) -> Option<Self> {
+        let mut set = ACTIVE_GOAL_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(goal_id.to_string()) {
+            Some(Self {
+                goal_id: goal_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for GoalStepGuard {
+    fn drop(&mut self) {
+        let mut set = ACTIVE_GOAL_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.goal_id);
+    }
+}
+
+/// Prüft, ob ein globaler Not-Aus / Pause-Flag (`pause.active`) gesetzt ist.
+pub fn is_system_paused(db: &StateDb) -> bool {
+    let Ok(Some(raw)) = db.get_config("pause.active") else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "true" | "1") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|v| v.get("at").is_some())
+}
 
 pub fn emit_goal_updated(goal: &GoalRecord) {
     emit_agent_event(json!({
@@ -22,10 +65,89 @@ pub fn emit_goal_updated(goal: &GoalRecord) {
     }));
 }
 
+/// Führt den optionalen `verify_command` eines Ziels unter Guardrails + Sandbox aus.
+/// Ohne `verify_command` wird `("achieved", true, Some("Manuell / ohne Verifikationsbefehl abgeschlossen"))` zurückgegeben,
+/// wenn `mark_achieved_without_command` true ist.
+pub async fn verify_goal_completion(
+    db: &Arc<StateDb>,
+    goal: &GoalRecord,
+    mark_achieved_without_command: bool,
+) -> (&'static str, bool, Option<String>) {
+    let Some(vcmd) = goal
+        .verify_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return if mark_achieved_without_command {
+            ("achieved", true, Some("Abgeschlossen (kein verify_command konfiguriert)".to_string()))
+        } else {
+            ("active", false, None)
+        };
+    };
+
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = GuardrailConfig::from_configs(&configs);
+    if let Some(reason) = guardrails
+        .destructive_block_reason(vcmd)
+        .or_else(|| guardrails.command_blocked_path_reason(vcmd))
+    {
+        return (
+            "blocked",
+            false,
+            Some(format!("verify_command durch Guardrails blockiert: {}", reason)),
+        );
+    }
+    if let Some(ref wp) = goal.worktree_path
+        && !wp.trim().is_empty()
+        && guardrails.path_blocked(wp)
+    {
+        return (
+            "blocked",
+            false,
+            Some(format!("worktree_path durch Guardrails blockiert: {}", wp)),
+        );
+    }
+
+    let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+    let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
+        .with_working_dir(goal.worktree_path.as_deref());
+    match ToolExecutor::execute_sandboxed_command(
+        vcmd,
+        goal.worktree_path.as_deref(),
+        &sb_backend,
+        &sb_limits,
+        120,
+    )
+    .await
+    {
+        Ok(res) if res.exit_code == 0 => (
+            "achieved",
+            true,
+            Some(format!(
+                "PASS (exit 0): {}",
+                ToolExecutor::clip_tool_output(&guardrails.redact_output(&res.output), 1500)
+            )),
+        ),
+        Ok(res) => (
+            "active",
+            false,
+            Some(format!(
+                "FAIL (exit {}): {}",
+                res.exit_code,
+                ToolExecutor::clip_tool_output(&guardrails.redact_output(&res.output), 1500)
+            )),
+        ),
+        Err(e) => ("active", false, Some(format!("ERROR: {}", e))),
+    }
+}
+
 /// Führt einen autonomen Ziel-Zyklus aus:
-/// 1. Budget-Check (`max_steps`, `max_tokens`, `max_duration_secs`) → `paused_budget`
-/// 2. Checkpoint-Snapshot + Agent-Turn
-/// 3. Unabhängiges `verify_command`-Verifier-Gate (unter Guardrails) → `achieved` / `active` / `blocked`.
+/// 1. Concurrency- & ESTOP-Guard (`ACTIVE_GOAL_STEPS`, `pause.active`)
+/// 2. Budget-Check (`max_steps`, `max_tokens`, `max_duration_secs`) → `paused_budget`
+/// 3. Checkpoint-Snapshot + Agent-Turn
+/// 4. Unabhängiges `verify_command`-Verifier-Gate (unter Guardrails) → `achieved` / `active` / `blocked`
+/// 5. Auto-Run-Scheduling (`wake_at` setzen, wenn `goals.auto_run != "false"` und noch aktiv).
 pub async fn run_goal_step(
     agent: &AgentLoop,
     db: &Arc<StateDb>,
@@ -38,6 +160,12 @@ pub async fn run_goal_step(
     if matches!(goal.status.as_str(), "achieved" | "cancelled" | "failed") {
         return Ok(goal);
     }
+    if is_system_paused(db) {
+        return Ok(goal);
+    }
+    let Some(_step_guard) = GoalStepGuard::try_acquire(&goal.id) else {
+        return Ok(goal);
+    };
 
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     if goal.steps_used >= goal.max_steps
@@ -77,7 +205,8 @@ pub async fn run_goal_step(
          Zielsetzung: {}\n\
          Definition of Done: {}\n\
          {}\
-         Führe den nächsten konkreten Arbeitsschritt aus, prüfe das Ergebnis und berichte knapp den aktuellen Stand.",
+         Führe den nächsten konkreten Arbeitsschritt aus, prüfe das Ergebnis und berichte knapp den aktuellen Stand. \
+         Wenn die Definition of Done vollständig erfüllt ist, kannst du das Ziel über `goal_manage(action=\"complete\", goal_id=\"{}\")` abschließen.",
         goal.title,
         goal.id,
         goal.steps_used + 1,
@@ -88,61 +217,33 @@ pub async fn run_goal_step(
         } else {
             goal.definition_of_done.trim()
         },
-        prev_verif
+        prev_verif,
+        goal.id
     );
 
     let out = agent.run_turn(&goal.session_id, &step_prompt).await?;
     let tokens_delta = out.prompt_tokens.saturating_add(out.completion_tokens) as i64;
 
-    let mut new_status = "active";
-    let mut finished = false;
-    let mut verification_note: Option<String> = None;
-
-    if let Some(ref vcmd) = goal
-        .verify_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    // Prüfen, ob das Modell das Ziel bereits selbst via `goal_manage(complete/cancel/pause)` beendet hat.
+    if let Ok(Some(latest)) = db.get_goal(&goal.id)
+        && matches!(latest.status.as_str(), "achieved" | "cancelled" | "paused")
     {
-        let configs = db.get_all_configs().unwrap_or_default();
-        let guardrails = GuardrailConfig::from_configs(&configs);
-        if let Some(reason) = guardrails
-            .destructive_block_reason(vcmd)
-            .or_else(|| guardrails.command_blocked_path_reason(vcmd))
-        {
-            new_status = "blocked";
-            verification_note = Some(format!("verify_command durch Guardrails blockiert: {}", reason));
-        } else {
-            match ToolExecutor::execute_command_with_timeout(
-                vcmd,
-                goal.worktree_path.as_deref(),
-                120,
-            )
-            .await
-            {
-                Ok(res) if res.exit_code == 0 => {
-                    new_status = "achieved";
-                    finished = true;
-                    verification_note = Some(format!(
-                        "PASS (exit 0): {}",
-                        ToolExecutor::clip_tool_output(&res.output, 1500)
-                    ));
-                }
-                Ok(res) => {
-                    verification_note = Some(format!(
-                        "FAIL (exit {}): {}",
-                        res.exit_code,
-                        ToolExecutor::clip_tool_output(&res.output, 1500)
-                    ));
-                }
-                Err(e) => {
-                    verification_note = Some(format!("ERROR: {}", e));
-                }
-            }
-        }
+        let updated = db
+            .record_goal_cycle(
+                &goal.id,
+                tokens_delta,
+                &latest.status,
+                latest.last_verification.as_deref(),
+                matches!(latest.status.as_str(), "achieved" | "cancelled"),
+            )?
+            .unwrap_or(latest);
+        emit_goal_updated(&updated);
+        return Ok(updated);
     }
 
-    let updated = db
+    let (new_status, finished, verification_note) = verify_goal_completion(db, &goal, false).await;
+
+    let mut updated = db
         .record_goal_cycle(
             &goal.id,
             tokens_delta,
@@ -151,6 +252,32 @@ pub async fn run_goal_step(
             finished,
         )?
         .unwrap_or(goal);
+
+    // Auto-Run: nächstes Wakeup planen, wenn noch aktiv und Budget nicht ausgeschöpft
+    if updated.status == "active"
+        && updated.steps_used < updated.max_steps
+        && updated.tokens_used < updated.max_tokens
+        && updated.wake_at.is_none()
+        && updated.wake_event.is_none()
+    {
+        let configs = db.get_all_configs().unwrap_or_default();
+        let auto_run = configs
+            .get("goals.auto_run")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+            .unwrap_or(true);
+        if auto_run {
+            let interval_secs = configs
+                .get("goals.step_interval_secs")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(30)
+                .clamp(5, 3600) as f64;
+            let next_wake = (chrono::Utc::now().timestamp_millis() as f64 / 1000.0) + interval_secs;
+            if let Ok(Some(w)) = db.set_goal_wake(&updated.id, Some(next_wake), None) {
+                updated = w;
+            }
+        }
+    }
+
     emit_goal_updated(&updated);
     Ok(updated)
 }

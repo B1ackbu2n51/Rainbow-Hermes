@@ -434,6 +434,12 @@ impl GatewayServer {
         if target.is_empty() || content.is_empty() {
             return Json(json!({ "ok": false, "error": "session_id und content erforderlich" }));
         }
+        if content.chars().count() > 8192 {
+            return Json(json!({
+                "ok": false,
+                "error": "Inbox-Nachricht überschreitet das Limit von 8192 Zeichen."
+            }));
+        }
         let from_sid = body["from_session_id"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty());
         let interrupt = body["interrupt"].as_bool().unwrap_or(false);
         let attachments: Vec<hermes_types::Attachment> = body
@@ -501,10 +507,17 @@ impl GatewayServer {
         Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> Json<serde_json::Value> {
         let platform = params.get("platform").map(|s| s.trim()).filter(|s| !s.is_empty());
-        match state.db.list_pending_pairings(platform) {
-            Ok(pairings) => Json(json!({ "ok": true, "pairings": pairings })),
-            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
-        }
+        let pending = match state.db.list_pending_pairings(platform) {
+            Ok(p) => p,
+            Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+        };
+        let approved = state.db.list_approved_pairings(platform).unwrap_or_default();
+        Json(json!({
+            "ok": true,
+            "pairings": pending,
+            "pending": pending,
+            "approved": approved
+        }))
     }
 
     pub(super) async fn platforms_pairing_approve_handler(
@@ -525,7 +538,35 @@ impl GatewayServer {
                 );
                 Json(json!({ "ok": true, "pairing": rec }))
             }
-            Ok(None) => Json(json!({ "ok": false, "error": format!("Pairing-Code '{}' nicht gefunden", code.trim()) })),
+            Ok(None) => Json(json!({ "ok": false, "error": format!("Pairing-Code '{}' nicht gefunden oder abgelaufen", code.trim()) })),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        }
+    }
+
+    pub(super) async fn platforms_pairing_revoke_handler(
+        State(state): State<AppState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let platform = body["platform"].as_str().unwrap_or("").trim();
+        let user_id = body["user_id"].as_str().unwrap_or("").trim();
+        if platform.is_empty() || user_id.is_empty() {
+            return Json(json!({ "ok": false, "error": "platform und user_id erforderlich" }));
+        }
+        match state.db.revoke_platform_pairing(platform, user_id) {
+            Ok(revoked) => {
+                if revoked {
+                    let _ = state.event_bus.send(
+                        json!({
+                            "type": "platform_pairing_revoked",
+                            "platform": platform,
+                            "user_id": user_id,
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        })
+                        .to_string(),
+                    );
+                }
+                Json(json!({ "ok": true, "revoked": revoked }))
+            }
             Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
         }
     }

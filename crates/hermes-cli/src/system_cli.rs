@@ -1167,22 +1167,32 @@ pub fn cmd_update(db: &StateDb, check: bool) -> Result<i32> {
             let cur = result.get("current_version").or_else(|| result.get("from")).and_then(Value::as_str).unwrap_or("?");
             let latest = result.get("latest_version").or_else(|| result.get("to")).and_then(Value::as_str).unwrap_or("?");
             let url = result.get("release_url").and_then(Value::as_str).unwrap_or("");
-            if result.get("updated").and_then(Value::as_bool) == Some(true) {
+            if result.get("staged").and_then(Value::as_bool) == Some(true)
+                || result.get("updated").and_then(Value::as_bool) == Some(true)
+            {
+                let staged = result.get("staged").and_then(Value::as_bool) == Some(true);
                 println!(
-                    "{} GitHub-Update ({}): v{} → v{}",
+                    "{} GitHub-Update ({}): v{} → v{}{}",
                     "✔".green(),
                     repo,
                     cur,
-                    latest
+                    latest,
+                    if staged { " (verifiziert & bereitgestellt — manueller Start erforderlich)" } else { "" }
                 );
                 if let Some(p) = result.get("downloaded_path").and_then(Value::as_str) {
                     println!("  Installer: {p}");
                 }
                 if let Some(s) = result.get("sha256").and_then(Value::as_str) {
                     let verified = result.get("checksum_verified").and_then(Value::as_bool);
-                    println!("  SHA-256: {s} (verifiziert: {:?})", verified);
+                    let sig_ok = result.get("signature_verified").and_then(Value::as_bool);
+                    println!("  SHA-256: {s} (Checksum: {:?}, Signatur: {:?})", verified, sig_ok);
                 }
-                if result.get("launched").and_then(Value::as_bool) == Some(true) {
+                if result.get("requires_confirmation").and_then(Value::as_bool) == Some(true) {
+                    println!(
+                        "  {} Kein automatischer Start. Manuell ausführen oder in der UI / via `POST /api/update/launch {{\"confirm\":true}}` bestätigen.",
+                        "ℹ".yellow()
+                    );
+                } else if result.get("launched").and_then(Value::as_bool) == Some(true) {
                     println!("  {} Installer wurde gestartet.", "▶".cyan());
                 }
             } else if result.get("update_available").and_then(Value::as_bool) == Some(true) {

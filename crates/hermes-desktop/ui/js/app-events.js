@@ -304,7 +304,11 @@
                 if (typeof pushNotification === 'function') {
                     pushNotification('🔐', 'Plattform-Pairing erforderlich', `${data.platform || 'Plattform'} Code: ${data.code || '?'}`, data.session_id);
                 }
+                if (typeof loadPairingLists === 'function') loadPairingLists();
+            } else if (data.type === 'platform_pairing_approved' || data.type === 'platform_pairing_revoked') {
+                if (typeof loadPairingLists === 'function') loadPairingLists();
             } else if (data.type === 'session_inbox_message') {
+                if (typeof refreshSessionInbox === 'function') refreshSessionInbox();
                 if (typeof showButterbarNotice === 'function' && !data.delivered_live) {
                     showButterbarNotice(`📨 Neue Inbox-Nachricht für ${data.session_id || 'Session'}`);
                 }

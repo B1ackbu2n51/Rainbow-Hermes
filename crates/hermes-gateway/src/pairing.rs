@@ -67,17 +67,35 @@ impl PairingStore {
         &self.dir
     }
 
-    fn pending_path(&self, platform: &str) -> PathBuf {
-        self.dir.join("pending").join(format!("{platform}.json"))
+    /// Validiert einen Plattformnamen strikt gegen Path-Traversal (`^[a-z0-9_-]{1,32}$`).
+    pub fn is_valid_platform_name(platform: &str) -> bool {
+        !platform.is_empty()
+            && platform.len() <= 32
+            && platform
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
     }
 
-    fn approved_path(&self, platform: &str) -> PathBuf {
-        self.dir.join("approved").join(format!("{platform}.json"))
+    fn sanitize_platform_filename(platform: &str) -> Option<String> {
+        let low = platform.trim().to_ascii_lowercase();
+        Self::is_valid_platform_name(&low).then_some(low)
+    }
+
+    fn pending_path(&self, platform: &str) -> Option<PathBuf> {
+        let safe = Self::sanitize_platform_filename(platform)?;
+        Some(self.dir.join("pending").join(format!("{safe}.json")))
+    }
+
+    fn approved_path(&self, platform: &str) -> Option<PathBuf> {
+        let safe = Self::sanitize_platform_filename(platform)?;
+        Some(self.dir.join("approved").join(format!("{safe}.json")))
     }
 
     /// Lädt die Pending-Datei; ungültige/fehlende Dateien → leeres Schema.
     fn load_pending(&self, platform: &str) -> Value {
-        let path = self.pending_path(platform);
+        let Some(path) = self.pending_path(platform) else {
+            return json!({ "salt": "", "entries": {} });
+        };
         let raw = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
         match raw {
             Some(v) if v.get("entries").map(Value::is_object).unwrap_or(false) => v,
@@ -86,7 +104,9 @@ impl PairingStore {
     }
 
     fn save_pending(&self, platform: &str, data: &Value) {
-        let path = self.pending_path(platform);
+        let Some(path) = self.pending_path(platform) else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -94,7 +114,9 @@ impl PairingStore {
     }
 
     fn load_approved(&self, platform: &str) -> Value {
-        let path = self.approved_path(platform);
+        let Some(path) = self.approved_path(platform) else {
+            return json!({});
+        };
         let raw = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
         match raw {
             Some(v) if v.is_object() => v,
@@ -103,7 +125,9 @@ impl PairingStore {
     }
 
     fn save_approved(&self, platform: &str, data: &Value) {
-        let path = self.approved_path(platform);
+        let Some(path) = self.approved_path(platform) else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -117,14 +141,15 @@ impl PairingStore {
         if let Some(entries) = pending.get_mut("entries").and_then(Value::as_object_mut) {
             entries.retain(|_, e| e.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0) > now);
         }
-        self.save_pending(platform, &pending);
+        self.save_pending(&platform, &pending);
         pending
     }
 
     /// Erzeugt einen 8-char-Pairing-Code (upstream `generate_code`).
     /// None bei Rate-Limit/Max-Pending — hier: max. MAX_PENDING_PER_PLATFORM pro Plattform.
     pub fn generate_code(&self, platform: &str, user_id: &str, user_name: &str) -> Option<String> {
-        let mut pending = self.cleanup_expired(platform);
+        let platform = Self::sanitize_platform_filename(platform)?;
+        let mut pending = self.cleanup_expired(&platform);
 
         // Per-Datei-Salt sicherstellen — VOR dem mutablen Borrow der Entries.
         if pending.get("salt").and_then(Value::as_str).unwrap_or("").is_empty() {
@@ -157,7 +182,7 @@ impl PairingStore {
                 "expires_at": now + CODE_TTL_SECS,
             }),
         );
-        self.save_pending(platform, &pending);
+        self.save_pending(&platform, &pending);
         Some(code)
     }
 
@@ -196,7 +221,7 @@ impl PairingStore {
 
         // Pending-Eintrag entfernen.
         entries.remove(&user_id);
-        self.save_pending(platform, &pending);
+        self.save_pending(&platform, &pending);
 
         Some(json!({
             "platform": platform,
@@ -288,9 +313,12 @@ impl PairingStore {
                 })
                 .unwrap_or_default();
         };
+        let Some(safe_p) = Self::sanitize_platform_filename(p) else {
+            return Vec::new();
+        };
         let dir = self.dir.join(dir_name);
-        if dir.join(format!("{p}.json")).exists() {
-            vec![p.to_string()]
+        if dir.join(format!("{safe_p}.json")).exists() {
+            vec![safe_p]
         } else {
             Vec::new()
         }
@@ -320,29 +348,142 @@ fn store() -> PairingStore {
     PairingStore::new(hermes_home().join("pairing"))
 }
 
-/// GET /api/pairing/pending — Pending-Codes (ohne Hashes).
-async fn pairing_pending_handler(Query(q): Query<PlatformQuery>) -> Json<Value> {
-    let pending = store().list_pending(q.platform.as_deref());
+/// GET /api/pairing/pending — Pending-Codes aus File-Store + SQLite `platform_pairing` (ohne Hashes).
+async fn pairing_pending_handler(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    Query(q): Query<PlatformQuery>,
+) -> Json<Value> {
+    let mut pending = store().list_pending(q.platform.as_deref());
+    let mut seen: std::collections::HashSet<(String, String)> = pending
+        .iter()
+        .filter_map(|v| {
+            Some((
+                v["platform"].as_str()?.to_ascii_lowercase(),
+                v["user_id"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    if let Ok(db_rows) = state.db.list_pending_pairings(q.platform.as_deref()) {
+        for r in db_rows {
+            let key = (r.platform.to_ascii_lowercase(), r.user_id.clone());
+            if seen.insert(key) {
+                pending.push(json!({
+                    "platform": r.platform,
+                    "user_id": r.user_id,
+                    "user_name": r.username,
+                    "code": r.code,
+                    "created_at": r.created_at,
+                    "expires_at": r.created_at + hermes_state::PAIRING_CODE_TTL_SECS,
+                    "source": "sqlite"
+                }));
+            }
+        }
+    }
     Json(json!({ "ok": true, "pending": pending }))
 }
 
-/// GET /api/pairing/approved — freigegebene Nutzer.
-async fn pairing_approved_handler(Query(q): Query<PlatformQuery>) -> Json<Value> {
-    let approved = store().list_approved(q.platform.as_deref());
+/// GET /api/pairing/approved — freigegebene Nutzer aus File-Store + SQLite `platform_pairing`.
+async fn pairing_approved_handler(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    Query(q): Query<PlatformQuery>,
+) -> Json<Value> {
+    let mut approved = store().list_approved(q.platform.as_deref());
+    let mut seen: std::collections::HashSet<(String, String)> = approved
+        .iter()
+        .filter_map(|v| {
+            Some((
+                v["platform"].as_str()?.to_ascii_lowercase(),
+                v["user_id"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    if let Ok(db_rows) = state.db.list_approved_pairings(q.platform.as_deref()) {
+        for r in db_rows {
+            let key = (r.platform.to_ascii_lowercase(), r.user_id.clone());
+            if seen.insert(key) {
+                approved.push(json!({
+                    "platform": r.platform,
+                    "user_id": r.user_id,
+                    "user_name": r.username,
+                    "approved_at": r.created_at,
+                    "source": "sqlite"
+                }));
+            }
+        }
+    }
     Json(json!({ "ok": true, "approved": approved }))
 }
 
-/// POST /api/pairing/approve — Code einlösen (upstream `hermes pairing approve`).
-async fn pairing_approve_handler(Json(body): Json<ApproveBody>) -> Json<Value> {
-    match store().approve_code(&body.platform, &body.code) {
-        Some(user) => Json(json!({ "ok": true, "user": user })),
-        None => Json(json!({ "ok": false, "error": "invalid or expired code" })),
+/// POST /api/pairing/approve — Code einlösen (File-Store + SQLite `platform_pairing`).
+async fn pairing_approve_handler(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    Json(body): Json<ApproveBody>,
+) -> Json<Value> {
+    if let Some(user) = store().approve_code(&body.platform, &body.code) {
+        let _ = state.event_bus.send(
+            json!({
+                "type": "platform_pairing_approved",
+                "platform": body.platform,
+                "user_id": user["user_id"],
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        return Json(json!({ "ok": true, "user": user }));
     }
+    if let Ok(Some(rec)) = state.db.approve_pairing_code(&body.code) {
+        if !body.platform.trim().is_empty()
+            && !rec.platform.eq_ignore_ascii_case(body.platform.trim())
+        {
+            // Restore if wrong platform was submitted? Actually approve only when platform matches.
+            let _ = state.db.revoke_platform_pairing(&rec.platform, &rec.user_id);
+            return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
+        }
+        let _ = state.event_bus.send(
+            json!({
+                "type": "platform_pairing_approved",
+                "platform": rec.platform,
+                "user_id": rec.user_id,
+                "code": rec.code,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        return Json(json!({
+            "ok": true,
+            "user": {
+                "platform": rec.platform,
+                "user_id": rec.user_id,
+                "user_name": rec.username,
+                "approved_at": rec.created_at
+            }
+        }));
+    }
+    Json(json!({ "ok": false, "error": "invalid or expired code" }))
 }
 
-/// POST /api/pairing/revoke — Nutzer entziehen (upstream `hermes pairing revoke`).
-async fn pairing_revoke_handler(Json(body): Json<RevokeBody>) -> Json<Value> {
-    let revoked = store().revoke(&body.platform, &body.user_id);
+/// POST /api/pairing/revoke — Nutzer in File-Store + SQLite entziehen.
+async fn pairing_revoke_handler(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    Json(body): Json<RevokeBody>,
+) -> Json<Value> {
+    let file_revoked = store().revoke(&body.platform, &body.user_id);
+    let db_revoked = state
+        .db
+        .revoke_platform_pairing(&body.platform, &body.user_id)
+        .unwrap_or(false);
+    let revoked = file_revoked || db_revoked;
+    if revoked {
+        let _ = state.event_bus.send(
+            json!({
+                "type": "platform_pairing_revoked",
+                "platform": body.platform,
+                "user_id": body.user_id,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+    }
     Json(json!({ "ok": true, "revoked": revoked }))
 }
 

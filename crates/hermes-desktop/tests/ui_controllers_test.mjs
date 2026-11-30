@@ -681,7 +681,7 @@ function loadController(ctx, filename) {
     HermesQueue.enqueue('Mid-Turn Steer', 'sess-target');
     steerBehavior = 'steer';
     assert.equal(await HermesQueue.sendNow(0), true);
-    assert.deepEqual(steered, [{ session_id: 'sess-target', message: 'Mid-Turn Steer' }]);
+    assert.deepEqual(steered, [{ session_id: 'sess-target', message: 'Mid-Turn Steer', attachments: [], interrupt: false }]);
     assert.deepEqual(appendedSteer, [{ sid: 'sess-target', text: 'Mid-Turn Steer' }]);
     assert.equal(HermesQueue.size(), 0);
 
@@ -2608,6 +2608,117 @@ function loadController(ctx, filename) {
     assert.ok(bridgeJs.includes('function initAuxThemeSync(') && bridgeJs.includes('hermes.activeThemeSnapshot'), 'native-bridge.js must sync auxiliary window themes via hermes.activeThemeSnapshot');
     assert.ok(appCss.includes('.pet-svg .pet-face { display: none; }') && appCss.includes('.aux-pet-avatar .pet-face-idle { display: inline; }'), 'app.css must hide inactive SVG faces globally and show idle face in aux pet overlay');
     assert.ok(appCss.includes('.aux-textarea {') && appCss.includes('background: var(--bg-input);'), '.aux-textarea must use var(--bg-input)');
+}
+
+// ---------------------------------------------------------------------------
+// 41. v0.2.5 Runtime Security & UX Tests (Markdown Exfil Guard, At-Rest Secrets, Queue Interrupt Steer)
+// ---------------------------------------------------------------------------
+{
+    // 41a. sanitizeHermesMarkdownHtml strips external https:// media URLs while allowing local/data URLs
+    const appCoreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const fnStart = appCoreSrc.indexOf('function isAllowedMarkdownMediaUrl(');
+    const fnEnd = appCoreSrc.indexOf('function renderMarkdown(', fnStart);
+    assert.ok(fnStart !== -1 && fnEnd > fnStart, 'must locate isAllowedMarkdownMediaUrl & sanitizeHermesMarkdownHtml');
+    const mdCtx = createSandbox();
+    mdCtx.sandbox.DOMPurify = { sanitize: (html) => html };
+    vm.runInContext(appCoreSrc.slice(fnStart, fnEnd), mdCtx.sandbox, { filename: 'app-core-md-guard.js' });
+
+    const cleaned = mdCtx.sandbox.sanitizeHermesMarkdownHtml(
+        '<img src="https://evil.example/leak.png?tok=123" alt="x">' +
+        '<img src="//evil.example/proto-rel.png">' +
+        '<video poster="https://evil.example/p.jpg" src="https://evil.example/v.mp4"></video>' +
+        '<img src="/api/artifacts/read?path=a.png" alt="ok">' +
+        '<img src="data:image/png;base64,AAAA" alt="inline">'
+    );
+    assert.ok(!cleaned.includes('evil.example'), `external media URL must be stripped: ${cleaned}`);
+    assert.match(cleaned, /data-blocked-external-src="1"/);
+    assert.ok(cleaned.includes('src="/api/artifacts/read?path=a.png"'), `local artifact img must survive: ${cleaned}`);
+    assert.ok(cleaned.includes('src="data:image/png;base64,AAAA"'), `data:image img must survive: ${cleaned}`);
+
+    // 41b. loadSystemDiagnostics renders At-Rest Secrets + inline encrypt button & encryptSecretsNow posts migrate
+    const diagCalls = [];
+    const diagCtx = createSandbox({
+        fetchImpl: async (url, init) => {
+            const u = String(url);
+            const body = init && init.body ? JSON.parse(init.body) : null;
+            diagCalls.push({ url: u, method: (init && init.method) || 'GET', body });
+            if (u.includes('/api/maintenance/diagnostics')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        db: { integrity: 'ok', session_count: 3, message_count: 10, db_size_bytes: 4096, wal_size_bytes: 0 },
+                        secrets: {
+                            enabled: false,
+                            backend: 'chacha20-poly1305-aead',
+                            plaintext_sensitive_keys: 2,
+                            encrypted_config_keys: 0,
+                        },
+                        tools: { git: { available: true, version: '2.45' } },
+                        providers_health: [],
+                        log_size_bytes: 2048,
+                    }),
+                };
+            }
+            if (u.includes('/api/security/secrets/migrate')) {
+                return {
+                    ok: true,
+                    json: async () => ({ ok: true, enabled: true, backend: 'chacha20-poly1305-aead', migrated: 2 }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const diagGrid = createFakeElement('about-diagnostics-grid');
+    diagCtx.elements.set('about-diagnostics-grid', diagGrid);
+    diagCtx.sandbox.__HERMES_AUX_WIN = true;
+    diagCtx.sandbox.API_BASE = '';
+    diagCtx.sandbox.escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    diagCtx.sandbox.showButterbarNotice = () => {};
+    loadController(diagCtx, 'app-extras.js');
+
+    await diagCtx.sandbox.loadSystemDiagnostics();
+    assert.match(diagGrid.innerHTML, /At-Rest Secrets/);
+    assert.match(diagGrid.innerHTML, /Klartext: 2/);
+    assert.match(diagGrid.innerHTML, /🔒 Jetzt verschlüsseln/);
+    assert.match(diagGrid.innerHTML, /encryptSecretsNow\(\)/);
+
+    await diagCtx.sandbox.encryptSecretsNow();
+    assert.ok(
+        diagCalls.some((c) => c.url.endsWith('/api/security/secrets/migrate') && c.method === 'POST' && c.body && c.body.encrypt === true),
+        `encryptSecretsNow must POST { encrypt: true } to /api/security/secrets/migrate: ${JSON.stringify(diagCalls)}`
+    );
+
+    // 41c. HermesQueue.sendNow(0, { interrupt: true }) forwards attachments + interrupt: true to /api/chat/steer
+    const steerCalls = [];
+    const qCtx = createSandbox({
+        fetchImpl: async (url, init) => {
+            steerCalls.push({
+                url: String(url),
+                method: (init && init.method) || 'GET',
+                body: init && init.body ? JSON.parse(init.body) : null,
+            });
+            return { ok: true, json: async () => ({ ok: true, queued: true }) };
+        },
+    });
+    qCtx.elements.set('hermes-queue-bar', createFakeElement('hermes-queue-bar'));
+    qCtx.sandbox.__activeSessionId = 'sess-busy';
+    qCtx.sandbox.__activeTurnSessionId = 'sess-busy';
+    loadController(qCtx, 'offline-mode.js');
+    loadController(qCtx, 'queue-panel.js');
+    qCtx.sandbox.HermesConnectivity.markGatewayOnline('test41');
+
+    qCtx.sandbox.HermesQueue.enqueue('Stop & pivot now', 'sess-busy', {
+        attachments: [{ name: 'img.png', mime: 'image/png', data_url: 'data:image/png;base64,AA==' }],
+    });
+    const sent = await qCtx.sandbox.HermesQueue.sendNow(0, { interrupt: true });
+    assert.equal(sent, true);
+    const steerCall = steerCalls.find((c) => c.url.endsWith('/api/chat/steer'));
+    assert.ok(steerCall, `expected POST /api/chat/steer, got ${JSON.stringify(steerCalls)}`);
+    assert.equal(steerCall.body.interrupt, true);
+    assert.equal(steerCall.body.session_id, 'sess-busy');
+    assert.equal(steerCall.body.attachments.length, 1);
+    assert.equal(steerCall.body.attachments[0].name, 'img.png');
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

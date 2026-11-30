@@ -1015,8 +1015,12 @@ fn run_secret_source_action(db: &StateDb, spec: &SecretSourceSpec, action: Secre
                 for (k, v) in entries {
                     // Token-Werte maskieren (nie im Klartext wiederholen).
                     let is_token = k.contains("token");
-                    let prefix_len = 4.min(v.len());
-                    let shown = if is_token && v.len() > 8 { format!("{}…", &v[..prefix_len]) } else { v.clone() };
+                    let prefix: String = v.chars().take(4).collect();
+                    let shown = if is_token && v.chars().count() > 8 {
+                        format!("{prefix}…")
+                    } else {
+                        v.clone()
+                    };
                     println!("{} = {}", k.bold(), shown);
                 }
             }

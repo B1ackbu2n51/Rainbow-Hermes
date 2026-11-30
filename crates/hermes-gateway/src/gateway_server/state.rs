@@ -145,11 +145,13 @@ impl PlatformState {
             {
                 spawn_bridge("telegram");
             } else {
-                let adapter: Arc<hermes_platforms::telegram::TelegramAdapter> =
-                    Arc::new(hermes_platforms::telegram::TelegramAdapter::new(
+                let adapter: Arc<hermes_platforms::telegram::TelegramAdapter> = Arc::new(
+                    hermes_platforms::telegram::TelegramAdapter::new(
                         token,
                         configs.get("telegram.api_base").map(|s| s.as_str()),
-                    ));
+                    )
+                    .with_db(Arc::clone(db)),
+                );
                 {
                     let a = Arc::clone(&adapter);
                     pr::register_platform_sender(pr::PlatformSender {
@@ -162,6 +164,44 @@ impl PlatformState {
                         }),
                         react_fn: None, // Telegram: Reactions nicht in diesem Port
                     });
+                }
+                // Telegram Inline-Approval-Buttons: wenn ein Tool-Call in `telegram:<chat_id>`
+                // auf Bestätigung wartet, Inline-Keyboard mit Einmal / Session / Ablehnen senden.
+                {
+                    let tg = Arc::clone(&adapter);
+                    hermes_agent::approval::register_approval_notifier(Arc::new(
+                        move |id, session_id, tool_name, input_summary, risk| {
+                            let Some(chat_id) = session_id.strip_prefix("telegram:").map(str::to_string) else {
+                                return;
+                            };
+                            let tg_c = Arc::clone(&tg);
+                            let preview: String = input_summary.chars().take(240).collect();
+                            let prompt = format!(
+                                "🛡️ Freigabe erforderlich ({})\nTool: {}\n{}\nBitte bestätigen:",
+                                risk.as_str(),
+                                tool_name,
+                                preview
+                            );
+                            let cb_once = format!("approve:{id}:once");
+                            let cb_sess = format!("approve:{id}:session");
+                            let cb_deny = format!("approve:{id}:deny");
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    let _ = tg_c
+                                        .send_inline_buttons(
+                                            &chat_id,
+                                            &prompt,
+                                            &[
+                                                ("✅ Einmal", cb_once.as_str()),
+                                                ("🔁 Session", cb_sess.as_str()),
+                                                ("⛔ Ablehnen", cb_deny.as_str()),
+                                            ],
+                                        )
+                                        .await;
+                                });
+                            }
+                        },
+                    ));
                 }
                 runner.add_adapter(
                     Arc::clone(&adapter) as Arc<dyn hermes_platforms::PlatformAdapter>
@@ -594,7 +634,10 @@ impl AppState {
     pub(super) fn path_allows_query_token(path: &str) -> bool {
         path == "/api/ws"
             || path == "/api/ws/events"
+            || path == "/api/pty/ws"
             || (path.starts_with("/api/pty/") && path.ends_with("/ws"))
+            || path == "/api/audio/transcribe-stream"
+            || path == "/api/audio/speak-stream"
             || path == "/api/remote/installer.cmd"
             || path == "/api/remote/session"
             || path == "/api/auth/bootstrap"
@@ -655,6 +698,7 @@ impl AppState {
                     }
                 })
             });
+        let used_header_token = header_token.is_some();
         let used_query_token = header_token.is_none() && cookie_token.is_none() && query_token.is_some();
         let provided = header_token.or(cookie_token).or(query_token);
 
@@ -662,9 +706,23 @@ impl AppState {
             (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
             _ => false,
         };
+        let has_valid_header_token = has_valid_token && used_header_token;
+
+        // Externe HMAC-signierte Webhook-Ingress-Endpunkte (prüfen eigene kryptografische Signatur im Handler).
+        let req_path = req.uri().path();
+        let is_signed_external_ingress = req.method() == axum::http::Method::POST
+            && (req_path == "/api/platforms/slack/events"
+                || req_path
+                    .strip_prefix("/api/webhooks/")
+                    .is_some_and(|route| {
+                        !route.is_empty()
+                            && !route.contains('/')
+                            && !matches!(route, "routes" | "events" | "outbound")
+                    }));
 
         if peer.ip().is_loopback() {
-            if !has_valid_token {
+            // CSRF-/DNS-Rebinding-Schutz: gilt auch bei Cookie-Auth (nur expliziter Authorization: Bearer Header überspringt Origin-Checks).
+            if !has_valid_header_token && !is_signed_external_ingress {
                 if let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok())
                     && !Self::is_allowed_loopback_host(host)
                 {
@@ -697,7 +755,7 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-            if require_loopback_token && state.api_token.is_some() && !has_valid_token {
+            if require_loopback_token && !is_signed_external_ingress && state.api_token.is_some() && !has_valid_token {
                 return axum::response::Response::builder()
                     .status(401)
                     .header("content-type", "application/json")
@@ -716,11 +774,32 @@ impl AppState {
             return resp;
         }
 
-        let Some(_token) = &state.api_token else {
+        if is_signed_external_ingress {
             return next.run(req).await;
-        };
+        }
+
+        // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes HERMES_GATEWAY_TOKEN niemals öffnen!
+        if state.api_token.is_none() {
+            return axum::response::Response::builder()
+                .status(401)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({ "ok": false, "error": "Unauthorized: Non-Loopback-Zugriff erfordert ein gesetztes HERMES_GATEWAY_TOKEN" }).to_string(),
+                ))
+                .unwrap_or_default();
+        }
 
         if has_valid_token {
+            // Bei Cookie-Auth auf Non-Loopback Cross-Site-CSRF ebenfalls abweisen.
+            if !has_valid_header_token
+                && let Some(sfs) = req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .and_then(|v| v.to_str().ok())
+                && sfs.trim().eq_ignore_ascii_case("cross-site")
+            {
+                return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
+            }
             let mut resp = next.run(req).await;
             if used_query_token {
                 resp.headers_mut().insert(

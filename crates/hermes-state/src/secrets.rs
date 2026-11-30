@@ -33,7 +33,10 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
     if lower.contains("max_tokens") || lower.contains("context_length") {
         return false;
     }
-    if lower == "webaccess.pin" {
+    if lower == "webaccess.pin" || lower == "webhook_routes" {
+        return true;
+    }
+    if lower.starts_with("connector.") && lower.ends_with(".key") {
         return true;
     }
     if trimmed.ends_with("_API_KEY")
@@ -193,11 +196,257 @@ mod aead_box {
     use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
     use ring::digest;
     use ring::rand::{SecureRandom, SystemRandom};
+    use std::collections::HashMap;
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
 
-    fn master_key_path() -> PathBuf {
+    static KEY_CACHE: LazyLock<Mutex<HashMap<PathBuf, [u8; 32]>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn legacy_master_key_path() -> PathBuf {
         crate::StateDb::state_root_dir().join(".master.key")
+    }
+
+    fn state_root_tag(root: &Path) -> String {
+        let d = digest::digest(&digest::SHA256, root.to_string_lossy().as_bytes());
+        d.as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Isolierter Keystore-Pfad AUSSERHALB von `<state_root>` (getrennt von `hermes.db`).
+    pub fn isolated_keystore_path() -> PathBuf {
+        if let Ok(explicit) = std::env::var("HERMES_KEYSTORE_PATH")
+            && !explicit.trim().is_empty()
+        {
+            return PathBuf::from(explicit.trim());
+        }
+        let state_root = crate::StateDb::state_root_dir();
+        let tag = state_root_tag(&state_root);
+        if std::env::var("RUSTY_HERMES_HOME")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            && let Some(parent) = state_root.parent()
+        {
+            return parent
+                .join(format!(".rusty-hermes-keystore-{tag}"))
+                .join("master.key");
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+                && !local_app.trim().is_empty()
+            {
+                return PathBuf::from(local_app.trim())
+                    .join("rusty-hermes-keystore")
+                    .join(format!("master-{tag}.key"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+                && !xdg.trim().is_empty()
+            {
+                return PathBuf::from(xdg.trim())
+                    .join("rusty-hermes-keystore")
+                    .join(format!("master-{tag}.key"));
+            }
+            if let Ok(home) = std::env::var("HOME")
+                && !home.trim().is_empty()
+            {
+                return PathBuf::from(home.trim())
+                    .join(".config")
+                    .join("rusty-hermes-keystore")
+                    .join(format!("master-{tag}.key"));
+            }
+        }
+        state_root
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".rusty-hermes-keystore-{tag}"))
+            .join("master.key")
+    }
+
+    fn os_keyring_enabled() -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        if std::env::var("HERMES_DISABLE_OS_KEYRING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        {
+            return false;
+        }
+        if std::env::var("RUSTY_HERMES_HOME")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return false;
+        }
+        if std::env::var("HERMES_KEYSTORE_PATH")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    fn decode_key_b64(raw: &str) -> Option<[u8; 32]> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .ok()?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Some(out)
+    }
+
+    fn try_read_os_keyring(account: &str) -> Option<[u8; 32]> {
+        if !os_keyring_enabled() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = std::process::Command::new("secret-tool")
+                .args(["lookup", "service", "rusty-hermes", "account", account])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            return decode_key_b64(&String::from_utf8_lossy(&out.stdout));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    "rusty-hermes",
+                    "-a",
+                    account,
+                    "-w",
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            return decode_key_b64(&String::from_utf8_lossy(&out.stdout));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = account;
+            None
+        }
+    }
+
+    fn try_store_os_keyring(account: &str, key: &[u8; 32]) -> bool {
+        if !os_keyring_enabled() {
+            return false;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(mut child) = std::process::Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label=Rusty Hermes Master Key",
+                    "service",
+                    "rusty-hermes",
+                    "account",
+                    account,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(encoded.as_bytes());
+            }
+            return child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return std::process::Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    "rusty-hermes",
+                    "-a",
+                    account,
+                    "-w",
+                    &encoded,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (account, encoded);
+            false
+        }
+    }
+
+    fn write_isolated_key_file(path: &Path, key: &[u8; 32]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path)?;
+        writeln!(f, "{encoded}")?;
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn scrub_and_remove_file(path: &Path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.write_all(&[0u8; 64]);
+            let _ = f.sync_all();
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     fn load_or_create_key_bytes() -> Result<[u8; 32]> {
@@ -209,34 +458,86 @@ mod aead_box {
             out.copy_from_slice(d.as_ref());
             return Ok(out);
         }
-        let path = master_key_path();
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw.trim())
-            && bytes.len() == 32
+
+        let keystore_path = isolated_keystore_path();
+        let legacy_path = legacy_master_key_path();
+        let account = format!(
+            "master-key-{}",
+            state_root_tag(&crate::StateDb::state_root_dir())
+        );
+
+        // 1. Legacy-Migration: altes `<state_root>/.master.key` zuerst migrieren und sicher löschen.
+        if legacy_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&legacy_path)
+            && let Some(legacy_key) = decode_key_b64(&raw)
         {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&bytes);
-            return Ok(out);
+            let stored_keyring = try_store_os_keyring(&account, &legacy_key);
+            let stored_file = write_isolated_key_file(&keystore_path, &legacy_key).is_ok();
+            if stored_keyring || stored_file {
+                scrub_and_remove_file(&legacy_path);
+            }
+            KEY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(keystore_path, legacy_key);
+            return Ok(legacy_key);
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+
+        // 2. In-Process Cache (vermeidet wiederholte Keyring-/Disk-Aufrufe).
+        if let Some(&cached) = KEY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&keystore_path)
+        {
+            return Ok(cached);
         }
+
+        // 3. OS-Keyring (Linux secret-tool / macOS Keychain).
+        if let Some(kr_key) = try_read_os_keyring(&account) {
+            KEY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(keystore_path, kr_key);
+            return Ok(kr_key);
+        }
+
+        // 4. Isolierte Keystore-Datei außerhalb von <state_root>.
+        if let Ok(raw) = std::fs::read_to_string(&keystore_path)
+            && let Some(file_key) = decode_key_b64(&raw)
+        {
+            let _ = try_store_os_keyring(&account, &file_key);
+            KEY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(keystore_path, file_key);
+            return Ok(file_key);
+        }
+
+        // 5. Neuen 256-Bit-Key generieren: in OS-Keyring UND isoliertem Keystore (0o700/0o600) sichern,
+        // damit Wechsel zwischen Desktop-D-Bus und headless SSH/systemd keinen Split-Brain-Key erzeugen.
         let rng = SystemRandom::new();
         let mut key = [0u8; 32];
         rng.fill(&mut key)
             .map_err(|_| anyhow!("SystemRandom failed generating master key"))?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
+        let stored_kr = try_store_os_keyring(&account, &key);
+        if let Err(e) = write_isolated_key_file(&keystore_path, &key)
+            && !stored_kr
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            return Err(e);
         }
-        if let Ok(mut f) = opts.open(&path) {
-            let _ = writeln!(f, "{encoded}");
-        }
+        KEY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(keystore_path, key);
         Ok(key)
+    }
+
+    #[cfg(test)]
+    pub fn clear_cache_for_test() {
+        KEY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -284,6 +585,11 @@ mod aead_box {
     }
 }
 
+/// Returns the isolated AEAD keystore path (always outside `<state_root>`).
+pub fn isolated_keystore_path() -> std::path::PathBuf {
+    aead_box::isolated_keystore_path()
+}
+
 /// Encrypts a plaintext secret for at-rest storage (Windows: DPAPI, Unix: ChaCha20-Poly1305 AEAD).
 pub fn protect_secret(plain: &str) -> Result<String> {
     #[cfg(windows)]
@@ -320,9 +626,23 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_AEAD_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn aead_box_roundtrip_and_tamper_rejection() {
+        let _guard = TEST_AEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let ks_file = tmp.path().join("test-master.key");
+        let old_ks = std::env::var_os("HERMES_KEYSTORE_PATH");
+        let old_master = std::env::var_os("HERMES_MASTER_KEY");
+        unsafe {
+            std::env::set_var("HERMES_KEYSTORE_PATH", &ks_file);
+            std::env::remove_var("HERMES_MASTER_KEY");
+        }
+        aead_box::clear_cache_for_test();
+
         let secret = "sk-cross-platform-aead-ümlaut-123";
         let enc = aead_box::protect(secret).unwrap();
         assert!(enc.starts_with(AEAD_PREFIX));
@@ -335,6 +655,16 @@ mod tests {
         let last = tampered.pop().unwrap();
         tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert!(unprotect_secret(&tampered).is_err());
+
+        match old_ks {
+            Some(v) => unsafe { std::env::set_var("HERMES_KEYSTORE_PATH", v) },
+            None => unsafe { std::env::remove_var("HERMES_KEYSTORE_PATH") },
+        }
+        match old_master {
+            Some(v) => unsafe { std::env::set_var("HERMES_MASTER_KEY", v) },
+            None => unsafe { std::env::remove_var("HERMES_MASTER_KEY") },
+        }
+        aead_box::clear_cache_for_test();
     }
 
     #[test]
@@ -362,6 +692,89 @@ mod tests {
             assert!(is_encrypted_value(&enc));
             assert!(!enc.contains(secret));
             assert_eq!(unprotect_secret(&enc).unwrap(), secret);
+        }
+    }
+
+    #[test]
+    fn aead_key_stored_outside_state_root_and_migrates_legacy_master_key() {
+        use base64::Engine;
+        use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+        let _guard = TEST_AEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state-home");
+        std::fs::create_dir_all(&state_root).unwrap();
+
+        let old_home = std::env::var_os("RUSTY_HERMES_HOME");
+        let old_master = std::env::var_os("HERMES_MASTER_KEY");
+        let old_ks = std::env::var_os("HERMES_KEYSTORE_PATH");
+        unsafe {
+            std::env::set_var("RUSTY_HERMES_HOME", &state_root);
+            std::env::remove_var("HERMES_MASTER_KEY");
+            std::env::remove_var("HERMES_KEYSTORE_PATH");
+        }
+        aead_box::clear_cache_for_test();
+
+        // 1. Seed a legacy `<state_root>/.master.key` and encrypt a pre-existing v0.2.4 secret with it.
+        let legacy_key = [0x42u8; 32];
+        let legacy_path = state_root.join(".master.key");
+        std::fs::write(
+            &legacy_path,
+            base64::engine::general_purpose::STANDARD.encode(legacy_key),
+        )
+        .unwrap();
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &legacy_key).unwrap();
+        let key = LessSafeKey::new(unbound);
+        let nonce_bytes = [7u8; 12];
+        let mut buf = b"legacy-v024-secret".to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut buf,
+        )
+        .unwrap();
+        let mut blob = nonce_bytes.to_vec();
+        blob.extend_from_slice(&buf);
+        let legacy_cipher = format!(
+            "{AEAD_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        );
+
+        // 2. Decrypting triggers automatic migration: legacy `.master.key` is moved outside `<state_root>` and removed.
+        let decrypted = unprotect_secret(&legacy_cipher).unwrap();
+        assert_eq!(decrypted, "legacy-v024-secret");
+        assert!(
+            !legacy_path.exists(),
+            "legacy .master.key inside state_root must be scrubbed and deleted"
+        );
+        let ks_path = isolated_keystore_path();
+        assert!(ks_path.is_file(), "isolated keystore file must exist at {:?}", ks_path);
+        assert!(
+            !ks_path.starts_with(&state_root),
+            "keystore {:?} must live outside state_root {:?}",
+            ks_path,
+            state_root
+        );
+
+        // 3. Clearing cache and re-decrypting still works from the isolated external keystore.
+        aead_box::clear_cache_for_test();
+        assert_eq!(unprotect_secret(&legacy_cipher).unwrap(), "legacy-v024-secret");
+        let fresh_enc = aead_box::protect("fresh-secret-after-migration").unwrap();
+        assert_eq!(unprotect_secret(&fresh_enc).unwrap(), "fresh-secret-after-migration");
+        assert!(!legacy_path.exists());
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("RUSTY_HERMES_HOME", v) },
+            None => unsafe { std::env::remove_var("RUSTY_HERMES_HOME") },
+        }
+        match old_master {
+            Some(v) => unsafe { std::env::set_var("HERMES_MASTER_KEY", v) },
+            None => unsafe { std::env::remove_var("HERMES_MASTER_KEY") },
+        }
+        match old_ks {
+            Some(v) => unsafe { std::env::set_var("HERMES_KEYSTORE_PATH", v) },
+            None => unsafe { std::env::remove_var("HERMES_KEYSTORE_PATH") },
         }
     }
 }

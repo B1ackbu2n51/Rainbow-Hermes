@@ -26,6 +26,9 @@ pub struct PairingRecord {
     pub created_at: f64,
 }
 
+/// Gültigkeitsdauer (TTL) eines ausstehenden Plattform-Pairing-Codes in Sekunden (15 Minuten).
+pub const PAIRING_CODE_TTL_SECS: f64 = 900.0;
+
 fn now_unix_secs() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
@@ -139,14 +142,21 @@ impl StateDb {
         chat_id: &str,
         username: Option<&str>,
     ) -> Result<PairingRecord> {
+        let now = now_unix_secs();
+        let cutoff = now - PAIRING_CODE_TTL_SECS;
         let conn = self.conn.lock();
+        // Abgelaufene unbestätigte Codes bereinigen
+        let _ = conn.execute(
+            "DELETE FROM platform_pairing WHERE approved = 0 AND created_at < ?1",
+            params![cutoff],
+        );
         if let Some(existing) = conn
             .query_row(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
                  FROM platform_pairing
-                 WHERE platform = ?1 AND user_id = ?2 AND approved = 0
+                 WHERE platform = ?1 AND user_id = ?2 AND approved = 0 AND created_at >= ?3
                  ORDER BY created_at DESC LIMIT 1",
-                params![platform, user_id],
+                params![platform, user_id, cutoff],
                 |r| {
                     Ok(PairingRecord {
                         code: r.get(0)?,
@@ -165,7 +175,6 @@ impl StateDb {
         }
 
         let code = generate_pairing_code();
-        let now = now_unix_secs();
         conn.execute(
             "INSERT INTO platform_pairing (code, platform, user_id, chat_id, username, approved, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
@@ -187,10 +196,11 @@ impl StateDb {
         if norm.is_empty() {
             return Ok(None);
         }
+        let cutoff = now_unix_secs() - PAIRING_CODE_TTL_SECS;
         let conn = self.conn.lock();
         let updated = conn.execute(
-            "UPDATE platform_pairing SET approved = 1 WHERE UPPER(code) = ?1",
-            params![norm],
+            "UPDATE platform_pairing SET approved = 1 WHERE UPPER(code) = ?1 AND approved = 0 AND created_at >= ?2",
+            params![norm, cutoff],
         )?;
         if updated == 0 {
             return Ok(None);
@@ -226,12 +236,58 @@ impl StateDb {
     }
 
     pub fn list_pending_pairings(&self, platform: Option<&str>) -> Result<Vec<PairingRecord>> {
+        let cutoff = now_unix_secs() - PAIRING_CODE_TTL_SECS;
         let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(p) = platform {
             let mut stmt = conn.prepare(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
-                 FROM platform_pairing WHERE approved = 0 AND platform = ?1 ORDER BY created_at DESC",
+                 FROM platform_pairing WHERE approved = 0 AND platform = ?1 AND created_at >= ?2 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![p, cutoff], |r| {
+                Ok(PairingRecord {
+                    code: r.get(0)?,
+                    platform: r.get(1)?,
+                    user_id: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    username: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT code, platform, user_id, chat_id, username, approved, created_at
+                 FROM platform_pairing WHERE approved = 0 AND created_at >= ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| {
+                Ok(PairingRecord {
+                    code: r.get(0)?,
+                    platform: r.get(1)?,
+                    user_id: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    username: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_approved_pairings(&self, platform: Option<&str>) -> Result<Vec<PairingRecord>> {
+        let conn = self.read_conn();
+        let mut out = Vec::new();
+        if let Some(p) = platform {
+            let mut stmt = conn.prepare(
+                "SELECT code, platform, user_id, chat_id, username, approved, created_at
+                 FROM platform_pairing WHERE approved = 1 AND platform = ?1 ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map(params![p], |r| {
                 Ok(PairingRecord {
@@ -250,7 +306,7 @@ impl StateDb {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
-                 FROM platform_pairing WHERE approved = 0 ORDER BY created_at DESC",
+                 FROM platform_pairing WHERE approved = 1 ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(PairingRecord {
@@ -268,6 +324,15 @@ impl StateDb {
             }
         }
         Ok(out)
+    }
+
+    pub fn revoke_platform_pairing(&self, platform: &str, user_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM platform_pairing WHERE LOWER(platform) = LOWER(?1) AND user_id = ?2 AND approved = 1",
+            params![platform.trim(), user_id.trim()],
+        )?;
+        Ok(deleted > 0)
     }
 
     pub fn list_retryable_platform_deliveries(
@@ -344,5 +409,39 @@ mod tests {
         assert!(approved.approved);
         assert!(db.is_platform_user_paired("telegram", "u42").unwrap());
         assert!(db.list_pending_pairings(None).unwrap().is_empty());
+
+        let approved_list = db.list_approved_pairings(Some("telegram")).unwrap();
+        assert_eq!(approved_list.len(), 1);
+        assert_eq!(approved_list[0].user_id, "u42");
+
+        // Revoke removes approval immediately
+        assert!(db.revoke_platform_pairing("telegram", "u42").unwrap());
+        assert!(!db.is_platform_user_paired("telegram", "u42").unwrap());
+        assert!(db.list_approved_pairings(Some("telegram")).unwrap().is_empty());
+        assert!(!db.revoke_platform_pairing("telegram", "u42").unwrap());
+    }
+
+    #[test]
+    fn pairing_code_expires_after_15_minute_ttl() {
+        let db = StateDb::open_in_memory().unwrap();
+        let p = db
+            .get_or_create_pairing_code("discord", "u99", "c99", Some("bob"))
+            .unwrap();
+        assert!(p.code.len() >= 6);
+
+        // Backdate created_at beyond 15-minute (900s) TTL
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "UPDATE platform_pairing SET created_at = created_at - 1200 WHERE code = ?1",
+                params![p.code],
+            )
+            .unwrap();
+        }
+
+        // Expired code must NOT appear in pending list and must NOT be approvable
+        assert!(db.list_pending_pairings(Some("discord")).unwrap().is_empty());
+        assert!(db.approve_pairing_code(&p.code).unwrap().is_none());
+        assert!(!db.is_platform_user_paired("discord", "u99").unwrap());
     }
 }

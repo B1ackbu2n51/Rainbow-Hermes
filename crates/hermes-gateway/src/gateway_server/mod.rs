@@ -154,6 +154,10 @@ impl GatewayServer {
                 "/api/platforms/pairings/{code}/approve",
                 post(Self::platforms_pairing_approve_handler),
             )
+            .route(
+                "/api/platforms/pairings/revoke",
+                post(Self::platforms_pairing_revoke_handler),
+            )
             .route("/api/analytics/usage", get(Self::analytics_usage_handler))
             .route("/api/chat", post(Self::chat_prompt_handler))
             // Phase 2.4: Stop-Generation & Mid-Turn-Steering
@@ -721,8 +725,12 @@ impl GatewayServer {
             // WP-4.4: Webhooks (Ingress + Outbound-Queue) und DM-Pairing.
             .merge(crate::webhooks::routes())
             .merge(crate::pairing::routes())
-            // WP-4.5: hermes update (Git-Kanal mit Pre-Update-Backup + Dryrun).
+            // WP-4.5: hermes update (GitHub Releases signiert/staged + Git-Kanal mit Pre-Update-Backup).
             .route("/api/update/run", post(crate::updater::update_run_handler))
+            .route(
+                "/api/update/launch",
+                post(crate::updater::update_launch_handler),
+            )
             // WP-4.6: UI-Einstellungen + Env-Var-Verwaltung.
             .merge(crate::ui_preferences::routes())
             .merge(crate::env_api::routes())

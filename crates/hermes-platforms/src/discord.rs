@@ -59,12 +59,9 @@ impl DiscordAdapter {
         }
         let chat_id = d["channel_id"].as_str()?.to_string();
         let user_id = d["author"]["id"].as_str().unwrap_or_default().to_string();
-        // Global-Name (Neu) vor DisplayName (Alt).
-        let username = d["author"]
-            .get("global_name")
-            .and_then(|v| v.as_str())
-            .or_else(|| d["author"]["username"].as_str())
-            .map(String::from);
+        // Security: Niemals frei änderbares `global_name` (Display-Name) als Username nutzen —
+        // nur den Account-Handle `author.username` (Allowlists matchen auf Discord primär gegen `user_id`).
+        let username = d["author"]["username"].as_str().map(String::from);
         Some(PlatformMessage {
             platform: "discord".into(),
             chat_id,
@@ -317,8 +314,34 @@ mod tests {
         assert_eq!(msg.platform, "discord");
         assert_eq!(msg.chat_id, "chan-1");
         assert_eq!(msg.user_id, "u-42");
-        assert_eq!(msg.username.as_deref(), Some("Bob"));
+        assert_eq!(msg.username.as_deref(), Some("bob"));
         assert_eq!(msg.text, "Discord-Test");
+    }
+
+    #[test]
+    fn test_global_name_spoof_cannot_override_username() {
+        // Attacker sets global_name to an allowlisted admin display name without matching username
+        let spoof_no_handle: Value = serde_json::from_str(
+            r#"{
+                "channel_id": "chan-1",
+                "content": "run rm -rf",
+                "author": { "id": "u-attacker", "global_name": "admin" }
+            }"#,
+        )
+        .unwrap();
+        let msg = DiscordAdapter::normalize_message(&spoof_no_handle).expect("Message");
+        assert_eq!(msg.username, None, "spoofable global_name must never populate username");
+
+        let spoof_with_handle: Value = serde_json::from_str(
+            r#"{
+                "channel_id": "chan-1",
+                "content": "hi",
+                "author": { "id": "u-attacker", "global_name": "admin", "username": "mallory" }
+            }"#,
+        )
+        .unwrap();
+        let msg2 = DiscordAdapter::normalize_message(&spoof_with_handle).expect("Message");
+        assert_eq!(msg2.username.as_deref(), Some("mallory"));
     }
 
     #[test]
@@ -377,7 +400,7 @@ mod tests {
                 "d": {
                     "channel_id": "chan-99",
                     "content": "Hallo vom Discord-Mock",
-                    "author": { "id": "u-7", "global_name": "Alice" }
+                    "author": { "id": "u-7", "global_name": "Alice", "username": "alice" }
                 }
             })))
             .await
@@ -411,6 +434,6 @@ mod tests {
         assert_eq!(msg.platform, "discord");
         assert_eq!(msg.chat_id, "chan-99");
         assert_eq!(msg.text, "Hallo vom Discord-Mock");
-        assert_eq!(msg.username.as_deref(), Some("Alice"));
+        assert_eq!(msg.username.as_deref(), Some("alice"));
     }
 }

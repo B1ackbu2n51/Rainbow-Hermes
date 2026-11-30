@@ -515,9 +515,19 @@ impl McpManager {
     }
 
     pub fn save_raw_json(content: &str) -> Result<(), String> {
-        // Syntax validieren
+        // Syntax + Sicherheits-Validierung aller Einträge (wie add_or_update_server).
         let cfg: McpConfigFile =
             serde_json::from_str(content).map_err(|e| format!("Ungültiges JSON-Format: {}", e))?;
+        for (id, entry) in &cfg.mcp_servers {
+            let issues = crate::mcp_security::validate_mcp_server_entry(id, entry);
+            if !issues.is_empty() {
+                return Err(format!(
+                    "MCP-Server '{}' wurde aufgrund verdächtiger Konfiguration abgelehnt: {}",
+                    id,
+                    issues.join("; ")
+                ));
+            }
+        }
         Self::save_config(&cfg)
     }
 
@@ -615,8 +625,17 @@ impl McpManager {
     }
 
     pub fn toggle_server(id: &str, enabled: bool) -> Result<(), String> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+        {
+            return Err("Ungültige MCP-Server-ID (Pfadtrennzeichen oder '..' nicht erlaubt)".to_string());
+        }
         let mut cfg = Self::load_config();
-        if let Some(entry) = cfg.mcp_servers.get_mut(id) {
+        if let Some(entry) = cfg.mcp_servers.get_mut(trimmed) {
             entry.enabled = enabled;
             Self::save_config(&cfg)?;
             Ok(())

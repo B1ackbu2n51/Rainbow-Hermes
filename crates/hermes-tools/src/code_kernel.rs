@@ -143,15 +143,22 @@ pub fn find_python() -> Option<&'static str> {
         .map(|s| s.as_str())
 }
 
-/// Startet (neu) den Kernel-Prozess (mit bereinigtem Environment).
-fn start_kernel(python: &str) -> anyhow::Result<KernelState> {
+/// Startet (neu) den Kernel-Prozess (mit bereinigtem Environment & OS-Sandbox-Limits).
+fn start_kernel_with_limits(
+    python: &str,
+    limits: &crate::sandbox::SandboxLimits,
+) -> anyhow::Result<KernelState> {
     let mut cmd = Command::new(python);
     cmd.env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8");
     crate::sanitize_child_env(&mut cmd);
-    let limits = crate::sandbox::SandboxLimits::default();
-    crate::sandbox::configure_unix_process_group(&mut cmd, &limits);
-    let mut job_guard = crate::sandbox::ChildJobGuard::new(&limits);
+    crate::sandbox::configure_unix_process_group(&mut cmd, limits);
+    let mut job_guard = crate::sandbox::ChildJobGuard::new(limits);
+    if let Some(ref pdir) = limits.project_dir
+        && std::path::Path::new(pdir).is_dir()
+    {
+        cmd.current_dir(pdir);
+    }
     let mut child = cmd
         .arg("-X")
         .arg("utf8")
@@ -191,7 +198,11 @@ fn kernel_alive(state: &mut KernelState) -> bool {
 }
 
 /// Startet den Kernel für `session_id`, falls nicht vorhanden oder tot.
-async fn ensure_kernel_for_session(session_id: &str, python: &str) -> anyhow::Result<()> {
+async fn ensure_kernel_for_session_with_limits(
+    session_id: &str,
+    python: &str,
+    limits: &crate::sandbox::SandboxLimits,
+) -> anyhow::Result<()> {
     let k_lock = session_kernel_mutex(session_id).await;
     let mut guard = k_lock.lock().await;
     let alive = if let Some(s) = guard.as_mut() {
@@ -200,7 +211,7 @@ async fn ensure_kernel_for_session(session_id: &str, python: &str) -> anyhow::Re
         false
     };
     if !alive {
-        *guard = Some(start_kernel(python)?);
+        *guard = Some(start_kernel_with_limits(python, limits)?);
     }
     Ok(())
 }
@@ -286,6 +297,24 @@ pub async fn execute_code_with_timeout(
     reset: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    execute_code_with_limits(
+        session_id,
+        code,
+        reset,
+        timeout_secs,
+        &crate::sandbox::SandboxLimits::default(),
+    )
+    .await
+}
+
+/// Führt Python-Code im isolierten Session-Kernel unter expliziten `SandboxLimits` (Landlock/JobObject/RLIMIT_AS) aus.
+pub async fn execute_code_with_limits(
+    session_id: &str,
+    code: &str,
+    reset: bool,
+    timeout_secs: u64,
+    limits: &crate::sandbox::SandboxLimits,
+) -> anyhow::Result<(String, String, Option<String>)> {
     let python = find_python().ok_or_else(|| {
         anyhow::anyhow!("Kein Python-Interpreter gefunden (python/python3 nicht auf PATH)")
     })?;
@@ -293,7 +322,7 @@ pub async fn execute_code_with_timeout(
     if reset {
         reset_kernel_for_session(session_id).await;
     }
-    ensure_kernel_for_session(session_id, python).await?;
+    ensure_kernel_for_session_with_limits(session_id, python, limits).await?;
 
     let k_lock = session_kernel_mutex(session_id).await;
     let mut attempts = 0u32;
@@ -332,7 +361,7 @@ pub async fn execute_code_with_timeout(
                 drop(guard);
                 if (dead || stdin_broken) && attempts < 2 {
                     reset_kernel_for_session(session_id).await;
-                    ensure_kernel_for_session(session_id, python).await?;
+                    ensure_kernel_for_session_with_limits(session_id, python, limits).await?;
                     continue;
                 }
                 // Bei Timeout / hängendem oder desynchronisiertem Kernel Prozess sauber beenden,

@@ -230,11 +230,22 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
         "config.get" => {
             let all = state.db.get_all_configs().unwrap_or_default();
             match params.get("key").and_then(|k| k.as_str()) {
-                Some(key) => rpc_result(
-                    id,
-                    json!({ "ok": true, "key": key, "value": all.get(key).cloned() }),
-                ),
-                None => rpc_result(id, json!({ "ok": true, "configs": all })),
+                Some(key) => {
+                    let masked = all
+                        .get(key)
+                        .map(|v| crate::GatewayServer::mask_config_value_if_sensitive(key, v));
+                    rpc_result(id, json!({ "ok": true, "key": key, "value": masked }))
+                }
+                None => {
+                    let masked: std::collections::HashMap<String, String> = all
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let mv = crate::GatewayServer::mask_config_value_if_sensitive(&k, &v);
+                            (k, mv)
+                        })
+                        .collect();
+                    rpc_result(id, json!({ "ok": true, "configs": masked }))
+                }
             }
         }
         "config.set" => {
@@ -246,6 +257,19 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             match (key, value) {
                 ("", _) | (_, None) => {
                     rpc_error(id, -32602, "config.set: key und value erforderlich")
+                }
+                (k, Some(_)) if crate::GatewayServer::is_http_blocked_config_key(k) => rpc_error(
+                    id,
+                    -32602,
+                    &format!("config.set: Schlüssel '{k}' ist über RPC gesperrt"),
+                ),
+                (k, Some(v))
+                    if hermes_state::secrets::is_sensitive_config_key(k)
+                        && (crate::env_api::is_redacted_preview(&v)
+                            || v.contains("••")
+                            || v.contains("****")) =>
+                {
+                    rpc_result(id, json!({ "ok": true, "skipped_redacted": true }))
                 }
                 (k, Some(v)) => match state.db.set_config(k, &v) {
                     Ok(()) => rpc_result(id, json!({ "ok": true })),
@@ -1073,47 +1097,72 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }
         }
 
-        // ── shell / system (best-effort) ────────────────────────────────────
+        // ── shell / system (guarded + sandboxed) ────────────────────────────
         "shell.exec" => {
             let command = param_str(&params, "command");
             if command.is_empty() {
                 return rpc_error(id, -32602, "shell.exec: command erforderlich");
             }
-            // Blocking-Exec außerhalb des Async-Kontexts.
-            let result = tokio::task::spawn_blocking(move || {
-                #[cfg(windows)]
-                let out = std::process::Command::new("cmd")
-                    .args(["/C", &command])
-                    .output();
-                #[cfg(not(windows))]
-                let out = std::process::Command::new("sh")
-                    .args(["-c", &command])
-                    .output();
-                match out {
-                    Ok(o) => Some((
-                        o.status.code().unwrap_or(-1),
-                        String::from_utf8_lossy(&o.stdout).to_string(),
-                        String::from_utf8_lossy(&o.stderr).to_string(),
-                    )),
-                    Err(_) => None,
+            let configs = state.db.get_all_configs().unwrap_or_default();
+            let approval_mode = configs
+                .get("security.approval_mode")
+                .or_else(|| configs.get("approvals.mode"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "smart".to_string());
+            if approval_mode == "manual" {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "shell.exec: im manuellen Genehmigungsmodus (approval_mode=manual) über RPC deaktiviert",
+                );
+            }
+            let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+            if let Some(reason) = guardrails.destructive_block_reason(&command) {
+                return rpc_error(id, -32602, &format!("shell.exec blockiert: {reason}"));
+            }
+            if let Some(reason) = guardrails.command_blocked_path_reason(&command) {
+                return rpc_error(id, -32602, &format!("shell.exec blockiert: {reason}"));
+            }
+            let working_dir = params
+                .get("cwd")
+                .or_else(|| params.get("dir"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| configs.get("terminal.cwd").cloned().filter(|s| !s.trim().is_empty()));
+            if let Some(ref d) = working_dir
+                && guardrails.path_blocked(d)
+            {
+                return rpc_error(
+                    id,
+                    -32602,
+                    &format!("shell.exec: Pfad ist durch Guardrails gesperrt: {d}"),
+                );
+            }
+            let backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+            let limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
+            match hermes_tools::ToolExecutor::execute_sandboxed_command(
+                &command,
+                working_dir.as_deref(),
+                &backend,
+                &limits,
+                60,
+            )
+            .await
+            {
+                Ok(out) => {
+                    let clean = guardrails.redact_output(&out.output);
+                    rpc_result(
+                        id,
+                        json!({
+                            "ok": out.exit_code == 0,
+                            "exit_code": out.exit_code,
+                            "stdout": clean.chars().take(10_000).collect::<String>(),
+                            "stderr": "",
+                        }),
+                    )
                 }
-            })
-            .await;
-            match result {
-                Ok(Some((code, stdout, stderr))) => rpc_result(
-                    id,
-                    json!({
-                        "ok": code == 0,
-                        "exit_code": code,
-                        "stdout": stdout.chars().take(10_000).collect::<String>(),
-                        "stderr": stderr.chars().take(5_000).collect::<String>(),
-                    }),
-                ),
-                Ok(None) => rpc_error(
-                    id,
-                    -32603,
-                    "shell.exec: Prozess konnte nicht gestartet werden",
-                ),
                 Err(e) => rpc_error(id, -32603, &format!("shell.exec: {e}")),
             }
         }

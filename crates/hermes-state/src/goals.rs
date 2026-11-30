@@ -266,6 +266,12 @@ impl StateDb {
         }
         Ok(out)
     }
+
+    pub fn delete_goal(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM goals WHERE id = ?1", params![id.trim()])?;
+        Ok(deleted > 0)
+    }
 }
 
 #[cfg(test)]
@@ -306,5 +312,10 @@ mod tests {
         assert_eq!(after.tokens_used, 420);
         assert_eq!(after.status, "achieved");
         assert!(after.finished_at.is_some());
+
+        // delete_goal removes the goal cleanly and returns false on second delete
+        assert!(db.delete_goal(&g.id).unwrap());
+        assert!(db.get_goal(&g.id).unwrap().is_none());
+        assert!(!db.delete_goal(&g.id).unwrap());
     }
 }

@@ -110,7 +110,7 @@
                     { id: 'privacy', title: 'Datenschutz & Privatsphäre', fields: [
                         { key: 'security.redact_secrets', label: 'Redact Secrets', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
                         { key: 'security.allow_private_urls', label: 'Allow Private URLs', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten.', type: 'boolean', def: true },
-                        { key: 'security.encrypt_secrets', label: 'Windows DPAPI Schlüssel-Verschlüsselung', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal mit Windows DPAPI (pro Benutzerkonto).', type: 'boolean', def: false },
+                        { key: 'security.encrypt_secrets', label: 'At-Rest Schlüssel-Verschlüsselung (DPAPI / AEAD + OS-Keyring)', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal (Windows DPAPI bzw. Linux/macOS ChaCha20-Poly1305 AEAD mit OS-Keyring).', type: 'boolean', def: true },
                         { key: 'security.enforce_fresh_deps', label: 'Aktuelle Versionen & CVE-Hinweise aktivieren', hint: 'Weist das Modell im System-Prompt an, aktuelle stabile/LTS-Versionen zu prüfen, auf CVEs hinzuweisen, Konsequenzen abzuwägen und vor Updates immer nachzufragen (kein Auto-Patching).', type: 'boolean', def: true }
                     ]},
                     { id: 'checkpoints', title: 'Dateisystem-Checkpoints', fields: [
@@ -139,6 +139,10 @@
                     ]},
                     { id: 'sandbox', title: 'Dateisystem & Sandboxing', fields: [
                         { key: 'permissions.sandbox_mode', label: 'Dateisystem-Sandbox', hint: 'Einschränkung der Schreibrechte auf das aktive Projektverzeichnis.', type: 'select', options: ['Projektordner & Unterverzeichnisse (Sicher)', 'Benutzerprofil (~)', 'Uneingeschränkt (Lokaler Admin)'], def: 'Projektordner & Unterverzeichnisse (Sicher)' },
+                        { key: 'permissions.sandbox_backend', label: 'Sandbox-Backend (OS / Container)', hint: 'Ausführungs-Isolation für Shell-Befehle (os = JobObject / Landlock LSM; bwrap/docker/podman = Container-Isolation mit --network=none).', type: 'select', options: ['os', 'bwrap', 'docker', 'podman'], def: 'os' },
+                        { key: 'permissions.sandbox_image', label: 'Sandbox Container-Image (docker/podman)', hint: 'Container-Image für das docker-/podman-Sandbox-Backend (z. B. alpine:3.20 oder python:3.12-slim).', type: 'text', def: 'alpine:3.20' },
+                        { key: 'permissions.sandbox_max_memory_mb', label: 'Max. Speicher pro Prozess (MB)', hint: 'Speicherlimit für Kindprozesse (0 = deaktiviert).', type: 'number', def: '2048' },
+                        { key: 'permissions.sandbox_max_processes', label: 'Max. Kindprozesse (PIDs-Limit)', hint: 'Maximale gleichzeitige Prozesse pro Befehl (Fork-Bomb-Schutz).', type: 'number', def: '64' },
                         { key: 'permissions.blocked_paths', label: 'Gesperrte Pfade', hint: 'Verzeichnisse, auf die der Agent unter keinen Umständen zugreifen darf.', type: 'text', def: 'C:\\Windows, C:\\Program Files, C:\\Users\\*\\.ssh' },
                         { key: 'permissions.prevent_destructive', label: 'Zerstörerische Befehle blockieren', hint: 'Blockiert rm -rf, del /f /s /q, format, diskpart automatisch.', type: 'boolean', def: true }
                     ]},
@@ -308,7 +312,7 @@
                 subpages: [
                     { id: 'credentials', title: 'Gespeicherte Zugangsdaten', customRenderer: 'vaultCredentials' },
                     { id: 'sources', title: 'Passwortmanager-Quellen', fields: [
-                        { key: 'vault.backend', label: 'Aktives Backend', hint: 'Windows DPAPI SafeStorage aktiv.', type: 'text', def: 'Windows DPAPI Native' },
+                        { key: 'vault.backend', label: 'Aktives Backend', hint: 'At-Rest Secret-Backend (Windows DPAPI / Linux AEAD + OS-Keyring).', type: 'text', def: 'OS Keyring / DPAPI / AEAD' },
                         { key: 'vault.integration', label: 'Manager Synchronisation', hint: 'Abfrage von Secrets aus externem Tresor.', type: 'select', options: ['None', '1Password', 'Bitwarden', 'KeePass'], def: 'None' }
                     ]}
                 ]

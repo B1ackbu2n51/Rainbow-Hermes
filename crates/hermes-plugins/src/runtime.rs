@@ -136,19 +136,71 @@ pub struct ShimClient {
     dead_reason: Option<String>,
 }
 
+/// Resolved shim path: compile-time `SHIM_PATH`, falling back to installed exe/state locations.
+pub fn resolve_shim_path() -> Option<PathBuf> {
+    let compile_time = PathBuf::from(SHIM_PATH);
+    if compile_time.is_file() {
+        return Some(compile_time);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["python/bridge_shim.py", "../python/bridge_shim.py", "bridge_shim.py"] {
+            let cand = dir.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for env_var in ["RUSTY_HERMES_HOME", "LOCALAPPDATA", "HOME"] {
+        if let Ok(base) = std::env::var(env_var) {
+            let p = if env_var == "LOCALAPPDATA" {
+                PathBuf::from(base).join("rusty-hermes").join("plugins").join("bridge_shim.py")
+            } else if env_var == "HOME" {
+                PathBuf::from(base).join(".hermes").join("plugins").join("bridge_shim.py")
+            } else {
+                PathBuf::from(base).join("plugins").join("bridge_shim.py")
+            };
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Strips sensitive host environment variables from plugin subprocesses before explicit plugin `envs` are applied.
+pub(crate) fn sanitize_plugin_child_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        let up = k.to_ascii_uppercase();
+        if up == "HERMES_GATEWAY_TOKEN"
+            || up == "HERMES_MASTER_KEY"
+            || up == "HERMES_SIGNING_KEY"
+            || up == "HERMES_KEYSTORE_PATH"
+            || up.starts_with("AWS_")
+            || up.ends_with("_API_KEY")
+            || up.ends_with("_SECRET")
+            || up.ends_with("_TOKEN")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+const MAX_BRIDGE_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 impl ShimClient {
     /// Spawn the shim process (no handshake yet). The interpreter must exist. `envs` are set on
     /// the child only (e.g. `HERMES_HOME`, provider credentials, a stubbed CLI on `PATH`).
     pub async fn spawn_process(interpreter: &Path, envs: &[(String, String)]) -> Result<Self> {
-        let shim = Path::new(SHIM_PATH);
-        if !shim.is_file() {
-            bail!("Bridge-Shim fehlt: {}", shim.display());
-        }
+        let shim = resolve_shim_path()
+            .ok_or_else(|| anyhow!("Bridge-Shim fehlt: {}", SHIM_PATH))?;
         let mut cmd = Command::new(interpreter);
-        cmd.arg(shim)
+        cmd.arg(&shim)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        sanitize_plugin_child_env(&mut cmd);
         for (key, value) in envs {
             cmd.env(key, value);
         }
@@ -237,8 +289,20 @@ impl ShimClient {
     /// skipped. EOF marks the bridge dead (with the child's exit status when available).
     async fn read_response(&mut self, expected_id: u64, method: &str) -> RuntimeResult<Value> {
         loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line).await {
+            use tokio::io::AsyncReadExt;
+            let mut raw = Vec::new();
+            let read_res = (&mut self.reader)
+                .take((MAX_BRIDGE_RESPONSE_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw)
+                .await;
+            if raw.len() > MAX_BRIDGE_RESPONSE_LINE_BYTES {
+                self.mark_dead("bridge response exceeded 16 MiB line limit");
+                return Err(BridgeError::Protocol(
+                    "bridge response exceeded 16 MiB line limit".into(),
+                ));
+            }
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            match read_res {
                 Ok(0) => {
                     // stdout is only closed when the child exits (or detaches); wait briefly for
                     // the real exit status so crashes report it instead of a bare "stdout closed".

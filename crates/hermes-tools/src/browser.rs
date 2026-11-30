@@ -48,7 +48,7 @@ pub struct BrowserSessionSnapshot {
 pub async fn session_snapshot(id: &str) -> Option<BrowserSessionSnapshot> {
     let entry = BROWSER_SESSIONS
         .lock()
-        .expect("browser session registry poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .get(id)?
         .clone();
     let s = entry.lock().await;
@@ -64,7 +64,7 @@ pub async fn session_snapshot(id: &str) -> Option<BrowserSessionSnapshot> {
 fn get_or_create_session(session_id: &str) -> Arc<tokio::sync::Mutex<BrowserSession>> {
     BROWSER_SESSIONS
         .lock()
-        .expect("browser session registry poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .entry(session_id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(BrowserSession::new(session_id))))
         .clone()
@@ -74,7 +74,7 @@ fn get_or_create_session(session_id: &str) -> Arc<tokio::sync::Mutex<BrowserSess
 pub fn forget_session(id: &str) {
     BROWSER_SESSIONS
         .lock()
-        .expect("browser session registry poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .remove(id);
 }
 
@@ -337,12 +337,22 @@ pub async fn run_browser_exec(args: &Value) -> String {
             };
             use base64::{engine::general_purpose::STANDARD, Engine as _};
             let dir = std::env::temp_dir().join("hermes-browser-screenshots");
+            let safe_sid: String = session_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(48)
+                .collect();
+            let safe_sid = if safe_sid.is_empty() {
+                "default".to_string()
+            } else {
+                safe_sid
+            };
             let path = match std::fs::create_dir_all(&dir).map(|_| {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
-                dir.join(format!("{session_id}-{ts}.png"))
+                dir.join(format!("{safe_sid}-{ts}.png"))
             }) {
                 Ok(p) => p,
                 Err(e) => return err_json(format!("Screenshot-Verzeichnis nicht verfügbar: {e}")),
@@ -364,7 +374,7 @@ pub async fn run_browser_exec(args: &Value) -> String {
             let port = session.debug_port();
             match session.close() {
                 Ok(()) => {
-                    BROWSER_SESSIONS.lock().expect("browser session registry poisoned").remove(session_id); // drop the (now un-launched) registry entry
+                    BROWSER_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(session_id); // drop the (now un-launched) registry entry
                     json!({ "success": true, "session": session_id, "debug_port": port }).to_string()
                 }
                 Err(e) => err_json(e),
@@ -543,6 +553,47 @@ fn credential_username(cred: &hermes_auth::PooledCredential) -> Option<String> {
     None
 }
 
+/// Verifies whether the active browser page hostname matches a credential's stored host/URL/provider
+/// (strict suffix match on dot-boundary to prevent cross-origin credential exfiltration).
+pub(crate) fn vault_credential_matches_page_host(
+    cred: &hermes_auth::PooledCredential,
+    page_host: &str,
+) -> bool {
+    let page = page_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if page.is_empty() {
+        return false;
+    }
+    let host_matches = |expected_raw: &str| -> bool {
+        let mut exp = expected_raw.trim().to_ascii_lowercase();
+        if let Some((_, rest)) = exp.split_once("://") {
+            exp = rest.to_string();
+        }
+        let exp_host = exp
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        if exp_host.is_empty() {
+            return false;
+        }
+        page == exp_host || page.ends_with(&format!(".{exp_host}"))
+    };
+    if let Some(h) = cred.extra.get("host").and_then(Value::as_str)
+        && host_matches(h)
+    {
+        return true;
+    }
+    if let Some(u) = cred.extra.get("url").and_then(Value::as_str)
+        && host_matches(u)
+    {
+        return true;
+    }
+    if host_matches(&cred.provider) {
+        return true;
+    }
+    false
+}
+
 /// True when the credential's stored URL (extra["url"]) belongs to `host`.
 fn credential_url_host_matches(cred: &hermes_auth::PooledCredential, host: &str) -> bool {
     let Some(url) = cred.extra.get("url").and_then(Value::as_str) else {
@@ -632,6 +683,21 @@ pub async fn run_browser_vault(args: &Value) -> String {
                 return err_json(
                     "Kein Browser-Session aktiv. Rufe zuerst browser_exec auf, um eine Session zu starten.",
                 );
+            }
+
+            // Security (Cross-Origin Vault Exfiltration Guard): prüfen, ob die aktive Seite
+            // zur Domain/Host des gewählten Credentials passt, bevor Passwörter injiziert werden.
+            let page_host = session
+                .eval_js_value("String(window.location.hostname || '').toLowerCase()")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if !vault_credential_matches_page_host(&cred, &page_host) {
+                return err_json(format!(
+                    "Sicherheitsblock: Credential '{}' (Provider '{}') passt nicht zur aktuellen Seiten-Domain '{}' (Cross-Origin-Autofill verweigert).",
+                    cred.label, provider, if page_host.is_empty() { "<leer>" } else { &page_host }
+                ));
             }
 
             // Fill JS: set values via the native setter + input/change events so frameworks pick them up.
@@ -1077,11 +1143,8 @@ mod tests {
         p.exists() && chrome_available()
     }
 
-    /// Serializes the tests that mutate RUSTY_HERMES_HOME (same pattern as hermes-auth's pool
-    /// tests) so parallel test threads never race on the process-global env var.
-    static VAULT_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// RAII guard for process-global env vars; holds [`VAULT_ENV_MUTEX`] for its lifetime.
+    /// RAII guard for process-global env vars; holds crate-wide [`crate::tts::VOICE_ENV_LOCK`]
+    /// so parallel `browser`, `audio`, and `tts` tests never race on `RUSTY_HERMES_HOME`.
     struct EnvGuard {
         key: &'static str,
         old: Option<String>,
@@ -1090,9 +1153,11 @@ mod tests {
     impl EnvGuard {
         fn set(key: &'static str, value: &str) -> Self {
             // Recover from poisoning (a panicking holder must not wedge the rest of the suite).
-            let lock = VAULT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::tts::VOICE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let old = std::env::var(key).ok();
-            // SAFETY: guarded by VAULT_ENV_MUTEX — no other thread mutates this key concurrently.
+            // SAFETY: guarded by VOICE_ENV_LOCK — no other thread mutates this key concurrently.
             unsafe { std::env::set_var(key, value) };
             Self {
                 key,
@@ -1278,6 +1343,28 @@ mod tests {
         assert_eq!(lv["count"], 0);
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn vault_credential_host_check_blocks_cross_origin_and_empty_pages() {
+        let mut cred = hermes_auth::PooledCredential::new("example.com");
+        cred.label = "Login".to_string();
+        cred.extra
+            .insert("host".to_string(), json!("login.example.com"));
+        cred.extra
+            .insert("url".to_string(), json!("https://example.com/signin"));
+
+        // Same host & valid subdomain match
+        assert!(vault_credential_matches_page_host(&cred, "example.com"));
+        assert!(vault_credential_matches_page_host(&cred, "login.example.com"));
+        assert!(vault_credential_matches_page_host(&cred, "app.login.example.com"));
+
+        // Evil lookalike domain, unrelated domain, and empty (data:/about:blank) host are blocked
+        assert!(!vault_credential_matches_page_host(&cred, "evil-example.com"));
+        assert!(!vault_credential_matches_page_host(&cred, "example.com.attacker.tld"));
+        assert!(!vault_credential_matches_page_host(&cred, "attacker.test"));
+        assert!(!vault_credential_matches_page_host(&cred, ""));
+        assert!(!vault_credential_matches_page_host(&cred, "   "));
     }
 
     // ── REAL E2E against headless Chrome (skip gracefully when chrome.exe is absent) ─
@@ -1508,12 +1595,31 @@ mod tests {
             "list must not leak the username: {out}"
         );
 
-        // fill against a real Chrome page.
+        // fill against a real Chrome page hosted on 127.0.0.1 so same-origin vs cross-origin
+        // autofill checks are genuinely exercised.
+        let html = "<html><body><form><input name=\"username\" type=\"text\"><input name=\"password\" type=\"password\"></form></body></html>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
         let session = "e2e-vault";
         forget_session(session);
-        let html = "<html><body><form><input name=\"username\" type=\"text\"><input name=\"password\" type=\"password\"></form></body></html>";
         let out = run_browser_exec(
-            &json!({ "action": "navigate", "url": data_url(html), "session": session }),
+            &json!({ "action": "navigate", "url": format!("http://127.0.0.1:{port}/login"), "session": session }),
         )
         .await;
         assert_eq!(parse(&out)["success"], true, "{out}");
@@ -1523,8 +1629,31 @@ mod tests {
         .await;
         assert_eq!(parse(&out)["success"], true, "{out}");
 
+        // Cross-origin fill (`testprobe.example` credential on `127.0.0.1` page) MUST be rejected.
+        let blocked = parse(
+            &run_browser_vault(
+                &json!({ "action": "fill", "host": "testprobe.example", "session": session }),
+            )
+            .await,
+        );
+        assert_eq!(blocked["success"], false, "cross-origin fill must be blocked: {blocked}");
+
+        // Same-origin credential (`127.0.0.1`) succeeds without leaking secrets.
+        let mut local_cred = hermes_auth::PooledCredential::new("127.0.0.1");
+        local_cred.label = "LOCAL_login".to_string();
+        local_cred.access_token = SECRET.to_string();
+        local_cred.extra.insert("username".to_string(), json!(USERNAME));
+        let local_cred_id = local_cred.id.clone();
+        hermes_auth::pool::write_credential_pool_at(
+            &store_path,
+            "127.0.0.1",
+            vec![local_cred],
+            &[],
+        )
+        .expect("seed local credential");
+
         let out = run_browser_vault(
-            &json!({ "action": "fill", "host": "testprobe.example", "session": session }),
+            &json!({ "action": "fill", "host": "127.0.0.1", "session": session }),
         )
         .await;
         let v = parse(&out);
@@ -1552,7 +1681,7 @@ mod tests {
         assert_eq!(fields["u"].as_str(), Some(USERNAME), "{v}");
         assert_eq!(fields["p"].as_str(), Some(SECRET), "{v}");
 
-        // Cleanup: remove the seeded credential, close the session, drop the temp home.
+        // Cleanup: remove the seeded credentials, close the session, drop the temp home.
         hermes_auth::pool::write_credential_pool_at(
             &store_path,
             "testprobe.example",
@@ -1560,6 +1689,14 @@ mod tests {
             &[cred_id],
         )
         .expect("cleanup credential");
+        hermes_auth::pool::write_credential_pool_at(
+            &store_path,
+            "127.0.0.1",
+            vec![],
+            &[local_cred_id],
+        )
+        .expect("cleanup local credential");
+        srv.abort();
         let _ = run_browser_exec(&json!({ "action": "close", "session": session })).await;
         std::fs::remove_dir_all(&tmp_home).ok();
     }

@@ -646,4 +646,75 @@ Schnittstelle: 100.82.81.123 --- 0x37
             ("192.168.178.130".to_string(), None)
         );
     }
+
+    #[test]
+    fn build_anthropic_request_converts_tool_use_and_merges_tool_results() {
+        let client = InferenceProvider::new(
+            "https://api.anthropic.com".into(),
+            Some("sk-ant-test".into()),
+        );
+        let messages = vec![
+            json!({ "role": "system", "content": "Be concise." }),
+            json!({ "role": "user", "content": "Check status and version" }),
+            json!({
+                "role": "assistant",
+                "content": "Checking both.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": { "name": "terminal_exec", "arguments": "{\"command\":\"git status\"}" }
+                    }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "version = 0.2.5" }),
+            json!({ "role": "tool", "tool_call_id": "call_2", "content": "clean tree" }),
+        ];
+
+        let req = client
+            .build_anthropic_request(
+                "claude-sonnet-4-20250514",
+                &messages,
+                None,
+                &InferenceOptions::default(),
+                false,
+            )
+            .build()
+            .expect("build request");
+
+        let body_bytes = req.body().and_then(|b| b.as_bytes()).expect("json body");
+        let payload: Value = serde_json::from_slice(body_bytes).expect("parse json");
+
+        assert_eq!(payload["system"][0]["text"], "Be concise.");
+        let msgs = payload["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 3, "payload: {payload}");
+        assert_eq!(msgs[0]["role"], "user");
+
+        let asst_blocks = msgs[1]["content"].as_array().expect("assistant content blocks");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(asst_blocks.len(), 3);
+        assert_eq!(asst_blocks[0]["type"], "text");
+        assert_eq!(asst_blocks[1]["type"], "tool_use");
+        assert_eq!(asst_blocks[1]["id"], "call_1");
+        assert_eq!(asst_blocks[1]["name"], "read_file");
+        assert_eq!(asst_blocks[1]["input"]["path"], "Cargo.toml");
+        assert_eq!(asst_blocks[2]["type"], "tool_use");
+        assert_eq!(asst_blocks[2]["id"], "call_2");
+        assert_eq!(asst_blocks[2]["name"], "terminal_exec");
+
+        let res_blocks = msgs[2]["content"].as_array().expect("merged tool_result blocks");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(res_blocks.len(), 2);
+        assert_eq!(res_blocks[0]["type"], "tool_result");
+        assert_eq!(res_blocks[0]["tool_use_id"], "call_1");
+        assert_eq!(res_blocks[0]["content"], "version = 0.2.5");
+        assert_eq!(res_blocks[1]["type"], "tool_result");
+        assert_eq!(res_blocks[1]["tool_use_id"], "call_2");
+        assert_eq!(res_blocks[1]["content"], "clean tree");
+    }
 }

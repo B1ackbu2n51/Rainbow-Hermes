@@ -146,32 +146,49 @@ impl BotRunner {
                     continue;
                 }
                 if hermes_agent::is_turn_active(&session_id) {
-                    let (interrupt, steer_text) = if let Some(rest) = trimmed.strip_prefix("/steer! ") {
-                        (true, rest.trim().to_string())
-                    } else if let Some(rest) = trimmed.strip_prefix('!') {
-                        (true, rest.trim().to_string())
+                    let configs = runner.db.get_all_configs().unwrap_or_default();
+                    let live_steer_allowed = config_bool(
+                        &configs,
+                        &format!("messaging.{}.allow_live_steer", msg.platform),
+                    ) || config_bool(&configs, "messaging.allow_live_steer");
+                    if live_steer_allowed {
+                        let (interrupt, raw_steer_text) =
+                            if let Some(rest) = trimmed.strip_prefix("/steer! ") {
+                                (true, rest.trim())
+                            } else if let Some(rest) = trimmed.strip_prefix('!') {
+                                (true, rest.trim())
+                            } else {
+                                (false, msg.text.as_str())
+                            };
+                        // Cap platform live-steer length (4096 chars) to limit prompt-injection / token flooding.
+                        let steer_text: String = raw_steer_text.chars().take(4096).collect();
+                        if !steer_text.is_empty()
+                            && hermes_agent::steer_turn_with_options(
+                                &session_id,
+                                steer_text,
+                                Vec::new(),
+                                interrupt,
+                            )
+                        {
+                            emit_agent_event(json!({
+                                "type": "platform_message",
+                                "session_id": session_id,
+                                "platform": msg.platform,
+                                "chat_id": msg.chat_id,
+                                "user": msg.username.clone().unwrap_or_else(|| msg.user_id.clone()),
+                                "steered": true,
+                                "interrupt": interrupt,
+                                "text_preview": msg.text.chars().take(200).collect::<String>(),
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
+                            continue;
+                        }
                     } else {
-                        (false, msg.text.clone())
-                    };
-                    if !steer_text.is_empty()
-                        && hermes_agent::steer_turn_with_options(
-                            &session_id,
-                            steer_text,
-                            Vec::new(),
-                            interrupt,
-                        )
-                    {
-                        emit_agent_event(json!({
-                            "type": "platform_message",
-                            "session_id": session_id,
-                            "platform": msg.platform,
-                            "chat_id": msg.chat_id,
-                            "user": msg.username.clone().unwrap_or_else(|| msg.user_id.clone()),
-                            "steered": true,
-                            "interrupt": interrupt,
-                            "text_preview": msg.text.chars().take(200).collect::<String>(),
-                            "timestamp": chrono::Utc::now().to_rfc3339()
-                        }));
+                        tracing::info!(
+                            "platform live-steer ignored (messaging.{}.allow_live_steer=false) for {}",
+                            msg.platform,
+                            session_id
+                        );
                         continue;
                     }
                 }
@@ -212,10 +229,12 @@ impl BotRunner {
                 .filter(|s| !s.is_empty())
                 .collect();
             if !entries.is_empty() {
-                let username = msg.username.as_deref().unwrap_or("");
-                let allowed = entries.iter().any(|e| {
-                    e == &msg.user_id || e == username || e.trim_start_matches('@') == username
-                });
+                let allowed = is_platform_sender_authorized(
+                    &self.db,
+                    &msg.platform,
+                    &msg.user_id,
+                    msg.username.as_deref(),
+                );
                 if !allowed {
                     tracing::info!(
                         "platform message ignored (allowlist): {} from {}",
@@ -227,12 +246,12 @@ impl BotRunner {
             }
         }
 
-        if config_bool(&configs, &format!("messaging.{}.open_access", msg.platform))
-            || self
-                .db
-                .is_platform_user_paired(&msg.platform, &msg.user_id)
-                .unwrap_or(false)
-        {
+        if is_platform_sender_authorized(
+            &self.db,
+            &msg.platform,
+            &msg.user_id,
+            msg.username.as_deref(),
+        ) {
             return true;
         }
 
@@ -383,6 +402,47 @@ impl BotRunner {
             .cloned()
             .collect()
     }
+}
+
+/// Gemeinsame Fail-Closed-Autorisierungsprüfung für eingehende Plattform-Nachrichten
+/// UND Inline-Callbacks (z. B. Telegram `callback_query`-Approvals).
+pub fn is_platform_sender_authorized(
+    db: &StateDb,
+    platform: &str,
+    user_id: &str,
+    username: Option<&str>,
+) -> bool {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        return false;
+    }
+    let configs = db.get_all_configs().unwrap_or_default();
+    if let Some(raw) = configs.get(&format!("messaging.{platform}.allowlist")) {
+        let entries: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.is_empty() {
+            let uname = username.unwrap_or("").trim();
+            return entries.iter().any(|e| {
+                if e == uid {
+                    return true;
+                }
+                if platform.eq_ignore_ascii_case("discord") {
+                    // Discord-Allowlists verlangen numerische User-ID oder explizites `@handle` (nie freier Display-Name).
+                    return !uname.is_empty()
+                        && e.starts_with('@')
+                        && e.trim_start_matches('@').eq_ignore_ascii_case(uname);
+                }
+                !uname.is_empty() && (e == uname || e.trim_start_matches('@') == uname)
+            });
+        }
+    }
+    if config_bool(&configs, &format!("messaging.{platform}.open_access")) {
+        return true;
+    }
+    db.is_platform_user_paired(platform, uid).unwrap_or(false)
 }
 
 /// Liest ein Config-Flag als bool ("true"/"1" = an).
@@ -721,12 +781,34 @@ mod tests {
         let handles = runner.start();
 
         let (handle, mut steer_rx) = hermes_agent::register_turn("telegram:chat-steer");
+        // 1. Default (allow_live_steer unset/false): must NOT inject mid-turn steer
         runner.push_message(PlatformMessage {
             platform: "telegram".into(),
             chat_id: "chat-steer".into(),
             user_id: "u1".into(),
             username: None,
-            text: "!Sofort stoppen und Tests prüfen".into(),
+            text: "!Unerwünschte Injektion".into(),
+            reply_to_message_id: None,
+            timestamp: chrono::Utc::now().timestamp() as f64,
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), steer_rx.recv())
+                .await
+                .is_err(),
+            "live-steer must be denied by default when allow_live_steer is not enabled"
+        );
+        assert!(!handle.interrupt_steer.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Opt-in enabled: live interrupt steer succeeds and respects 4096-char cap
+        db.set_config("messaging.telegram.allow_live_steer", "true")
+            .unwrap();
+        let oversized = format!("!{}", "A".repeat(5000));
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "chat-steer".into(),
+            user_id: "u1".into(),
+            username: None,
+            text: oversized,
             reply_to_message_id: None,
             timestamp: chrono::Utc::now().timestamp() as f64,
         });
@@ -739,7 +821,7 @@ mod tests {
         .expect("Timeout beim Warten auf Live-Steer")
         .expect("SteerPayload erwartet");
         assert!(payload.interrupt);
-        assert_eq!(payload.text, "Sofort stoppen und Tests prüfen");
+        assert_eq!(payload.text.chars().count(), 4096);
         assert!(handle.interrupt_steer.load(std::sync::atomic::Ordering::SeqCst));
 
         hermes_agent::unregister_turn("telegram:chat-steer");

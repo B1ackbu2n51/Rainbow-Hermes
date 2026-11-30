@@ -18,6 +18,8 @@ crates/graphify-out/.graphify_*
 default-state/*.db*
 default-state/profiles/*/*.db*
 crates/hermes-gateway/skills/
+crates/hermes-gateway/pairing/
+crates/hermes-gateway/worktrees.json
 default-state/optional-mcps/
 /bin/
 /local-tl/

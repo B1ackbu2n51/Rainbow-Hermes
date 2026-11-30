@@ -356,6 +356,12 @@
                                         <span style="font-size:0.65rem;">▼</span>
                                     </div>
                                 </div>
+                                <button class="btn-send" id="btn-steer-turn" style="display:none; background:#0284c7;" onclick="sendLiveSteer(false)" title="Nachricht als Live-Kurskorrektur in den laufenden Turn einspeisen (/steer)">
+                                    <span>🧭</span>
+                                </button>
+                                <button class="btn-send" id="btn-interrupt-steer" style="display:none; background:#f59e0b;" onclick="sendLiveSteer(true)" title="Laufendes Streaming sofort unterbrechen und umlenken (/steer!)">
+                                    <span>⚡</span>
+                                </button>
                                 <button class="btn-send" id="btn-stop-turn" style="display:none; background:#ef4444;" onclick="stopCurrentTurn()" title="Generierung stoppen (Stop)">
                                     <span>⏹</span>
                                 </button>
@@ -505,7 +511,7 @@
                             <div style="font-weight:700; font-size:0.85rem;">🔄 Updates (GitHub Releases &amp; Git-Kanal)</div>
                             <a href="https://github.com/B1ackbu2n51/Rainbow-Hermes/releases" target="_blank" rel="noopener" style="font-size:0.72rem; color:var(--accent);">GitHub Releases ↗</a>
                         </div>
-                        <p style="font-size:0.72rem; color:var(--text-secondary); margin:0 0 0.6rem;">Im Modus <code>auto</code> prüft Rusty Hermes bei Installer-Installationen direkt <code>B1ackbu2n51/Rainbow-Hermes</code> (GitHub Releases + SHA-256) und bei lokalen Git-Checkouts den Git-Kanal (<code>fetch → ff-only merge</code> mit Backup).</p>
+                        <p style="font-size:0.72rem; color:var(--text-secondary); margin:0 0 0.6rem;">Im Modus <code>auto</code> prüft Rusty Hermes bei Installer-Installationen direkt <code>B1ackbu2n51/Rainbow-Hermes</code> (GitHub Releases + SHA-256 + Ed25519-Signatur, fail-closed; Start erst nach Bestätigung) und bei lokalen Git-Checkouts den Git-Kanal (<code>fetch → ff-only merge</code> mit Backup).</p>
                         <div style="display:grid; grid-template-columns:130px 1fr 1fr auto; gap:0.45rem; align-items:center; margin-bottom:0.6rem;">
                             <select id="update-channel-select" class="input-field" style="font-size:0.74rem; padding:0.35rem 0.45rem;">
                                 <option value="auto">auto (empfohlen)</option>
@@ -519,7 +525,8 @@
                         <div id="update-status" style="font-size:0.78rem; color:var(--text-secondary); margin-bottom:0.6rem;">Status: noch keine Prüfung durchgeführt.</div>
                         <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
                             <button class="btn-outline" id="update-btn-dryrun" onclick="runUpdateCheck(true)">🔍 Nur prüfen (Dryrun)</button>
-                            <button class="btn-send" id="update-btn-run" onclick="runUpdateCheck(false)">⬆ Jetzt aktualisieren</button>
+                            <button class="btn-send" id="update-btn-run" onclick="runUpdateCheck(false)">⬆ Herunterladen &amp; prüfen</button>
+                            <button class="btn-send" id="update-btn-launch" style="display:none; background:#059669;" onclick="launchStagedUpdate()">🚀 Geprüften Installer starten</button>
                         </div>
                         <pre id="update-result" style="display:none; margin:0.6rem 0 0; padding:0.5rem; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; font-size:0.72rem; color:var(--text-primary); white-space:pre-wrap;"></pre>
                     </div>
@@ -527,7 +534,7 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.45rem;">
                             <div>
                                 <div style="font-weight:700; font-size:0.85rem;">🩺 System-Diagnose, Wartung &amp; Provider-Health</div>
-                                <div style="font-size:0.72rem; color:var(--text-secondary);">Live-Metriken zu SQLite, DPAPI-Status, lokalen CLI-Tools und Circuit-Breaker-Cooldowns.</div>
+                                <div style="font-size:0.72rem; color:var(--text-secondary);">Live-Metriken zu SQLite, At-Rest-Verschlüsselung (DPAPI / AEAD), lokalen CLI-Tools und Circuit-Breaker-Cooldowns.</div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
                                 <button class="btn-outline" onclick="loadSystemDiagnostics()">🔄 Diagnose laden</button>
@@ -634,6 +641,8 @@
                         </div>
                         <div id="agents-subagent-matrix-mount" style="margin-bottom:1rem;"></div>
                         <div id="agents-tree" style="display:flex; flex-direction:column; gap:0.5rem;">Lade Delegationen...</div>
+                        <div id="agents-goals-mount" style="margin-top:1.25rem;"></div>
+                        <div id="agents-inbox-mount" style="margin-top:1.25rem;"></div>
                     </div>
                 </div>
             </div>
@@ -1049,7 +1058,7 @@
                 <div style="font-size: 1.5rem;">🔑</div>
                 <div style="flex: 1;">
                     <div style="font-size: 1.15rem; font-weight: 700; color:var(--text-primary);">Neuen Zugangsdaten-Eintrag hinzufügen</div>
-                    <div style="font-size: 0.8rem; color:var(--text-secondary);">Wird sicher verschlüsselt in der lokalen Windows DPAPI Keychain hinterlegt.</div>
+                    <div style="font-size: 0.8rem; color:var(--text-secondary);">Wird sicher verschlüsselt im lokalen Secret-Speicher (Windows DPAPI / Linux AEAD + OS-Keyring) hinterlegt.</div>
                 </div>
                 <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" onclick="closeAddCredentialModal()">✕</span>
             </div>

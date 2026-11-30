@@ -961,10 +961,14 @@ fn extract_logger_name(line: &str) -> Option<String> {
 }
 
 fn parse_line_timestamp(line: &str) -> Option<chrono::NaiveDateTime> {
-    // Ersten "YYYY-MM-DD[ T]HH:MM:SS" im String suchen.
+    // Ersten "YYYY-MM-DD[ T]HH:MM:SS" im String suchen (UTF-8-sicher).
     let bytes = line.as_bytes();
     for i in 0..bytes.len().saturating_sub(18) {
-        if bytes[i].is_ascii_digit() && (i + 19 <= bytes.len()) {
+        if bytes[i].is_ascii_digit()
+            && (i + 19 <= bytes.len())
+            && line.is_char_boundary(i)
+            && line.is_char_boundary(i + 19)
+        {
             let chunk = &line[i..i + 19];
             if (chunk.as_bytes()[4] == b'-' || chunk.as_bytes()[4] == b'T')
                 && chunk.as_bytes()[13].is_ascii_digit()

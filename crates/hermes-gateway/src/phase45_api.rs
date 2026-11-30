@@ -664,9 +664,14 @@ pub async fn openai_chat_completions_handler(
             };
             let _ = frame_tx.send(mk_chunk(json!({ "role": "assistant", "content": "" }), None));
             let mut emitted_content = false;
+            let mut finish_reason = "stop";
             loop {
                 tokio::select! {
                     biased;
+                    _ = frame_tx.closed() => {
+                        let _ = hermes_agent::request_abort(&sid_pump);
+                        return;
+                    }
                     msg = rx_bus.recv() => {
                         match msg {
                             Ok(raw) => {
@@ -679,14 +684,20 @@ pub async fn openai_chat_completions_handler(
                                                 && !d.is_empty()
                                             {
                                                 emitted_content = true;
-                                                let _ = frame_tx.send(mk_chunk(json!({ "content": d }), None));
+                                                if frame_tx.send(mk_chunk(json!({ "content": d }), None)).is_err() {
+                                                    let _ = hermes_agent::request_abort(&sid_pump);
+                                                    return;
+                                                }
                                             }
                                         }
                                         Some("reasoning_delta") => {
                                             if let Some(d) = ev.get("delta").and_then(|v| v.as_str())
                                                 && !d.is_empty()
                                             {
-                                                let _ = frame_tx.send(mk_chunk(json!({ "reasoning_content": d }), None));
+                                                if frame_tx.send(mk_chunk(json!({ "reasoning_content": d }), None)).is_err() {
+                                                    let _ = hermes_agent::request_abort(&sid_pump);
+                                                    return;
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -709,17 +720,32 @@ pub async fn openai_chat_completions_handler(
                                 let _ = frame_tx.send(mk_chunk(json!({ "content": d }), None));
                             }
                         }
-                        if let Ok(Ok(turn)) = done
-                            && !emitted_content
-                            && !turn.response.is_empty()
-                        {
-                            let _ = frame_tx.send(mk_chunk(json!({ "content": turn.response }), None));
+                        match done {
+                            Ok(Ok(turn)) => {
+                                if !emitted_content && !turn.response.is_empty() {
+                                    let _ = frame_tx.send(mk_chunk(json!({ "content": turn.response }), None));
+                                }
+                            }
+                            Ok(Err(err_msg)) => {
+                                finish_reason = "error";
+                                let err_payload = json!({
+                                    "error": {
+                                        "message": err_msg,
+                                        "type": "api_error",
+                                        "code": "500"
+                                    }
+                                });
+                                let _ = frame_tx.send(Bytes::from(format!("data: {}\n\n", err_payload)));
+                            }
+                            Err(_) => {
+                                finish_reason = "error";
+                            }
                         }
                         break;
                     }
                 }
             }
-            let _ = frame_tx.send(mk_chunk(json!({}), Some("stop")));
+            let _ = frame_tx.send(mk_chunk(json!({}), Some(finish_reason)));
             let _ = frame_tx.send(Bytes::from_static(b"data: [DONE]\n\n"));
         });
 
@@ -737,6 +763,9 @@ pub async fn openai_chat_completions_handler(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-cache"),
         );
+        if let Ok(hv) = header::HeaderValue::from_str(&session_id) {
+            resp.headers_mut().insert("X-Hermes-Session-Id", hv);
+        }
         return resp;
     }
 
@@ -824,20 +853,65 @@ pub struct SearchQuery {
     limit: Option<i64>,
 }
 
-/// GET /api/sessions/search?q=&limit= — FTS5-Volltextsuche über alle Nachrichten.
+/// GET /api/sessions/search?q=&limit= — Hybrid-Suche (FTS5 + optionale Vektor-Embeddings via RRF).
 pub async fn sessions_search_handler(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
 ) -> Json<Value> {
-    if q.q.trim().is_empty() {
+    let query_text = q.q.trim();
+    if query_text.is_empty() {
         return Json(json!({ "ok": false, "error": "Suchbegriff darf nicht leer sein." }));
     }
-    match state
-        .db
-        .search_messages_with_roles(&q.q, None, q.limit.unwrap_or(20))
-    {
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let configs = state.db.get_all_configs().unwrap_or_default();
+    let embed_model = configs
+        .get("memory.embedding_model")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut query_vec: Option<Vec<f32>> = None;
+    let mut mode = "fts5";
+    if let Some(model) = embed_model {
+        let base_url = configs
+            .get("memory.embedding_base_url")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                configs
+                    .get("LMSTUDIO_BASE_URL")
+                    .or_else(|| configs.get("OLLAMA_BASE_URL"))
+                    .or_else(|| configs.get("custom.endpoint.url"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_string());
+        let api_key = configs
+            .get("OPENAI_API_KEY")
+            .or_else(|| configs.get("CUSTOM_API_KEY"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let client = hermes_providers::InferenceProvider::new_with_timeout(base_url, api_key, 8);
+        if let Ok(vec) = client.embed_text(&model, query_text).await
+            && !vec.is_empty()
+        {
+            query_vec = Some(vec);
+            mode = "hybrid";
+        }
+    }
+
+    let result = if let Some(ref vec) = query_vec {
+        state
+            .db
+            .hybrid_search_messages(query_text, Some(vec.as_slice()), limit as usize)
+    } else {
+        state.db.search_messages_with_roles(query_text, None, limit)
+    };
+    match result {
         Ok(hits) => Json(json!({
             "ok": true,
+            "mode": mode,
             "results": hits.iter().map(|h| json!({
                 "message_id": h.id,
                 "session_id": h.session_id,
@@ -1215,11 +1289,20 @@ pub async fn security_audit_handler(
     }
 }
 
-/// GET /api/security/secrets/status — Status der Windows-DPAPI-Verschlüsselung.
+fn secrets_backend_name() -> &'static str {
+    if cfg!(windows) {
+        "windows-dpapi"
+    } else {
+        "chacha20-poly1305-aead"
+    }
+}
+
+/// GET /api/security/secrets/status — Status der At-Rest-Verschlüsselung (DPAPI / AEAD).
 pub async fn security_secrets_status_handler(State(state): State<AppState>) -> Json<Value> {
     match state.db.secrets_encryption_status() {
         Ok(st) => Json(json!({
             "ok": true,
+            "backend": secrets_backend_name(),
             "supported": st.supported,
             "enabled": st.enabled,
             "encrypted_config_keys": st.encrypted_config_keys,
@@ -1231,7 +1314,7 @@ pub async fn security_secrets_status_handler(State(state): State<AppState>) -> J
     }
 }
 
-/// POST /api/security/secrets/migrate — Secrets/Vault atomar per DPAPI ver- oder entschlüsseln.
+/// POST /api/security/secrets/migrate — Secrets/Vault atomar ver- oder entschlüsseln.
 pub async fn security_secrets_migrate_handler(
     State(state): State<AppState>,
     Json(req): Json<SecretsMigrateReq>,
@@ -1239,9 +1322,9 @@ pub async fn security_secrets_migrate_handler(
     match state.db.migrate_secrets_encryption(req.encrypt) {
         Ok(migrated) => {
             let action = if req.encrypt {
-                "dpapi_enabled"
+                "secrets_encryption_enabled"
             } else {
-                "dpapi_disabled"
+                "secrets_encryption_disabled"
             };
             let _ = state.db.record_audit_event(
                 None,
@@ -1249,16 +1332,17 @@ pub async fn security_secrets_migrate_handler(
                 action,
                 None,
                 None,
-                &format!("{} Secrets/Vault-Einträge migriert", migrated),
+                &format!("{} Secrets/Vault-Einträge migriert ({})", migrated, secrets_backend_name()),
             );
             hermes_state::runtime_log::append_log(
                 "INFO",
                 "security",
-                &format!("DPAPI Migration ({}): {} Einträge", action, migrated),
+                &format!("At-Rest Secrets Migration ({} / {}): {} Einträge", action, secrets_backend_name(), migrated),
             );
             let status = state.db.secrets_encryption_status().unwrap_or_default();
             Json(json!({
                 "ok": true,
+                "backend": secrets_backend_name(),
                 "migrated": migrated,
                 "supported": status.supported,
                 "enabled": status.enabled,
@@ -1326,9 +1410,16 @@ fn probe_binary_version(program: &str, arg: &str) -> Value {
 /// GET /api/maintenance/diagnostics — Umfassender System-, DB-, Secrets-, Provider- & Tool-Status.
 pub async fn maintenance_diagnostics_handler(State(state): State<AppState>) -> Json<Value> {
     let tools = tokio::task::spawn_blocking(|| {
+        let mut py = probe_binary_version("python", "--version");
+        if py.get("available").and_then(|v| v.as_bool()) != Some(true) {
+            let py3 = probe_binary_version("python3", "--version");
+            if py3.get("available").and_then(|v| v.as_bool()) == Some(true) {
+                py = py3;
+            }
+        }
         json!({
             "git": probe_binary_version("git", "--version"),
-            "python": probe_binary_version("python", "--version"),
+            "python": py,
             "docker": probe_binary_version("docker", "--version"),
             "ssh": probe_binary_version("ssh", "-V"),
             "node": probe_binary_version("node", "--version"),
@@ -1338,7 +1429,17 @@ pub async fn maintenance_diagnostics_handler(State(state): State<AppState>) -> J
     .unwrap_or_else(|_| json!({}));
 
     let db_stats = state.db.maintenance_stats().ok();
-    let secrets = state.db.secrets_encryption_status().ok();
+    let secrets = state.db.secrets_encryption_status().ok().map(|st| {
+        json!({
+            "backend": secrets_backend_name(),
+            "supported": st.supported,
+            "enabled": st.enabled,
+            "encrypted_config_keys": st.encrypted_config_keys,
+            "plaintext_sensitive_keys": st.plaintext_sensitive_keys,
+            "encrypted_vault_items": st.encrypted_vault_items,
+            "plaintext_vault_items": st.plaintext_vault_items,
+        })
+    });
     let providers_health = hermes_agent::provider_health::snapshot();
     let log_path = hermes_state::runtime_log::log_file_path();
     let log_size_bytes = log_path
@@ -1615,27 +1716,32 @@ mod tests {
         let Json(st0) = security_secrets_status_handler(State(state.clone())).await;
         assert_eq!(st0["ok"], true);
         assert_eq!(st0["plaintext_sensitive_keys"], 1);
+        let expected_backend = if cfg!(windows) {
+            "windows-dpapi"
+        } else {
+            "chacha20-poly1305-aead"
+        };
+        assert_eq!(st0["backend"], expected_backend);
 
-        #[cfg(windows)]
-        {
-            let Json(mig_on) = security_secrets_migrate_handler(
-                State(state.clone()),
-                Json(SecretsMigrateReq { encrypt: true }),
-            )
-            .await;
-            assert_eq!(mig_on["ok"], true);
-            assert_eq!(mig_on["enabled"], true);
-            assert_eq!(mig_on["encrypted_config_keys"], 1);
+        let Json(mig_on) = security_secrets_migrate_handler(
+            State(state.clone()),
+            Json(SecretsMigrateReq { encrypt: true }),
+        )
+        .await;
+        assert_eq!(mig_on["ok"], true);
+        assert_eq!(mig_on["enabled"], true);
+        assert_eq!(mig_on["encrypted_config_keys"], 1);
+        assert_eq!(mig_on["backend"], expected_backend);
 
-            let Json(mig_off) = security_secrets_migrate_handler(
-                State(state),
-                Json(SecretsMigrateReq { encrypt: false }),
-            )
-            .await;
-            assert_eq!(mig_off["ok"], true);
-            assert_eq!(mig_off["enabled"], false);
-            assert_eq!(mig_off["plaintext_sensitive_keys"], 1);
-        }
+        let Json(mig_off) = security_secrets_migrate_handler(
+            State(state),
+            Json(SecretsMigrateReq { encrypt: false }),
+        )
+        .await;
+        assert_eq!(mig_off["ok"], true);
+        assert_eq!(mig_off["enabled"], false);
+        assert_eq!(mig_off["plaintext_sensitive_keys"], 1);
+        assert_eq!(mig_off["backend"], expected_backend);
     }
 
     #[tokio::test]

@@ -5,10 +5,13 @@
 //! format!-based shell-interpolation risks; it also counts .unwrap() calls.
 //! `validate-skills` checks that a skills folder exists.
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use colored::*;
-use std::path::Path;
+use ring::rand::SystemRandom;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// CLI entry for the dev/audit tool; subcommands mirror the old Python scripts.
@@ -37,6 +40,61 @@ enum Commands {
         #[arg(default_value = "skills")]
         skills_path: String,
     },
+    /// Generate a new Ed25519 release-signing keypair (PKCS#8 Base64 + 32-byte public key Base64).
+    SignKeygen,
+    /// Sign a release manifest (e.g. SHA256SUMS.txt) with an Ed25519 PKCS#8 private key and write `<file>.sig`.
+    SignFile {
+        /// Ed25519 PKCS#8 private key as Base64 string or path to a file containing the Base64 key.
+        #[arg(long)]
+        key: String,
+        /// File to sign (signature is written to `<file>.sig`).
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+/// Generates an Ed25519 keypair and returns `(pkcs8_private_b64, raw_public_32b_b64)`.
+pub(crate) fn generate_ed25519_keypair() -> Result<(String, String)> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow!("Ed25519-Schlüsselerzeugung fehlgeschlagen"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow!("PKCS#8-Schlüsselpaar ungültig"))?;
+    let priv_b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+    Ok((priv_b64, pub_b64))
+}
+
+/// Loads PKCS#8 key material (either inline Base64 or from a file), signs `file`, writes `<file>.sig`,
+/// and self-verifies the detached signature.
+pub(crate) fn sign_file_ed25519(key_spec: &str, file: &Path) -> Result<(PathBuf, String, String)> {
+    let raw_key = if Path::new(key_spec.trim()).is_file() {
+        std::fs::read_to_string(key_spec.trim())
+            .with_context(|| format!("Schlüsseldatei nicht lesbar: {}", key_spec))?
+    } else {
+        key_spec.to_string()
+    };
+    let pkcs8_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_key.trim())
+        .map_err(|e| anyhow!("Ungültiger Base64-PKCS#8-Schlüssel: {e}"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
+        .map_err(|_| anyhow!("Ungültiger Ed25519-PKCS#8-Privatschlüssel"))?;
+    let data =
+        std::fs::read(file).with_context(|| format!("Datei nicht lesbar: {}", file.display()))?;
+    let sig = pair.sign(&data);
+    let pub_bytes = pair.public_key().as_ref();
+    UnparsedPublicKey::new(&ED25519, pub_bytes)
+        .verify(&data, sig.as_ref())
+        .map_err(|_| anyhow!("Selbstprüfung der Ed25519-Signatur fehlgeschlagen"))?;
+
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pub_bytes);
+    let mut sig_os = file.as_os_str().to_os_string();
+    sig_os.push(".sig");
+    let sig_path = PathBuf::from(sig_os);
+    std::fs::write(&sig_path, format!("{sig_b64}\n"))
+        .with_context(|| format!("Signaturdatei nicht schreibbar: {}", sig_path.display()))?;
+    Ok((sig_path, sig_b64, pub_b64))
 }
 
 /// Result of one static audit scan (one entry per finding category).
@@ -182,6 +240,22 @@ fn main() -> Result<()> {
                 println!("{} Skills-Verzeichnis nicht gefunden.", "ℹ".yellow());
             }
         }
+        Commands::SignKeygen => {
+            let (priv_b64, pub_b64) = generate_ed25519_keypair()?;
+            println!("PRIVATE_KEY_PKCS8_B64={priv_b64}");
+            println!("PUBLIC_KEY_B64={pub_b64}");
+        }
+        Commands::SignFile { key, file } => {
+            let (sig_path, sig_b64, pub_b64) = sign_file_ed25519(&key, &file)?;
+            println!(
+                "{} Signiert: {} → {}",
+                "✔".green(),
+                file.display(),
+                sig_path.display()
+            );
+            println!("PUBLIC_KEY_B64={pub_b64}");
+            println!("SIGNATURE_B64={sig_b64}");
+        }
     }
 
     Ok(())
@@ -247,5 +321,33 @@ mod wp71b_tests {
         let f = run_audit(dir.path());
         assert_eq!(f.checked_files, 1, "Dateien unter target/ müssen übersprungen werden");
         assert!(f.hardcoded_paths.is_empty(), "{:?}", f.hardcoded_paths);
+    }
+
+    #[test]
+    fn ed25519_keygen_and_sign_file_roundtrip_and_tamper_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("SHA256SUMS.txt");
+        let payload = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  installer.exe\n";
+        std::fs::write(&manifest, payload).unwrap();
+
+        let (priv_b64, pub_b64) = generate_ed25519_keypair().unwrap();
+        let key_file = dir.path().join("release.key");
+        std::fs::write(&key_file, &priv_b64).unwrap();
+
+        let (sig_path, sig_b64, pub_out) =
+            sign_file_ed25519(key_file.to_str().unwrap(), &manifest).unwrap();
+        assert_eq!(pub_out, pub_b64);
+        assert!(sig_path.is_file());
+        assert_eq!(std::fs::read_to_string(&sig_path).unwrap().trim(), sig_b64);
+
+        let pub_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&pub_b64)
+            .unwrap();
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&sig_b64)
+            .unwrap();
+        let verifier = UnparsedPublicKey::new(&ED25519, pub_bytes);
+        verifier.verify(payload, &sig_bytes).unwrap();
+        assert!(verifier.verify(b"tampered manifest\n", &sig_bytes).is_err());
     }
 }

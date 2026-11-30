@@ -361,9 +361,19 @@ impl GatewayServer {
             }
             Ok(resp) => Json(json!({
                 "ok": false,
-                "error": format!("Telegram-API HTTP {}: {}", resp.status(), resp.text().await.unwrap_or_default()),
+                "error": format!(
+                    "Telegram-API HTTP {}: {}",
+                    resp.status(),
+                    resp.text().await.unwrap_or_default().replace(&token, "[REDACTED]")
+                ),
             })),
-            Err(e) => Json(json!({ "ok": false, "error": format!("Keine Verbindung zur Telegram-API: {e}") })),
+            Err(e) => Json(json!({
+                "ok": false,
+                "error": format!(
+                    "Keine Verbindung zur Telegram-API: {}",
+                    e.without_url().to_string().replace(&token, "[REDACTED]")
+                )
+            })),
         }
     }
 
@@ -371,13 +381,32 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(payload): Json<MessagingSavePayload>,
     ) -> Json<serde_json::Value> {
+        let mut effective_token = payload.token.clone();
         if let Some(ref t) = payload.token {
-            let _ = state
-                .db
-                .set_config(&format!("messaging.{}.token", payload.id), t);
-            // Phase 3: Zusätzlich in den Config-Key des Plattform-Adapters schreiben
-            if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
-                let _ = state.db.set_config(&format!("{}.bot_token", payload.id), t);
+            if crate::env_api::is_redacted_preview(t) || Self::is_masked_secret(t) {
+                effective_token = None;
+            } else {
+                let _ = state
+                    .db
+                    .set_config(&format!("messaging.{}.token", payload.id), t);
+                // Phase 3: Zusätzlich in den Config-Key des Plattform-Adapters schreiben
+                if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
+                    let _ = state.db.set_config(&format!("{}.bot_token", payload.id), t);
+                }
+            }
+        }
+        if let Some(ref secret) = payload.signing_secret {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty()
+                && !crate::env_api::is_redacted_preview(trimmed)
+                && !Self::is_masked_secret(trimmed)
+            {
+                let _ = state
+                    .db
+                    .set_config(&format!("messaging.{}.signing_secret", payload.id), trimmed);
+                if payload.id == "slack" {
+                    let _ = state.db.set_config("slack.signing_secret", trimmed);
+                }
             }
         }
         // Phase 3: Allowlist in der Config persistieren (BotRunner filtert danach)
@@ -389,7 +418,7 @@ impl GatewayServer {
         }
         match state
             .messaging_manager
-            .update(&payload.id, payload.token, payload.allowlist)
+            .update(&payload.id, effective_token, payload.allowlist)
             .await
         {
             Ok(_) => Json(json!({ "success": true })),
