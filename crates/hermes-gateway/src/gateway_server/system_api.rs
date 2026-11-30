@@ -17,7 +17,8 @@ impl GatewayServer {
         use axum::http::{HeaderValue, StatusCode, header};
         use axum::response::IntoResponse;
 
-        if let Some(expected) = state.api_token.as_deref() {
+        let effective = state.effective_api_token();
+        if let Some(expected) = effective.as_deref() {
             let got = q.get("token").map(String::as_str).unwrap_or("");
             if !AppState::constant_time_eq(got, expected) {
                 return (
@@ -33,7 +34,12 @@ impl GatewayServer {
             .header(header::REFERRER_POLICY, "no-referrer")
             .body(axum::body::Body::empty())
             .unwrap_or_else(|_| StatusCode::FOUND.into_response());
-        if let Some(tok) = state.api_token.as_deref()
+        let cookie_val = if state.active_auth_mode() == "session" {
+            state.issue_session_token(86400).or(effective)
+        } else {
+            effective
+        };
+        if let Some(tok) = cookie_val.as_deref()
             && let Ok(cookie) = HeaderValue::from_str(&format!(
                 "hermes_session={tok}; HttpOnly; SameSite=Strict; Path=/"
             ))
@@ -43,32 +49,165 @@ impl GatewayServer {
         resp
     }
 
-    /// WP-4.4: Portal-Status (read-only) — Port von upstream `GET /api/portal` (status.py).
-    /// Liefert Auth-/Provider-Snapshot aus dem KV-Store; ohne Nous-OAuth im Port ist
-    /// `logged_in` ehrlich false (kein Refresh, kein Netzwerk-Zugriff beim Polling).
+    /// `POST /api/auth/login` — authentifiziert per `{token}` oder `{username, password}` und setzt ein `HttpOnly; SameSite=Strict`-Cookie.
+    pub(super) async fn auth_login_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+
+        let mode = state.active_auth_mode();
+        let req_token = body["token"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let body_creds = match (body["username"].as_str(), body["password"].as_str()) {
+            (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => {
+                Some((u.trim().to_string(), p.to_string()))
+            }
+            _ => None,
+        };
+        let header_creds = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(AppState::parse_basic_auth_header);
+
+        let token_ok = req_token.is_some_and(|got| {
+            state
+                .effective_api_token()
+                .as_deref()
+                .is_some_and(|exp| AppState::constant_time_eq(got, exp))
+        });
+        let basic_ok = body_creds
+            .or(header_creds)
+            .is_some_and(|(u, p)| state.verify_basic_credentials(&u, &p));
+
+        if !(token_ok || basic_ok) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Unauthorized: invalid credentials", "mode": mode })),
+            )
+                .into_response();
+        }
+
+        let cookie_val = if matches!(mode.as_str(), "session" | "basic") {
+            state
+                .issue_session_token(86400)
+                .or_else(|| state.effective_api_token())
+        } else {
+            state
+                .effective_api_token()
+                .or_else(|| state.issue_session_token(86400))
+        };
+
+        let mut resp = Json(json!({
+            "ok": true,
+            "mode": mode,
+            "authenticated": true,
+        }))
+        .into_response();
+        if let Some(val) = cookie_val.as_deref()
+            && let Ok(cookie) = HeaderValue::from_str(&format!(
+                "hermes_session={val}; HttpOnly; SameSite=Strict; Path=/"
+            ))
+        {
+            resp.headers_mut().insert(header::SET_COOKIE, cookie);
+        }
+        resp
+    }
+
+    /// WP-4.4: Portal-Status (`GET /api/portal`) — prüft Nous-OAuth/NOUS_API_KEY und fragt bei
+    /// aktiven Credentials das Subscription-/Quota-Endpoint kurzlebig ab (mit lokalem Fallback).
     pub(super) async fn portal_status_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-        let provider = state
-            .db
-            .get_config("model.provider")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let portal_url = state
-            .db
-            .get_config("portal.base_url")
-            .ok()
-            .flatten()
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let provider = configs.get("model.provider").cloned().unwrap_or_default();
+        let portal_url = configs
+            .get("portal.base_url")
             .filter(|v| !v.trim().is_empty())
+            .cloned()
             .unwrap_or_else(|| "https://portal.nousresearch.com".to_string());
+        let default_inf = configs
+            .get("portal.inference_url")
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "https://inference-api.nousresearch.com/v1".to_string());
+
+        let token = hermes_auth::load_pool("nous")
+            .ok()
+            .and_then(|pool| {
+                pool.current()
+                    .or_else(|| pool.entries().first())
+                    .map(|c| c.runtime_api_key().to_string())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                configs
+                    .get("NOUS_API_KEY")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+            .or_else(|| {
+                std::env::var("NOUS_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+        let Some(tok) = token else {
+            return Json(json!({
+                "logged_in": false,
+                "portal_url": portal_url,
+                "inference_url": "",
+                "provider": provider,
+                "free_tier": false,
+                "account_tier": null,
+                "subscription_url": format!("{}/manage-subscription", portal_url.trim_end_matches('/')),
+                "features": []
+            }));
+        };
+
+        let mut inference_url = default_inf;
+        let mut free_tier = false;
+        let mut account_tier = json!("connected");
+        let mut features = json!(["web_search", "image_generate", "tts", "cloud_browser", "modal"]);
+        let mut quota = serde_json::Value::Null;
+
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            && let Ok(resp) = client
+                .get(format!("{}/api/subscription", portal_url.trim_end_matches('/')))
+                .bearer_auth(&tok)
+                .send()
+                .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<serde_json::Value>().await
+        {
+            if let Some(u) = v["inference_url"].as_str().filter(|s| !s.trim().is_empty()) {
+                inference_url = u.to_string();
+            }
+            if let Some(ft) = v["free_tier"].as_bool() {
+                free_tier = ft;
+            }
+            if !v["account_tier"].is_null() {
+                account_tier = v["account_tier"].clone();
+            }
+            if v["features"].is_array() {
+                features = v["features"].clone();
+            }
+            if !v["quota"].is_null() {
+                quota = v["quota"].clone();
+            }
+        }
+
         Json(json!({
-            "logged_in": false,
+            "logged_in": true,
             "portal_url": portal_url,
-            "inference_url": "",
+            "inference_url": inference_url,
             "provider": provider,
-            "free_tier": false,
-            "account_tier": null,
-            "subscription_url": "https://portal.nousresearch.com/manage-subscription",
-            "features": []
+            "free_tier": free_tier,
+            "account_tier": account_tier,
+            "quota": quota,
+            "subscription_url": format!("{}/manage-subscription", portal_url.trim_end_matches('/')),
+            "features": features
         }))
     }
 

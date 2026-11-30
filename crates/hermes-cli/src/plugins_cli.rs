@@ -55,8 +55,12 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use colored::*;
 use hermes_plugins::manifest::{self, PluginKind};
+use hermes_plugins::selection::{
+    InstallRecord, PluginSelection, load_install_metadata, plugins_dir, save_install_metadata,
+};
+#[cfg(test)]
+use hermes_plugins::selection::{install_metadata_path, plugins_home};
 use hermes_state::StateDb;
-use serde::{Deserialize, Serialize};
 
 // ── Subcommands (German user-facing strings per G3) ───────────────────────────
 
@@ -91,205 +95,8 @@ pub fn cmd_plugins(db: &StateDb, action: PluginsAction) -> Result<i32> {
     }
 }
 
-// ── Path resolution (profile-aware HERMES_HOME) ───────────────────────────────
-
-/// Profile-aware HERMES_HOME for plugin state.
-///
-/// Resolution order: env `RUSTY_HERMES_HOME` → env `RUSTY_HERMES_STATE_ROOT` (fork test hook,
-/// same semantics as hermes-pm::paths::state_root) → `%LOCALAPPDATA%\rusty-hermes` (Windows) →
-/// `~/.hermes`. In profile mode (`RUSTY_HERMES_PROFILE=<name>`, not "default") the home nests
-/// under `profiles/<NAME>` — mirrors hermes-auth::home.
-fn plugins_home() -> PathBuf {
-    let base = if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
-        && !v.trim().is_empty()
-    {
-        PathBuf::from(v)
-    } else if let Ok(v) = std::env::var("RUSTY_HERMES_STATE_ROOT")
-        && !v.trim().is_empty()
-    {
-        PathBuf::from(v)
-    } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app_data).join("rusty-hermes")
-    } else if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        PathBuf::from(home).join(".hermes")
-    } else {
-        return PathBuf::from(".");
-    };
-
-    // Profile mode: nest under profiles/<NAME> (mirrors hermes-auth::home).
-    if let Ok(profile) = std::env::var("RUSTY_HERMES_PROFILE") {
-        let name = profile.trim().to_string();
-        if !name.is_empty() && !name.eq_ignore_ascii_case("default") {
-            return base.join("profiles").join(sanitize_profile_name(&name));
-        }
-    }
-    base
-}
-
-/// Sanitizes a profile name for use as a directory name (mirrors hermes-state).
-fn sanitize_profile_name(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.trim().chars() {
-        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    let out: String = out.chars().take(64).collect();
-    if out.is_empty() {
-        "profile".to_string()
-    } else {
-        out
-    }
-}
-
-/// The user plugins directory `<home>/plugins` (created on demand, upstream `_plugins_dir`).
-fn plugins_dir() -> PathBuf {
-    let dir = plugins_home().join("plugins");
-    fs::create_dir_all(&dir).ok();
-    dir
-}
-
-// ── Selection state store (<home>/plugin-state.json) ──────────────────────────
-
-/// Schema version of `plugin-state.json`.
-const STATE_VERSION: u32 = 1;
-
-fn default_state_version() -> u32 {
-    STATE_VERSION
-}
-
-/// Persisted plugin selection — the fork's JSON analog of upstream config.yaml's
-/// `plugins.enabled` / `plugins.disabled` lists (same semantics, documented schema).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct PluginSelection {
-    #[serde(default = "default_state_version")]
-    version: u32,
-    /// Allow-list (upstream `plugins.enabled`): canonical keys or manifest names.
-    #[serde(default)]
-    enabled: Vec<String>,
-    /// Deny-list (upstream `plugins.disabled`); wins over the allow-list.
-    #[serde(default)]
-    disabled: Vec<String>,
-}
-
-impl PluginSelection {
-    fn path() -> PathBuf {
-        plugins_home().join("plugin-state.json")
-    }
-
-    /// Tolerant load: a missing file yields an empty selection; a corrupt file degrades to
-    /// empty with a warning (upstream philosophy: coerce, never fail the listing). The next
-    /// save overwrites the corrupt bytes.
-    fn load() -> Self {
-        let path = Self::path();
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        match serde_json::from_str::<PluginSelection>(
-            text.strip_prefix('\u{feff}').unwrap_or(&text),
-        ) {
-            Ok(selection) => selection,
-            Err(err) => {
-                eprintln!(
-                    "{} {}",
-                    "⚠".yellow(),
-                    format!("Plugin-Zustand nicht lesbar ({err}) — leerer Zustand verwendet.")
-                        .yellow()
-                );
-                Self::default()
-            }
-        }
-    }
-
-    /// Atomic-ish save: write a temp file beside the target, then rename over it.
-    fn save(&self) -> Result<()> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json).with_context(|| format!("could not write {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))?;
-        Ok(())
-    }
-
-    /// Upstream `_apply_activation`: add the canonical key to the target list and purge it (and
-    /// its manifest name) from the other list so a stale entry cannot veto the new state.
-    fn apply(&mut self, key: &str, name: &str, enable: bool) {
-        let (target, removed): (&mut Vec<String>, &mut Vec<String>) = if enable {
-            (&mut self.enabled, &mut self.disabled)
-        } else {
-            (&mut self.disabled, &mut self.enabled)
-        };
-        target.push(key.to_string());
-        removed.retain(|entry| entry != key && entry != name);
-        // Stable file content: dedupe + sort.
-        for list in [&mut self.enabled, &mut self.disabled] {
-            let set: BTreeSet<&str> = list.iter().map(String::as_str).collect();
-            *list = set.into_iter().map(String::from).collect();
-        }
-    }
-}
-
-// ── Install metadata (<home>/plugins/.install-metadata.json, upstream format) ─
-
-/// One install record (upstream `.install-metadata.json` shape; fork adds `installed_at`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct InstallRecord {
-    /// Canonical source identifier: the git URL or local directory path as given.
-    #[serde(default)]
-    source: String,
-    /// Checked-out commit sha for git installs; null for local copies.
-    #[serde(default)]
-    revision: Option<String>,
-    /// Upstream `pinned` flag (always false in this port — no --ref pins yet).
-    #[serde(default)]
-    pinned: bool,
-    /// RFC3339 install timestamp (fork addition, shown by `info`).
-    #[serde(default)]
-    installed_at: Option<String>,
-}
-
-fn install_metadata_path() -> PathBuf {
-    plugins_dir().join(".install-metadata.json")
-}
-
-/// Tolerant load of the install registry (corrupt file → empty map + warning).
-fn load_install_metadata() -> BTreeMap<String, InstallRecord> {
-    let path = install_metadata_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return BTreeMap::new();
-    };
-    match serde_json::from_str::<BTreeMap<String, InstallRecord>>(
-        text.strip_prefix('\u{feff}').unwrap_or(&text),
-    ) {
-        Ok(map) => map,
-        Err(err) => {
-            eprintln!(
-                "{} {}",
-                "⚠".yellow(),
-                format!("Install-Metadaten nicht lesbar ({err}) — leerer Registry verwendet.")
-                    .yellow()
-            );
-            BTreeMap::new()
-        }
-    }
-}
-
-fn save_install_metadata(map: &BTreeMap<String, InstallRecord>) -> Result<()> {
-    let path = install_metadata_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(map)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json).with_context(|| format!("could not write {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))?;
-    Ok(())
-}
+// Auswahl-Zustand (`PluginSelection`) und Install-Registry (`InstallRecord`, `plugins_home`,
+// `plugins_dir`) werden direkt aus `hermes_plugins::selection` geteilt (CLI & Gateway).
 
 // ── Discovery + status (upstream `_discover_all_plugins` / `_plugin_status`) ──
 
@@ -676,6 +483,25 @@ fn cmd_install(source: &str, enable: bool) -> Result<i32> {
     let revision = staging.as_ref().and_then(|t| git_head_revision(t));
 
     let staged_dir = staging.clone().unwrap_or_else(|| PathBuf::from(&source));
+    let scan = hermes_skills::guard::scan_skill_dir(
+        &staged_dir,
+        if is_git { "community" } else { "local" },
+    );
+    if scan.verdict == hermes_skills::guard::GuardVerdict::Dangerous {
+        if let Some(tmp) = &staging {
+            fs::remove_dir_all(tmp).ok();
+        }
+        eprintln!(
+            "{} {}",
+            "✖".red(),
+            format!(
+                "Security-Guard blockiert Plugin-Installation ({} kritische Befunde).",
+                scan.findings.len()
+            )
+            .red()
+        );
+        return Ok(1);
+    }
     let manifest_opt = read_staged_manifest(&staged_dir);
 
     // Name: manifest name → repo/dir fallback (upstream `_install_plugin_core`).

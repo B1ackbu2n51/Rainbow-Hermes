@@ -52,8 +52,14 @@ impl GatewayRig {
         // 4) Ephemeral port via live pre-bound listener (no race window).
         let (listener, port) = crate::bind_ephemeral_listener().await?;
 
-        // 5) Router + background serve task.
+        // 5) Router + background serve task (deterministic offline skills hub catalog in test rigs).
         let state = AppState::new(agent, db.clone(), remote_manager, port);
+        let skills_dir = std::env::var_os("RUSTY_HERMES_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("skills"))
+            .unwrap_or_else(|| state_root.join("skills"));
+        *state.skills_hub.lock().await =
+            hermes_gateway::skills_hub::SkillsHubState::new_with_mock(skills_dir);
         let app = GatewayServer::create_router(state);
         let serve_task = tokio::spawn(async move {
             let _ = GatewayServer::serve_with_listener(listener, app).await;

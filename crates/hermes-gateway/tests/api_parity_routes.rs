@@ -48,7 +48,8 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
         // Fake upstream root so `spawn_bridge_platform` finds adapter dirs deterministically.
         let fake_root =
             std::env::temp_dir().join(format!("wp23_fake_upstream_{}", uuid::Uuid::new_v4()));
-        for name in ["telegram", "matrix"] {
+        std::fs::create_dir_all(fake_root.join("agent"))?;
+        for name in ["telegram", "whatsapp"] {
             let dir = fake_root.join("plugins").join("platforms").join(name);
             std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
             std::fs::write(dir.join("adapter.py"), "# WP-2.3 test stub adapter\n")?;
@@ -123,8 +124,8 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
             "explicit bridge must be pending in the bridge lane: {status}"
         );
 
-        // 4) Other platform (matrix) enabled → routes to the bridge automatically.
-        handle.db.set_config("matrix.enabled", "true")?;
+        // 4) Bridge-only platform (whatsapp) enabled → routes to the bridge automatically.
+        handle.db.set_config("whatsapp.enabled", "true")?;
         client
             .post(format!("{base}/api/platforms/reload"))
             .send()
@@ -141,7 +142,7 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p == "matrix"),
+                .any(|p| p == "whatsapp"),
             "non-native platforms must route to the bridge: {status}"
         );
 
@@ -264,8 +265,9 @@ async fn p3_openai_responses_roundtrip() -> Result<()> {
     }).await
 }
 
-/// P3: Generic platform webhook ingress — `POST /api/platforms/{platform}/events` normalizes
-/// the payload and delivers it to the Bot-Runner; unknown platforms → 404, empty → 400.
+/// P3: Generic platform webhook ingress — native platforms (telegram/discord/slack) are
+/// blocked from unsigned bridge injection (403); bridge platforms (whatsapp) require configured
+/// `webhook_secret` fail-closed (401) and deliver cleanly once authenticated; unknown platforms → 404.
 #[tokio::test]
 async fn p3_platform_webhook_ingress() -> Result<()> {
     run_with_timeout(120, "webhook ingress test timed out", async {
@@ -274,10 +276,30 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
         let client = client();
         let base = handle.base_url.clone();
 
-        // Known upstream platform (telegram) → delivered.
-        let resp: Value = client
+        // Native platform (telegram) must be rejected on generic bridge ingress (403).
+        let native_resp = client
             .post(format!("{base}/api/platforms/telegram/events"))
             .json(&json!({ "chat_id": "tg-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
+            .send()
+            .await?;
+        assert_eq!(native_resp.status(), 403);
+
+        // Bridge platform (whatsapp) without configured webhook_secret fails closed (401).
+        let unauth_resp = client
+            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .json(&json!({ "chat_id": "wa-42", "user_id": "u1", "text": "hallo" }))
+            .send()
+            .await?;
+        assert_eq!(unauth_resp.status(), 401);
+
+        // Configure webhook_secret and authenticate with X-Hermes-Platform-Secret → delivered.
+        handle
+            .db
+            .set_config("messaging.whatsapp.webhook_secret", "test-bridge-secret")?;
+        let resp: Value = client
+            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .header("x-hermes-platform-secret", "test-bridge-secret")
+            .json(&json!({ "chat_id": "wa-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
             .send()
             .await?
             .json()
@@ -285,27 +307,39 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["delivered"], true);
 
-        // Flexible field names (message + conversation.id).
+        // Flexible field names (message + conversation.id) on bridge platform.
         let resp: Value = client
-            .post(format!("{base}/api/platforms/discord/events"))
-            .json(&json!({ "conversation": { "id": "dc-7" }, "sender": { "id": "u9" }, "message": "hi" }))
+            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .header("x-hermes-platform-secret", "test-bridge-secret")
+            .json(&json!({ "conversation": { "id": "wa-7" }, "sender": { "id": "u9" }, "message": "hi" }))
             .send()
             .await?
             .json()
             .await?;
         assert_eq!(resp["delivered"], true, "{resp}");
 
-        // Unknown platform → 404 with the registered list.
+        // Unknown platform without secret → 401 (fail-closed); with secret → 404.
+        let unauth_unknown = client
+            .post(format!("{base}/api/platforms/not_a_platform/events"))
+            .json(&json!({ "text": "x" }))
+            .send()
+            .await?;
+        assert_eq!(unauth_unknown.status(), 401);
+        handle
+            .db
+            .set_config("messaging.not_a_platform.webhook_secret", "probe-secret")?;
         let status = client
             .post(format!("{base}/api/platforms/not_a_platform/events"))
+            .header("x-hermes-platform-secret", "probe-secret")
             .json(&json!({ "text": "x" }))
             .send()
             .await?;
         assert_eq!(status.status(), 404);
 
-        // No message content → 400.
+        // No message content on authenticated bridge platform → 400.
         let status = client
-            .post(format!("{base}/api/platforms/telegram/events"))
+            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .header("x-hermes-platform-secret", "test-bridge-secret")
             .json(&json!({ "chat_id": "c" }))
             .send()
             .await?;
@@ -1513,7 +1547,8 @@ async fn delegations_tail_steer_and_interrupt_routes() -> Result<()> {
             .json()
             .await?;
         assert_eq!(steer["ok"], true, "{steer}");
-        assert_eq!(steer["status"], "queued", "{steer}");
+        assert_eq!(steer["queued_inbox"], true, "{steer}");
+        assert_eq!(steer["status"], "queued_inbox", "{steer}");
 
         let stop: Value = client
             .post(format!("{base}/api/delegations/del-ctrl-1/interrupt"))

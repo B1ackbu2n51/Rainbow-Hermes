@@ -13,6 +13,8 @@ use std::time::Duration;
 
 // WP-K1: Vendored schema sanitizer (hermes-agent-ultra / Lumio-Research). Applied to
 // local-provider tool schemas after `relax_json_schema` — see module docs.
+pub mod catalog;
+pub mod protocols;
 pub mod schema_sanitizer;
 
 mod discovery;
@@ -20,6 +22,9 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use catalog::{
+    PROVIDER_CATALOG, ProviderProtocol, ProviderSpec, lookup_provider, resolve_provider_defaults,
+};
 pub use types::*;
 /// Client for one inference endpoint (OpenAI-compatible or Anthropic); `base_url` may already include a /v1 suffix — both forms are handled.
 pub struct InferenceProvider {
@@ -165,12 +170,8 @@ impl InferenceProvider {
             .map_err(|e| anyhow::anyhow!("{}", e))
     }
 
-    fn is_anthropic_endpoint(&self) -> bool {
-        self.base_url.contains("api.anthropic.com")
-    }
-
     fn openai_chat_completions_url(&self) -> String {
-        let base = self.base_url.trim_end_matches('/');
+        let base = protocols::strip_protocol_fragment(&self.base_url);
         if base.ends_with("/v1") {
             format!("{}/chat/completions", base)
         } else if base.ends_with("/chat/completions") {
@@ -221,10 +222,33 @@ impl InferenceProvider {
         temperature: Option<f32>,
         max_tokens: Option<u32>,
     ) -> std::result::Result<Value, ProviderCallError> {
-        if self.is_anthropic_endpoint() {
-            return self
-                .chat_completion_anthropic(model, messages, tools, temperature, max_tokens)
-                .await;
+        let opts = InferenceOptions {
+            temperature,
+            max_tokens,
+            ..Default::default()
+        };
+        match protocols::detect_protocol(&self.base_url) {
+            ProviderProtocol::AnthropicMessages => {
+                return self
+                    .chat_completion_anthropic(model, messages, tools, temperature, max_tokens)
+                    .await;
+            }
+            ProviderProtocol::OpenAiResponses => {
+                return self
+                    .chat_completion_responses(model, messages, tools, &opts, None)
+                    .await;
+            }
+            ProviderProtocol::BedrockConverse => {
+                return self
+                    .chat_completion_bedrock(model, messages, tools, &opts, None)
+                    .await;
+            }
+            ProviderProtocol::VertexAi => {
+                return self
+                    .chat_completion_vertex(model, messages, tools, &opts, None)
+                    .await;
+            }
+            ProviderProtocol::OpenAiChat | ProviderProtocol::Gemini => {}
         }
 
         let normalized = normalize_openai_messages(messages);
@@ -314,16 +338,34 @@ impl InferenceProvider {
         opts: InferenceOptions,
         mut callbacks: StreamCallbacks,
     ) -> std::result::Result<Value, ProviderCallError> {
-        if self.is_anthropic_endpoint() {
-            return self
-                .chat_completion_anthropic_stream_with_events(
-                    model,
-                    messages,
-                    tools,
-                    opts,
-                    callbacks,
-                )
-                .await;
+        match protocols::detect_protocol(&self.base_url) {
+            ProviderProtocol::AnthropicMessages => {
+                return self
+                    .chat_completion_anthropic_stream_with_events(
+                        model,
+                        messages,
+                        tools,
+                        opts,
+                        callbacks,
+                    )
+                    .await;
+            }
+            ProviderProtocol::OpenAiResponses => {
+                return self
+                    .chat_completion_responses(model, messages, tools, &opts, Some(callbacks))
+                    .await;
+            }
+            ProviderProtocol::BedrockConverse => {
+                return self
+                    .chat_completion_bedrock(model, messages, tools, &opts, Some(callbacks))
+                    .await;
+            }
+            ProviderProtocol::VertexAi => {
+                return self
+                    .chat_completion_vertex(model, messages, tools, &opts, Some(callbacks))
+                    .await;
+            }
+            ProviderProtocol::OpenAiChat | ProviderProtocol::Gemini => {}
         }
 
         let normalized = normalize_openai_messages(messages);

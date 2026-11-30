@@ -547,9 +547,7 @@ mod tests {
     use super::*;
 
     fn with_home<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::TempDir::new().unwrap();
         crate::test_env::with_var("RUSTY_HERMES_HOME", tmp.path(), f)
     }

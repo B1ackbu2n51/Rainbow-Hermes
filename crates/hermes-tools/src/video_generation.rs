@@ -258,6 +258,252 @@ pub fn set_xai_video_backend(backend: Arc<dyn XaiVideoBackend>) {
     *xai_backend_slot().lock().unwrap_or_else(|e| e.into_inner()) = backend;
 }
 
+fn check_media_api_url(raw: &str, allow_private: bool) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Ungültige Video-API-URL: {e}"))?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err("Nur http/https erlaubt".to_string());
+    }
+    if let Some(h) = url.host_str()
+        && let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
+    {
+        if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
+            return Err("Cloud-Metadata-IP blockiert".to_string());
+        }
+        if !allow_private && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
+            return Err(format!("Private/Loopback-IP '{ip}' blockiert"));
+        }
+    }
+    Ok(())
+}
+
+/// Echtes Multi-Provider-Video-Backend (xAI, FAL, OpenRouter, DeepInfra, Runway).
+#[derive(Debug, Clone, Default)]
+pub struct MultiProviderVideoGen {
+    pub preferred_provider: Option<String>,
+    pub api_key_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub allow_private_endpoints: bool,
+}
+
+impl MultiProviderVideoGen {
+    pub fn from_env() -> Self {
+        Self::default()
+    }
+
+    fn resolve_provider(&self) -> Option<(String, String, String)> {
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let order: Vec<&str> = match self.preferred_provider.as_deref() {
+            Some(p) if !p.trim().is_empty() => vec![p.trim()],
+            _ => vec!["xai", "fal", "runway", "openrouter", "deepinfra"],
+        };
+        for pid in order {
+            let norm = pid.to_ascii_lowercase();
+            let (base, key) = match norm.as_str() {
+                "xai" => ("https://api.x.ai", self.api_key_override.clone().or_else(|| env("XAI_API_KEY"))),
+                "fal" => ("https://fal.run", self.api_key_override.clone().or_else(|| env("FAL_KEY"))),
+                "runway" => ("https://api.dev.runwayml.com", self.api_key_override.clone().or_else(|| env("RUNWAY_API_KEY"))),
+                "openrouter" => ("https://openrouter.ai/api", self.api_key_override.clone().or_else(|| env("OPENROUTER_API_KEY"))),
+                "deepinfra" => ("https://api.deepinfra.com", self.api_key_override.clone().or_else(|| env("DEEPINFRA_API_KEY"))),
+                _ => continue,
+            };
+            if let Some(k) = key {
+                let eff_base = self
+                    .base_url_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| base.to_string());
+                return Some((norm, eff_base.trim_end_matches('/').to_string(), k));
+            }
+        }
+        None
+    }
+}
+
+impl VideoGenProvider for MultiProviderVideoGen {
+    fn name(&self) -> &str {
+        self.preferred_provider.as_deref().unwrap_or("multi-video")
+    }
+
+    fn is_available(&self) -> bool {
+        self.resolve_provider().is_some()
+    }
+
+    fn default_model(&self) -> String {
+        "grok-imagine-video".to_string()
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({ "supports_audio": true, "supports_seed": true, "supports_negative_prompt": true })
+    }
+
+    fn generate(&self, prompt: &str, kwargs: &Value) -> Result<Value, String> {
+        let Some((pid, base, key)) = self.resolve_provider() else {
+            return Err("Kein Video-Provider konfiguriert (XAI_API_KEY/FAL_KEY/RUNWAY_API_KEY fehlt)".to_string());
+        };
+        let prompt_s = prompt.to_string();
+        let kw = kwargs.clone();
+        let allow_priv = self.allow_private_endpoints;
+        crate::image_generation::run_sync_http(async move {
+            check_media_api_url(&base, allow_priv).map_err(|e| (e, "ssrf".into()))?;
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| (e.to_string(), "client".into()))?;
+            let (url, auth_hdr, mut payload) = match pid.as_str() {
+                "fal" => (
+                    format!("{base}/fal-ai/kling-video/v1.6/standard/text-to-video"),
+                    format!("Key {key}"),
+                    json!({ "prompt": prompt_s }),
+                ),
+                "runway" => (
+                    format!("{base}/v1/image_to_video"),
+                    format!("Bearer {key}"),
+                    json!({ "promptText": prompt_s }),
+                ),
+                _ => (
+                    format!("{base}/v1/videos/generations"),
+                    format!("Bearer {key}"),
+                    json!({ "model": kw["model"].as_str().unwrap_or("grok-imagine-video"), "prompt": prompt_s }),
+                ),
+            };
+            if let (Some(dst), Some(src)) = (payload.as_object_mut(), kw.as_object()) {
+                for k in ["duration", "aspect_ratio", "resolution", "image_url", "negative_prompt", "seed", "audio"] {
+                    if let Some(v) = src.get(k) && !v.is_null() {
+                        dst.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+            let resp = client
+                .post(&url)
+                .header("Authorization", auth_hdr)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| (format!("Video-Anfrage fehlgeschlagen: {e}"), "network".into()))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| (format!("Video JSON-Fehler ({status}): {e}"), "parse".into()))?;
+            if !status.is_success() {
+                return Err((format!("Video-API HTTP {}: {v}", status.as_u16()), "api".into()));
+            }
+            let video_url = v["video"]["url"]
+                .as_str()
+                .or_else(|| v["video"].as_str())
+                .or_else(|| v["url"].as_str())
+                .or_else(|| v["data"][0]["url"].as_str())
+                .ok_or_else(|| (format!("Keine Video-URL in Antwort ({v})"), "empty".into()))?;
+            Ok(json!({ "success": true, "provider": pid, "video": video_url }))
+        })
+        .map_err(|(msg, _)| msg)
+    }
+}
+
+/// Echtes HTTP-Backend für `xai_video_edit` und `xai_video_extend`.
+#[derive(Debug, Clone, Default)]
+pub struct HttpXaiVideoBackend {
+    pub api_key_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub allow_private_endpoints: bool,
+}
+
+impl HttpXaiVideoBackend {
+    pub fn from_env() -> Self {
+        Self::default()
+    }
+
+    fn resolve_key(&self) -> Option<String> {
+        self.api_key_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("XAI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    fn base_url(&self) -> String {
+        self.base_url_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://api.x.ai".to_string())
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    fn call_endpoint(&self, path: &str, payload: Value) -> Value {
+        let Some(key) = self.resolve_key() else {
+            return json!({"success": false, "error": "XAI_API_KEY fehlt", "error_type": "missing_credentials"});
+        };
+        let base = self.base_url();
+        let allow_priv = self.allow_private_endpoints;
+        let p = path.to_string();
+        match crate::image_generation::run_sync_http(async move {
+            check_media_api_url(&base, allow_priv).map_err(|e| (e, "ssrf".into()))?;
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| (e.to_string(), "client".into()))?;
+            let resp = client
+                .post(format!("{base}{p}"))
+                .bearer_auth(&key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| (format!("xAI-Video-Anfrage fehlgeschlagen: {e}"), "network".into()))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| (format!("xAI JSON-Fehler ({status}): {e}"), "parse".into()))?;
+            if !status.is_success() {
+                return Err((format!("xAI HTTP {}: {v}", status.as_u16()), "api".into()));
+            }
+            Ok(v)
+        }) {
+            Ok(mut v) => {
+                if v.get("success").is_none() {
+                    v["success"] = json!(true);
+                }
+                v
+            }
+            Err((err, etype)) => json!({"success": false, "error": err, "error_type": etype}),
+        }
+    }
+}
+
+impl XaiVideoBackend for HttpXaiVideoBackend {
+    fn is_configured(&self) -> bool {
+        self.has_credentials()
+    }
+
+    fn has_credentials(&self) -> bool {
+        self.resolve_key().is_some()
+    }
+
+    fn run_edit(&self, prompt: &str, video_url: &str) -> Value {
+        self.call_endpoint("/v1/videos/edits", json!({ "model": "grok-imagine-video", "prompt": prompt, "video_url": video_url }))
+    }
+
+    fn run_extend(&self, prompt: &str, video_url: &str, duration: Option<i64>) -> Value {
+        let mut body = json!({ "model": "grok-imagine-video", "prompt": prompt, "video_url": video_url });
+        if let Some(d) = duration {
+            body["duration"] = json!(d);
+        }
+        self.call_endpoint("/v1/videos/extensions", body)
+    }
+}
+
 /// The currently active xAI video backend.
 pub fn active_xai_video_backend() -> Arc<dyn XaiVideoBackend> {
     xai_backend_slot()
@@ -745,5 +991,66 @@ mod tests {
                 .collect();
             assert_eq!(req, vec!["prompt", "video_url"]);
         }
+    }
+
+    #[test]
+    fn multi_provider_video_and_xai_http_mock_roundtrip() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.contains("/v1/videos/edits") {
+                        r#"{"video":{"url":"https://cdn.x.ai/edited.mp4"}}"#
+                    } else if req.contains("/v1/videos/extensions") {
+                        r#"{"video":{"url":"https://cdn.x.ai/extended.mp4"}}"#
+                    } else {
+                        r#"{"video":{"url":"https://cdn.x.ai/gen.mp4"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let vgen = MultiProviderVideoGen {
+            preferred_provider: Some("xai".into()),
+            api_key_override: Some("xai-test".into()),
+            base_url_override: Some(base.clone()),
+            allow_private_endpoints: true,
+        };
+        let out = run_video_generate(&json!({"prompt": "ocean waves", "duration": 5}), Some(&vgen));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["success"], true, "{out}");
+        assert_eq!(v["video"], "https://cdn.x.ai/gen.mp4");
+
+        let xai = HttpXaiVideoBackend {
+            api_key_override: Some("xai-test".into()),
+            base_url_override: Some(base),
+            allow_private_endpoints: true,
+        };
+        let ed: Value = serde_json::from_str(&run_xai_video_edit(
+            &json!({"prompt": "colorize", "video_url": "https://cdn.x.ai/in.mp4"}),
+            Some(&xai),
+        ))
+        .unwrap();
+        assert_eq!(ed["success"], true);
+        assert_eq!(ed["video"]["url"], "https://cdn.x.ai/edited.mp4");
+
+        let ex: Value = serde_json::from_str(&run_xai_video_extend(
+            &json!({"prompt": "more", "video_url": "https://cdn.x.ai/in.mp4", "duration": 4}),
+            Some(&xai),
+        ))
+        .unwrap();
+        assert_eq!(ex["video"]["url"], "https://cdn.x.ai/extended.mp4");
     }
 }

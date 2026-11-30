@@ -215,7 +215,12 @@ pub enum KanbanAction {
 }
 
 /// Entry point for `hermes kanban …` (mirrors upstream `kanban_command`).
-pub fn cmd_kanban(board: Option<String>, action: KanbanAction) -> Result<()> {
+pub async fn cmd_kanban(
+    db: std::sync::Arc<hermes_state::StateDb>,
+    agent: std::sync::Arc<hermes_agent::AgentLoop>,
+    board: Option<String>,
+    action: KanbanAction,
+) -> Result<()> {
     let now = now_secs()?;
     match action {
         KanbanAction::Init => {
@@ -645,26 +650,24 @@ pub fn cmd_kanban(board: Option<String>, action: KanbanAction) -> Result<()> {
             failure_limit,
         } => {
             // WP-6.2 ESTOP (`hermes pause`): Dispatch wird während der Pause übersprungen.
-            if let Ok(db) = hermes_state::StateDb::open_default() {
-                let paused = db
-                    .get_config("pause.active")
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .map(|v| v.get("at").is_some())
-                    .unwrap_or(false);
-                if paused {
-                    println!("⏸ Kanban-Dispatch ist pausiert (hermes pause) — keine Tasks werden vergeben.");
-                    return Ok(());
-                }
+            let paused = db
+                .get_config("pause.active")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .map(|v| v.get("at").is_some())
+                .unwrap_or(false);
+            if paused {
+                println!("⏸ Kanban-Dispatch ist pausiert (hermes pause) — keine Tasks werden vergeben.");
+                return Ok(());
             }
-            let kb = KanbanBoard::open_for_board(board.as_deref())?;
             let cfg = DispatcherConfig {
                 max_in_progress: max,
                 failure_limit,
                 claim_ttl_seconds: 900,
             };
             if dry_run {
+                let kb = KanbanBoard::open_for_board(board.as_deref())?;
                 let res = kb.dispatch_preview(now, &cfg);
                 println!(
                     "Dry-Run: promoted={} reclaimed={} spawned={} skipped_unassigned={}",
@@ -672,11 +675,26 @@ pub fn cmd_kanban(board: Option<String>, action: KanbanAction) -> Result<()> {
                 );
                 println!("(keine Änderungen vorgenommen)");
             } else {
-                // Seam stub: the worker-spawn layer is not ported yet (WP-1.x). Refuse
-                // rather than fake success or record bogus spawn failures.
-                return Err(anyhow!(
-                    "Worker-Spawn ist im Rust-Port noch nicht verdrahtet — nutze --dry-run für eine Vorschau"
-                ));
+                let outcome = hermes_gateway::kanban_supervisor::dispatch_once_now(
+                    board.as_deref(),
+                    &cfg,
+                    agent,
+                    None,
+                    true,
+                )
+                .await?;
+                println!(
+                    "Kanban-Dispatch: promoted={} reclaimed={} spawned={} completed={} blocked={} skipped_unassigned={}",
+                    outcome.promoted,
+                    outcome.reclaimed,
+                    outcome.spawned,
+                    outcome.completed,
+                    outcome.blocked,
+                    outcome.skipped_unassigned
+                );
+                if !outcome.task_ids.is_empty() {
+                    println!("  Bearbeitete Tasks: {}", outcome.task_ids.join(", "));
+                }
             }
         }
     }

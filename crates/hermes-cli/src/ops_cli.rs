@@ -1836,13 +1836,104 @@ pub async fn cmd_peer(db: &StateDb, action: PeerAction) -> Result<i32> {
                 }
             }
         }
-        PeerAction::Run { .. } | PeerAction::Status { .. } | PeerAction::Stop { .. } => {
-            // HONEST SEAM (WP-6.2): Das Runs-API (/api/runs) ist im Rust-Fork nicht portiert.
-            eprintln!(
-                "✗ peer runs are not available in the Rust fork (WP-6.2 seam): the Runs-API is not ported. \
-                 Use `hermes peer dm` for synchronous turns."
-            );
-            Ok(1)
+        PeerAction::Run { target, prompt, session_id } => {
+            let (base, name) = resolve_peer(db, &target)?;
+            let key = peer_key(db, &name);
+            let prompt_text = prompt.join(" ");
+            if prompt_text.trim().is_empty() {
+                bail!("prompt darf nicht leer sein");
+            }
+            let url = format!("{}/api/runs", base);
+            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+            let mut req = client.post(&url).json(&json!({
+                "prompt": prompt_text,
+                "session_id": session_id,
+            }));
+            if let Some(k) = key.filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(k);
+            }
+            match req.send().await {
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        eprintln!("✗ peer '{}' returned HTTP {}: {}", name, status.as_u16(), text.trim());
+                        return Ok(1);
+                    }
+                    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    if let Some(rid) = v["id"].as_str().or_else(|| v["run"]["id"].as_str()) {
+                        // Run->Peer-Zuordnung speichern, damit status/stop nur mit run_id funktionieren.
+                        let mut map = db
+                            .get_config("peer_runs")
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+                            .unwrap_or_default();
+                        map.insert(rid.to_string(), json!({ "base": base, "peer": name }));
+                        let _ = db.set_config("peer_runs", &Value::Object(map).to_string());
+                        println!("{} Run gestartet auf '{}': {} (Status: {})", "✓".green(), name, rid.bold(), v["status"].as_str().unwrap_or("running"));
+                    } else {
+                        println!("{}", text.trim());
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("✗ could not reach peer '{}' at {} ({})", name, url, e);
+                    Ok(1)
+                }
+            }
+        }
+        PeerAction::Status { ref run_id } | PeerAction::Stop { ref run_id } => {
+            let is_stop = matches!(action, PeerAction::Stop { .. });
+            let map = db
+                .get_config("peer_runs")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+                .unwrap_or_default();
+            let (base, key) = if let Some(entry) = map.get(run_id.as_str()) {
+                let b = entry["base"].as_str().unwrap_or("").to_string();
+                let pname = entry["peer"].as_str().unwrap_or("");
+                (b, peer_key(db, pname))
+            } else {
+                let port = db
+                    .get_config("gateway.port")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .filter(|p| *p > 0)
+                    .unwrap_or(8808);
+                (
+                    format!("http://127.0.0.1:{port}"),
+                    std::env::var("HERMES_GATEWAY_TOKEN").ok().filter(|s| !s.trim().is_empty()),
+                )
+            };
+            let url = if is_stop {
+                format!("{}/api/runs/{}/cancel", base.trim_end_matches('/'), run_id)
+            } else {
+                format!("{}/api/runs/{}", base.trim_end_matches('/'), run_id)
+            };
+            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
+            let mut req = if is_stop { client.post(&url) } else { client.get(&url) };
+            if let Some(k) = key.filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(k);
+            }
+            match req.send().await {
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        eprintln!("✗ HTTP {}: {}", status.as_u16(), text.trim());
+                        return Ok(1);
+                    }
+                    println!("{}", text.trim());
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("✗ Anfrage an {} fehlgeschlagen: {}", url, e);
+                    Ok(1)
+                }
+            }
         }
     }
 }
@@ -1880,18 +1971,27 @@ fn nous_logged_in() -> bool {
     matches!(hermes_auth::load_pool("nous"), Ok(pool) if pool.has_credentials())
 }
 
-fn print_tool_gateway(_db: &StateDb) {
-    let logged = nous_logged_in();
+fn print_tool_gateway(db: &StateDb) {
+    let logged = nous_logged_in() || std::env::var("NOUS_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+    let configs = db.get_all_configs().unwrap_or_default();
+    let has_cfg = |k: &str, env_k: &str| {
+        configs.get(k).is_some_and(|v| !v.trim().is_empty())
+            || std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty())
+    };
     println!("\n  {}", "Tool Gateway".magenta());
     println!("  {}", "──────────────".dimmed());
     for (label, partner) in PORTAL_CATALOG {
-        // Ehrlicher Zustand: ohne portiertes Subscription-API nur Katalog + Auth-Status.
-        let state = if logged {
-            format!(
-                "{}",
-                "active via Nous Portal (subscription details require the portal API — not ported)"
-                    .dimmed()
-            )
+        let partner_ready = match *partner {
+            "FAL" => has_cfg("FAL_KEY", "FAL_KEY"),
+            "OpenAI TTS" => has_cfg("OPENAI_API_KEY", "OPENAI_API_KEY"),
+            "Browser Use" => has_cfg("BROWSER_USE_API_KEY", "BROWSER_USE_API_KEY") || has_cfg("BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"),
+            "Modal" => has_cfg("terminal.modal_endpoint", "MODAL_SANDBOX_ENDPOINT"),
+            _ => false,
+        };
+        let state = if partner_ready {
+            "configured (direct key)".green().to_string()
+        } else if logged {
+            "active via Nous Portal".cyan().to_string()
         } else {
             "not configured".dimmed().to_string()
         };
@@ -2698,11 +2798,11 @@ pub async fn cmd_console(
             }
             "mcp" => {
                 let a = parse_console_sub::<crate::McpAction>("mcp", &tokens)?;
-                crate::cmd_mcp(a)
+                crate::cmd_mcp(std::sync::Arc::new(db.clone()), a).await
             }
             "skills" => {
                 let a = parse_console_sub::<crate::SkillsAction>("skills", &tokens)?;
-                crate::cmd_skills(db, a)
+                crate::cmd_skills(db, a).await
             }
             "tools" => {
                 let a = parse_console_sub::<crate::ToolsAction>("tools", &tokens)?;

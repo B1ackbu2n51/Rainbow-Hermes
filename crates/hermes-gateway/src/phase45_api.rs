@@ -1564,7 +1564,7 @@ mod tests {
     /// Registry-Roundtrip: speichern → laden liefert dieselbe Struktur (Active + Einträge).
     #[test]
     fn registry_save_load_roundtrip() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         // profiles_root() liest LOCALAPPDATA (Windows) bzw. HOME — beide isolieren.
         let old_local = std::env::var_os("LOCALAPPDATA");

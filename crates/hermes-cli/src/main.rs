@@ -23,6 +23,7 @@ mod data_cli;
 mod system_cli;
 // WP-6.5: Platform-/Messaging-Kommandos (whatsapp/whatsapp-cloud/slack/send/logs/prompt-size/login).
 mod platforms_cli;
+mod eval_cli;
 
 #[derive(Parser)]
 #[command(name = "rusty-hermes")]
@@ -603,6 +604,37 @@ enum Commands {
         #[arg(long = "json")]
         json_flag: bool,
     },
+    /// Batch-Runner über JSONL-Aufgaben mit optionalem Trajectory-Export
+    Batch {
+        /// Eingabedatei (.jsonl) mit `{id?, prompt, expected?, grader?}`-Zeilen
+        input: std::path::PathBuf,
+        /// Zieldatei für JSONL-Trajektorien
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+        /// Maximale gleichzeitige Tasks (1..=32)
+        #[arg(short = 'j', long, default_value_t = 4)]
+        concurrency: usize,
+        /// Zusammenfassung als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Eval-Harness mit automatischen Gradern (`exact`, `substring`, `regex`, `json_keys`)
+    Eval {
+        /// Eingabedatei (.jsonl)
+        input: std::path::PathBuf,
+        /// Optionale Zieldatei für JSONL-Trajektorien
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+        /// Maximale gleichzeitige Tasks (1..=32)
+        #[arg(short = 'j', long, default_value_t = 4)]
+        concurrency: usize,
+        /// Mindest-Pass-Rate (0.0..=1.0), unter der Exit-Code 1 geliefert wird
+        #[arg(long, default_value_t = 1.0)]
+        min_pass_rate: f64,
+        /// Ergebnis als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
     /// Veraltetes Alias-Kommando (hidden) — zeigt eine Deprecation-Meldung
     #[command(hide = true)]
     Login {
@@ -708,6 +740,47 @@ pub(crate) enum McpAction {
     },
     /// Server entfernen
     Remove { id: String },
+    /// Neuen Stdio- oder HTTP-MCP-Server registrieren
+    Add {
+        id: String,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Katalog verfügbarer Nous-/Community-MCP-Server anzeigen (66 Einträge)
+    Catalog {
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// MCP-Server direkt aus dem eingebetteten Katalog installieren
+    Install {
+        name: String,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Include-/Exclude-Tool-Filter für einen MCP-Server setzen
+    ToolsFilter {
+        id: String,
+        #[arg(long = "include")]
+        include: Vec<String>,
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+    },
+    /// Hermes-Tools, Ressourcen & Skills selbst als Stdio-MCP-Server bereitstellen
+    Serve {
+        /// Optional: bestimmtes Toolset statt kuratierter Standard-Tools exponieren
+        #[arg(long)]
+        toolset: Option<String>,
+        /// Alle verfügbaren Agent-Tools exponieren
+        #[arg(long)]
+        all_tools: bool,
+        /// Nur lesende Tools ohne Schreib-/Ausführungsrechte exponieren
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -718,6 +791,29 @@ pub(crate) enum SkillsAction {
     Enable { name: String },
     /// Skill deaktivieren
     Disable { name: String },
+    /// Skill-Verzeichnis oder -Datei statisch mit skills_guard v10 scannen
+    Scan {
+        /// Pfad zum Skill-Ordner, einer SKILL.md oder Name eines installierten Skills
+        target: String,
+        #[arg(long, default_value = "community")]
+        source: String,
+    },
+    /// Hub-Registries (GitHub, skills.sh, ClawHub) durchsuchen
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Skill aus GitHub/skills.sh/ClawHub/URL installieren (inkl. skills_guard-Check)
+    Install {
+        identifier: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Installierten Skill aus dem lokalen Store entfernen
+    Uninstall { name: String },
+    /// SKILL.md eines installierten Skills anzeigen
+    Show { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1174,7 +1270,7 @@ pub(crate) async fn cmd_cron(db: Arc<StateDb>, action: CronAction) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn cmd_mcp(action: McpAction) -> Result<()> {
+pub(crate) async fn cmd_mcp(db: Arc<StateDb>, action: McpAction) -> Result<()> {
     use hermes_gateway::McpManager;
     match action {
         McpAction::List => {
@@ -1214,11 +1310,81 @@ pub(crate) fn cmd_mcp(action: McpAction) -> Result<()> {
             Ok(()) => println!("{} Server entfernt: {}", "✔".green(), id.bold()),
             Err(e) => anyhow::bail!("{}", e),
         },
+        McpAction::Add { id, command, args, url } => {
+            let entry = hermes_gateway::mcp::McpServerEntry {
+                command,
+                args,
+                env: std::collections::HashMap::new(),
+                url,
+                tools: None,
+                headers: std::collections::HashMap::new(),
+                auth: None,
+                enabled: true,
+            };
+            McpManager::add_or_update_server(id.clone(), entry).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{} MCP-Server gespeichert: {}", "✔".green(), id.bold());
+        }
+        McpAction::Catalog { query } => {
+            let entries = hermes_gateway::mcp_catalog::list_catalog().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let q = query.unwrap_or_default().to_ascii_lowercase();
+            for e in entries {
+                if !q.is_empty()
+                    && !e.name.to_ascii_lowercase().contains(&q)
+                    && !e.description.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                println!(
+                    "{} {} [{}] — {}",
+                    if e.installed { "✔".green() } else { "·".dimmed() },
+                    e.name.bold(),
+                    e.transport.cyan(),
+                    e.description
+                );
+            }
+        }
+        McpAction::Install { name, disabled } => {
+            hermes_gateway::mcp_catalog::install_entry(
+                &name,
+                std::collections::HashMap::new(),
+                !disabled,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{} Katalog-Server installiert: {}", "✔".green(), name.bold());
+        }
+        McpAction::ToolsFilter { id, include, exclude } => {
+            let filter = if include.is_empty() && exclude.is_empty() {
+                None
+            } else {
+                Some(hermes_gateway::mcp::ToolsFilter {
+                    include: (!include.is_empty()).then_some(include),
+                    exclude: (!exclude.is_empty()).then_some(exclude),
+                })
+            };
+            McpManager::update_tools_filter(&id, filter).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{} Tool-Filter aktualisiert für: {}", "✔".green(), id.bold());
+        }
+        McpAction::Serve {
+            toolset,
+            all_tools,
+            read_only,
+        } => {
+            let agent = Arc::new(hermes_agent::AgentLoop::new(db));
+            hermes_gateway::mcp_server::run_stdio_mcp_server(
+                agent,
+                hermes_gateway::mcp_server::McpServerOptions {
+                    toolset,
+                    all_tools,
+                    read_only,
+                },
+            )
+            .await?;
+        }
     }
     Ok(())
 }
 
-pub(crate) fn cmd_skills(db: &StateDb, action: SkillsAction) -> Result<()> {
+pub(crate) async fn cmd_skills(db: &StateDb, action: SkillsAction) -> Result<()> {
     match action {
         SkillsAction::List => {
             let configs = db.get_all_configs().unwrap_or_default();
@@ -1228,8 +1394,6 @@ pub(crate) fn cmd_skills(db: &StateDb, action: SkillsAction) -> Result<()> {
                 if !dir.is_dir() {
                     continue;
                 }
-                // Rekursiver Scan (Parität mit Gateway /api/skills/list) — findet auch
-                // verschachtelte Skills (z. B. apple/apple-notes/SKILL.md).
                 for (name, _path, desc) in hermes_gateway::walkdir_skills(&dir) {
                     if !seen.insert(name.clone()) {
                         continue;
@@ -1259,6 +1423,97 @@ pub(crate) fn cmd_skills(db: &StateDb, action: SkillsAction) -> Result<()> {
         SkillsAction::Disable { name } => {
             db.set_config(&format!("skill.{}.enabled", name), "false")?;
             println!("{} Skill deaktiviert: {}", "✔".green(), name.bold());
+        }
+        SkillsAction::Scan { target, source } => {
+            let candidate = std::path::PathBuf::from(&target);
+            let resolved_path = if candidate.exists() {
+                candidate
+            } else {
+                skills_candidates()
+                    .into_iter()
+                    .find_map(|dir| {
+                        let p = dir.join(&target);
+                        p.exists().then_some(p)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("Skill oder Pfad '{}' nicht gefunden", target))?
+            };
+            let res = hermes_skills::guard::scan_skill_dir(&resolved_path, &source);
+            println!("{}", hermes_skills::guard::format_scan_report(&res));
+            let (allowed, policy, reason) =
+                hermes_skills::guard::should_allow_install(&res, false);
+            println!("Policy: {} ({})", policy.as_str(), reason);
+            if !allowed {
+                anyhow::bail!("skills_guard hat '{}' mit '{}' blockiert.", res.skill_name, res.verdict.as_str());
+            }
+        }
+        SkillsAction::Search { query, limit } => {
+            let skills_dir = hermes_state::StateDb::state_root_dir().join("skills");
+            let hub = hermes_gateway::skills_hub::SkillsHubState::new(skills_dir);
+            let resp = {
+                let guard = hub.sources.lock().await;
+                guard.search_all(&query, limit).await?
+            };
+            if resp.results.is_empty() {
+                println!("{}", "Keine Treffer gefunden.".yellow());
+            } else {
+                for r in &resp.results {
+                    println!(
+                        "• {} [{}] — {}",
+                        r.identifier.as_deref().unwrap_or(&r.name).bold(),
+                        r.source.cyan(),
+                        r.description
+                    );
+                }
+            }
+        }
+        SkillsAction::Install { identifier, force } => {
+            let skills_dir = hermes_state::StateDb::state_root_dir().join("skills");
+            let hub = hermes_gateway::skills_hub::SkillsHubState::new(skills_dir);
+            let resolved = {
+                let guard = hub.sources.lock().await;
+                guard.resolve(&identifier).await?
+            };
+            let Some((meta, bundle)) = resolved else {
+                anyhow::bail!("Skill '{}' wurde in keiner Quelle gefunden", identifier);
+            };
+            let source = meta.repo.as_deref().unwrap_or(meta.source.as_str());
+            let scan = hermes_skills::guard::scan_skill_bundle(&bundle, Some(source));
+            println!("{}", hermes_skills::guard::format_scan_report(&scan));
+            let (allowed, _, reason) = hermes_skills::guard::should_allow_install(&scan, force);
+            if !allowed {
+                anyhow::bail!("{}", reason);
+            }
+            let path = hub
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .install_bundle(&meta, &bundle)?;
+            println!("{} Installiert nach: {}", "✔".green(), path.display());
+        }
+        SkillsAction::Uninstall { name } => {
+            let skills_dir = hermes_state::StateDb::state_root_dir().join("skills");
+            let store = hermes_skills::SkillsStore::new(skills_dir);
+            store.uninstall_skill(&name)?;
+            println!("{} Skill deinstalliert: {}", "✔".green(), name.bold());
+        }
+        SkillsAction::Show { name } => {
+            let mut found = None;
+            for dir in skills_candidates() {
+                if !dir.is_dir() {
+                    continue;
+                }
+                for (sname, spath, _) in hermes_gateway::walkdir_skills(&dir) {
+                    if sname.eq_ignore_ascii_case(&name) {
+                        found = Some(std::path::PathBuf::from(spath).join("SKILL.md"));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let md_path = found.ok_or_else(|| anyhow::anyhow!("Skill '{}' nicht gefunden", name))?;
+            println!("{}", std::fs::read_to_string(md_path)?);
         }
     }
     Ok(())
@@ -1810,7 +2065,14 @@ fn cmd_auth(action: AuthAction) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     hermes_state::runtime_log::init_tracing_subscriber();
-    let cli = Cli::parse();
+    // Clap's ~52-subcommand tree exceeds Windows GNU's 2 MiB debug stack; parse on a 16 MiB stack.
+    let cli = std::thread::Builder::new()
+        .name("hermes-cli-parse".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(Cli::parse)
+        .map_err(|e| anyhow::anyhow!("CLI-Parse-Thread konnte nicht gestartet werden: {e}"))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("CLI-Parse-Thread abgestürzt"))?;
 
     let db = match StateDb::open_default() {
         Ok(db) => Arc::new(db),
@@ -1957,8 +2219,8 @@ async fn main() -> Result<()> {
         Some(Commands::Config { action }) => cmd_config(&db, action)?,
         Some(Commands::Sessions { action }) => cmd_sessions(&db, action)?,
         Some(Commands::Cron { action }) => cmd_cron(db.clone(), action).await?,
-        Some(Commands::Mcp { action }) => cmd_mcp(action)?,
-        Some(Commands::Skills { action }) => cmd_skills(&db, action)?,
+        Some(Commands::Mcp { action }) => cmd_mcp(db.clone(), action).await?,
+        Some(Commands::Skills { action }) => cmd_skills(&db, action).await?,
         Some(Commands::Status) => cmd_status(&db).await?,
         Some(Commands::Doctor) => cmd_doctor(&db).await?,
         Some(Commands::Memory { action }) => cmd_memory(action)?,
@@ -1966,7 +2228,9 @@ async fn main() -> Result<()> {
         // ── WP-0.2: Credential-Pool (hermes-auth) ───────────────────────
         Some(Commands::Auth { action }) => cmd_auth(action)?,
         // ── WP-1.4: Kanban-Board & Dispatcher ───────────────────────────
-        Some(Commands::Kanban { board, action }) => kanban_cli::cmd_kanban(board, action)?,
+        Some(Commands::Kanban { board, action }) => {
+            kanban_cli::cmd_kanban(db.clone(), agent.clone(), board, action).await?
+        }
         // ── WP-1.5: Paketverwaltung (hermes-pm) ──────────────────────────
         Some(Commands::Pm { action }) => std::process::exit(pm_cli::cmd_pm(action)?),
         // ── WP-2.4: Plugin-Verwaltung (Parität zu upstream `hermes plugins`) ──
@@ -2081,7 +2345,9 @@ async fn main() -> Result<()> {
         Some(Commands::Uninstall { full, gui, data, dry_run }) => {
             std::process::exit(system_cli::cmd_uninstall(full, gui, data, dry_run)?)
         }
-        Some(Commands::Acp { version_flag, check }) => std::process::exit(system_cli::cmd_acp(version_flag, check)?),
+        Some(Commands::Acp { version_flag, check }) => {
+            std::process::exit(system_cli::cmd_acp(db.clone(), version_flag, check).await?)
+        }
         Some(Commands::Profile { action }) => std::process::exit(system_cli::cmd_profile(&db, action)?),
         Some(Commands::Completion { shell }) => std::process::exit(system_cli::cmd_completion(&shell)?),
         Some(Commands::Dashboard { no_open, no_spawn }) => {
@@ -2108,6 +2374,31 @@ async fn main() -> Result<()> {
         Some(Commands::PromptSize { platform, json_flag }) => {
             std::process::exit(platforms_cli::cmd_prompt_size(&db, &platform, json_flag)?)
         }
+        Some(Commands::Batch {
+            input,
+            output,
+            concurrency,
+            json_flag,
+        }) => std::process::exit(
+            eval_cli::cmd_batch(agent.clone(), input, output, concurrency, json_flag).await?,
+        ),
+        Some(Commands::Eval {
+            input,
+            output,
+            concurrency,
+            min_pass_rate,
+            json_flag,
+        }) => std::process::exit(
+            eval_cli::cmd_eval(
+                agent.clone(),
+                input,
+                output,
+                concurrency,
+                min_pass_rate,
+                json_flag,
+            )
+            .await?,
+        ),
         Some(Commands::Login { provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure }) => {
             std::process::exit(platforms_cli::cmd_login(provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure)?)
         }

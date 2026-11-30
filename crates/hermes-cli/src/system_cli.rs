@@ -269,7 +269,11 @@ fn discover_mcp_components() -> Vec<Component> {
         let Ok(cfg) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        let Some(servers) = cfg.get("servers").and_then(Value::as_object) else {
+        let Some(servers) = cfg
+            .get("mcpServers")
+            .or_else(|| cfg.get("servers"))
+            .and_then(Value::as_object)
+        else {
             continue;
         };
         for (name, entry) in servers {
@@ -1085,16 +1089,99 @@ pub enum DebugAction {
 /// Maskiert Secret-artige Werte in Text (Upload-Redaction; Upstream-redact_sensitive_text-Analogon).
 fn redact_debug_text(text: &str) -> String {
     let mut out = text.to_string();
-    for re_src in [
-        r"(?i)\b(sk-[A-Za-z0-9]{8,})\b",
-        r"\b(AKIA[A-Z0-9]{12,})\b",
-        r"(?i)\b(api[_-]?key\s*[=:]\s*)[^\s]+",
+    for (re_src, repl) in [
+        (r"(?i)\b(sk-|ghp_|gho_|github_pat_|xoxb-|xoxp-|glpat-|AIza)[A-Za-z0-9_-]{8,}\b", "$1***REDACTED***"),
+        (r"\bAKIA[A-Z0-9]{12,}\b", "AKIA***REDACTED***"),
+        (r"(?i)\b((?:api[_-]?key|secret|token|password|passwd|authorization)\s*[=:]\s*)[^\s,;]+", "$1***REDACTED***"),
+        (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", "$1***REDACTED***"),
     ] {
         if let Ok(re) = Regex::new(re_src) {
-            out = re.replace_all(&out, "$1***REDACTED***").to_string();
+            out = re.replace_all(&out, repl).to_string();
         }
     }
     out
+}
+
+fn debug_pastes_path() -> PathBuf {
+    hermes_home().join("debug-pastes.json")
+}
+
+fn load_debug_pastes() -> Vec<Value> {
+    let path = debug_pastes_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<Value>>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+        .unwrap_or_default()
+}
+
+fn save_debug_pastes(entries: &[Value]) -> Result<()> {
+    let path = debug_pastes_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(entries)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn read_recent_log_tail(db: &StateDb, max_lines: usize) -> (Option<PathBuf>, Vec<String>) {
+    let limit = max_lines.clamp(1, 5000);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(cfg_file)) = db.get_config("logging.file") {
+        let trimmed = cfg_file.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(active) = hermes_state::runtime_log::log_file_path() {
+        candidates.push(active);
+    }
+    candidates.push(hermes_home().join("logs").join("hermes.log"));
+
+    for path in candidates {
+        if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let slice = if bytes.len() > 2 * 1024 * 1024 {
+                &bytes[bytes.len() - 2 * 1024 * 1024..]
+            } else {
+                &bytes[..]
+            };
+            let lossy = String::from_utf8_lossy(slice);
+            let mut lines: Vec<String> = lossy.lines().map(str::to_string).collect();
+            if lines.len() > limit {
+                lines = lines.split_off(lines.len() - limit);
+            }
+            return (Some(path), lines);
+        }
+    }
+
+    let mem = hermes_state::runtime_log::recent_logs(limit, None);
+    (None, mem)
+}
+
+fn validate_paste_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| anyhow!("Ungültige Paste-URL '{}': {e}", raw.trim()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Paste-URL enthält keinen Host: {raw}"))?
+        .to_ascii_lowercase();
+    if host == "169.254.169.254" || host == "metadata.google.internal" {
+        bail!("Cloud-Metadaten-Host für Paste-Upload/-Löschung blockiert: {host}");
+    }
+    let is_loopback = host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback => Ok(parsed),
+        "http" => bail!("Unverschlüsseltes http:// ist nur für Loopback-Endpunkte erlaubt (Host: {host})"),
+        other => bail!("Nicht unterstütztes URL-Schema '{other}' (erlaubt: https:// oder loopback http://)"),
+    }
 }
 
 pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
@@ -1105,16 +1192,29 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
                 format!("generated:      {}", chrono::Utc::now().to_rfc3339()),
                 String::new(),
             ];
-            // Setup-Zusammenfassung (echte Diagnose-Daten).
             for line in build_dump_lines(db, false).await {
                 report.push(line);
             }
+            let (log_src, log_lines) = read_recent_log_tail(db, lines as usize);
             report.extend([
                 String::new(),
                 format!("log_lines_requested: {lines}"),
-                "logs:             kein Log-Dateisystem im Rust-Port (Gateway-Logs via /api/system/logs)".to_string(),
-                "--- end debug report ---".to_string(),
+                format!(
+                    "log_source:          {}",
+                    log_src
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "in-memory-ringbuffer".to_string())
+                ),
+                format!("log_lines_included:  {}", log_lines.len()),
             ]);
+            if log_lines.is_empty() {
+                report.push("logs:                (keine Log-Einträge vorhanden)".to_string());
+            } else {
+                report.push("--- logs ---".to_string());
+                report.extend(log_lines);
+            }
+            report.push("--- end debug report ---".to_string());
 
             let text = if no_redact {
                 report.join("\n")
@@ -1127,29 +1227,169 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
                 return Ok(0);
             }
 
-            // Upload: ehrlicher Seam — der Rust-Port hat keinen Paste-/S3-Endpunkt konfiguriert.
-            // (Upstream: paste.rs → dpaste.com-Fallback bzw. --nous S3; diagnostics_upload.py.)
-            println!("{text}");
-            let target = if nous { "Nous-interner Storage" } else { "Paste-Dienst (paste.rs/dpaste.com)" };
-            println!(
-                "\n{} Upload nicht verfügbar: {} ist im Rust-Port nicht konfiguriert (dokumentiertes Deferral).",
-                "ℹ".yellow(),
-                target
-            );
-            let _ = (yes, expire); // Flags werden akzeptiert (Upstream-Parität), wirken erst mit Endpunkt.
-            Ok(0)
+            if !yes {
+                print!("Debug-Report an Paste-Dienst hochladen ({} Bytes)? [y/N] ", text.len());
+                let _ = std::io::stdout().flush();
+                let mut ans = String::new();
+                let _ = std::io::stdin().read_line(&mut ans);
+                if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja") {
+                    println!("Upload abgebrochen.");
+                    return Ok(1);
+                }
+            }
+
+            let endpoints: Vec<String> = if let Ok(ep) = std::env::var("HERMES_PASTE_ENDPOINT")
+                && !ep.trim().is_empty()
+            {
+                vec![ep.trim().to_string()]
+            } else if nous {
+                match db
+                    .get_config("debug.nous_endpoint")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(ep) => vec![ep],
+                    None => {
+                        eprintln!(
+                            "{} Nous-Storage nicht konfiguriert (`debug.nous_endpoint` oder `HERMES_PASTE_ENDPOINT` setzen).",
+                            "✖".red()
+                        );
+                        return Ok(1);
+                    }
+                }
+            } else if let Some(ep) = db
+                .get_config("debug.paste_endpoint")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                vec![ep]
+            } else {
+                vec![
+                    "https://paste.rs".to_string(),
+                    "https://dpaste.com/api/v2/".to_string(),
+                ]
+            };
+
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::limited(3))
+                .build()?;
+
+            let mut last_err = String::new();
+            for ep in &endpoints {
+                let valid_ep = match validate_paste_url(ep) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
+                let is_dpaste = valid_ep
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("dpaste.com"));
+                let resp = if is_dpaste {
+                    let days = expire.clamp(1, 365).to_string();
+                    client
+                        .post(valid_ep.as_str())
+                        .form(&[("content", text.as_str()), ("expiry_days", days.as_str())])
+                        .send()
+                        .await
+                } else {
+                    client
+                        .post(valid_ep.as_str())
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(text.clone())
+                        .send()
+                        .await
+                };
+
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let location = r
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body_url = r.text().await.unwrap_or_default();
+                        let uploaded_url = body_url
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+                            .map(str::to_string)
+                            .or(location)
+                            .unwrap_or_default();
+                        if uploaded_url.is_empty() {
+                            last_err = format!("{} lieferte keine gültige Paste-URL zurück.", valid_ep);
+                            continue;
+                        }
+                        let mut ledger = load_debug_pastes();
+                        ledger.push(json!({
+                            "url": uploaded_url,
+                            "endpoint": valid_ep.as_str(),
+                            "created_at": chrono::Utc::now().to_rfc3339(),
+                            "expires_days": expire.max(1),
+                        }));
+                        save_debug_pastes(&ledger)?;
+                        println!("{} Debug-Report hochgeladen: {}", "✔".green(), uploaded_url);
+                        return Ok(0);
+                    }
+                    Ok(r) => {
+                        let status = r.status();
+                        let msg = r.text().await.unwrap_or_default();
+                        last_err = format!("HTTP {} von {}: {}", status.as_u16(), valid_ep, msg.trim());
+                    }
+                    Err(e) => {
+                        last_err = format!("Anfrage an {} fehlgeschlagen: {e}", valid_ep);
+                    }
+                }
+            }
+
+            eprintln!("{} Paste-Upload fehlgeschlagen: {}", "✖".red(), last_err);
+            Ok(1)
         }
         DebugAction::Delete { urls } => {
             if urls.is_empty() {
                 eprintln!("Keine URLs angegeben (z. B. hermes debug delete https://paste.rs/abc123)");
                 return Ok(2);
             }
-            // Ehrlicher Seam: der Fork hat nie Remote-Pastes hochgeladen → nichts zu löschen.
-            println!(
-                "Upload-Verwaltung nicht verfügbar: der Rust-Port speichert keine Remote-Pastes (dokumentiertes Deferral). {} URL(s) ignoriert.",
-                urls.len()
-            );
-            Ok(1)
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::limited(2))
+                .build()?;
+            let mut ledger = load_debug_pastes();
+            let mut failed = 0usize;
+
+            for raw_url in &urls {
+                let trimmed = raw_url.trim();
+                let valid = match validate_paste_url(trimmed) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!("{} {}: {e}", "✖".red(), trimmed);
+                        failed += 1;
+                        continue;
+                    }
+                };
+                match client.delete(valid.as_str()).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        ledger.retain(|entry| entry["url"].as_str() != Some(trimmed));
+                        println!("{} Gelöscht: {}", "✔".green(), trimmed);
+                    }
+                    Ok(r) => {
+                        eprintln!("{} {} → HTTP {}", "✖".red(), trimmed, r.status().as_u16());
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{} {} → {e}", "✖".red(), trimmed);
+                        failed += 1;
+                    }
+                }
+            }
+            save_debug_pastes(&ledger)?;
+            Ok(if failed == 0 { 0 } else { 1 })
         }
     }
 }
@@ -1201,6 +1441,35 @@ pub fn cmd_update(db: &StateDb, check: bool) -> Result<i32> {
                 );
             } else {
                 println!("Bereits aktuell (v{cur}, GitHub: {repo} / v{latest}).");
+            }
+            Ok(0)
+        }
+        Some(true) if channel == "docker" => {
+            let image = result["image"].as_str().unwrap_or("?");
+            let runtime = result["runtime"].as_str().unwrap_or("docker");
+            if check || result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                let avail = result["docker_available"].as_bool().unwrap_or(false);
+                let cmd = result["command"].as_str().unwrap_or("");
+                println!(
+                    "Docker-Update-Vorschau ({runtime}, verfügbar={avail}): Image={image} | Befehl: `{cmd}`"
+                );
+                if let Some(cur) = result["current_image_id"].as_str() {
+                    println!("  Aktuelle Image-ID: {cur}");
+                }
+            } else {
+                println!(
+                    "{} Docker-Image aktualisiert ({runtime}): {image}",
+                    "✔".green()
+                );
+                if let Some(from) = result["from"].as_str() {
+                    println!("  Vorher:  {from}");
+                }
+                if let Some(to) = result["to"].as_str() {
+                    println!("  Aktuell: {to}");
+                }
+                if let Some(bd) = result["backup_dir"].as_str() {
+                    println!("  DB-Backup: {bd}");
+                }
             }
             Ok(0)
         }
@@ -1343,23 +1612,42 @@ pub fn cmd_uninstall(full: bool, gui: bool, data: bool, dry_run: bool) -> Result
 
 // ─────────────────────────────── acp ────────────────────────────────
 
-/// `hermes acp` — ehrlicher Seam: der Rust-Port hat keinen Agent Client Protocol Server.
-/// (Upstream: agent/acp_client.py — stdio JSON-RPC für VS Code/Zed/JetBrains.)
-pub fn cmd_acp(version_flag: bool, check: bool) -> Result<i32> {
-    let seam_reason = "ACP-Engine fehlt im Rust-Port (dokumentiertes Deferral; Upstream: agent/acp_client.py). \
-                       Bestehende Integrationsoberfläche: Gateway JSON-RPC/WebSocket (/api/ws).";
-
+/// `hermes acp` — Native Agent Client Protocol (ACP) JSON-RPC 2.0 Server über stdin/stdout
+/// für Editoren (VS Code, Zed, JetBrains).
+pub async fn cmd_acp(
+    db: std::sync::Arc<StateDb>,
+    version_flag: bool,
+    check: bool,
+) -> Result<i32> {
     if version_flag {
         println!(
-            "rusty-hermes {} — ACP-Server: nicht verfügbar",
+            "rainbow-hermes-acp v{} (rusty-hermes {})",
+            env!("CARGO_PKG_VERSION"),
             env!("CARGO_PKG_VERSION")
         );
         return Ok(0);
     }
-    eprintln!("{}", "ACP-Server nicht verfügbar.".red());
-    eprintln!("{seam_reason}");
-    let _ = check; // --check würde dieselbe Lücke melden → gleicher Ausgang.
-    Ok(1)
+    if check {
+        let configs = db.get_all_configs().unwrap_or_default();
+        let (provider, endpoint, _) = hermes_agent::AgentLoop::resolve_primary_endpoint(&configs);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "protocol": "acp",
+                "protocolVersion": 1,
+                "agent": "rainbow-hermes",
+                "version": env!("CARGO_PKG_VERSION"),
+                "provider": provider,
+                "endpoint": endpoint,
+                "capabilities": ["initialize", "session/new", "session/list", "session/load", "session/resume", "session/fork", "session/prompt", "session/cancel"]
+            }))?
+        );
+        return Ok(0);
+    }
+    let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(db));
+    hermes_gateway::acp_server::run_stdio_acp_server(agent).await?;
+    Ok(0)
 }
 
 // ─────────────────────────────── profile ────────────────────────────────
@@ -1582,6 +1870,17 @@ pub fn cmd_profile(db: &StateDb, action: ProfileAction) -> Result<i32> {
 /// (Upstream-completion.py-Parität; statt clap_complete wird der Baum direkt
 /// traversiert — keine neue Abhängigkeit, echte nutzbare Skripte.)
 pub fn cmd_completion(shell: &str) -> Result<i32> {
+    let shell_owned = shell.to_string();
+    std::thread::Builder::new()
+        .name("hermes-completion".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || cmd_completion_inner(&shell_owned))
+        .map_err(|e| anyhow!("Completion-Thread konnte nicht gestartet werden: {e}"))?
+        .join()
+        .map_err(|_| anyhow!("Completion-Thread abgestürzt"))?
+}
+
+fn cmd_completion_inner(shell: &str) -> Result<i32> {
     use clap::CommandFactory;
     let root = crate::Cli::command();
     const BIN_NAME: &str = "rusty-hermes";

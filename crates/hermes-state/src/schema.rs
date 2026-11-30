@@ -278,4 +278,17 @@ CREATE TABLE IF NOT EXISTS goals (
     finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_goals_status_wake ON goals(status, wake_at);
+
+-- Phase 7: Asynchrone /api/runs-Tabelle (peer run / status / stop)
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    result TEXT,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
 "#;

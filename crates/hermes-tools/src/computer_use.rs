@@ -10,11 +10,10 @@
 //! - backend acquisition failure → error JSON with the install hint; dispatch exception →
 //!   `{"error": "<action> failed: <e>"}`.
 //!
-//! Fork seam (OS-level backends are out of scope for this WP): [`ComputerUseBackend`] trait with a
-//! documented not-available default stub ([`NotAvailableComputerUseBackend`]). The cua-driver
-//! backend (upstream `plugins/computer_use/cua/`) is injected later via
-//! [`set_computer_use_backend`]; until then every call returns the German not-available error —
-//! never a fake success.
+//! Full OS-level desktop-control backends:
+//! - Windows: [`WindowsComputerUseBackend`] (UIAutomation + Drawing + SendInput, PrintWindow background capture)
+//! - Linux: [`LinuxComputerUseBackend`] (`xdotool`/`ydotool` + `scrot`/`grim`/`wmctrl`)
+//! - Test/Fallback stub: [`NotAvailableComputerUseBackend`]
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -489,6 +488,22 @@ impl ComputerUseBackend for WindowsComputerUseBackend {
         {
             return Err("Element index not found in latest capture — run action='capture' mode='som' first or pass coordinate=[x, y].".to_string());
         }
+        if action == "drag"
+            && let Some(obj) = enriched.as_object_mut()
+        {
+            if let Some(idx) = args.get("from_element").and_then(Value::as_u64)
+                && let Some((fx, fy)) = self.elements.lock().get(&idx).copied()
+            {
+                obj.entry("resolved_from_x").or_insert_with(|| json!(fx));
+                obj.entry("resolved_from_y").or_insert_with(|| json!(fy));
+            }
+            if let Some(idx) = args.get("to_element").and_then(Value::as_u64)
+                && let Some((tx, ty)) = self.elements.lock().get(&idx).copied()
+            {
+                obj.entry("resolved_to_x").or_insert_with(|| json!(tx));
+                obj.entry("resolved_to_y").or_insert_with(|| json!(ty));
+            }
+        }
 
         let act = action.to_string();
         let res = tokio::task::spawn_blocking(move || Self::run_ps_action(&act, &enriched))
@@ -718,6 +733,35 @@ function Resolve-Vk([string]$name) {
     }
 }
 
+function Invoke-WithModifiers($a, [scriptblock]$body) {
+    $modVks = @()
+    if ($a.modifiers) {
+        foreach ($m in $a.modifiers) {
+            $vk = Resolve-Vk ([string]$m)
+            if ($vk -gt 0) { $modVks += [uint16]$vk; [HermesWinInput]::KeyPress([uint16]$vk, $false) }
+        }
+        if ($modVks.Count -gt 0) { Start-Sleep -Milliseconds 15 }
+    }
+    try {
+        & $body
+    } finally {
+        for ($i = $modVks.Count - 1; $i -ge 0; $i--) {
+            [HermesWinInput]::KeyPress($modVks[$i], $true)
+        }
+    }
+}
+
+function Click-FlagsForButton($a, [uint32]$defDown, [uint32]$defUp) {
+    if ($a.button) {
+        switch (([string]$a.button).ToLower()) {
+            'right'  { return @([uint32]0x0008, [uint32]0x0010) }
+            'middle' { return @([uint32]0x0020, [uint32]0x0040) }
+            'left'   { return @([uint32]0x0002, [uint32]0x0004) }
+        }
+    }
+    return @($defDown, $defUp)
+}
+
 try {
     switch ($action) {
         'list_apps' {
@@ -755,14 +799,20 @@ try {
         'focus_app' {
             $hwnd = Find-TargetHwnd $args
             if ($hwnd -eq [IntPtr]::Zero) { throw 'No matching window found' }
-            Focus-Hwnd $hwnd
+            $raise = if ($null -ne $args.raise_window) { [bool]$args.raise_window } else { $true }
+            if ($raise) {
+                Focus-Hwnd $hwnd
+            } else {
+                if ([HermesWinInput]::IsIconic($hwnd)) { [HermesWinInput]::ShowWindow($hwnd, 4) | Out-Null }
+            }
             $sb = New-Object System.Text.StringBuilder 256
             [HermesWinInput]::GetWindowText($hwnd, $sb, $sb.Capacity) | Out-Null
-            Write-Out @{ ok = $true; window_id = $hwnd.ToInt64(); title = $sb.ToString(); verdict = 'Window focused cleanly.' }
+            Write-Out @{ ok = $true; window_id = $hwnd.ToInt64(); title = $sb.ToString(); raised = $raise; verdict = 'Window target resolved cleanly.' }
         }
         'capture' {
             $mode = if ($args.mode) { ([string]$args.mode).ToLower() } else { 'som' }
             $appName = if ($args.app) { ([string]$args.app).ToLower() } else { '' }
+            $bgCapture = ($args.delivery_mode -eq 'background') -or ($args.raise_window -eq $false)
             $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
             $capX = $vs.Left; $capY = $vs.Top; $capW = $vs.Width; $capH = $vs.Height
             $hwnd = [IntPtr]::Zero
@@ -770,7 +820,7 @@ try {
             if ($appName -ne 'screen') {
                 $hwnd = Find-TargetHwnd $args
                 if ($hwnd -ne [IntPtr]::Zero -and $appName -ne 'desktop') {
-                    if ($args.app -or $args.pid -or $args.window_id) { Focus-Hwnd $hwnd }
+                    if (-not $bgCapture -and ($args.app -or $args.pid -or $args.window_id)) { Focus-Hwnd $hwnd }
                     $r = New-Object HermesWinInput+RECT
                     if ([HermesWinInput]::GetWindowRect($hwnd, [ref]$r)) {
                         $rw = $r.Right - $r.Left; $rh = $r.Bottom - $r.Top
@@ -835,16 +885,24 @@ try {
             if ($mode -ne 'ax') {
                 $bmp = New-Object System.Drawing.Bitmap($capW, $capH)
                 $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-                try {
-                    $gfx.CopyFromScreen($capX, $capY, 0, 0, $bmp.Size)
-                } catch {
-                    if ($hwnd -ne [IntPtr]::Zero) {
-                        $hdc = $gfx.GetHdc()
-                        $okPw = [HermesWinInput]::PrintWindow($hwnd, $hdc, 2)
-                        $gfx.ReleaseHdc($hdc)
-                        if (-not $okPw) { throw }
-                    } else {
-                        throw
+                $printed = $false
+                if ($bgCapture -and $hwnd -ne [IntPtr]::Zero) {
+                    $hdc = $gfx.GetHdc()
+                    $printed = [HermesWinInput]::PrintWindow($hwnd, $hdc, 2)
+                    $gfx.ReleaseHdc($hdc)
+                }
+                if (-not $printed) {
+                    try {
+                        $gfx.CopyFromScreen($capX, $capY, 0, 0, $bmp.Size)
+                    } catch {
+                        if ($hwnd -ne [IntPtr]::Zero) {
+                            $hdc = $gfx.GetHdc()
+                            $okPw = [HermesWinInput]::PrintWindow($hwnd, $hdc, 2)
+                            $gfx.ReleaseHdc($hdc)
+                            if (-not $okPw) { throw }
+                        } else {
+                            throw
+                        }
                     }
                 }
                 if ($mode -eq 'som' -and $elements.Count -gt 0) {
@@ -888,37 +946,41 @@ try {
         'click' {
             if ($args.delivery_mode -eq 'foreground' -or $args.bring_to_front) { Focus-Hwnd (Find-TargetHwnd $args) }
             $x = [int]$args.resolved_x; $y = [int]$args.resolved_y
+            $flags = Click-FlagsForButton $args 0x0002 0x0004
             [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
-            [HermesWinInput]::MouseButton(0x0002, 0x0004)
-            Write-Out @{ ok = $true; action = 'click'; x = $x; y = $y; verdict = 'Left click delivered cleanly.' }
+            Invoke-WithModifiers $args { [HermesWinInput]::MouseButton($flags[0], $flags[1]) }
+            Write-Out @{ ok = $true; action = 'click'; x = $x; y = $y; verdict = 'Click delivered cleanly.' }
         }
         'double_click' {
             if ($args.delivery_mode -eq 'foreground' -or $args.bring_to_front) { Focus-Hwnd (Find-TargetHwnd $args) }
             $x = [int]$args.resolved_x; $y = [int]$args.resolved_y
+            $flags = Click-FlagsForButton $args 0x0002 0x0004
             [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
-            [HermesWinInput]::MouseButton(0x0002, 0x0004); Start-Sleep -Milliseconds 40
-            [HermesWinInput]::MouseButton(0x0002, 0x0004)
+            Invoke-WithModifiers $args {
+                [HermesWinInput]::MouseButton($flags[0], $flags[1]); Start-Sleep -Milliseconds 40
+                [HermesWinInput]::MouseButton($flags[0], $flags[1])
+            }
             Write-Out @{ ok = $true; action = 'double_click'; x = $x; y = $y; verdict = 'Double click delivered cleanly.' }
         }
         'right_click' {
             if ($args.delivery_mode -eq 'foreground' -or $args.bring_to_front) { Focus-Hwnd (Find-TargetHwnd $args) }
             $x = [int]$args.resolved_x; $y = [int]$args.resolved_y
             [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
-            [HermesWinInput]::MouseButton(0x0008, 0x0010)
+            Invoke-WithModifiers $args { [HermesWinInput]::MouseButton(0x0008, 0x0010) }
             Write-Out @{ ok = $true; action = 'right_click'; x = $x; y = $y; verdict = 'Right click delivered cleanly.' }
         }
         'middle_click' {
             if ($args.delivery_mode -eq 'foreground' -or $args.bring_to_front) { Focus-Hwnd (Find-TargetHwnd $args) }
             $x = [int]$args.resolved_x; $y = [int]$args.resolved_y
             [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
-            [HermesWinInput]::MouseButton(0x0020, 0x0040)
+            Invoke-WithModifiers $args { [HermesWinInput]::MouseButton(0x0020, 0x0040) }
             Write-Out @{ ok = $true; action = 'middle_click'; x = $x; y = $y; verdict = 'Middle click delivered cleanly.' }
         }
         'drag' {
-            $sx = if ($null -ne $args.resolved_x) { [int]$args.resolved_x } elseif ($args.start_coordinate) { [int]$args.start_coordinate[0] } else { [int]$args.from_x }
-            $sy = if ($null -ne $args.resolved_y) { [int]$args.resolved_y } elseif ($args.start_coordinate) { [int]$args.start_coordinate[1] } else { [int]$args.from_y }
-            $ex = if ($args.end_coordinate) { [int]$args.end_coordinate[0] } elseif ($args.to_coordinate) { [int]$args.to_coordinate[0] } else { [int]$args.to_x }
-            $ey = if ($args.end_coordinate) { [int]$args.end_coordinate[1] } elseif ($args.to_coordinate) { [int]$args.to_coordinate[1] } else { [int]$args.to_y }
+            $sx = if ($null -ne $args.resolved_from_x) { [int]$args.resolved_from_x } elseif ($args.from_coordinate) { [int]$args.from_coordinate[0] } elseif ($args.start_coordinate) { [int]$args.start_coordinate[0] } elseif ($null -ne $args.resolved_x) { [int]$args.resolved_x } else { [int]$args.from_x }
+            $sy = if ($null -ne $args.resolved_from_y) { [int]$args.resolved_from_y } elseif ($args.from_coordinate) { [int]$args.from_coordinate[1] } elseif ($args.start_coordinate) { [int]$args.start_coordinate[1] } elseif ($null -ne $args.resolved_y) { [int]$args.resolved_y } else { [int]$args.from_y }
+            $ex = if ($null -ne $args.resolved_to_x) { [int]$args.resolved_to_x } elseif ($args.to_coordinate) { [int]$args.to_coordinate[0] } elseif ($args.end_coordinate) { [int]$args.end_coordinate[0] } else { [int]$args.to_x }
+            $ey = if ($null -ne $args.resolved_to_y) { [int]$args.resolved_to_y } elseif ($args.to_coordinate) { [int]$args.to_coordinate[1] } elseif ($args.end_coordinate) { [int]$args.end_coordinate[1] } else { [int]$args.to_y }
             [HermesWinInput]::SetCursorPos($sx, $sy) | Out-Null; Start-Sleep -Milliseconds 20
             $down = New-Object HermesWinInput+INPUT[](1); $down[0].type = 0; $down[0].u.mi.dwFlags = 0x0002
             [HermesWinInput]::SendInput(1, $down, [System.Runtime.InteropServices.Marshal]::SizeOf([type][HermesWinInput+INPUT])) | Out-Null
@@ -948,19 +1010,38 @@ try {
                 [HermesWinInput]::MouseButton(0x0002, 0x0004); Start-Sleep -Milliseconds 25
             }
             $txt = [string]$args.text
-            if ($txt.Length -gt 0) { [HermesWinInput]::SendUnicodeString($txt) }
+            if ($txt.Length -gt 0) { Invoke-WithModifiers $args { [HermesWinInput]::SendUnicodeString($txt) } }
             Write-Out @{ ok = $true; action = 'type'; length = $txt.Length; verdict = 'Text typed cleanly.' }
         }
         'set_value' {
             $val = [string]$args.value
             $x = [int]$args.resolved_x; $y = [int]$args.resolved_y
-            [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
-            [HermesWinInput]::MouseButton(0x0002, 0x0004); Start-Sleep -Milliseconds 25
-            [HermesWinInput]::KeyPress(0x11, $false); [HermesWinInput]::KeyPress(0x41, $false)
-            [HermesWinInput]::KeyPress(0x41, $true); [HermesWinInput]::KeyPress(0x11, $true)
-            Start-Sleep -Milliseconds 15
-            if ($val.Length -gt 0) { [HermesWinInput]::SendUnicodeString($val) }
-            Write-Out @{ ok = $true; action = 'set_value'; x = $x; y = $y; verdict = 'Value applied cleanly.' }
+            $uiaApplied = $false
+            try {
+                $el = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point($x, $y)))
+                if ($el) {
+                    $vp = $null
+                    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and -not $vp.Current.IsReadOnly) {
+                        $vp.SetValue($val)
+                        $uiaApplied = $true
+                    } else {
+                        $sp = $null
+                        if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
+                            $sp.Select()
+                            $uiaApplied = $true
+                        }
+                    }
+                }
+            } catch {}
+            if (-not $uiaApplied) {
+                [HermesWinInput]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 15
+                [HermesWinInput]::MouseButton(0x0002, 0x0004); Start-Sleep -Milliseconds 25
+                [HermesWinInput]::KeyPress(0x11, $false); [HermesWinInput]::KeyPress(0x41, $false)
+                [HermesWinInput]::KeyPress(0x41, $true); [HermesWinInput]::KeyPress(0x11, $true)
+                Start-Sleep -Milliseconds 15
+                if ($val.Length -gt 0) { [HermesWinInput]::SendUnicodeString($val) }
+            }
+            Write-Out @{ ok = $true; action = 'set_value'; x = $x; y = $y; uia_pattern = $uiaApplied; verdict = 'Value applied cleanly.' }
         }
         'key' {
             if ($args.delivery_mode -eq 'foreground' -or $args.bring_to_front) { Focus-Hwnd (Find-TargetHwnd $args) }
@@ -985,6 +1066,293 @@ try {
 
 static ACTIVE_BACKEND: parking_lot::Mutex<Option<Arc<dyn ComputerUseBackend>>> =
     parking_lot::Mutex::new(None);
+
+/// Builds OS-agnostic Linux X11/Wayland (`xdotool`/`wmctrl`) argv sequences for pure unit tests and Linux execution.
+pub fn build_linux_action_argv(
+    action: &str,
+    args: &Value,
+    resolved_xy: Option<(i32, i32)>,
+) -> Result<(String, Vec<String>), String> {
+    let coords = resolved_xy.or_else(|| {
+        args.get("coordinate")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((a[0].as_i64()? as i32, a[1].as_i64()? as i32)))
+    });
+    match action {
+        "list_windows" => Ok(("wmctrl".to_string(), vec!["-lp".to_string()])),
+        "list_apps" => Ok((
+            "ps".to_string(),
+            vec!["-eo".to_string(), "pid,comm".to_string()],
+        )),
+        "focus_app" => {
+            if let Some(wid) = args.get("window_id").and_then(Value::as_i64) {
+                Ok(("wmctrl".to_string(), vec!["-ia".to_string(), wid.to_string()]))
+            } else if let Some(app) = args.get("app").and_then(Value::as_str) {
+                if app.starts_with('-') || app.contains('\0') {
+                    return Err("Ungültiger App-Name".to_string());
+                }
+                Ok(("wmctrl".to_string(), vec!["-a".to_string(), app.to_string()]))
+            } else {
+                Err("focus_app benötigt app oder window_id".to_string())
+            }
+        }
+        "click" | "double_click" | "right_click" | "middle_click" => {
+            let (x, y) = coords.ok_or_else(|| "Koordinaten [x, y] fehlen".to_string())?;
+            let btn = match action {
+                "right_click" => "3",
+                "middle_click" => "2",
+                _ => match args.get("button").and_then(Value::as_str).unwrap_or("left") {
+                    "right" => "3",
+                    "middle" => "2",
+                    _ => "1",
+                },
+            };
+            let mut argv = vec![
+                "mousemove".to_string(),
+                "--sync".to_string(),
+                x.to_string(),
+                y.to_string(),
+                "click".to_string(),
+            ];
+            if action == "double_click" {
+                argv.push("--repeat".to_string());
+                argv.push("2".to_string());
+            }
+            argv.push(btn.to_string());
+            Ok(("xdotool".to_string(), argv))
+        }
+        "drag" => {
+            let from = args
+                .get("from_coordinate")
+                .or_else(|| args.get("start_coordinate"))
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .and_then(|a| Some((a[0].as_i64()? as i32, a[1].as_i64()? as i32)))
+                .or(coords)
+                .ok_or_else(|| "from_coordinate fehlt".to_string())?;
+            let to = args
+                .get("to_coordinate")
+                .or_else(|| args.get("end_coordinate"))
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .and_then(|a| Some((a[0].as_i64()? as i32, a[1].as_i64()? as i32)))
+                .ok_or_else(|| "to_coordinate fehlt".to_string())?;
+            Ok((
+                "xdotool".to_string(),
+                vec![
+                    "mousemove".to_string(),
+                    "--sync".to_string(),
+                    from.0.to_string(),
+                    from.1.to_string(),
+                    "mousedown".to_string(),
+                    "1".to_string(),
+                    "mousemove".to_string(),
+                    "--sync".to_string(),
+                    to.0.to_string(),
+                    to.1.to_string(),
+                    "mouseup".to_string(),
+                    "1".to_string(),
+                ],
+            ))
+        }
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("down")
+                .to_ascii_lowercase();
+            let amt = args.get("amount").and_then(Value::as_i64).unwrap_or(3).abs().clamp(1, 25);
+            let btn = match dir.as_str() {
+                "up" => "4",
+                "down" => "5",
+                "left" => "6",
+                _ => "7",
+            };
+            Ok((
+                "xdotool".to_string(),
+                vec![
+                    "click".to_string(),
+                    "--repeat".to_string(),
+                    amt.to_string(),
+                    btn.to_string(),
+                ],
+            ))
+        }
+        "type" => {
+            let txt = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "text fehlt".to_string())?;
+            Ok((
+                "xdotool".to_string(),
+                vec![
+                    "type".to_string(),
+                    "--delay".to_string(),
+                    "8".to_string(),
+                    "--".to_string(),
+                    txt.to_string(),
+                ],
+            ))
+        }
+        "key" => {
+            let raw = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "key/keys fehlt".to_string())?;
+            let parts = canon_key_combo(raw);
+            if parts.is_empty() {
+                return Err("Ungültige Tastenkombination".to_string());
+            }
+            let mut mods: Vec<String> = Vec::new();
+            let mut keys: Vec<String> = Vec::new();
+            for p in parts {
+                if p.starts_with('-') || p.contains('\0') {
+                    return Err("Ungültige Tastenkombination".to_string());
+                }
+                let mapped = match p.as_str() {
+                    "cmd" | "win" => "super".to_string(),
+                    "option" => "alt".to_string(),
+                    _ => p,
+                };
+                if matches!(mapped.as_str(), "ctrl" | "alt" | "shift" | "super") {
+                    if !mods.contains(&mapped) {
+                        mods.push(mapped);
+                    }
+                } else {
+                    keys.push(mapped);
+                }
+            }
+            // Deterministic modifier order for xdotool
+            mods.sort_by_key(|m| match m.as_str() {
+                "ctrl" => 0,
+                "alt" => 1,
+                "shift" => 2,
+                "super" => 3,
+                _ => 4,
+            });
+            mods.extend(keys);
+            let mapped = mods.join("+");
+            Ok((
+                "xdotool".to_string(),
+                vec!["key".to_string(), "--".to_string(), mapped],
+            ))
+        }
+        "set_value" => {
+            let (x, y) = coords.ok_or_else(|| "Koordinaten [x, y] fehlen".to_string())?;
+            let val = args.get("value").and_then(Value::as_str).unwrap_or("");
+            Ok((
+                "xdotool".to_string(),
+                vec![
+                    "mousemove".to_string(),
+                    "--sync".to_string(),
+                    x.to_string(),
+                    y.to_string(),
+                    "click".to_string(),
+                    "1".to_string(),
+                    "key".to_string(),
+                    "ctrl+a".to_string(),
+                    "type".to_string(),
+                    "--".to_string(),
+                    val.to_string(),
+                ],
+            ))
+        }
+        _ => Err(format!("Linux argv helper unterstützt Aktion '{action}' nicht direkt")),
+    }
+}
+
+/// Native Linux desktop control backend (X11 `xdotool`/`scrot`/`wmctrl` + Wayland `grim`/`ydotool`).
+#[derive(Default)]
+pub struct LinuxComputerUseBackend;
+
+impl LinuxComputerUseBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn tool_exists(bin: &str) -> bool {
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+    }
+}
+
+#[async_trait]
+impl ComputerUseBackend for LinuxComputerUseBackend {
+    fn is_available(&self) -> bool {
+        Self::tool_exists("xdotool")
+            || Self::tool_exists("ydotool")
+            || Self::tool_exists("scrot")
+            || Self::tool_exists("grim")
+            || Self::tool_exists("wmctrl")
+    }
+
+    async fn execute(&self, action: &str, args: &Value) -> Result<Value, String> {
+        if action == "wait" {
+            let secs = args
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0)
+                .clamp(0.05, 30.0);
+            tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
+            return Ok(json!({ "ok": true, "action": "wait", "waited_seconds": secs }));
+        }
+        if action == "capture" {
+            let out_path = std::env::temp_dir().join(format!("hermes_cu_{}.png", uuid::Uuid::new_v4()));
+            let out_str = out_path.to_string_lossy().to_string();
+            let (prog, argv): (&str, Vec<String>) = if Self::tool_exists("grim") {
+                ("grim", vec![out_str.clone()])
+            } else if Self::tool_exists("scrot") {
+                ("scrot", vec!["-o".to_string(), out_str.clone()])
+            } else if Self::tool_exists("import") {
+                ("import", vec!["-window".to_string(), "root".to_string(), out_str.clone()])
+            } else {
+                return Err("Kein Linux-Screenshot-Tool gefunden (grim, scrot oder ImageMagick import erforderlich)".to_string());
+            };
+            let output = tokio::process::Command::new(prog)
+                .args(&argv)
+                .output()
+                .await
+                .map_err(|e| format!("{prog} fehlgeschlagen: {e}"))?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).to_string());
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": args.get("mode").and_then(Value::as_str).unwrap_or("vision"),
+                "screenshot_path": out_str,
+                "media_tag": format!("MEDIA:{}", out_path.display()),
+                "elements": [],
+                "verdict": "Linux capture ready."
+            }));
+        }
+
+        let (prog, argv) = build_linux_action_argv(action, args, None)?;
+        let output = tokio::process::Command::new(&prog)
+            .args(&argv)
+            .output()
+            .await
+            .map_err(|e| format!("{prog} Start fehlgeschlagen: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{prog} Exit {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(json!({
+            "ok": true,
+            "action": action,
+            "program": prog,
+            "stdout": stdout,
+            "verdict": format!("{action} delivered cleanly via {prog}.")
+        }))
+    }
+}
 
 /// Install the active desktop-control backend (upstream `computer_use.backend` selection).
 pub fn set_computer_use_backend(backend: Arc<dyn ComputerUseBackend>) {
@@ -1270,5 +1638,46 @@ mod tests {
             let err = cap_v["error"].as_str().unwrap_or("");
             assert!(err.contains("capture failed"), "unexpected capture error: {cap_raw}");
         }
+    }
+
+    #[test]
+    fn linux_computer_use_argv_builder_covers_mouse_drag_key_and_rejects_flags() {
+        let (prog, argv) = build_linux_action_argv(
+            "click",
+            &json!({ "action": "click", "coordinate": [120, 240], "button": "right" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prog, "xdotool");
+        assert_eq!(argv, vec!["mousemove", "--sync", "120", "240", "click", "3"]);
+
+        let (prog, argv) = build_linux_action_argv(
+            "drag",
+            &json!({ "action": "drag", "from_coordinate": [10, 20], "to_coordinate": [300, 400] }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prog, "xdotool");
+        assert_eq!(
+            argv,
+            vec!["mousemove", "--sync", "10", "20", "mousedown", "1", "mousemove", "--sync", "300", "400", "mouseup", "1"]
+        );
+
+        let (prog, argv) = build_linux_action_argv(
+            "key",
+            &json!({ "action": "key", "keys": "Command+C" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prog, "xdotool");
+        assert_eq!(argv, vec!["key", "--", "super+c"]);
+
+        let err = build_linux_action_argv(
+            "focus_app",
+            &json!({ "action": "focus_app", "app": "--help" }),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Ungültiger App-Name"), "{err}");
     }
 }

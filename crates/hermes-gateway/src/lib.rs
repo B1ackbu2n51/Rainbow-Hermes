@@ -4,6 +4,7 @@ use hermes_state::StateDb;
 use std::sync::Arc;
 
 /// WP-2.3 P3: api_server parity routes (upstream gateway/platforms/api_server.py).
+pub mod acp_server;
 pub mod api_parity;
 pub mod artifacts;
 /// Desktop-UI-Bridge + Preview-Snapshot-Store (verbindet hermes_tools::desktop_ui mit SSE/SPA).
@@ -27,6 +28,7 @@ pub mod lm_monitor_book;
 /// WP-3.2: Local Models (upstream hermes_cli/web_routers/local_models.py) — registry + HF downloads + 18 routes.
 pub mod local_models;
 pub mod mcp;
+pub mod mcp_server;
 /// WP-4.2: MCP-Katalog (Nous-approved, aus Upstream-Manifesten generiert).
 pub mod mcp_catalog;
 /// WP-4.2: MCP-OAuth-Flows (auth-code + PKCE, RFC 8628 Device Grant).
@@ -59,12 +61,13 @@ pub mod env_api;
 pub mod pty_api;
 /// WP-8.2b: Browser Real-Profile-Panel (Status + Snapshot Create/Reset).
 pub mod browser_profile_api;
+pub mod runs_api;
 
 /// WP-7.1a: Gemeinsame Sperre für Unit-Tests, die Prozess-Env-Variablen manipulieren
 /// (Env ist prozessglobal — parallele Tests würden sich sonst gegenseitig überschreiben).
 #[cfg(test)]
 pub(crate) mod test_env {
-    pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Setzt `var` auf `value` für die Dauer des kritischen Abschnitts und stellt den
     /// vorherigen Zustand (Wert oder Abwesenheit) wieder her.

@@ -1090,7 +1090,7 @@ mod tests {
 
     #[test]
     fn test_svg_and_pdf_and_root_guard() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let artifacts_dir = tmp.path().join("artifacts");
         fs::create_dir_all(&artifacts_dir).unwrap();
@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn test_collect_from_db_extracts_media_links_and_local_files() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let media_dir = tmp.path().join("media");
         fs::create_dir_all(&media_dir).unwrap();
@@ -1170,7 +1170,7 @@ mod tests {
 
     #[test]
     fn test_save_generated_and_extract_html_and_external_file() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let ext_dir = tempfile::tempdir().unwrap();
         let ext_html = ext_dir.path().join("wetter-solingen.html");

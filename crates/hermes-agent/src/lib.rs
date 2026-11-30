@@ -13,6 +13,8 @@ pub mod approval;
 pub mod context_mentions;
 /// Autonome Langzeit-Ziele mit Budget & unabhängigem Verifier-Gate.
 pub mod goals;
+/// Batch-Runner, Trajectory-Export & Eval-Harness für Multi-Task-Läufe.
+pub mod eval_batch;
 /// Phase 3: Platform-Sender-Registry für `send_message` / `react_to_message`.
 pub mod platform_registry;
 /// Paket 3: Provider-Health & Circuit-Breaker Cooldown für automatisches Fallback-Routing
@@ -55,10 +57,11 @@ pub use skills_runtime::{
     resolve_active_skills_with_paths_from_roots,
 };
 pub use turn_runtime::{
-    CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn, McpToolBridge,
-    SteerPayload, TurnHandle, answer_clarify, call_bridged_mcp_tool, cancel_clarify,
-    compress_session_manual, emit_agent_event, is_turn_active, list_bridged_mcp_tools,
-    oneshot_completion, pause_turn, pending_clarifies, register_turn, request_abort, resume_turn,
+    AgentEventListenerGuard, CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn,
+    McpToolBridge, SteerPayload, TurnHandle, answer_clarify, call_bridged_mcp_tool,
+    cancel_clarify, compress_session_manual, emit_agent_event, is_turn_active,
+    list_bridged_mcp_tools, oneshot_completion, pause_turn, pending_clarifies,
+    register_agent_event_listener, register_turn, request_abort, resume_turn,
     set_agent_event_hook, set_clarify_event_hook, set_mcp_tool_bridge, steer_turn,
     steer_turn_with_options, take_session_bg_jobs, unregister_turn,
 };
@@ -127,6 +130,49 @@ pub struct RunToolSelection {
 
 
 impl AgentLoop {
+    /// Führt ein einzelnes Werkzeug direkt durch die vollständigen Guardrails & Approval-Gates aus
+    /// (genutzt vom nativen MCP-Server-Modus `hermes mcp serve`).
+    pub async fn execute_single_tool(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        args: &Value,
+        allowed_tools: &std::collections::HashSet<String>,
+        approval_mode: &str,
+    ) -> (String, String) {
+        let db = self.db.current();
+        let configs = db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let max_bytes = configs
+            .get("terminal.max_output_bytes")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(65_536);
+        let yolo = configs
+            .get("security.yolo")
+            .is_some_and(|v| v == "true" || v == "1");
+        let timeout_secs = configs
+            .get("security.approval_timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
+        let args_str = args.to_string();
+        let _ = db.ensure_session(session_id, "mcp", None);
+        tool_dispatch::execute_tool_guarded(
+            tool_name,
+            &args_str,
+            allowed_tools,
+            max_bytes,
+            approval_mode,
+            &db,
+            session_id,
+            yolo,
+            timeout_secs,
+            &guardrails,
+        )
+        .await
+    }
+
     /// Löst `max_tokens` aus den Einstellungen auf:
     /// - Standardmäßig (`agent.max_tokens_sync_context != "false"`) gilt `max_tokens = Kontextlänge`
     ///   (`compression.context_length` -> `model_context_length` -> `agent.ctx`).
@@ -377,7 +423,29 @@ impl AgentLoop {
             "vllm" => ("http://127.0.0.1:8000/v1".to_string(), None),
             // WP-3.3: Named custom endpoint from the CRUD store (`providers.<id>.*`).
             // Additive branch — only fires when such a config key exists (G1).
+            "nous" => {
+                let pool_token = hermes_auth::load_pool("nous")
+                    .ok()
+                    .and_then(|pool| {
+                        pool.current()
+                            .or_else(|| pool.entries().first())
+                            .map(|c| c.runtime_api_key().to_string())
+                    })
+                    .filter(|s| !s.trim().is_empty());
+                let (default_url, cfg_key) =
+                    hermes_providers::resolve_provider_defaults(configs, "nous")
+                        .unwrap_or_else(|| {
+                            ("https://inference-api.nousresearch.com/v1".to_string(), None)
+                        });
+                (default_url, pool_token.or(cfg_key))
+            }
             _ if let Some((base, key)) = Self::resolve_custom_endpoint(configs, provider_name) => {
+                (base, key)
+            }
+            _ if let Some((base, key)) =
+                hermes_providers::resolve_provider_defaults(configs, provider_name)
+                    .filter(|(url, _)| !url.trim().is_empty()) =>
+            {
                 (base, key)
             }
             _ => (

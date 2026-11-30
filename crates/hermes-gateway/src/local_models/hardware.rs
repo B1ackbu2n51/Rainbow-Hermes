@@ -268,8 +268,67 @@ pub fn invalidate_gpu_query_cache() {
     }
 }
 
-fn probe_nvidia_gpu() -> Option<NvidiaGpuQuery> {
-    let exe = nvidia_smi_path()?;
+/// Parse multi-GPU `nvidia-smi` CSV lines (one GPU per line).
+pub fn parse_nvidia_smi_multi(stdout: &str) -> Vec<NvidiaGpuQuery> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(parse_nvidia_smi_csv)
+        .collect()
+}
+
+/// Aggregate total & free VRAM across 1..N NVIDIA GPUs.
+pub fn aggregate_nvidia_vram(gpus: &[NvidiaGpuQuery]) -> Option<(u64, u64, String, Option<u32>)> {
+    let first = gpus.first()?;
+    let total: u64 = gpus.iter().map(|g| g.total_bytes).sum();
+    let free: u64 = gpus.iter().map(|g| g.free_bytes).sum();
+    let name = if gpus.len() == 1 {
+        first.gpu_name.clone()
+    } else if gpus.iter().all(|g| g.gpu_name == first.gpu_name) {
+        format!("{}x {}", gpus.len(), first.gpu_name)
+    } else {
+        gpus.iter()
+            .map(|g| g.gpu_name.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    Some((total, free, name, first.gpu_pci_id))
+}
+
+/// Best-effort UMA / integrated-GPU / ARM SoC detection when discrete VRAM is unavailable.
+pub fn detect_uma_or_igpu_hint() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(target_arch = "aarch64") {
+            return Some("Apple Silicon Unified Memory");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(model) = std::fs::read_to_string("/proc/device-tree/model") {
+            let low = model.to_ascii_lowercase();
+            if low.contains("jetson") || low.contains("tegra") || low.contains("grace") {
+                return Some("NVIDIA Unified Memory SoC");
+            }
+        }
+        if std::path::Path::new("/sys/class/drm/card0/device/vendor").exists() {
+            return Some("Linux DRM iGPU / Unified Memory");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if cfg!(target_arch = "aarch64") {
+            return Some("Windows ARM64 Unified Memory");
+        }
+    }
+    None
+}
+
+fn probe_nvidia_gpus() -> Vec<NvidiaGpuQuery> {
+    let Some(exe) = nvidia_smi_path() else {
+        return Vec::new();
+    };
     let mut cmd = std::process::Command::new(&exe);
     cmd.args([
         "--query-gpu=memory.total,memory.free,name,pci.device_id,memory.used,utilization.gpu",
@@ -281,16 +340,31 @@ fn probe_nvidia_gpu() -> Option<NvidiaGpuQuery> {
         // CREATE_NO_WINDOW: a console-less backend must never flash a window (upstream #101895).
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().ok()?;
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().next()?.trim();
-    if line.is_empty() {
-        return None;
+    parse_nvidia_smi_multi(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn probe_nvidia_gpu() -> Option<NvidiaGpuQuery> {
+    let gpus = probe_nvidia_gpus();
+    if gpus.len() <= 1 {
+        return gpus.into_iter().next();
     }
-    parse_nvidia_smi_csv(line)
+    let (total_bytes, free_bytes, gpu_name, gpu_pci_id) = aggregate_nvidia_vram(&gpus)?;
+    let used_bytes = gpus.iter().map(|g| g.used_bytes).sum();
+    let util_avg = (gpus.iter().map(|g| g.gpu_util_percent).sum::<u32>()) / (gpus.len() as u32);
+    Some(NvidiaGpuQuery {
+        gpu_name,
+        total_bytes,
+        free_bytes,
+        used_bytes,
+        gpu_util_percent: util_avg,
+        gpu_pci_id,
+    })
 }
 
 // ── budget construction ───────────────────────────────────────────────────────────────
@@ -361,7 +435,8 @@ pub fn probe_budget(planning: bool) -> HardwareBudget {
     // ported — full system RAM is the conservative pool for fit verdicts.
     let pool = ram_total;
     let base = if planning { pool } else { pool.min(ram_avail) };
-    uma_budget(base, pool, "", None, true)
+    let hint = detect_uma_or_igpu_hint().unwrap_or("");
+    uma_budget(base, pool, hint, None, true)
 }
 
 /// Pure budget construction from probed parts (upstream `probe_budget` decision rules), exposed
@@ -387,7 +462,8 @@ pub fn budget_from_parts(
     }
     let pool = ram_total;
     let base = if planning { pool } else { pool.min(ram_avail) };
-    uma_budget(base, pool, "", None, true)
+    let hint = detect_uma_or_igpu_hint().unwrap_or("");
+    uma_budget(base, pool, hint, None, true)
 }
 
 /// Coarse pre-download verdict from file size alone (upstream `rough_fit` in hf_browse.py).
@@ -562,5 +638,19 @@ MemAvailable:   99999999999 kB
         let (total, avail) = ram_bytes();
         assert!(total > 0, "host must report physical memory");
         assert!(avail <= total);
+    }
+
+    #[test]
+    fn multi_gpu_nvidia_smi_aggregates_total_and_free() {
+        let raw = "\
+24576, 20000, NVIDIA GeForce RTX 4090, 0x2684, 4576, 5\n\
+24576, 18000, NVIDIA GeForce RTX 4090, 0x2684, 6576, 12\n";
+        let gpus = parse_nvidia_smi_multi(raw);
+        assert_eq!(gpus.len(), 2);
+        let (tot, free, name, pci) = aggregate_nvidia_vram(&gpus).unwrap();
+        assert_eq!(tot, (24576 + 24576) << 20);
+        assert_eq!(free, (20000 + 18000) << 20);
+        assert_eq!(name, "2x NVIDIA GeForce RTX 4090");
+        assert_eq!(pci, Some(0x2684));
     }
 }

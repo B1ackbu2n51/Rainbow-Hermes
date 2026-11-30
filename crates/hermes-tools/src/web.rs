@@ -1,12 +1,14 @@
-//! Phase 1: Web-Tools (web_search, web_extract) — Parität zum Original-Hermes.
-//!
-//! - [`web_search`]: Suche über den DuckDuckGo-HTML-Endpoint (ohne API-Key).
-//! - [`web_extract`]: URL abrufen und HTML in lesbaren Text konvertieren (html2text).
+//! Phase 1+ Web-Tools (`web_search`, `web_extract`) — vollständige Multi-Backend-Parität:
+//! - Konfigurierbare API-Backends: **SearXNG**, **Tavily**, **Exa**, **Brave Search**,
+//!   **Firecrawl**, **Perplexity Sonar** und **Parallel** (inkl. Auto-Failover)
+//! - Keyless-Scraper-Fallback: DuckDuckGo HTML/Lite, Bing RSS und Wikipedia OpenSearch
+//! - SSRF-geschützte Single-/Multi-URL-Extraktion via API oder lokalem HTML-zu-Text-Renderer
 
 use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                          (KHTML, like Gecko) Chrome/126.0 Safari/537.36 HermesRust/0.1";
+                          (KHTML, like Gecko) Chrome/126.0 Safari/537.36 HermesRust/0.2.5";
 
 /// Ein Suchtreffer.
 #[derive(Debug, Clone)]
@@ -14,6 +16,98 @@ pub struct SearchResult {
     pub title: String,
     pub url: String,
     pub snippet: String,
+}
+
+/// Konfigurierte Web-Search-/Extract-Backends (aus SQLite `configs` + Environment).
+#[derive(Debug, Clone)]
+pub struct WebSearchConfig {
+    pub search_backend: String,
+    pub extract_backend: String,
+    pub searxng_url: Option<String>,
+    pub tavily_api_key: Option<String>,
+    pub tavily_base_url: String,
+    pub exa_api_key: Option<String>,
+    pub exa_base_url: String,
+    pub brave_api_key: Option<String>,
+    pub brave_base_url: String,
+    pub firecrawl_api_key: Option<String>,
+    pub firecrawl_base_url: String,
+    pub perplexity_api_key: Option<String>,
+    pub perplexity_base_url: String,
+    pub parallel_api_key: Option<String>,
+    pub parallel_base_url: String,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            search_backend: "auto".to_string(),
+            extract_backend: "auto".to_string(),
+            searxng_url: None,
+            tavily_api_key: None,
+            tavily_base_url: "https://api.tavily.com".to_string(),
+            exa_api_key: None,
+            exa_base_url: "https://api.exa.ai".to_string(),
+            brave_api_key: None,
+            brave_base_url: "https://api.search.brave.com".to_string(),
+            firecrawl_api_key: None,
+            firecrawl_base_url: "https://api.firecrawl.dev".to_string(),
+            perplexity_api_key: None,
+            perplexity_base_url: "https://api.perplexity.ai".to_string(),
+            parallel_api_key: None,
+            parallel_base_url: "https://api.parallel.ai".to_string(),
+        }
+    }
+}
+
+impl WebSearchConfig {
+    pub fn from_configs(configs: &HashMap<String, String>) -> Self {
+        let cfg_or_env = |cfg_key: &str, env_key: &str| -> Option<String> {
+            configs
+                .get(cfg_key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var(env_key)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        };
+        let base_override = |cfg_key: &str, default_val: &str| -> String {
+            configs
+                .get(cfg_key)
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_val.to_string())
+        };
+        Self {
+            search_backend: configs
+                .get("web.search_backend")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "auto".to_string()),
+            extract_backend: configs
+                .get("web.extract_backend")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "auto".to_string()),
+            searxng_url: cfg_or_env("web.searxng_url", "SEARXNG_URL")
+                .map(|s| s.trim_end_matches('/').to_string()),
+            tavily_api_key: cfg_or_env("web.tavily_api_key", "TAVILY_API_KEY"),
+            tavily_base_url: base_override("web.tavily_base_url", "https://api.tavily.com"),
+            exa_api_key: cfg_or_env("web.exa_api_key", "EXA_API_KEY"),
+            exa_base_url: base_override("web.exa_base_url", "https://api.exa.ai"),
+            brave_api_key: cfg_or_env("web.brave_api_key", "BRAVE_API_KEY"),
+            brave_base_url: base_override("web.brave_base_url", "https://api.search.brave.com"),
+            firecrawl_api_key: cfg_or_env("web.firecrawl_api_key", "FIRECRAWL_API_KEY"),
+            firecrawl_base_url: base_override("web.firecrawl_base_url", "https://api.firecrawl.dev"),
+            perplexity_api_key: cfg_or_env("web.perplexity_api_key", "PERPLEXITY_API_KEY"),
+            perplexity_base_url: base_override("web.perplexity_base_url", "https://api.perplexity.ai"),
+            parallel_api_key: cfg_or_env("web.parallel_api_key", "PARALLEL_API_KEY"),
+            parallel_base_url: base_override("web.parallel_base_url", "https://api.parallel.ai"),
+        }
+    }
 }
 
 // ─────────────────────────────── web_search ───────────────────────────────
@@ -53,6 +147,390 @@ pub async fn web_search(query: &str, limit: usize) -> Result<Vec<SearchResult>> 
         ),
     };
     web_search_with_endpoints(client, query, limit, &urls).await
+}
+
+/// Konfigurierte Suche mit API-Backends (SearXNG, Tavily, Exa, Brave, Firecrawl, Perplexity, Parallel)
+/// und automatischem Keyless-Fallback. Gibt `(treffer, backend_name)` zurück.
+pub async fn web_search_with_config(
+    query: &str,
+    limit: usize,
+    cfg: &WebSearchConfig,
+) -> Result<(Vec<SearchResult>, String)> {
+    let api_client = &*API_HTTP_CLIENT;
+    let mode = cfg.search_backend.trim().to_ascii_lowercase();
+    let cap = limit.clamp(1, 20);
+    let mut errors = Vec::new();
+
+    if mode != "auto" && mode != "keyless" {
+        match dispatch_named_search_backend(api_client, &mode, query, cap, cfg).await {
+            Ok(Some(hits)) => return Ok((hits, mode)),
+            Ok(None) => {
+                return Err(anyhow!(
+                    "Web-Search-Backend '{}' ist nicht konfiguriert (API-Key oder URL fehlt)",
+                    mode
+                ));
+            }
+            Err(e) => {
+                return Err(anyhow!("Web-Search-Backend '{}' fehlgeschlagen: {}", mode, e));
+            }
+        }
+    }
+
+    if mode == "auto" {
+        for candidate in [
+            "searxng",
+            "tavily",
+            "exa",
+            "brave",
+            "firecrawl",
+            "perplexity",
+            "parallel",
+        ] {
+            match dispatch_named_search_backend(api_client, candidate, query, cap, cfg).await {
+                Ok(Some(hits)) if !hits.is_empty() => {
+                    return Ok((hits, candidate.to_string()));
+                }
+                Ok(Some(_)) => errors.push(format!("{candidate}: 0 Treffer")),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("{candidate}: {e}")),
+            }
+        }
+    }
+
+    match web_search(query, cap).await {
+        Ok(hits) => Ok((hits, "keyless".to_string())),
+        Err(e) => {
+            if errors.is_empty() {
+                Err(e)
+            } else {
+                Err(anyhow!("{}; {}", errors.join("; "), e))
+            }
+        }
+    }
+}
+
+static API_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+});
+
+fn validate_configured_api_endpoint(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim()).context("ungültige Endpoint-URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("Endpoint muss http:// oder https:// nutzen");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("Endpoint mit eingebetteten Zugangsdaten abgelehnt");
+    }
+    if let Some(host) = parsed.host_str() {
+        let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if lower == "metadata.google.internal" || lower == "metadata" {
+            anyhow::bail!("Cloud-Metadata-Host blockiert");
+        }
+        if let Ok(ip) = lower.parse::<std::net::IpAddr>()
+            && crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip)
+        {
+            anyhow::bail!("Cloud-Metadata-IP blockiert");
+        }
+    }
+    Ok(parsed)
+}
+
+async fn dispatch_named_search_backend(
+    client: &reqwest::Client,
+    backend: &str,
+    query: &str,
+    limit: usize,
+    cfg: &WebSearchConfig,
+) -> Result<Option<Vec<SearchResult>>> {
+    match backend {
+        "searxng" => {
+            let Some(ref base) = cfg.searxng_url else {
+                return Ok(None);
+            };
+            let parsed_base = validate_configured_api_endpoint(base)?;
+            let url = format!(
+                "{}/search?q={}&format=json",
+                parsed_base.as_str().trim_end_matches('/'),
+                urlencode(query)
+            );
+            let resp = client.get(&url).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["content"]
+                                .as_str()
+                                .or_else(|| item["snippet"].as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        "tavily" => {
+            let Some(ref key) = cfg.tavily_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.tavily_base_url)?;
+            let resp = client
+                .post(format!("{}/search", base.as_str().trim_end_matches('/')))
+                .json(&serde_json::json!({
+                    "api_key": key,
+                    "query": query,
+                    "max_results": limit,
+                }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["content"].as_str().unwrap_or("").trim().to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        "exa" => {
+            let Some(ref key) = cfg.exa_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.exa_base_url)?;
+            let resp = client
+                .post(format!("{}/search", base.as_str().trim_end_matches('/')))
+                .header("x-api-key", key)
+                .json(&serde_json::json!({
+                    "query": query,
+                    "numResults": limit,
+                    "type": "auto",
+                    "contents": { "text": { "maxCharacters": 400 } }
+                }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["text"]
+                                .as_str()
+                                .or_else(|| {
+                                    item["highlights"].as_array().and_then(|h| h.first()).and_then(|v| v.as_str())
+                                })
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        "brave" => {
+            let Some(ref key) = cfg.brave_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.brave_base_url)?;
+            let url = format!(
+                "{}/res/v1/web/search?q={}&count={}",
+                base.as_str().trim_end_matches('/'),
+                urlencode(query),
+                limit
+            );
+            let resp = client
+                .get(&url)
+                .header("X-Subscription-Token", key)
+                .header("Accept", "application/json")
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["web"]["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["description"].as_str().unwrap_or("").trim().to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        "firecrawl" => {
+            let Some(ref key) = cfg.firecrawl_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.firecrawl_base_url)?;
+            let resp = client
+                .post(format!("{}/v1/search", base.as_str().trim_end_matches('/')))
+                .bearer_auth(key)
+                .json(&serde_json::json!({ "query": query, "limit": limit }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["description"]
+                                .as_str()
+                                .or_else(|| item["markdown"].as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        "perplexity" => {
+            let Some(ref key) = cfg.perplexity_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.perplexity_base_url)?;
+            let resp = client
+                .post(format!(
+                    "{}/chat/completions",
+                    base.as_str().trim_end_matches('/')
+                ))
+                .bearer_auth(key)
+                .json(&serde_json::json!({
+                    "model": "sonar",
+                    "messages": [{ "role": "user", "content": query }]
+                }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let answer = val["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut hits = Vec::new();
+            if let Some(cites) = val["citations"].as_array() {
+                for (i, c) in cites.iter().take(limit).enumerate() {
+                    if let Some(u) = c.as_str() {
+                        hits.push(SearchResult {
+                            title: format!("Perplexity Source #{}", i + 1),
+                            url: u.to_string(),
+                            snippet: if i == 0 {
+                                truncate_chars(&answer, 600)
+                            } else {
+                                String::new()
+                            },
+                        });
+                    }
+                }
+            }
+            if hits.is_empty() && !answer.is_empty() {
+                hits.push(SearchResult {
+                    title: format!("Perplexity: {query}"),
+                    url: "https://www.perplexity.ai".to_string(),
+                    snippet: truncate_chars(&answer, 1200),
+                });
+            }
+            Ok(Some(hits))
+        }
+        "parallel" => {
+            let Some(ref key) = cfg.parallel_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.parallel_base_url)?;
+            let resp = client
+                .post(format!(
+                    "{}/v1beta/search",
+                    base.as_str().trim_end_matches('/')
+                ))
+                .header("x-api-key", key)
+                .json(&serde_json::json!({
+                    "objective": query,
+                    "max_results": limit
+                }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {}", resp.status().as_u16());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let hits = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let u = item["url"].as_str()?.trim().to_string();
+                            let title = item["title"].as_str().unwrap_or(&u).trim().to_string();
+                            let snippet = item["excerpts"]
+                                .as_array()
+                                .and_then(|e| e.first())
+                                .and_then(|v| v.as_str())
+                                .or_else(|| item["snippet"].as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some(SearchResult { title, url: u, snippet })
+                        })
+                        .take(limit)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(Some(hits))
+        }
+        _ => anyhow::bail!("Unbekanntes Web-Search-Backend '{}'", backend),
+    }
 }
 
 struct SearchEndpoints {
@@ -285,7 +763,16 @@ fn decode_ddg_redirect(href: &str) -> String {
 
 /// Ruft eine URL ab und konvertiert HTML in lesbaren Text (MVP: html2text).
 pub async fn web_extract(url: &str, char_limit: usize) -> Result<String> {
-    let resp = WEB_HTTP_CLIENT
+    let client = &*WEB_HTTP_CLIENT;
+    web_extract_direct_with_client(client, url, char_limit).await
+}
+
+async fn web_extract_direct_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    char_limit: usize,
+) -> Result<String> {
+    let resp = client
         .get(url)
         .timeout(std::time::Duration::from_secs(45))
         .send()
@@ -312,6 +799,216 @@ pub async fn web_extract(url: &str, char_limit: usize) -> Result<String> {
     let text = html2text::from_read(std::io::Cursor::new(cleaned.as_bytes()), 100)
         .map_err(|e| anyhow!("HTML-Konvertierung fehlgeschlagen: {}", e))?;
     Ok(truncate_chars(&collapse_blank_lines(&text), char_limit))
+}
+
+/// Multi-URL SSRF-geschützte Extraktion via API-Backend (Tavily/Exa/Firecrawl/Parallel)
+/// oder direktem HTML-to-Text-Fetcher.
+pub async fn web_extract_with_config(
+    urls: &[String],
+    char_limit: usize,
+    cfg: &WebSearchConfig,
+    guardrails: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
+    if urls.is_empty() {
+        anyhow::bail!("Mindestens eine URL erforderlich");
+    }
+    for u in urls {
+        if let Err(reason) = guardrails.check_url(u) {
+            anyhow::bail!("{reason}");
+        }
+    }
+
+    let mode = cfg.extract_backend.trim().to_ascii_lowercase();
+    let api_client = &*API_HTTP_CLIENT;
+    let candidates: Vec<&str> = if mode == "auto" {
+        vec!["tavily", "exa", "firecrawl", "parallel"]
+    } else if mode == "direct" {
+        Vec::new()
+    } else {
+        vec![mode.as_str()]
+    };
+
+    for cand in candidates {
+        if let Ok(Some(rendered)) = try_api_extract(api_client, cand, urls, char_limit, cfg).await
+        {
+            return Ok(rendered);
+        }
+    }
+
+    let direct_client = if guardrails.allow_private_urls || guardrails.allow_localhost {
+        &*API_HTTP_CLIENT
+    } else {
+        &*WEB_HTTP_CLIENT
+    };
+    let mut sections = Vec::new();
+    let per_url_limit = (char_limit / urls.len().max(1)).max(500);
+    for u in urls {
+        match web_extract_direct_with_client(direct_client, u, per_url_limit).await {
+            Ok(txt) => {
+                if urls.len() == 1 {
+                    return Ok(truncate_chars(&txt, char_limit));
+                }
+                sections.push(format!("### {u}\n{txt}"));
+            }
+            Err(e) => {
+                if urls.len() == 1 {
+                    return Err(e);
+                }
+                sections.push(format!("### {u}\nFehler: {e}"));
+            }
+        }
+    }
+    Ok(truncate_chars(&sections.join("\n\n"), char_limit))
+}
+
+async fn try_api_extract(
+    client: &reqwest::Client,
+    backend: &str,
+    urls: &[String],
+    char_limit: usize,
+    cfg: &WebSearchConfig,
+) -> Result<Option<String>> {
+    let fmt_items = |pairs: Vec<(String, String)>| -> Option<String> {
+        if pairs.is_empty() {
+            return None;
+        }
+        let body = if pairs.len() == 1 {
+            pairs.into_iter().next().map(|(_, t)| t).unwrap_or_default()
+        } else {
+            pairs
+                .into_iter()
+                .map(|(u, t)| format!("### {u}\n{t}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        Some(truncate_chars(&body, char_limit))
+    };
+
+    match backend {
+        "tavily" => {
+            let Some(ref key) = cfg.tavily_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.tavily_base_url)?;
+            let resp = client
+                .post(format!("{}/extract", base.as_str().trim_end_matches('/')))
+                .json(&serde_json::json!({ "api_key": key, "urls": urls }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let pairs = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let u = r["url"].as_str()?.to_string();
+                            let t = r["raw_content"]
+                                .as_str()
+                                .or_else(|| r["content"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some((u, t))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(fmt_items(pairs))
+        }
+        "exa" => {
+            let Some(ref key) = cfg.exa_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.exa_base_url)?;
+            let resp = client
+                .post(format!("{}/contents", base.as_str().trim_end_matches('/')))
+                .header("x-api-key", key)
+                .json(&serde_json::json!({ "urls": urls, "text": true }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let pairs = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let u = r["url"].as_str()?.to_string();
+                            let t = r["text"].as_str().unwrap_or("").to_string();
+                            Some((u, t))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(fmt_items(pairs))
+        }
+        "firecrawl" => {
+            let Some(ref key) = cfg.firecrawl_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.firecrawl_base_url)?;
+            let mut pairs = Vec::new();
+            for u in urls {
+                let resp = client
+                    .post(format!("{}/v1/scrape", base.as_str().trim_end_matches('/')))
+                    .bearer_auth(key)
+                    .json(&serde_json::json!({ "url": u, "formats": ["markdown"] }))
+                    .send()
+                    .await;
+                if let Ok(r) = resp
+                    && r.status().is_success()
+                    && let Ok(val) = r.json::<serde_json::Value>().await
+                    && let Some(md) = val["data"]["markdown"].as_str()
+                {
+                    pairs.push((u.clone(), md.to_string()));
+                }
+            }
+            Ok(fmt_items(pairs))
+        }
+        "parallel" => {
+            let Some(ref key) = cfg.parallel_api_key else {
+                return Ok(None);
+            };
+            let base = validate_configured_api_endpoint(&cfg.parallel_base_url)?;
+            let resp = client
+                .post(format!(
+                    "{}/v1beta/extract",
+                    base.as_str().trim_end_matches('/')
+                ))
+                .header("x-api-key", key)
+                .json(&serde_json::json!({ "urls": urls, "full_content": true }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+            let val: serde_json::Value = resp.json().await?;
+            let pairs = val["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let u = r["url"].as_str()?.to_string();
+                            let t = r["full_content"]
+                                .as_str()
+                                .or_else(|| {
+                                    r["excerpts"].as_array().and_then(|e| e.first()).and_then(|v| v.as_str())
+                                })
+                                .unwrap_or("")
+                                .to_string();
+                            Some((u, t))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(fmt_items(pairs))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Entfernt komplette `<tag>...</tag>`-Blöcke (case-insensitive, dotall via (?is)).
@@ -561,5 +1258,133 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Fallback OK");
         assert_eq!(hits[0].url, "https://ok.example/test");
+    }
+
+    #[tokio::test]
+    async fn test_all_seven_api_web_search_and_extract_backends_and_failover() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = if path.starts_with("/searx/search") {
+                        ("200 OK", r#"{"results":[{"title":"SearXNG Hit","url":"https://searx.example/1","content":"Selfhosted"}]}"#)
+                    } else if path == "/tavily/search" {
+                        ("200 OK", r#"{"results":[{"title":"Tavily Hit","url":"https://tavily.example/1","content":"AI Search"}]}"#)
+                    } else if path == "/tavily/extract" {
+                        ("200 OK", r#"{"results":[{"url":"https://example.org/a","raw_content":"Tavily extracted A"}]}"#)
+                    } else if path == "/exa/search" {
+                        ("200 OK", r#"{"results":[{"title":"Exa Hit","url":"https://exa.example/1","text":"Neural"}]}"#)
+                    } else if path == "/exa/contents" {
+                        ("200 OK", r#"{"results":[{"url":"https://example.org/b","text":"Exa content B"}]}"#)
+                    } else if path.starts_with("/brave/res/v1/web/search") {
+                        ("200 OK", r#"{"web":{"results":[{"title":"Brave Hit","url":"https://brave.example/1","description":"Independent"}]}}"#)
+                    } else if path == "/firecrawl/v1/search" {
+                        ("200 OK", r#"{"data":[{"title":"Firecrawl Hit","url":"https://fc.example/1","markdown":"Markdown"}]}"#)
+                    } else if path == "/firecrawl/v1/scrape" {
+                        ("200 OK", r#"{"data":{"markdown":"Firecrawl scraped"}}"#)
+                    } else if path == "/perplexity/chat/completions" {
+                        ("200 OK", r#"{"citations":["https://pplx.example/1"],"choices":[{"message":{"content":"Perplexity answer"}}]}"#)
+                    } else if path == "/parallel/v1beta/search" {
+                        ("200 OK", r#"{"results":[{"title":"Parallel Hit","url":"https://parallel.example/1","excerpts":["Excerpt"]}]}"#)
+                    } else if path == "/parallel/v1beta/extract" {
+                        ("200 OK", r#"{"results":[{"url":"https://example.org/p","full_content":"Parallel full"}]}"#)
+                    } else if path == "/fail/search" {
+                        ("500 Internal Server Error", r#"{"error":"boom"}"#)
+                    } else {
+                        ("404 Not Found", r#"{"error":"unknown"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mut cfg = WebSearchConfig {
+            searxng_url: Some(format!("{base}/searx")),
+            tavily_api_key: Some("tvly-test".to_string()),
+            tavily_base_url: format!("{base}/tavily"),
+            exa_api_key: Some("exa-test".to_string()),
+            exa_base_url: format!("{base}/exa"),
+            brave_api_key: Some("brave-test".to_string()),
+            brave_base_url: format!("{base}/brave"),
+            firecrawl_api_key: Some("fc-test".to_string()),
+            firecrawl_base_url: format!("{base}/firecrawl"),
+            perplexity_api_key: Some("pplx-test".to_string()),
+            perplexity_base_url: format!("{base}/perplexity"),
+            parallel_api_key: Some("par-test".to_string()),
+            parallel_base_url: format!("{base}/parallel"),
+            ..Default::default()
+        };
+
+        for (backend, expected_title) in [
+            ("searxng", "SearXNG Hit"),
+            ("tavily", "Tavily Hit"),
+            ("exa", "Exa Hit"),
+            ("brave", "Brave Hit"),
+            ("firecrawl", "Firecrawl Hit"),
+            ("perplexity", "Perplexity Source #1"),
+            ("parallel", "Parallel Hit"),
+        ] {
+            cfg.search_backend = backend.to_string();
+            let (hits, used) = web_search_with_config("rust", 3, &cfg).await.unwrap();
+            assert_eq!(used, backend);
+            assert_eq!(hits[0].title, expected_title);
+        }
+
+        // Auto failover: broken SearXNG -> automatically falls through to Tavily!
+        cfg.search_backend = "auto".to_string();
+        cfg.searxng_url = Some(format!("{base}/fail"));
+        let (hits, used) = web_search_with_config("rust", 3, &cfg).await.unwrap();
+        assert_eq!(used, "tavily");
+        assert_eq!(hits[0].title, "Tavily Hit");
+
+        // SSRF check must reject loopback/private target URLs inside web_extract_with_config
+        let strict_guard = crate::guardrails::GuardrailConfig::default();
+        let ssrf_err = web_extract_with_config(
+            &[format!("{base}/tavily/extract")],
+            1000,
+            &cfg,
+            &strict_guard,
+        )
+        .await
+        .unwrap_err();
+        let err_low = ssrf_err.to_string().to_ascii_lowercase();
+        assert!(err_low.contains("blockiert") || err_low.contains("loopback"), "{ssrf_err}");
+
+        // Public target URLs extract cleanly via Tavily & Parallel
+        let out = web_extract_with_config(
+            &["https://example.org/a".to_string()],
+            2000,
+            &cfg,
+            &strict_guard,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("Tavily extracted A"), "{out}");
+
+        cfg.extract_backend = "parallel".to_string();
+        let pout = web_extract_with_config(
+            &["https://example.org/p".to_string()],
+            2000,
+            &cfg,
+            &strict_guard,
+        )
+        .await
+        .unwrap();
+        assert!(pout.contains("Parallel full"), "{pout}");
     }
 }

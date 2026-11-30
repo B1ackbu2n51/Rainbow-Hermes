@@ -570,7 +570,7 @@ fn build_registry() -> ToolsetRegistry {
                 &[],
             ),
         ),
-        ("hermes-email", bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)", &[])),
+        ("hermes-email", bundle("Email bot toolset - interact with Hermes via email (IMAP/SMTP)", &["email_send", "email_read"])),
         (
             "hermes-mattermost",
             bundle("Mattermost bot toolset - self-hosted team messaging (full access)", &[]),
@@ -617,7 +617,7 @@ fn build_registry() -> ToolsetRegistry {
             "hermes-sms",
             bundle(
                 "SMS bot toolset - interact with Hermes via SMS (Twilio)",
-                &[],
+                &["sms_send"],
             ),
         ),
         (
@@ -852,6 +852,8 @@ pub const OPT_IN_TOOLSETS: &[&str] = &[
     "tts",
     "x_search",
     "computer_use",
+    "email",
+    "sms",
 ];
 
 /// Standard-Aktivierungszustand einer Toolset-Familie ohne expliziten Config-Override.

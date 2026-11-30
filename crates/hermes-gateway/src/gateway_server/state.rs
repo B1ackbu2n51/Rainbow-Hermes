@@ -154,6 +154,7 @@ impl PlatformState {
                 );
                 {
                     let a = Arc::clone(&adapter);
+                    let r = Arc::clone(&adapter);
                     pr::register_platform_sender(pr::PlatformSender {
                         name: "telegram",
                         send_fn: Arc::new(move |chat_id, content| {
@@ -162,7 +163,13 @@ impl PlatformState {
                             let a = Arc::clone(&a);
                             Box::pin(async move { a.send(&chat, &text).await })
                         }),
-                        react_fn: None, // Telegram: Reactions nicht in diesem Port
+                        react_fn: Some(Arc::new(move |chat_id, message_id, emoji| {
+                            let chat = chat_id.to_string();
+                            let mid = message_id.to_string();
+                            let e = emoji.to_string();
+                            let r = Arc::clone(&r);
+                            Box::pin(async move { r.react(&chat, &mid, &e).await })
+                        })),
                     });
                 }
                 // Telegram Inline-Approval-Buttons: wenn ein Tool-Call in `telegram:<chat_id>`
@@ -297,8 +304,105 @@ impl PlatformState {
                 }
             }
         }
+        if hermes_platforms::config_bool(&configs, "matrix.enabled")
+            && let Some(hs) = configs.get("matrix.homeserver_url").filter(|s| !s.trim().is_empty())
+            && let Some(token) = configs.get("matrix.access_token").filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "matrix")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("matrix");
+            } else {
+                let rooms: Vec<String> = configs
+                    .get("matrix.allowed_rooms")
+                    .map(|s| {
+                        s.split(',')
+                            .map(|r| r.trim().to_string())
+                            .filter(|r| !r.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let adapter = Arc::new(hermes_platforms::matrix::MatrixAdapter::new(
+                    hs,
+                    token,
+                    configs.get("matrix.user_id").map(String::as_str),
+                    rooms,
+                ));
+                let send_a = Arc::clone(&adapter);
+                let react_a = Arc::clone(&adapter);
+                pr::register_platform_sender(pr::PlatformSender {
+                    name: "matrix",
+                    send_fn: Arc::new(move |chat_id, content| {
+                        let c = chat_id.to_string();
+                        let t = content.to_string();
+                        let a = Arc::clone(&send_a);
+                        Box::pin(async move { a.send(&c, &t).await })
+                    }),
+                    react_fn: Some(Arc::new(move |chat_id, message_id, emoji| {
+                        let c = chat_id.to_string();
+                        let m = message_id.to_string();
+                        let e = emoji.to_string();
+                        let a = Arc::clone(&react_a);
+                        Box::pin(async move { a.react(&c, &m, &e).await })
+                    })),
+                });
+                runner.add_adapter(Arc::clone(&adapter) as Arc<dyn hermes_platforms::PlatformAdapter>);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "signal.enabled")
+            && let Some(api_url) = configs.get("signal.api_url").filter(|s| !s.trim().is_empty())
+            && let Some(phone) = configs.get("signal.phone_number").filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "signal")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("signal");
+            } else {
+                let adapter = Arc::new(hermes_platforms::signal::SignalAdapter::new(api_url, phone));
+                let send_a = Arc::clone(&adapter);
+                let react_a = Arc::clone(&adapter);
+                pr::register_platform_sender(pr::PlatformSender {
+                    name: "signal",
+                    send_fn: Arc::new(move |chat_id, content| {
+                        let c = chat_id.to_string();
+                        let t = content.to_string();
+                        let a = Arc::clone(&send_a);
+                        Box::pin(async move { a.send(&c, &t).await })
+                    }),
+                    react_fn: Some(Arc::new(move |chat_id, message_id, emoji| {
+                        let c = chat_id.to_string();
+                        let m = message_id.to_string();
+                        let e = emoji.to_string();
+                        let a = Arc::clone(&react_a);
+                        Box::pin(async move { a.react(&c, &m, &e).await })
+                    })),
+                });
+                runner.add_adapter(Arc::clone(&adapter) as Arc<dyn hermes_platforms::PlatformAdapter>);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "email.enabled") {
+            if hermes_plugins::platform_selection::select_backend(&configs, "email")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("email");
+            } else if let Some(email_cfg) = hermes_platforms::email::EmailConfig::from_map(&configs) {
+                let adapter = Arc::new(hermes_platforms::email::EmailAdapter::new(email_cfg));
+                let send_a = Arc::clone(&adapter);
+                pr::register_platform_sender(pr::PlatformSender {
+                    name: "email",
+                    send_fn: Arc::new(move |chat_id, content| {
+                        let c = chat_id.to_string();
+                        let t = content.to_string();
+                        let a = Arc::clone(&send_a);
+                        Box::pin(async move { a.send(&c, &t).await })
+                    }),
+                    react_fn: None,
+                });
+                runner.add_adapter(Arc::clone(&adapter) as Arc<dyn hermes_platforms::PlatformAdapter>);
+            }
+        }
 
-        // WP-2.3 P2: Die übrigen 25 Upstream-Plattformen routen auf die Bridge, sobald sie
+        // WP-2.3 P2: Die übrigen Upstream-Plattformen routen auf die Bridge, sobald sie
         // aktiviert sind (`{platform}.enabled`) — es gibt für sie keinen nativen Adapter.
         for name in hermes_plugins::platform_selection::UPSTREAM_PLATFORMS_WITH_ADAPTER {
             if hermes_plugins::platform_selection::NATIVE_PLATFORMS.contains(name) {
@@ -419,10 +523,17 @@ impl AppState {
         }
         // Crash recovery: any prior `running` delegations from an abrupt shutdown become `interrupted`.
         let _ = db.recover_orphaned_running_delegations();
-        // K-01: Optionales API-Token zur Härtung des Gateways (Opt-in via Env-Variablen).
+        // K-01: Optionales API-Token zur Härtung des Gateways (Env oder persistent über `gateway.token`).
         let api_token = std::env::var("HERMES_GATEWAY_TOKEN")
             .ok()
-            .filter(|t| !t.trim().is_empty());
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                db.get_config("gateway.token")
+                    .ok()
+                    .flatten()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.trim().is_empty())
+            });
         // K-03: Cron-Jobs & History überleben Neustarts (Persistenz in der State-DB)
         let cron_scheduler = Arc::new(CronScheduler::with_persistence(db.clone()));
         // Stage A: JSON-RPC-Hub + Turn-Gate; Event-Pump routet event_bus → attached RPC-Clients.
@@ -441,19 +552,21 @@ impl AppState {
         let local_models = Arc::new(crate::local_models::LocalModelsState::new());
         // WP-3.3: Provider-OAuth — in-memory Session-Registry (device-code + PKCE).
         let oauth = Arc::new(crate::oauth_api::OauthState::new());
-        // WP-4.1: Skills Hub + Curator — resolve skills dir from env or default.
-        let skills_dir = std::env::var("RUSTY_HERMES_HOME")
+        // WP-4.1: Skills Hub + Curator — resolve skills dir + configured taps cleanly.
+        let skills_dir = hermes_state::StateDb::state_root_dir().join("skills");
+        let extra_taps: Vec<String> = db
+            .get_config("skills.hub_taps")
             .ok()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var("LOCALAPPDATA")
-                    .ok()
-                    .map(|p| std::path::PathBuf::from(p).join("rusty-hermes"))
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .flatten()
+            .map(|raw| {
+                raw.split([',', '\n', ';'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
             })
-            .join("skills");
+            .unwrap_or_default();
         let skills_hub = Arc::new(tokio::sync::Mutex::new(
-            crate::skills_hub::SkillsHubState::new(skills_dir),
+            crate::skills_hub::SkillsHubState::new_with_taps(skills_dir, extra_taps),
         ));
         // WP-4.2: MCP-OAuth-Registry + Keepalive-State (beide in-memory, pro Gateway-Prozess).
         let mcp_oauth = Arc::new(tokio::sync::Mutex::new(
@@ -631,6 +744,126 @@ impl AppState {
 
     /// Query-Parameter `?token=` nur für WebSocket-Upgrades & Browser-Download-Links erlauben,
     /// damit Tokens auf regulären REST-Routen nicht in URLs/Logs leaken.
+    pub fn effective_api_token(&self) -> Option<String> {
+        self.api_token.clone().or_else(|| {
+            self.db
+                .current()
+                .get_config("gateway.token")
+                .ok()
+                .flatten()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
+    }
+
+    pub fn active_auth_mode(&self) -> String {
+        let raw = self
+            .db
+            .current()
+            .get_config("gateway.auth_mode")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match raw.as_str() {
+            "token" | "cookie" | "basic" | "session" | "self_hosted" => raw,
+            _ => "token".to_string(),
+        }
+    }
+
+    fn session_hmac_key(&self) -> Option<String> {
+        let cur = self.db.current();
+        cur.get_config("gateway.session_secret")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.effective_api_token())
+            .or_else(|| {
+                cur.get_config("gateway.basic_password")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Signiertes HMAC-SHA256 Session-Token `v1.<exp>.<b64url_mac>` (Dashboard Auth-Modus `session` / `basic`).
+    pub fn issue_session_token(&self, ttl_secs: i64) -> Option<String> {
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        type HmacSha256 = Hmac<sha2::Sha256>;
+
+        let secret = self.session_hmac_key()?;
+        let exp = chrono::Utc::now().timestamp() + ttl_secs.max(1);
+        let payload = format!("v1.{exp}");
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+        mac.update(payload.as_bytes());
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(mac.finalize().into_bytes());
+        Some(format!("{payload}.{sig}"))
+    }
+
+    /// Prüft ein signiertes `v1.<exp>.<b64url_mac>` Session-Token inkl. Ablaufzeit und Constant-Time-MAC.
+    pub fn verify_session_token(&self, raw: &str) -> bool {
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        type HmacSha256 = Hmac<sha2::Sha256>;
+
+        let trimmed = raw.trim();
+        let mut parts = trimmed.splitn(3, '.');
+        let (Some("v1"), Some(exp_str), Some(sig)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Ok(exp) = exp_str.parse::<i64>() else {
+            return false;
+        };
+        if exp <= chrono::Utc::now().timestamp() || sig.is_empty() {
+            return false;
+        }
+        let Some(secret) = self.session_hmac_key() else {
+            return false;
+        };
+        let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+            return false;
+        };
+        mac.update(format!("v1.{exp}").as_bytes());
+        let expected_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(mac.finalize().into_bytes());
+        Self::constant_time_eq(sig, &expected_sig)
+    }
+
+    /// Prüft HTTP-Basic-/Formular-Zugangsdaten gegen `gateway.basic_user` und `gateway.basic_password` (Fail-Closed).
+    pub fn verify_basic_credentials(&self, user: &str, pass: &str) -> bool {
+        let cur = self.db.current();
+        let expected_user = cur.get_config("gateway.basic_user").ok().flatten().unwrap_or_default();
+        let expected_pass = cur.get_config("gateway.basic_password").ok().flatten().unwrap_or_default();
+        if expected_user.trim().is_empty() || expected_pass.is_empty() {
+            return false;
+        }
+        Self::constant_time_eq(user, expected_user.trim())
+            && Self::constant_time_eq(pass, &expected_pass)
+    }
+
+    pub(super) fn parse_basic_auth_header(raw: &str) -> Option<(String, String)> {
+        use base64::Engine as _;
+        let b64 = raw
+            .strip_prefix("Basic ")
+            .or_else(|| raw.strip_prefix("basic "))?
+            .trim();
+        if b64.is_empty() {
+            return None;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
+            .ok()?;
+        let utf8 = String::from_utf8(decoded).ok()?;
+        let (u, p) = utf8.split_once(':')?;
+        Some((u.to_string(), p.to_string()))
+    }
+
     pub(super) fn path_allows_query_token(path: &str) -> bool {
         path == "/api/ws"
             || path == "/api/ws/events"
@@ -662,17 +895,29 @@ impl AppState {
         req: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
-        // Token über Authorization-Header (Bearer) oder Query-Parameter ?token= (nur für WS/Browser-Endpunkte)
-        let header_token = req
+        let req_path = req.uri().path().to_string();
+        let req_method = req.method().clone();
+        let auth_mode = state.active_auth_mode();
+        let expected_api_token = state.effective_api_token();
+
+        let auth_header_raw = req
             .headers()
             .get("authorization")
             .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let header_token = auth_header_raw
+            .as_deref()
             .and_then(|v| {
                 v.strip_prefix("Bearer ")
                     .or_else(|| v.strip_prefix("bearer "))
             })
-            .map(|s| s.trim().to_string());
-        let allow_query = Self::path_allows_query_token(req.uri().path());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let basic_creds = auth_header_raw
+            .as_deref()
+            .and_then(Self::parse_basic_auth_header);
+
+        let allow_query = Self::path_allows_query_token(&req_path);
         let query_token = if allow_query {
             req.uri().query().and_then(|q| {
                 q.split('&')
@@ -698,19 +943,72 @@ impl AppState {
                     }
                 })
             });
-        let used_header_token = header_token.is_some();
-        let used_query_token = header_token.is_none() && cookie_token.is_none() && query_token.is_some();
-        let provided = header_token.or(cookie_token).or(query_token);
 
-        let has_valid_token = match (&state.api_token, &provided) {
+        let has_valid_header_token = match (&expected_api_token, &header_token) {
             (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
             _ => false,
         };
-        let has_valid_header_token = has_valid_token && used_header_token;
+        let has_valid_query_token = match (&expected_api_token, &query_token) {
+            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
+            _ => false,
+        };
+        let has_valid_raw_cookie = match (&expected_api_token, &cookie_token) {
+            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
+            _ => false,
+        };
+        let has_valid_signed_session = cookie_token
+            .as_deref()
+            .is_some_and(|tok| state.verify_session_token(tok));
+        let has_valid_basic = basic_creds
+            .as_ref()
+            .is_some_and(|(u, p)| state.verify_basic_credentials(u, p));
+
+        let trusted_proxy_header = state
+            .db
+            .current()
+            .get_config("gateway.trusted_proxy_header")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "X-Forwarded-User".to_string());
+        // Trusted-Proxy-Header wird AUSSCHLIESSLICH auf Loopback-Peers akzeptiert (Anti-Spoofing).
+        let has_trusted_proxy_user = peer.ip().is_loopback()
+            && auth_mode == "self_hosted"
+            && req
+                .headers()
+                .get(trusted_proxy_header.as_str())
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.trim().is_empty());
+
+        let has_valid_auth = match auth_mode.as_str() {
+            "session" => {
+                has_valid_signed_session
+                    || has_valid_header_token
+                    || (req_path == "/api/auth/bootstrap" && has_valid_query_token)
+            }
+            "basic" => has_valid_basic || has_valid_signed_session,
+            "self_hosted" => {
+                has_trusted_proxy_user
+                    || has_valid_signed_session
+                    || has_valid_header_token
+                    || has_valid_raw_cookie
+                    || has_valid_query_token
+            }
+            // "token" | "cookie"
+            _ => {
+                has_valid_header_token
+                    || has_valid_raw_cookie
+                    || has_valid_signed_session
+                    || has_valid_query_token
+            }
+        };
+        let used_query_token =
+            !has_valid_header_token && cookie_token.is_none() && has_valid_query_token;
 
         // Externe HMAC-signierte Webhook-Ingress-Endpunkte (prüfen eigene kryptografische Signatur im Handler).
-        let req_path = req.uri().path();
-        let is_signed_external_ingress = req.method() == axum::http::Method::POST
+        let is_login_post = req_method == axum::http::Method::POST && req_path == "/api/auth/login";
+        let is_signed_external_ingress = req_method == axum::http::Method::POST
             && (req_path == "/api/platforms/slack/events"
                 || req_path
                     .strip_prefix("/api/webhooks/")
@@ -721,8 +1019,8 @@ impl AppState {
                     }));
 
         if peer.ip().is_loopback() {
-            // CSRF-/DNS-Rebinding-Schutz: gilt auch bei Cookie-Auth (nur expliziter Authorization: Bearer Header überspringt Origin-Checks).
-            if !has_valid_header_token && !is_signed_external_ingress {
+            // CSRF-/DNS-Rebinding-Schutz: gilt auch bei Cookie-Auth (nur expliziter Authorization: Bearer/Basic Header überspringt Origin-Checks).
+            if !has_valid_header_token && !has_valid_basic && !is_signed_external_ingress {
                 if let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok())
                     && !Self::is_allowed_loopback_host(host)
                 {
@@ -746,6 +1044,9 @@ impl AppState {
                     return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
                 }
             }
+            if is_login_post || is_signed_external_ingress {
+                return next.run(req).await;
+            }
             let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
                 || state
@@ -755,12 +1056,18 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-            if require_loopback_token && !is_signed_external_ingress && state.api_token.is_some() && !has_valid_token {
-                return axum::response::Response::builder()
+            let mode_enforces_loopback = matches!(auth_mode.as_str(), "basic" | "self_hosted")
+                || (require_loopback_token && expected_api_token.is_some());
+            if mode_enforces_loopback && !has_valid_auth {
+                let mut builder = axum::response::Response::builder()
                     .status(401)
-                    .header("content-type", "application/json")
+                    .header("content-type", "application/json");
+                if auth_mode == "basic" {
+                    builder = builder.header("www-authenticate", "Basic realm=\"Rainbow Hermes\"");
+                }
+                return builder
                     .body(axum::body::Body::from(
-                        json!({ "ok": false, "error": "Unauthorized: Loopback-Token erforderlich" }).to_string(),
+                        json!({ "ok": false, "error": "Unauthorized: Authentifizierung erforderlich", "mode": auth_mode }).to_string(),
                     ))
                     .unwrap_or_default();
             }
@@ -774,12 +1081,26 @@ impl AppState {
             return resp;
         }
 
-        if is_signed_external_ingress {
+        if is_signed_external_ingress || is_login_post {
             return next.run(req).await;
         }
 
-        // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes HERMES_GATEWAY_TOKEN niemals öffnen!
-        if state.api_token.is_none() {
+        // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes Token bzw. Basic-Creds niemals öffnen!
+        let auth_configured = if auth_mode == "basic" {
+            let cur = state.db.current();
+            cur.get_config("gateway.basic_user")
+                .ok()
+                .flatten()
+                .is_some_and(|u| !u.trim().is_empty())
+                && cur
+                    .get_config("gateway.basic_password")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.is_empty())
+        } else {
+            expected_api_token.is_some()
+        };
+        if !auth_configured {
             return axum::response::Response::builder()
                 .status(401)
                 .header("content-type", "application/json")
@@ -789,9 +1110,10 @@ impl AppState {
                 .unwrap_or_default();
         }
 
-        if has_valid_token {
+        if has_valid_auth {
             // Bei Cookie-Auth auf Non-Loopback Cross-Site-CSRF ebenfalls abweisen.
             if !has_valid_header_token
+                && !has_valid_basic
                 && let Some(sfs) = req
                     .headers()
                     .get("sec-fetch-site")
@@ -809,11 +1131,15 @@ impl AppState {
             }
             resp
         } else {
-            axum::response::Response::builder()
+            let mut builder = axum::response::Response::builder()
                 .status(401)
-                .header("content-type", "application/json")
+                .header("content-type", "application/json");
+            if auth_mode == "basic" {
+                builder = builder.header("www-authenticate", "Basic realm=\"Rainbow Hermes\"");
+            }
+            builder
                 .body(axum::body::Body::from(
-                    json!({ "ok": false, "error": "Unauthorized: fehlendes oder ungültiges API-Token" }).to_string(),
+                    json!({ "ok": false, "error": "Unauthorized: fehlendes oder ungültiges API-Token", "mode": auth_mode }).to_string(),
                 ))
                 .unwrap_or_default()
         }
@@ -830,6 +1156,190 @@ impl AppState {
             diff |= ab[i] ^ bb[i];
         }
         diff == 0
+    }
+}
+
+#[cfg(test)]
+mod token_gate_tests {
+    use super::*;
+    use axum::extract::ConnectInfo;
+
+    async fn spawn_peer_router(
+        state: AppState,
+        peer_ip: [u8; 4],
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = crate::GatewayServer::create_router(state).layer(axum::middleware::from_fn(
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                req.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from((
+                    peer_ip,
+                    42000,
+                ))));
+                next.run(req).await
+            },
+        ));
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service()).await;
+        });
+        (format!("http://127.0.0.1:{port}"), h)
+    }
+
+    #[tokio::test]
+    async fn token_gate_db_token_fallback_cookie_session_basic_and_self_hosted_work() {
+        use base64::Engine as _;
+
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("gateway.token", "db-secret-tok").unwrap();
+        db.set_config("gateway.basic_user", "admin").unwrap();
+        db.set_config("gateway.basic_password", "hunter2").unwrap();
+
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let remote = Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, Arc::clone(&db), remote, 0);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1) DB gateway.token fallback + POST /api/auth/login (cookie mode)
+        db.set_config("gateway.auth_mode", "cookie").unwrap();
+        let (lan_base, h_lan) = spawn_peer_router(state.clone(), [10, 0, 0, 5]).await;
+        assert_eq!(
+            client.get(format!("{lan_base}/api/status")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let login_resp = client
+            .post(format!("{lan_base}/api/auth/login"))
+            .json(&json!({ "token": "db-secret-tok" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        let cookie_kv = set_cookie.split(';').next().unwrap().to_string();
+        assert_eq!(
+            client
+                .get(format!("{lan_base}/api/status"))
+                .header(reqwest::header::COOKIE, &cookie_kv)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // 2) Session mode: raw unsigned cookie MUST fail; signed v1.<exp>.<mac> succeeds; expired/forged rejected
+        db.set_config("gateway.auth_mode", "session").unwrap();
+        assert_eq!(
+            client
+                .get(format!("{lan_base}/api/status"))
+                .header(reqwest::header::COOKIE, "hermes_session=db-secret-tok")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let boot = client
+            .get(format!("{lan_base}/api/auth/bootstrap?token=db-secret-tok"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(boot.status(), reqwest::StatusCode::FOUND);
+        let signed_cookie = boot
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(signed_cookie.starts_with("hermes_session=v1."));
+        assert_eq!(
+            client
+                .get(format!("{lan_base}/api/status"))
+                .header(reqwest::header::COOKIE, &signed_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert!(!state.verify_session_token("v1.1.bad_sig"));
+        assert!(!state.verify_session_token(&format!("{}x", signed_cookie.trim_start_matches("hermes_session="))));
+
+        // 3) Self-hosted mode: LAN spoofed X-Forwarded-User MUST be ignored (401), loopback trusted proxy passes (200)
+        db.set_config("gateway.auth_mode", "self_hosted").unwrap();
+        assert_eq!(
+            client
+                .get(format!("{lan_base}/api/status"))
+                .header("X-Forwarded-User", "spoofed-admin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        h_lan.abort();
+
+        let (lo_base, h_lo) = spawn_peer_router(state.clone(), [127, 0, 0, 1]).await;
+        assert_eq!(
+            client.get(format!("{lo_base}/api/status")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{lo_base}/api/status"))
+                .header("X-Forwarded-User", "alice")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // 4) Basic mode: enforces even on loopback with WWW-Authenticate, accepts valid Basic + login
+        db.set_config("gateway.auth_mode", "basic").unwrap();
+        let unauth_basic = client.get(format!("{lo_base}/api/status")).send().await.unwrap();
+        assert_eq!(unauth_basic.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(unauth_basic.headers().contains_key("www-authenticate"));
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode("admin:hunter2");
+        assert_eq!(
+            client
+                .get(format!("{lo_base}/api/status"))
+                .header(reqwest::header::AUTHORIZATION, format!("Basic {b64}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let bad_login = client
+            .post(format!("{lo_base}/api/auth/login"))
+            .json(&json!({ "username": "admin", "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let good_login = client
+            .post(format!("{lo_base}/api/auth/login"))
+            .json(&json!({ "username": "admin", "password": "hunter2" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good_login.status(), reqwest::StatusCode::OK);
+        h_lo.abort();
     }
 }
 

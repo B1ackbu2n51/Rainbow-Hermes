@@ -277,24 +277,70 @@ impl SkillsStore {
     /// Install a skill bundle from a resolved adapter result.
     pub fn install_bundle(&self, meta: &SkillMeta, bundle: &SkillBundle) -> Result<PathBuf> {
         let sanitized = sanitize_name(&meta.name);
+        if sanitized.is_empty() {
+            anyhow::bail!("Skill-Name darf nicht leer sein");
+        }
         let skill_path = self.base_path.join(&sanitized);
 
         std::fs::create_dir_all(&skill_path)
             .with_context(|| format!("create skill dir '{}'", sanitized))?;
+        let canon_root = std::fs::canonicalize(&skill_path)
+            .unwrap_or_else(|_| skill_path.clone());
 
-        // Write all files from the bundle.
+        // Write all files from the bundle (strict path-traversal guard).
         for (rel_path, content) in &bundle.files {
-            let file_path = skill_path.join(rel_path);
+            if !crate::guard::is_safe_bundle_rel_path(rel_path) {
+                anyhow::bail!(
+                    "Unsicherer relativer Dateipfad im Skill-Bundle abgelehnt: '{}'",
+                    rel_path
+                );
+            }
+            let norm = rel_path.replace('\\', "/");
+            let file_path = skill_path.join(&norm);
             if let Some(parent) = file_path.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create parent dir for '{}'", rel_path))?;
+                if let Ok(canon_parent) = std::fs::canonicalize(parent)
+                    && !canon_parent.starts_with(&canon_root)
+                {
+                    anyhow::bail!(
+                        "Zielpfad liegt außerhalb des Skill-Verzeichnisses: '{}'",
+                        rel_path
+                    );
+                }
             }
             std::fs::write(&file_path, content)
                 .with_context(|| format!("write file '{}' in skill '{}'", rel_path, sanitized))?;
         }
 
+        // Persist lightweight origin metadata so `hub update` knows where to re-resolve from.
+        let origin_meta = serde_json::json!({
+            "name": sanitized,
+            "source": meta.source,
+            "identifier": meta.identifier,
+            "repo": meta.repo,
+            "installed_at": chrono::Utc::now().to_rfc3339(),
+        });
+        let _ = std::fs::write(
+            skill_path.join(".hub-origin.json"),
+            serde_json::to_string_pretty(&origin_meta).unwrap_or_default(),
+        );
+
         info!(skill = %sanitized, source = %meta.source, "installed skill from hub");
         Ok(skill_path)
+    }
+
+    /// Reads recorded `.hub-origin.json` metadata if a skill was installed from a hub source.
+    pub fn read_hub_origin_identifier(&self, name: &str) -> Option<String> {
+        let sanitized = sanitize_name(name);
+        let p = self.base_path.join(&sanitized).join(".hub-origin.json");
+        let raw = std::fs::read_to_string(p).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        val["identifier"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -465,6 +511,32 @@ mod store_tests {
 
         let skills = store.list_skills()?;
         assert!(skills.iter().any(|s| s.name == "bundle_skill"));
+        assert_eq!(
+            store.read_hub_origin_identifier("bundle_skill").as_deref(),
+            Some("mock/bundle-skill")
+        );
+
+        // Path-Traversal-Bundle muss hart abgelehnt werden.
+        let mut bad_files = std::collections::HashMap::new();
+        bad_files.insert("../escape.txt".to_string(), "pwned".to_string());
+        let bad_bundle = SkillBundle {
+            name: "bad".to_string(),
+            description: None,
+            source: Some("mock".to_string()),
+            identifier: Some("mock/bad".to_string()),
+            files: bad_files,
+        };
+        let bad_meta = SkillMeta {
+            name: "bad".to_string(),
+            description: "bad".to_string(),
+            source: "mock".to_string(),
+            identifier: Some("mock/bad".to_string()),
+            trust_level: None,
+            repo: None,
+            tags: vec![],
+        };
+        let err = store.install_bundle(&bad_meta, &bad_bundle).unwrap_err();
+        assert!(err.to_string().contains("Unsicherer relativer Dateipfad"), "{err}");
 
         Ok(())
     }

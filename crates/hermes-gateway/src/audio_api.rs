@@ -51,13 +51,26 @@ pub fn install_builtin_stt_provider() {
     set_stt_provider(Some(Arc::new(BuiltinSttProvider)));
 }
 
-/// Install both built-in TTS/STT backends and native desktop computer-use at binary startup.
+/// Install built-in TTS/STT, media-gen and native desktop computer-use backends at binary startup.
 pub fn install_builtin_audio_providers() {
     install_builtin_tts_provider();
     install_builtin_stt_provider();
+    hermes_tools::image_generation::set_image_gen_provider(Arc::new(
+        hermes_tools::image_generation::MultiProviderImageGen::from_env(),
+    ));
+    hermes_tools::video_generation::set_video_gen_provider(Arc::new(
+        hermes_tools::video_generation::MultiProviderVideoGen::from_env(),
+    ));
+    hermes_tools::video_generation::set_xai_video_backend(Arc::new(
+        hermes_tools::video_generation::HttpXaiVideoBackend::from_env(),
+    ));
     #[cfg(windows)]
     hermes_tools::computer_use::set_computer_use_backend(Arc::new(
         hermes_tools::computer_use::WindowsComputerUseBackend::new(),
+    ));
+    #[cfg(target_os = "linux")]
+    hermes_tools::computer_use::set_computer_use_backend(Arc::new(
+        hermes_tools::computer_use::LinuxComputerUseBackend::new(),
     ));
 }
 

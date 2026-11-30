@@ -204,14 +204,18 @@ pub(crate) struct TerminalBackendConfig {
     pub docker_workdir: Option<String>,
     pub docker_shell: Option<String>,
     pub ssh_host: Option<String>,
+    pub ssh_user: Option<String>,
     pub ssh_port: Option<u16>,
     pub ssh_identity_file: Option<String>,
+    pub ssh_cwd: Option<String>,
+    pub ssh_control_master: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IsolatedCommand {
     Local(String),
     Direct { program: String, argv: Vec<String> },
+    HttpRemote(String),
 }
 
 pub(crate) fn build_isolated_terminal_command(
@@ -297,12 +301,48 @@ pub(crate) fn build_isolated_terminal_command(
                     host
                 ));
             }
+            let target = if let Some(user) = cfg
+                .ssh_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if user.starts_with('-')
+                    || user.chars().any(char::is_whitespace)
+                    || user.contains(['@', ';', '&', '|', '`', '$', '(', ')', '\r', '\n', '\0'])
+                {
+                    return Err(format!(
+                        "Ungültiger SSH-User '{}' (kein stiller lokaler Fallback).",
+                        user
+                    ));
+                }
+                if host.contains('@') {
+                    host.to_string()
+                } else {
+                    format!("{user}@{host}")
+                }
+            } else {
+                host.to_string()
+            };
             let mut argv = vec![
                 "-o".to_string(),
                 "BatchMode=yes".to_string(),
                 "-o".to_string(),
                 "ConnectTimeout=10".to_string(),
             ];
+            #[cfg(unix)]
+            if cfg.ssh_control_master {
+                argv.extend([
+                    "-o".to_string(),
+                    "ControlMaster=auto".to_string(),
+                    "-o".to_string(),
+                    "ControlPersist=60".to_string(),
+                    "-o".to_string(),
+                    "ControlPath=~/.ssh/cm-%r@%h:%p".to_string(),
+                ]);
+            }
+            #[cfg(not(unix))]
+            let _ = cfg.ssh_control_master;
             if let Some(port) = cfg.ssh_port.filter(|p| *p > 0) {
                 argv.push("-p".to_string());
                 argv.push(port.to_string());
@@ -319,17 +359,124 @@ pub(crate) fn build_isolated_terminal_command(
                 argv.push("-i".to_string());
                 argv.push(ident.to_string());
             }
+            let remote_cmd = if let Some(cwd) = cfg
+                .ssh_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if cwd.contains(['\0', '\r', '\n']) {
+                    return Err(format!("Ungültiges SSH-Arbeitsverzeichnis '{}'.", cwd));
+                }
+                let quoted = format!("'{}'", cwd.replace('\'', "'\"'\"'"));
+                format!("cd {quoted} && {raw_cmd}")
+            } else {
+                raw_cmd.to_string()
+            };
             argv.push("--".to_string());
-            argv.push(host.to_string());
-            argv.push(raw_cmd.to_string());
+            argv.push(target);
+            argv.push(remote_cmd);
             Ok(IsolatedCommand::Direct {
                 program: "ssh".to_string(),
                 argv,
             })
         }
+        "modal" | "daytona" | "vercel" => Ok(IsolatedCommand::HttpRemote(backend_norm)),
         other => Err(format!(
-            "Unbekanntes terminal.backend '{}' (erlaubt: local, docker, ssh).",
+            "Unbekanntes terminal.backend '{}' (erlaubt: local, docker, ssh, modal, daytona, vercel).",
             other
         )),
     }
+}
+
+fn validate_scp_target_and_flags(
+    cfg: &TerminalBackendConfig,
+) -> std::result::Result<(Vec<String>, String), String> {
+    let host = cfg
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "terminal.ssh_host fehlt für SCP-Transfer".to_string())?;
+    if host.starts_with('-')
+        || host.chars().any(char::is_whitespace)
+        || host.contains([';', '&', '|', '`', '$', '(', ')', '\r', '\n', '\0'])
+    {
+        return Err(format!("Ungültiger SSH-Host '{host}'"));
+    }
+    let target = if let Some(user) = cfg
+        .ssh_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if user.starts_with('-')
+            || user.chars().any(char::is_whitespace)
+            || user.contains(['@', ';', '&', '|', '`', '$', '(', ')', '\r', '\n', '\0'])
+        {
+            return Err(format!("Ungültiger SSH-User '{user}'"));
+        }
+        if host.contains('@') {
+            host.to_string()
+        } else {
+            format!("{user}@{host}")
+        }
+    } else {
+        host.to_string()
+    };
+    let mut argv = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+    if let Some(port) = cfg.ssh_port.filter(|p| *p > 0) {
+        argv.push("-P".to_string());
+        argv.push(port.to_string());
+    }
+    if let Some(ident) = cfg
+        .ssh_identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if ident.starts_with('-') || ident.contains(['\0', '\r', '\n']) {
+            return Err(format!("Ungültiger SSH-Key-Pfad '{ident}'"));
+        }
+        argv.push("-i".to_string());
+        argv.push(ident.to_string());
+    }
+    argv.push("--".to_string());
+    Ok((argv, target))
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_scp_upload_args(
+    local_path: &str,
+    remote_path: &str,
+    cfg: &TerminalBackendConfig,
+) -> std::result::Result<Vec<String>, String> {
+    if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
+        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
+    }
+    if remote_path.contains(['\0', '\r', '\n']) {
+        return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
+    }
+    let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
+    argv.push(local_path.to_string());
+    argv.push(format!("{target}:{remote_path}"));
+    Ok(argv)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_scp_download_args(
+    remote_path: &str,
+    local_path: &str,
+    cfg: &TerminalBackendConfig,
+) -> std::result::Result<Vec<String>, String> {
+    if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
+        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
+    }
+    if remote_path.contains(['\0', '\r', '\n']) {
+        return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
+    }
+    let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
+    argv.push(format!("{target}:{remote_path}"));
+    argv.push(local_path.to_string());
+    Ok(argv)
 }

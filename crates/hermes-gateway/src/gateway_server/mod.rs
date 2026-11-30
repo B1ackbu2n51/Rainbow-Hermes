@@ -68,8 +68,18 @@ impl GatewayServer {
 
         Router::new()
             .route("/api/status", get(Self::status_handler))
+            .route(
+                "/api/runs",
+                get(crate::runs_api::list_runs_handler).post(crate::runs_api::create_run_handler),
+            )
+            .route("/api/runs/{id}", get(crate::runs_api::get_run_handler))
+            .route(
+                "/api/runs/{id}/cancel",
+                post(crate::runs_api::cancel_run_handler),
+            )
             // WP-4.4: Portal-Status (read-only) — Port von upstream `GET /api/portal`.
             .route("/api/auth/bootstrap", get(Self::auth_bootstrap_handler))
+            .route("/api/auth/login", post(Self::auth_login_handler))
             .route("/api/portal", get(Self::portal_status_handler))
             .route(
                 "/api/providers/local-inference/discover",
@@ -725,6 +735,11 @@ impl GatewayServer {
             // WP-4.4: Webhooks (Ingress + Outbound-Queue) und DM-Pairing.
             .merge(crate::webhooks::routes())
             .merge(crate::pairing::routes())
+            // Native MCP Server Mode (Streamable HTTP JSON-RPC 2.0)
+            .route(
+                "/api/mcp/serve",
+                post(crate::mcp_server::mcp_serve_http_handler),
+            )
             // WP-4.5: hermes update (GitHub Releases signiert/staged + Git-Kanal mit Pre-Update-Backup).
             .route("/api/update/run", post(crate::updater::update_run_handler))
             .route(

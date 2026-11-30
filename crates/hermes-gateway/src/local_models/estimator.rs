@@ -27,6 +27,29 @@ const RECURRENT_STATE_PER_LAYER: u64 = 4 << 20;
 
 /// q8_0 KV with flash attention vs f16: (34/32)/2.0 (upstream `kv_dtype_factor(True)`).
 const KV_Q8_FACTOR: f64 = 34.0 / 32.0 / 2.0;
+const KV_F16_FACTOR: f64 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvPrecision {
+    #[default]
+    Q8Flash,
+    F16Fallback,
+}
+
+impl KvPrecision {
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Q8Flash => KV_Q8_FACTOR,
+            Self::F16Fallback => KV_F16_FACTOR,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrowthPolicy {
+    pub requested_window: Option<usize>,
+    pub allow_cpu_spill: bool,
+}
 
 /// Layer kind for the per-layer KV table (upstream `LayerKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,17 +153,21 @@ impl HardwareBudget {
     }
 }
 
-/// Memory that grows with the window (upstream `ctx_bytes`, flash attention fixed on).
-pub fn ctx_bytes(profile: &ModelProfile, window: usize) -> u64 {
+/// Memory that grows with the window at the chosen KV precision.
+pub fn ctx_bytes_with_precision(
+    profile: &ModelProfile,
+    window: usize,
+    precision: KvPrecision,
+) -> u64 {
+    let factor = precision.factor();
     let mut total = 0.0f64;
     for (kind, per_token_f16) in &profile.layers {
         match kind {
             LayerKind::Recurrent => total += RECURRENT_STATE_PER_LAYER as f64,
             LayerKind::Swa => {
-                total +=
-                    *per_token_f16 as f64 * KV_Q8_FACTOR * window.min(profile.swa_window) as f64;
+                total += *per_token_f16 as f64 * factor * window.min(profile.swa_window) as f64;
             }
-            LayerKind::Full => total += *per_token_f16 as f64 * KV_Q8_FACTOR * window as f64,
+            LayerKind::Full => total += *per_token_f16 as f64 * factor * window as f64,
         }
     }
     (total * profile.kv_scale) as u64
@@ -149,12 +176,26 @@ pub fn ctx_bytes(profile: &ModelProfile, window: usize) -> u64 {
             .saturating_mul(window as u64)
 }
 
-/// Complete estimated footprint; the hardware budget already excludes its reserve.
-pub fn footprint_bytes(profile: &ModelProfile, window: usize, overhead_bytes: u64) -> u64 {
+/// Memory that grows with the window (upstream `ctx_bytes`, flash attention q8 default).
+pub fn ctx_bytes(profile: &ModelProfile, window: usize) -> u64 {
+    ctx_bytes_with_precision(profile, window, KvPrecision::Q8Flash)
+}
+
+pub fn footprint_bytes_with_precision(
+    profile: &ModelProfile,
+    window: usize,
+    overhead_bytes: u64,
+    precision: KvPrecision,
+) -> u64 {
     profile
         .weights_bytes
-        .saturating_add(ctx_bytes(profile, window))
+        .saturating_add(ctx_bytes_with_precision(profile, window, precision))
         .saturating_add(overhead_bytes)
+}
+
+/// Complete estimated footprint; the hardware budget already excludes its reserve.
+pub fn footprint_bytes(profile: &ModelProfile, window: usize, overhead_bytes: u64) -> u64 {
+    footprint_bytes_with_precision(profile, window, overhead_bytes, KvPrecision::Q8Flash)
 }
 
 /// The only true refusal: weights + floor-KV + state exceed VRAM + RAM (upstream `PhysicsRefusal`).
@@ -216,6 +257,57 @@ impl WindowDecision {
     pub fn spilled(&self) -> bool {
         self.spill_bytes > 0
     }
+}
+
+/// Launches with explicit [`KvPrecision`] and [`GrowthPolicy`] (`requested_window` restoration).
+pub fn initial_window_with_policy(
+    profile: &ModelProfile,
+    budget: &HardwareBudget,
+    overhead_bytes: u64,
+    precision: KvPrecision,
+    policy: GrowthPolicy,
+) -> Result<WindowDecision, PhysicsRefusal> {
+    if let Some(refusal) = physics_check(profile, budget) {
+        return Err(refusal);
+    }
+    let native = profile.n_ctx_train.max(FLOOR);
+    if let Some(req) = policy.requested_window {
+        let target = req.clamp(FLOOR.min(native), native);
+        let fp = footprint_bytes_with_precision(profile, target, overhead_bytes, precision);
+        let pool = if policy.allow_cpu_spill {
+            budget.usable_vram_bytes.saturating_add(budget.ram_available_bytes)
+        } else {
+            budget.usable_vram_bytes
+        };
+        if fp <= pool {
+            let kv_bytes = ctx_bytes_with_precision(profile, target, precision);
+            return Ok(WindowDecision {
+                window: target,
+                spill_bytes: fp.saturating_sub(budget.usable_vram_bytes),
+                kv_on_gpu: kv_bytes.saturating_add(overhead_bytes) <= budget.usable_vram_bytes,
+                reasons: vec![format!("restored requested window ({}K)", target / 1024)],
+            });
+        }
+    }
+    if precision == KvPrecision::Q8Flash {
+        return initial_window(profile, budget, overhead_bytes);
+    }
+    let rungs = ladder(native);
+    let mut best = FLOOR.min(native);
+    for &rung in &rungs {
+        if footprint_bytes_with_precision(profile, rung, overhead_bytes, precision) > budget.usable_vram_bytes {
+            break;
+        }
+        best = rung;
+    }
+    let kv_bytes = ctx_bytes_with_precision(profile, best, precision);
+    Ok(WindowDecision {
+        window: best,
+        spill_bytes: footprint_bytes_with_precision(profile, best, overhead_bytes, precision)
+            .saturating_sub(budget.usable_vram_bytes),
+        kv_on_gpu: kv_bytes.saturating_add(overhead_bytes) <= budget.usable_vram_bytes,
+        reasons: vec![format!("f16 KV ladder rung ({}K)", best / 1024)],
+    })
 }
 
 /// The launch decision for a profile at one posture (upstream `initial_window`).
@@ -474,5 +566,28 @@ mod tests {
         assert_eq!(p.as_loaded(true).weights_bytes, 10 << 30);
         assert_eq!(p.as_loaded(false).weights_bytes, (10 + 2) << 30);
         assert_eq!(p.as_loaded(false).lazy_bytes, 0);
+    }
+
+    #[test]
+    fn f16_precision_and_growth_policy_requested_window_work() {
+        let p = dense_profile(8 << 30, 131_072);
+        let q8 = ctx_bytes_with_precision(&p, 65_536, KvPrecision::Q8Flash);
+        let f16 = ctx_bytes_with_precision(&p, 65_536, KvPrecision::F16Fallback);
+        assert!(f16 > q8, "f16 KV must require more memory than q8 flash ({f16} vs {q8})");
+
+        let b = budget(48 << 30, 16 << 30);
+        let res = initial_window_with_policy(
+            &p,
+            &b,
+            RUNTIME_OVERHEAD_BYTES,
+            KvPrecision::F16Fallback,
+            GrowthPolicy {
+                requested_window: Some(98_304),
+                allow_cpu_spill: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.window, 98_304);
+        assert!(res.reasons[0].contains("restored requested window"));
     }
 }

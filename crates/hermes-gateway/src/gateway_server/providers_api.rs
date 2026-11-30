@@ -117,19 +117,21 @@ impl GatewayServer {
         }))
     }
 
-    pub(super) fn provider_catalog_specs() -> &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)] {
-        // (config_key, provider_id, label, default_base_url, kind)
-        &[
-            ("OPENAI_API_KEY", "openai", "OpenAI", "https://api.openai.com/v1", "openai"),
-            ("ANTHROPIC_API_KEY", "anthropic", "Anthropic", "https://api.anthropic.com/v1", "anthropic"),
-            ("DEEPSEEK_API_KEY", "deepseek", "DeepSeek", "https://api.deepseek.com/v1", "openai"),
-            ("OPENROUTER_API_KEY", "openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "openai"),
-            ("GEMINI_API_KEY", "gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "openai"),
-            ("GROQ_API_KEY", "groq", "Groq", "https://api.groq.com/openai/v1", "openai"),
-            ("MISTRAL_API_KEY", "mistral", "Mistral", "https://api.mistral.ai/v1", "openai"),
-            ("TOGETHER_API_KEY", "together", "Together AI", "https://api.together.xyz/v1", "openai"),
-            ("XAI_API_KEY", "xai", "xAI / Grok", "https://api.x.ai/v1", "openai"),
-        ]
+    pub(super) fn provider_catalog_specs() -> Vec<(&'static str, &'static str, &'static str, &'static str, &'static str)> {
+        // (config_key, provider_id, label, default_base_url, kind) aus hermes_providers::PROVIDER_CATALOG (40 Provider).
+        hermes_providers::PROVIDER_CATALOG
+            .iter()
+            .filter(|s| s.requires_api_key && !s.env_keys.is_empty() && !s.default_base_url.is_empty())
+            .map(|s| {
+                let kind = match s.protocol {
+                    hermes_providers::ProviderProtocol::AnthropicMessages => "anthropic",
+                    hermes_providers::ProviderProtocol::BedrockConverse => "bedrock",
+                    hermes_providers::ProviderProtocol::VertexAi => "vertex",
+                    _ => "openai",
+                };
+                (s.env_keys[0], s.id, s.display_name, s.default_base_url, kind)
+            })
+            .collect()
     }
 
     pub(super) fn extract_live_model_ids(body: &serde_json::Value) -> Vec<String> {
@@ -295,11 +297,11 @@ impl GatewayServer {
         let req_provider = body["provider"].as_str().unwrap_or("").trim().to_lowercase();
 
         let spec = Self::provider_catalog_specs()
-            .iter()
+            .into_iter()
             .find(|(k, pid, _, _, _)| (!key_name.is_empty() && *k == key_name) || (!req_provider.is_empty() && *pid == req_provider));
 
         let (provider_id, default_url, kind, key_required) = match spec {
-            Some((_, pid, _, url, kind)) => (pid.to_string(), url.to_string(), *kind, true),
+            Some((_, pid, _, url, kind)) => (pid.to_string(), url.to_string(), kind, true),
             None if key_name == "OLLAMA_BASE_URL" || req_provider == "ollama" => (
                 "ollama".to_string(),
                 configs
@@ -438,9 +440,9 @@ impl GatewayServer {
         for (cfg_key, pid, label, base_url, kind) in Self::provider_catalog_specs() {
             if let Some(api_key) = Self::resolve_config_secret(&configs, cfg_key) {
                 jobs.push(ProbeJob {
-                    id: (*pid).to_string(),
-                    label: (*label).to_string(),
-                    base_url: (*base_url).to_string(),
+                    id: pid.to_string(),
+                    label: label.to_string(),
+                    base_url: base_url.to_string(),
                     api_key: Some(api_key),
                     kind,
                 });

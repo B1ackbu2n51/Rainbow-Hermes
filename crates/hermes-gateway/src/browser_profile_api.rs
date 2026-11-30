@@ -298,6 +298,7 @@ mod tests {
 
     #[test]
     fn detect_real_profile_finds_fake_edge_and_chrome() {
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let local = tmp.path();
         std::fs::create_dir_all(local.join("Microsoft/Edge/User Data")).unwrap();
@@ -357,31 +358,39 @@ mod tests {
 
     #[test]
     fn activate_prefers_existing_snapshot_else_live_profile() {
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
-        let local = tmp.path();
+        let home_dir = tmp.path().join("hermes-home");
+        let local = tmp.path().join("local-app");
+        std::fs::create_dir_all(&home_dir).unwrap();
         std::fs::create_dir_all(local.join("Microsoft/Edge/User Data")).unwrap();
 
-        crate::test_env::with_var("LOCALAPPDATA", local, || {
-            // Kein Snapshot → ehrlich Live-Profil.
-            let (target, has_snap) = resolve_activate_target(None).expect("activate");
-            assert!(!has_snap);
-            assert_eq!(target, local.join("Microsoft/Edge/User Data"));
+        crate::test_env::with_var("RUSTY_HERMES_HOME", &home_dir, || {
+            crate::test_env::with_var("LOCALAPPDATA", &local, || {
+                // Kein Snapshot → ehrlich Live-Profil.
+                let (target, has_snap) = resolve_activate_target(None).expect("activate");
+                assert!(!has_snap);
+                assert_eq!(target, local.join("Microsoft/Edge/User Data"));
 
-            // Mit Snapshot → Snapshot gewinnt.
-            let snap = snapshot_path("edge");
-            std::fs::create_dir_all(&snap).unwrap();
-            let (target2, has_snap2) = resolve_activate_target(None).expect("activate");
-            assert!(has_snap2);
-            assert_eq!(target2, snap);
+                // Mit Snapshot → Snapshot gewinnt.
+                let snap = snapshot_path("edge");
+                std::fs::create_dir_all(&snap).unwrap();
+                let (target2, has_snap2) = resolve_activate_target(None).expect("activate");
+                assert!(has_snap2);
+                assert_eq!(target2, snap);
+            });
         });
     }
 
     #[test]
     fn activate_without_profile_is_honest_error() {
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let empty = tempfile::tempdir().unwrap();
-        crate::test_env::with_var("LOCALAPPDATA", empty.path(), || {
-            let err = resolve_activate_target(None).expect_err("muss fehlschlagen");
-            assert!(err.contains("Kein unterstütztes Browser-Profil"), "got: {err}");
+        crate::test_env::with_var("RUSTY_HERMES_HOME", empty.path(), || {
+            crate::test_env::with_var("LOCALAPPDATA", empty.path(), || {
+                let err = resolve_activate_target(None).expect_err("muss fehlschlagen");
+                assert!(err.contains("Kein unterstütztes Browser-Profil"), "got: {err}");
+            });
         });
     }
 }

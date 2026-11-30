@@ -22,6 +22,7 @@ use std::sync::{LazyLock, Mutex};
 
 pub const DEFAULT_GITHUB_REPO: &str = "B1ackbu2n51/Rainbow-Hermes";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+pub const DEFAULT_DOCKER_IMAGE: &str = "ghcr.io/b1ackbu2n51/rainbow-hermes:latest";
 /// Standard Ed25519 Release-Public-Key (32 Bytes, Base64, generiert via `hermes-dev-tools sign-keygen`).
 /// Kann in eigenen Builds über `HERMES_RELEASE_SIGNING_PUBKEY` / `HERMES_UPDATE_SIGNING_PUBKEY` überschrieben werden.
 pub const DEFAULT_RELEASE_SIGNING_PUBKEY_B64: &str =
@@ -385,11 +386,12 @@ pub fn run_update(db: &hermes_state::StateDb, dry_run: bool) -> Value {
             .join()
             .unwrap_or_else(|_| json!({ "ok": false, "channel": "github", "error": "Update-Thread fehlgeschlagen." }))
         }
-        "docker" | "nix" => json!({
+        "docker" => docker_channel(db, dry_run),
+        "nix" => json!({
             "ok": false,
             "channel": channel,
             "error": format!(
-                "Kanal '{}' wird in diesem Port nicht unterstützt (dokumentiertes Deferral — Upstream update_cmd.py).",
+                "Kanal '{}' wird für Runtime-Self-Update in diesem Port nicht unterstützt (dokumentiertes Deferral; flake.nix ist für Nix-Builds vorhanden).",
                 channel
             ),
         }),
@@ -1148,6 +1150,165 @@ fn git_channel(db: &hermes_state::StateDb, dry_run: bool) -> Value {
     })
 }
 
+/// Validiert eine OCI-/Docker-Image-Referenz (verhindert CLI-Flag-Injektion und Steuerzeichen).
+pub fn validate_docker_image(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Ungültige Docker-Image-Referenz (leer oder > 256 Zeichen).".to_string());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with(':')
+        || trimmed.contains("..")
+    {
+        return Err("Ungültiges Docker-Image-Format (unerlaubter Präfix oder Pfadsegment).".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '@' | '-'))
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("Docker-Image enthält unerlaubte Zeichen (nur [A-Za-z0-9._/:@-]).".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_docker_runtime(db: &hermes_state::StateDb) -> Result<String, String> {
+    if let Ok(env_bin) = std::env::var("HERMES_DOCKER_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+                return Err("Ungültiger HERMES_DOCKER_BIN-Pfad.".to_string());
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    let configured = db
+        .get_config("update.docker_runtime")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "docker".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    match configured.as_str() {
+        "" | "docker" => Ok("docker".to_string()),
+        "podman" => Ok("podman".to_string()),
+        other => Err(format!(
+            "Nicht unterstützte Container-Runtime '{other}' (erlaubt: docker, podman)."
+        )),
+    }
+}
+
+fn inspect_docker_image_id(runtime: &str, image: &str) -> Option<String> {
+    let out = Command::new(runtime)
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+fn docker_channel(db: &hermes_state::StateDb, dry_run: bool) -> Value {
+    let raw_image = db
+        .get_config("update.docker_image")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HERMES_DOCKER_IMAGE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_DOCKER_IMAGE.to_string());
+    let image = match validate_docker_image(&raw_image) {
+        Ok(img) => img,
+        Err(e) => return json!({ "ok": false, "channel": "docker", "error": e }),
+    };
+    let runtime = match resolve_docker_runtime(db) {
+        Ok(rt) => rt,
+        Err(e) => return json!({ "ok": false, "channel": "docker", "error": e }),
+    };
+
+    let docker_available = Command::new(&runtime)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let current_image_id = if docker_available {
+        inspect_docker_image_id(&runtime, &image)
+    } else {
+        None
+    };
+
+    if dry_run {
+        return json!({
+            "ok": true,
+            "channel": "docker",
+            "dry_run": true,
+            "image": image,
+            "runtime": runtime,
+            "docker_available": docker_available,
+            "current_image_id": current_image_id,
+            "command": format!("{runtime} pull {image}"),
+        });
+    }
+
+    let backup_dir = backup_db_snapshot();
+    let pull_out = match Command::new(&runtime).args(["pull", &image]).output() {
+        Ok(o) => o,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "channel": "docker",
+                "image": image,
+                "runtime": runtime,
+                "backup_dir": backup_dir,
+                "error": format!("Container-Runtime '{runtime}' konnte nicht gestartet werden: {e}"),
+            });
+        }
+    };
+    let stdout = String::from_utf8_lossy(&pull_out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&pull_out.stderr).trim().to_string();
+    if !pull_out.status.success() {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("Exit-Code {:?}", pull_out.status.code())
+        };
+        return json!({
+            "ok": false,
+            "channel": "docker",
+            "image": image,
+            "runtime": runtime,
+            "backup_dir": backup_dir,
+            "error": format!("{runtime} pull fehlgeschlagen: {detail}"),
+        });
+    }
+
+    let new_image_id = inspect_docker_image_id(&runtime, &image);
+    let updated = new_image_id.as_deref() != current_image_id.as_deref()
+        || current_image_id.is_none();
+    json!({
+        "ok": true,
+        "channel": "docker",
+        "updated": updated,
+        "image": image,
+        "runtime": runtime,
+        "from": current_image_id,
+        "to": new_image_id,
+        "backup_dir": backup_dir,
+        "stdout": stdout,
+    })
+}
+
 /// POST /api/update/run {dry_run?, channel?, github_repo?, repo_path?, save_config?}
 pub async fn update_run_handler(
     State(state): State<crate::gateway_server::AppState>,
@@ -1291,9 +1452,7 @@ mod tests {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         use std::sync::atomic::{AtomicU8, Ordering};
 
-        let _env_guard = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let payload = b"fake-installer-binary-v9.9.9".to_vec();
         let good_hex = sha256_hex_bytes(&payload);
@@ -1508,9 +1667,7 @@ mod tests {
 
     #[test]
     fn update_dry_run_and_apply() {
-        let _env_guard = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         crate::test_env::with_var("RUSTY_HERMES_HOME", tmp.path(), || {
             let (remote, work) = make_git_install(tmp.path());
@@ -1575,12 +1732,39 @@ mod tests {
     }
 
     #[test]
-    fn update_docker_channel_is_documented_deferral() {
+    fn update_docker_channel_dry_run_validates_and_nix_remains_deferral() {
         let db = StateDb::open_in_memory().unwrap();
         db.set_config("update.channel", "docker").ok();
+        db.set_config("update.docker_image", "ghcr.io/b1ackbu2n51/rainbow-hermes:v0.2.5")
+            .ok();
         let res = run_update(&db, true);
-        assert_eq!(res["ok"], false);
-        assert!(res["error"].as_str().unwrap().contains("nicht unterstützt"));
+        assert_eq!(res["ok"], true, "Docker dry_run sollte strukturiert gelingen: {res}");
+        assert_eq!(res["channel"], "docker");
+        assert_eq!(res["dry_run"], true);
+        assert_eq!(res["image"], "ghcr.io/b1ackbu2n51/rainbow-hermes:v0.2.5");
+        assert!(res["command"]
+            .as_str()
+            .unwrap()
+            .contains("pull ghcr.io/b1ackbu2n51/rainbow-hermes:v0.2.5"));
+
+        // Ungültige Images (Flag-Injektion / Shell-Zeichen) fail-closed ablehnen.
+        db.set_config("update.docker_image", "--privileged;rm").ok();
+        let bad = run_update(&db, true);
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["channel"], "docker");
+
+        // Ungültige Runtime in Config ablehnen.
+        db.set_config("update.docker_image", DEFAULT_DOCKER_IMAGE).ok();
+        db.set_config("update.docker_runtime", "sh").ok();
+        let bad_rt = run_update(&db, true);
+        assert_eq!(bad_rt["ok"], false);
+
+        // Nix bleibt dokumentiertes Runtime-Deferral (flake.nix nur für Build/DevShell).
+        db.set_config("update.channel", "nix").ok();
+        let nix_res = run_update(&db, true);
+        assert_eq!(nix_res["ok"], false);
+        assert_eq!(nix_res["channel"], "nix");
+        assert!(nix_res["error"].as_str().unwrap().contains("nicht unterstützt"));
     }
 
     #[test]

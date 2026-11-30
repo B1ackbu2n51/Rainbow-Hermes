@@ -24,6 +24,9 @@ This document summarizes the active security boundaries, cryptographic verificat
      - Release signing env var (maintainer CI/build): `HERMES_SIGNING_KEY` (generated via `hermes-dev-tools sign-keygen` / signed via `hermes-dev-tools sign-file`).
      - Custom build override (env-only, never configurable via HTTP/SQLite): `HERMES_RELEASE_SIGNING_PUBKEY`.
    - Verified installers are staged only in process memory (`STAGED_INSTALLER`) and **never auto-executed** — execution requires explicit user confirmation (`POST /api/update/launch`).
+   - Docker/Podman update channel validates image references (`validate_docker_image`) and restricts configured container runtimes strictly to `docker`/`podman` (with pre-pull DB snapshot backups).
+   - `hermes-skills::guard` statically scans skills and local/cloned plugin installs before activation and blocks `GuardVerdict::Dangerous` fail-closed.
+   - `hermes debug share` redacts API keys, `Bearer` tokens, `sk-`/`ghp_`/`xoxb-`/`AIza`/`AKIA` tokens, and validates paste endpoints (`https://` or loopback `http://`, blocking metadata IPs).
 
 4. **At-Rest Secret Encryption & OS Keyring (`crates/hermes-state/src/secrets.rs`, `env_api.rs`)**
    - Default and profile databases automatically enable at-rest encryption on open (`security.encrypt_secrets=true`):
@@ -32,8 +35,10 @@ This document summarizes the active security boundaries, cryptographic verificat
    - `.env` secrets are encrypted at rest and written with `0o600` permissions on Unix. `GET /api/config`, `GET /api/env`, and `GET /api/mcp/*` mask sensitive values on read and safely ignore redacted previews on write; `HERMES_GATEWAY_TOKEN`, `HERMES_MASTER_KEY`, and signing key overrides are blocked from HTTP/RPC modification.
 
 5. **Gateway Auth, CSRF, CSP & Prompt-Injection Hardening (`gateway_server/state.rs`, `web_ui.rs`, `turn_loop.rs`)**
-   - `AppState::token_gate` enforces `Host` (DNS-rebinding) and `Origin` / `Sec-Fetch-Site: cross-site` (CSRF) checks on loopback requests — including cookie-authenticated sessions (`/api/auth/bootstrap` sets `HttpOnly; SameSite=Strict`).
-   - Non-loopback requests are **fail-closed (`401`)** when `HERMES_GATEWAY_TOKEN` is unset (except cryptographically signed Slack/Webhook ingress). Set `HERMES_REQUIRE_TOKEN_ON_LOOPBACK=1` to require token auth on loopback as well.
+   - `AppState::token_gate` supports five configurable `gateway.auth_mode` modes (`token`, `cookie`, `basic`, HMAC-SHA256 `session` `v1.<exp>.<sig>`, and `self_hosted`) plus `POST /api/auth/login` and persistent `gateway.token` fallback.
+   - Trusted proxy headers (`gateway.trusted_proxy_header`, default `X-Forwarded-User`) in `self_hosted` mode are accepted **only** from loopback peers and strictly ignored on non-loopback sockets to prevent header spoofing.
+   - Loopback requests enforce `Host` (DNS-rebinding) and `Origin` / `Sec-Fetch-Site: cross-site` (CSRF) checks — including cookie-authenticated sessions (`/api/auth/bootstrap` & `/api/auth/login` set `HttpOnly; SameSite=Strict`).
+   - Non-loopback requests are **fail-closed (`401`)** when auth credentials are unset (except cryptographically signed Slack/Webhook ingress). Set `HERMES_REQUIRE_TOKEN_ON_LOOPBACK=1` (or enable `basic`/`self_hosted` mode) to require authentication on loopback as well.
    - Tauri and Web UI enforce strict CSP (`img-src` disallows remote `https:` origins) and `sanitizeHermesMarkdownHtml` strips external Markdown image/media URLs to prevent data exfiltration via model output.
    - OOB steering, inter-agent inbox messages, and platform DMs pass through `sanitize_oob_envelope_text`; `@file:`/`@git:` mentions respect configured toolsets (`hermes-webhook`, `safe`), `manual` approval mode, and guardrails.
    - Slack Events enforce `v0:{ts}:{body}` HMAC with a 300-second replay window; Discord allowlists reject spoofable display names (`global_name`); Telegram inline approval callbacks verify sender authorization and chat/session ownership (`answer_approval_for_session`).

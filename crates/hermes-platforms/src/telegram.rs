@@ -51,11 +51,12 @@ impl TelegramAdapter {
             .await
             .map_err(|e| {
                 let sanitized = e.without_url().to_string();
-                if !self.bot_token.is_empty() {
+                let clean = if !self.bot_token.is_empty() {
                     sanitized.replace(&self.bot_token, "<REDACTED_TOKEN>")
                 } else {
                     sanitized
-                }
+                };
+                format!("Telegram {method}: {clean}")
             })?;
         let status = resp.status();
         let body: Value = resp
@@ -294,16 +295,25 @@ impl PlatformAdapter for TelegramAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
-        self.send_with_markdown_fallback(chat_id, content).await
+        let mut last_id = String::new();
+        for chunk in crate::chunk_message(content, 4096) {
+            last_id = self.send_with_markdown_fallback(chat_id, &chunk).await?;
+        }
+        Ok(last_id)
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let mid_val = message_id
+            .trim()
+            .parse::<i64>()
+            .map(|n| json!(n))
+            .unwrap_or_else(|_| json!(message_id));
         self.call(
             "setMessageReaction",
             json!({
                 "chat_id": chat_id,
-                "message_id": message_id,
-                "reaction": [{ "emoji": emoji }]
+                "message_id": mid_val,
+                "reaction": [{ "type": "emoji", "emoji": emoji }]
             }),
         )
         .await
@@ -482,5 +492,50 @@ mod tests {
 
         let decision = waiter.await.unwrap();
         assert_eq!(decision, Some(hermes_agent::approval::ApprovalDecision::Approve));
+    }
+
+    #[tokio::test]
+    async fn test_telegram_react_and_chunking() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_srv = Arc::clone(&bodies);
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = Arc::clone(&bodies_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some((_, payload)) = req.split_once("\r\n\r\n") {
+                        b.lock().await.push(format!("{req}\n{payload}"));
+                    }
+                    let resp_body = r#"{"ok":true,"result":{"message_id":777}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let adapter = TelegramAdapter::new("tg-tok", Some(&format!("http://127.0.0.1:{port}")));
+        let long_text = "x".repeat(4500);
+        assert_eq!(adapter.send("123", &long_text).await.unwrap(), "777");
+        adapter.react("123", "55", "👍").await.unwrap();
+        srv.abort();
+
+        let captured = bodies.lock().await;
+        assert_eq!(captured.len(), 3, "expected 2 chunks + 1 reaction");
+        let react_req = captured.last().unwrap();
+        assert!(react_req.contains("setMessageReaction"));
+        assert!(react_req.contains(r#""message_id":55"#));
+        assert!(react_req.contains(r#""type":"emoji""#));
     }
 }

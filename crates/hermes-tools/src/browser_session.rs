@@ -305,8 +305,10 @@ impl Drop for Launched {
     fn drop(&mut self) {
         // Safety net: if the session is dropped without an explicit close(), still kill the
         // browser process tree so no orphaned chrome.exe survives.
-        Self::kill_tree(self.chrome_pid);
-        if !self.persistent_user_data_dir {
+        if self.chrome_pid > 0 {
+            Self::kill_tree(self.chrome_pid);
+        }
+        if !self.persistent_user_data_dir && !self.user_data_dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.user_data_dir);
         }
     }
@@ -585,6 +587,29 @@ impl BrowserSession {
         Ok(())
     }
 
+    /// Attaches an existing [`BrowserSession`] to a remote CDP WebSocket URL (Cloud Browser / remote Chromium).
+    pub async fn connect_remote_cdp(&mut self, ws_url: &str) -> Result<()> {
+        if self.state.is_some() {
+            return Ok(());
+        }
+        let mut client = tokio::time::timeout(CDP_CONNECT_TIMEOUT, CdpClient::connect(ws_url))
+            .await
+            .map_err(|_| anyhow!("Remote-CDP-Handshake Timeout für {ws_url}"))??;
+        let _ = client
+            .send_command("Page.enable", page_enable_params())
+            .await;
+        self.state = Some(Launched {
+            client,
+            tab_id: "remote".to_string(),
+            chrome_pid: 0,
+            child: None,
+            user_data_dir: PathBuf::new(),
+            persistent_user_data_dir: true,
+            debug_port: 0,
+        });
+        Ok(())
+    }
+
     /// Lazy launch on first use (default session lifecycle of the browser tools).
     pub async fn ensure_launched(&mut self) -> Result<()> {
         if !self.is_launched() {
@@ -784,20 +809,25 @@ impl BrowserSession {
                 e
             );
         }
-        Launched::kill_tree(launched.chrome_pid);
+        if launched.chrome_pid > 0 {
+            Launched::kill_tree(launched.chrome_pid);
+        }
         launched.reap();
         // Retry briefly: on Windows, Chrome's just-killed children may still hold file handles
         // for several seconds after the kill. Bounded so a wedged handle can't stall close().
         let dir = launched.user_data_dir.clone();
-        for attempt in 0..40 {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => break,
-                Err(_) if attempt < 39 => std::thread::sleep(Duration::from_millis(500)),
-                Err(e) => tracing::warn!(
-                    "browser_session[{}]: user-data-dir cleanup failed: {}",
-                    self.id,
-                    e
-                ),
+        let persistent = launched.persistent_user_data_dir;
+        if !persistent && !dir.as_os_str().is_empty() {
+            for attempt in 0..40 {
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => break,
+                    Err(_) if attempt < 39 => std::thread::sleep(Duration::from_millis(500)),
+                    Err(e) => tracing::warn!(
+                        "browser_session[{}]: user-data-dir cleanup failed: {}",
+                        self.id,
+                        e
+                    ),
+                }
             }
         }
         Ok(())
@@ -932,5 +962,47 @@ mod tests {
     #[test]
     fn http_get_rejects_non_http() {
         assert!(http_get("ftp://127.0.0.1:1/x").is_err());
+    }
+
+    #[tokio::test]
+    async fn close_preserves_persistent_dir_on_remote_cdp_session() {
+        let persistent_dir = std::env::temp_dir()
+            .join(format!("hermes_persist_browser_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&persistent_dir).unwrap();
+        let marker = persistent_dir.join("ProfileMarker.txt");
+        std::fs::write(&marker, "keep-me").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let (mut tx, mut rx) = ws.split();
+                while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = rx.next().await {
+                    if let Ok(req) = serde_json::from_str::<Value>(txt.as_ref()) {
+                        let id = req["id"].as_u64().unwrap_or(1);
+                        let reply = json!({ "id": id, "result": {} }).to_string();
+                        let _ = tx.send(tokio_tungstenite::tungstenite::Message::text(reply)).await;
+                    }
+                }
+            }
+        });
+
+        let mut sess = BrowserSession::new("remote-test");
+        sess.connect_remote_cdp(&format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        // Attach a persistent dir on the Launched state to verify close() never deletes it.
+        if let Some(ref mut l) = sess.state {
+            l.user_data_dir = persistent_dir.clone();
+            l.persistent_user_data_dir = true;
+        }
+        sess.close().unwrap();
+        srv.abort();
+        let exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&persistent_dir);
+        assert!(exists, "persistent user_data_dir must survive close()");
     }
 }

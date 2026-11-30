@@ -1661,7 +1661,7 @@ mod tests {
 
     #[test]
     fn keepalive_sweep_updates_state() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         // Use a temp config dir to avoid touching the real mcp.json.
         let old_profile = std::env::var_os("USERPROFILE");
         let tmp = tempfile::tempdir().unwrap();
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[test]
     fn security_blocks_malicious_entry_at_save() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         let old_profile = std::env::var_os("USERPROFILE");
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("USERPROFILE", tmp.path()) };
@@ -1726,7 +1726,7 @@ mod tests {
 
     #[test]
     fn security_blocks_ioc_entry_at_save() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         let old_profile = std::env::var_os("USERPROFILE");
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("USERPROFILE", tmp.path()) };
@@ -1757,7 +1757,7 @@ mod tests {
         assert!(McpManager::probe_url(&url, 500).is_ok());
         drop(listener);
 
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         let old_profile = std::env::var_os("USERPROFILE");
         let tmp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("USERPROFILE", tmp.path()) };
@@ -1848,7 +1848,7 @@ mod tests {
 
     #[test]
     fn bundled_mcp_scripts_resolve_and_override_npx_defaults() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         let old_home = std::env::var_os("RUSTY_HERMES_HOME");
         let tmp = tempfile::tempdir().unwrap();
         let bundled_dir = tmp.path().join("optional-mcps").join("bundled");
@@ -1929,7 +1929,7 @@ mod tests {
         if !McpManager::command_exists("node") {
             return;
         }
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.blocking_lock();
         let old_home = std::env::var_os("RUSTY_HERMES_HOME");
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("mock-mcp.cjs");

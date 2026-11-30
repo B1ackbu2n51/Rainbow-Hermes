@@ -453,6 +453,9 @@ fn configured_platforms(configs: &std::collections::HashMap<String, String>) -> 
         ("telegram", "telegram.bot_token"),
         ("discord", "discord.bot_token"),
         ("slack", "slack.bot_token"),
+        ("matrix", "matrix.access_token"),
+        ("signal", "signal.api_url"),
+        ("email", "email.username"),
     ] {
         let has = configs.get(key).map(|v| !v.trim().is_empty()).unwrap_or(false);
         if has {
@@ -621,6 +624,33 @@ async fn dispatch_send(
                 .ok_or_else(|| anyhow!("Slack nicht konfiguriert (slack.bot_token fehlt)"))?;
             let secret = get("slack.signing_secret").unwrap_or_default();
             let adapter = hermes_platforms::slack::SlackAdapter::new(&token, &secret, get("slack.api_base").as_deref());
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "matrix" => {
+            let hs = get("matrix.homeserver_url")
+                .ok_or_else(|| anyhow!("Matrix nicht konfiguriert (matrix.homeserver_url fehlt)"))?;
+            let token = get("matrix.access_token")
+                .ok_or_else(|| anyhow!("Matrix nicht konfiguriert (matrix.access_token fehlt)"))?;
+            let adapter = hermes_platforms::matrix::MatrixAdapter::new(
+                &hs,
+                &token,
+                get("matrix.user_id").as_deref(),
+                Vec::new(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "signal" => {
+            let api_url = get("signal.api_url")
+                .ok_or_else(|| anyhow!("Signal nicht konfiguriert (signal.api_url fehlt)"))?;
+            let phone = get("signal.phone_number")
+                .ok_or_else(|| anyhow!("Signal nicht konfiguriert (signal.phone_number fehlt)"))?;
+            let adapter = hermes_platforms::signal::SignalAdapter::new(&api_url, &phone);
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "email" => {
+            let cfg = hermes_platforms::email::EmailConfig::from_map(configs)
+                .ok_or_else(|| anyhow!("E-Mail nicht konfiguriert (email.smtp_host / email.username / email.password fehlt)"))?;
+            let adapter = hermes_platforms::email::EmailAdapter::new(cfg);
             adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
         }
         // Ehrliche Seam (G1): kein nativer Rust-Adapter → Bridge-Backend erforderlich.

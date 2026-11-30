@@ -50,9 +50,36 @@ pub struct SkillsHubState {
 
 impl SkillsHubState {
     pub fn new(skills_dir: std::path::PathBuf) -> Self {
+        Self::new_with_taps(skills_dir, Vec::new())
+    }
+
+    pub fn new_with_taps(skills_dir: std::path::PathBuf, extra_taps: Vec<String>) -> Self {
         let store = Arc::new(Mutex::new(SkillsStore::new(&skills_dir)));
-        // Seed with mock adapters for testing (pre-registered — no lock needed at construction,
-        // so this is safe to call from inside a tokio runtime).
+        let mut registry = SourceRegistry::new();
+        let mut repos: Vec<String> = hermes_skills::sources::DEFAULT_GITHUB_TAP_REPOS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for tap in extra_taps {
+            let trimmed = tap.trim();
+            if !trimmed.is_empty() && !repos.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+                repos.push(trimmed.to_string());
+            }
+        }
+        registry.register(Box::new(GitHubTapAdapter::new(repos)));
+        registry.register(Box::new(SkillsShAdapter::default()));
+        registry.register(Box::new(ClawHubAdapter::default()));
+        registry.register(Box::new(WellKnownSourceAdapter::default()));
+        registry.register(Box::new(UrlSkillAdapter));
+        let sources = Arc::new(tokio::sync::Mutex::new(registry));
+        let curator = Arc::new(Mutex::new(Curator::new(&skills_dir)));
+
+        Self { store, sources, curator }
+    }
+
+    /// Deterministic offline mock catalog for isolated integration test rigs.
+    pub fn new_with_mock(skills_dir: std::path::PathBuf) -> Self {
+        let store = Arc::new(Mutex::new(SkillsStore::new(&skills_dir)));
         let mut registry = SourceRegistry::new();
         registry.register(Box::new(MockSourceAdapter::new(
             "mock",
@@ -60,9 +87,21 @@ impl SkillsHubState {
         )));
         let sources = Arc::new(tokio::sync::Mutex::new(registry));
         let curator = Arc::new(Mutex::new(Curator::new(&skills_dir)));
-
         Self { store, sources, curator }
     }
+}
+
+fn scan_bundle_with_guard(meta: &SkillMeta, bundle: &types::SkillBundle) -> GuardScanResult {
+    let source = match meta.trust_level {
+        Some(TrustLevel::Builtin) => "builtin",
+        Some(TrustLevel::Trusted) => meta.repo.as_deref().unwrap_or("openai/skills"),
+        _ => meta.repo.as_deref().unwrap_or(meta.source.as_str()),
+    };
+    hermes_skills::guard::scan_skill_bundle(bundle, Some(source))
+}
+
+fn guard_findings_to_wire(findings: &[GuardFinding]) -> Vec<types::ScanFinding> {
+    findings.iter().map(GuardFinding::to_scan_finding).collect()
 }
 
 // ─────────────── Hub routes ───────────────
@@ -106,6 +145,25 @@ pub async fn hub_install(
         }))).into_response();
     };
 
+    // Security gate: skills-guard-v10 static scan + trust policy before writing to disk.
+    let guard_scan = scan_bundle_with_guard(&meta, &bundle);
+    let force = req.force.unwrap_or(false);
+    let (allowed, policy, reason) = hermes_skills::guard::should_allow_install(&guard_scan, force);
+    if !allowed {
+        return (StatusCode::FORBIDDEN, Json(json!({
+            "ok": false,
+            "blocked": true,
+            "name": meta.name,
+            "identifier": identifier,
+            "verdict": guard_scan.verdict.gateway_label(),
+            "policy": policy.as_str(),
+            "scanner_version": guard_scan.scanner_version,
+            "summary": guard_scan.summary,
+            "findings": guard_findings_to_wire(&guard_scan.findings),
+            "error": reason
+        }))).into_response();
+    }
+
     // Install the bundle into the local store.
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     match store.install_bundle(&meta, &bundle) {
@@ -116,6 +174,11 @@ pub async fn hub_install(
                 "name": meta.name,
                 "identifier": identifier,
                 "path": path.to_string_lossy().to_string(),
+                "verdict": guard_scan.verdict.gateway_label(),
+                "policy": policy.as_str(),
+                "scanner_version": guard_scan.scanner_version,
+                "content_hash": guard_scan.content_hash,
+                "findings": guard_findings_to_wire(&guard_scan.findings),
                 "message": format!("Skill '{}' installiert", meta.name)
             }))).into_response()
         }
@@ -159,7 +222,7 @@ pub async fn hub_uninstall(
 /// POST /api/skills/hub/update — update skill(s) to latest version.
 pub async fn hub_update(
     State(app_state): State<AppState>,
-    Json(_req): Json<types::SkillsUpdateRequest>,
+    Json(req): Json<types::SkillsUpdateRequest>,
 ) -> axum::response::Response {
     let state = app_state.skills_hub.lock().await;
     let sources = state.sources.clone();
@@ -173,28 +236,51 @@ pub async fn hub_update(
         }
     };
 
+    let force = req.force.unwrap_or(false);
     let mut updated = Vec::new();
+    let mut blocked = Vec::new();
     for skill in installed {
-        // For each installed skill, check if a newer version exists on any source.
-        // Simplified: just re-resolve and reinstall.
-        let identifier = format!("mock/{}", skill.name);
-        let resolved = {
-            let guard = sources.lock().await;
-            guard.resolve(&identifier).await
+        let origin_id = state
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_hub_origin_identifier(&skill.name);
+        let candidates: Vec<String> = if let Some(ref explicit) = req.identifier {
+            vec![explicit.clone()]
+        } else if let Some(origin) = origin_id {
+            vec![origin, format!("mock/{}", skill.name)]
+        } else {
+            vec![format!("mock/{}", skill.name), skill.name.clone()]
         };
-        if let Ok(Some((meta, bundle))) = resolved {
+
+        let mut resolved = None;
+        for ident in candidates {
+            let guard = sources.lock().await;
+            if let Ok(Some(found)) = guard.resolve(&ident).await {
+                resolved = Some(found);
+                break;
+            }
+        }
+        if let Some((meta, bundle)) = resolved {
+            let guard_scan = scan_bundle_with_guard(&meta, &bundle);
+            let (allowed, _, reason) = hermes_skills::guard::should_allow_install(&guard_scan, force);
+            if !allowed {
+                blocked.push(json!({ "name": meta.name, "reason": reason }));
+                continue;
+            }
             if let Err(e) = state.store.lock().unwrap_or_else(|e| e.into_inner()).install_bundle(&meta, &bundle) {
                 tracing::debug!("Failed to update '{}': {}", meta.name, e);
             } else {
                 updated.push(meta.name.clone());
             }
-        } // No update available otherwise.
+        }
     }
 
     (StatusCode::OK, Json(json!({
         "ok": true,
         "updated": updated.len(),
         "names": updated,
+        "blocked": blocked,
         "message": format!("{} Skill(s) aktualisiert", updated.len())
     }))).into_response()
 }
@@ -205,11 +291,23 @@ pub async fn hub_official(
 ) -> axum::response::Response {
     let state = app_state.skills_hub.lock().await;
     let sources = state.sources.clone();
+    let installed_names: std::collections::HashSet<String> = state
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
 
-    // List all skills from mock source as "official".
     let list_result = {
         let guard = sources.lock().await;
-        guard.list_from_source("mock").await
+        if guard.sources.iter().any(|s| s.source_id() == "mock") {
+            guard.list_from_source("mock").await
+        } else {
+            guard.list_from_source("github").await
+        }
     };
 
     let skills: Vec<SkillMeta> = match list_result {
@@ -230,10 +328,10 @@ pub async fn hub_official(
             source: "official".to_string(),
             identifier: s.identifier.clone(),
             trust_level: s.trust_level.clone(),
-            repo: None,
-            tags: vec![],
+            repo: s.repo.clone(),
+            tags: s.tags.clone(),
             category: Some("general".to_string()),
-            installed: false, // Would check against installed list.
+            installed: installed_names.contains(&s.name),
         })
         .collect();
 
@@ -248,15 +346,24 @@ pub async fn hub_sources(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
     let state = app_state.skills_hub.lock().await;
+    let installed: Vec<String> = state
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let sources = state.sources.lock().await;
     let entries = sources.list_sources();
 
     (StatusCode::OK, Json(json!({
         "ok": true,
         "sources": entries,
-        "index_available": true,
+        "index_available": !entries.is_empty(),
         "featured": Vec::<types::SkillMeta>::new(),
-        "installed": Vec::<String>::new()
+        "installed": installed
     }))).into_response()
 }
 
@@ -271,6 +378,15 @@ pub async fn hub_search(
         .get("limit")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
+    let installed: Vec<String> = state
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
 
     if query.is_empty() {
         return (StatusCode::OK, Json(json!({
@@ -278,7 +394,7 @@ pub async fn hub_search(
             "results": Vec::<types::SkillMeta>::new(),
             "source_counts": serde_json::Map::new(),
             "timed_out": Vec::<String>::new(),
-            "installed": Vec::<String>::new()
+            "installed": installed
         }))).into_response();
     }
 
@@ -293,7 +409,7 @@ pub async fn hub_search(
             "results": response.results,
             "source_counts": response.source_counts,
             "timed_out": response.timed_out,
-            "installed": Vec::<String>::new()
+            "installed": installed
         }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
             "ok": false,
@@ -368,40 +484,16 @@ pub async fn hub_scan(
     };
     match resolved {
         Ok(Some((meta, bundle))) => {
-            let findings = scan_skill_bundle(&bundle);
-            let has_high = findings
-                .iter()
-                .any(|f| matches!(f.severity.as_str(), "high" | "critical"));
-            let has_warn = !findings.is_empty();
-            let (verdict, policy, summary) = if has_high {
-                (
-                    "danger",
-                    "block",
-                    format!(
-                        "{} kritische Sicherheitsbefund(e) in '{}' gefunden",
-                        findings.len(),
-                        meta.name
-                    ),
-                )
-            } else if has_warn {
-                (
-                    "warn",
-                    "confirm",
-                    format!(
-                        "{} Sicherheits-Hinweis(e) in '{}' prüfen",
-                        findings.len(),
-                        meta.name
-                    ),
-                )
-            } else {
-                (
-                    "pass",
-                    "allow",
-                    format!(
-                        "Scan abgeschlossen für '{}' — keine Auffälligkeiten",
-                        meta.name
-                    ),
-                )
+            let guard_scan = scan_bundle_with_guard(&meta, &bundle);
+            let findings = guard_findings_to_wire(&guard_scan.findings);
+            let policy = hermes_skills::guard::install_policy_decision(
+                guard_scan.trust_level,
+                guard_scan.verdict,
+            );
+            let policy_label = match policy {
+                InstallPolicyDecision::Allow => "allow",
+                InstallPolicyDecision::Block => "block",
+                InstallPolicyDecision::Ask => "confirm",
             };
             (StatusCode::OK, Json(json!({
                 "ok": true,
@@ -409,9 +501,11 @@ pub async fn hub_scan(
                 "identifier": identifier,
                 "source": bundle.source.clone().unwrap_or_default(),
                 "trust_level": meta.trust_level,
-                "verdict": verdict,
-                "summary": summary,
-                "policy": policy,
+                "verdict": guard_scan.verdict.gateway_label(),
+                "summary": guard_scan.summary,
+                "policy": policy_label,
+                "scanner_version": guard_scan.scanner_version,
+                "content_hash": guard_scan.content_hash,
                 "findings": findings,
             }))).into_response()
         }
@@ -739,39 +833,11 @@ pub async fn curator_restore(
     }
 }
 
-/// Statischer Sicherheits-Scanner für Hub-Skill-Bundles (Shell-Pipes, Exfiltration, Secrets).
+/// Statischer Sicherheits-Scanner für Hub-Skill-Bundles (delegiert an `hermes_skills::guard::scan_skill_bundle` v10).
+#[cfg(test)]
 pub(crate) fn scan_skill_bundle(bundle: &types::SkillBundle) -> Vec<types::ScanFinding> {
-    let rules: &[(&str, &str, &str, &str)] = &[
-        ("high", "remote_shell_pipe", "| bash", "Führt heruntergeladenen Code direkt in bash aus (| bash)"),
-        ("high", "remote_shell_pipe", "| sh", "Führt heruntergeladenen Code direkt in sh aus (| sh)"),
-        ("high", "remote_shell_pipe", "invoke-expression", "Führt dynamischen PowerShell-Code aus (Invoke-Expression)"),
-        ("high", "credential_access", "~/.ssh/", "Greift auf privaten SSH-Schlüsselordner zu (~/.ssh/)"),
-        ("high", "credential_access", "/etc/shadow", "Liest System-Passwortdatei (/etc/shadow)"),
-        ("high", "reverse_shell", "nc -e", "Verdacht auf Reverse-Shell via netcat (nc -e)"),
-        ("medium", "eval_exec", "eval(atob(", "Verschleierte Payload-Ausführung (eval(atob(...))"),
-        ("medium", "base64_shell", "base64 -d |", "Dekodiert Base64 direkt in eine Shell-Pipe"),
-        ("high", "hardcoded_secret", "sk-proj-", "Möglicher hartcodierter API-Key (sk-proj-...)"),
-        ("high", "hardcoded_secret", "ghp_", "Möglicher hartcodierter GitHub-Token (ghp_...)"),
-    ];
-
-    let mut findings = Vec::new();
-    for (file_path, content) in &bundle.files {
-        for (idx, line) in content.lines().enumerate() {
-            let lower = line.to_ascii_lowercase();
-            for (severity, category, needle, desc) in rules {
-                if lower.contains(needle) {
-                    findings.push(types::ScanFinding {
-                        severity: (*severity).to_string(),
-                        category: (*category).to_string(),
-                        file: file_path.clone(),
-                        line: Some((idx + 1) as u32),
-                        description: (*desc).to_string(),
-                    });
-                }
-            }
-        }
-    }
-    findings
+    let guard_res = hermes_skills::guard::scan_skill_bundle(bundle, bundle.source.as_deref());
+    guard_findings_to_wire(&guard_res.findings)
 }
 
 #[cfg(test)]
@@ -807,9 +873,8 @@ mod tests {
             identifier: None,
         };
         let findings = scan_skill_bundle(&risky);
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].severity, "high");
-        assert_eq!(findings[0].line, Some(2));
-        assert_eq!(findings[1].category, "credential_access");
+        assert!(findings.len() >= 2, "expected multiple findings: {findings:?}");
+        assert!(findings.iter().any(|f| f.severity == "critical" && f.line == Some(2)));
+        assert!(findings.iter().any(|f| f.category == "supply_chain" || f.category == "exfiltration"));
     }
 }

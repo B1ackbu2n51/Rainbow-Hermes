@@ -210,6 +210,20 @@ impl GatewayServer {
             primary.join(&sanitized)
         };
 
+        let guard_findings = hermes_skills::guard::scan_text("SKILL.md", &req.content);
+        let guard_verdict = hermes_skills::guard::determine_verdict(&guard_findings);
+        if guard_verdict == hermes_skills::guard::GuardVerdict::Dangerous
+            && !req.force.unwrap_or(false)
+        {
+            return Json(json!({
+                "ok": false,
+                "blocked": true,
+                "verdict": guard_verdict.gateway_label(),
+                "findings": guard_findings.iter().map(|f| f.to_scan_finding()).collect::<Vec<_>>(),
+                "error": "SKILL.md durch skills_guard blockiert (kritische Befunde; force=true zum Überschreiben)"
+            }));
+        }
+
         if let Err(e) = std::fs::create_dir_all(&target_dir) {
             return Json(json!({ "ok": false, "error": e.to_string() }));
         }
@@ -296,7 +310,7 @@ impl GatewayServer {
             let Some(parent) = dir.parent() else {
                 return Json(json!({ "ok": false, "error": "Ungültiges Skill-Verzeichnis." }));
             };
-            let arch_dir = parent.join(".archived");
+            let arch_dir = parent.join(".archive");
             if let Err(e) = std::fs::create_dir_all(&arch_dir) {
                 return Json(json!({ "ok": false, "error": e.to_string() }));
             }
@@ -338,6 +352,7 @@ impl GatewayServer {
         }
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let force = req.force.unwrap_or(false);
         if let Some(ref source) = req.source_path {
             if guardrails.path_blocked(source) {
                 return Json(json!({
@@ -357,6 +372,33 @@ impl GatewayServer {
                         }));
                     }
                 }
+            }
+            let scan = hermes_skills::guard::scan_skill_dir(src_path, "community");
+            let (allowed, _, reason) = hermes_skills::guard::should_allow_install(&scan, force);
+            if !allowed {
+                return Json(json!({
+                    "ok": false,
+                    "blocked": true,
+                    "verdict": scan.verdict.gateway_label(),
+                    "findings": scan.findings.iter().map(|f| f.to_scan_finding()).collect::<Vec<_>>(),
+                    "error": reason
+                }));
+            }
+        }
+        if let Some(ref content) = req.content {
+            let mut bundle = hermes_skills::SkillBundle::default();
+            bundle.name = req.name.trim().to_string();
+            bundle.files.insert("SKILL.md".to_string(), content.clone());
+            let scan = hermes_skills::guard::scan_skill_bundle(&bundle, Some("community"));
+            let (allowed, _, reason) = hermes_skills::guard::should_allow_install(&scan, force);
+            if !allowed {
+                return Json(json!({
+                    "ok": false,
+                    "blocked": true,
+                    "verdict": scan.verdict.gateway_label(),
+                    "findings": scan.findings.iter().map(|f| f.to_scan_finding()).collect::<Vec<_>>(),
+                    "error": reason
+                }));
             }
         }
         let sanitized_name = req

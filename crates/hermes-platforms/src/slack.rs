@@ -77,9 +77,10 @@ impl SlackAdapter {
         constant_time_eq(expected.as_bytes(), signature.as_bytes())
     }
 
-    /// Wandelt ein event_callback-Message in ein normalisiertes Message um (None = nicht relevant).
+    /// Wandelt ein event_callback-Message oder `app_mention` in ein normalisiertes Message um (None = nicht relevant).
     pub fn normalize_event(event: &Value) -> Option<PlatformMessage> {
-        if event["type"].as_str()? != "message" {
+        let etype = event["type"].as_str()?;
+        if !matches!(etype, "message" | "app_mention") {
             return None;
         }
         // Subtypes (message_changed, message_deleted, …) und Bot-Messages ignorieren.
@@ -90,12 +91,21 @@ impl SlackAdapter {
         if text.trim().is_empty() {
             return None;
         }
+        let channel = event["channel"].as_str()?.to_string();
+        let thread_ts = event["thread_ts"].as_str().map(String::from);
+        let reply_or_thread = thread_ts.clone().or_else(|| {
+            if etype == "app_mention" {
+                event["ts"].as_str().map(String::from)
+            } else {
+                None
+            }
+        });
         Some(PlatformMessage {
             platform: "slack".into(),
-            chat_id: event["channel"].as_str()?.to_string(),
+            chat_id: channel,
             user_id: event["user"].as_str().unwrap_or_default().to_string(),
             username: None, // Slack-Events tragen keinen Display-Namen (würde users.lookup brauchen)
-            reply_to_message_id: event["thread_ts"].as_str().map(String::from),
+            reply_to_message_id: reply_or_thread,
             text,
             timestamp: event["ts"]
                 .as_str()
@@ -172,13 +182,20 @@ impl PlatformAdapter for SlackAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
-        let body = self
-            .call(
-                "chat.postMessage",
-                json!({ "channel": chat_id, "text": content }),
-            )
-            .await?;
-        Ok(body["ts"].as_str().unwrap_or_default().to_string())
+        let (channel, thread_ts) = match chat_id.split_once("::") {
+            Some((ch, ts)) if !ts.trim().is_empty() => (ch, Some(ts.trim())),
+            _ => (chat_id, None),
+        };
+        let mut last_ts = String::new();
+        for chunk in crate::chunk_message(content, 3900) {
+            let mut payload = json!({ "channel": channel, "text": chunk });
+            if let Some(ts) = thread_ts {
+                payload["thread_ts"] = json!(ts);
+            }
+            let body = self.call("chat.postMessage", payload).await?;
+            last_ts = body["ts"].as_str().unwrap_or_default().to_string();
+        }
+        Ok(last_ts)
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
@@ -270,5 +287,43 @@ mod tests {
         let body = br#"{"type":"event_callback"}"#;
         let ts = chrono::Utc::now().timestamp().to_string();
         assert!(adapter().process_event(&ts, "v0=deadbeef", body).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_app_mention_and_threaded_send() {
+        let body = br#"{"type":"event_callback","event":{"type":"app_mention","channel":"C999","user":"U111","text":"<@UBOT> status?","ts":"1700000000.000200"}}"#;
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let sig = SlackAdapter::compute_signature("test-signing-secret", &ts, body);
+        match adapter().process_event(&ts, &sig, body).unwrap() {
+            SlackIngress::Message(m) => {
+                assert_eq!(m.chat_id, "C999");
+                assert_eq!(m.reply_to_message_id.as_deref(), Some("1700000000.000200"));
+            }
+            _ => panic!("app_mention must normalize to Message"),
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let body = r#"{"ok":true,"ts":"1700000001.000300"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let a = SlackAdapter::new("xoxb-test", "test-signing-secret", Some(&format!("http://127.0.0.1:{port}")));
+        assert_eq!(a.send("C999::1700000000.000200", "Reply in thread").await.unwrap(), "1700000001.000300");
+        let req = rx.await.unwrap();
+        assert!(req.contains(r#""channel":"C999""#));
+        assert!(req.contains(r#""thread_ts":"1700000000.000200""#));
     }
 }

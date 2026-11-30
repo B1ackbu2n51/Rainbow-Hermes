@@ -1569,7 +1569,7 @@ mod tests {
     /// find_lms findet lms.exe im PATH (erster Treffer gewinnt).
     #[test]
     fn find_lms_prefers_path_entry() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let lms_name = if cfg!(windows) { "lms.exe" } else { "lms" };
         let lms = tmp.path().join(lms_name);
@@ -1587,7 +1587,7 @@ mod tests {
     /// find_lms: Home-Fallback (~/.lmstudio/bin/lms.exe) und Abwesenheit → None.
     #[test]
     fn find_lms_home_fallback_and_absent() {
-        let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
         let empty_path_dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
 

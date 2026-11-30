@@ -15,7 +15,14 @@
 use std::collections::HashMap;
 
 /// Platforms with a native Rust implementation in `hermes-platforms`.
-pub const NATIVE_PLATFORMS: &[&str] = &["telegram", "discord", "slack"];
+pub const NATIVE_PLATFORMS: &[&str] = &[
+    "telegram",
+    "discord",
+    "slack",
+    "matrix",
+    "signal",
+    "email",
+];
 
 /// The 28 upstream platform adapter directories (`plugins/platforms/*`). `homeassistant` is
 /// the documented exception: its directory is empty upstream (moved to the plugin catalog in
@@ -177,16 +184,16 @@ mod tests {
 
     #[test]
     fn explicit_native_wins_over_bridge_default() {
-        let cfg = configs(&[("matrix.backend", "native")]);
-        assert_eq!(select_backend(&cfg, "matrix"), PlatformBackend::Native);
+        let cfg = configs(&[("whatsapp.backend", "native")]);
+        assert_eq!(select_backend(&cfg, "whatsapp"), PlatformBackend::Native);
     }
 
     #[test]
     fn unknown_backend_value_falls_back_to_the_default_rule() {
         let cfg = configs(&[("telegram.backend", "wasm")]);
         assert_eq!(select_backend(&cfg, "telegram"), PlatformBackend::Native);
-        let cfg = configs(&[("matrix.backend", "")]);
-        assert_eq!(select_backend(&cfg, "matrix"), PlatformBackend::Bridge);
+        let cfg = configs(&[("whatsapp.backend", "")]);
+        assert_eq!(select_backend(&cfg, "whatsapp"), PlatformBackend::Bridge);
     }
 
     #[test]

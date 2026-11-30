@@ -115,9 +115,8 @@ async fn test_remote_session_token_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn capabilities_and_artifacts_new_routes_roundtrip() {
-    let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let home_skills = tmp.path().join("skills");
     let ws_dir = tmp.path().join("workspace");
@@ -287,9 +286,8 @@ async fn capabilities_and_artifacts_new_routes_roundtrip() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn provider_test_key_live_models_and_python_repl_plugin_status() {
-    let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_env::ENV_LOCK.lock().await;
     let mock_app = axum::Router::new()
         .route(
             "/v1/models",
@@ -454,9 +452,8 @@ async fn provider_test_key_live_models_and_python_repl_plugin_status() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn memory_api_supports_agents_and_user_docs_with_profile_scoping() {
-    let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_env::ENV_LOCK.lock().await;
     let old_home = std::env::var_os("RUSTY_HERMES_HOME");
     let temp_home = std::env::temp_dir().join(format!(
         "hermes_mem_api_{}_{}",
@@ -1004,9 +1001,8 @@ async fn sessions_pin_analytics_and_chat_control_routes() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn chat_stream_sse_forwards_deltas_skill_and_turn_complete_events() {
-    let _guard = crate::test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_env::ENV_LOCK.lock().await;
     let mock_app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(|| async move {

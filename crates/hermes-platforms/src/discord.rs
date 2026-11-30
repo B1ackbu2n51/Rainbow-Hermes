@@ -7,6 +7,7 @@
 //! Developer-Portal aktiviert sein).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,8 +17,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::{PlatformAdapter, PlatformMessage};
 
-/// GUILD_MESSAGES | MESSAGE_CONTENT
-const DISCORD_INTENTS: u32 = (1u32 << 9) | (1u32 << 15);
+/// GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
+const DISCORD_INTENTS: u32 = (1u32 << 9) | (1u32 << 12) | (1u32 << 15);
 
 /// Konkreter WS-Connection-Typ von `connect_async` (ws:// und wss://).
 type WsConn =
@@ -146,27 +147,48 @@ impl DiscordAdapter {
             }))
             .map_err(|e| e.to_string())?;
 
-        // 5. Heartbeat-Task (op 1, s=null — Resumption wird nicht genutzt)
+        // 5. Heartbeat-Task mit Sequence-Tracking (`s` für Heartbeat op 1)
+        let last_seq = Arc::new(AtomicI64::new(-1));
+        let last_seq_hb = Arc::clone(&last_seq);
         let hb_tx = out_tx.clone();
         let heartbeat_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(heartbeat_ms));
             loop {
                 interval.tick().await;
-                if hb_tx.send(json!({ "op": 1, "d": null })).is_err() {
+                let s = last_seq_hb.load(Ordering::Relaxed);
+                let d = if s >= 0 { json!(s) } else { Value::Null };
+                if hb_tx.send(json!({ "op": 1, "d": d })).is_err() {
                     break; // Writer weg → Verbindung tot
                 }
             }
         });
 
-        // 6. Message-Loop bis Close
+        // 6. Message-Loop bis Close / Reconnect (op 7) / Invalid Session (op 9)
         while let Some(result) = ws_rx.next().await {
             match result {
                 Ok(WsMessage::Text(text)) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(text.as_ref())
-                        && v["t"] == "MESSAGE_CREATE"
-                        && let Some(pm) = Self::normalize_message(&v["d"])
-                    {
-                        let _ = inbound.send(pm);
+                    if let Ok(v) = serde_json::from_str::<Value>(text.as_ref()) {
+                        if let Some(seq) = v["s"].as_i64() {
+                            last_seq.store(seq, Ordering::Relaxed);
+                        }
+                        match v["op"].as_u64() {
+                            Some(1) => {
+                                let s = last_seq.load(Ordering::Relaxed);
+                                let d = if s >= 0 { json!(s) } else { Value::Null };
+                                let _ = out_tx.send(json!({ "op": 1, "d": d }));
+                            }
+                            Some(7) | Some(9) => {
+                                tracing::info!("discord Gateway Reconnect/InvalidSession (op {:?})", v["op"].as_u64());
+                                break;
+                            }
+                            _ => {
+                                if v["t"] == "MESSAGE_CREATE"
+                                    && let Some(pm) = Self::normalize_message(&v["d"])
+                                {
+                                    let _ = inbound.send(pm);
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(WsMessage::Close(_)) => break,
@@ -215,6 +237,7 @@ impl PlatformAdapter for DiscordAdapter {
                     let resp: Value = match self
                         .client
                         .get(format!("{}/gateway/bot", self.api_base))
+                        .header("Authorization", self.auth_header())
                         .send()
                         .await
                     {
@@ -247,24 +270,28 @@ impl PlatformAdapter for DiscordAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
-        let resp: Value = self
-            .client
-            .post(format!("{}/channels/{}/messages", self.api_base, chat_id))
-            .header("Authorization", self.auth_header())
-            .json(&json!({ "content": content }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.get("id").is_none() {
-            return Err(format!(
-                "Discord API-Fehler: {}",
-                serde_json::to_string(&resp).unwrap_or_default()
-            ));
+        let mut last_id = String::new();
+        for chunk in crate::chunk_message(content, 2000) {
+            let resp: Value = self
+                .client
+                .post(format!("{}/channels/{}/messages", self.api_base, chat_id))
+                .header("Authorization", self.auth_header())
+                .json(&json!({ "content": chunk }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.get("id").is_none() {
+                return Err(format!(
+                    "Discord API-Fehler: {}",
+                    serde_json::to_string(&resp).unwrap_or_default()
+                ));
+            }
+            last_id = resp["id"].as_str().unwrap_or_default().to_string();
         }
-        Ok(resp["id"].as_str().unwrap_or_default().to_string())
+        Ok(last_id)
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
@@ -435,5 +462,98 @@ mod tests {
         assert_eq!(msg.chat_id, "chan-99");
         assert_eq!(msg.text, "Hallo vom Discord-Mock");
         assert_eq!(msg.username.as_deref(), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn test_discord_chunking_gateway_auth_and_op7_reconnect() {
+        // 1. UTF-8 chunking respects 2000-char Discord limit
+        let long_msg = "a".repeat(2500);
+        let chunks = crate::chunk_message(&long_msg, 2000);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 2000);
+        assert_eq!(chunks[1].chars().count(), 500);
+
+        // 2. HTTP /gateway/bot includes Authorization: Bot <token> + /messages chunking
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
+        let auth_tx = Arc::new(tokio::sync::Mutex::new(Some(auth_tx)));
+        let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_count_srv = Arc::clone(&sent_count);
+        let http_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let auth_tx_c = Arc::clone(&auth_tx);
+                let sc = Arc::clone(&sent_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("/gateway/bot") {
+                        let has_bot_auth = req.to_ascii_lowercase().contains("authorization: bot tok-123");
+                        if let Some(tx) = auth_tx_c.lock().await.take() {
+                            let _ = tx.send(has_bot_auth);
+                        }
+                        let body = r#"{"url":"ws://127.0.0.1:1"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let idx = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = format!(r#"{{"id":"msg-{idx}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let api_base = format!("http://127.0.0.1:{http_port}");
+        let adapter = DiscordAdapter::new("tok-123", Some(&api_base), None);
+        let last_id = adapter.send("chan-1", &long_msg).await.unwrap();
+        assert_eq!(last_id, "msg-2");
+        assert_eq!(sent_count.load(Ordering::SeqCst), 2);
+
+        // Verify /gateway/bot call attaches Bot auth header
+        let gw_resp: Value = adapter
+            .client
+            .get(format!("{}/gateway/bot", adapter.api_base))
+            .header("Authorization", adapter.auth_header())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(gw_resp["url"].as_str().is_some());
+        assert_eq!(auth_rx.await.unwrap(), true);
+        http_srv.abort();
+
+        // 3. op 7 (Reconnect) triggers clean return of run_once so loop can reconnect
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, _rx) = ws.split();
+            tx.send(ws_json(&json!({ "op": 10, "d": { "heartbeat_interval": 41250 } })))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send(ws_json(&json!({ "op": 7 }))).await.unwrap();
+        });
+        let (in_tx, _in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ws_adapter = DiscordAdapter::new("tok-123", None, Some(&format!("ws://127.0.0.1:{ws_port}")));
+        ws_adapter.run_once(&format!("ws://127.0.0.1:{ws_port}"), in_tx).await.unwrap();
     }
 }

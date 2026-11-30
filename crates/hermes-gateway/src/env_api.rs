@@ -515,6 +515,23 @@ mod tests {
 
     #[tokio::test]
     async fn set_env_var_rejects_crlf_protected_keys_and_encrypts_at_rest() {
+        let _guard = crate::test_env::ENV_LOCK.lock().await;
+        let tmp_home = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var_os("RUSTY_HERMES_HOME");
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                        None => std::env::remove_var("RUSTY_HERMES_HOME"),
+                    }
+                }
+            }
+        }
+        let _restore = HomeRestore(prev_home);
+        unsafe { std::env::set_var("RUSTY_HERMES_HOME", tmp_home.path()) };
+
         let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
         db.set_config("security.encrypt_secrets", "true").unwrap();
         let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));

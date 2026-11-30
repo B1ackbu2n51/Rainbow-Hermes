@@ -199,6 +199,8 @@ pub struct SkillImportRequest {
     pub name: String,
     pub source_path: Option<String>,
     pub content: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +220,8 @@ pub struct SkillSaveRequest {
     pub content: String,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize)]

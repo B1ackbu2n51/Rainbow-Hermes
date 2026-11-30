@@ -11,6 +11,11 @@ use std::collections::HashMap;
 use tracing::debug;
 
 const ENCODER: &percent_encoding::AsciiSet = percent_encoding::NON_ALPHANUMERIC;
+const PATH_SEG_ENCODER: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 // ─────────────── Source adapter trait ───────────────
 
@@ -356,6 +361,865 @@ impl SourceAdapter for HttpSourceAdapter {
     }
 }
 
+// ─────────────── Real Skills Hub Registry Adapters ───────────────
+
+pub const DEFAULT_GITHUB_TAP_REPOS: &[&str] = &[
+    "NousResearch/hermes-agent",
+    "openai/skills",
+    "anthropics/skills",
+    "huggingface/skills",
+];
+
+fn shared_hub_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("rainbow-hermes-skills-hub/0.2.5")
+        .build()
+        .context("build skills hub HTTP client")
+}
+
+/// Extracts `name`, `description`, and `tags` from `SKILL.md` YAML frontmatter or markdown heading.
+pub fn parse_skill_frontmatter(md: &str, fallback_name: &str) -> (String, String, Vec<String>) {
+    let mut name = fallback_name.to_string();
+    let mut desc = String::new();
+    let mut tags = Vec::new();
+    let trimmed = md.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---") {
+        let rest = after_open.trim_start_matches(['\r', '\n']);
+        if let Some(end) = rest.find("\n---") {
+            for line in rest[..end].lines() {
+                let l = line.trim();
+                if let Some((k, v)) = l.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    match key {
+                        "name" if !val.is_empty() => name = val.to_string(),
+                        "description" if !val.is_empty() => desc = val.to_string(),
+                        "tags" if val.starts_with('[') && val.ends_with(']') => {
+                            tags = val[1..val.len() - 1]
+                                .split(',')
+                                .map(|t| t.trim().trim_matches('"').trim_matches('\'').to_string())
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if desc.is_empty() {
+        for line in md.lines() {
+            let t = line.trim();
+            if t.is_empty() || t == "---" || t.starts_with('#') {
+                continue;
+            }
+            desc = t.chars().take(160).collect();
+            break;
+        }
+    }
+    (name, desc, tags)
+}
+
+fn trust_for_repo(repo: &str) -> TrustLevel {
+    if crate::guard::TRUSTED_REPOS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(repo))
+        || repo.eq_ignore_ascii_case("NousResearch/hermes-agent")
+    {
+        TrustLevel::Trusted
+    } else {
+        TrustLevel::Community
+    }
+}
+
+/// Official / configured GitHub tap adapter (`GitHub REST Git Trees API` + `raw.githubusercontent.com`).
+pub struct GitHubTapAdapter {
+    pub id: String,
+    pub label: String,
+    pub repos: Vec<String>,
+    pub api_base: String,
+    pub raw_base: String,
+    pub branch: String,
+    pub token: Option<String>,
+}
+
+impl GitHubTapAdapter {
+    pub fn new(repos: Vec<String>) -> Self {
+        Self {
+            id: "github".to_string(),
+            label: "GitHub Official & Taps".to_string(),
+            repos: if repos.is_empty() {
+                DEFAULT_GITHUB_TAP_REPOS.iter().map(|s| s.to_string()).collect()
+            } else {
+                repos
+            },
+            api_base: "https://api.github.com".to_string(),
+            raw_base: "https://raw.githubusercontent.com".to_string(),
+            branch: "main".to_string(),
+            token: std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn with_endpoints(
+        mut self,
+        api_base: impl Into<String>,
+        raw_base: impl Into<String>,
+    ) -> Self {
+        self.api_base = api_base.into().trim_end_matches('/').to_string();
+        self.raw_base = raw_base.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    async fn fetch_repo_tree(&self, repo: &str) -> Result<Vec<String>> {
+        let client = shared_hub_client()?;
+        let url = format!(
+            "{}/repos/{}/git/trees/{}?recursive=1",
+            self.api_base, repo, self.branch
+        );
+        let mut req = client.get(&url).header("Accept", "application/vnd.github+json");
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GitHub tree API returned {} for {}", resp.status(), repo);
+        }
+        let val: serde_json::Value = resp.json().await?;
+        let mut paths = Vec::new();
+        if let Some(arr) = val["tree"].as_array() {
+            for item in arr {
+                if item["type"].as_str() == Some("blob")
+                    && let Some(p) = item["path"].as_str()
+                {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn skill_entries_from_paths(repo: &str, paths: &[String]) -> Vec<SkillMeta> {
+        let trust = trust_for_repo(repo);
+        let mut out = Vec::new();
+        for p in paths {
+            let norm = p.replace('\\', "/");
+            if let Some(dir) = norm.strip_suffix("/SKILL.md") {
+                let name = dir.rsplit('/').next().unwrap_or(dir).to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                out.push(SkillMeta {
+                    name: name.clone(),
+                    description: format!("GitHub skill from {repo} ({dir})"),
+                    source: "github".to_string(),
+                    identifier: Some(format!("github:{repo}/{dir}")),
+                    trust_level: Some(trust.clone()),
+                    repo: Some(repo.to_string()),
+                    tags: vec![],
+                });
+            }
+        }
+        out
+    }
+
+    fn parse_identifier(identifier: &str) -> Option<(String, String)> {
+        let trimmed = identifier.trim();
+        let rest = trimmed
+            .strip_prefix("github:")
+            .or_else(|| trimmed.strip_prefix("github/"))
+            .unwrap_or(trimmed);
+        let mut parts = rest.splitn(3, '/');
+        let owner = parts.next()?.trim();
+        let repo = parts.next()?.trim();
+        let path = parts.next()?.trim().trim_end_matches("/SKILL.md").trim_matches('/');
+        if owner.is_empty() || repo.is_empty() || path.is_empty() {
+            return None;
+        }
+        if owner.contains("..") || repo.contains("..") || !crate::guard::is_safe_bundle_rel_path(path) {
+            return None;
+        }
+        Some((format!("{owner}/{repo}"), path.to_string()))
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for GitHubTapAdapter {
+    fn source_id(&self) -> &str {
+        &self.id
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SkillMeta>> {
+        let q = query.trim().to_ascii_lowercase();
+        let all = self.list_all().await?;
+        let filtered: Vec<SkillMeta> = all
+            .into_iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.name.to_ascii_lowercase().contains(&q)
+                    || s.description.to_ascii_lowercase().contains(&q)
+                    || s.repo
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&q)
+            })
+            .collect();
+        let capped = if limit == 0 { filtered.len() } else { limit };
+        Ok(filtered.into_iter().take(capped).collect())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        let mut out = Vec::new();
+        for repo in &self.repos {
+            if let Ok(paths) = self.fetch_repo_tree(repo).await {
+                out.extend(Self::skill_entries_from_paths(repo, &paths));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        if identifier.starts_with("http://")
+            || identifier.starts_with("https://")
+            || identifier.starts_with("skills-sh:")
+            || identifier.starts_with("clawhub:")
+            || identifier.starts_with("well-known:")
+        {
+            return Ok(None);
+        }
+        let Some((repo, skill_dir)) = Self::parse_identifier(identifier) else {
+            return Ok(None);
+        };
+        let client = shared_hub_client()?;
+        let tree_paths = self.fetch_repo_tree(&repo).await.unwrap_or_default();
+        let prefix = format!("{skill_dir}/");
+        let mut candidate_files: Vec<(String, String)> = tree_paths
+            .iter()
+            .filter_map(|p| {
+                let norm = p.replace('\\', "/");
+                let rel = norm.strip_prefix(&prefix)?;
+                if crate::guard::is_safe_bundle_rel_path(rel) {
+                    Some((rel.to_string(), norm))
+                } else {
+                    None
+                }
+            })
+            .take(32)
+            .collect();
+        if candidate_files.is_empty() {
+            candidate_files.push(("SKILL.md".to_string(), format!("{skill_dir}/SKILL.md")));
+        }
+
+        let mut files = HashMap::new();
+        for (rel, full_path) in candidate_files {
+            let raw_url = format!("{}/{}/{}/{}", self.raw_base, repo, self.branch, full_path);
+            let mut req = client.get(&raw_url);
+            if let Some(tok) = &self.token {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(text) = resp.text().await
+            {
+                files.insert(rel, text);
+            }
+        }
+
+        if !files.contains_key("SKILL.md") {
+            return Ok(None);
+        }
+        let fallback_name = skill_dir.rsplit('/').next().unwrap_or(&skill_dir);
+        let (parsed_name, desc, tags) =
+            parse_skill_frontmatter(files.get("SKILL.md").map(String::as_str).unwrap_or(""), fallback_name);
+        let canonical_id = format!("github:{repo}/{skill_dir}");
+        let meta = SkillMeta {
+            name: parsed_name.clone(),
+            description: desc.clone(),
+            source: repo.clone(),
+            identifier: Some(canonical_id.clone()),
+            trust_level: Some(trust_for_repo(&repo)),
+            repo: Some(repo.clone()),
+            tags,
+        };
+        let bundle = SkillBundle {
+            name: parsed_name,
+            description: Some(desc),
+            source: Some(repo),
+            identifier: Some(canonical_id),
+            files,
+        };
+        Ok(Some((meta, bundle)))
+    }
+}
+
+/// `skills.sh` directory registry adapter.
+pub struct SkillsShAdapter {
+    pub base_url: String,
+}
+
+impl Default for SkillsShAdapter {
+    fn default() -> Self {
+        Self::new("https://skills.sh")
+    }
+}
+
+impl SkillsShAdapter {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    fn parse_items(&self, val: &serde_json::Value) -> Vec<SkillMeta> {
+        let arr = val["skills"]
+            .as_array()
+            .or_else(|| val["results"].as_array())
+            .or_else(|| val.as_array());
+        let Some(items) = arr else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let name = item["name"]
+                    .as_str()
+                    .or_else(|| item["skillId"].as_str())?
+                    .trim()
+                    .to_string();
+                let source_repo = item["topSource"]
+                    .as_str()
+                    .or_else(|| item["source"].as_str())
+                    .or_else(|| item["repo"].as_str())
+                    .unwrap_or("skills-sh")
+                    .to_string();
+                let raw_id = item["id"]
+                    .as_str()
+                    .or_else(|| item["identifier"].as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("skills-sh:{source_repo}/{name}"));
+                let ident = if raw_id.starts_with("skills-sh:") {
+                    raw_id
+                } else {
+                    format!("skills-sh:{raw_id}")
+                };
+                let desc = item["description"]
+                    .as_str()
+                    .unwrap_or("Skill listed on skills.sh")
+                    .to_string();
+                Some(SkillMeta {
+                    name,
+                    description: desc,
+                    source: "skills-sh".to_string(),
+                    identifier: Some(ident),
+                    trust_level: Some(trust_for_repo(&source_repo)),
+                    repo: Some(source_repo),
+                    tags: vec![],
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for SkillsShAdapter {
+    fn source_id(&self) -> &str {
+        "skills-sh"
+    }
+
+    fn label(&self) -> &str {
+        "skills.sh Directory"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SkillMeta>> {
+        let client = shared_hub_client()?;
+        let capped = if limit == 0 { 25 } else { limit };
+        let url = format!(
+            "{}/api/search?q={}&limit={}",
+            self.base_url,
+            utf8_percent_encode(query, ENCODER),
+            capped
+        );
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("skills.sh search returned {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json().await?;
+        Ok(self.parse_items(&val).into_iter().take(capped).collect())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        let client = shared_hub_client()?;
+        let url = format!("{}/api/skills", self.base_url);
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            return self.search("", 25).await;
+        }
+        let val: serde_json::Value = resp.json().await?;
+        Ok(self.parse_items(&val))
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        let Some(slug) = identifier
+            .strip_prefix("skills-sh:")
+            .or_else(|| identifier.strip_prefix("skills-sh/"))
+        else {
+            return Ok(None);
+        };
+        let client = shared_hub_client()?;
+        let url = format!(
+            "{}/api/skills/{}",
+            self.base_url,
+            slug.trim_start_matches('/')
+        );
+        let resp = client.get(&url).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("skills.sh resolve returned {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json().await?;
+        let mut files = HashMap::new();
+        if let Some(obj) = val["files"].as_object() {
+            for (k, v) in obj {
+                if let Some(text) = v.as_str()
+                    && crate::guard::is_safe_bundle_rel_path(k)
+                {
+                    files.insert(k.clone(), text.to_string());
+                }
+            }
+        }
+        if !files.contains_key("SKILL.md")
+            && let Some(md) = val["skill_md"].as_str().or_else(|| val["content"].as_str())
+        {
+            files.insert("SKILL.md".to_string(), md.to_string());
+        }
+        if !files.contains_key("SKILL.md") {
+            return Ok(None);
+        }
+        let fallback = slug.rsplit('/').next().unwrap_or(slug);
+        let (name, desc, tags) = parse_skill_frontmatter(
+            files.get("SKILL.md").map(String::as_str).unwrap_or(""),
+            val["name"].as_str().unwrap_or(fallback),
+        );
+        let repo = val["repo"].as_str().or_else(|| val["source"].as_str()).map(str::to_string);
+        let meta = SkillMeta {
+            name: name.clone(),
+            description: desc.clone(),
+            source: "skills-sh".to_string(),
+            identifier: Some(format!("skills-sh:{slug}")),
+            trust_level: Some(repo.as_deref().map(trust_for_repo).unwrap_or(TrustLevel::Community)),
+            repo,
+            tags,
+        };
+        let bundle = SkillBundle {
+            name,
+            description: Some(desc),
+            source: Some("skills-sh".to_string()),
+            identifier: meta.identifier.clone(),
+            files,
+        };
+        Ok(Some((meta, bundle)))
+    }
+}
+
+/// ClawHub (`clawhub.ai`) registry adapter.
+pub struct ClawHubAdapter {
+    pub base_url: String,
+}
+
+impl Default for ClawHubAdapter {
+    fn default() -> Self {
+        Self::new("https://clawhub.ai")
+    }
+}
+
+impl ClawHubAdapter {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    fn parse_items(&self, val: &serde_json::Value) -> Vec<SkillMeta> {
+        let arr = val["results"]
+            .as_array()
+            .or_else(|| val["items"].as_array())
+            .or_else(|| val.as_array());
+        let Some(items) = arr else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let slug = item["slug"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())?
+                    .trim()
+                    .to_string();
+                let name = item["displayName"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .unwrap_or(&slug)
+                    .to_string();
+                let desc = item["summary"]
+                    .as_str()
+                    .or_else(|| item["description"].as_str())
+                    .unwrap_or("ClawHub community skill")
+                    .to_string();
+                Some(SkillMeta {
+                    name,
+                    description: desc,
+                    source: "clawhub".to_string(),
+                    identifier: Some(format!("clawhub:{slug}")),
+                    trust_level: Some(TrustLevel::Community),
+                    repo: None,
+                    tags: vec![],
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for ClawHubAdapter {
+    fn source_id(&self) -> &str {
+        "clawhub"
+    }
+
+    fn label(&self) -> &str {
+        "ClawHub"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SkillMeta>> {
+        let client = shared_hub_client()?;
+        let capped = if limit == 0 { 25 } else { limit };
+        let url = format!(
+            "{}/api/v1/search?q={}&limit={}",
+            self.base_url,
+            utf8_percent_encode(query, ENCODER),
+            capped
+        );
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("ClawHub search returned {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json().await?;
+        Ok(self.parse_items(&val).into_iter().take(capped).collect())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        let client = shared_hub_client()?;
+        let url = format!("{}/api/v1/skills", self.base_url);
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            return self.search("", 25).await;
+        }
+        let val: serde_json::Value = resp.json().await?;
+        Ok(self.parse_items(&val))
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        let Some(slug) = identifier
+            .strip_prefix("clawhub:")
+            .or_else(|| identifier.strip_prefix("clawhub/"))
+        else {
+            return Ok(None);
+        };
+        let slug = slug.trim().trim_matches('/');
+        if !crate::guard::is_safe_bundle_rel_path(slug) {
+            return Ok(None);
+        }
+        let client = shared_hub_client()?;
+        let bundle_url = format!(
+            "{}/api/v1/skills/{}/bundle",
+            self.base_url,
+            utf8_percent_encode(slug, PATH_SEG_ENCODER)
+        );
+        let resp = client.get(&bundle_url).send().await?;
+        let mut files = HashMap::new();
+        let mut fallback_name = slug.to_string();
+        if resp.status().is_success() {
+            let val: serde_json::Value = resp.json().await?;
+            if let Some(n) = val["name"].as_str() {
+                fallback_name = n.to_string();
+            }
+            if let Some(obj) = val["files"].as_object() {
+                for (k, v) in obj {
+                    if let Some(t) = v.as_str()
+                        && crate::guard::is_safe_bundle_rel_path(k)
+                    {
+                        files.insert(k.clone(), t.to_string());
+                    }
+                }
+            }
+            if !files.contains_key("SKILL.md")
+                && let Some(md) = val["skill_md"].as_str().or_else(|| val["content"].as_str())
+            {
+                files.insert("SKILL.md".to_string(), md.to_string());
+            }
+        } else if resp.status().as_u16() != 404 {
+            // Fallback raw file endpoint
+            let file_url = format!(
+                "{}/api/v1/skills/{}/file?path=SKILL.md",
+                self.base_url,
+                utf8_percent_encode(slug, PATH_SEG_ENCODER)
+            );
+            if let Ok(r2) = client.get(&file_url).send().await
+                && r2.status().is_success()
+                && let Ok(md) = r2.text().await
+            {
+                files.insert("SKILL.md".to_string(), md);
+            }
+        }
+        if !files.contains_key("SKILL.md") {
+            return Ok(None);
+        }
+        let (name, desc, tags) = parse_skill_frontmatter(
+            files.get("SKILL.md").map(String::as_str).unwrap_or(""),
+            &fallback_name,
+        );
+        let meta = SkillMeta {
+            name: name.clone(),
+            description: desc.clone(),
+            source: "clawhub".to_string(),
+            identifier: Some(format!("clawhub:{slug}")),
+            trust_level: Some(TrustLevel::Community),
+            repo: None,
+            tags,
+        };
+        let bundle = SkillBundle {
+            name,
+            description: Some(desc),
+            source: Some("clawhub".to_string()),
+            identifier: meta.identifier.clone(),
+            files,
+        };
+        Ok(Some((meta, bundle)))
+    }
+}
+
+/// `.well-known/skills/index.json` source adapter.
+pub struct WellKnownSourceAdapter {
+    pub origin_base: Option<String>,
+}
+
+impl Default for WellKnownSourceAdapter {
+    fn default() -> Self {
+        Self { origin_base: None }
+    }
+}
+
+impl WellKnownSourceAdapter {
+    pub fn new(origin_base: Option<String>) -> Self {
+        Self {
+            origin_base: origin_base.map(|s| s.trim_end_matches('/').to_string()),
+        }
+    }
+
+    async fn fetch_index(&self, base: &str) -> Result<Vec<(SkillMeta, Vec<String>)>> {
+        let client = shared_hub_client()?;
+        let url = format!("{}/.well-known/skills/index.json", base.trim_end_matches('/'));
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("well-known index returned {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json().await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val["skills"].as_array() {
+            for item in arr {
+                let Some(name) = item["name"].as_str() else {
+                    continue;
+                };
+                let desc = item["description"]
+                    .as_str()
+                    .unwrap_or("Well-known skill")
+                    .to_string();
+                let mut files: Vec<String> = item["files"]
+                    .as_array()
+                    .map(|farr| {
+                        farr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    files.push("SKILL.md".to_string());
+                }
+                let meta = SkillMeta {
+                    name: name.to_string(),
+                    description: desc,
+                    source: "well-known".to_string(),
+                    identifier: Some(format!("well-known:{}/{}", base.trim_end_matches('/'), name)),
+                    trust_level: Some(TrustLevel::Community),
+                    repo: None,
+                    tags: vec![],
+                };
+                out.push((meta, files));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for WellKnownSourceAdapter {
+    fn source_id(&self) -> &str {
+        "well-known"
+    }
+
+    fn label(&self) -> &str {
+        "Well-Known Skills (.well-known)"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SkillMeta>> {
+        let Some(base) = &self.origin_base else {
+            return Ok(Vec::new());
+        };
+        let q = query.trim().to_ascii_lowercase();
+        let all = self.fetch_index(base).await?;
+        let capped = if limit == 0 { all.len() } else { limit };
+        Ok(all
+            .into_iter()
+            .map(|(m, _)| m)
+            .filter(|m| {
+                q.is_empty()
+                    || m.name.to_ascii_lowercase().contains(&q)
+                    || m.description.to_ascii_lowercase().contains(&q)
+            })
+            .take(capped)
+            .collect())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        let Some(base) = &self.origin_base else {
+            return Ok(Vec::new());
+        };
+        Ok(self.fetch_index(base).await?.into_iter().map(|(m, _)| m).collect())
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        let Some(rest) = identifier.strip_prefix("well-known:") else {
+            return Ok(None);
+        };
+        let Some((base_raw, skill_name)) = rest.rsplit_once('/') else {
+            return Ok(None);
+        };
+        if !crate::guard::is_safe_bundle_rel_path(skill_name) {
+            return Ok(None);
+        }
+        let base = if base_raw.starts_with("http://") || base_raw.starts_with("https://") {
+            base_raw.trim_end_matches('/').to_string()
+        } else {
+            format!("https://{}", base_raw.trim_end_matches('/'))
+        };
+        let client = shared_hub_client()?;
+        let index = self.fetch_index(&base).await?;
+        let Some((meta, rel_files)) = index.into_iter().find(|(m, _)| m.name == skill_name) else {
+            return Ok(None);
+        };
+        let mut files = HashMap::new();
+        for rel in rel_files {
+            if !crate::guard::is_safe_bundle_rel_path(&rel) {
+                continue;
+            }
+            let file_url = format!("{}/.well-known/skills/{}/{}", base, skill_name, rel);
+            if let Ok(r) = client.get(&file_url).send().await
+                && r.status().is_success()
+                && let Ok(text) = r.text().await
+            {
+                files.insert(rel, text);
+            }
+        }
+        if !files.contains_key("SKILL.md") {
+            return Ok(None);
+        }
+        let bundle = SkillBundle {
+            name: meta.name.clone(),
+            description: Some(meta.description.clone()),
+            source: Some("well-known".to_string()),
+            identifier: meta.identifier.clone(),
+            files,
+        };
+        Ok(Some((meta, bundle)))
+    }
+}
+
+/// Direct `http://`/`https://` `SKILL.md` URL adapter.
+pub struct UrlSkillAdapter;
+
+#[async_trait::async_trait]
+impl SourceAdapter for UrlSkillAdapter {
+    fn source_id(&self) -> &str {
+        "url"
+    }
+
+    fn label(&self) -> &str {
+        "Direct Skill URL"
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SkillMeta>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        Ok(Vec::new())
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        let raw_url = identifier
+            .strip_prefix("url:")
+            .unwrap_or(identifier)
+            .trim();
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+            return Ok(None);
+        }
+        let parsed = reqwest::Url::parse(raw_url).context("invalid skill URL")?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            anyhow::bail!("URL with embedded credentials rejected");
+        }
+        let client = shared_hub_client()?;
+        let resp = client.get(parsed.clone()).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("skill URL returned {}", resp.status());
+        }
+        let md = resp.text().await?;
+        let fallback_name = parsed
+            .path_segments()
+            .and_then(|mut s| s.rfind(|seg| !seg.is_empty() && *seg != "SKILL.md"))
+            .unwrap_or("url-skill")
+            .to_string();
+        let (name, desc, tags) = parse_skill_frontmatter(&md, &fallback_name);
+        let mut files = HashMap::new();
+        files.insert("SKILL.md".to_string(), md);
+        let meta = SkillMeta {
+            name: name.clone(),
+            description: desc.clone(),
+            source: "url".to_string(),
+            identifier: Some(raw_url.to_string()),
+            trust_level: Some(TrustLevel::Community),
+            repo: None,
+            tags,
+        };
+        let bundle = SkillBundle {
+            name,
+            description: Some(desc),
+            source: Some("url".to_string()),
+            identifier: Some(raw_url.to_string()),
+            files,
+        };
+        Ok(Some((meta, bundle)))
+    }
+}
+
 // ── WP-7.1b: Source adapter / registry behavior tests ─────────────────────────────────────────
 
 #[cfg(test)]
@@ -511,6 +1375,137 @@ mod sources_tests {
 
         let err = reg.list_from_source("nope").await.unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
+
+        Ok(())
+    }
+
+    async fn spawn_mock_http_server() -> Result<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, content_type, body) = if path.starts_with("/repos/openai/skills/git/trees/") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"tree":[{"path":"skills/demo-skill/SKILL.md","type":"blob"}]}"#.to_string(),
+                        )
+                    } else if path == "/openai/skills/main/skills/demo-skill/SKILL.md" {
+                        (
+                            "200 OK",
+                            "text/markdown",
+                            "---\nname: demo-skill\ndescription: Real GitHub skill\ntags: [\"git\",\"demo\"]\n---\n# Demo\nClean.\n".to_string(),
+                        )
+                    } else if path.starts_with("/api/search") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"skills":[{"name":"sh-skill","id":"owner/repo/sh-skill","description":"From skills.sh","topSource":"owner/repo"}]}"#.to_string(),
+                        )
+                    } else if path.starts_with("/api/skills/owner/repo/sh-skill") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"name":"sh-skill","source":"owner/repo","files":{"SKILL.md":"---\nname: sh-skill\ndescription: SkillsSh desc\n---\n# SH\n"}}"#.to_string(),
+                        )
+                    } else if path.starts_with("/api/v1/search") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"results":[{"slug":"claw-one","displayName":"Claw One","summary":"ClawHub summary"}]}"#.to_string(),
+                        )
+                    } else if path == "/api/v1/skills/claw-one/bundle" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r##"{"name":"claw-one","files":{"SKILL.md":"# Claw One\nSafe.\n"}}"##.to_string(),
+                        )
+                    } else if path == "/.well-known/skills/index.json" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"skills":[{"name":"wk-skill","description":"WK desc","files":["SKILL.md"]}]}"#.to_string(),
+                        )
+                    } else if path == "/.well-known/skills/wk-skill/SKILL.md" || path == "/direct/my-url/SKILL.md" {
+                        (
+                            "200 OK",
+                            "text/markdown",
+                            "---\nname: wk-or-url\ndescription: Direct SKILL.md\n---\n# Body\n".to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "application/json", r#"{"error":"not found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok(format!("http://{addr}"))
+    }
+
+    #[tokio::test]
+    async fn real_hub_adapters_search_and_resolve_over_http() -> Result<()> {
+        let base = spawn_mock_http_server().await?;
+
+        let gh = GitHubTapAdapter::new(vec!["openai/skills".to_string()])
+            .with_endpoints(&base, &base);
+        let gh_hits = gh.search("demo", 10).await?;
+        assert_eq!(gh_hits.len(), 1);
+        assert_eq!(gh_hits[0].trust_level, Some(TrustLevel::Trusted));
+        let (gh_meta, gh_bundle) = gh
+            .resolve("github:openai/skills/skills/demo-skill")
+            .await?
+            .expect("github resolve");
+        assert_eq!(gh_meta.description, "Real GitHub skill");
+        assert!(gh_bundle.skill_md().contains("# Demo"));
+
+        let sh = SkillsShAdapter::new(&base);
+        let sh_hits = sh.search("sh", 5).await?;
+        assert_eq!(sh_hits.len(), 1);
+        let (sh_meta, _) = sh
+            .resolve("skills-sh:owner/repo/sh-skill")
+            .await?
+            .expect("skills-sh resolve");
+        assert_eq!(sh_meta.name, "sh-skill");
+
+        let ch = ClawHubAdapter::new(&base);
+        assert_eq!(ch.search("claw", 5).await?.len(), 1);
+        let (ch_meta, _) = ch
+            .resolve("clawhub:claw-one")
+            .await?
+            .expect("clawhub resolve");
+        assert_eq!(ch_meta.name, "claw-one");
+
+        let wk = WellKnownSourceAdapter::new(Some(base.clone()));
+        assert_eq!(wk.list_all().await?.len(), 1);
+        let (wk_meta, _) = wk
+            .resolve(&format!("well-known:{base}/wk-skill"))
+            .await?
+            .expect("well-known resolve");
+        assert_eq!(wk_meta.name, "wk-skill");
+
+        let url_ad = UrlSkillAdapter;
+        let (u_meta, _) = url_ad
+            .resolve(&format!("{base}/direct/my-url/SKILL.md"))
+            .await?
+            .expect("url resolve");
+        assert_eq!(u_meta.name, "wk-or-url");
 
         Ok(())
     }

@@ -68,10 +68,13 @@ async fn tools_list_shows_all_sets_section_and_legacy_toggles() -> Result<()> {
     // WP-1.3a: +30 Tools Batch B (vision/image/video/tts/x_search/computer_use/discord/feishu/yuanbao/desktop_ui) → 49.
     // WP-1.3b (run B): +browser tool suite (browser_exec/browser_cdp/browser_dialog/browser_vault) → 53.
     // WP-1.4: +kanban tool suite (15 tools, upstream plugins/kanban canonical names) → 68.
-    // +memory, +skills_list, +skill_view → 71; +send_session_message, +goal_manage → 73 registered fork tools.
-    output.assert_stdout_contains("Verfügbare Tools (73):");
+    // +memory, +skills_list, +skill_view → 71; +send_session_message, +goal_manage → 73; +skill_manage, +email_send, +email_read, +sms_send → 77 registered fork tools.
+    output.assert_stdout_contains("Verfügbare Tools (77):");
     output.assert_stdout_contains("send_session_message");
     output.assert_stdout_contains("goal_manage");
+    output.assert_stdout_contains("skill_manage");
+    output.assert_stdout_contains("email_send");
+    output.assert_stdout_contains("sms_send");
     Ok(())
 }
 

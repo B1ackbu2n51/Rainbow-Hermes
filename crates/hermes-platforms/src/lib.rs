@@ -9,6 +9,9 @@
 //! Platform-Sender-Registry in hermes-agent — kein Zirkel.
 
 pub mod discord;
+pub mod email;
+pub mod matrix;
+pub mod signal;
 pub mod slack;
 pub mod telegram;
 
@@ -451,6 +454,45 @@ pub fn config_bool(configs: &std::collections::HashMap<String, String>, key: &st
         configs.get(key).map(|v| v.trim().to_lowercase()).as_deref(),
         Some("true") | Some("1")
     )
+}
+
+/// Zerlegt lange Nachrichten sauber in Chunks bis maximal `max_chars` Zeichen
+/// (bevorzugt Trennung an Zeilenumbruch oder Leerzeichen).
+pub fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || text.is_empty() {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= max_chars {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let split_byte = rest
+            .char_indices()
+            .nth(max_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let candidate = &rest[..split_byte];
+        let cut = candidate
+            .rfind('\n')
+            .or_else(|| candidate.rfind(' '))
+            .filter(|&pos| pos >= split_byte / 2)
+            .map(|pos| pos + 1)
+            .unwrap_or(split_byte);
+        let chunk = rest[..cut].trim_end_matches('\n');
+        chunks.push(if chunk.is_empty() {
+            rest[..split_byte].to_string()
+        } else {
+            chunk.to_string()
+        });
+        rest = &rest[cut..];
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
 }
 
 #[cfg(test)]

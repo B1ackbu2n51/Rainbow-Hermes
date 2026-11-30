@@ -207,7 +207,7 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "web_search",
-                    "description": "Sucht im Web und liefert Titel, URLs und Kurzbeschreibungen der Treffer.",
+                    "description": "Sucht im Web (SearXNG, Tavily, Exa, Brave, Firecrawl, Perplexity, Parallel oder Keyless-Fallback) und liefert Titel, URLs und Snippets.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -218,6 +218,10 @@ impl AgentLoop {
                             "limit": {
                                 "type": "integer",
                                 "description": "Maximale Trefferzahl (Standard 5, max. 20)"
+                            },
+                            "backend": {
+                                "type": "string",
+                                "description": "Optionales Such-Backend (auto, searxng, tavily, exa, brave, firecrawl, perplexity, parallel, keyless)"
                             }
                         },
                         "required": ["query"]
@@ -228,20 +232,24 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "web_extract",
-                    "description": "Ruft eine Web-Seite ab und liefert den Inhalt als lesbaren Text (HTML wird konvertiert). Für PDF-Links ebenfalls nutzbar.",
+                    "description": "Ruft eine oder mehrere Web-Seiten ab und liefert den Inhalt als lesbaren Text (API-Extraktion oder HTML-zu-Text).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "url": {
                                 "type": "string",
-                                "description": "Die abzurufende URL"
+                                "description": "Einzelne abzurufende URL"
+                            },
+                            "urls": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Alternativ mehrere abzurufende URLs"
                             },
                             "char_limit": {
                                 "type": "integer",
                                 "description": "Maximale Zeichenanzahl (Standard 15000)"
                             }
-                        },
-                        "required": ["url"]
+                        }
                     }
                 }
             }),
@@ -307,6 +315,52 @@ impl AgentLoop {
                             }
                         },
                         "required": ["name"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "skill_manage",
+                    "description": "Erstellt, bearbeitet, patcht, prüft (skills_guard) oder löscht lokale Skills unter dem Skill-Stammverzeichnis.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", "edit", "patch", "write_file", "remove_file", "delete", "scan"],
+                                "description": "Auszuführende Skill-Aktion"
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Name des Skills (z. B. 'my-workflow')"
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Vollständiger Inhalt (für create / edit / write_file)"
+                            },
+                            "old_string": {
+                                "type": "string",
+                                "description": "Zu ersetzender Text (für patch)"
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "Neuer Text (für patch)"
+                            },
+                            "file_path": {
+                                "type": "string",
+                                "description": "Relativer Dateipfad innerhalb des Skill-Ordners (Default: SKILL.md)"
+                            },
+                            "category": {
+                                "type": "string",
+                                "description": "Optionale Kategorie (Unterordner)"
+                            },
+                            "force": {
+                                "type": "boolean",
+                                "description": "Optional: erzwingt Speicherung nach Review bei Agent-Created-Guard-Funden"
+                            }
+                        },
+                        "required": ["action", "name"]
                     }
                 }
             }),
@@ -598,6 +652,53 @@ impl AgentLoop {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "email_send",
+                    "description": "Sendet eine E-Mail per SMTP (Opt-in über Toolset `email`/`hermes-email`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string", "description": "Empfänger-E-Mail-Adresse"},
+                            "subject": {"type": "string", "description": "Betreffzeile"},
+                            "body": {"type": "string", "description": "Textinhalt der E-Mail"},
+                            "in_reply_to": {"type": "string", "description": "Optionale Message-ID für Antworten"}
+                        },
+                        "required": ["to", "subject", "body"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "email_read",
+                    "description": "Liest Nachrichten aus dem konfigurierten IMAP-Postfach (Opt-in über Toolset `email`/`hermes-email`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folder": {"type": "string", "description": "IMAP-Ordner (Standard: INBOX)"},
+                            "limit": {"type": "integer", "description": "Maximale Anzahl (1–20, Standard: 10)"},
+                            "unseen_only": {"type": "boolean", "description": "Nur ungelesene Nachrichten laden (Standard: true)"}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "sms_send",
+                    "description": "Sendet eine SMS über Twilio, Vonage oder konfigurierten Webhook (Opt-in über Toolset `sms`/`hermes-sms`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string", "description": "Ziel-Telefonnummer im E.164-Format (z. B. +49151...)"},
+                            "body": {"type": "string", "description": "Nachrichtentext"}
+                        },
+                        "required": ["to", "body"]
+                    }
+                }
+            }),
         ];
         // ── WP-1.4: Kanban tool suite — Upstream-format schemas (upstream canonical names) ──
         for s in hermes_tools::all_kanban_tool_schemas() {
@@ -640,7 +741,9 @@ impl AgentLoop {
                             .map(|v| v != "false" && v != "0")
                             .unwrap_or(true)
                 }
-                Some("skills_list") | Some("skill_view") => ts_enabled("toolset.skills"),
+                Some("skills_list") | Some("skill_view") | Some("skill_manage") => {
+                    ts_enabled("toolset.skills")
+                }
                 // WP-1.2: Desktop Projects + Connectors (config-gated, Default an)
                 Some("desktop_project") => ts_enabled("toolset.project"),
                 Some("manage_connections") => ts_enabled("toolset.connections"),
@@ -687,6 +790,9 @@ impl AgentLoop {
                 }
                 // Phase 3: Chat-Plattform-Tools (Default an; nur wirksam, wenn Plattformen aktiv sind)
                 Some("send_message") | Some("react_to_message") => ts_enabled("toolset.platform"),
+                // Phase 5: E-Mail- & SMS-Tools (Opt-in)
+                Some("email_send") | Some("email_read") => ts_enabled("toolset.email"),
+                Some("sms_send") => ts_enabled("toolset.sms"),
                 // WP-1.4: Kanban tool suite (config-gated, Default an)
                 Some("kanban_show")
                 | Some("kanban_list")

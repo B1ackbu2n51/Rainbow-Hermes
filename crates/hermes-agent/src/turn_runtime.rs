@@ -6,6 +6,7 @@ use hermes_types::{Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ── Phase 1: Clarify-Event-Bus (Tool `clarify`) ────────────────────────
 /// Wartezeit auf die Nutzerantwort in Sekunden.
@@ -78,17 +79,46 @@ pub fn cancel_clarify(id: &str) -> bool {
 type AgentEventHook = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) static AGENT_EVENT_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<AgentEventHook>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static AGENT_EVENT_LISTENERS: std::sync::LazyLock<std::sync::Mutex<Vec<(u64, AgentEventHook)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+static NEXT_EVENT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII-Guard für einen synchronen Multi-Consumer Agent-Event-Listener (ACP, CLI, parallele Tests).
+pub struct AgentEventListenerGuard {
+    id: u64,
+}
+
+impl Drop for AgentEventListenerGuard {
+    fn drop(&mut self) {
+        clarify_lock(&AGENT_EVENT_LISTENERS).retain(|(lid, _)| *lid != self.id);
+    }
+}
+
+/// Registriert einen zusätzlichen Event-Listener neben dem globalen Gateway-Hook (wird beim Drop entfernt).
+pub fn register_agent_event_listener(hook: Arc<dyn Fn(Value) + Send + Sync>) -> AgentEventListenerGuard {
+    let id = NEXT_EVENT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+    clarify_lock(&AGENT_EVENT_LISTENERS).push((id, hook));
+    AgentEventListenerGuard { id }
+}
 
 /// Setzt den Event-Hook für Gateway/UI-Benachrichtigungen (None entfernt ihn).
 pub fn set_agent_event_hook(hook: Option<Arc<dyn Fn(Value) + Send + Sync>>) {
     *clarify_lock(&AGENT_EVENT_HOOK) = hook;
 }
 
-/// Emittet ein Agent-Event an den registrierten Hook (Gateway → WS-Broadcast).
+/// Emittet ein Agent-Event an den registrierten Hook (Gateway → WS-Broadcast) und alle Listener.
 /// Phase 3: auch von hermes-platforms genutzt (platform_message/platform_delivered).
 pub fn emit_agent_event(payload: Value) {
-    if let Some(h) = clarify_lock(&AGENT_EVENT_HOOK).as_ref() {
-        h(payload);
+    let primary = clarify_lock(&AGENT_EVENT_HOOK).clone();
+    let listeners: Vec<AgentEventHook> = clarify_lock(&AGENT_EVENT_LISTENERS)
+        .iter()
+        .map(|(_, h)| Arc::clone(h))
+        .collect();
+    if let Some(h) = primary {
+        h(payload.clone());
+    }
+    for l in listeners {
+        l(payload.clone());
     }
 }
 

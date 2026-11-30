@@ -145,6 +145,220 @@ pub fn active_image_gen_provider() -> Arc<dyn ImageGenProvider> {
         .clone()
 }
 
+pub(crate) fn run_sync_http<F, T>(fut: F) -> Result<T, (String, String)>
+where
+    F: std::future::Future<Output = Result<T, (String, String)>> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| (format!("Async-Runtime-Fehler: {e}"), "runtime_error".to_string()))?;
+        rt.block_on(fut)
+    });
+    handle
+        .join()
+        .map_err(|_| ("HTTP-Worker-Thread abgestürzt".to_string(), "panic".to_string()))?
+}
+
+/// Echte Multi-Provider-Bildgenerierung (OpenAI, OpenRouter, xAI, DeepInfra, FAL, Krea, Meta-AI).
+#[derive(Debug, Clone, Default)]
+pub struct MultiProviderImageGen {
+    pub preferred_provider: Option<String>,
+    pub api_key_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub allow_private_endpoints: bool,
+}
+
+impl MultiProviderImageGen {
+    pub fn from_env() -> Self {
+        Self::default()
+    }
+
+    fn resolve_provider(&self) -> Option<(String, String, String)> {
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let order: Vec<&str> = match self.preferred_provider.as_deref() {
+            Some(p) if !p.trim().is_empty() => vec![p.trim()],
+            _ => vec!["fal", "openai", "xai", "openrouter", "deepinfra", "krea", "meta_ai"],
+        };
+        for pid in order {
+            let norm = pid.to_ascii_lowercase();
+            let (default_base, key) = match norm.as_str() {
+                "fal" => ("https://fal.run", self.api_key_override.clone().or_else(|| env("FAL_KEY"))),
+                "openai" => ("https://api.openai.com", self.api_key_override.clone().or_else(|| env("OPENAI_API_KEY"))),
+                "xai" => ("https://api.x.ai", self.api_key_override.clone().or_else(|| env("XAI_API_KEY"))),
+                "openrouter" => ("https://openrouter.ai/api", self.api_key_override.clone().or_else(|| env("OPENROUTER_API_KEY"))),
+                "deepinfra" => ("https://api.deepinfra.com", self.api_key_override.clone().or_else(|| env("DEEPINFRA_API_KEY"))),
+                "krea" => ("https://api.krea.ai", self.api_key_override.clone().or_else(|| env("KREA_API_KEY"))),
+                "meta_ai" | "meta" => (
+                    "https://api.meta.ai",
+                    self.api_key_override
+                        .clone()
+                        .or_else(|| env("META_AI_API_KEY"))
+                        .or_else(|| env("CUSTOM_API_KEY")),
+                ),
+                _ => continue,
+            };
+            if let Some(k) = key {
+                let base = self
+                    .base_url_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_base.to_string());
+                return Some((norm, base.trim_end_matches('/').to_string(), k));
+            }
+        }
+        None
+    }
+}
+
+impl ImageGenProvider for MultiProviderImageGen {
+    fn name(&self) -> &str {
+        "multi-provider-image"
+    }
+
+    fn is_available(&self) -> bool {
+        self.resolve_provider().is_some()
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "modalities": ["text", "image"],
+            "max_reference_images": 4,
+            "supports_upscale": true
+        })
+    }
+
+    fn generate(
+        &self,
+        prompt: &str,
+        aspect_ratio: &str,
+        image_url: Option<&str>,
+        reference_image_urls: Option<Vec<String>>,
+        upscale: Option<bool>,
+    ) -> Result<Value, (String, String)> {
+        let Some((pid, base, api_key)) = self.resolve_provider() else {
+            return Err((no_backend_message(), "no_backend".to_string()));
+        };
+        let prompt_s = prompt.to_string();
+        let ar = aspect_ratio.to_string();
+        let img_u = image_url.map(str::to_string);
+        let refs = reference_image_urls;
+        let allow_priv = self.allow_private_endpoints;
+        run_sync_http(async move {
+            let parsed = reqwest::Url::parse(&base)
+                .map_err(|e| (format!("Ungültige Image-API-URL: {e}"), "invalid_url".to_string()))?;
+            if let Some(h) = parsed.host_str()
+                && let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
+            {
+                if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
+                    return Err(("Cloud-Metadata-IP blockiert".to_string(), "ssrf_blocked".to_string()));
+                }
+                if !allow_priv && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
+                    return Err(("Private/Loopback-IP für Image-API blockiert".to_string(), "ssrf_blocked".to_string()));
+                }
+            }
+            let size = match ar.as_str() {
+                "square" => "1024x1024",
+                "portrait" => "1024x1536",
+                _ => "1536x1024",
+            };
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(90))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| (e.to_string(), "client_error".to_string()))?;
+
+            let (url, auth_header, payload) = match pid.as_str() {
+                "fal" => (
+                    format!("{base}/fal-ai/flux-pro/v1.1"),
+                    format!("Key {api_key}"),
+                    json!({
+                        "prompt": prompt_s,
+                        "aspect_ratio": match ar.as_str() { "square" => "1:1", "portrait" => "9:16", _ => "16:9" },
+                        "image_url": img_u,
+                        "image_urls": refs,
+                        "enable_upscale": upscale.unwrap_or(false),
+                    }),
+                ),
+                "openrouter" => (
+                    format!("{base}/v1/chat/completions"),
+                    format!("Bearer {api_key}"),
+                    json!({
+                        "model": "google/gemini-2.5-flash-image-preview",
+                        "modalities": ["image", "text"],
+                        "messages": [{ "role": "user", "content": prompt_s }],
+                    }),
+                ),
+                "deepinfra" => (
+                    format!("{base}/v1/openai/images/generations"),
+                    format!("Bearer {api_key}"),
+                    json!({
+                        "model": "black-forest-labs/FLUX-1-schnell",
+                        "prompt": prompt_s,
+                        "size": size,
+                    }),
+                ),
+                "krea" => (
+                    format!("{base}/v1/generate"),
+                    format!("Bearer {api_key}"),
+                    json!({ "prompt": prompt_s, "aspect_ratio": ar, "upscale": upscale.unwrap_or(false) }),
+                ),
+                "xai" => (
+                    format!("{base}/v1/images/generations"),
+                    format!("Bearer {api_key}"),
+                    json!({ "model": "grok-2-image", "prompt": prompt_s }),
+                ),
+                _ => (
+                    format!("{base}/v1/images/generations"),
+                    format!("Bearer {api_key}"),
+                    json!({ "model": "gpt-image-1", "prompt": prompt_s, "size": size }),
+                ),
+            };
+
+            let resp = client
+                .post(&url)
+                .header("Authorization", auth_header)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| (format!("Bildgenerierung fehlgeschlagen: {e}"), "network_error".to_string()))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| (format!("Ungültige Bild-Antwort ({status}): {e}"), "parse_error".to_string()))?;
+            if !status.is_success() {
+                return Err((format!("Bild-API HTTP {}: {v}", status.as_u16()), "api_error".to_string()));
+            }
+            let image_out = v["data"][0]["url"]
+                .as_str()
+                .or_else(|| v["images"][0]["url"].as_str())
+                .or_else(|| v["url"].as_str())
+                .or_else(|| v["choices"][0]["message"]["images"][0]["image_url"]["url"].as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    v["data"][0]["b64_json"]
+                        .as_str()
+                        .map(|b| format!("data:image/png;base64,{b}"))
+                })
+                .ok_or_else(|| (format!("Keine Bild-URL in API-Antwort ({v})"), "empty_result".to_string()))?;
+            Ok(json!({
+                "success": true,
+                "provider": pid,
+                "image": image_out,
+                "aspect_ratio": ar,
+            }))
+        })
+    }
+}
+
 // ── Schemas (upstream IMAGE_GENERATE_SCHEMA + dynamic builder) ────────────────────────────
 
 /// Upstream `IMAGE_GENERATE_SCHEMA` (static base; edit-only args are added dynamically).
@@ -482,5 +696,54 @@ mod tests {
         assert_eq!(v["success"], false);
         assert_eq!(v["error_type"], "timeout");
         assert_eq!(v["error"], "FAL request timed out");
+    }
+
+    #[test]
+    fn multi_provider_image_gen_mock_roundtrip() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.contains("fal-ai") {
+                        r#"{"images":[{"url":"https://cdn.fal.ai/out.png"}]}"#
+                    } else if req.contains("chat/completions") {
+                        r#"{"choices":[{"message":{"images":[{"image_url":{"url":"https://or.example/or.png"}}]}}]}"#
+                    } else {
+                        r#"{"data":[{"url":"https://cdn.openai.com/gen.png"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        for (pid, expected) in [
+            ("openai", "https://cdn.openai.com/gen.png"),
+            ("fal", "https://cdn.fal.ai/out.png"),
+            ("openrouter", "https://or.example/or.png"),
+            ("xai", "https://cdn.openai.com/gen.png"),
+        ] {
+            let p = MultiProviderImageGen {
+                preferred_provider: Some(pid.into()),
+                api_key_override: Some("key-test".into()),
+                base_url_override: Some(base.clone()),
+                allow_private_endpoints: true,
+            };
+            assert!(p.is_available());
+            let out = run_image_generate(&json!({"prompt": "mountain sunset"}), Some(&p));
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["success"], true, "{pid}: {out}");
+            assert_eq!(v["image"], expected, "{pid}");
+        }
     }
 }

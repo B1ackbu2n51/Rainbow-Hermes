@@ -142,6 +142,17 @@ pub fn classify_risk(
                 _ => RiskLevel::Mutating,
             }
         }
+        // Skill-Verwaltung: scan ist Safe, Erstellen/Ändern/Löschen sind Mutating
+        "skill_manage" => {
+            let action = args["action"].as_str().unwrap_or("scan").to_ascii_lowercase();
+            match action.as_str() {
+                "scan" | "list" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
+        // E-Mail / SMS: Lesen Safe, externes Senden Dangerous (irreversibler Außenkontakt)
+        "email_read" => RiskLevel::Safe,
+        "email_send" | "sms_send" => RiskLevel::Dangerous,
         // Externe MCP-Tools können beliebige Seiteneffekte haben
         name if name.starts_with("mcp__") => RiskLevel::Mutating,
         // Code-Ausführung kann das Dateisystem ändern

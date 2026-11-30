@@ -1168,10 +1168,13 @@ mod tests {
         assert!(build_discord_schema(DISCORD_ADMIN_TOOL_NAME, &[], None).is_none());
     }
 
+    static DISCORD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// No token → clear German not-configured error.
     #[tokio::test]
     async fn unconfigured_returns_german_error() {
-        // SAFETY: test-only env mutation; this is the only test touching DISCORD_BOT_TOKEN.
+        let _guard = DISCORD_ENV_LOCK.lock().await;
+        // SAFETY: test-only env mutation serialized via DISCORD_ENV_LOCK.
         unsafe { std::env::remove_var("DISCORD_BOT_TOKEN") };
         let out = run_discord_action(
             "discord",
@@ -1189,6 +1192,7 @@ mod tests {
     /// Unknown action → error with the available_actions list (upstream tool_error extra).
     #[tokio::test]
     async fn unknown_action_lists_available() {
+        let _guard = DISCORD_ENV_LOCK.lock().await;
         let out = run_discord_action_with_token(
             "discord_admin",
             &actions_for_tool(DISCORD_ADMIN_TOOL_NAME),
@@ -1208,6 +1212,7 @@ mod tests {
     /// Missing required parameters → upstream message listing them.
     #[tokio::test]
     async fn missing_required_params() {
+        let _guard = DISCORD_ENV_LOCK.lock().await;
         let out = run_discord_action_with_token(
             "discord_admin",
             &actions_for_tool(DISCORD_ADMIN_TOOL_NAME),
@@ -1225,7 +1230,20 @@ mod tests {
     /// Config allowlist gate: a denied action is refused before any HTTP call.
     #[tokio::test]
     async fn allowlist_gate() {
-        // SAFETY: test-only env mutation; this is the only test touching DISCORD_SERVER_ACTIONS.
+        let _guard = DISCORD_ENV_LOCK.lock().await;
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("DISCORD_SERVER_ACTIONS", v),
+                        None => std::env::remove_var("DISCORD_SERVER_ACTIONS"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("DISCORD_SERVER_ACTIONS"));
+        // SAFETY: test-only env mutation serialized via DISCORD_ENV_LOCK.
         unsafe {
             std::env::set_var(
                 "DISCORD_SERVER_ACTIONS",

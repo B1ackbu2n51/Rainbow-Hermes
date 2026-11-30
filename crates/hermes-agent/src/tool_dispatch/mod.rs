@@ -326,18 +326,26 @@ async fn execute_tool_guarded_inner(
             } else {
                 raw_cmd.to_string()
             };
+            let ssh_control_master = db
+                .get_config("terminal.ssh_control_master")
+                .ok()
+                .flatten()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
             let backend_cfg = TerminalBackendConfig {
                 backend: terminal_backend.clone(),
                 docker_container: db.get_config("terminal.docker_container").ok().flatten(),
                 docker_workdir: db.get_config("terminal.docker_workdir").ok().flatten(),
                 docker_shell: db.get_config("terminal.docker_shell").ok().flatten(),
                 ssh_host: db.get_config("terminal.ssh_host").ok().flatten(),
+                ssh_user: db.get_config("terminal.ssh_user").ok().flatten(),
                 ssh_port: db
                     .get_config("terminal.ssh_port")
                     .ok()
                     .flatten()
                     .and_then(|v| v.trim().parse::<u16>().ok()),
                 ssh_identity_file: db.get_config("terminal.ssh_identity_file").ok().flatten(),
+                ssh_cwd: db.get_config("terminal.ssh_cwd").ok().flatten(),
+                ssh_control_master,
             };
             match build_isolated_terminal_command(raw_cmd, &base_cmd, &backend_cfg) {
                 Err(err_msg) => {
@@ -472,6 +480,59 @@ async fn execute_tool_guarded_inner(
                             Err(_) => (
                                 format!("Befehl [{}]: {}", program, raw_cmd),
                                 format!("Fehler: Zeitüberschreitung nach 120s bei '{}' Backend.", program),
+                            ),
+                        }
+                    }
+                }
+                Ok(IsolatedCommand::HttpRemote(remote_backend)) => {
+                    if args["background"].as_bool() == Some(true) {
+                        (
+                            format!("Befehl blockiert ({}): {}", remote_backend, raw_cmd),
+                            "Fehler: Hintergrund-Jobs werden bei Remote-Sandbox-Backends nicht unterstützt.".to_string(),
+                        )
+                    } else {
+                        let audit_detail = format!("{} {}", remote_backend, raw_cmd);
+                        let _ = db.record_audit_event(
+                            Some(session_id),
+                            "terminal",
+                            "remote_exec",
+                            Some("terminal_exec"),
+                            Some("mutating"),
+                            &audit_detail,
+                        );
+                        hermes_state::runtime_log::append_log(
+                            "INFO",
+                            "terminal",
+                            &format!("Remote sandbox exec ({}): {}", remote_backend, raw_cmd),
+                        );
+                        let configs = db.get_all_configs().unwrap_or_default();
+                        let timeout_secs = args["timeout"].as_u64().unwrap_or(120).clamp(5, 600);
+                        let cwd_opt = dir.map(str::to_string);
+                        let remote_cfg = hermes_tools::remote_env::RemoteExecConfig::from_configs(
+                            &configs,
+                            cwd_opt,
+                            timeout_secs,
+                        );
+                        match hermes_tools::remote_env::exec_remote(raw_cmd, &remote_cfg).await {
+                            Ok(res) => {
+                                let combined = match (res.stdout.is_empty(), res.stderr.is_empty()) {
+                                    (false, false) => format!("{}\n{}", res.stdout, res.stderr),
+                                    (false, true) => res.stdout,
+                                    (true, false) => res.stderr,
+                                    (true, true) => String::new(),
+                                };
+                                let clipped = ToolExecutor::clip_tool_output(&combined, max_bytes);
+                                (
+                                    format!(
+                                        "Befehl [{}]: {} (Exit-Code: {})",
+                                        res.backend, raw_cmd, res.exit_code
+                                    ),
+                                    clipped,
+                                )
+                            }
+                            Err(err) => (
+                                format!("Befehl [{}]: {}", remote_backend, raw_cmd),
+                                format!("Fehler bei Remote-Ausführung ({}): {}", remote_backend, err),
                             ),
                         }
                     }
@@ -892,9 +953,14 @@ async fn execute_tool_guarded_inner(
                 .map(|n| n as usize)
                 .filter(|n| *n > 0 && *n <= 20)
                 .unwrap_or(5);
-            match hermes_tools::web_search(query, limit).await {
-                Ok(results) => {
-                    let mut out = String::new();
+            let configs = db.get_all_configs_arc().unwrap_or_default();
+            let mut web_cfg = hermes_tools::web::WebSearchConfig::from_configs(&configs);
+            if let Some(b) = args["backend"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                web_cfg.search_backend = b.to_ascii_lowercase();
+            }
+            match hermes_tools::web::web_search_with_config(query, limit, &web_cfg).await {
+                Ok((results, backend_used)) => {
+                    let mut out = format!("[backend: {backend_used}]\n");
                     for (i, r) in results.iter().enumerate() {
                         out.push_str(&format!(
                             "{}. {}\n   {}\n   {}\n",
@@ -914,28 +980,40 @@ async fn execute_tool_guarded_inner(
         }
 
         "web_extract" => {
-            let url = args["url"].as_str().unwrap_or("");
-            if !url.starts_with("http") {
+            let mut urls: Vec<String> = Vec::new();
+            if let Some(u) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                urls.push(u.to_string());
+            }
+            if let Some(arr) = args["urls"].as_array() {
+                for item in arr {
+                    if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && !urls.iter().any(|existing| existing == u)
+                    {
+                        urls.push(u.to_string());
+                    }
+                }
+            }
+            if urls.is_empty() || urls.iter().any(|u| !u.starts_with("http")) {
                 return (
                     "web_extract".to_string(),
-                    "Fehler: 'url' muss mit http(s):// beginnen".to_string(),
+                    "Fehler: 'url' oder 'urls' muss mit http(s):// beginnen".to_string(),
                 );
-            }
-            // WP-0.1: URL-Guard (private/LAN/Localhost + Domain-Whitelist)
-            if let Err(e) = guardrails.check_url(url) {
-                return ("web_extract".to_string(), e);
             }
             let char_limit = args["char_limit"]
                 .as_u64()
                 .map(|n| n as usize)
                 .filter(|n| *n > 0 && *n <= 100_000)
                 .unwrap_or(15_000);
-            match hermes_tools::web_extract(url, char_limit).await {
-                Ok(text) => (
-                    format!("web_extract: {}", url),
-                    ToolExecutor::clip_tool_output(&text, max_bytes),
-                ),
-                Err(e) => (format!("web_extract: {}", url), format!("Fehler: {}", e)),
+            let configs = db.get_all_configs_arc().unwrap_or_default();
+            let web_cfg = hermes_tools::web::WebSearchConfig::from_configs(&configs);
+            let label = if urls.len() == 1 {
+                format!("web_extract: {}", urls[0])
+            } else {
+                format!("web_extract ({} URLs)", urls.len())
+            };
+            match hermes_tools::web::web_extract_with_config(&urls, char_limit, &web_cfg, &guardrails).await {
+                Ok(text) => (label, ToolExecutor::clip_tool_output(&text, max_bytes)),
+                Err(e) => (label, format!("Fehler: {}", e)),
             }
         }
 
@@ -1036,6 +1114,20 @@ async fn execute_tool_guarded_inner(
                 },
                 char_limit,
             );
+            let mem_act = args["action"].as_str().unwrap_or("");
+            if matches!(mem_act, "add" | "replace")
+                && configs.contains_key("memory.external_provider")
+                && let Some(content) = args["content"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let target = args["target"].as_str().unwrap_or("memory");
+                let _ = hermes_tools::memory_provider::sync_memory_store_if_configured(
+                    &configs,
+                    session_id,
+                    target,
+                    content,
+                )
+                .await;
+            }
             (
                 "memory".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1162,6 +1254,214 @@ async fn execute_tool_guarded_inner(
                     .to_string(),
                 ),
             }
+        }
+
+        "skill_manage" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let raw_name = args["name"].as_str().unwrap_or("").trim();
+            if raw_name.is_empty() {
+                return (
+                    "skill_manage".to_string(),
+                    r#"{"ok":false,"error":"Parameter 'name' fehlt."}"#.to_string(),
+                );
+            }
+            let safe_name: String = raw_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+                return (
+                    "skill_manage".to_string(),
+                    r#"{"ok":false,"error":"Ungültiger Skill-Name."}"#.to_string(),
+                );
+            }
+            let rel_file = args["file_path"].as_str().unwrap_or("SKILL.md").trim();
+            if !hermes_skills::guard::is_safe_bundle_rel_path(rel_file) {
+                return (
+                    "skill_manage".to_string(),
+                    json!({
+                        "ok": false,
+                        "error": format!("Unsicherer Dateipfad abgelehnt: '{}'", rel_file)
+                    })
+                    .to_string(),
+                );
+            }
+            let category = args["category"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(cat) = category
+                && !hermes_skills::guard::is_safe_bundle_rel_path(cat)
+            {
+                return (
+                    "skill_manage".to_string(),
+                    r#"{"ok":false,"error":"Ungültige Kategorie (Pfad-Traversal abgelehnt)."}"#.to_string(),
+                );
+            }
+
+            let primary_root = crate::skills_runtime::primary_skills_dir();
+            let existing_dir = crate::skills_runtime::default_skill_roots()
+                .into_iter()
+                .find_map(|root| {
+                    let cand = root.join(&safe_name);
+                    cand.join("SKILL.md").is_file().then_some(cand)
+                });
+            let skill_dir = existing_dir.unwrap_or_else(|| match category {
+                Some(cat) => primary_root.join(cat).join(&safe_name),
+                None => primary_root.join(&safe_name),
+            });
+            let configs = db.get_all_configs_arc().unwrap_or_default();
+            let guard_agent_created = configs
+                .get("skills.guard_agent_created")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            let force = args["force"].as_bool().unwrap_or(false);
+
+            let check_content = |text: &str| -> Result<(), Value> {
+                let mut files = std::collections::HashMap::new();
+                files.insert(rel_file.to_string(), text.to_string());
+                let bundle = hermes_skills::SkillBundle {
+                    name: safe_name.clone(),
+                    files,
+                    source: Some("agent-created".to_string()),
+                    ..Default::default()
+                };
+                let res = hermes_skills::guard::scan_skill_bundle(&bundle, Some("agent-created"));
+                if guard_agent_created {
+                    let (allowed, policy, reason) =
+                        hermes_skills::guard::should_allow_install(&res, force);
+                    if !allowed {
+                        return Err(json!({
+                            "ok": false,
+                            "blocked": true,
+                            "policy": policy.as_str(),
+                            "verdict": res.verdict.as_str(),
+                            "summary": res.summary,
+                            "findings": res.findings,
+                            "error": reason
+                        }));
+                    }
+                }
+                Ok(())
+            };
+
+            let result_val = match action.as_str() {
+                "scan" => {
+                    if !skill_dir.exists() {
+                        json!({ "ok": false, "error": format!("Skill '{}' nicht gefunden.", safe_name) })
+                    } else {
+                        let scan = hermes_skills::guard::scan_skill_dir(&skill_dir, "agent-created");
+                        let (allowed, policy, _) =
+                            hermes_skills::guard::should_allow_install(&scan, false);
+                        json!({
+                            "ok": true,
+                            "name": safe_name,
+                            "allowed": allowed,
+                            "policy": policy.as_str(),
+                            "verdict": scan.verdict.as_str(),
+                            "summary": scan.summary,
+                            "content_hash": scan.content_hash,
+                            "findings": scan.findings
+                        })
+                    }
+                }
+                "create" | "edit" | "write_file" => {
+                    let content = args["content"].as_str().unwrap_or("");
+                    if content.trim().is_empty() {
+                        json!({ "ok": false, "error": "Parameter 'content' fehlt." })
+                    } else if action == "create" && skill_dir.join("SKILL.md").exists() && !force {
+                        json!({ "ok": false, "error": format!("Skill '{}' existiert bereits (nutze 'edit' oder force=true).", safe_name) })
+                    } else if let Err(blocked) = check_content(content) {
+                        blocked
+                    } else {
+                        let dest = skill_dir.join(rel_file.replace('\\', "/"));
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match std::fs::write(&dest, content) {
+                            Ok(()) => {
+                                emit_agent_event(json!({
+                                    "type": "skills_changed",
+                                    "name": safe_name,
+                                    "action": action,
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                                json!({
+                                    "ok": true,
+                                    "name": safe_name,
+                                    "action": action,
+                                    "path": dest.display().to_string()
+                                })
+                            }
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "patch" => {
+                    let old_s = args["old_string"].as_str().unwrap_or("");
+                    let new_s = args["new_string"].as_str().unwrap_or("");
+                    let dest = skill_dir.join(rel_file.replace('\\', "/"));
+                    if old_s.is_empty() {
+                        json!({ "ok": false, "error": "Parameter 'old_string' fehlt." })
+                    } else if !dest.is_file() {
+                        json!({ "ok": false, "error": format!("Datei '{}' nicht gefunden.", dest.display()) })
+                    } else {
+                        match std::fs::read_to_string(&dest) {
+                            Ok(cur) if cur.contains(old_s) => {
+                                let updated = cur.replacen(old_s, new_s, 1);
+                                if let Err(blocked) = check_content(&updated) {
+                                    blocked
+                                } else if let Err(e) = std::fs::write(&dest, updated) {
+                                    json!({ "ok": false, "error": e.to_string() })
+                                } else {
+                                    emit_agent_event(json!({
+                                        "type": "skills_changed",
+                                        "name": safe_name,
+                                        "action": "patch",
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                    json!({ "ok": true, "name": safe_name, "action": "patch", "path": dest.display().to_string() })
+                                }
+                            }
+                            Ok(_) => json!({ "ok": false, "error": "'old_string' wurde in der Datei nicht gefunden." }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "remove_file" => {
+                    let dest = skill_dir.join(rel_file.replace('\\', "/"));
+                    if rel_file.eq_ignore_ascii_case("SKILL.md") {
+                        json!({ "ok": false, "error": "SKILL.md kann nicht über remove_file gelöscht werden (nutze action='delete')." })
+                    } else if !dest.exists() {
+                        json!({ "ok": false, "error": "Zieldatei existiert nicht." })
+                    } else {
+                        match std::fs::remove_file(&dest) {
+                            Ok(()) => json!({ "ok": true, "name": safe_name, "removed": rel_file }),
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "delete" => {
+                    if !skill_dir.exists() {
+                        json!({ "ok": false, "error": format!("Skill '{}' nicht gefunden.", safe_name) })
+                    } else {
+                        match std::fs::remove_dir_all(&skill_dir) {
+                            Ok(()) => {
+                                emit_agent_event(json!({
+                                    "type": "skills_changed",
+                                    "name": safe_name,
+                                    "action": "delete",
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                                json!({ "ok": true, "name": safe_name, "deleted": true })
+                            }
+                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                _ => json!({ "ok": false, "error": format!("Unbekannte action '{}'.", action) }),
+            };
+            (
+                format!("skill_manage: {action}"),
+                ToolExecutor::clip_tool_output(&result_val.to_string(), max_bytes),
+            )
         }
 
         // WP-1.2: Desktop Projects — named workspaces persisted at <state_root>/projects.json.
@@ -2254,6 +2554,49 @@ async fn execute_tool_guarded_inner(
                     ),
                 }
             }
+        }
+        // Phase 5: E-Mail & SMS Opt-in Tools
+        "email_send" => {
+            let to = args["to"].as_str().unwrap_or("");
+            let subject = args["subject"].as_str().unwrap_or("");
+            let body = args["body"].as_str().unwrap_or("");
+            let in_reply_to = args["in_reply_to"].as_str();
+            let configs = db.get_all_configs().unwrap_or_default();
+            let out = match hermes_tools::comms::email_send(&configs, to, subject, body, in_reply_to).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
+            )
+        }
+        "email_read" => {
+            let folder = args["folder"].as_str();
+            let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+            let unseen_only = args["unseen_only"].as_bool().unwrap_or(true);
+            let configs = db.get_all_configs().unwrap_or_default();
+            let out = match hermes_tools::comms::email_read(&configs, folder, limit, unseen_only).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
+            )
+        }
+        "sms_send" => {
+            let to = args["to"].as_str().unwrap_or("");
+            let body = args["body"].as_str().unwrap_or("");
+            let configs = db.get_all_configs().unwrap_or_default();
+            let out = match hermes_tools::comms::sms_send(&configs, to, body).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
+            )
         }
 
         // ── WP-1.4: Kanban tool suite → hermes-tools kanban module (upstream canonical names) ──

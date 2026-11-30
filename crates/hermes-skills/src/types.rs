@@ -255,6 +255,8 @@ pub struct SkillInstallRequest {
     pub identifier: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 /// POST /api/skills/hub/uninstall body.
@@ -270,6 +272,10 @@ pub struct SkillUninstallRequest {
 pub struct SkillsUpdateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 /// GET /api/skills/toggle body (PUT).

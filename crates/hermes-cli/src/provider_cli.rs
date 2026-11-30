@@ -18,11 +18,10 @@ use serde_json::{json, Value};
 
 // ─────────────────────────── Gemeinsame Helfer ──────────────────────────────
 
-/// Bekannte Provider-Namen (Quelle: `AgentLoop::resolve_provider_endpoint`, WP-2.x).
-pub(crate) const KNOWN_PROVIDERS: &[&str] = &[
-    "lmstudio", "local", "ollama", "vllm", "openai", "anthropic", "gemini", "groq", "mistral",
-    "together", "deepseek", "xai", "openrouter", "nous",
-];
+/// Bekannte Provider-IDs (Quelle: `hermes_providers::PROVIDER_CATALOG`, 40 Provider).
+fn is_known_provider(id: &str) -> bool {
+    hermes_providers::lookup_provider(id).is_some()
+}
 
 /// Liefert (Base-URL, API-Key) für einen Provider-Namen — identisch zur Agent-Auflösung.
 fn resolve_endpoint(configs: &HashMap<String, String>, provider: &str) -> (String, Option<String>) {
@@ -244,32 +243,19 @@ pub async fn cmd_model(db: &StateDb, action: ModelAction) -> Result<()> {
                 }
             }
 
-            // 4) Bekannte Cloud-Provider (mit Key-Status).
+            // 4) Bekannte Cloud- & Lokal-Provider (alle 40 aus Katalog mit Key-Status).
             println!();
-            println!("{} Bekannte Provider:", "•".cyan());
-            for p in KNOWN_PROVIDERS {
-                let key_env = match *p {
-                    "openai" => Some("OPENAI_API_KEY"),
-                    "anthropic" => Some("ANTHROPIC_API_KEY"),
-                    "gemini" => Some("GEMINI_API_KEY"),
-                    "groq" => Some("GROQ_API_KEY"),
-                    "mistral" => Some("MISTRAL_API_KEY"),
-                    "together" => Some("TOGETHER_API_KEY"),
-                    "deepseek" => Some("DEEPSEEK_API_KEY"),
-                    "xai" => Some("XAI_API_KEY"),
-                    "openrouter" => Some("OPENROUTER_API_KEY"),
-                    _ => None,
-                };
-                let has_key = key_env
-                    .map(|k| {
+            println!("{} Bekannte Provider ({}):", "•".cyan(), hermes_providers::PROVIDER_CATALOG.len());
+            for spec in hermes_providers::PROVIDER_CATALOG {
+                let has_key = !spec.requires_api_key
+                    || spec.env_keys.iter().any(|k| {
                         configs
-                            .get(k)
+                            .get(*k)
                             .is_some_and(|v| !v.trim().is_empty())
                             || std::env::var(k).is_ok_and(|v| !v.trim().is_empty())
-                    })
-                    .unwrap_or(false);
+                    });
                 let mark = if has_key { "✔".green().to_string() } else { "·".to_string() };
-                println!("  {} {}", mark, p);
+                println!("  {} {} ({})", mark, spec.id, spec.display_name.dimmed());
             }
         }
         ModelAction::Set {
@@ -309,7 +295,7 @@ async fn set_model(
     };
 
     // Unbekannter Provider → Warnung (Custom-Endpoints bleiben erlaubt).
-    if !KNOWN_PROVIDERS.contains(&provider.to_lowercase().as_str()) {
+    if !is_known_provider(provider) {
         println!(
             "{}",
             format!("⚠ Unbekannter Provider '{provider}' — Custom-Endpoint wird genutzt, falls konfiguriert.").yellow()
@@ -717,7 +703,7 @@ pub fn cmd_fallback(db: &StateDb, action: FallbackAction) -> Result<()> {
             if provider_lc.is_empty() {
                 bail!("Provider-Name fehlt: 'fallback add <provider> [model]'");
             }
-            if !KNOWN_PROVIDERS.contains(&provider_lc.as_str()) {
+            if !is_known_provider(&provider_lc) {
                 println!(
                     "{}",
                     format!("⚠ Unbekannter Provider '{provider_lc}' — wird trotzdem gespeichert.").yellow()
@@ -1891,8 +1877,8 @@ pub async fn cmd_setup(db: &StateDb, args: SetupArgs) -> Result<()> {
         if rows.is_empty() {
             rows.push(("(kein lokaler Server gefunden)".into(), "lmstudio".to_string()));
         }
-        for p in KNOWN_PROVIDERS.iter().filter(|p| **p != "lmstudio" && **p != "local") {
-            rows.push(((*p).to_string(), (*p).to_string()));
+        for spec in hermes_providers::PROVIDER_CATALOG.iter().filter(|s| s.id != "lmstudio") {
+            rows.push((format!("{} ({})", spec.id, spec.display_name), spec.id.to_string()));
         }
 
         let provider = if interactive {

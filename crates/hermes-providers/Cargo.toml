@@ -16,3 +16,6 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 futures-util = "0.3"
+hmac = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }

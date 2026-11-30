@@ -1,0 +1,739 @@
+//! Native Agent Client Protocol (ACP) JSON-RPC 2.0 Server (`hermes acp`).
+//!
+//! Enables editors (VS Code, Zed, JetBrains) to drive Rainbow Hermes over
+//! newline-delimited JSON-RPC 2.0 (`stdin`/`stdout` or in-memory duplex streams).
+//! Protocol surface:
+//! - `initialize`, `authenticate`
+//! - `session/new`, `session/list`, `session/load`, `session/resume`, `session/fork`
+//! - `session/set_mode`, `session/set_model`, `session/prompt`, `session/cancel`
+//! - Outbound `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`,
+//!   `tool_call`, `tool_call_update`, `usage_update`, `user_message_chunk`).
+
+use anyhow::Result;
+use hermes_agent::AgentLoop;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct AcpRuntimeState {
+    sessions_cwd: HashMap<String, String>,
+    session_modes: HashMap<String, String>,
+    session_models: HashMap<String, String>,
+    /// Shared hook registry used to forward `emit_agent_event` deltas to active ACP prompt turns.
+    active_sessions: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// Sessions that received at least one real `agent_message_chunk` delta during the active turn.
+    streamed_sessions: HashSet<String>,
+}
+
+fn map_approval_mode_label(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "auto" | "off" => "auto",
+        "manual" | "always" => "manual",
+        "plan" => "plan",
+        _ => "smart",
+    }
+}
+
+fn build_modes_state(current: &str) -> Value {
+    json!({
+        "currentModeId": map_approval_mode_label(current),
+        "availableModes": [
+            { "id": "smart", "name": "Smart Approval", "description": "Read-only auto, destructive requires approval" },
+            { "id": "auto", "name": "Auto", "description": "Auto-approve tool execution within guardrails" },
+            { "id": "manual", "name": "Manual", "description": "Prompt before mutating/destructive operations" },
+            { "id": "plan", "name": "Plan", "description": "Plan-only mode" },
+        ]
+    })
+}
+
+fn build_models_state(configs: &HashMap<String, String>, override_model: Option<&str>) -> Value {
+    let current = override_model
+        .map(str::to_string)
+        .or_else(|| configs.get("model.default").cloned())
+        .or_else(|| configs.get("model").cloned())
+        .unwrap_or_else(|| "default".to_string());
+    let mut available = vec![json!({ "modelId": current.clone(), "name": current.clone() })];
+    if let Some(fb) = configs.get("fallback_model").filter(|s| !s.trim().is_empty() && *s != &current) {
+        available.push(json!({ "modelId": fb, "name": format!("{fb} (fallback)") }));
+    }
+    json!({
+        "currentModelId": current,
+        "availableModels": available
+    })
+}
+
+fn extract_prompt_text_and_attachments(params: &Value) -> (String, Vec<hermes_types::Attachment>) {
+    let mut texts = Vec::new();
+    let mut attachments = Vec::new();
+    let blocks = params["prompt"]
+        .as_array()
+        .or_else(|| params["content"].as_array());
+    if let Some(arr) = blocks {
+        for block in arr {
+            let btype = block["type"].as_str().unwrap_or("");
+            match btype {
+                "text" => {
+                    if let Some(t) = block["text"].as_str() {
+                        texts.push(t.to_string());
+                    }
+                }
+                "resource" | "resource_link" => {
+                    let uri = block["resource"]["uri"]
+                        .as_str()
+                        .or_else(|| block["uri"].as_str())
+                        .unwrap_or("");
+                    let body = block["resource"]["text"]
+                        .as_str()
+                        .or_else(|| block["text"].as_str())
+                        .unwrap_or("");
+                    if !body.is_empty() {
+                        texts.push(format!("[Resource: {uri}]\n{body}"));
+                    } else if !uri.is_empty() {
+                        texts.push(format!("[Resource: {uri}]"));
+                    }
+                }
+                "image" => {
+                    if let Some(data) = block["data"].as_str() {
+                        let mime = block["mimeType"].as_str().unwrap_or("image/png");
+                        attachments.push(hermes_types::Attachment {
+                            name: Some("acp-image".to_string()),
+                            mime: Some(mime.to_string()),
+                            data_url: if data.starts_with("data:") {
+                                data.to_string()
+                            } else {
+                                format!("data:{mime};base64,{data}")
+                            },
+                            text_content: None,
+                            size: None,
+                            local_path: None,
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(t) = block["text"].as_str() {
+                        texts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    } else if let Some(s) = params["prompt"].as_str().or_else(|| params["text"].as_str()) {
+        texts.push(s.to_string());
+    }
+    (texts.join("\n\n"), attachments)
+}
+
+fn emit_rpc_notification(tx: &mpsc::UnboundedSender<Value>, method: &str, params: Value) {
+    let _ = tx.send(json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params
+    }));
+}
+
+fn rpc_ok(id: Option<Value>, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result
+    })
+}
+
+fn rpc_err(id: Option<Value>, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+fn agent_event_to_acp_update(ev: &Value) -> Option<(String, Value)> {
+    let sid = ev["session_id"].as_str()?.to_string();
+    let etype = ev["type"].as_str().unwrap_or("");
+    let update = match etype {
+        "assistant_delta" | "agent_delta" | "stream_delta" => {
+            let delta = ev["delta"].as_str().unwrap_or("");
+            if delta.is_empty() {
+                return None;
+            }
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": delta }
+            })
+        }
+        "reasoning_delta" => {
+            let delta = ev["delta"].as_str().unwrap_or("");
+            if delta.is_empty() {
+                return None;
+            }
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": delta }
+            })
+        }
+        "tool_start" => json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": ev["tool_call_id"].as_str().unwrap_or("tc_0"),
+            "title": ev["tool"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("tool"),
+            "status": "in_progress",
+            "rawInput": ev["args"].clone()
+        }),
+        "tool_complete" => json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": ev["tool_call_id"].as_str().unwrap_or("tc_0"),
+            "title": ev["tool"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("tool"),
+            "status": if ev["is_error"].as_bool().unwrap_or(false) { "failed" } else { "completed" },
+            "rawOutput": ev["output"].clone()
+        }),
+        _ => return None,
+    };
+    Some((sid.clone(), json!({ "sessionId": sid, "update": update })))
+}
+
+/// Runs the ACP JSON-RPC 2.0 server loop over arbitrary async line streams (`tokio::io::duplex` in tests, `stdin`/`stdout` in production).
+pub async fn serve_acp_streams<R, W>(reader: R, mut writer: W, agent: Arc<AgentLoop>) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let state = Arc::new(Mutex::new(AcpRuntimeState::default()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+
+    // Forward AgentLoop runtime deltas into whichever ACP session owns that `session_id`.
+    let state_for_hook = Arc::clone(&state);
+    let _event_guard = hermes_agent::register_agent_event_listener(Arc::new(move |ev: Value| {
+        if let Some((sid, params)) = agent_event_to_acp_update(&ev) {
+            let mut guard = state_for_hook.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.active_sessions.get(&sid).cloned() {
+                if params["update"]["sessionUpdate"] == "agent_message_chunk" {
+                    guard.streamed_sessions.insert(sid);
+                }
+                emit_rpc_notification(&tx, "session/update", params);
+            }
+        }
+    }));
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&msg) {
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if writer.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        }
+    });
+
+    let mut lines = reader.lines();
+    let mut prompt_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            let _ = out_tx.send(rpc_err(None, -32700, "Parse error"));
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        if method == "session/prompt" {
+            let agent_c = Arc::clone(&agent);
+            let state_c = Arc::clone(&state);
+            let tx_c = out_tx.clone();
+            let handle = tokio::spawn(async move {
+                let resp = handle_prompt_request(id.clone(), &params, &agent_c, &state_c, &tx_c).await;
+                let _ = tx_c.send(resp);
+            });
+            prompt_tasks.push(handle);
+            continue;
+        }
+
+        if let Some(resp) = handle_acp_sync_method(id, &method, &params, &agent, &state, &out_tx) {
+            let _ = out_tx.send(resp);
+        }
+    }
+
+    for t in prompt_tasks {
+        let _ = t.await;
+    }
+    drop(_event_guard);
+    drop(out_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+/// Runs the ACP server on process `stdin` / `stdout` (logs go strictly to `stderr`).
+pub async fn run_stdio_acp_server(agent: Arc<AgentLoop>) -> Result<()> {
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    serve_acp_streams(stdin, stdout, agent).await
+}
+
+fn handle_acp_sync_method(
+    id: Option<Value>,
+    method: &str,
+    params: &Value,
+    agent: &Arc<AgentLoop>,
+    state: &Arc<Mutex<AcpRuntimeState>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+) -> Option<Value> {
+    let db = agent.db.current();
+    let configs = db.get_all_configs().unwrap_or_default();
+
+    match method {
+        "initialize" => Some(rpc_ok(
+            id,
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": {
+                    "name": "rainbow-hermes",
+                    "title": "Rainbow Hermes (Rusty Hermes)",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "promptCapabilities": {
+                        "image": true,
+                        "embeddedContext": true
+                    },
+                    "sessionCapabilities": {
+                        "list": {},
+                        "resume": {},
+                        "fork": {}
+                    }
+                },
+                "authMethods": [
+                    { "id": "configured-provider", "name": "Configured Hermes Provider", "description": "Uses configured Rainbow Hermes API key / local provider" }
+                ]
+            }),
+        )),
+        "authenticate" => {
+            let (prov, base_url, _) = AgentLoop::resolve_primary_endpoint(&configs);
+            Some(rpc_ok(
+                id,
+                json!({
+                    "authenticated": true,
+                    "provider": prov,
+                    "endpoint": base_url
+                }),
+            ))
+        }
+        "session/new" => {
+            let sid = format!("acp_{}", uuid::Uuid::new_v4().simple());
+            let cwd = params["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let req_model = params["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            if let Err(e) = db.create_session(&sid, "acp", req_model) {
+                return Some(rpc_err(id, -32000, format!("Session creation failed: {e}")));
+            }
+            if let Some(title) = params["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = db.update_session_title(&sid, title);
+            }
+            let mode = configs
+                .get("security.approval_mode")
+                .cloned()
+                .unwrap_or_else(|| "smart".to_string());
+            {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = cwd {
+                    g.sessions_cwd.insert(sid.clone(), c);
+                }
+                g.session_modes.insert(sid.clone(), mode.clone());
+                if let Some(m) = req_model {
+                    g.session_models.insert(sid.clone(), m.to_string());
+                }
+            }
+            Some(rpc_ok(
+                id,
+                json!({
+                    "sessionId": sid,
+                    "modes": build_modes_state(&mode),
+                    "models": build_models_state(&configs, req_model)
+                }),
+            ))
+        }
+        "session/list" => {
+            let page_size = 50usize;
+            let cursor: usize = params["cursor"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let sessions = db.list_sessions().unwrap_or_default();
+            let slice: Vec<Value> = sessions
+                .iter()
+                .skip(cursor)
+                .take(page_size)
+                .map(|s| {
+                    let cwd = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sessions_cwd
+                        .get(&s.id)
+                        .cloned();
+                    json!({
+                        "sessionId": s.id,
+                        "cwd": cwd,
+                        "title": s.title.clone().unwrap_or_else(|| s.id.clone()),
+                        "updatedAt": s.last_activity_at,
+                        "messageCount": s.message_count
+                    })
+                })
+                .collect();
+            let next = if cursor + page_size < sessions.len() {
+                Some((cursor + page_size).to_string())
+            } else {
+                None
+            };
+            Some(rpc_ok(
+                id,
+                json!({
+                    "sessions": slice,
+                    "nextCursor": next
+                }),
+            ))
+        }
+        "session/load" | "session/resume" => {
+            let sid = params["sessionId"].as_str().unwrap_or("").trim();
+            if sid.is_empty() {
+                return Some(rpc_err(id, -32602, "sessionId is required"));
+            }
+            let Ok(Some(summary)) = db.get_session_summary(sid) else {
+                return Some(rpc_err(id, -32004, format!("Session '{sid}' not found")));
+            };
+            if method == "session/load"
+                && let Ok(msgs) = db.get_messages(sid)
+            {
+                for m in msgs {
+                    let update = match m.role {
+                        hermes_types::Role::User => m.content.map(|t| {
+                            json!({
+                                "sessionUpdate": "user_message_chunk",
+                                "content": { "type": "text", "text": t }
+                            })
+                        }),
+                        hermes_types::Role::Assistant => {
+                            if let Some(r) = m.reasoning
+                                && !r.trim().is_empty()
+                            {
+                                emit_rpc_notification(
+                                    out_tx,
+                                    "session/update",
+                                    json!({
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": r }
+                                        }
+                                    }),
+                                );
+                            }
+                            m.content.map(|t| {
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": t }
+                                })
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(upd) = update {
+                        emit_rpc_notification(
+                            out_tx,
+                            "session/update",
+                            json!({ "sessionId": sid, "update": upd }),
+                        );
+                    }
+                }
+            }
+            let mode = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_modes
+                .get(sid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    configs
+                        .get("security.approval_mode")
+                        .cloned()
+                        .unwrap_or_else(|| "smart".to_string())
+                });
+            Some(rpc_ok(
+                id,
+                json!({
+                    "sessionId": sid,
+                    "modes": build_modes_state(&mode),
+                    "models": build_models_state(&configs, summary.model.as_deref())
+                }),
+            ))
+        }
+        "session/fork" => {
+            let parent_sid = params["sessionId"].as_str().unwrap_or("").trim();
+            if parent_sid.is_empty() {
+                return Some(rpc_err(id, -32602, "sessionId is required"));
+            }
+            let new_sid = format!("acp_{}", uuid::Uuid::new_v4().simple());
+            if let Err(e) = db.create_session(&new_sid, "acp", None) {
+                return Some(rpc_err(id, -32000, format!("Fork failed: {e}")));
+            }
+            if let Ok(msgs) = db.get_messages(parent_sid) {
+                for mut m in msgs {
+                    m.id = uuid::Uuid::new_v4().to_string();
+                    let _ = db.append_message(&new_sid, &m);
+                }
+            }
+            Some(rpc_ok(
+                id,
+                json!({
+                    "sessionId": new_sid,
+                    "modes": build_modes_state("smart"),
+                    "models": build_models_state(&configs, None)
+                }),
+            ))
+        }
+        "session/set_mode" => {
+            let sid = params["sessionId"].as_str().unwrap_or("").trim();
+            let mode = params["modeId"].as_str().unwrap_or("smart").trim();
+            if sid.is_empty() {
+                return Some(rpc_err(id, -32602, "sessionId is required"));
+            }
+            let mapped = map_approval_mode_label(mode).to_string();
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_modes
+                .insert(sid.to_string(), mapped.clone());
+            Some(rpc_ok(id, json!({ "modeId": mapped })))
+        }
+        "session/set_model" => {
+            let sid = params["sessionId"].as_str().unwrap_or("").trim();
+            let model = params["modelId"].as_str().unwrap_or("").trim();
+            if sid.is_empty() || model.is_empty() {
+                return Some(rpc_err(id, -32602, "sessionId and modelId are required"));
+            }
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_models
+                .insert(sid.to_string(), model.to_string());
+            Some(rpc_ok(id, json!({ "modelId": model })))
+        }
+        "session/cancel" => {
+            let sid = params["sessionId"].as_str().unwrap_or("").trim();
+            if !sid.is_empty() {
+                let _ = hermes_agent::request_abort(sid);
+            }
+            id.map(|i| rpc_ok(Some(i), json!({ "cancelled": true })))
+        }
+        _ => id.map(|i| rpc_err(Some(i), -32601, format!("Method not found: {method}"))),
+    }
+}
+
+async fn handle_prompt_request(
+    id: Option<Value>,
+    params: &Value,
+    agent: &Arc<AgentLoop>,
+    state: &Arc<Mutex<AcpRuntimeState>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+) -> Value {
+    let sid = params["sessionId"].as_str().unwrap_or("").trim().to_string();
+    if sid.is_empty() {
+        return rpc_err(id, -32602, "sessionId is required");
+    }
+    let (prompt_text, attachments) = extract_prompt_text_and_attachments(params);
+    if prompt_text.trim().is_empty() && attachments.is_empty() {
+        return rpc_err(id, -32602, "prompt content is empty");
+    }
+
+    let mut overrides = HashMap::new();
+    {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.streamed_sessions.remove(&sid);
+        g.active_sessions.insert(sid.clone(), out_tx.clone());
+        if let Some(cwd) = g.sessions_cwd.get(&sid) {
+            overrides.insert("terminal.cwd".to_string(), cwd.clone());
+        }
+        if let Some(mode) = g.session_modes.get(&sid) {
+            overrides.insert("security.approval_mode".to_string(), mode.clone());
+        }
+        if let Some(model) = g.session_models.get(&sid) {
+            overrides.insert("model.default".to_string(), model.clone());
+        }
+    }
+
+    let res = agent
+        .run_turn_with_overrides_and_attachments(&sid, &prompt_text, &overrides, &attachments)
+        .await;
+
+    let had_stream = {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_sessions.remove(&sid);
+        g.streamed_sessions.remove(&sid)
+    };
+
+    match res {
+        Ok(out) => {
+            if !had_stream && !out.response.is_empty() {
+                emit_rpc_notification(
+                    out_tx,
+                    "session/update",
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": out.response }
+                        }
+                    }),
+                );
+            }
+            if !out.response.is_empty() {
+                emit_rpc_notification(
+                    out_tx,
+                    "session/update",
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": out.last_prompt_tokens,
+                            "usage": {
+                                "inputTokens": out.prompt_tokens,
+                                "outputTokens": out.completion_tokens
+                            }
+                        }
+                    }),
+                );
+            }
+            rpc_ok(
+                id,
+                json!({
+                    "stopReason": if out.aborted { "cancelled" } else { "end_turn" },
+                    "usage": {
+                        "inputTokens": out.prompt_tokens,
+                        "outputTokens": out.completion_tokens
+                    }
+                }),
+            )
+        }
+        Err(e) => rpc_err(id, -32000, format!("Prompt execution failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_state::StateDb;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn spawn_mock_llm_server() -> Result<String> {
+        use axum::{Router, body::Bytes, http::header, response::IntoResponse, routing::any};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = Router::new().fallback(any(|_body: Bytes| async {
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hallo \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"vom ACP Server!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(format!("http://127.0.0.1:{port}/v1"))
+    }
+
+    #[tokio::test]
+    async fn acp_server_lifecycle_initialize_sessions_prompt_load_and_fork() -> Result<()> {
+        let base_url = spawn_mock_llm_server().await?;
+        let db = Arc::new(StateDb::open_in_memory()?);
+        db.set_config("custom.endpoint.url", &base_url)?;
+        db.set_config("model.default", "mock-acp-model")?;
+        let agent = Arc::new(AgentLoop::new(db.clone()));
+
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            serve_acp_streams(BufReader::new(server_read), server_write, agent).await
+        });
+
+        let mut reader = BufReader::new(client_read).lines();
+
+        // 1. initialize
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+            .await?;
+        let init: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["agentInfo"]["name"], "rainbow-hermes");
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+
+        // 2. session/new
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+            .await?;
+        let new_sess: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        let sid = new_sess["result"]["sessionId"].as_str().unwrap().to_string();
+        assert!(sid.starts_with("acp_"));
+
+        // 3. session/set_mode + session/prompt
+        client_write
+            .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_mode\",\"params\":{{\"sessionId\":\"{sid}\",\"modeId\":\"auto\"}}}}\n").as_bytes())
+            .await?;
+        let mode_res: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        assert_eq!(mode_res["result"]["modeId"], "auto");
+
+        client_write
+            .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{sid}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Sag Hallo\"}}]}}}}\n").as_bytes())
+            .await?;
+
+        let mut chunk_count = 0usize;
+        let mut streamed_text = String::new();
+        let mut prompt_reply = None;
+        for _ in 0..20 {
+            let line = reader.next_line().await?.unwrap();
+            let msg: Value = serde_json::from_str(&line)?;
+            if msg["method"] == "session/update" {
+                let kind = msg["params"]["update"]["sessionUpdate"].as_str().unwrap_or("");
+                if kind == "agent_message_chunk" {
+                    chunk_count += 1;
+                    if let Some(t) = msg["params"]["update"]["content"]["text"].as_str() {
+                        streamed_text.push_str(t);
+                    }
+                }
+            } else if msg["id"] == 4 {
+                prompt_reply = Some(msg);
+                break;
+            }
+        }
+        let reply = prompt_reply.expect("prompt response received");
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        assert!(
+            chunk_count >= 2 && streamed_text.contains("Hallo vom ACP Server!"),
+            "expected multi-chunk streaming agent_message_chunk notifications, got {chunk_count} chunks: {streamed_text:?}"
+        );
+
+        // 4. session/list + session/fork
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/list\",\"params\":{}}\n")
+            .await?;
+        let list_res: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        assert!(!list_res["result"]["sessions"].as_array().unwrap().is_empty());
+
+        client_write
+            .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/fork\",\"params\":{{\"sessionId\":\"{sid}\"}}}}\n").as_bytes())
+            .await?;
+        let fork_res: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        let forked_id = fork_res["result"]["sessionId"].as_str().unwrap();
+        assert_ne!(forked_id, sid);
+
+        drop(client_write);
+        server_task.await??;
+        Ok(())
+    }
+}

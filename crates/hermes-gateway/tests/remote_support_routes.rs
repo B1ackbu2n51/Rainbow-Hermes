@@ -81,7 +81,7 @@ async fn token_create_shape_and_session_lookup() -> Result<()> {
         assert_eq!(missing["ok"], false);
         assert!(missing["error"].as_str().unwrap().contains("nicht gefunden"));
 
-        // Ohne Token-Parameter → Liste aller Sessions (enthält unser Token).
+        // Ohne Token-Parameter → Liste aller Sessions (Token ist sicherheitsbedingt redigiert).
         let list: Value = client
             .get(format!("{base}/api/remote/session"))
             .send()
@@ -95,7 +95,15 @@ async fn token_create_shape_and_session_lookup() -> Result<()> {
             .iter()
             .filter_map(|s| s["token"].as_str())
             .collect();
-        assert!(tokens.contains(&token.as_str()), "{list}");
+        assert!(!tokens.is_empty(), "{list}");
+        assert!(
+            tokens.iter().any(|t| t.starts_with("«redacted:")),
+            "expected redacted token in session list: {list}"
+        );
+        assert!(
+            !tokens.contains(&token.as_str()),
+            "raw secret token must not leak in unauthenticated session list: {list}"
+        );
 
         handle.shutdown().await?;
         Ok(())

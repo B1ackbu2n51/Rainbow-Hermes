@@ -19,6 +19,7 @@ pub mod manifest;
 pub mod platform_selection;
 pub mod providers;
 pub mod runtime;
+pub mod selection;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};

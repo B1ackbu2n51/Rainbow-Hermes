@@ -811,7 +811,7 @@ impl GuardrailConfig {
         }
     }
 
-    fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
+    pub fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
         match ip {
             std::net::IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
             std::net::IpAddr::V6(v6) => v6

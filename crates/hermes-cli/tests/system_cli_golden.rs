@@ -216,16 +216,79 @@ async fn debug_help_and_share_local() -> Result<()> {
     Ok(())
 }
 
-/// Upload ohne konfigurierten Endpunkt → ehrlicher Hinweis (G1), Exit 0.
+/// Echtes Log-Tail + Upload auf Paste-Endpunkt (offline Mock) + Ledger + Delete-Roundtrip.
 #[tokio::test]
-async fn debug_share_upload_seam() -> Result<()> {
-    let out = run(&["debug", "share", "--yes"]).await?;
-    out.assert_success();
-    out.assert_stdout_contains("nicht verfügbar");
+async fn debug_share_upload_and_delete_roundtrip() -> Result<()> {
+    use axum::{Router, routing::{delete, post}};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-    // delete: der Fork hat nie Remote-Pastes → ehrlicher Fehler (Exit 1).
-    let out = run(&["debug", "delete", "https://paste.rs/abc123"]).await?;
-    assert_eq!(out.exit_code, 1, "{}\n{}", out.stdout, out.stderr);
+    let env = IsolatedEnv::new();
+    let logs_dir = env.home.path().join("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+    std::fs::write(
+        logs_dir.join("hermes.log"),
+        "2026-11-30 INFO daemon started\n2026-11-30 WARN secret=sk-test1234567890abcd leaked\n",
+    )?;
+
+    let captured_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let deleted_hit = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let share_url = format!("http://127.0.0.1:{port}/p/abc123");
+
+    let cap_post = Arc::clone(&captured_body);
+    let url_post = share_url.clone();
+    let del_flag = Arc::clone(&deleted_hit);
+    let app = Router::new()
+        .route(
+            "/",
+            post(move |body: String| {
+                let cap_post = Arc::clone(&cap_post);
+                let url_post = url_post.clone();
+                async move {
+                    *cap_post.lock().unwrap() = body;
+                    format!("{url_post}\n")
+                }
+            }),
+        )
+        .route(
+            "/p/abc123",
+            delete(move || {
+                let del_flag = Arc::clone(&del_flag);
+                async move {
+                    del_flag.store(true, AtomicOrdering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    let out = env
+        .run_with_env(&["debug", "share", "--yes", "--lines", "10"], &[("HERMES_PASTE_ENDPOINT", &endpoint)])
+        .await?;
+    out.assert_success();
+    out.assert_stdout_contains(&share_url);
+
+    let uploaded = captured_body.lock().unwrap().clone();
+    assert!(uploaded.contains("INFO daemon started"), "missing log line in:\n{uploaded}");
+    assert!(uploaded.contains("***REDACTED***"), "missing redaction in:\n{uploaded}");
+    assert!(!uploaded.contains("sk-test1234567890abcd"), "raw secret leaked in:\n{uploaded}");
+
+    let ledger_path = env.home.path().join("debug-pastes.json");
+    let ledger = std::fs::read_to_string(&ledger_path)?;
+    assert!(ledger.contains(&share_url), "ledger missing URL: {ledger}");
+
+    let del_out = env.run(&["debug", "delete", &share_url]).await?;
+    del_out.assert_success();
+    assert!(deleted_hit.load(AtomicOrdering::SeqCst), "mock DELETE was not called");
+    let ledger_after = std::fs::read_to_string(&ledger_path)?;
+    assert!(!ledger_after.contains(&share_url), "ledger still contains URL: {ledger_after}");
+
+    srv.abort();
     Ok(())
 }
 
@@ -270,7 +333,7 @@ async fn uninstall_help_and_dry_run() -> Result<()> {
 
 // ─────────────────────────────── acp / profile ────────────────────────────────
 
-/// `acp --help` zeigt die Flags; nacktes `acp` ist eine ehrliche Seam (Exit 1).
+/// `acp --help` zeigt die Flags; `--version` & `--check` & EOF-Stdio liefern Exit 0.
 #[tokio::test]
 async fn acp_help_and_seam() -> Result<()> {
     let help = run(&["acp", "--help"]).await?;
@@ -279,13 +342,19 @@ async fn acp_help_and_seam() -> Result<()> {
         assert!(help.stdout.contains(flag), "missing '{flag}':\n{}", help.stdout);
     }
 
+    // Auf leerem Stdin (EOF) beendet sich der ACP-Stdio-Server sauber mit Exit 0.
     let out = run(&["acp"]).await?;
-    assert_eq!(out.exit_code, 1, "{}\n{}", out.stdout, out.stderr);
-    assert!(out.stderr.contains("nicht verfügbar"), "{}", out.stderr);
+    out.assert_success();
+
+    // --check liefert JSON mit Protokoll-Fähigkeiten (Exit 0).
+    let chk = run(&["acp", "--check"]).await?;
+    chk.assert_success();
+    chk.assert_stdout_contains("\"protocol\": \"acp\"");
 
     // --version ist eine Info-Ausgabe (Exit 0).
     let out = run(&["acp", "--version"]).await?;
     out.assert_success();
+    out.assert_stdout_contains("rainbow-hermes-acp");
     Ok(())
 }
 
