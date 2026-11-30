@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-100%25%20Native-orange?style=for-the-badge&logo=rust" alt="Rust 100% Native">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.2.5-blue?style=for-the-badge" alt="Version v0.2.5"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.2.6-blue?style=for-the-badge" alt="Version v0.2.6"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Based%20on-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Based on Nous Research Hermes Agent"></a>
@@ -49,20 +49,20 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.2.5.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.2.6.exe`** from the latest Release.
 2. Run the installer (GUI or CLI `--dir <path> --cli`). It installs `hermes-desktop.exe` (`rusty-hermes-desktop.exe`), `hermes.exe` (`hermes-cli.exe`), `WebView2Loader.dll`, default skills/plugins, and optionally sets up Python 3.14, Node.js, Faster-Whisper, and Graphify under `%LOCALAPPDATA%\rusty-hermes`.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.2.5
-./hermes-installer-linux-x86_64-v0.2.5
+chmod +x hermes-installer-linux-x86_64-v0.2.6
+./hermes-installer-linux-x86_64-v0.2.6
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.2.5_amd64.deb
+sudo apt install ./rusty-hermes_0.2.6_amd64.deb
 ```
 
 > **Safe Upgrades:** Re-running the installer updates binaries, bundled plugins, skills, and MCP templates while **preserving** your existing `hermes.db`, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
@@ -77,7 +77,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.2.5.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.2.6.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -142,7 +142,7 @@ node crates/hermes-desktop/tests/ui_controllers_test.mjs
 cargo run --release -p hermes-dev-tools -- sign-keygen
 $env:HERMES_SIGNING_KEY = "C:\path\to\ed25519-release.key"
 
-# Windows Release Build (Standard or -Variant Both -> .\bin\hermes-installer-v0.2.5.exe + SHA256SUMS.txt[.sig])
+# Windows Release Build (Standard or -Variant Both -> .\bin\hermes-installer-v0.2.6.exe + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard
 # Optional: -Variant TL or -Variant Both (includes local-tl/ or ..\Hermes_releases\local-tl if present)
 
@@ -158,7 +158,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer & AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, approval gates, gateway token gate, AEAD/DPAPI vault & vulnerability reporting |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.2.6` / `v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Bundled frontend libs, native DLLs, Rust crate license audit & external runtimes |
 | [`src/introduction.md`](src/introduction.md) & [`src/architecture.md`](src/architecture.md) | Rust workspace architecture & design (mdBook under `src/`) |
 | [`src/porting-status.md`](src/porting-status.md) & [`src/implementation.md`](src/implementation.md) | Crate/module reference and parity status |

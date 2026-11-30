@@ -3,6 +3,30 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.2.6] - 2026-11-30
+
+### Added
+- **Security-Guard für Skills & Plugins (`skills_guard`, `skill_manage`, `plugins_cli`, `plugins_api`)**: Vollständiger statischer Risiko-Scanner (`hermes-skills/src/guard.rs`), Trust-Level-Policy, reales Skills-Hub-Browsing (`skills.sh`, GitHub-Taps, ClawHub), neues Agent-Tool `skill_manage` sowie Fail-Closed-Guard-Scan bei lokalen/Git-Plugin-Installationen.
+- **Web-Search-API-Backends & Cloud Browser (`web.rs`, `cloud_browser.rs`, `browser_session.rs`)**: 7 API-Backends (SearXNG, Tavily, Exa, Firecrawl, Brave, Perplexity, Parallel) vor keylosen Scrapern; `BrowserSession::connect_remote_cdp` + Cloud-Browser-Anbieter (Browserbase, Browser Use, Firecrawl).
+- **Native ACP-Engine, MCP-Server-Modus & Remote-Sandboxes (`acp_server.rs`, `mcp_server.rs`, `remote_env.rs`)**: Editor-Anbindung über `hermes acp` (JSON-RPC 2.0 stdio), MCP-Server via `hermes mcp serve` und `POST /api/mcp/serve`, Windows UIA & Linux Computer-Use-Backends sowie SSH (ControlMaster/SCP) + HTTP-Remote-Sandboxes (Modal, Daytona, Vercel) mit SSRF-Schutz.
+- **Messaging- & Comms-Parität (`hermes-platforms`, `comms.rs`, 77 Tools)**: Korrekturen an Discord/Telegram/Slack, native Adapter für Matrix, Signal und E-Mail (IMAP/SMTP) in `NATIVE_PLATFORMS`, sowie neue Opt-in-Tools `email_send`, `email_read` und `sms_send` (Twilio/Vonage/Webhook mit CRLF-/SSRF-Schutz).
+- **40 Provider, Responses/Bedrock/Vertex, Image/Video-Gen & Nous Portal (`hermes-providers`, `image_generation.rs`, `video_generation.rs`, `system_api.rs`)**: Katalog auf 40 Provider erweitert inkl. OpenAI Responses API (`/v1/responses`), AWS Bedrock (SigV4), Google Vertex AI, live `/api/portal`-Subscription-Check, `MultiProviderImageGen`/`MultiProviderVideoGen` + `HttpXaiVideoBackend`.
+- **Gateway- & CLI-Feature-Vollständigkeit**:
+  - Externe Memory-Provider (`Mem0Provider`, `HonchoProvider`, `ByteRoverProvider` in `memory_provider.rs`) inkl. Async-Sync im `memory`-Tool und SSRF-Checks.
+  - Persistente `runs`-Tabelle (`hermes-state`), HTTP-Runs-API (`/api/runs`, `/api/runs/{id}`, `/cancel`) und `hermes peer run|status|stop`.
+  - 5-Modus-Dashboard-Authentifizierung (`token`, `cookie`, `basic`, HMAC-SHA256 `session`, loopback-beschränktes `self_hosted`) inkl. `POST /api/auth/login` und `gateway.token`-DB-Fallback.
+  - Gemeinsamer `PluginSelection`-/`InstallRecord`-Store (`hermes-plugins/src/selection.rs`) zwischen `hermes plugins` CLI und `/api/plugins/*`.
+  - Multi-GPU-VRAM-Aggregation, UMA-/iGPU-Hinweise, `KvPrecision::F16Fallback` und `GrowthPolicy` in `local_models/{hardware,estimator}`.
+  - Live-Kanban-CLI-Dispatch (`hermes kanban dispatch` via `kanban_supervisor::dispatch_once_now`).
+  - Echtes `hermes debug share` / `delete` (Log-Tail-Auslesung, gefixte Secret-Redaktion, Upload zu `paste.rs`/`dpaste.com`/Custom-Endpunkt + `debug-pastes.json`-Ledger).
+  - Concurrent Batch-Runner & Eval-Harness (`eval_batch.rs`, `hermes batch`, `hermes eval` mit `exact`/`substring`/`regex`/`json_keys`-Gradern und JSONL-Trajektorien).
+  - Docker-Update-Kanal (`updater.rs`, validierte Images, Pre-Pull-Backup) und `flake.nix` (`nix` bleibt für Runtime-Self-Update dokumentiertes Deferral).
+
+### Fixed
+- **Debug-Paste Secret-Redaktion (`system_cli.rs`)**: `redact_debug_text` maskiert API-Keys (`sk-`, `ghp_`, `AKIA`, `Bearer ` etc.) jetzt ohne Weitergabe des Secret-Payloads vor Uploads über `hermes debug share`.
+- **Windows-GNU CLI-Stack-Overflow (`main.rs`, `system_cli.rs`)**: `Cli::parse()` und `cmd_completion` laufen mit 16 MiB Stackgröße gegen Überläufe unter dem 2-MiB-Windows-GNU-Standardstack.
+- **Event-Listeners & parallele Test-Isolation (`turn_runtime.rs`, `acp_server.rs`, `hermes-gateway`)**: Multi-Listener `register_agent_event_listener` beseitigt parallele Stream-Hook-Races; einheitliches `ENV_LOCK` (`tokio::sync::Mutex<()>`) und isolierte `RUSTY_HERMES_HOME`-Tempdirs sichern parallele Tests unter Linux und Windows.
+
 ## [0.2.5] - 2026-11-30
 
 ### Security
@@ -21,21 +45,6 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
 - **CI Security Audit (`.github/workflows/ci.yml`)**: Neuer `security-audit`-Job (`rustsec/audit-check@v2`) prüft `Cargo.lock` automatisch auf bekannte RUSTSEC-Advisories.
 
 ### Added
-- **Security-Guard für Skills & Plugins (`skills_guard`, `skill_manage`, `plugins_cli`, `plugins_api`)**: Vollständiger statischer Risiko-Scanner (`hermes-skills/src/guard.rs`), Trust-Level-Policy, reales Skills-Hub-Browsing (`skills.sh`, GitHub-Taps, ClawHub), neues Agent-Tool `skill_manage` sowie Fail-Closed-Guard-Scan bei lokalen/Git-Plugin-Installationen.
-- **Web-Search-API-Backends & Cloud Browser (`web.rs`, `cloud_browser.rs`, `browser_session.rs`)**: 7 API-Backends (SearXNG, Tavily, Exa, Firecrawl, Brave, Perplexity, Parallel) vor keylosen Scrapern; `BrowserSession::connect_remote_cdp` + Cloud-Browser-Anbieter (Browserbase, Browser Use, Firecrawl).
-- **Native ACP-Engine, MCP-Server-Modus & Remote-Sandboxes (`acp_server.rs`, `mcp_server.rs`, `remote_env.rs`)**: Editor-Anbindung über `hermes acp` (JSON-RPC 2.0 stdio), MCP-Server via `hermes mcp serve` und `POST /api/mcp/serve`, Windows UIA & Linux Computer-Use-Backends sowie SSH (ControlMaster/SCP) + HTTP-Remote-Sandboxes (Modal, Daytona, Vercel) mit SSRF-Schutz.
-- **Messaging- & Comms-Parität (`hermes-platforms`, `comms.rs`, 77 Tools)**: Korrekturen an Discord/Telegram/Slack, native Adapter für Matrix, Signal und E-Mail (IMAP/SMTP) in `NATIVE_PLATFORMS`, sowie neue Opt-in-Tools `email_send`, `email_read` und `sms_send` (Twilio/Vonage/Webhook mit CRLF-/SSRF-Schutz).
-- **40 Provider, Responses/Bedrock/Vertex, Image/Video-Gen & Nous Portal (`hermes-providers`, `image_generation.rs`, `video_generation.rs`, `system_api.rs`)**: Katalog auf 40 Provider erweitert inkl. OpenAI Responses API (`/v1/responses`), AWS Bedrock (SigV4), Google Vertex AI, live `/api/portal`-Subscription-Check, `MultiProviderImageGen`/`MultiProviderVideoGen` + `HttpXaiVideoBackend`.
-- **Gateway- & CLI-Feature-Vollständigkeit**:
-  - Externe Memory-Provider (`Mem0Provider`, `HonchoProvider`, `ByteRoverProvider` in `memory_provider.rs`) inkl. Async-Sync im `memory`-Tool und SSRF-Checks.
-  - Persistente `runs`-Tabelle (`hermes-state`), HTTP-Runs-API (`/api/runs`, `/api/runs/{id}`, `/cancel`) und `hermes peer run|status|stop`.
-  - 5-Modus-Dashboard-Authentifizierung (`token`, `cookie`, `basic`, HMAC-SHA256 `session`, loopback-beschränktes `self_hosted`) inkl. `POST /api/auth/login` und `gateway.token`-DB-Fallback.
-  - Gemeinsamer `PluginSelection`-/`InstallRecord`-Store (`hermes-plugins/src/selection.rs`) zwischen `hermes plugins` CLI und `/api/plugins/*`.
-  - Multi-GPU-VRAM-Aggregation, UMA-/iGPU-Hinweise, `KvPrecision::F16Fallback` und `GrowthPolicy` in `local_models/{hardware,estimator}`.
-  - Live-Kanban-CLI-Dispatch (`hermes kanban dispatch` via `kanban_supervisor::dispatch_once_now`).
-  - Echtes `hermes debug share` / `delete` (Log-Tail-Auslesung, gefixte Secret-Redaktion, Upload zu `paste.rs`/`dpaste.com`/Custom-Endpunkt + `debug-pastes.json`-Ledger).
-  - Concurrent Batch-Runner & Eval-Harness (`eval_batch.rs`, `hermes batch`, `hermes eval` mit `exact`/`substring`/`regex`/`json_keys`-Gradern und JSONL-Trajektorien).
-  - Docker-Update-Kanal (`updater.rs`, validierte Images, Pre-Pull-Backup) und `flake.nix` (`nix` bleibt für Runtime-Self-Update dokumentiertes Deferral).
 - **Vollständige Autonome Goals & Session-Inbox (`goal_manage`, `goals_api.rs`, `#view-agents`)**: Neues Agent-Tool `goal_manage` (`list|get|create|complete|pause|resume|wake|cancel`), `DELETE /api/goals/{id}`, `POST /api/goals/{id}/complete`, Per-Goal-Concurrency-Guard (`ACTIVE_GOAL_STEPS`), `pause.active`-ESTOP, Auto-Run-Scheduling (`wake_at`), sowie vollwertige **Autonome Ziele**- und **Session-Inbox**-Panels im Command Center (`Agents`) und `/goal`, `/steer`, `/steer!`-Slash-Befehle.
 - **Telegram Inline-Approval-Buttons (`gateway_server/state.rs`, `approval.rs`)**: Ausstehende Freigaben für `telegram:<chat_id>` senden automatisch interaktive `✅ Einmal` / `🔁 Session` / `⛔ Ablehnen`-Buttons direkt in den Telegram-Chat.
 - **Einheitliches Plattform-Pairing (`inbox_pairing.rs`, `pairing.rs`, `ws_control_api.rs`, UI)**: 15-Minuten-TTL, `POST /api/platforms/pairings/revoke`, Vereinigung von CLI (`/api/pairing/*`) und SQLite-Bot-Pairings, 1-Klick-Freigabe & Widerruf in der Desktop-UI mit Live-WebSocket-Updates.

@@ -7,8 +7,11 @@
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                          (KHTML, like Gecko) Chrome/126.0 Safari/537.36 HermesRust/0.2.5";
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                          (KHTML, like Gecko) Chrome/126.0 Safari/537.36 HermesRust/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Ein Suchtreffer.
 #[derive(Debug, Clone)]

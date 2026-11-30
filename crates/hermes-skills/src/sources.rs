@@ -373,7 +373,10 @@ pub const DEFAULT_GITHUB_TAP_REPOS: &[&str] = &[
 fn shared_hub_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
-        .user_agent("rainbow-hermes-skills-hub/0.2.5")
+        .user_agent(concat!(
+            "rainbow-hermes-skills-hub/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()
         .context("build skills hub HTTP client")
 }
