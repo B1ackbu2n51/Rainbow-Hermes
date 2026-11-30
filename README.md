@@ -14,13 +14,13 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-100%25%20Native-orange?style=for-the-badge&logo=rust" alt="Rust 100% Native">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.2.6-blue?style=for-the-badge" alt="Version v0.2.6"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.3.0-blue?style=for-the-badge" alt="Version v0.3.0"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Based%20on-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Based on Nous Research Hermes Agent"></a>
 </p>
 
-**Rainbow Hermes (Rusty Hermes)** is an independent, **100% native Rust** implementation and Desktop/CLI evolution of [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent), built as a 17-crate Cargo workspace (`0` Electron, `0` mandatory Python/Node.js in the core). It implements the closed learning loop, `skills_guard` security scanner & Skills Hub, hybrid FTS5 + vector session recall, 40-provider routing (Chat Completions, Responses API, Anthropic, Gemini, Bedrock, Vertex AI), native Matrix/Signal/Email/Telegram/Discord/Slack messaging, ACP/MCP server modes, Windows/Linux Computer-Use, remote SSH/Modal/Daytona/Vercel sandboxes, autonomous Goals & live Kanban dispatching, live steering, batch/eval runs, and core tool/plugin workflows natively in Rust (with an optional stdio JSON-RPC Python bridge for external Python plugins such as WhatsApp/WhatsApp Cloud).
+**Rainbow Hermes (Rusty Hermes)** is an independent, **100% native Rust** implementation and Desktop/CLI evolution of [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent), built as a 17-crate Cargo workspace (`0` Electron, `0` mandatory Python/Node.js in the core). It implements the closed learning loop, `skills_guard` security scanner & Skills Hub, hybrid FTS5 + vector session recall, 40-provider routing (Chat Completions, Responses API, Anthropic, Gemini, Bedrock, Vertex AI), **16 native messaging adapters** (Telegram, Discord, Slack, Matrix, Signal, Email IMAP/SMTP, WhatsApp Bridge & WhatsApp Cloud API, Microsoft Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX), ACP/MCP server modes, Windows/Linux Computer-Use, remote SSH/Modal/Daytona/Vercel sandboxes, autonomous Goals & live Kanban dispatching, live steering, OpenClaw migration (`hermes claw`), and batch/eval/RL trajectory runs (`hermes batch` / `hermes eval` / `hermes rl`) natively in Rust (with an optional stdio JSON-RPC Python bridge for legacy Python adapters).
 
 Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `hermes model` or directly in the Desktop UI — no code changes, no lock-in.
 
@@ -33,11 +33,11 @@ Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**,
 <tr><td><b>A real terminal &amp; CLI interface</b></td><td>Full TUI (<code>hermes-tui</code>) and CLI (<code>hermes</code> / <code>hermes-cli</code>) with multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, conversation history, interrupt-and-redirect, and streaming tool output.</td></tr>
 <tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, and Nous Portal (<code>/api/portal</code>), multi-provider Image/Video generation (fal, krea, OpenAI, OpenRouter, xAI, DeepInfra, Meta AI), circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
 <tr><td><b>77 registered tools, 59 toolsets &amp; LoopGuard</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends (SearXNG, Tavily, Exa, Firecrawl, Brave, Perplexity, Parallel + keyfree scrapers), CDP headless &amp; Cloud Browser (Browserbase, Browser Use, Firecrawl), native Windows UIA &amp; Linux Computer-Use, Python code kernel (<code>execute_code</code>), FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover sync), <code>skills_list</code>/<code>skill_view</code>/<code>skill_manage</code>, <code>email_send</code>/<code>email_read</code>/<code>sms_send</code>, <code>delegate_task</code>, <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), and escalating loop recovery (<code>LoopGuard</code>).</td></tr>
-<tr><td><b>ACP Engine, MCP Server &amp; Batch/Eval Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>hermes acp</code>), MCP Server over stdio and Streamable HTTP (<code>hermes mcp serve</code>, <code>POST /api/mcp/serve</code>), remote orchestration (<code>/api/runs</code>, <code>hermes peer run|status|stop</code>), and concurrent JSONL Batch/Eval execution (<code>hermes batch</code>, <code>hermes eval</code> with <code>exact</code>/<code>substring</code>/<code>regex</code>/<code>json_keys</code> graders).</td></tr>
+<tr><td><b>ACP Engine, MCP Server, OpenClaw &amp; RL Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>hermes acp</code>), MCP Server over stdio and hardened fail-closed Streamable HTTP (<code>hermes mcp serve</code>, <code>POST /api/mcp/serve</code>), remote orchestration (<code>/api/runs</code>, <code>hermes peer run|status|stop</code>), OpenClaw workspace/skill migration (<code>hermes claw migrate|cleanup</code>, <code>hermes import-agent openclaw</code>), concurrent JSONL Batch/Eval execution (<code>hermes batch</code>, <code>hermes eval</code>), and built-in RL environments + ShareGPT trajectory exporter/compressor (<code>hermes rl list|run|compress|inspect</code>).</td></tr>
 <tr><td><b>Live Steering &amp; Inter-Agent DMs</b></td><td>Soft &amp; immediate interrupt steering (<code>steer_turn_with_options</code>, <code>steer_applied</code> event) with multimodal attachments, cooperative <code>delegation.pause</code> / <code>delegation.resume</code>, and cross-session direct messages via <code>send_session_message</code> and persistent <code>session_inbox</code> (<code>/api/sessions/{id}/inbox</code>).</td></tr>
 <tr><td><b>Autonomous Goals &amp; Kanban Engine</b></td><td>Long-running autonomous Goals (<code>/goal</code>, <code>goal_manage</code> agent tool, <code>/api/goals</code>, <code>DELETE /api/goals/{id}</code>, <code>POST /api/goals/{id}/complete</code>) with step/token/duration budgets (<code>paused_budget</code>), checkpoints, guardrailed <code>verify_command</code> gates, Command Center <b>Autonomous Goals</b> &amp; <b>Session-Inbox</b> panels, live <code>kanban_supervisor</code> dispatching (<code>kanban.auto_dispatch</code>) with worker PID tracking, result writeback, global ESTOP (<code>pause.active</code>), and time/event wakeups.</td></tr>
 <tr><td><b>Closed learning loop &amp; multi-profile isolation</b></td><td>Isolated per-profile SQLite WAL databases with a 4-connection read pool &amp; versioned migrations (<code>RUSTY_HERMES_PROFILE</code>), hybrid memory search (FTS5 + vector embeddings with RRF), profile-scoped <code>SOUL.md</code>, <code>AGENTS.md</code>, <code>USER.md</code>, <code>MEMORY.md</code>, automatic background memory extraction (<code>memory.auto_extract</code>), portable skills compatible with <a href="https://agentskills.io">agentskills.io</a>, and optional Graphify knowledge-graph MCP.</td></tr>
-<tr><td><b>Local audio &amp; multi-platform messaging</b></td><td>Built-in Faster-Whisper local STT (including PyAV &ge; 19 compatibility shim), Edge / Piper / Kokoro HTTP / Windows SAPI / Cloud TTS, plus native adapters for <b>Telegram</b>, <b>Discord</b>, <b>Slack</b>, <b>Matrix</b>, <b>Signal</b>, <b>Email</b> (IMAP/SMTP), Feishu, and Yuanbao with concurrent per-session <code>BotRunner</code>, live DM steering, unified 15-min TTL pairing, interactive Telegram inline approval buttons (<code>callback_query</code>), and stdio JSON-RPC Python bridge (WhatsApp / WhatsApp Cloud).</td></tr>
+<tr><td><b>Local audio &amp; 16 native messaging adapters</b></td><td>Built-in Faster-Whisper local STT (including PyAV &ge; 19 compatibility shim), Edge / Piper / Kokoro HTTP / Windows SAPI / Cloud TTS, plus 16 native Rust adapters: <b>Telegram</b>, <b>Discord</b>, <b>Slack</b>, <b>Matrix</b>, <b>Signal</b>, <b>Email</b> (IMAP/SMTP), <b>WhatsApp</b> (Bridge REST), <b>WhatsApp Cloud</b>, <b>Microsoft Teams</b>, <b>Google Chat</b>, <b>IRC</b>, <b>LINE</b>, <b>Mattermost</b>, <b>ntfy</b>, <b>BlueBubbles</b>, and <b>SimpleX</b> with canonical anti-spoofing allowlists, concurrent per-session <code>BotRunner</code>, live DM steering, unified 15-min TTL pairing, interactive Telegram inline approval buttons, and optional Python bridge fallback (<code>&lt;platform&gt;.backend=bridge</code>).</td></tr>
 <tr><td><b>OS-Kernel Sandboxing &amp; Zero-Trust Security</b></td><td>OS-kernel process isolation (Windows Job Objects, Unix process groups + <code>RLIMIT_AS</code>, active Linux Landlock LSM via <code>pre_exec</code> across foreground, background <code>ProcessRegistry</code>, <code>execute_code</code>, <code>terminal_exec</code> &amp; RPC <code>shell.exec</code>, plus hardened <code>bwrap</code> <code>--unshare-all</code>/<code>--tmpfs /home</code>/<code>/root</code> and <code>docker</code>/<code>podman</code> <code>--cap-drop=ALL</code>/<code>no-new-privileges</code>/<code>--user=65534:65534</code>), <code>skills_guard</code> static scanner across skills hub &amp; plugin installs, 5-mode Gateway auth (<code>token</code>, <code>cookie</code>, <code>basic</code>, HMAC-SHA256 <code>session</code>, loopback-only <code>self_hosted</code> + <code>POST /api/auth/login</code>), default at-rest secret encryption (Windows DPAPI &amp; Linux/macOS ChaCha20-Poly1305 AEAD backed by OS keyring / isolated <code>0o600</code> external keystore), fail-closed Ed25519-signed staged updater + Docker update channel, expanded secret-path &amp; redirect-aware SSRF guardrails, strict CSP + Markdown remote-media exfiltration blocking, OOB prompt-injection sanitization, Unix PTY <code>Arc&lt;OwnedFd&gt;</code> + <code>SIGKILL</code> escalation, interactive approval gates, and CI <code>cargo audit</code>.</td></tr>
 </table>
 
@@ -49,20 +49,20 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.2.6.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.3.0.exe`** from the latest Release.
 2. Run the installer (GUI or CLI `--dir <path> --cli`). It installs `hermes-desktop.exe` (`rusty-hermes-desktop.exe`), `hermes.exe` (`hermes-cli.exe`), `WebView2Loader.dll`, default skills/plugins, and optionally sets up Python 3.14, Node.js, Faster-Whisper, and Graphify under `%LOCALAPPDATA%\rusty-hermes`.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.2.6
-./hermes-installer-linux-x86_64-v0.2.6
+chmod +x hermes-installer-linux-x86_64-v0.3.0
+./hermes-installer-linux-x86_64-v0.3.0
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.2.6_amd64.deb
+sudo apt install ./rusty-hermes_0.3.0_amd64.deb
 ```
 
 > **Safe Upgrades:** Re-running the installer updates binaries, bundled plugins, skills, and MCP templates while **preserving** your existing `hermes.db`, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
@@ -77,7 +77,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.2.6.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.3.0.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -102,6 +102,8 @@ hermes gateway      # Start the local/messaging gateway
 hermes update       # Check & stage signed GitHub Release, fast-forward Git, or Docker pull updates
 hermes batch        # Run concurrent JSONL task batches and write JSONL trajectories
 hermes eval         # Grade batch runs with exact/substring/regex/json_keys checks
+hermes rl list      # List built-in RL environments (run/compress/inspect ShareGPT JSONL)
+hermes claw migrate # Migrate OpenClaw configs/memories/skills safely (skills_guard gated)
 hermes acp          # Start JSON-RPC 2.0 ACP editor integration server (stdio)
 hermes mcp serve    # Start Hermes as an MCP Server (stdio)
 hermes debug share  # Gather redacted diagnostic logs & upload shareable paste
@@ -134,7 +136,7 @@ Requires **Rust** (Edition 2024 toolchain), **Node.js** (for UI tests), and on W
 cargo check --workspace --all-targets
 cargo clippy --workspace -- -D warnings
 
-# Run Rust & UI test suites
+# Run Rust & UI test suites (81 CLI commands, 77 tools, 59 toolsets, 16 native platforms)
 cargo test --workspace
 node crates/hermes-desktop/tests/ui_controllers_test.mjs
 
@@ -142,9 +144,8 @@ node crates/hermes-desktop/tests/ui_controllers_test.mjs
 cargo run --release -p hermes-dev-tools -- sign-keygen
 $env:HERMES_SIGNING_KEY = "C:\path\to\ed25519-release.key"
 
-# Windows Release Build (Standard or -Variant Both -> .\bin\hermes-installer-v0.2.6.exe + SHA256SUMS.txt[.sig])
+# Windows Release Build (Standard -> .\bin\hermes-installer-v0.3.0.exe + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard
-# Optional: -Variant TL or -Variant Both (includes local-tl/ or ..\Hermes_releases\local-tl if present)
 
 # Linux Release Build via Docker (outputs to .\bin\linux\ + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant Standard
@@ -158,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer & AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, approval gates, gateway token gate, AEAD/DPAPI vault & vulnerability reporting |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.2.6` / `v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.3.0` / `v0.2.6` / `v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Bundled frontend libs, native DLLs, Rust crate license audit & external runtimes |
 | [`src/introduction.md`](src/introduction.md) & [`src/architecture.md`](src/architecture.md) | Rust workspace architecture & design (mdBook under `src/`) |
 | [`src/porting-status.md`](src/porting-status.md) & [`src/implementation.md`](src/implementation.md) | Crate/module reference and parity status |

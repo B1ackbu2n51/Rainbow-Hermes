@@ -110,8 +110,22 @@ impl AuthStore {
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or("auth.json");
-        let tmp_path = path.with_file_name(format!("{fname}.tmp-{}", std::process::id()));
-        std::fs::write(&tmp_path, &json)?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!("{fname}.tmp-{}-{seq}", std::process::id()));
+        {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
 
         // 0o600 best effort (Unix only — Windows file permissions are ignored here).
         #[cfg(not(windows))]
@@ -148,16 +162,30 @@ impl StoreLock {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if !Self::held_by_other(&lock_path)
-                && std::fs::write(&lock_path, std::process::id().to_string()).is_ok()
-            {
-                return Ok(Self { path: lock_path });
+            use std::io::Write as _;
+            if !Self::held_by_other(&lock_path) {
+                // Remove stale lock (e.g. crashed/same-PID) then claim atomically with create_new(true).
+                if Self::can_break_lock(&lock_path) {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
             }
             if Instant::now() >= deadline {
                 return Err(AuthStoreError::LockTimeout(lock_path.display().to_string()));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn can_break_lock(lock_path: &Path) -> bool {
+        lock_path.exists() && !Self::held_by_other(lock_path)
     }
 
     fn lock_path_for(path: &Path) -> PathBuf {
@@ -193,7 +221,11 @@ impl StoreLock {
     fn pid_alive(pid: u32) -> bool {
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("tasklist")
+            let tasklist_exe = std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32").join("tasklist.exe"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tasklist.exe"));
+            let out = std::process::Command::new(tasklist_exe)
                 .args(["/FI", &format!("PID eq {pid}"), "/NH"])
                 .output();
             match out {
@@ -224,7 +256,11 @@ impl StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path); // best effort
+        if let Ok(raw) = std::fs::read_to_string(&self.path)
+            && raw.trim() == std::process::id().to_string()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

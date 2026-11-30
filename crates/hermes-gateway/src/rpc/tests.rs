@@ -711,5 +711,61 @@ mod tests {
         )
         .unwrap();
         assert!(ap_pending["result"]["approvals"].is_array());
+
+        // Vault lock / unlock gating on vault.list(include_values=true)
+        let v_add: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                210,
+                &json!({
+                    "id": 210,
+                    "method": "vault.add",
+                    "params": { "key": "GH_PAT", "value": "ghp_supersecret_99" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(v_add["result"]["ok"], true);
+
+        let v_masked: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                211,
+                &json!({ "id": 211, "method": "vault.list", "params": { "include_values": false } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(!v_masked.to_string().contains("ghp_supersecret_99"));
+
+        let _ = dispatch_rpc(&state, 212, &json!({ "id": 212, "method": "vault.lock" })).await;
+        let v_locked: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                213,
+                &json!({ "id": 213, "method": "vault.list", "params": { "include_values": true } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            v_locked["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("gesperrt")),
+            "locked vault must reject plaintext list: {v_locked}"
+        );
+
+        let _ = dispatch_rpc(&state, 214, &json!({ "id": 214, "method": "vault.unlock" })).await;
+        let v_unlocked: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                215,
+                &json!({ "id": 215, "method": "vault.list", "params": { "include_values": true } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(v_unlocked.to_string().contains("ghp_supersecret_99"));
     }
 }

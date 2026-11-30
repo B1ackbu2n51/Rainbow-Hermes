@@ -15,6 +15,8 @@ pub mod context_mentions;
 pub mod goals;
 /// Batch-Runner, Trajectory-Export & Eval-Harness für Multi-Task-Läufe.
 pub mod eval_batch;
+/// RL-Umgebungen, ShareGPT-Trajektorien-Export & verlustsichere Kompression.
+pub mod rl_env;
 /// Phase 3: Platform-Sender-Registry für `send_message` / `react_to_message`.
 pub mod platform_registry;
 /// Paket 3: Provider-Health & Circuit-Breaker Cooldown für automatisches Fallback-Routing
@@ -310,10 +312,12 @@ impl AgentLoop {
                 {
                     return false;
                 }
-                if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                    if arg[1..].chars().any(|c| c == 'r' || c == 'R') {
-                        return false;
-                    }
+                if arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.len() > 1
+                    && arg[1..].chars().any(|c| c == 'r' || c == 'R')
+                {
+                    return false;
                 }
             }
         } else if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("findstr")) {

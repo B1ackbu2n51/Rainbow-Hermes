@@ -388,8 +388,12 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 /// failure can be reported with the git stderr tail. GIT_TERMINAL_PROMPT=0 keeps non-interactive
 /// runs from hanging on credential prompts.
 fn run_git_clone(source: &str, dest: &Path) -> Result<()> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("Ungültige Git-Quelle '{source}'");
+    }
     let out = std::process::Command::new("git")
-        .args(["clone", source, &dest.to_string_lossy()])
+        .args(["clone", "--", trimmed, &dest.to_string_lossy()])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .context("git nicht gefunden — Git muss für Git-URL-Installationen installiert sein.")?;
@@ -682,12 +686,9 @@ fn cmd_info(db: &StateDb, name: &str) -> Result<i32> {
 mod tests {
     use super::*;
 
-    /// The state-root env hooks are process-global: serialize every test that mutates them.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct EnvGuard {
-        // Held for the whole test so concurrent tests never observe each other's env.
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Held for the whole test so concurrent tests across hermes-cli never observe each other's env.
+        _lock: tokio::sync::MutexGuard<'static, ()>,
         prev_home: Option<String>,
         prev_root: Option<String>,
         prev_profile: Option<String>,
@@ -695,7 +696,7 @@ mod tests {
 
     impl EnvGuard {
         fn set(home: &std::path::Path) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::test_env::ENV_LOCK.blocking_lock();
             let guard = Self {
                 _lock: lock,
                 prev_home: std::env::var("RUSTY_HERMES_HOME").ok(),

@@ -18,6 +18,7 @@ pub struct MatrixAdapter {
     access_token: String,
     user_id: Arc<RwLock<Option<String>>>,
     allowed_rooms: Vec<String>,
+    allowed_senders: Vec<String>,
 }
 
 fn encode_matrix_segment(seg: &str) -> String {
@@ -53,7 +54,17 @@ impl MatrixAdapter {
             access_token: access_token.trim().to_string(),
             user_id: Arc::new(RwLock::new(uid)),
             allowed_rooms,
+            allowed_senders: Vec::new(),
         }
+    }
+
+    pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
+        self.allowed_senders = senders
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
     }
 
     pub async fn resolve_user_id(&self) -> Option<String> {
@@ -153,6 +164,14 @@ impl MatrixAdapter {
                 if let Some(events) = room_val["timeline"]["events"].as_array() {
                     for ev in events {
                         if let Some(pm) = Self::normalize_room_event(room_id, ev, me.as_deref()) {
+                            if !self.allowed_senders.is_empty()
+                                && !self
+                                    .allowed_senders
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(&pm.user_id))
+                            {
+                                continue;
+                            }
                             out.push(pm);
                         }
                     }
@@ -344,5 +363,207 @@ mod tests {
         assert_eq!(msgs[0].text, "Ping");
         assert_eq!(adapter.send("!abc:localhost", "Pong").await.unwrap(), "$sent_msg");
         adapter.react("!abc:localhost", "$e1", "👍").await.unwrap();
+    }
+
+    #[test]
+    fn matrix_ignores_non_text_and_empty_events_and_tracks_reply_id() {
+        let img = json!({
+            "type": "m.room.message",
+            "event_id": "$img",
+            "sender": "@alice:example.org",
+            "content": { "msgtype": "m.image", "body": "pic.png" }
+        });
+        assert!(MatrixAdapter::normalize_room_event("!r:ex", &img, None).is_none());
+
+        let member = json!({
+            "type": "m.room.member",
+            "event_id": "$mem",
+            "sender": "@alice:example.org",
+            "content": { "membership": "join" }
+        });
+        assert!(MatrixAdapter::normalize_room_event("!r:ex", &member, None).is_none());
+
+        let empty = json!({
+            "type": "m.room.message",
+            "event_id": "$emp",
+            "sender": "@alice:example.org",
+            "content": { "msgtype": "m.text", "body": "   " }
+        });
+        assert!(MatrixAdapter::normalize_room_event("!r:ex", &empty, None).is_none());
+
+        let reply = json!({
+            "type": "m.room.message",
+            "event_id": "$rep1",
+            "sender": "@alice:example.org",
+            "content": { "msgtype": "m.text", "body": "Antwort" }
+        });
+        let pm = MatrixAdapter::normalize_room_event("!r:ex", &reply, None).unwrap();
+        assert_eq!(pm.reply_to_message_id.as_deref(), Some("$rep1"));
+    }
+
+    #[tokio::test]
+    async fn matrix_enforces_combined_room_and_case_insensitive_sender_allowlist_with_since_cursor() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_uris = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured_uris);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let cap_req = Arc::clone(&cap_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    cap_req.lock().await.push(first_line);
+                    let body = json!({
+                        "next_batch": "batch_99",
+                        "rooms": {
+                            "join": {
+                                "!other:ex": {
+                                    "timeline": { "events": [{
+                                        "type": "m.room.message", "event_id": "$e0",
+                                        "sender": "@alice:ex",
+                                        "content": { "msgtype": "m.text", "body": "Wrong room" }
+                                    }]}
+                                },
+                                "!ok:ex": {
+                                    "timeline": { "events": [
+                                        {
+                                            "type": "m.room.message", "event_id": "$e1",
+                                            "sender": "@ALICE:ex",
+                                            "content": { "msgtype": "m.text", "body": "Case match" }
+                                        },
+                                        {
+                                            "type": "m.room.message", "event_id": "$e2",
+                                            "sender": "@mallory:ex",
+                                            "content": { "msgtype": "m.text", "body": "Blocked sender" }
+                                        }
+                                    ]}
+                                }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let adapter = MatrixAdapter::new(
+            &format!("http://127.0.0.1:{port}"),
+            "tok",
+            Some("@bot:ex"),
+            vec!["!ok:ex".into()],
+        )
+        .with_allowed_senders(vec!["@alice:ex".into()]);
+
+        let (next, msgs) = adapter.sync_once(Some("batch_1")).await.unwrap();
+        assert_eq!(next.as_deref(), Some("batch_99"));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].user_id, "@ALICE:ex");
+        assert_eq!(msgs[0].text, "Case match");
+        let uris = captured_uris.lock().await;
+        assert!(uris[0].contains("since=batch_1"));
+    }
+
+    #[tokio::test]
+    async fn matrix_propagates_http_errors_and_chunks_long_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let put_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pc = Arc::clone(&put_count);
+        let fm = Arc::clone(&fail_mode);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let pc = Arc::clone(&pc);
+                let fm = Arc::clone(&fm);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break raw.len(); }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    }).unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let (status, body) = if fm.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("401 Unauthorized", json!({"error": "Invalid token"}).to_string())
+                    } else {
+                        if head.starts_with("PUT ") {
+                            pc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        ("200 OK", json!({"event_id": "$ev_ok"}).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let adapter = MatrixAdapter::new(&format!("http://127.0.0.1:{port}"), "tok", None, vec![]);
+        let long = "M".repeat(5500);
+        assert_eq!(adapter.send("!r:ex", &long).await.unwrap(), "$ev_ok");
+        assert_eq!(put_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        fail_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(adapter.sync_once(None).await.unwrap_err().contains("HTTP 401"));
+        assert!(adapter.send("!r:ex", "hi").await.unwrap_err().contains("HTTP 401"));
+        assert!(adapter.react("!r:ex", "$e", "✅").await.unwrap_err().contains("HTTP 401"));
+    }
+
+    #[test]
+    fn matrix_bot_runner_auth_blocks_display_name_spoof() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.set_config("matrix.allowed_users", "@alice:matrix.org").unwrap();
+        assert!(!crate::is_platform_sender_authorized(
+            &db,
+            "matrix",
+            "@attacker:evil.org",
+            Some("@alice:matrix.org"),
+        ));
+        assert!(crate::is_platform_sender_authorized(
+            &db,
+            "matrix",
+            "@Alice:matrix.org",
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn matrix_resolve_user_id_returns_none_when_server_unreachable_and_caches_once_loaded() {
+        let unreachable = MatrixAdapter::new("http://127.0.0.1:9", "tok", None, vec![]);
+        assert!(unreachable.resolve_user_id().await.is_none());
+
+        let preseeded = MatrixAdapter::new("http://127.0.0.1:9", "tok", Some("@preset:ex"), vec![]);
+        assert_eq!(preseeded.resolve_user_id().await.as_deref(), Some("@preset:ex"));
+    }
+
+    #[test]
+    fn matrix_encodes_room_and_event_segments_in_paths() {
+        assert_eq!(crate::percent_encode_segment("!room:example.org"), "%21room%3Aexample.org");
+        assert_eq!(crate::percent_encode_segment("$ev+1/2"), "%24ev%2B1%2F2");
     }
 }

@@ -152,11 +152,61 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), e);
         }
     } else if matches!(name, "fs_read" | "fs_list" | "search_files" | "git_status") {
-        let path = args["path"].as_str().unwrap_or("");
-        if !path.is_empty() && guardrails.path_blocked(path) {
-            let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", path);
-            audit_guardrail_block(db, session_id, name, "safe", &msg);
-            return (name.to_string(), msg);
+        let path = args["path"].as_str().map(str::trim).unwrap_or("");
+        let check_target = if path.is_empty() && matches!(name, "fs_list" | "search_files" | "git_status") {
+            "."
+        } else {
+            path
+        };
+        if !check_target.is_empty()
+            && let Err(e) = guardrails.read_allowed(check_target)
+        {
+            audit_guardrail_block(db, session_id, name, "safe", &e);
+            return (name.to_string(), e);
+        }
+    } else if name == "text_to_speech" {
+        if let Some(p) = args["output_path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(e) = guardrails.write_allowed(p)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if name == "kanban_attach" {
+        let path = args["path"].as_str().map(str::trim).unwrap_or("");
+        if !path.is_empty()
+            && let Err(e) = guardrails.read_allowed(path)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if name == "kanban_attach_url" {
+        if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(e) = guardrails.check_url(url)
+        {
+            audit_guardrail_block(db, session_id, name, "mutating", &e);
+            return (name.to_string(), e);
+        }
+    } else if matches!(name, "yb_send_dm" | "yb_send_sticker") {
+        for candidate in [args["path"].as_str(), args["image_path"].as_str()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(e) = guardrails.read_allowed(candidate) {
+                audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (name.to_string(), e);
+            }
+        }
+        if let Some(arr) = args["media_files"].as_array() {
+            for item in arr {
+                if let Some(p) = item["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && let Err(e) = guardrails.read_allowed(p)
+                {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            }
         }
     } else if name == "browser_exec" {
         if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -187,10 +237,12 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
-        } else if !img_ref.is_empty() && guardrails.path_blocked(img_ref) {
-            let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", img_ref);
-            audit_guardrail_block(db, session_id, name, "safe", &msg);
-            return (name.to_string(), msg);
+        } else if !img_ref.is_empty()
+            && !img_ref.starts_with("data:")
+            && let Err(e) = guardrails.read_allowed(img_ref)
+        {
+            audit_guardrail_block(db, session_id, name, "safe", &e);
+            return (name.to_string(), e);
         }
     }
 
@@ -285,11 +337,8 @@ async fn execute_tool_guarded_inner(
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "PATH,LOCALAPPDATA,TEMP".to_string());
-            let terminal_backend = db
-                .get_config("terminal.backend")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "local".to_string());
+            let backend_cfg = TerminalBackendConfig::from_db_and_env(db);
+            let terminal_backend = backend_cfg.backend.clone();
             let resolved_cwd = if persistent_shell {
                 resolve_effective_terminal_cwd(args["dir"].as_str(), db, session_id)
             } else {
@@ -325,27 +374,6 @@ async fn execute_tool_guarded_inner(
                 wrap_cmd_with_session_env(session_id, raw_cmd)
             } else {
                 raw_cmd.to_string()
-            };
-            let ssh_control_master = db
-                .get_config("terminal.ssh_control_master")
-                .ok()
-                .flatten()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-            let backend_cfg = TerminalBackendConfig {
-                backend: terminal_backend.clone(),
-                docker_container: db.get_config("terminal.docker_container").ok().flatten(),
-                docker_workdir: db.get_config("terminal.docker_workdir").ok().flatten(),
-                docker_shell: db.get_config("terminal.docker_shell").ok().flatten(),
-                ssh_host: db.get_config("terminal.ssh_host").ok().flatten(),
-                ssh_user: db.get_config("terminal.ssh_user").ok().flatten(),
-                ssh_port: db
-                    .get_config("terminal.ssh_port")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.trim().parse::<u16>().ok()),
-                ssh_identity_file: db.get_config("terminal.ssh_identity_file").ok().flatten(),
-                ssh_cwd: db.get_config("terminal.ssh_cwd").ok().flatten(),
-                ssh_control_master,
             };
             match build_isolated_terminal_command(raw_cmd, &base_cmd, &backend_cfg) {
                 Err(err_msg) => {
@@ -909,7 +937,7 @@ async fn execute_tool_guarded_inner(
                     .filter(|n| *n > 0)
                     .unwrap_or(50),
             };
-            let output = match hermes_tools::search_files(&opts) {
+            let output = match hermes_tools::search_files_with_guardrails(&opts, guardrails) {
                 Ok(s) => s,
                 Err(e) => format!("Fehler: {}", e),
             };
@@ -1011,7 +1039,7 @@ async fn execute_tool_guarded_inner(
             } else {
                 format!("web_extract ({} URLs)", urls.len())
             };
-            match hermes_tools::web::web_extract_with_config(&urls, char_limit, &web_cfg, &guardrails).await {
+            match hermes_tools::web::web_extract_with_config(&urls, char_limit, &web_cfg, guardrails).await {
                 Ok(text) => (label, ToolExecutor::clip_tool_output(&text, max_bytes)),
                 Err(e) => (label, format!("Fehler: {}", e)),
             }
@@ -1554,8 +1582,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "image_generate" => {
-            // Active provider seam (NotAvailable default until a later WP injects one).
-            let output = hermes_tools::image_generation::run_image_generate(&args, None);
+            let configs = db.get_all_configs().unwrap_or_default();
+            let output = hermes_tools::image_generation::run_image_generate_with_configs(&args, &configs);
             (
                 "image_generate".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1563,7 +1591,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "video_generate" => {
-            let output = hermes_tools::video_generation::run_video_generate(&args, None);
+            let configs = db.get_all_configs().unwrap_or_default();
+            let output = hermes_tools::video_generation::run_video_generate_with_configs(&args, &configs);
             (
                 "video_generate".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1571,7 +1600,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "xai_video_edit" => {
-            let output = hermes_tools::video_generation::run_xai_video_edit(&args, None);
+            let configs = db.get_all_configs().unwrap_or_default();
+            let output = hermes_tools::video_generation::run_xai_video_edit_with_configs(&args, &configs);
             (
                 "xai_video_edit".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1579,7 +1609,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "xai_video_extend" => {
-            let output = hermes_tools::video_generation::run_xai_video_extend(&args, None);
+            let configs = db.get_all_configs().unwrap_or_default();
+            let output = hermes_tools::video_generation::run_xai_video_extend_with_configs(&args, &configs);
             (
                 "xai_video_extend".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1794,9 +1825,10 @@ async fn execute_tool_guarded_inner(
             )
         }
 
-        // ── WP-1.3b (run B): Browser tool suite → headless Chrome via CDP (upstream canonical names) ──
+        // ── WP-1.3b (run B): Browser tool suite → headless Chrome / Cloud CDP (upstream canonical names) ──
         "browser_exec" => {
-            let output = hermes_tools::run_browser_exec(&args).await;
+            let configs = db.get_all_configs().unwrap_or_default();
+            let output = hermes_tools::run_browser_exec_with_configs(&args, &configs).await;
             (
                 "browser_exec".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),

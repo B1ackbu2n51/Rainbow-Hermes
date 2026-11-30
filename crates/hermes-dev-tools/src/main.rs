@@ -350,4 +350,53 @@ mod wp71b_tests {
         verifier.verify(payload, &sig_bytes).unwrap();
         assert!(verifier.verify(b"tampered manifest\n", &sig_bytes).is_err());
     }
+
+    #[test]
+    fn audit_detects_escaped_paths_arg_format_and_skips_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("escaped.rs"),
+            "let p = \"C:\\\\AI\\\\secret\";\nCommand::new(\"git\").arg(format!(\"{}\", x));\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("mixed.toml"), "a = 1\r\nb = 2\n").unwrap();
+        std::fs::write(dir.path().join("binary.rs"), [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+
+        let f = run_audit(dir.path());
+        assert_eq!(f.checked_files, 3);
+        assert_eq!(f.hardcoded_paths.len(), 1);
+        assert_eq!(f.hardcoded_paths[0].1, 1);
+        assert_eq!(f.shell_interpolation.len(), 1);
+        assert_eq!(f.shell_interpolation[0].1, 2);
+        assert_eq!(f.mixed_line_endings.len(), 1);
+        assert!(f.mixed_line_endings[0].ends_with("mixed.toml"));
+    }
+
+    #[test]
+    fn ed25519_sign_file_error_paths_and_inline_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("SHA256SUMS.txt");
+        let payload = b"abcd  hermes.exe\n";
+        std::fs::write(&manifest, payload).unwrap();
+
+        let (priv_b64, pub_b64) = generate_ed25519_keypair().unwrap();
+        let (_sig_path, sig_b64, pub_out) =
+            sign_file_ed25519(&format!("  {priv_b64}\n"), &manifest).unwrap();
+        assert_eq!(pub_out, pub_b64);
+
+        let pub_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&pub_b64)
+            .unwrap();
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&sig_b64)
+            .unwrap();
+        UnparsedPublicKey::new(&ED25519, pub_bytes)
+            .verify(payload, &sig_bytes)
+            .unwrap();
+
+        assert!(sign_file_ed25519("not!!base64", &manifest).is_err());
+        let bad_pkcs8 = base64::engine::general_purpose::STANDARD.encode(b"too-short");
+        assert!(sign_file_ed25519(&bad_pkcs8, &manifest).is_err());
+        assert!(sign_file_ed25519(&priv_b64, &dir.path().join("missing.txt")).is_err());
+    }
 }

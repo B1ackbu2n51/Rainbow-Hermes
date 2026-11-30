@@ -6,41 +6,40 @@
 |---|---|
 | `hermes-types` | Gemeinsame Typen: `Role`, `Attachment`, JSON-RPC-Envelopes |
 | `hermes-auth` | Credential-Pool & Secret-Store (`AuthStore`, `PooledCredential`, Sanitizer) |
-| `hermes-state` | SQLite-Layer (WAL, FTS5-Volltextsuche, Multi-Profile-Isolation `TASK_PROFILE_DB`, `spawn-ledger.json`) |
-| `hermes-providers` | Inferenz-Anbindung: LM Studio (`127.0.0.1:1234/v1`), Ollama, vLLM, Cloud/Custom-Endpoints, lokale Discovery |
-| `hermes-skills` | Skill-Discovery, Store, Hub-Quellen & Curator |
+| `hermes-state` | SQLite-Layer (WAL + 4 Read-Connections, FTS5 + Vektor-Embeddings mit RRF, Multi-Profile-Isolation `TASK_PROFILE_DB`, DPAPI / ChaCha20-Poly1305 AEAD Secrets, `spawn-ledger.json`) |
+| `hermes-providers` | Inferenz-Anbindung für **40 Provider**: OpenAI Chat Completions & Responses API, Anthropic Messages, Gemini / Vertex AI, AWS Bedrock SigV4, LM Studio, Ollama, vLLM, Custom-Endpoints, lokale Discovery |
+| `hermes-skills` | Skill-Discovery, Store, Hub-Quellen (`skills.sh`, GitHub-Taps, ClawHub), statischer Risiko-Scanner (`skills_guard`) & Curator |
 | `hermes-pm` | Paketverwaltung (`lock`/`install`/`environments`/`downloader`) für `hermes pm` |
-| `hermes-plugins` | Python-Bridge für Plugins (`BridgeClient`, stdio-JSON-RPC) |
-| `hermes-tools` | 71 Tool-Implementierungen: Terminal-Exec, File-Ops, Web, Code-Kernel, CDP-Browser, Kanban, Audio (Whisper/Piper), Vision, TTS |
-| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop`, `turn_loop`, `tool_dispatch`, `tool_schemas`, `prompt`, `turn_runtime`, `skills_runtime`, `delegation_matrix`, `memory_extract`, `approval`, `compression`, `moa`) |
-| `hermes-platforms` | Chat-Plattform-Runtimes (Telegram, Discord, Slack) |
-| `hermes-gateway` | Modularisierter Axum-Server (`gateway_server/*`: REST/SSE/WS, `token_gate`, MCP, Cron, Remote, LM-Monitor, PTY, Audio) + `rpc.rs` + `api_parity.rs` |
-| `hermes-tui` / `hermes-cli` / `hermes-desktop` / `hermes-installer` / `hermes-dev-tools` | Endbenutzer-Binaries (TUI, CLI, WebView2-Desktop, Offline-Installer, Dev-Tools) |
-| `hermes-testkit` | Test-Harness: `GatewayRig` / `GoldenRun` / `MockProvider` (test-only) |
+| `hermes-plugins` | Native Plugin-Auswahl (`PluginSelection`) & Python-Bridge (`BridgeClient`, stdio JSON-RPC) |
+| `hermes-tools` | **77 registrierte Tools in 59 Toolsets**: Shell/Process-Registry + SSH/Modal/Daytona/Vercel, File-Ops, 7 Web-APIs + Scraper, Code-Kernel, CDP & Cloud Browser, Windows UIA & Linux Computer-Use, Kanban (15), Audio, Vision, TTS, Image/Video-Gen, Comms |
+| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop`, `turn_loop`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `skills_runtime`, `delegation_matrix`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, `loop_guard`, `eval_batch`, `rl_env`) |
+| `hermes-platforms` | **16 native Chat-Plattform-Runtimes** (Telegram, Discord, Slack, Matrix, Signal, E-Mail, WhatsApp/Cloud, Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX) |
+| `hermes-gateway` | Modularisierter Axum-Server (`gateway_server/*` 16 Module: REST/SSE/WS, `token_gate` 5 Auth-Modi, MCP-Server/-Client, ACP, Cron, Remote, Goals, Kanban, LM-Monitor, PTY, Audio, Ed25519-Updater) + `rpc/` + `api_parity` |
+| `hermes-tui` / `hermes-cli` / `hermes-desktop` / `hermes-installer` / `hermes-dev-tools` | Endbenutzer-Binaries (TUI, 81-Subcommand CLI inkl. OpenClaw/Batch/Eval/RL, WebView-Desktop, Windows/Linux-Offline-Installer, Dev-Audit & Signierung) |
+| `hermes-testkit` | Test-Harness: `GatewayRig` / `GoldenRun` / `MockProvider` / `cli_golden` (test-only) |
 
 ## Datenfluss (Chat-Turn)
 
 ```
-UI (WebView2 / Browser) ──HTTP/SSE/WS──▶ Axum-Router (GatewayServer::create_router)
-                                               │  token_gate (Loopback-exempt, sonst Bearer/?token=)
+UI (WebView / Browser) ──HTTP/SSE/WS──▶ Axum-Router (GatewayServer::create_router)
+                                               │  token_gate (5 Auth-Modi, Host/Origin/CSRF-Prüfung)
                                                ▼
                                         TurnGate + AgentLoop::run_turn_with_overrides_and_attachments
-                                               │  Tools via hermes-tools (71 Schemas, Guardrails, Approvals)
+                                               │  Tools via hermes-tools (77 Schemas / 59 Toolsets, Guardrails, Approvals)
                                                ▼
-                                        InferenceProvider ──▶ LM Studio / Ollama / Custom / Cloud
+                                        InferenceProvider ──▶ LM Studio / Ollama / 40 Provider (Chat, Responses, Anthropic, Gemini, Bedrock, Vertex)
                                                │
                                                ▼
-                                        StateDb (SQLite: sessions, messages+reasoning, FTS5, configs, profiles)
+                                        StateDb (SQLite WAL: sessions, messages+reasoning, FTS5+Vectors, encrypted configs, profiles)
 ```
 
 ## Zustandsverwaltung
 
 - **Default-Profil:** `%LOCALAPPDATA%\rusty-hermes\hermes.db` (Windows) bzw. `~/.hermes/hermes.db` (oder `RUSTY_HERMES_HOME`).
 - **Profile:** `RUSTY_HERMES_PROFILE=<name>` bzw. Header `X-Hermes-Profile` → isolierte DB unter `profiles\<name>\hermes.db` inkl. eigener `SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`.
-- **Migrations:** idempotente `ALTER TABLE`-Statements + FTS5-Rebuild — Legacy-DBs migrieren beim Öffnen.
+- **Migrations & Verschlüsselung:** idempotente Schema-Migrationen (`CURRENT_SCHEMA_VERSION = 2`) + FTS5-Rebuild; sensible Keys automatisch via DPAPI bzw. ChaCha20-Poly1305 AEAD (`OS Keyring` / `0o600` Keystore) geschützt.
 
 ## Sicherheit
 
-- Gateway bindet lokal auf `127.0.0.1` (CLI) bzw. `0.0.0.0` (Desktop, für LAN/VPN).
-- Ohne gesetztes `HERMES_GATEWAY_TOKEN` wird bei Non-Loopback-Bind ein zufälliges Session-Token generiert. Loopback-Clients bleiben ausgenommen; Remote-Geräte senden `?token=` oder Bearer (konstant-time geprüft).
-- Remote-Support nutzt Einmal-Tokens mit Consent und 30-Minuten-TTL.
+- CLI-Gateway bindet standardmäßig auf `127.0.0.1` (Desktop auf `0.0.0.0` bzw. Loopback je Konfiguration). Fünf konfigurierbare Auth-Modi (`token`, `cookie` `HttpOnly; SameSite=Strict`, `basic`, HMAC-SHA256 `session`, loopback-only `self_hosted`) mit Fail-Closed `401` für Non-Loopback-Requests und optionaler Loopback-Pflicht über `HERMES_REQUIRE_TOKEN_ON_LOOPBACK=1`.
+- OS-Kernel- & Container-Sandboxing (`Windows Job Objects`, **aktives Linux Landlock LSM** in `pre_exec`, gehärtetes `bwrap`/`docker`/`podman`), `DEFAULT_BLOCKED_PATHS`, `Policy::none()` SSRF-Schutz, `skills_guard`, strikte Tauri-CSP & UI `data-*`-Bindung sowie fail-closed **Ed25519-signierter Staged Updater**. Siehe [`SECURITY.md`](../SECURITY.md).

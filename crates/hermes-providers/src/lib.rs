@@ -47,6 +47,7 @@ impl InferenceProvider {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(connect_secs))
             .read_timeout(Duration::from_secs(idle_secs))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
 
@@ -182,9 +183,26 @@ impl InferenceProvider {
     }
 
     fn is_local_openai_endpoint(&self) -> bool {
-        let b = self.base_url.to_ascii_lowercase();
-        b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
-            || b.contains(":1234") || b.contains(":11434") || b.contains(":8080") || b.contains(":8000")
+        let Ok(url) = reqwest::Url::parse(self.base_url.trim()) else {
+            return false;
+        };
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let clean = host.trim_start_matches('[').trim_end_matches(']');
+        matches!(clean, "127.0.0.1" | "localhost" | "::1")
+            || matches!(url.port(), Some(1234 | 11434 | 8080 | 8000))
+    }
+
+    fn is_anthropic_host(&self) -> bool {
+        reqwest::Url::parse(self.base_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.anthropic.com")))
+            .unwrap_or(false)
+    }
+
+    /// Blocks leaking packed AWS Bedrock credentials (`AKIA...:secret:region`) as an OpenAI Bearer token.
+    fn is_packed_aws_key(key: &str) -> bool {
+        let t = key.trim();
+        (t.starts_with("AKIA") || t.starts_with("ASIA")) && t.split(':').count() >= 3
     }
 
     fn apply_reasoning_options(&self, body: &mut Value, effort: Option<ReasoningEffort>) {
@@ -205,8 +223,8 @@ impl InferenceProvider {
     }
 
     fn anthropic_messages_url(&self) -> String {
-        let base = self.base_url.trim_end_matches('/');
-        if base.ends_with("/v1") || base.contains("api.anthropic.com/v1") {
+        let base = protocols::strip_protocol_fragment(&self.base_url);
+        if base.ends_with("/v1") || (self.is_anthropic_host() && base.contains("api.anthropic.com/v1")) {
             format!("{}/messages", base)
         } else {
             format!("{}/v1/messages", base)
@@ -270,6 +288,13 @@ impl InferenceProvider {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Auth,
+                    status: Some(401),
+                    message: "AWS Bedrock-Credentials dürfen nicht als OpenAI-Bearer-Token gesendet werden (URL/Protokoll prüfen).".to_string(),
+                });
+            }
             req = req.bearer_auth(key);
         }
 
@@ -383,8 +408,7 @@ impl InferenceProvider {
         }
         if let Some(tier) = opts.service_tier
             && let Some(api_tier) = tier.as_api_str()
-            && !self.base_url.contains("127.0.0.1")
-            && !self.base_url.contains("localhost")
+            && !self.is_local_openai_endpoint()
         {
             body["service_tier"] = json!(api_tier);
         }
@@ -398,7 +422,7 @@ impl InferenceProvider {
             }
         } else if let Some(ref cache_key) = opts.prompt_cache_key {
             let trimmed: String = cache_key.trim().chars().take(64).collect();
-            if !trimmed.is_empty() && !self.base_url.contains("anthropic.com") {
+            if !trimmed.is_empty() && !self.is_anthropic_host() {
                 body["prompt_cache_key"] = json!(trimmed);
             }
         }
@@ -418,6 +442,13 @@ impl InferenceProvider {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Auth,
+                    status: Some(401),
+                    message: "AWS Bedrock-Credentials dürfen nicht als OpenAI-Bearer-Token gesendet werden (URL/Protokoll prüfen).".to_string(),
+                });
+            }
             req = req.bearer_auth(key);
         }
 
@@ -692,6 +723,7 @@ impl InferenceProvider {
         use futures_util::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
+        const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
                 let (kind, detail) =
@@ -708,6 +740,13 @@ impl InferenceProvider {
                 buf.drain(..=pos);
                 let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                 on_line(&line);
+            }
+            if buf.len() > MAX_SSE_LINE_BYTES {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Other,
+                    status: Some(status_u16),
+                    message: format!("{label}-Stream-Fehler: Einzelzeile überschreitet {MAX_SSE_LINE_BYTES} Bytes"),
+                });
             }
         }
         if !buf.is_empty() {

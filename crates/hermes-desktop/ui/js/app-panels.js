@@ -3181,7 +3181,7 @@
                 const sel = document.getElementById("remote-server-select");
                 if (sel) {
                     // F-09: Fallback ist der tatsächliche Origin dieser Instanz, kein harter Port
-                    sel.innerHTML = `<option value="${window.location.origin}">${window.location.origin} (Standard)</option>`;
+                    sel.innerHTML = `<option value="${escapeHtml(window.location.origin)}">${escapeHtml(window.location.origin)} (Standard)</option>`;
                 }
             }
             updateRemoteTargetUrls();
@@ -3267,7 +3267,7 @@
                     abortBtn.style.display = "inline-block";
 
                     seenRemoteEventIds.clear();
-                    stream.innerHTML = `<div style="color:#38bdf8; font-weight:600;">[Token Aktiv] ${data.token} erstellt. Gültig für 10 Minuten.</div>`;
+                    stream.innerHTML = `<div style="color:#38bdf8; font-weight:600;">[Token Aktiv] ${escapeHtml(data.token)} erstellt. Gültig für 10 Minuten.</div>`;
 
                     startRemoteSessionPolling();
                 } else {

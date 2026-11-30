@@ -716,3 +716,95 @@ fn indent(s: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn cmd_kanban_full_lifecycle_and_pause_gate() {
+        let _lock = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = Arc::new(hermes_agent::AgentLoop::new(db.clone()));
+        let board = Some("cli-unit-board".to_string());
+
+        cmd_kanban(db.clone(), agent.clone(), board.clone(), KanbanAction::Init)
+            .await
+            .unwrap();
+        cmd_kanban(
+            db.clone(),
+            agent.clone(),
+            board.clone(),
+            KanbanAction::Create {
+                title: "Build test".into(),
+                body: Some("Details".into()),
+                assignee: Some("worker".into()),
+                parent: vec![],
+                tenant: None,
+                priority: 1,
+                triage: false,
+                created_by: "tester".into(),
+                initial_status: "running",
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let kb = KanbanBoard::open_for_board(board.as_deref()).unwrap();
+        let tasks = kb.list_tasks(&ListFilter::default()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        let tid = tasks[0].id.clone();
+        drop(kb);
+
+        cmd_kanban(
+            db.clone(),
+            agent.clone(),
+            board.clone(),
+            KanbanAction::Comment {
+                task_id: tid.clone(),
+                text: vec!["progress".into()],
+                author: Some("worker".into()),
+            },
+        )
+        .await
+        .unwrap();
+        cmd_kanban(
+            db.clone(),
+            agent.clone(),
+            board.clone(),
+            KanbanAction::Complete {
+                task_ids: vec![tid.clone()],
+                result: Some("done".into()),
+                summary: Some("verified".into()),
+                metadata: None,
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let kb = KanbanBoard::open_for_board(board.as_deref()).unwrap();
+        assert_eq!(kb.get_task(&tid).unwrap().unwrap().status, "done");
+        drop(kb);
+
+        // pause.active ESTOP skips dispatch cleanly
+        db.set_config("pause.active", r#"{"at":"2026-11-30"}"#).unwrap();
+        cmd_kanban(
+            db,
+            agent,
+            board,
+            KanbanAction::Dispatch {
+                dry_run: false,
+                max: Some(2),
+                failure_limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}

@@ -141,7 +141,7 @@ impl PairingStore {
         if let Some(entries) = pending.get_mut("entries").and_then(Value::as_object_mut) {
             entries.retain(|_, e| e.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0) > now);
         }
-        self.save_pending(&platform, &pending);
+        self.save_pending(platform, &pending);
         pending
     }
 
@@ -221,7 +221,7 @@ impl PairingStore {
 
         // Pending-Eintrag entfernen.
         entries.remove(&user_id);
-        self.save_pending(&platform, &pending);
+        self.save_pending(platform, &pending);
 
         Some(json!({
             "platform": platform,
@@ -431,12 +431,17 @@ async fn pairing_approve_handler(
         );
         return Json(json!({ "ok": true, "user": user }));
     }
+    let req_plat = body.platform.trim();
+    if !req_plat.is_empty()
+        && let Ok(pending_rows) = state.db.list_pending_pairings(None)
+        && pending_rows
+            .iter()
+            .any(|r| r.code.eq_ignore_ascii_case(body.code.trim()) && !r.platform.eq_ignore_ascii_case(req_plat))
+    {
+        return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
+    }
     if let Ok(Some(rec)) = state.db.approve_pairing_code(&body.code) {
-        if !body.platform.trim().is_empty()
-            && !rec.platform.eq_ignore_ascii_case(body.platform.trim())
-        {
-            // Restore if wrong platform was submitted? Actually approve only when platform matches.
-            let _ = state.db.revoke_platform_pairing(&rec.platform, &rec.user_id);
+        if !req_plat.is_empty() && !rec.platform.eq_ignore_ascii_case(req_plat) {
             return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
         }
         let _ = state.event_bus.send(
@@ -610,5 +615,68 @@ mod tests {
         assert!(!raw.contains(&code), "plaintext code found on disk");
         assert!(raw.contains("code_hash"));
         cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_approve_handler_preserves_pending_code_on_platform_mismatch() {
+        let _guard = crate::test_env::ENV_LOCK.lock().await;
+        let (file_store, dir) = tmp_store("mismatch");
+        let code_file = file_store.generate_code("telegram", "u_file", "Alice").unwrap();
+        assert!(file_store.approve_code("discord", &code_file).is_none());
+        assert_eq!(file_store.list_pending(Some("telegram")).len(), 1);
+        assert!(file_store.approve_code("telegram", &code_file).is_some());
+        cleanup(&dir);
+
+        let home = tempfile::tempdir().unwrap();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("RUSTY_HERMES_HOME", v) },
+                    None => unsafe { std::env::remove_var("RUSTY_HERMES_HOME") },
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("RUSTY_HERMES_HOME"));
+        unsafe { std::env::set_var("RUSTY_HERMES_HOME", home.path()) };
+
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let rec = db
+            .get_or_create_pairing_code("telegram", "u_sql", "chat_sql", Some("Bob"))
+            .unwrap();
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let app_state = crate::AppState::new(agent, std::sync::Arc::clone(&db), remote, 8808);
+
+        let Json(bad_resp) = pairing_approve_handler(
+            axum::extract::State(app_state.clone()),
+            Json(ApproveBody {
+                platform: "discord".to_string(),
+                code: rec.code.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_resp["ok"], false, "{bad_resp}");
+        assert!(
+            bad_resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("mismatch")),
+            "{bad_resp}"
+        );
+        // Pending code must NOT have been consumed or marked approved by mismatching attempt.
+        let pending = db.list_pending_pairings(Some("telegram")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].code, rec.code);
+
+        let Json(ok_resp) = pairing_approve_handler(
+            axum::extract::State(app_state),
+            Json(ApproveBody {
+                platform: "telegram".to_string(),
+                code: rec.code.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(ok_resp["ok"], true, "{ok_resp}");
+        assert!(db.is_platform_user_paired("telegram", "u_sql").unwrap());
     }
 }

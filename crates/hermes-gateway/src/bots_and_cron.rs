@@ -488,19 +488,36 @@ impl MessagingManager {
             },
         );
 
-        map.insert(
-            "slack".to_string(),
-            PlatformInfo {
-                id: "slack".to_string(),
-                name: "Slack App".to_string(),
-                enabled: false,
-                running: false,
-                token_set: false,
-                allowlist: vec![],
-                webhook_url: None,
-                last_activity: None,
-            },
-        );
+        for (id, name) in [
+            ("slack", "Slack App"),
+            ("matrix", "Matrix"),
+            ("signal", "Signal"),
+            ("email", "Email (IMAP/SMTP)"),
+            ("whatsapp", "WhatsApp"),
+            ("whatsapp_cloud", "WhatsApp Cloud API"),
+            ("teams", "Microsoft Teams"),
+            ("google_chat", "Google Chat"),
+            ("irc", "IRC"),
+            ("line", "LINE Messaging"),
+            ("mattermost", "Mattermost"),
+            ("ntfy", "ntfy"),
+            ("bluebubbles", "BlueBubbles (iMessage)"),
+            ("simplex", "SimpleX Chat"),
+        ] {
+            map.insert(
+                id.to_string(),
+                PlatformInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    enabled: false,
+                    running: false,
+                    token_set: false,
+                    allowlist: vec![],
+                    webhook_url: None,
+                    last_activity: None,
+                },
+            );
+        }
 
         map.insert(
             "webhooks".to_string(),

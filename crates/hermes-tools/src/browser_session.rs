@@ -188,9 +188,10 @@ pub fn http_get(url: &str) -> Result<String> {
         }
         body.truncate(cl);
     } else if chunked {
+        const MAX_CHUNKED_BODY_BYTES: usize = 32 * 1024 * 1024;
         let mut decoded: Vec<u8> = Vec::new();
         loop {
-            // Wait for a complete size line.
+            // Wait for a complete size line ending with `\n`.
             loop {
                 if body.contains(&b'\n') {
                     break;
@@ -205,6 +206,9 @@ pub fn http_get(url: &str) -> Result<String> {
                     ));
                 }
                 body.extend_from_slice(&tmp[..n]);
+                if body.len() > MAX_CHUNKED_BODY_BYTES {
+                    return Err(anyhow!("HTTP GET {url}: chunked response too large"));
+                }
             }
             let line_end = body.iter().position(|&b| b == b'\n').unwrap();
             let size_token = String::from_utf8_lossy(&body[..line_end])
@@ -218,11 +222,23 @@ pub fn http_get(url: &str) -> Result<String> {
             if size == 0 {
                 break;
             }
-            // Wait for the full chunk data plus its trailing CRLF.
-            let need = line_end + 2 + size + 2;
+            if size > MAX_CHUNKED_BODY_BYTES
+                || decoded.len().saturating_add(size) > MAX_CHUNKED_BODY_BYTES
+            {
+                return Err(anyhow!("HTTP GET {url}: chunked body exceeds limit"));
+            }
+            let data_start = line_end + 1;
+            let data_end = data_start
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("HTTP GET {url}: chunk size overflow"))?;
+            let min_need = data_end.saturating_add(1);
             loop {
-                if body.len() >= need {
-                    break;
+                if body.len() >= min_need {
+                    let has_crlf = body.get(data_end..data_end + 2) == Some(b"\r\n");
+                    let has_lf = body.get(data_end) == Some(&b'\n');
+                    if has_crlf || has_lf || body.len() >= data_end + 2 {
+                        break;
+                    }
                 }
                 let mut tmp = [0u8; 16 * 1024];
                 let n = stream
@@ -235,8 +251,15 @@ pub fn http_get(url: &str) -> Result<String> {
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
-            decoded.extend_from_slice(&body[line_end + 2..line_end + 2 + size]);
-            body.drain(..need);
+            decoded.extend_from_slice(&body[data_start..data_end]);
+            let consume = if body.get(data_end..data_end + 2) == Some(b"\r\n") {
+                data_end + 2
+            } else if body.get(data_end) == Some(&b'\n') {
+                data_end + 1
+            } else {
+                data_end
+            };
+            body.drain(..consume);
         }
         return Ok(String::from_utf8_lossy(&decoded).to_string());
     } else {
@@ -361,6 +384,8 @@ pub struct BrowserSession {
     state: Option<Launched>,
     dialogs: Vec<PendingDialog>,
     dialog_seq: u64,
+    cloud_provider: Option<String>,
+    cloud_session_id: Option<String>,
 }
 
 impl std::fmt::Debug for BrowserSession {
@@ -369,6 +394,8 @@ impl std::fmt::Debug for BrowserSession {
             .field("id", &self.id)
             .field("launched", &self.state.is_some())
             .field("pending_dialogs", &self.dialogs.len())
+            .field("cloud_provider", &self.cloud_provider)
+            .field("cloud_session_id", &self.cloud_session_id)
             .finish()
     }
 }
@@ -387,12 +414,24 @@ impl BrowserSession {
             state: None,
             dialogs: Vec::new(),
             dialog_seq: 0,
+            cloud_provider: None,
+            cloud_session_id: None,
         }
     }
 
     /// True when Chrome is running and the CDP connection is established.
     pub fn is_launched(&self) -> bool {
         self.state.is_some()
+    }
+
+    /// Active cloud browser provider name, if attached to a remote/cloud browser session.
+    pub fn cloud_provider(&self) -> Option<&str> {
+        self.cloud_provider.as_deref()
+    }
+
+    /// Active cloud browser provider session ID, if created via `cloud_browser`.
+    pub fn cloud_session_id(&self) -> Option<&str> {
+        self.cloud_session_id.as_deref()
     }
 
     /// The active tab (target) id of the launched session, if any.
@@ -592,6 +631,27 @@ impl BrowserSession {
         if self.state.is_some() {
             return Ok(());
         }
+        let parsed = reqwest::Url::parse(ws_url.trim())
+            .with_context(|| format!("Ungültige Remote-CDP-URL: {ws_url}"))?;
+        if !matches!(parsed.scheme(), "ws" | "wss") {
+            return Err(anyhow!(
+                "Remote-CDP-URL muss ws:// oder wss:// verwenden (bekam '{}')",
+                parsed.scheme()
+            ));
+        }
+        if let Some(host) = parsed.host_str() {
+            let clean = host.trim_start_matches('[').trim_end_matches(']');
+            if clean.eq_ignore_ascii_case("metadata.google.internal")
+                || clean.eq_ignore_ascii_case("metadata.goog")
+            {
+                return Err(anyhow!("Cloud-Metadata-Ziel '{host}' als Remote-CDP blockiert"));
+            }
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>()
+                && crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip)
+            {
+                return Err(anyhow!("Cloud-Metadata-IP '{ip}' als Remote-CDP blockiert"));
+            }
+        }
         let mut client = tokio::time::timeout(CDP_CONNECT_TIMEOUT, CdpClient::connect(ws_url))
             .await
             .map_err(|_| anyhow!("Remote-CDP-Handshake Timeout für {ws_url}"))??;
@@ -616,6 +676,85 @@ impl BrowserSession {
             self.launch().await?;
         }
         Ok(())
+    }
+
+    /// Lazy launch honoring config/env backend selection (`local`, `remote_cdp`,
+    /// `browserbase`, `browser_use`, `firecrawl`, `cloud`, `auto`).
+    pub async fn ensure_launched_with_configs(
+        &mut self,
+        configs: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        if self.is_launched() {
+            return Ok(());
+        }
+        let cfg_or_env = |k: &str, ek: &str| -> Option<String> {
+            configs
+                .get(k)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var(ek)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        };
+
+        if let Some(remote_ws) = cfg_or_env("browser.remote_cdp_url", "BROWSER_REMOTE_CDP_URL") {
+            self.connect_remote_cdp(&remote_ws).await?;
+            self.cloud_provider = Some("remote_cdp".to_string());
+            self.cloud_session_id = None;
+            return Ok(());
+        }
+
+        let backend = cfg_or_env("browser.backend", "BROWSER_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match backend.as_str() {
+            "browserbase" | "browser_use" | "browseruse" | "firecrawl" | "cloud" => {
+                let provider_override = if backend == "cloud" {
+                    None
+                } else {
+                    Some(backend.as_str())
+                };
+                let cloud_sess =
+                    crate::cloud_browser::create_cloud_browser_session(configs, provider_override)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                self.connect_remote_cdp(&cloud_sess.cdp_ws_url).await?;
+                self.cloud_provider = Some(cloud_sess.provider);
+                self.cloud_session_id = Some(cloud_sess.session_id);
+                Ok(())
+            }
+            "auto" => match self.launch().await {
+                Ok(()) => Ok(()),
+                Err(local_err) => {
+                    let has_cloud_key =
+                        cfg_or_env("BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY").is_some()
+                            || cfg_or_env("BROWSER_USE_API_KEY", "BROWSER_USE_API_KEY").is_some()
+                            || cfg_or_env("FIRECRAWL_API_KEY", "FIRECRAWL_API_KEY").is_some();
+                    if !has_cloud_key {
+                        return Err(local_err);
+                    }
+                    let cloud_sess =
+                        crate::cloud_browser::create_cloud_browser_session(configs, None)
+                            .await
+                            .map_err(|cloud_err| {
+                                anyhow!(
+                                    "Lokaler Chrome fehlgeschlagen ({local_err}); Cloud-Browser-Fallback ebenfalls fehlgeschlagen: {cloud_err}"
+                                )
+                            })?;
+                    self.connect_remote_cdp(&cloud_sess.cdp_ws_url).await?;
+                    self.cloud_provider = Some(cloud_sess.provider);
+                    self.cloud_session_id = Some(cloud_sess.session_id);
+                    Ok(())
+                }
+            },
+            "" | "local" => self.launch().await,
+            other => Err(anyhow!(
+                "Unbekanntes browser.backend '{other}' (erlaubt: local, auto, cloud, browserbase, browser_use, firecrawl)"
+            )),
+        }
     }
 
     /// Drains already-queued spontaneous CDP events. `Page.javascriptDialogOpening` events
@@ -728,9 +867,26 @@ impl BrowserSession {
             .await
     }
 
+    /// Prüft erlaubte Navigations-Schemes (blockt file://, javascript:, chrome:// etc.).
+    pub fn validate_navigation_url(url: &str) -> Result<()> {
+        let lower = url.trim().to_ascii_lowercase();
+        if lower == "about:blank"
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:text/")
+        {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "Browser-Navigation zu unsicherem URL-Scheme blockiert (nur http/https/about:blank/data:text erlaubt): {url}"
+            ))
+        }
+    }
+
     /// Navigates the active tab to `url` (Page.navigate). Returns the CDP result object.
     pub async fn navigate(&mut self, url: &str) -> Result<Value> {
         use crate::browser_cdp::page_navigate_params;
+        Self::validate_navigation_url(url)?;
         self.ensure_launched().await?;
         self.send_raw("Page.navigate", page_navigate_params(url))
             .await
@@ -799,6 +955,8 @@ impl BrowserSession {
     /// temp user-data-dir. Idempotent — closing an un-launched (or already closed) session
     /// is a no-op `Ok`.
     pub fn close(&mut self) -> Result<()> {
+        self.cloud_provider = None;
+        self.cloud_session_id = None;
         let Some(mut launched) = self.state.take() else {
             return Ok(()); // idempotent: nothing to close
         };
@@ -1004,5 +1162,65 @@ mod tests {
         let exists = marker.exists();
         let _ = std::fs::remove_dir_all(&persistent_dir);
         assert!(exists, "persistent user_data_dir must survive close()");
+    }
+
+    #[tokio::test]
+    async fn connect_remote_cdp_rejects_non_ws_schemes_and_cloud_metadata_ssrf() {
+        let mut sess = BrowserSession::new("remote-sec");
+        for bad in [
+            "http://127.0.0.1:9222/json",
+            "https://example.com/cdp",
+            "file:///tmp/sock",
+            "ws://169.254.169.254/devtools/browser/1",
+            "wss://metadata.google.internal/devtools/browser/1",
+        ] {
+            assert!(
+                sess.connect_remote_cdp(bad).await.is_err(),
+                "connect_remote_cdp must reject '{bad}'"
+            );
+            assert!(!sess.is_launched());
+        }
+    }
+
+    #[test]
+    fn validate_navigation_url_blocks_dangerous_schemes_and_http_get_handles_chunked() {
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:application/octet-stream;base64,AA==",
+            "chrome://settings",
+            "about:config",
+        ] {
+            assert!(
+                BrowserSession::validate_navigation_url(bad).is_err(),
+                "validate_navigation_url must reject '{bad}'"
+            );
+        }
+        assert!(BrowserSession::validate_navigation_url("data:text/html,%3Ch1%3Eok%3C/h1%3E").is_ok());
+        assert!(BrowserSession::validate_navigation_url("https://example.com").is_ok());
+        assert!(BrowserSession::validate_navigation_url("http://127.0.0.1:9222").is_ok());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "5\r\nHello\r\n",
+                "6\r\n World\r\n",
+                "0\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+        let body = http_get(&format!("http://127.0.0.1:{port}/json")).unwrap();
+        assert_eq!(body, "Hello World");
+        handle.join().unwrap();
     }
 }

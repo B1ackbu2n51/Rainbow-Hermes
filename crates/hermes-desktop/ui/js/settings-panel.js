@@ -220,7 +220,7 @@
                         { key: 'toolsets', label: 'Enabled Toolsets', hint: 'Aktivierte Werkzeuggruppen.', type: 'text', def: 'core, filesystem, terminal, web, git' }
                     ]},
                     { id: 'terminal', title: 'Terminal-Backend', fields: [
-                        { key: 'terminal.backend', label: 'Execution Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh).', type: 'select', options: ['local', 'docker', 'ssh'], def: 'local' },
+                        { key: 'terminal.backend', label: 'Execution Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh/modal/daytona/vercel).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },
                         { key: 'terminal.docker_container', label: 'Docker Container-Name / ID', hint: 'Pflichtfeld bei Backend "docker" (ausgeführt via docker exec -i).', type: 'text', def: '' },
                         { key: 'terminal.docker_workdir', label: 'Docker Arbeitsverzeichnis', hint: 'Optionaler Container-Pfad für docker exec -w.', type: 'text', def: '' },
                         { key: 'terminal.ssh_host', label: 'SSH Zielhost (user@host)', hint: 'Pflichtfeld bei Backend "ssh" (nicht-interaktives BatchMode=yes).', type: 'text', def: '' },

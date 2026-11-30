@@ -118,21 +118,81 @@ fn custom_endpoint_key_env(identity: &str) -> String {
 }
 
 /// `base_url` must carry scheme + host (upstream's urlparse check, without a URL dependency).
+/// `base_url` must carry an http/https scheme, non-empty host, and must not point to
+/// link-local cloud metadata or unspecified addresses (loopback/LAN hosts remain allowed for
+/// local inference servers).
+pub(crate) fn validate_probe_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return Err("Ungültige Endpunkt-URL.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Ungültige Endpunkt-URL (http:// oder https:// erforderlich).".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Nur http:// oder https:// Endpunkt-URLs sind erlaubt.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Endpunkt-URLs dürfen keine eingebetteten Zugangsdaten enthalten.".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("Endpunkt-URL ohne Hostname.".to_string());
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "metadata.google.internal" | "metadata" | "instance-data"
+        )
+    {
+        return Err("Zielhost der Endpunkt-URL ist blockiert.".to_string());
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    mapped.is_unspecified()
+                        || mapped.is_link_local()
+                        || mapped.is_multicast()
+                        || mapped.is_broadcast()
+                } else {
+                    v6.is_unspecified()
+                        || v6.is_multicast()
+                        || v6.is_unicast_link_local()
+                }
+            }
+        };
+        if blocked {
+            return Err("Link-local/Metadata- oder ungebundene IP-Adressen sind für Endpunkt-URLs blockiert.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Redirect-freier HTTP-Client für lokale/remote Endpunkt-Probes.
+pub(crate) fn probe_http_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
 fn validate_base_url(base_url: &str) -> Result<(), &'static str> {
     let Some((scheme, rest)) = base_url.split_once("://") else {
         return Err("missing-scheme");
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err("bad-scheme");
     }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host.trim().is_empty() || host.contains(char::is_whitespace) {
         return Err("missing-host");
     }
+    validate_probe_url(base_url).map_err(|_| "blocked-host")?;
     Ok(())
 }
 
@@ -765,9 +825,12 @@ pub async fn validate_handler(Json(body): Json<ValidateBody>) -> Response {
     if base_url.is_empty() {
         return Json(json!({ "ok": false, "reachable": true, "message": "Zuerst eine Endpunkt-URL eingeben.", "models": [] })).into_response();
     }
+    if let Err(msg) = validate_probe_url(&base_url) {
+        return Json(json!({ "ok": false, "reachable": false, "message": msg, "models": [] })).into_response();
+    }
 
     let mut headers = axum::http::HeaderMap::new();
-    headers.insert("accept", "application/json".parse().unwrap());
+    headers.insert("accept", axum::http::HeaderValue::from_static("application/json"));
     if let Some(key) = body
         .api_key
         .as_deref()
@@ -785,11 +848,13 @@ pub async fn validate_handler(Json(body): Json<ValidateBody>) -> Response {
         candidates.push(format!("{base_url}/v1/models"));
     }
 
+    static VALIDATE_CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(|| probe_http_client(std::time::Duration::from_secs(8)));
+
     let mut outcome: Option<(u16, Value)> = None;
     for (i, url) in candidates.iter().enumerate() {
-        match hermes_tools::shared_http_client()
+        match VALIDATE_CLIENT
             .get(url)
-            .timeout(std::time::Duration::from_secs(8))
             .headers(headers.clone())
             .send()
             .await

@@ -143,14 +143,19 @@ impl RemoteSessionManager {
     /// H-06: 20 Zeichen aus einem 32er-Alphabet (Crockford) ≈ 79 Bit Entropie statt der
     /// früheren 8 Hex-Zeichen (32 Bit, per LAN brute-forcebar).
     pub async fn create_token(&self) -> RemoteSession {
-        const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789"; // ohne I/L/O/U/0/1
-        let u = uuid::Uuid::new_v4();
-        let mut chars: Vec<char> = Vec::with_capacity(20);
-        for byte in u.as_bytes() {
-            chars.push(ALPHABET[(byte >> 4) as usize] as char);
-            chars.push(ALPHABET[(byte & 0x0f) as usize] as char);
+        const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789"; // 30 Zeichen (ohne I/L/O/U/0/1)
+        let mut c: Vec<char> = Vec::with_capacity(15);
+        while c.len() < 15 {
+            for &b in uuid::Uuid::new_v4().as_bytes() {
+                if b < 240 {
+                    // 240 == 30 * 8 → exaktes Rejection-Sampling ohne Modulo-Bias.
+                    c.push(ALPHABET[(b % 30) as usize] as char);
+                    if c.len() == 15 {
+                        break;
+                    }
+                }
+            }
         }
-        let c: Vec<char> = chars.into_iter().take(20).collect();
         // Format: HERMES-XXXXX-XXXXX-XXXXX (z. B. HERMES-K7QRT-VW3NM-P8ZXA)
         let token = format!(
             "HERMES-{}-{}-{}",
@@ -725,5 +730,31 @@ mod tests {
         let _ = mgr.create_token().await;
         let map = mgr.sessions.read().await;
         assert!(!map.contains_key("HERMES-STALE-TOKEN-00000"));
+    }
+
+    #[tokio::test]
+    async fn token_alphabet_excludes_ambiguous_chars_across_many_tokens() {
+        let mgr = RemoteSessionManager::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let sess = mgr.create_token().await;
+            assert!(seen.insert(sess.token.clone()), "duplicate token generated");
+            let suffix = sess
+                .token
+                .strip_prefix("HERMES-")
+                .expect("HERMES- prefix missing");
+            let parts: Vec<&str> = suffix.split('-').collect();
+            assert_eq!(parts.len(), 3, "unexpected token shape: {}", sess.token);
+            for part in parts {
+                assert_eq!(part.len(), 5, "unexpected block len in {}", sess.token);
+                for ch in part.chars() {
+                    assert!(
+                        !matches!(ch, 'I' | 'L' | 'O' | 'U' | '0' | '1'),
+                        "ambiguous char '{ch}' found in {}",
+                        sess.token
+                    );
+                }
+            }
+        }
     }
 }

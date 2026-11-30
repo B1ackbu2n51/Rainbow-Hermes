@@ -2499,6 +2499,13 @@ pub fn cmd_hooks(db: &StateDb, action: HooksAction) -> Result<i32> {
                 if command.is_empty() {
                     continue;
                 }
+                if !is_allowlisted(&event, command) {
+                    eprintln!(
+                        "⚠ Übersprungen (nicht allowlisted): {} — erst mit `hermes hooks approve` freigeben.",
+                        command
+                    );
+                    continue;
+                }
                 let timeout_s = h["timeout"].as_u64().map(|t| t.clamp(1, MAX_HOOK_TIMEOUT_S)).unwrap_or(DEFAULT_HOOK_TIMEOUT_S);
                 println!("→ {}", command.bold());
                 #[cfg(windows)]
@@ -3401,5 +3408,90 @@ pub fn cmd_skin(db: &StateDb, action: SkinAction) -> Result<i32> {
             );
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_test_skips_unapproved_command_and_runs_allowlisted() {
+        let _lock = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+
+        let unapproved_marker = tmp.path().join("unapproved.flag");
+        let approved_marker = tmp.path().join("approved.flag");
+        let bad_cmd = format!("echo bad > {}", unapproved_marker.display());
+        let good_cmd = format!("echo good > {}", approved_marker.display());
+
+        let db = StateDb::open_in_memory().unwrap();
+        db.set_config(
+            HOOKS_KEY,
+            &json!([
+                { "event": "pre_tool_call", "command": bad_cmd },
+                { "event": "pre_tool_call", "command": good_cmd }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        save_allowlist(&[json!({ "event": "pre_tool_call", "command": good_cmd })]).unwrap();
+
+        let code = cmd_hooks(
+            &db,
+            HooksAction::Test {
+                event: "pre_tool_call".into(),
+                for_tool: None,
+                payload_file: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            !unapproved_marker.exists(),
+            "non-allowlisted hook command must never execute"
+        );
+        assert!(
+            approved_marker.exists(),
+            "allowlisted hook command must execute cleanly"
+        );
+    }
+
+    #[test]
+    fn skin_set_validates_hex_colors_and_creates_custom_fork() {
+        let _lock = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+
+        let db = StateDb::open_in_memory().unwrap();
+        assert!(
+            cmd_skin(
+                &db,
+                SkinAction::Set {
+                    key: "accent".into(),
+                    value: "not-hex".into(),
+                    skin: None,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            cmd_skin(
+                &db,
+                SkinAction::Set {
+                    key: "accent".into(),
+                    value: "#38bdf8".into(),
+                    skin: Some("default".into()),
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_config("display.skin").unwrap().as_deref(),
+            Some("default-custom")
+        );
     }
 }

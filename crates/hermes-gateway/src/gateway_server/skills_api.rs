@@ -386,8 +386,10 @@ impl GatewayServer {
             }
         }
         if let Some(ref content) = req.content {
-            let mut bundle = hermes_skills::SkillBundle::default();
-            bundle.name = req.name.trim().to_string();
+            let mut bundle = hermes_skills::SkillBundle {
+                name: req.name.trim().to_string(),
+                ..Default::default()
+            };
             bundle.files.insert("SKILL.md".to_string(), content.clone());
             let scan = hermes_skills::guard::scan_skill_bundle(&bundle, Some("community"));
             let (allowed, _, reason) = hermes_skills::guard::should_allow_install(&scan, force);

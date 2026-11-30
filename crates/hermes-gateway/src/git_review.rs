@@ -558,7 +558,23 @@ pub fn review_list(cwd: &Path, scope: &str, base_ref: Option<&str>) -> Value {
 
 /// Synthesized all-add diff for an untracked file (`--no-index` exits non-zero by design).
 fn all_add_diff(cwd: &Path, file_path: &str) -> String {
-    if !cwd.join(file_path).is_file() {
+    let rel = Path::new(file_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return String::new();
+    }
+    let joined = cwd.join(rel);
+    let (Ok(canon_cwd), Ok(canon_file)) = (cwd.canonicalize(), joined.canonicalize()) else {
+        return String::new();
+    };
+    if !canon_file.starts_with(&canon_cwd) || !canon_file.is_file() {
+        return String::new();
+    }
+    let guard = hermes_tools::GuardrailConfig::from_configs(&HashMap::new());
+    if guard.path_blocked(&canon_file.to_string_lossy()) {
         return String::new();
     }
     git(cwd, &["diff", "--no-index", "--", devnull(), file_path]).stdout

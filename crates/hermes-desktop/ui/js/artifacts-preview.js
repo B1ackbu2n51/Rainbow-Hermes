@@ -396,7 +396,7 @@
                     </div>
                     ${isLocal
                         ? `<div style="font-size:0.75rem; color:${state.localError ? '#f87171' : '#94a3b8'}; padding:0.5rem; border:1px dashed var(--border); border-radius:6px;">${state.localError ? esc(state.localError) : `⏳ Lade lokale Datei: <code>${esc(remoteUrl)}</code>`}</div>`
-                        : `<iframe id="artifact-sandbox-iframe" src="${esc(remoteUrl)}" sandbox="allow-scripts allow-same-origin allow-forms" style="flex:1; min-height:340px; width:100%; border:1px solid var(--border); border-radius:6px; background:#ffffff;"></iframe>`
+                        : `<iframe id="artifact-sandbox-iframe" src="${esc(remoteUrl)}" sandbox="allow-scripts allow-forms" style="flex:1; min-height:340px; width:100%; border:1px solid var(--border); border-radius:6px; background:#ffffff;"></iframe>`
                     }
                 </div>
             `;
@@ -934,7 +934,7 @@
         if (collapsed) {
             bodyHtml = '';
         } else if (isRemote) {
-            bodyHtml = `<iframe class="hermes-inline-preview-frame" src="${esc(target)}" sandbox="allow-scripts allow-same-origin allow-forms" style="height:${heightPx}px;"></iframe>`;
+            bodyHtml = `<iframe class="hermes-inline-preview-frame" src="${esc(target)}" sandbox="allow-scripts allow-forms" style="height:${heightPx}px;"></iframe>`;
         } else if (cached && cached.status === 'ok') {
             if (isSvg && !cached.content.startsWith('data:')) {
                 const safeSvg = (typeof DOMPurify !== 'undefined')

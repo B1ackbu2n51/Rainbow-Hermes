@@ -7,13 +7,17 @@ use serde_json::json;
 use super::types::{MemoryQuery, MemorySaveRequest};
 
 impl GatewayServer {
-    /// H-02: Reduziert einen Memory-Dateizugriff auf einen reinen Dateinamen (kein Path-Traversal).
+    /// H-02: Reduziert einen Memory-Dateizugriff auf eine strenge Allowlist bekannter Persona-/Memory-Dateien.
     pub(super) fn sanitize_memory_filename(raw: &str) -> Option<String> {
-        let name = std::path::Path::new(raw).file_name()?.to_str()?;
-        if name.is_empty() || name == "." || name.contains("..") {
+        let trimmed = raw.trim();
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
             return None;
         }
-        Some(name.to_string())
+        match trimmed {
+            "MEMORY.md" | "SOUL.md" | "USER.md" | "AGENTS.md" | "CLAUDE.md" | "TOOLS.md"
+            | "IDENTITY.md" | "HEARTBEAT.md" => Some(trimmed.to_string()),
+            _ => None,
+        }
     }
 
     pub(super) fn default_memory_template(file: &str) -> String {

@@ -48,7 +48,7 @@ fn data_dir() -> PathBuf {
 
 /// Interpreter with the platform-adapter deps; `None` → skip (documented in test messages).
 fn require_venv_python() -> Option<PathBuf> {
-    plugins_venv_python().or_else(|| hermes_plugins::runtime::resolve_interpreter(&None).ok())
+    plugins_venv_python()
 }
 
 async fn load_adapter(

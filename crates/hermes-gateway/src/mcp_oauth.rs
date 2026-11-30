@@ -154,12 +154,12 @@ impl McpOAuthFlow {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha2::Digest as _;
+    let da = sha2::Sha256::digest(a);
+    let db = sha2::Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
     }
     diff == 0
 }
@@ -380,9 +380,41 @@ fn url_origin(url: &str) -> Option<String> {
     Some(format!("{}://{}", rest.0, authority))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn validate_oauth_endpoint_url(target_url: &str, allow_loopback: bool) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(target_url.trim())
+        .map_err(|e| format!("Invalid OAuth endpoint URL '{target_url}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("Refusing non-HTTP(S) OAuth endpoint scheme: {}", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Refusing OAuth endpoint URL with embedded credentials".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if is_loopback_host(host) {
+        if allow_loopback {
+            return Ok(());
+        }
+        return Err(format!("Refusing loopback OAuth redirect target from external server: {target_url}"));
+    }
+    let mut cfg = std::collections::HashMap::new();
+    cfg.insert("security.allow_private_urls".to_string(), "false".to_string());
+    hermes_tools::GuardrailConfig::from_configs(&cfg)
+        .check_url(target_url)
+        .map_err(|e| format!("Blocked OAuth SSRF endpoint: {e}"))
+}
+
 /// Discovers authorization-server metadata for an MCP server URL (RFC 9728 → RFC 8414 chain).
 async fn discover_metadata(client: &reqwest::Client, url: &str) -> Result<AsMetadata, String> {
     let origin = url_origin(url).ok_or_else(|| format!("Invalid MCP URL: {url}"))?;
+    let source_is_loopback = reqwest::Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
 
     // 1) Direct AS metadata at the server origin.
     if let Some(meta) = fetch_as_metadata(client, &origin).await {
@@ -398,6 +430,7 @@ async fn discover_metadata(client: &reqwest::Client, url: &str) -> Result<AsMeta
         && let Some(server) = prm.authorization_servers.first()
     {
         let server_origin = url_origin(server).unwrap_or_else(|| server.clone());
+        validate_oauth_endpoint_url(&server_origin, source_is_loopback)?;
         if let Some(meta) = fetch_as_metadata(client, &server_origin).await {
             return Ok(meta);
         }
@@ -422,10 +455,12 @@ async fn register_client(
     client: &reqwest::Client,
     meta: &AsMetadata,
     redirect_uri: &str,
+    allow_loopback: bool,
 ) -> Result<String, String> {
     let Some(reg_url) = &meta.registration_endpoint else {
         return Ok("hermes-rust-gateway".to_string()); // static fallback id
     };
+    validate_oauth_endpoint_url(reg_url, allow_loopback)?;
     let resp = client
         .post(reg_url)
         .json(&serde_json::json!({
@@ -471,6 +506,10 @@ pub async fn run_oauth_flow(
     redirect_uri: String,
 ) {
     // 1) Discovery.
+    let source_is_loopback = url_origin(&url)
+        .and_then(|o| reqwest::Url::parse(&o).ok())
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
     let meta = match discover_metadata(&client, &url).await {
         Ok(m) => m,
         Err(e) => {
@@ -480,7 +519,7 @@ pub async fn run_oauth_flow(
     };
 
     // 2) Client id (DCR or static).
-    let client_id = match register_client(&client, &meta, &redirect_uri).await {
+    let client_id = match register_client(&client, &meta, &redirect_uri, source_is_loopback).await {
         Ok(id) => id,
         Err(e) => {
             mark_failed(&registry, &flow_id, e).await;
@@ -497,6 +536,10 @@ pub async fn run_oauth_flow(
                 return;
             }
         };
+        if let Err(e) = validate_oauth_endpoint_url(&device_url, source_is_loopback) {
+            mark_failed(&registry, &flow_id, e).await;
+            return;
+        }
 
         let resp = match client.post(&device_url).form(&[("client_id", &client_id)]).send().await {
             Ok(r) => r,
@@ -543,6 +586,10 @@ pub async fn run_oauth_flow(
             .token_endpoint
             .clone()
             .unwrap_or_else(|| url.clone());
+        if let Err(e) = validate_oauth_endpoint_url(&token_url, source_is_loopback) {
+            mark_failed(&registry, &flow_id, e).await;
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(expires_in);
 
         loop {
@@ -599,6 +646,10 @@ pub async fn run_oauth_flow(
         .authorization_endpoint
         .clone()
         .unwrap_or_else(|| url.clone());
+    if let Err(e) = validate_oauth_endpoint_url(&auth_endpoint, source_is_loopback) {
+        mark_failed(&registry, &flow_id, e).await;
+        return;
+    }
     let auth_url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
         auth_endpoint,
@@ -641,6 +692,10 @@ pub async fn run_oauth_flow(
 
     // 6) Token exchange.
     let token_endpoint: String = meta.token_endpoint.clone().unwrap_or_else(|| url.clone());
+    if let Err(e) = validate_oauth_endpoint_url(&token_endpoint, source_is_loopback) {
+        mark_failed(&registry, &flow_id, e).await;
+        return;
+    }
     let tokens = match exchange_code(
         &client,
         &token_endpoint,

@@ -364,6 +364,27 @@ impl GatewayServer {
                 post(Self::slack_events_handler),
             )
             .route(
+                "/api/platforms/whatsapp_cloud/webhook",
+                get(Self::whatsapp_cloud_webhook_verify_handler)
+                    .post(Self::whatsapp_cloud_webhook_post_handler),
+            )
+            .route(
+                "/api/platforms/line/webhook",
+                post(Self::line_webhook_handler),
+            )
+            .route(
+                "/api/platforms/teams/messages",
+                post(Self::teams_messages_handler),
+            )
+            .route(
+                "/api/platforms/google_chat/events",
+                post(Self::google_chat_events_handler),
+            )
+            .route(
+                "/api/platforms/bluebubbles/webhook",
+                post(Self::bluebubbles_webhook_handler),
+            )
+            .route(
                 "/api/platforms/deliveries",
                 get(Self::platform_deliveries_handler),
             )

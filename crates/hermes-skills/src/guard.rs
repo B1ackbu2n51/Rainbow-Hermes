@@ -946,9 +946,9 @@ fn comment_prefixes_for_ext(ext: &str) -> &'static [&'static str] {
     }
 }
 
-fn demote_inert_path_reference<'a>(
+fn demote_inert_path_reference(
     is_inert_path_ref: bool,
-    severity: &'a str,
+    severity: &str,
     description: &str,
     line: &str,
     owner_line: &str,
@@ -1073,8 +1073,7 @@ pub fn scan_text(rel_path: &str, content: &str) -> Vec<GuardFinding> {
     }
 
     for (idx, line) in lines.iter().enumerate() {
-        let mut iter = line.char_indices();
-        while let Some((byte_off, ch)) = iter.next() {
+        for (byte_off, ch) in line.char_indices() {
             // Allow standard leading UTF-8 BOM only at byte 0 of line 1.
             if idx == 0 && byte_off == 0 && ch == '\u{feff}' {
                 continue;

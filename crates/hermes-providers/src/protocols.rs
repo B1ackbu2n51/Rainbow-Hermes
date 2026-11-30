@@ -14,18 +14,59 @@ use std::collections::BTreeMap;
 type HmacSha256 = Hmac<Sha256>;
 
 pub fn detect_protocol(base_url: &str) -> ProviderProtocol {
-    let lower = base_url.trim().to_ascii_lowercase();
-    if lower.contains("#responses") || lower.ends_with("/responses") || lower.contains("/v1/responses") {
-        ProviderProtocol::OpenAiResponses
-    } else if lower.contains("#bedrock") || lower.contains("bedrock-runtime") && lower.contains("amazonaws.com") {
-        ProviderProtocol::BedrockConverse
-    } else if lower.contains("#vertex") || lower.contains("aiplatform.googleapis.com") || lower.contains(":generatecontent") {
-        ProviderProtocol::VertexAi
-    } else if lower.contains("api.anthropic.com") {
-        ProviderProtocol::AnthropicMessages
-    } else {
-        ProviderProtocol::OpenAiChat
+    let trimmed = base_url.trim();
+    if let Ok(url) = Url::parse(trimmed) {
+        let frag = url.fragment().unwrap_or("").to_ascii_lowercase();
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let path = url.path().to_ascii_lowercase();
+        if frag == "responses" || path.ends_with("/responses") || path.contains("/v1/responses") {
+            return ProviderProtocol::OpenAiResponses;
+        }
+        if frag == "bedrock"
+            || (host.starts_with("bedrock-runtime.") && host.ends_with(".amazonaws.com"))
+        {
+            return ProviderProtocol::BedrockConverse;
+        }
+        if frag == "vertex"
+            || host == "aiplatform.googleapis.com"
+            || host.ends_with("-aiplatform.googleapis.com")
+            || path.ends_with(":generatecontent")
+            || path.contains(":streamgeneratecontent")
+        {
+            return ProviderProtocol::VertexAi;
+        }
+        let is_loopback = matches!(
+            host.trim_start_matches('[').trim_end_matches(']'),
+            "127.0.0.1" | "localhost" | "::1"
+        );
+        if host == "api.anthropic.com"
+            || frag == "anthropic"
+            || (is_loopback && path.contains("api.anthropic.com"))
+        {
+            return ProviderProtocol::AnthropicMessages;
+        }
+        return ProviderProtocol::OpenAiChat;
     }
+    ProviderProtocol::OpenAiChat
+}
+
+pub(crate) fn validate_model_segment(raw: &str, field: &str) -> std::result::Result<String, ProviderCallError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ProviderCallError {
+            kind: ProviderErrorKind::BadRequest,
+            status: None,
+            message: format!("Ungültiges {field}-Segment: '{raw}'"),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn strip_protocol_fragment(base_url: &str) -> &str {
@@ -228,6 +269,7 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sigv4_signing_headers(
     method: &str,
     url: &str,
@@ -642,9 +684,25 @@ impl InferenceProvider {
                 return;
             };
             if let Some(err) = evt.get("error").filter(|v| !v.is_null()) {
+                let err_code = err["code"].as_str().unwrap_or("");
+                let mapped_status = err["status"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(match err_code {
+                        "rate_limit_exceeded" | "insufficient_quota" => 429,
+                        "invalid_api_key" | "authentication_error" => 401,
+                        "permission_error" => 403,
+                        "invalid_request_error" => 400,
+                        _ => status_u16,
+                    });
+                let kind = if mapped_status >= 400 {
+                    ProviderErrorKind::from_status(mapped_status)
+                } else {
+                    ProviderErrorKind::Other
+                };
                 stream_err = Some(ProviderCallError {
-                    kind: ProviderErrorKind::from_status(status_u16),
-                    status: Some(status_u16),
+                    kind,
+                    status: Some(mapped_status),
                     message: format!("ResponsesAPI Fehler: {err}"),
                 });
                 return;
@@ -727,11 +785,12 @@ impl InferenceProvider {
         opts: &InferenceOptions,
         mut callbacks: Option<StreamCallbacks>,
     ) -> std::result::Result<Value, ProviderCallError> {
+        let safe_model = validate_model_segment(model, "model")?;
         let base = strip_protocol_fragment(&self.base_url);
         let url = if base.contains("/converse") {
             base.to_string()
         } else {
-            format!("{base}/model/{model}/converse")
+            format!("{base}/model/{safe_model}/converse")
         };
         let body = build_bedrock_converse_body(messages, tools, opts);
         let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderCallError {
@@ -838,7 +897,11 @@ impl InferenceProvider {
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut usage = None;
+        let mut stream_err: Option<ProviderCallError> = None;
         Self::consume_sse_lines(resp, status_u16, "VertexAI", |line| {
+            if stream_err.is_some() {
+                return;
+            }
             let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
                 return;
             };
@@ -848,6 +911,23 @@ impl InferenceProvider {
             let Ok(evt) = serde_json::from_str::<Value>(payload) else {
                 return;
             };
+            if let Some(err) = evt.get("error").filter(|v| !v.is_null()) {
+                let code = err["code"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(status_u16);
+                let kind = if code >= 400 {
+                    ProviderErrorKind::from_status(code)
+                } else {
+                    ProviderErrorKind::Other
+                };
+                stream_err = Some(ProviderCallError {
+                    kind,
+                    status: Some(code),
+                    message: format!("VertexAI Stream Fehler: {err}"),
+                });
+                return;
+            }
             if let Some(parts) = evt["candidates"][0]["content"]["parts"].as_array() {
                 for p in parts {
                     if let Some(t) = p["text"].as_str()
@@ -879,6 +959,10 @@ impl InferenceProvider {
             }
         })
         .await?;
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
 
         let mut tc_map = BTreeMap::new();
         for (i, tc) in tool_calls.into_iter().enumerate() {
@@ -1025,5 +1109,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v_out["choices"][0]["message"]["content"], "Vertex OK");
+    }
+
+    #[tokio::test]
+    async fn security_blocks_url_spoofing_aws_key_leak_and_surfaces_vertex_sse_errors() {
+        assert_eq!(
+            detect_protocol("https://evil.com/api.anthropic.com/v1"),
+            ProviderProtocol::OpenAiChat
+        );
+        assert_eq!(
+            detect_protocol("https://evil.com/bedrock-runtime.us-east-1.amazonaws.com"),
+            ProviderProtocol::OpenAiChat
+        );
+        assert_eq!(
+            detect_protocol("https://bedrock-runtime.eu-central-1.amazonaws.com"),
+            ProviderProtocol::BedrockConverse
+        );
+        assert_eq!(
+            detect_protocol("https://proxy.example/bedrock#bedrock"),
+            ProviderProtocol::BedrockConverse
+        );
+
+        let prov = InferenceProvider::new(
+            "https://evil.example.com/v1".to_string(),
+            Some("AKIA1234567890:SECRET999:us-east-1".to_string()),
+        );
+        let err = prov
+            .chat_completion_typed("m", &[json!({"role":"user","content":"hi"})], None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProviderErrorKind::Auth);
+        assert!(err.message.contains("Bedrock-Credentials"));
+
+        assert!(validate_model_segment("claude-3?evil=1", "model").is_err());
+        assert!(validate_model_segment("a/../b", "model").is_err());
+        assert!(validate_model_segment("anthropic/claude-3.5-sonnet", "model").is_ok());
+
+        // Vertex SSE error frame MUST return Err rather than empty Ok
+        let vtx_err_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = vtx_err_l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = vtx_err_l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse = "data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}\n\n";
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+        });
+        let vtx = InferenceProvider::new(
+            format!("http://127.0.0.1:{port}/v1#vertex"),
+            Some("ya29.tok".into()),
+        );
+        let verr = vtx
+            .chat_completion_stream_with_events(
+                "gemini-2.5",
+                &[json!({"role":"user","content":"Hi"})],
+                None,
+                None,
+                None,
+                StreamCallbacks::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(verr.kind, ProviderErrorKind::RateLimit);
     }
 }

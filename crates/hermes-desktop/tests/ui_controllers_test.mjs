@@ -2721,4 +2721,59 @@ function loadController(ctx, filename) {
     assert.equal(steerCall.body.attachments[0].name, 'img.png');
 }
 
+// ── Test 42: DOM XSS, URL Sanitization, and Sandbox Iframe Hardening ────────────────────
+{
+    // 42a. escapeHtml in app-events.js escapes quotes, backticks, angle brackets and handles 0
+    const evCtx = createSandbox();
+    const evSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const escMatch = evSrc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n\s*\}/);
+    assert.ok(escMatch, 'escapeHtml function must exist in app-events.js');
+    vm.runInContext(escMatch[0], evCtx.sandbox, { filename: 'app-events.js#escapeHtml' });
+    const escFn = evCtx.sandbox.escapeHtml;
+    assert.equal(typeof escFn, 'function');
+    assert.equal(escFn(0), '0');
+    assert.equal(escFn(false), 'false');
+    const escaped = escFn('<img src="x" onerror=\'alert(`1`)\'>');
+    assert.ok(!escaped.includes('<') && !escaped.includes('"') && !escaped.includes('\'') && !escaped.includes('`'), `must escape all quotes/backticks: ${escaped}`);
+    assert.ok(escaped.includes('&quot;') && escaped.includes('&#39;') && escaped.includes('&#96;'));
+
+    // 42b. Static source hardening invariants across artifacts-preview.js & capabilities-panel.js
+    const previewJs = fs.readFileSync(path.join(jsDir, 'artifacts-preview.js'), 'utf8');
+    assert.ok(!previewJs.includes('allow-same-origin'), 'remote artifact iframe must never combine allow-scripts + allow-same-origin');
+
+    const capJs = fs.readFileSync(path.join(jsDir, 'capabilities-panel.js'), 'utf8');
+    assert.ok(!capJs.includes("escapeHtml(s.name)") && !capJs.includes("('${esc("), 'capabilities-panel must use data-* attributes instead of interpolating escaped strings into JS onclick handlers');
+
+    // 42c. capabilities-panel.js startMcpOAuth rejects javascript:/data: authorization_url
+    const openedUrls = [];
+    const capCtx = createSandbox({
+        fetchImpl: async (url) => {
+            if (/\/api\/mcp\/servers\/[^/]+\/auth$/.test(String(url))) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        flow_id: "fl'1",
+                        status: 'pending',
+                        authorization_url: 'javascript:alert(document.cookie)',
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    capCtx.sandbox.open = (u) => openedUrls.push(u);
+    capCtx.sandbox.window.open = (u) => openedUrls.push(u);
+    for (const id of ['hermes-cap-overlay-modal', 'hermes-cap-overlay-title', 'hermes-cap-overlay-body']) {
+        capCtx.elements.set(id, createFakeElement(id));
+    }
+    loadController(capCtx, 'capabilities-panel.js');
+    await capCtx.sandbox.HermesCapabilities.startMcpOAuth('srv-xss');
+    assert.equal(openedUrls.length, 0, `javascript: OAuth URL must never be opened: ${JSON.stringify(openedUrls)}`);
+    const overlayBody = capCtx.elements.get('hermes-cap-overlay-body');
+    const overlayHtml = overlayBody ? overlayBody.innerHTML : '';
+    assert.ok(!overlayHtml.includes('javascript:alert'), `javascript: URL must not appear in overlay HTML: ${overlayHtml}`);
+    assert.ok(overlayHtml.includes('data-flow-id="fl&#39;1"'), `flowId must bind safely via data-flow-id: ${overlayHtml}`);
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

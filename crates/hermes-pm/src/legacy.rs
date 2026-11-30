@@ -38,12 +38,36 @@ impl PackageManager {
         expected_sha256: Option<&str>,
         dest_filename: &str,
     ) -> Result<PathBuf> {
+        let trimmed_name = dest_filename.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name == "."
+            || trimmed_name == ".."
+            || trimmed_name.contains("..")
+            || trimmed_name.contains('/')
+            || trimmed_name.contains('\\')
+            || trimmed_name.contains('\0')
+            || Path::new(trimmed_name).is_absolute()
+        {
+            bail!("Unsicherer Zieldateiname '{dest_filename}'");
+        }
+        let parsed = reqwest::Url::parse(url.trim())
+            .with_context(|| format!("Ungültige Download-URL: {url}"))?;
+        let is_loopback = parsed
+            .host_str()
+            .map(|h| matches!(h.trim_start_matches('[').trim_end_matches(']'), "127.0.0.1" | "localhost" | "::1"))
+            .unwrap_or(false);
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+            bail!("Unsicheres URL-Schema abgelehnt (HTTPS erforderlich): {url}");
+        }
+
         let client = reqwest::Client::builder()
             .user_agent("hermes-pm-rust/1.0")
+            .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         let response = client
-            .get(url)
+            .get(parsed)
             .send()
             .await
             .with_context(|| format!("Download fehlgeschlagen für {}", url))?;
@@ -56,7 +80,20 @@ impl PackageManager {
             );
         }
 
-        let bytes = response.bytes().await?;
+        const MAX_LEGACY_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+        if let Some(len) = response.content_length()
+            && len as usize > MAX_LEGACY_DOWNLOAD_BYTES
+        {
+            bail!("Download überschreitet 512-MiB-Limit ({len} Bytes)");
+        }
+        let mut resp = response;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_LEGACY_DOWNLOAD_BYTES {
+                bail!("Download überschreitet 512-MiB-Limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
 
         if let Some(expected_hash) = expected_sha256 {
             let actual_hash = Self::compute_sha256(&bytes);
@@ -71,19 +108,36 @@ impl PackageManager {
         }
 
         std::fs::create_dir_all(&self.tools_dir)?;
-        let dest_path = self.tools_dir.join(dest_filename);
+        let dest_path = self.tools_dir.join(trimmed_name);
         let mut file = File::create(&dest_path)?;
         file.write_all(&bytes)?;
 
         Ok(dest_path)
     }
 
-    /// Extract a zip archive into `target_dir` (created if missing).
+    /// Extract a zip archive into `target_dir` (created if missing, zip-slip protected).
     /// Entpackt ein Zip-Archiv in ein Zielverzeichnis
     pub fn unpack_zip<P: AsRef<Path>>(zip_path: P, target_dir: P) -> Result<()> {
+        let dest = target_dir.as_ref();
+        std::fs::create_dir_all(dest)?;
         let file = File::open(zip_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
-        archive.extract(target_dir)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(enclosed) = entry.enclosed_name() else {
+                bail!("Unsicherer ZIP-Eintrag (Zip-Slip) abgelehnt");
+            };
+            let out_path = dest.join(enclosed);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
         Ok(())
     }
 }

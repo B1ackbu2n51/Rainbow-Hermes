@@ -214,6 +214,10 @@ pub fn active_video_gen_provider() -> Arc<dyn VideoGenProvider> {
 
 /// The xAI Imagine edit/extend backend (upstream `run_xai_video_edit` / `run_xai_video_extend`).
 pub trait XaiVideoBackend: Send + Sync {
+    fn name(&self) -> &str {
+        "custom-xai"
+    }
+
     /// Upstream `_configured_for_xai_video()`: video_gen.provider == "xai".
     fn is_configured(&self) -> bool;
 
@@ -232,6 +236,9 @@ pub trait XaiVideoBackend: Send + Sync {
 pub struct NotAvailableXaiVideoBackend;
 
 impl XaiVideoBackend for NotAvailableXaiVideoBackend {
+    fn name(&self) -> &str {
+        "not-available"
+    }
     fn is_configured(&self) -> bool {
         false
     }
@@ -276,13 +283,14 @@ fn check_media_api_url(raw: &str, allow_private: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Echtes Multi-Provider-Video-Backend (xAI, FAL, OpenRouter, DeepInfra, Runway).
+/// Echtes Multi-Provider-Video-Backend (xAI, FAL, OpenRouter, DeepInfra, Runway, OpenAI, Krea).
 #[derive(Debug, Clone, Default)]
 pub struct MultiProviderVideoGen {
     pub preferred_provider: Option<String>,
     pub api_key_override: Option<String>,
     pub base_url_override: Option<String>,
     pub allow_private_endpoints: bool,
+    pub config_overrides: std::collections::HashMap<String, String>,
 }
 
 impl MultiProviderVideoGen {
@@ -290,25 +298,91 @@ impl MultiProviderVideoGen {
         Self::default()
     }
 
-    fn resolve_provider(&self) -> Option<(String, String, String)> {
-        let env = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+    pub fn from_configs(configs: &std::collections::HashMap<String, String>) -> Self {
+        let get = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                configs
+                    .get(*k)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
         };
+        let allow_private = get(&[
+            "video_gen.allow_private_endpoints",
+            "video_generation.allow_private_endpoints",
+        ])
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+        Self {
+            preferred_provider: get(&["video_gen.provider", "video_generation.provider"]),
+            api_key_override: get(&["video_gen.api_key", "video_generation.api_key"]),
+            base_url_override: get(&["video_gen.base_url", "video_generation.base_url"]),
+            allow_private_endpoints: allow_private,
+            config_overrides: configs.clone(),
+        }
+    }
+
+    fn resolve_key(&self, cfg_keys: &[&str], env_key: &str) -> Option<String> {
+        if let Some(k) = self
+            .api_key_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_string());
+        }
+        for k in cfg_keys {
+            if let Some(v) = self
+                .config_overrides
+                .get(*k)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+        std::env::var(env_key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn resolve_provider(&self) -> Option<(String, String, String)> {
         let order: Vec<&str> = match self.preferred_provider.as_deref() {
             Some(p) if !p.trim().is_empty() => vec![p.trim()],
-            _ => vec!["xai", "fal", "runway", "openrouter", "deepinfra"],
+            _ => vec!["xai", "fal", "runway", "openrouter", "deepinfra", "openai", "krea"],
         };
         for pid in order {
             let norm = pid.to_ascii_lowercase();
             let (base, key) = match norm.as_str() {
-                "xai" => ("https://api.x.ai", self.api_key_override.clone().or_else(|| env("XAI_API_KEY"))),
-                "fal" => ("https://fal.run", self.api_key_override.clone().or_else(|| env("FAL_KEY"))),
-                "runway" => ("https://api.dev.runwayml.com", self.api_key_override.clone().or_else(|| env("RUNWAY_API_KEY"))),
-                "openrouter" => ("https://openrouter.ai/api", self.api_key_override.clone().or_else(|| env("OPENROUTER_API_KEY"))),
-                "deepinfra" => ("https://api.deepinfra.com", self.api_key_override.clone().or_else(|| env("DEEPINFRA_API_KEY"))),
+                "xai" => (
+                    "https://api.x.ai",
+                    self.resolve_key(&["XAI_API_KEY", "video_gen.xai_api_key"], "XAI_API_KEY"),
+                ),
+                "fal" => (
+                    "https://fal.run",
+                    self.resolve_key(&["FAL_KEY", "video_gen.fal_api_key"], "FAL_KEY"),
+                ),
+                "runway" => (
+                    "https://api.dev.runwayml.com",
+                    self.resolve_key(&["RUNWAY_API_KEY", "video_gen.runway_api_key"], "RUNWAY_API_KEY"),
+                ),
+                "openrouter" => (
+                    "https://openrouter.ai/api",
+                    self.resolve_key(&["OPENROUTER_API_KEY", "video_gen.openrouter_api_key"], "OPENROUTER_API_KEY"),
+                ),
+                "deepinfra" => (
+                    "https://api.deepinfra.com",
+                    self.resolve_key(&["DEEPINFRA_API_KEY", "video_gen.deepinfra_api_key"], "DEEPINFRA_API_KEY"),
+                ),
+                "openai" => (
+                    "https://api.openai.com",
+                    self.resolve_key(&["OPENAI_API_KEY", "video_gen.openai_api_key"], "OPENAI_API_KEY"),
+                ),
+                "krea" => (
+                    "https://api.krea.ai",
+                    self.resolve_key(&["KREA_API_KEY", "video_gen.krea_api_key"], "KREA_API_KEY"),
+                ),
                 _ => continue,
             };
             if let Some(k) = key {
@@ -412,6 +486,7 @@ pub struct HttpXaiVideoBackend {
     pub api_key_override: Option<String>,
     pub base_url_override: Option<String>,
     pub allow_private_endpoints: bool,
+    pub config_overrides: std::collections::HashMap<String, String>,
 }
 
 impl HttpXaiVideoBackend {
@@ -419,10 +494,43 @@ impl HttpXaiVideoBackend {
         Self::default()
     }
 
+    pub fn from_configs(configs: &std::collections::HashMap<String, String>) -> Self {
+        let get = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                configs
+                    .get(*k)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        };
+        let allow_private = get(&[
+            "video_gen.allow_private_endpoints",
+            "video_generation.allow_private_endpoints",
+        ])
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+        Self {
+            api_key_override: get(&[
+                "video_gen.xai_api_key",
+                "XAI_API_KEY",
+                "video_gen.api_key",
+            ]),
+            base_url_override: get(&["video_gen.xai_base_url", "video_gen.base_url"]),
+            allow_private_endpoints: allow_private,
+            config_overrides: configs.clone(),
+        }
+    }
+
     fn resolve_key(&self) -> Option<String> {
         self.api_key_override
             .clone()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.config_overrides
+                    .get("XAI_API_KEY")
+                    .or_else(|| self.config_overrides.get("video_gen.xai_api_key"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| {
                 std::env::var("XAI_API_KEY")
                     .ok()
@@ -483,6 +591,10 @@ impl HttpXaiVideoBackend {
 }
 
 impl XaiVideoBackend for HttpXaiVideoBackend {
+    fn name(&self) -> &str {
+        "http-xai"
+    }
+
     fn is_configured(&self) -> bool {
         self.has_credentials()
     }
@@ -601,6 +713,26 @@ pub fn build_dynamic_video_schema(caps: &Value) -> Value {
 }
 
 // ── Handlers (upstream _handle_video_generate / xai handlers) ─────────────────────────────
+
+/// Run `video_generate` using SQLite/env `configs` unless an explicit custom provider was injected.
+pub fn run_video_generate_with_configs(
+    args: &Value,
+    configs: &std::collections::HashMap<String, String>,
+) -> String {
+    let active = active_video_gen_provider();
+    let active_name = active.name();
+    if active_name != "not-available"
+        && active_name != "multi-video"
+        && !matches!(
+            active_name,
+            "xai" | "fal" | "runway" | "openrouter" | "deepinfra" | "openai" | "krea"
+        )
+    {
+        return run_video_generate(args, Some(active.as_ref()));
+    }
+    let cfg_backend = MultiProviderVideoGen::from_configs(configs);
+    run_video_generate(args, Some(&cfg_backend))
+}
 
 /// Run the `video_generate` tool against an explicit provider (or the active seam when None).
 /// Returns upstream-format JSON.
@@ -806,6 +938,51 @@ pub fn run_xai_video_edit(args: &Value, backend: Option<&dyn XaiVideoBackend>) -
 /// Upstream `_handle_xai_video_extend`.
 pub fn run_xai_video_extend(args: &Value, backend: Option<&dyn XaiVideoBackend>) -> String {
     run_xai_video_tool(args, "extend", backend)
+}
+
+fn run_xai_with_configs(
+    args: &Value,
+    op: &str,
+    configs: &std::collections::HashMap<String, String>,
+) -> String {
+    let active = active_xai_video_backend();
+    if active.name() != "not-available" && active.name() != "http-xai" {
+        return run_xai_video_tool(args, op, Some(active.as_ref()));
+    }
+    if let Some(pref) = configs
+        .get("video_gen.provider")
+        .or_else(|| configs.get("video_generation.provider"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && !pref.eq_ignore_ascii_case("xai")
+    {
+        return json!({
+            "success": false,
+            "error": "Die xAI-Video-Werkzeuge (Edit/Extend) erfordern, dass `video_gen.provider` \
+                      auf `xai` gesetzt ist (aktuell anderes Backend konfiguriert).",
+            "error_type": "provider_not_configured",
+            "provider": "xai"
+        })
+        .to_string();
+    }
+    let cfg_backend = HttpXaiVideoBackend::from_configs(configs);
+    run_xai_video_tool(args, op, Some(&cfg_backend))
+}
+
+/// Config-aware `xai_video_edit` entry point for `tool_dispatch`.
+pub fn run_xai_video_edit_with_configs(
+    args: &Value,
+    configs: &std::collections::HashMap<String, String>,
+) -> String {
+    run_xai_with_configs(args, "edit", configs)
+}
+
+/// Config-aware `xai_video_extend` entry point for `tool_dispatch`.
+pub fn run_xai_video_extend_with_configs(
+    args: &Value,
+    configs: &std::collections::HashMap<String, String>,
+) -> String {
+    run_xai_with_configs(args, "extend", configs)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────────────────
@@ -1027,6 +1204,7 @@ mod tests {
             api_key_override: Some("xai-test".into()),
             base_url_override: Some(base.clone()),
             allow_private_endpoints: true,
+            ..Default::default()
         };
         let out = run_video_generate(&json!({"prompt": "ocean waves", "duration": 5}), Some(&vgen));
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -1037,6 +1215,7 @@ mod tests {
             api_key_override: Some("xai-test".into()),
             base_url_override: Some(base),
             allow_private_endpoints: true,
+            ..Default::default()
         };
         let ed: Value = serde_json::from_str(&run_xai_video_edit(
             &json!({"prompt": "colorize", "video_url": "https://cdn.x.ai/in.mp4"}),
@@ -1052,5 +1231,118 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(ex["video"]["url"], "https://cdn.x.ai/extended.mp4");
+    }
+
+    #[test]
+    fn video_gen_and_xai_from_configs_read_sqlite_without_env_and_propagate_errors() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let headers_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hs_srv = std::sync::Arc::clone(&headers_seen);
+        let fail_http = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fh_srv = std::sync::Arc::clone(&fail_http);
+        std::thread::spawn(move || {
+            for stream in l.incoming().flatten() {
+                let hs = std::sync::Arc::clone(&hs_srv);
+                let fh = std::sync::Arc::clone(&fh_srv);
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 { break raw.len(); }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    }).unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    hs.lock().unwrap().push(head.clone());
+                    let (status, body) = if fh.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("502 Bad Gateway", r#"{"error":"upstream fail"}"#)
+                    } else if head.contains("/v1/videos/edits") {
+                        ("200 OK", r#"{"video":{"url":"https://cdn.x.ai/cfg-edit.mp4"}}"#)
+                    } else if head.contains("/v1/videos/extensions") {
+                        ("200 OK", r#"{"video":{"url":"https://cdn.x.ai/cfg-extend.mp4"}}"#)
+                    } else if head.contains("/v1/videos/generations") && head.contains("Bearer kr-v2") {
+                        ("200 OK", r#"{"video":{"url":"https://api.krea.ai/cfg-gen.mp4"}}"#)
+                    } else if head.contains("/v1/videos/generations") {
+                        ("200 OK", r#"{"video":{"url":"https://cdn.openai.com/cfg-gen.mp4"}}"#)
+                    } else if head.contains("fal-ai") {
+                        ("200 OK", r#"{"video":{"url":"https://cdn.fal.ai/cfg-gen.mp4"}}"#)
+                    } else {
+                        ("200 OK", r#"{"video":{"url":"https://api.krea.ai/cfg-gen.mp4"}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        for (pid, key_k, key_v, exp_url) in [
+            ("openai", "video_gen.openai_api_key", "oa-v1", "https://cdn.openai.com/cfg-gen.mp4"),
+            ("krea", "video_gen.krea_api_key", "kr-v2", "https://api.krea.ai/cfg-gen.mp4"),
+            ("fal", "video_gen.fal_api_key", "fal-v3", "https://cdn.fal.ai/cfg-gen.mp4"),
+        ] {
+            let mut cfgs = std::collections::HashMap::new();
+            cfgs.insert("video_gen.provider".into(), pid.into());
+            cfgs.insert("video_gen.base_url".into(), base.clone());
+            cfgs.insert("video_gen.allow_private_endpoints".into(), "true".into());
+            cfgs.insert(key_k.into(), key_v.into());
+            let out = run_video_generate_with_configs(&json!({"prompt":"sunrise","duration":4}), &cfgs);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["success"], true, "{pid}: {out}");
+            assert_eq!(v["video"], exp_url, "{pid}: {out}");
+        }
+
+        let mut xai_cfg = std::collections::HashMap::new();
+        xai_cfg.insert("video_gen.xai_api_key".into(), "xai-sqlite-key".into());
+        xai_cfg.insert("video_gen.xai_base_url".into(), base.clone());
+        xai_cfg.insert("video_gen.allow_private_endpoints".into(), "true".into());
+        let ed: Value = serde_json::from_str(&run_xai_video_edit_with_configs(
+            &json!({"prompt":"neon","video_url":"https://cdn.x.ai/src.mp4"}),
+            &xai_cfg,
+        ))
+        .unwrap();
+        assert_eq!(ed["success"], true);
+        assert_eq!(ed["video"]["url"], "https://cdn.x.ai/cfg-edit.mp4");
+
+        let ex: Value = serde_json::from_str(&run_xai_video_extend_with_configs(
+            &json!({"prompt":"longer","video_url":"https://cdn.x.ai/src.mp4","duration":3}),
+            &xai_cfg,
+        ))
+        .unwrap();
+        assert_eq!(ex["video"]["url"], "https://cdn.x.ai/cfg-extend.mp4");
+
+        // HTTP error propagation
+        fail_http.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err_v: Value = serde_json::from_str(&run_xai_video_edit_with_configs(
+            &json!({"prompt":"neon","video_url":"https://cdn.x.ai/src.mp4"}),
+            &xai_cfg,
+        ))
+        .unwrap();
+        assert_eq!(err_v["success"], false);
+
+        // SSRF metadata block
+        let mut ssrf_cfg = std::collections::HashMap::new();
+        ssrf_cfg.insert("video_gen.provider".into(), "xai".into());
+        ssrf_cfg.insert("video_gen.xai_api_key".into(), "k".into());
+        ssrf_cfg.insert("video_gen.base_url".into(), "http://169.254.169.254".into());
+        let blocked: Value = serde_json::from_str(&run_video_generate_with_configs(&json!({"prompt":"hi"}), &ssrf_cfg)).unwrap();
+        assert_eq!(blocked["success"], false);
     }
 }

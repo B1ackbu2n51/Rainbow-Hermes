@@ -659,7 +659,8 @@ impl StateDb {
         up_to_message_id: i64,
     ) -> Result<usize> {
         let conn = self.conn.lock();
-        let exists: i64 = conn.query_row(
+        let tx = conn.unchecked_transaction()?;
+        let exists: i64 = tx.query_row(
             "SELECT COUNT(*) FROM sessions WHERE id = ?1",
             params![source_id],
             |row| row.get(0),
@@ -671,26 +672,27 @@ impl StateDb {
             ));
         }
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-        conn.execute(
+        tx.execute(
             r#"INSERT INTO sessions (id, source, model, started_at, last_activity_at, parent_session_id, title)
                VALUES (?1, 'branch', NULL, ?2, ?2, ?3, ?4)"#,
             params![new_id, now, source_id, format!("Branch of {}", source_id)],
         )?;
-        conn.execute(
+        tx.execute(
             r#"INSERT INTO messages (session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp, message_uid)
                SELECT ?1, role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp, message_uid
                FROM messages WHERE session_id = ?2 AND id <= ?3"#,
             params![new_id, source_id, up_to_message_id],
         )?;
-        let count: i64 = conn.query_row(
+        let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
             params![new_id],
             |row| row.get(0),
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET message_count = ?2 WHERE id = ?1",
             params![new_id, count],
         )?;
+        tx.commit()?;
         Ok(count as usize)
     }
 }

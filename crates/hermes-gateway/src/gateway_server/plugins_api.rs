@@ -702,6 +702,18 @@ impl GatewayServer {
         let enable = req.enabled.unwrap_or(true);
         let src_path = std::path::Path::new(raw);
         if src_path.is_dir() {
+            if hermes_tools::GuardrailConfig::default().path_blocked(raw) {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Lokales Plugin-Quellverzeichnis ist durch Guardrails blockiert.",
+                }));
+            }
+            if !src_path.join("plugin.yaml").is_file() && !src_path.join("plugin.json").is_file() {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Lokales Plugin-Verzeichnis benötigt ein Manifest (plugin.yaml oder plugin.json).",
+                }));
+            }
             let scan = hermes_skills::guard::scan_skill_dir(src_path, "local");
             if scan.verdict == hermes_skills::guard::GuardVerdict::Dangerous {
                 return Json(json!({
@@ -787,7 +799,11 @@ impl GatewayServer {
             }));
         }
 
-        if raw.contains("..") || raw.contains('\\') {
+        if raw.contains("..")
+            || raw.contains('/')
+            || raw.contains('\\')
+            || raw.chars().any(|c| c.is_control())
+        {
             return Json(json!({ "ok": false, "error": "Ungültige Plugin-ID." }));
         }
         let _ = state.db.set_config(&format!("plugin.{raw}.installed"), "true");
@@ -812,7 +828,12 @@ impl GatewayServer {
         Json(req): Json<PluginActionRequest>,
     ) -> Json<serde_json::Value> {
         let id = req.id.trim();
-        if id.is_empty() || id.contains("..") || id.contains('\\') {
+        if id.is_empty()
+            || id.contains("..")
+            || id.contains('/')
+            || id.contains('\\')
+            || id.chars().any(|c| c.is_control())
+        {
             return Json(json!({ "ok": false, "error": "Ungültige Plugin-ID." }));
         }
         let _ = state.db.set_config(&format!("plugin.{id}.installed"), "false");
@@ -846,8 +867,13 @@ impl GatewayServer {
         Json(req): Json<PluginConfigSaveRequest>,
     ) -> Json<serde_json::Value> {
         let id = req.id.trim();
-        if id.is_empty() {
-            return Json(json!({ "ok": false, "error": "Plugin-ID fehlt." }));
+        if id.is_empty()
+            || id.contains("..")
+            || id.contains('/')
+            || id.contains('\\')
+            || id.chars().any(|c| c.is_control())
+        {
+            return Json(json!({ "ok": false, "error": "Ungültige Plugin-ID." }));
         }
         let raw_json = req.settings.to_string();
         let key = format!("plugin.{}.settings", id);
@@ -867,11 +893,22 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(req): Json<PluginActionRequest>,
     ) -> Json<serde_json::Value> {
-        let manifest_path = std::path::PathBuf::from(&req.id);
+        let raw_path = req.id.trim();
+        if raw_path.is_empty() || hermes_tools::GuardrailConfig::default().path_blocked(raw_path) {
+            return Json(json!({ "ok": false, "error": "Ungültiger oder blockierter Manifest-Pfad." }));
+        }
+        let manifest_path = std::path::PathBuf::from(raw_path);
         if !manifest_path.is_file() {
             return Json(
                 json!({ "ok": false, "error": format!("plugin.json nicht gefunden: {}", req.id) }),
             );
+        }
+        let valid_name = manifest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "plugin.json" || n == "plugin.yaml");
+        if !valid_name {
+            return Json(json!({ "ok": false, "error": "Erwartet plugin.json oder plugin.yaml." }));
         }
         let content = match std::fs::read_to_string(&manifest_path) {
             Ok(c) => c,
@@ -923,6 +960,14 @@ impl GatewayServer {
         Json(req): Json<PluginActionRequest>,
     ) -> Json<serde_json::Value> {
         let id = req.id.trim();
+        if id.is_empty()
+            || id.contains("..")
+            || id.contains('/')
+            || id.contains('\\')
+            || id.chars().any(|c| c.is_control())
+        {
+            return Json(json!({ "ok": false, "error": "Ungültige Plugin-ID." }));
+        }
         let enabled = req.enabled.unwrap_or(true);
         let enabled_key = format!("plugin.{}.enabled", id);
         let _ = state

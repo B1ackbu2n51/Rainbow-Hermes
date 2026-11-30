@@ -1639,7 +1639,7 @@
                     const isInstalled = p.is_installed || (currentPluginsData.installed && currentPluginsData.installed.some(i => i.id === p.id));
                     const actionBtn = isInstalled 
                         ? `<span class="badge-status" style="background:rgba(34, 197, 94, 0.15); color:#22c55e; border:1px solid rgba(34, 197, 94, 0.3);">✔ Installiert</span>`
-                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="installPlugin('${p.id}')">Installieren</button>`;
+                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="installPlugin('${escapeHtml(p.id)}')">Installieren</button>`;
                     const mktPill = mktBadgeMap[p.status] || '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(56,189,248,0.15); color:#38bdf8;">📋 Katalog</span>';
 
                     html += `
@@ -2642,8 +2642,14 @@
         }
 
         function escapeHtml(text) {
-            if (!text) return "";
-            return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            if (text === null || text === undefined || text === "") return "";
+            return String(text)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;")
+                .replace(/`/g, "&#96;");
         }
 
         // Initialisierung beim Laden (in separaten Begleitfenstern ?win=... deaktiviert)

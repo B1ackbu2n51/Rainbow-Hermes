@@ -31,7 +31,7 @@ struct AcpRuntimeState {
 fn map_approval_mode_label(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "auto" | "off" => "auto",
-        "manual" | "always" => "manual",
+        "manual" | "always" | "ask" => "manual",
         "plan" => "plan",
         _ => "smart",
     }
@@ -735,5 +735,323 @@ mod tests {
         drop(client_write);
         server_task.await??;
         Ok(())
+    }
+
+    async fn open_acp_duplex() -> (
+        BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        Arc<StateDb>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            serve_acp_streams(BufReader::new(server_read), server_write, agent).await
+        });
+        let (cr, _) = tokio::io::split(client_read);
+        let (_, cw) = tokio::io::split(client_write);
+        (BufReader::new(cr), cw, db, task)
+    }
+
+    async fn rpc_call(
+        cw: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        line: &str,
+    ) -> Value {
+        cw.write_all(line.as_bytes()).await.unwrap();
+        cw.write_all(b"\n").await.unwrap();
+        let resp = lines.next_line().await.unwrap().expect("RPC response");
+        serde_json::from_str(&resp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn acp_malformed_json_returns_parse_error_32700() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let res = rpc_call(&mut cw, &mut lines, "{broken json").await;
+        assert_eq!(res["error"]["code"], -32700);
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_unknown_method_returns_32601() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let res = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":9,"method":"session/nope","params":{}}"#).await;
+        assert_eq!(res["id"], 9);
+        assert_eq!(res["error"]["code"], -32601);
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_missing_session_id_returns_32602_across_methods() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        for (idx, method) in [
+            "session/load",
+            "session/resume",
+            "session/fork",
+            "session/set_mode",
+            "session/set_model",
+            "session/prompt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let msg = json!({ "jsonrpc": "2.0", "id": idx + 1, "method": method, "params": {} }).to_string();
+            let res = rpc_call(&mut cw, &mut lines, &msg).await;
+            assert_eq!(res["error"]["code"], -32602, "{method}: {res}");
+        }
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_load_nonexistent_session_returns_32004() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let res = rpc_call(
+            &mut cw,
+            &mut lines,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"does_not_exist"}}"#,
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -32004);
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_initialize_and_authenticate_report_protocol_and_provider() {
+        let (r, mut cw, db, task) = open_acp_duplex().await;
+        db.set_config("model.provider", "custom").unwrap();
+        db.set_config("custom.endpoint.url", "http://127.0.0.1:11434/v1").unwrap();
+        let mut lines = r.lines();
+
+        let init = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#).await;
+        assert_eq!(init["result"]["protocolVersion"], 1);
+        assert_eq!(init["result"]["agentCapabilities"]["promptCapabilities"]["image"], true);
+
+        let auth = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{}}"#).await;
+        assert_eq!(auth["result"]["authenticated"], true);
+        assert_eq!(auth["result"]["provider"], "custom");
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_set_mode_maps_aliases_cleanly() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let created = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+
+        for (raw, expected) in [("manual", "manual"), ("ask", "manual"), ("always", "manual"), ("plan", "plan"), ("auto", "auto"), ("unknown_mode", "smart")] {
+            let msg = json!({"jsonrpc":"2.0","id":2,"method":"session/set_mode","params":{"sessionId":sid,"modeId":raw}}).to_string();
+            let res = rpc_call(&mut cw, &mut lines, &msg).await;
+            assert_eq!(res["result"]["modeId"], expected, "{raw}");
+        }
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_set_model_and_load_replays_history_and_mode() {
+        let (r, mut cw, db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let created = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"title":"ACP Title"}}"#).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+
+        db.append_message(&sid, &hermes_types::Message {
+            id: "u1".into(),
+            role: hermes_types::Role::User,
+            name: None,
+            content: Some("Historie Frage".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }).unwrap();
+        db.append_message(&sid, &hermes_types::Message {
+            id: "a1".into(),
+            role: hermes_types::Role::Assistant,
+            name: None,
+            content: Some("Historie Antwort".into()),
+            reasoning: Some("Denkschritt".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }).unwrap();
+
+        let _ = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":2,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"manual"}}).to_string()).await;
+        let sm = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":sid,"modelId":"qwen3-coder"}}).to_string()).await;
+        assert_eq!(sm["result"]["modelId"], "qwen3-coder");
+
+        cw.write_all(json!({"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":sid}}).to_string().as_bytes()).await.unwrap();
+        cw.write_all(b"\n").await.unwrap();
+        let mut updates = Vec::new();
+        let mut load_reply = None;
+        for _ in 0..10 {
+            let v: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v["method"] == "session/update" {
+                updates.push(v);
+            } else if v["id"] == 4 {
+                load_reply = Some(v);
+                break;
+            }
+        }
+        assert!(updates.len() >= 3, "expected user + thought + assistant replay updates: {updates:?}");
+        let rep = load_reply.unwrap();
+        assert_eq!(rep["result"]["modes"]["currentModeId"], "manual");
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_fork_isolates_future_messages_and_list_shows_all() {
+        let (r, mut cw, db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let s1 = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+        db.append_message(&s1, &hermes_types::Message {
+            id: "m0".into(),
+            role: hermes_types::Role::User,
+            name: None,
+            content: Some("Shared Root".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }).unwrap();
+
+        let s2 = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":2,"method":"session/fork","params":{"sessionId":s1}}).to_string()).await["result"]["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(s1, s2);
+        db.append_message(&s2, &hermes_types::Message {
+            id: "m1".into(),
+            role: hermes_types::Role::User,
+            name: None,
+            content: Some("Child Only".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }).unwrap();
+        assert_eq!(db.get_messages(&s1).unwrap().len(), 1);
+        assert_eq!(db.get_messages(&s2).unwrap().len(), 2);
+
+        let list = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#).await;
+        assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 2);
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_and_empty_prompt_validation() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let sid = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+
+        let empty = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":[]}}).to_string()).await;
+        assert_eq!(empty["error"]["code"], -32602);
+
+        let cancel = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":3,"method":"session/cancel","params":{"sessionId":sid}}).to_string()).await;
+        assert_eq!(cancel["result"]["cancelled"], true);
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_tool_events_forward_as_tool_call_notifications() {
+        let (r, mut cw, db, task) = open_acp_duplex().await;
+        let endpoint = spawn_mock_llm_server().await.unwrap();
+        db.set_config("model.provider", "custom").unwrap();
+        db.set_config("custom.endpoint.url", &endpoint).unwrap();
+        let mut lines = r.lines();
+
+        let sid = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+        let _turn_reg = hermes_agent::register_turn(&sid);
+        hermes_agent::emit_agent_event(json!({ "type": "tool_start", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "args": {"path":"a.rs"} }));
+        hermes_agent::emit_agent_event(json!({ "type": "tool_complete", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "output": "ok", "is_error": false }));
+        hermes_agent::unregister_turn(&sid);
+
+        // Prompt triggers active_session registration & streaming
+        cw.write_all(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"Hi"}]}}).to_string().as_bytes()).await.unwrap();
+        cw.write_all(b"\n").await.unwrap();
+        let mut got_done = false;
+        for _ in 0..20 {
+            let v: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v["id"] == 2 {
+                got_done = true;
+                break;
+            }
+        }
+        assert!(got_done);
+
+        // Direct unit check for tool_start / tool_complete event conversion
+        let (_, p1) = agent_event_to_acp_update(&json!({ "type": "tool_start", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "args": {} })).unwrap();
+        let (_, p2) = agent_event_to_acp_update(&json!({ "type": "tool_complete", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "output": "ok", "is_error": false })).unwrap();
+        assert_eq!(p1["update"]["sessionUpdate"], "tool_call");
+        assert_eq!(p2["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(p2["update"]["status"], "completed");
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_concurrent_sessions_over_single_stream() {
+        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let s1 = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/a"}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+        let s2 = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/b"}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(s1, s2);
+        let l = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}"#).await;
+        let arr = l["result"]["sessions"].as_array().unwrap();
+        assert!(arr.iter().any(|s| s["sessionId"] == s1 && s["cwd"] == "/a"));
+        assert!(arr.iter().any(|s| s["sessionId"] == s2 && s["cwd"] == "/b"));
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_resume_returns_session_state_without_replaying_history() {
+        let (r, mut cw, db, task) = open_acp_duplex().await;
+        let mut lines = r.lines();
+        let sid = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
+        db.append_message(&sid, &hermes_types::Message {
+            id: "u1".into(),
+            role: hermes_types::Role::User,
+            name: None,
+            content: Some("Kein Replay".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        }).unwrap();
+        let res = rpc_call(&mut cw, &mut lines, &json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":sid}}).to_string()).await;
+        assert_eq!(res["result"]["sessionId"], sid);
+        assert_eq!(res["result"]["modes"]["currentModeId"], "smart");
+        drop(cw);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_thought_and_resource_prompt_blocks_extract_cleanly() {
+        let (text, _att) = extract_prompt_text_and_attachments(&json!({
+            "prompt": [
+                { "type": "text", "text": "Prüfe Datei" },
+                { "type": "resource", "resource": { "uri": "file:///a.rs", "text": "fn main() {}" } }
+            ]
+        }));
+        assert!(text.contains("Prüfe Datei"));
+        assert!(text.contains("[Resource: file:///a.rs]"));
+        assert!(text.contains("fn main() {}"));
     }
 }

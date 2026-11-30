@@ -394,6 +394,218 @@ impl GatewayServer {
         }
     }
 
+    pub(super) async fn whatsapp_cloud_webhook_verify_handler(
+        State(state): State<AppState>,
+        Query(params): Query<std::collections::HashMap<String, String>>,
+    ) -> (axum::http::StatusCode, String) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(wa) = &ps.whatsapp_cloud_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                "whatsapp_cloud nicht aktiviert".to_string(),
+            );
+        };
+        match wa.verify_challenge(
+            params.get("hub.mode").map(String::as_str),
+            params.get("hub.verify_token").map(String::as_str),
+            params.get("hub.challenge").map(String::as_str),
+        ) {
+            Ok(chal) => (axum::http::StatusCode::OK, chal),
+            Err(e) => (axum::http::StatusCode::FORBIDDEN, e),
+        }
+    }
+
+    pub(super) async fn whatsapp_cloud_webhook_post_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(wa) = &ps.whatsapp_cloud_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "whatsapp_cloud nicht aktiviert" })),
+            );
+        };
+        let sig = headers
+            .get("x-hub-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match wa.process_webhook(sig, &body) {
+            Ok(msgs) => {
+                if let Some(runner) = &ps.runner {
+                    for m in msgs {
+                        runner.push_message(m);
+                    }
+                }
+                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
+            }
+            Err(e) => (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
+    pub(super) async fn line_webhook_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(line) = &ps.line_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "line nicht aktiviert" })),
+            );
+        };
+        let sig = headers
+            .get("x-line-signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match line.process_webhook(sig, &body) {
+            Ok(msgs) => {
+                if let Some(runner) = &ps.runner {
+                    for m in msgs {
+                        runner.push_message(m);
+                    }
+                }
+                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
+            }
+            Err(e) => (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
+    pub(super) async fn teams_messages_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let (teams, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.teams_adapter.clone(), ps.runner.clone())
+        };
+        let Some(teams) = teams else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "teams nicht aktiviert" })),
+            );
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges JSON" })),
+            );
+        };
+        let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let sec_h = headers.get("x-teams-secret").and_then(|v| v.to_str().ok());
+        match teams.handle_activity(&v, auth_h, sec_h).await {
+            Ok(maybe_msg) => {
+                if let (Some(msg), Some(r)) = (maybe_msg, runner) {
+                    r.push_message(msg);
+                }
+                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
+            }
+            Err(e) => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
+    pub(super) async fn google_chat_events_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(gchat) = &ps.google_chat_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "google_chat nicht aktiviert" })),
+            );
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges JSON" })),
+            );
+        };
+        let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let tok_h = headers.get("x-goog-chat-token").and_then(|v| v.to_str().ok());
+        match gchat.handle_event(&v, auth_h, tok_h) {
+            Ok(maybe_msg) => {
+                if let (Some(msg), Some(r)) = (maybe_msg, &ps.runner) {
+                    r.push_message(msg);
+                }
+                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
+            }
+            Err(e) => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
+    pub(super) async fn bluebubbles_webhook_handler(
+        State(state): State<AppState>,
+        headers: axum::http::HeaderMap,
+        Query(params): Query<std::collections::HashMap<String, String>>,
+        body: axum::body::Bytes,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        let ps = state
+            .platform_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bb) = &ps.bluebubbles_adapter else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(json!({ "error": "bluebubbles nicht aktiviert" })),
+            );
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges JSON" })),
+            );
+        };
+        let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let sec_h = headers
+            .get("x-bluebubbles-password")
+            .and_then(|v| v.to_str().ok());
+        let q_pw = params.get("password").map(String::as_str);
+        match bb.handle_webhook(&v, auth_h, sec_h, q_pw) {
+            Ok(maybe_msg) => {
+                if let (Some(msg), Some(r)) = (maybe_msg, &ps.runner) {
+                    r.push_message(msg);
+                }
+                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
+            }
+            Err(e) => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": e })),
+            ),
+        }
+    }
+
     /// Delivery-Ledger-Abfrage pro Plattform (optional nach Chat gefiltert).
     pub(super) async fn platform_deliveries_handler(
         State(state): State<AppState>,

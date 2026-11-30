@@ -744,8 +744,10 @@ impl ArtifactsManager {
             })
             .unwrap_or_else(|| "Unbekannt".to_string());
 
-        // Lese kurzen Text-Snippet für Markdown / Code / SVG
-        let snippet = if kind == "markdown" || kind == "code" || ext == "svg" {
+        const MAX_SNIPPET_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let snippet = if (kind == "markdown" || kind == "code" || ext == "svg")
+            && size_bytes <= MAX_SNIPPET_FILE_BYTES
+        {
             fs::read_to_string(path)
                 .ok()
                 .map(|s| s.lines().take(6).collect::<Vec<&str>>().join("\n"))
@@ -793,6 +795,15 @@ impl ArtifactsManager {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
+        if let Ok(meta) = fs::metadata(p)
+            && meta.len() > MAX_PREVIEW_BYTES
+        {
+            return Err(format!(
+                "Datei zu groß für Inline-Vorschau ({} MB > {} MB)",
+                meta.len() / 1024 / 1024,
+                MAX_PREVIEW_BYTES / 1024 / 1024
+            ));
+        }
         if matches!(
             ext.as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "pdf"

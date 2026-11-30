@@ -33,16 +33,28 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
     if lower.contains("max_tokens") || lower.contains("context_length") {
         return false;
     }
-    if lower == "webaccess.pin" || lower == "webhook_routes" {
+    if lower == "webaccess.pin"
+        || lower == "webhook_routes"
+        || matches!(
+            lower.as_str(),
+            "api_key"
+                | "refresh_token"
+                | "oauth_token"
+                | "access_token"
+                | "client_secret"
+                | "private_key"
+        )
+    {
         return true;
     }
-    if lower.starts_with("connector.") && lower.ends_with(".key") {
+    if lower.starts_with("connector.") && (lower.ends_with(".key") || lower.ends_with(".secret")) {
         return true;
     }
-    if trimmed.ends_with("_API_KEY")
-        || trimmed.ends_with("_TOKEN")
-        || trimmed.ends_with("_SECRET")
-        || trimmed.ends_with("_PASSWORD")
+    if lower.ends_with("_api_key")
+        || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_private_key")
     {
         return true;
     }
@@ -50,9 +62,13 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         || lower.ends_with(".bot_token")
         || lower.ends_with(".app_token")
         || lower.ends_with(".access_token")
+        || lower.ends_with(".refresh_token")
+        || lower.ends_with(".client_secret")
         || lower.ends_with(".signing_secret")
+        || lower.ends_with(".secret")
         || lower.ends_with(".password")
         || lower.ends_with(".passphrase")
+        || lower.ends_with(".private_key")
         || lower.ends_with(".token")
 }
 
@@ -389,22 +405,25 @@ mod aead_box {
         }
         #[cfg(target_os = "macos")]
         {
-            return std::process::Command::new("security")
-                .args([
-                    "add-generic-password",
-                    "-U",
-                    "-s",
-                    "rusty-hermes",
-                    "-a",
-                    account,
-                    "-w",
-                    &encoded,
-                ])
+            // Pass secret via `security -i` stdin so the master key never appears in `ps` argv.
+            let safe_acct = account.replace(['"', '\\', '\n', '\r'], "");
+            let safe_enc = encoded.replace(['"', '\\', '\n', '\r'], "");
+            let script = format!(
+                "add-generic-password -U -s \"rusty-hermes\" -a \"{safe_acct}\" -w \"{safe_enc}\"\n"
+            );
+            let Ok(mut child) = std::process::Command::new("security")
+                .arg("-i")
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            return child.wait().map(|s| s.success()).unwrap_or(false);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -414,12 +433,14 @@ mod aead_box {
     }
 
     fn write_isolated_key_file(path: &Path, key: &[u8; 32]) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(key);
@@ -432,11 +453,11 @@ mod aead_box {
         }
         let mut f = opts.open(path)?;
         writeln!(f, "{encoded}")?;
-        let _ = f.sync_all();
+        f.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
@@ -674,6 +695,11 @@ mod tests {
         assert!(is_sensitive_config_key("webaccess.pin"));
         assert!(is_sensitive_config_key("telegram.bot_token"));
         assert!(is_sensitive_config_key("slack.signing_secret"));
+        assert!(is_sensitive_config_key("refresh_token"));
+        assert!(is_sensitive_config_key("client_secret"));
+        assert!(is_sensitive_config_key("oauth_token"));
+        assert!(is_sensitive_config_key("api_key"));
+        assert!(is_sensitive_config_key("connector.foo.secret"));
 
         assert!(!is_sensitive_config_key("permissions.redact_api_keys"));
         assert!(!is_sensitive_config_key("permissions.redact_passwords"));

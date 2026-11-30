@@ -429,21 +429,23 @@ impl GatewayServer {
         let local_port = req.local_port.unwrap_or(8808);
         let remote_port = req.remote_port.unwrap_or(8808);
 
-        // H-03: Host/Benutzername sanitizen (verhindert Shell-Injection über die Command-Zeichenkette)
+        // H-03: Host/Benutzername sanitizen (verhindert Option-/Shell-Injection über die Command-Zeichenkette)
         let safe_ident = |s: &str| {
             !s.is_empty()
                 && s.len() <= 255
+                && !s.starts_with('-')
+                && !s.contains('@')
                 && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         };
         if !safe_ident(&req.host) || !safe_ident(&req.user) {
             return Json(
-                json!({ "ok": false, "error": "Ungültiger Host oder Benutzername (erlaubte Zeichen: alphanumerisch, . - _ @)" }),
+                json!({ "ok": false, "error": "Ungültiger Host oder Benutzername (erlaubte Zeichen: alphanumerisch, . - _; kein führendes -)" }),
             );
         }
 
         let test_cmd = format!(
-            "ssh -o BatchMode=yes -o ConnectTimeout=5 -p {} {}@{} echo 'SSH Connection OK'",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5 -p {} -- {}@{} echo 'SSH Connection OK'",
             port, req.user, req.host
         );
         // H-03: Testergebnis wird jetzt tatsächlich ausgewertet (früher immer ok:true)

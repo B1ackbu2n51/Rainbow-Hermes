@@ -55,7 +55,8 @@ impl BridgeClient {
         handshake_timeout: Duration,
     ) -> Result<Self> {
         let repo_root = repo_root().context("Repository root not found")?;
-        let python = resolve_python(&repo_root)?;
+        let python = resolve_python(&repo_root)
+            .or_else(|_| crate::runtime::resolve_interpreter(&None))?;
         let bootstrap = repo_root.join("_bridge").join("bootstrap.py");
         if !bootstrap.is_file() {
             bail!("Bridge-Skript fehlt: {}", bootstrap.display());
@@ -151,23 +152,32 @@ impl BridgeClient {
 
         match tokio::time::timeout(timeout, self.read_response(id)).await {
             Ok(result) => result,
-            Err(_) => bail!(
-                "bridge request '{method}' timed out after {}s",
-                timeout.as_secs()
-            ),
+            Err(_) => {
+                self.mark_dead(&format!("request '{method}' timed out after {}s", timeout.as_secs()));
+                bail!(
+                    "bridge request '{method}' timed out after {}s",
+                    timeout.as_secs()
+                );
+            }
         }
     }
 
     /// Read lines until the response tagged with `expected_id` arrives; stale responses
     /// (e.g. from a previously timed-out call) are skipped. EOF marks the bridge dead.
     async fn read_response(&mut self, expected_id: u64) -> Result<Value> {
+        use tokio::io::AsyncReadExt as _;
+        const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
         loop {
             let mut line = String::new();
-            let bytes = self
-                .reader
+            let bytes = (&mut self.reader)
+                .take((MAX_LINE_BYTES + 1) as u64)
                 .read_line(&mut line)
                 .await
                 .context("failed to read bridge stdout")?;
+            if bytes > MAX_LINE_BYTES {
+                self.mark_dead("bridge response line exceeded 16 MiB limit");
+                bail!("bridge response line exceeded 16 MiB safety limit");
+            }
             if bytes == 0 {
                 let mut detail = "stdout closed".to_string();
                 if let Some(child) = self.child.as_mut()

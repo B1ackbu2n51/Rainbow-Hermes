@@ -693,11 +693,10 @@ pub async fn openai_chat_completions_handler(
                                         Some("reasoning_delta") => {
                                             if let Some(d) = ev.get("delta").and_then(|v| v.as_str())
                                                 && !d.is_empty()
+                                                && frame_tx.send(mk_chunk(json!({ "reasoning_content": d }), None)).is_err()
                                             {
-                                                if frame_tx.send(mk_chunk(json!({ "reasoning_content": d }), None)).is_err() {
-                                                    let _ = hermes_agent::request_abort(&sid_pump);
-                                                    return;
-                                                }
+                                                let _ = hermes_agent::request_abort(&sid_pump);
+                                                return;
                                             }
                                         }
                                         _ => {}

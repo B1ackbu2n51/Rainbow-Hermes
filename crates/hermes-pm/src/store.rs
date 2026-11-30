@@ -168,15 +168,77 @@ pub fn extract(archive: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 fn safe_member_path(dest: &Path, name: &str) -> Option<PathBuf> {
-    let name = name.trim_start_matches("./");
-    if name.is_empty() || Path::new(name).is_absolute() {
+    let trimmed = name.trim_start_matches("./").trim_start_matches(".\\");
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let target = dest.join(name);
+    // Reject Windows drive-relative paths like `C:foo` and any absolute/parent components.
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => return None,
+            _ => {}
+        }
+    }
+    if Path::new(trimmed).is_absolute() || trimmed.contains(':') {
+        return None;
+    }
+    let target = dest.join(trimmed);
     match target.canonicalize_ok(dest) {
         Ok(()) => Some(target),
         Err(_) => None,
     }
+}
+
+fn ensure_no_symlink_ancestors(target: &Path, root: &Path) -> std::io::Result<()> {
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("symlink directory escape blocked: {}", dir.display()),
+            ));
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn normalize_relative_join(rel_parent: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains(':') {
+        return None;
+    }
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel_parent.components() {
+        match comp {
+            std::path::Component::Normal(s) => stack.push(s.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::ParentDir => return None,
+        }
+    }
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(s) => stack.push(s.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                stack.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in stack {
+        out.push(part);
+    }
+    Some(out)
 }
 
 trait CanonicalCheck {
@@ -209,10 +271,13 @@ impl<P: AsRef<Path>> CanonicalCheck for P {
     }
 }
 
+const MAX_ARCHIVE_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
     let mut archive = tar::Archive::new(stream);
+    let mut total_bytes: u64 = 0;
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let name = entry.path()?.to_string_lossy().to_string();
         let Some(target) = safe_member_path(dest, &name) else {
             return Err(std::io::Error::new(
@@ -220,8 +285,14 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                 format!("unsafe archive member: {name}"),
             ));
         };
+        ensure_no_symlink_ancestors(&target, dest)?;
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&target)?;
+        } else if entry.header().entry_type().is_hard_link() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("hardlink in archive refused: {name}"),
+            ));
         } else if entry.header().entry_type().is_symlink() {
             let Some(link_target_cow) = entry.link_name()? else {
                 continue;
@@ -231,6 +302,13 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("absolute symlink in archive: {name}"),
+                ));
+            }
+            let rel_parent = target.parent().unwrap_or(dest).strip_prefix(dest).unwrap_or(Path::new(""));
+            if normalize_relative_join(rel_parent, &link_target).is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("escaping relative symlink in archive: {name} -> {link_target}"),
                 ));
             }
             if let Some(parent) = target.parent() {
@@ -248,7 +326,16 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             let mut out = fs::File::create(&target)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let remaining = MAX_ARCHIVE_EXTRACT_BYTES.saturating_sub(total_bytes);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut out)?;
+            total_bytes = total_bytes.saturating_add(written);
+            if total_bytes > MAX_ARCHIVE_EXTRACT_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "archive exceeds extraction size limit",
+                ));
+            }
         }
     }
     Ok(())
@@ -258,8 +345,9 @@ fn extract_zip(archive: &Path, dest: &Path) -> std::io::Result<()> {
     let file = fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut total_bytes: u64 = 0;
     for i in 0..zip.len() {
-        let mut entry = zip
+        let entry = zip
             .by_index(i)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let name = entry
@@ -272,6 +360,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> std::io::Result<()> {
                 format!("unsafe archive member: {name}"),
             ));
         };
+        ensure_no_symlink_ancestors(&target, dest)?;
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
         } else {
@@ -279,7 +368,16 @@ fn extract_zip(archive: &Path, dest: &Path) -> std::io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             let mut out = fs::File::create(&target)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let remaining = MAX_ARCHIVE_EXTRACT_BYTES.saturating_sub(total_bytes);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut out)?;
+            total_bytes = total_bytes.saturating_add(written);
+            if total_bytes > MAX_ARCHIVE_EXTRACT_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "zip exceeds extraction size limit",
+                ));
+            }
         }
     }
     Ok(())
@@ -460,9 +558,24 @@ impl Store {
                 Some((true, Some(p))) if p.is_file() => p,
                 _ => {
                     let _ = fs::remove_dir_all(&entry);
-                    scratch
-                        .join(entry_name)
-                        .join(url.rsplit('/').next().unwrap_or("artifact"))
+                    let raw_seg = url.split(['?', '#']).next().unwrap_or(&url);
+                    let raw_name = raw_seg.rsplit('/').next().unwrap_or("artifact").trim();
+                    let safe_name: String = raw_name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let fname = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+                        "artifact".to_string()
+                    } else {
+                        safe_name
+                    };
+                    scratch.join(entry_name).join(fname)
                 }
             };
             sources.push(pinned_source(&url, destination, &digest));
@@ -676,5 +789,39 @@ mod tests {
             merge_tree(&src, &dst).is_err(),
             "two archives disagreeing about one file must fail"
         );
+    }
+
+    #[test]
+    fn safe_member_path_and_symlink_escape_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("extract");
+        fs::create_dir_all(&dest).unwrap();
+
+        assert!(safe_member_path(&dest, "bin/tool").is_some());
+        assert!(safe_member_path(&dest, "../outside").is_none());
+        assert!(safe_member_path(&dest, "/etc/passwd").is_none());
+        assert!(safe_member_path(&dest, "C:drive_rel").is_none());
+        assert!(safe_member_path(&dest, "bad\0name").is_none());
+
+        assert!(normalize_relative_join(Path::new("sub/bin"), "../lib").is_some());
+        assert!(normalize_relative_join(Path::new("sub"), "../../outside").is_none());
+        assert!(normalize_relative_join(Path::new("sub"), "/abs/target").is_none());
+
+        // Tar entry attempting to extract outside via parent traversal must fail.
+        let tar_path = dir.path().join("bad.tar");
+        {
+            let f = fs::File::create(&tar_path).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_entry_type(tar::EntryType::Link);
+            hdr.set_link_name("etc/passwd").unwrap();
+            hdr.set_cksum();
+            let data: &[u8] = &[];
+            b.append_data(&mut hdr, "hardlink_out", data).unwrap();
+            b.finish().unwrap();
+        }
+        let err = extract(&tar_path, &dir.path().join("out_bad")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

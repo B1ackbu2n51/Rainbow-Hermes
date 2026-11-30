@@ -48,7 +48,7 @@ fn decode_b64_or_hex(raw: &str, expected_len: usize, label: &str) -> Result<Vec<
     }
     if trimmed.len() == expected_len * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = Vec::with_capacity(expected_len);
-        for pair in trimmed.as_bytes().chunks_exact(2) {
+        for pair in trimmed.as_bytes().as_chunks::<2>().0 {
             let s = std::str::from_utf8(pair).map_err(|_| format!("{label}: ungültiges Hex"))?;
             let byte = u8::from_str_radix(s, 16)
                 .map_err(|_| format!("{label}: ungültiges Hex-Byte"))?;
@@ -810,25 +810,40 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
             });
         }
     };
-    let bytes = match dl_resp.bytes().await {
-        Ok(b) if !b.is_empty() && b.len() <= MAX_INSTALLER_DOWNLOAD_BYTES => b,
-        Ok(_) => {
-            return json!({
-                "ok": false,
-                "channel": "github",
-                "repo": repo,
-                "error": "Installer-Download abgelehnt: Datei leer oder überschreitet Größenlimit."
-            });
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut dl_resp = dl_resp;
+    loop {
+        match dl_resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_INSTALLER_DOWNLOAD_BYTES {
+                    return json!({
+                        "ok": false,
+                        "channel": "github",
+                        "repo": repo,
+                        "error": "Installer-Download abgelehnt: überschreitet Größenlimit."
+                    });
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "channel": "github",
+                    "repo": repo,
+                    "error": format!("Download-Stream fehlgeschlagen: {}", e)
+                });
+            }
         }
-        Err(e) => {
-            return json!({
-                "ok": false,
-                "channel": "github",
-                "repo": repo,
-                "error": format!("Download-Stream fehlgeschlagen: {}", e)
-            });
-        }
-    };
+    }
+    if bytes.is_empty() {
+        return json!({
+            "ok": false,
+            "channel": "github",
+            "repo": repo,
+            "error": "Installer-Download abgelehnt: Datei ist leer."
+        });
+    }
 
     let sha256_hex = sha256_hex_bytes(&bytes);
     match verify_sha256sums(sums_txt, safe_name, &sha256_hex) {

@@ -662,6 +662,7 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_millis(600))
                 .timeout(Duration::from_millis(1200))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default()
         });
@@ -727,15 +728,9 @@ pub async fn run_benchmark_with_opts(
     book: &TrafficBook,
 ) -> Result<Value, String> {
     let base = url.trim().trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err("Ungültige Backend-URL für Benchmark.".to_string());
-    }
+    crate::custom_endpoints::validate_probe_url(base)?;
     static BENCH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .unwrap_or_default()
+        crate::custom_endpoints::probe_http_client(Duration::from_secs(120))
     });
     let client = BENCH_CLIENT.clone();
 
@@ -918,17 +913,13 @@ pub async fn run_benchmark_streaming(
     };
 
     let base = url.trim().trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        emit("error", json!({ "error": "Ungültige Backend-URL für Messung." }));
+    if let Err(msg) = crate::custom_endpoints::validate_probe_url(base) {
+        emit("error", json!({ "error": msg }));
         return;
     }
     static STREAM_BENCH_CLIENT: std::sync::LazyLock<reqwest::Client> =
         std::sync::LazyLock::new(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(180))
-                .build()
-                .unwrap_or_default()
+            crate::custom_endpoints::probe_http_client(Duration::from_secs(180))
         });
     let client = STREAM_BENCH_CLIENT.clone();
 

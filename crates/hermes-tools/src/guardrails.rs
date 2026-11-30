@@ -416,14 +416,14 @@ impl GuardrailConfig {
     fn matches_blocked_lexical(&self, path: &str) -> bool {
         // F-02: Kanonisierung vor dem Vergleich — Traversal-Sequenzen (`..`) umgehen die Blockliste nicht mehr.
         let norm = Self::normalize_path(path).to_lowercase();
-        if norm.ends_with(".env.example")
+        let is_env_template = norm.ends_with(".env.example")
             || norm.ends_with(".env.sample")
-            || norm.ends_with(".env.template")
-        {
-            return false;
-        }
+            || norm.ends_with(".env.template");
         self.blocked_paths.iter().any(|entry| {
             let e_raw = entry.trim();
+            if is_env_template && DEFAULT_BLOCKED_PATHS.contains(&e_raw) {
+                return false;
+            }
             let e_slash_norm = e_raw.replace('/', "\\");
             let path_norm = Self::normalize_path(path);
             if Self::glob_match(&e_slash_norm, &path_norm) {
@@ -663,14 +663,10 @@ impl GuardrailConfig {
                     return Ok(());
                 };
                 let base_real = Self::canonical_or_normalized(base);
-                let in_project_lex = Self::path_within_root(path, base);
-                let in_project_real = Self::path_within_root(&target_real, &base_real);
+                let target_real_in_base = Self::path_within_root(&target_real, &base_real);
                 let in_tmp_real = Self::path_within_root(&target_real, &tmp_real);
-                // Symlink-Escape: Ziel muss kanonisch im Projektordner (oder Temp-Dir) liegen.
-                if in_tmp_real || (in_project_real && (in_project_lex || std::path::Path::new(path).is_relative())) {
-                    return Ok(());
-                }
-                if in_project_real {
+                // Symlink-Escape: Kanonisches Ziel muss im Projektordner (oder Temp-Dir) liegen.
+                if in_tmp_real || target_real_in_base {
                     return Ok(());
                 }
                 Err(format!(
@@ -715,41 +711,71 @@ impl GuardrailConfig {
         if !self.redact_secrets && !self.redact_passwords {
             return text.to_string();
         }
+        static SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+            std::sync::LazyLock::new(|| {
+                [
+                    (r"sk-[A-Za-z0-9_\-]{16,}", "sk-****REDACTED****"),
+                    (
+                        r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+                        "$1_****REDACTED****",
+                    ),
+                    (r"xox[baprs]-[A-Za-z0-9\-]{10,}", "xox?-****REDACTED****"),
+                    (r"AKIA[0-9A-Z]{16}", "AKIA****REDACTED****"),
+                    (
+                        r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
+                        "Bearer ****REDACTED****",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(pat, mask)| regex::Regex::new(pat).ok().map(|r| (r, mask)))
+                .collect()
+            });
+        static KEY_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:api[_-]?key|token|secret))([=:]\s*)\S+")
+                .unwrap()
+        });
+        static PASS_FLAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(--pass(?:word)?[=\s]+)\S+").unwrap()
+        });
+        static PASS_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:password|passwd|pwd))([=:]\s*)\S+")
+                .unwrap()
+        });
+
         let mut out = text.to_string();
         if self.redact_secrets {
-            // OpenAI/Anthropic-style keys, GitHub tokens, Slack tokens, AWS access keys
-            for (re, mask) in [
-                (r"sk-[A-Za-z0-9_\-]{16,}", "sk-****REDACTED****"),
-                (
-                    r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
-                    "$1_****REDACTED****",
-                ),
-                (r"xox[baprs]-[A-Za-z0-9\-]{10,}", "xox?-****REDACTED****"),
-                (r"AKIA[0-9A-Z]{16}", "AKIA****REDACTED****"),
-                (
-                    r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
-                    "Bearer ****REDACTED****",
-                ),
-            ] {
-                if let Ok(r) = regex::Regex::new(re) {
-                    out = r.replace_all(&out, mask).to_string();
-                }
+            for (r, mask) in SECRET_PATTERNS.iter() {
+                out = r.replace_all(&out, *mask).to_string();
             }
-            // api_key= / token: / secret= Zuweisungen
-            if let Ok(r) = regex::Regex::new(r"(?i)\b(api[_-]?key|token|secret)([=:]\s*)\S+") {
-                out = r.replace_all(&out, "$1$2****REDACTED****").to_string();
-            }
+            out = KEY_ASSIGN_RE
+                .replace_all(&out, |caps: &regex::Captures| {
+                    let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                    let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
+                    let prefix_len = full.len().saturating_sub(
+                        k.len() + sep.len() + full.rsplit_once(sep).map(|(_, v)| v.len()).unwrap_or(0),
+                    );
+                    let prefix = &full[..prefix_len.min(full.len())];
+                    format!("{prefix}{k}{sep}****REDACTED****")
+                })
+                .to_string();
         }
         if self.redact_passwords {
-            // --password <wert>, -p <wert> (nur wenn Wert folgt), PASSWORD=...
-            for re in [
-                r"(?i)(--pass(word)?[=\s]+)\S+",
-                r"(?i)\b(password|passwd|pwd)([=:]\s*)\S+",
-            ] {
-                if let Ok(r) = regex::Regex::new(re) {
-                    out = r.replace_all(&out, "$1****REDACTED****").to_string();
-                }
-            }
+            out = PASS_FLAG_RE
+                .replace_all(&out, "$1****REDACTED****")
+                .to_string();
+            out = PASS_ASSIGN_RE
+                .replace_all(&out, |caps: &regex::Captures| {
+                    let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                    let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
+                    let prefix_len = full.len().saturating_sub(
+                        k.len() + sep.len() + full.rsplit_once(sep).map(|(_, v)| v.len()).unwrap_or(0),
+                    );
+                    let prefix = &full[..prefix_len.min(full.len())];
+                    format!("{prefix}{k}{sep}****REDACTED****")
+                })
+                .to_string();
         }
         out
     }
@@ -783,12 +809,28 @@ impl GuardrailConfig {
                     || v4.is_multicast()
                     || o[0] == 0
                     || (o[0] == 100 && (64..=127).contains(&o[1]))
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                    || (o[0] == 198 && (18..=19).contains(&o[1]))
+                    || o[0] >= 240
             }
             std::net::IpAddr::V6(v6) => {
                 if let Some(mapped) = v6.to_ipv4_mapped() {
                     return Self::is_ssrf_blocked_ip(std::net::IpAddr::V4(mapped));
                 }
                 let seg = v6.segments();
+                // IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+                if seg[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
+                    let v4 = std::net::Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    );
+                    return Self::is_ssrf_blocked_ip(std::net::IpAddr::V4(v4));
+                }
+                if seg[0] == 0x0064 && seg[1] == 0xff9b {
+                    return true;
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
@@ -867,7 +909,16 @@ impl GuardrailConfig {
             }
             match reqwest::Url::parse(&format!("https://{trimmed}")) {
                 Ok(u) => u,
-                Err(_) => return Ok(()),
+                Err(e) => {
+                    if trimmed.contains(':')
+                        || trimmed.contains('/')
+                        || trimmed.contains('@')
+                        || trimmed.contains('[')
+                    {
+                        return Err(format!("Ungültige URL '{}': {}", raw_url, e));
+                    }
+                    return Ok(());
+                }
             }
         };
 

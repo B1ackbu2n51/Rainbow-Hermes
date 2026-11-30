@@ -312,7 +312,7 @@ pub struct AdoptReport {
 pub fn adopt_facts(facts_path: &Path, store_root: &Path) -> Result<AdoptReport, String> {
     let text = fs::read_to_string(facts_path)
         .map_err(|e| format!("cannot read {}: {e}", facts_path.display()))?;
-    let doc: serde_json::Value =
+    let mut doc: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("invalid facts JSON: {e}"))?;
     let Some(packages) = doc.get("packages").and_then(|v| v.as_object()) else {
         return Ok(AdoptReport {
@@ -342,10 +342,30 @@ pub fn adopt_facts(facts_path: &Path, store_root: &Path) -> Result<AdoptReport, 
     }
 
     if report.missing.is_empty() {
-        // Rewrite with the local store root substituted everywhere.
+        fn substitute_store_token(v: &mut serde_json::Value, store_str: &str) {
+            match v {
+                serde_json::Value::String(s) => {
+                    if s.contains(crate::lock::STORE_TOKEN) {
+                        *s = s.replace(crate::lock::STORE_TOKEN, store_str);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        substitute_store_token(item, store_str);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for val in map.values_mut() {
+                        substitute_store_token(val, store_str);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Rewrite via structured JSON tree so Windows backslashes remain valid JSON strings.
+        substitute_store_token(&mut doc, &store_root.to_string_lossy());
         let resolved = serde_json::to_string_pretty(&doc)
-            .unwrap()
-            .replace(crate::lock::STORE_TOKEN, &store_root.to_string_lossy());
+            .map_err(|e| format!("cannot serialize adopted facts: {e}"))?;
         fs::write(facts_path, resolved + "\n")
             .map_err(|e| format!("cannot write adopted facts: {e}"))?;
     }
@@ -362,9 +382,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = EnvironmentManager::new(dir.path());
 
-        let env = mgr
-            .create("test-env")
-            .expect("real venv creation on this host");
+        let env = match mgr.create("test-env") {
+            Ok(e) => e,
+            Err(err)
+                if err.contains("No such file or directory")
+                    || err.contains("No module named venv")
+                    || err.contains("ensurepip") =>
+            {
+                eprintln!("SKIP (no python venv provider on host): {err}");
+                return;
+            }
+            Err(err) => panic!("real venv creation failed unexpectedly: {err}"),
+        };
         assert!(
             venv_python(&env.path).is_file(),
             "interpreter exists: {}",
@@ -449,6 +478,12 @@ mod tests {
             !text.contains("{{store}}"),
             "adopted file is fully resolved:\n{text}"
         );
-        assert!(text.contains(store.to_str().unwrap()));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = parsed["packages"]["gh"]["entry"].as_str().unwrap();
+        assert!(
+            entry.starts_with(store.to_str().unwrap()),
+            "expected entry under store {:?}, got {entry:?}",
+            store
+        );
     }
 }

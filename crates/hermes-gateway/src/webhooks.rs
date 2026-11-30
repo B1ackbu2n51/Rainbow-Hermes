@@ -401,7 +401,7 @@ pub async fn webhook_ingress_handler(
 
     // INSECURE_NO_AUTH ist ausschließlich auf Loopback erlaubt (niemals auf LAN/Internet).
     if route_cfg.insecure_no_auth() {
-        let is_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(true);
+        let is_loopback = peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
         if !is_loopback {
             return (
                 axum::http::StatusCode::FORBIDDEN,
@@ -434,8 +434,16 @@ pub async fn webhook_ingress_handler(
         if seen.contains_key(id) {
             return Json(json!({ "ok": true, "duplicate": true })).into_response();
         }
-        if seen.len() >= SEEN_MAX {
-            seen.clear(); // einfaches Degradation-Verhalten bei Volllauf
+        while seen.len() >= SEEN_MAX {
+            if let Some(oldest_key) = seen
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                seen.remove(&oldest_key);
+            } else {
+                break;
+            }
         }
         seen.insert(id.to_string(), Instant::now());
     }

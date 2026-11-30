@@ -94,6 +94,16 @@ impl CredentialPool {
     /// random → deterministic pick via sum(request_counts) % len(eligible);
     /// least_used → minimum request_count among eligible rows.
     pub fn select(&mut self, model: Option<&str>) -> Option<&PooledCredential> {
+        let strategy = get_pool_strategy(&self.provider);
+        self.select_with_strategy(model, strategy)
+    }
+
+    /// Strategy-explicit variant of [`Self::select`] (`"fill_first"`, `"round_robin"`, `"random"`, `"least_used"`).
+    pub fn select_with_strategy(
+        &mut self,
+        model: Option<&str>,
+        strategy: &str,
+    ) -> Option<&PooledCredential> {
         let now = now_epoch();
         let eligible: Vec<usize> = (0..self.entries.len())
             .filter(|&i| self.is_eligible(&self.entries[i], model, now))
@@ -102,16 +112,16 @@ impl CredentialPool {
             return None;
         }
 
-        let strategy = get_pool_strategy(&self.provider);
         let idx = match strategy {
             "round_robin" => {
-                // Rotate current_id forward: scan the ring starting after the current row.
+                // Scan forward after `current_id` (wrapping around). When `current_id` is None
+                // or at the back of the rotated slice, `start_pos + 1 == 0` picks index 0.
+                let n = self.entries.len();
                 let start_pos = self
                     .current_id
                     .as_ref()
                     .and_then(|cid| self.entries.iter().position(|e| e.id == *cid))
-                    .unwrap_or(0);
-                let n = self.entries.len();
+                    .unwrap_or_else(|| n.saturating_sub(1));
                 let mut found = None;
                 for step in 1..=n {
                     let cand = (start_pos + step) % n;
@@ -141,10 +151,10 @@ impl CredentialPool {
         self.current_id = Some(id);
 
         if strategy == "round_robin" {
-            // Persist the rotation: move the chosen row to the front, renumber priorities
-            // so the new order survives reloads, then write all rows (best effort).
+            // Persist the rotation: move the chosen row to the back of the queue, renumber
+            // priorities so all N>=1 entries rotate without starving index 2+.
             let entry = self.entries.remove(idx);
-            self.entries.insert(0, entry);
+            self.entries.push(entry);
             for (i, e) in self.entries.iter_mut().enumerate() {
                 e.priority = i as i32;
             }
@@ -754,10 +764,16 @@ pub fn load_pool_at(
     }
 
     // Prune rows whose external (env:) source no longer yields a value — manual/owned rows
-    // survive. Suppressed sources are not hydrated (see above), so their rows become
-    // keyless and drop out of selection without being deleted from disk.
+    // survive. Record pruned IDs so `write_credential_pool_at` does not resurrect them.
+    let mut pruned_env_ids: Vec<String> = Vec::new();
     entries.retain(|e| match e.source.strip_prefix("env:") {
-        Some(var) => !var.is_empty() && read_env_value(var, env_file).is_some(),
+        Some(var) => {
+            let keep = !var.is_empty() && read_env_value(var, env_file).is_some();
+            if !keep {
+                pruned_env_ids.push(e.id.clone());
+            }
+            keep
+        }
         None => true,
     });
 
@@ -780,7 +796,7 @@ pub fn load_pool_at(
         .filter_map(|e| sanitized_row(e, provider))
         .collect();
     if now_rows != stored_local && (had_local_rows || seeded) {
-        write_credential_pool_at(path, provider, entries.clone(), &[])?;
+        write_credential_pool_at(path, provider, entries.clone(), &pruned_env_ids)?;
     }
 
     Ok(CredentialPool {
@@ -1301,5 +1317,67 @@ mod tests {
     fn get_pool_strategy_defaults_to_fill_first() {
         assert_eq!(get_pool_strategy("anthropic"), "fill_first");
         assert_eq!(get_pool_strategy("nous"), "fill_first");
+    }
+
+    #[test]
+    fn round_robin_random_and_least_used_strategies_work_without_starvation() {
+        let _env_lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        isolate_active_store();
+        let _guard = EnvGuard;
+
+        let mut e1 = manual_entry("p_rr", "id1", "k1");
+        e1.priority = 0;
+        let mut e2 = manual_entry("p_rr", "id2", "k2");
+        e2.priority = 1;
+        let mut e3 = manual_entry("p_rr", "id3", "k3");
+        e3.priority = 2;
+        let mut pool = CredentialPool {
+            provider: "p_rr".to_string(),
+            entries: vec![e1, e2, e3],
+            current_id: None,
+        };
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(pool.select_with_strategy(None, "round_robin").unwrap().id.clone());
+        }
+        assert_eq!(seen, vec!["id1", "id2", "id3"], "all 3 credentials must rotate evenly");
+        assert_eq!(pool.select_with_strategy(None, "round_robin").unwrap().id, "id1");
+
+        // Now order after pushing id1 to back is [id2, id3, id1]; set request_counts by ID
+        for e in pool.entries.iter_mut() {
+            e.request_count = match e.id.as_str() {
+                "id1" => 10,
+                "id2" => 1,
+                _ => 5,
+            };
+        }
+        assert_eq!(pool.select_with_strategy(None, "least_used").unwrap().id, "id2");
+
+        // `random` picks deterministically using sum(request_counts) % len(eligible)
+        let r = pool.select_with_strategy(None, "random").unwrap().id.clone();
+        assert!(matches!(r.as_str(), "id1" | "id2" | "id3"));
+    }
+
+    #[test]
+    fn load_pool_at_does_not_resurrect_pruned_env_row_on_disk() {
+        let dir = temp_dir();
+        let path = dir.join("auth.json");
+        let mut dead_env = PooledCredential::new("p_env_prune");
+        dead_env.id = "envdead1".to_string();
+        dead_env.label = "dead-env".to_string();
+        dead_env.source = "env:HERMES_NONEXISTENT_TEST_ENV_KEY_XYZ".to_string();
+        dead_env.priority = 0;
+        let keep_manual = manual_entry("p_env_prune", "man1", "k_keep");
+        write_credential_pool_at(&path, "p_env_prune", vec![dead_env, keep_manual], &[]).unwrap();
+
+        let pool = load_pool_at(&path, "p_env_prune", None, None).unwrap();
+        assert_eq!(pool.entries().len(), 1);
+        assert_eq!(pool.entries()[0].id, "man1");
+
+        // Reload raw auth.json -> pruned env row must be gone on disk too (no resurrection).
+        let store = AuthStore::load(&path).unwrap();
+        let disk_rows = store.credential_pool.get("p_env_prune").unwrap();
+        assert_eq!(disk_rows.len(), 1);
+        assert_eq!(disk_rows[0]["id"], "man1");
     }
 }

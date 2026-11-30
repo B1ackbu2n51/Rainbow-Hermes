@@ -253,28 +253,34 @@ pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
     let home = home_root();
     let same = state.to_string_lossy().eq_ignore_ascii_case(&home.to_string_lossy());
 
+    const MAX_IMPORT_FILE_BYTES: u64 = 512 * 1024 * 1024;
     let mut restored = 0usize;
     let mut skipped = 0usize;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let arcname = entry.name()?.into_owned();
-        // Zip-Slip-Schutz: keine absoluten Pfade, keine `..`-Komponenten.
-        if Path::new(&arcname).is_absolute() || arcname.split('/').any(|c| c == "..") {
+        let entry = archive.by_index(i)?;
+        // Zip-Slip-Schutz: enclosed_name() blockt abs., `..`, Backslashes & Null-Bytes; ':' blockt Drive-Relative.
+        let arcname = entry.name()?.to_string();
+        let Some(enclosed) = entry.enclosed_name() else {
+            eprintln!("  {} unvertrauter Pfad übersprungen: {}", "⚠".yellow(), arcname);
+            continue;
+        };
+        if arcname.contains(':') {
             eprintln!("  {} unvertrauter Pfad übersprungen: {}", "⚠".yellow(), arcname);
             continue;
         }
-        let Some((prefix, rest)) = arcname.split_once('/') else {
-            continue; // keine Sektion → ignorieren
-        };
-        if rest.is_empty() || !entry.is_file() {
+        let mut comps = enclosed.components();
+        let Some(first) = comps.next() else { continue };
+        let prefix = first.as_os_str().to_string_lossy();
+        let rel_path: std::path::PathBuf = comps.collect();
+        if rel_path.as_os_str().is_empty() || !entry.is_file() {
             continue;
         }
-        let root = match prefix {
+        let root = match prefix.as_ref() {
             "state" => &state,
             "home" if !same => &home,
             _ => continue, // unbekannte Sektion (fremdes Backup-Format) → überspringen
         };
-        let dest = root.join(rest);
+        let dest = root.join(&rel_path);
         if dest.exists() && !force {
             skipped += 1;
             continue;
@@ -282,7 +288,15 @@ pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::io::copy(&mut entry, &mut std::fs::File::create(&dest)?)?;
+        use std::io::Read as _;
+        let mut limited = entry.take(MAX_IMPORT_FILE_BYTES + 1);
+        let mut out_file = std::fs::File::create(&dest)?;
+        let copied = std::io::copy(&mut limited, &mut out_file)?;
+        if copied > MAX_IMPORT_FILE_BYTES {
+            drop(out_file);
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("Import-Eintrag '{}' überschreitet 512 MiB-Limit", arcname);
+        }
         restored += 1;
     }
 
@@ -1182,6 +1196,14 @@ pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
             }
         },
         PetAction::Remove { slug } => {
+            if slug.is_empty()
+                || !slug
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                eprintln!("✗ Ungültiger Pet-Slug '{slug}' (erlaubt: A-Z, a-z, 0-9, -, _)");
+                return Ok(1);
+            }
             let dir = pets_dir().join(&slug);
             if !dir.is_dir() {
                 eprintln!("✗ '{slug}' ist nicht installiert");
@@ -1499,7 +1521,14 @@ pub fn cmd_computer_use(db: &StateDb, action: ComputerUseAction) -> Result<i32> 
             "no pinned cua-driver package in the Rust fork's PM catalog — install the binary manually and set HERMES_CUA_DRIVER_CMD",
         )),
         ComputerUseAction::Status => {
+            let active = hermes_tools::active_computer_use_backend();
             let backend = cua_backend(db);
+            if active.is_available() {
+                println!(
+                    "Native Computer-Use backend: {} (bereit / aktiv)",
+                    active.name()
+                );
+            }
             if backend != "cua-driver" {
                 println!(
                     "Computer Use backend: {backend} — cua-driver checks do not apply to this backend."
@@ -1525,12 +1554,18 @@ pub fn cmd_computer_use(db: &StateDb, action: ComputerUseAction) -> Result<i32> 
             }
         }
         ComputerUseAction::Doctor => {
+            let active = hermes_tools::active_computer_use_backend();
             let backend = cua_backend(db);
             let enabled = db.get_config("computer_use.enabled").ok().flatten() == Some("true".into());
             println!("computer-use doctor");
             println!(
                 "  platform:      {} (supported)",
                 if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" }
+            );
+            println!(
+                "  native_os:     {} ({})",
+                active.name(),
+                if active.is_available() { "ready" } else { "unavailable" }
             );
             println!("  backend:       {backend}");
             println!("  enabled:       {enabled} (computer_use.enabled)");
@@ -2616,4 +2651,60 @@ pub async fn cmd_verify(
         }
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pets_remove_rejects_traversal_and_empty_slugs() {
+        let _lock = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+        let canary = tmp.path().join("canary.txt");
+        std::fs::write(&canary, "must-survive").unwrap();
+        let db = StateDb::open_in_memory().unwrap();
+
+        for bad in ["", ".", "..", "../canary.txt", "a/b", "a\\b", "foo:bar"] {
+            let code = cmd_pets(&db, PetAction::Remove { slug: bad.to_string() }).unwrap();
+            assert_eq!(code, 1, "bad slug must fail cleanly: {bad}");
+            assert!(canary.exists(), "bad slug must never delete outside pets_dir");
+        }
+    }
+
+    #[test]
+    fn cmd_import_rejects_zip_traversal_and_drive_prefixes_and_imports_clean() {
+        let _lock = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+
+        let evil_zip = tmp.path().join("evil.zip");
+        {
+            let f = std::fs::File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.start_file("state/C:drive.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(cmd_import(&evil_zip, true).unwrap(), 0);
+        assert!(!tmp.path().parent().unwrap().join("escape.txt").exists());
+        assert!(!tmp.path().join("C:drive.txt").exists());
+
+        let clean_zip = tmp.path().join("clean.zip");
+        {
+            let f = std::fs::File::create(&clean_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("state/SOUL.md", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"# Clean Persona\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(cmd_import(&clean_zip, true).unwrap(), 0);
+        assert!(tmp.path().join("SOUL.md").is_file());
+    }
 }

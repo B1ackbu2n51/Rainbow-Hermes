@@ -293,6 +293,31 @@ impl HttpSourceAdapter {
             base_url: base_url.into(),
         }
     }
+
+    fn http_client() -> Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("build HttpSourceAdapter client")
+    }
+
+    async fn read_limited_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+        if let Some(len) = resp.content_length()
+            && len as usize > max_bytes
+        {
+            anyhow::bail!("HTTP response exceeds {max_bytes} byte safety limit ({len} bytes)");
+        }
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("read HTTP chunk")? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                anyhow::bail!("HTTP response exceeded {max_bytes} byte safety limit");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
 }
 
 #[async_trait::async_trait]
@@ -312,7 +337,9 @@ impl SourceAdapter for HttpSourceAdapter {
             utf8_percent_encode(query, ENCODER),
             limit
         );
-        let resp = reqwest::get(&url)
+        let resp = Self::http_client()?
+            .get(&url)
+            .send()
             .await
             .context("HTTP search request failed")?;
 
@@ -320,13 +347,16 @@ impl SourceAdapter for HttpSourceAdapter {
             anyhow::bail!("search returned {}", resp.status());
         }
 
-        let body: Vec<SkillMeta> = resp.json().await.context("parse search results")?;
+        let bytes = Self::read_limited_bytes(resp, 4 * 1024 * 1024).await?;
+        let body: Vec<SkillMeta> = serde_json::from_slice(&bytes).context("parse search results")?;
         Ok(body)
     }
 
     async fn list_all(&self) -> Result<Vec<SkillMeta>> {
         let url = format!("{}/list", self.base_url);
-        let resp = reqwest::get(&url)
+        let resp = Self::http_client()?
+            .get(&url)
+            .send()
             .await
             .context("HTTP list request failed")?;
 
@@ -334,7 +364,8 @@ impl SourceAdapter for HttpSourceAdapter {
             anyhow::bail!("list returned {}", resp.status());
         }
 
-        let body: Vec<SkillMeta> = resp.json().await.context("parse list results")?;
+        let bytes = Self::read_limited_bytes(resp, 4 * 1024 * 1024).await?;
+        let body: Vec<SkillMeta> = serde_json::from_slice(&bytes).context("parse list results")?;
         Ok(body)
     }
 
@@ -344,7 +375,9 @@ impl SourceAdapter for HttpSourceAdapter {
             self.base_url,
             utf8_percent_encode(identifier, ENCODER)
         );
-        let resp = reqwest::get(&url)
+        let resp = Self::http_client()?
+            .get(&url)
+            .send()
             .await
             .context("HTTP resolve request failed")?;
 
@@ -356,7 +389,9 @@ impl SourceAdapter for HttpSourceAdapter {
             anyhow::bail!("resolve returned {}", resp.status());
         }
 
-        let body: (SkillMeta, SkillBundle) = resp.json().await.context("parse resolve result")?;
+        let bytes = Self::read_limited_bytes(resp, 10 * 1024 * 1024).await?;
+        let body: (SkillMeta, SkillBundle) =
+            serde_json::from_slice(&bytes).context("parse resolve result")?;
         Ok(Some(body))
     }
 }
@@ -1008,14 +1043,9 @@ impl SourceAdapter for ClawHubAdapter {
 }
 
 /// `.well-known/skills/index.json` source adapter.
+#[derive(Default)]
 pub struct WellKnownSourceAdapter {
     pub origin_base: Option<String>,
-}
-
-impl Default for WellKnownSourceAdapter {
-    fn default() -> Self {
-        Self { origin_base: None }
-    }
 }
 
 impl WellKnownSourceAdapter {

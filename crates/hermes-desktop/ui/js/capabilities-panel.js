@@ -263,16 +263,16 @@
                                             <div style="font-family:monospace; font-size:0.7rem; color:#64748b; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.path || '')}">${esc(s.path || 'Lokaler Skill')}</div>
                                         </div>
                                         <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${isEnabled ? '#34d399' : '#94a3b8'}; white-space:nowrap;">
-                                            <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="window.HermesCapabilities.toggleSkill('${esc(s.name)}', this.checked)">
+                                            <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${esc(s.name)}" onchange="window.HermesCapabilities.toggleSkill(this.dataset.skillName, this.checked)">
                                             ${isEnabled ? 'Aktiv' : 'Aus'}
                                         </label>
                                     </div>
                                     <div style="font-size:0.79rem; color:var(--text-secondary); line-height:1.4; flex:1;">${esc(s.description || 'Keine Beschreibung hinterlegt.')}</div>
                                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
-                                        <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.openSkillDetails('${esc(s.name)}', false)">👁️ Ansehen</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.4); color:#7dd3fc;" onclick="window.HermesCapabilities.openSkillDetails('${esc(s.name)}', true)">✏️ Bearbeiten</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#fbbf24;" onclick="window.HermesCapabilities.deleteSkill('${esc(s.name)}', true)" title="In Curator-Archiv verschieben">📦</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" onclick="window.HermesCapabilities.deleteSkill('${esc(s.name)}', false)" title="Endgültig löschen">🗑️</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem;" data-skill-name="${esc(s.name)}" onclick="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, false)">👁️ Ansehen</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.4); color:#7dd3fc;" data-skill-name="${esc(s.name)}" onclick="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, true)">✏️ Bearbeiten</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; color:#fbbf24;" data-skill-name="${esc(s.name)}" onclick="window.HermesCapabilities.deleteSkill(this.dataset.skillName, true)" title="In Curator-Archiv verschieben">📦</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" data-skill-name="${esc(s.name)}" onclick="window.HermesCapabilities.deleteSkill(this.dataset.skillName, false)" title="Endgültig löschen">🗑️</button>
                                     </div>
                                 </div>
                             `;
@@ -612,12 +612,12 @@
                                     </div>
                                     <div style="font-size:0.79rem; color:var(--text-secondary); line-height:1.4; flex:1;">${esc(item.description || '')}</div>
                                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
-                                        <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.previewHubSkill('${esc(ident)}')">👁️ Vorschau</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.scanHubSkill('${esc(ident)}')">🛡️ Scan</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem;" data-ident="${esc(ident)}" onclick="window.HermesCapabilities.previewHubSkill(this.dataset.ident)">👁️ Vorschau</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem;" data-ident="${esc(ident)}" onclick="window.HermesCapabilities.scanHubSkill(this.dataset.ident)">🛡️ Scan</button>
                                         ${installed ? `
-                                            <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" onclick="window.HermesCapabilities.uninstallHubSkill('${esc(item.name)}')">Deinstallieren</button>
+                                            <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" data-name="${esc(item.name)}" onclick="window.HermesCapabilities.uninstallHubSkill(this.dataset.name)">Deinstallieren</button>
                                         ` : `
-                                            <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" onclick="window.HermesCapabilities.installHubIdentifier('${esc(ident)}')">⬇️ Installieren</button>
+                                            <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" data-ident="${esc(ident)}" onclick="window.HermesCapabilities.installHubIdentifier(this.dataset.ident)">⬇️ Installieren</button>
                                         `}
                                     </div>
                                 </div>
@@ -667,8 +667,8 @@
                     ${renderMdSafe(data.skill_md || data.description || '')}
                 </div>
                 <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                    <button class="topbar-btn" onclick="window.HermesCapabilities.scanHubSkill('${esc(identifier)}')">🛡️ Sicherheitsscan</button>
-                    <button class="topbar-btn" style="background:rgba(16,185,129,0.2); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" onclick="window.HermesCapabilities.installHubIdentifier('${esc(identifier)}')">⬇️ Installieren</button>
+                    <button class="topbar-btn" data-ident="${esc(identifier)}" onclick="window.HermesCapabilities.scanHubSkill(this.dataset.ident)">🛡️ Sicherheitsscan</button>
+                    <button class="topbar-btn" style="background:rgba(16,185,129,0.2); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" data-ident="${esc(identifier)}" onclick="window.HermesCapabilities.installHubIdentifier(this.dataset.ident)">⬇️ Installieren</button>
                 </div>
             `);
         } catch (e) {
@@ -1003,7 +1003,7 @@
                                                 <div style="font-family:monospace; font-size:0.7rem; color:#64748b;">${esc(ts.id)}</div>
                                             </div>
                                             <label style="display:flex; align-items:center; gap:5px; cursor:pointer; font-size:0.75rem; color:${on ? '#34d399' : '#94a3b8'}; flex-shrink:0;">
-                                                <input type="checkbox" ${on ? 'checked' : ''} onchange="window.HermesCapabilities.toggleToolset('${esc(ts.id)}', this.checked)">
+                                                <input type="checkbox" ${on ? 'checked' : ''} data-toolset-id="${esc(ts.id)}" onchange="window.HermesCapabilities.toggleToolset(this.dataset.toolsetId, this.checked)">
                                                 ${on ? 'Aktiv' : 'Aus'}
                                             </label>
                                         </div>
@@ -1150,7 +1150,7 @@
                                     </div>
                                 </div>
                                 <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${enabled ? '#34d399' : '#94a3b8'};">
-                                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="window.HermesCapabilities.toggleMcpServer('${esc(id)}', this.checked)">
+                                    <input type="checkbox" ${enabled ? 'checked' : ''} data-mcp-id="${esc(id)}" onchange="window.HermesCapabilities.toggleMcpServer(this.dataset.mcpId, this.checked)">
                                     ${enabled ? 'Aktiv' : 'Aus'}
                                 </label>
                             </div>
@@ -1176,10 +1176,10 @@
                                 </div>
                             ` : ''))}
                             <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
-                                <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.probeMcpServer('${esc(id)}')">⚡ Probe</button>
-                                <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.openMcpToolsFilterModal('${esc(id)}')">🎛️ Tool-Filter</button>
-                                ${isHttp ? `<button class="topbar-btn" style="font-size:0.74rem; color:#c084fc;" onclick="window.HermesCapabilities.startMcpOAuth('${esc(id)}')">🔑 OAuth Login</button>` : ''}
-                                <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" onclick="window.HermesCapabilities.removeMcpServer('${esc(id)}')">🗑️ Entfernen</button>
+                                <button class="topbar-btn" style="font-size:0.74rem;" data-mcp-id="${esc(id)}" onclick="window.HermesCapabilities.probeMcpServer(this.dataset.mcpId)">⚡ Probe</button>
+                                <button class="topbar-btn" style="font-size:0.74rem;" data-mcp-id="${esc(id)}" onclick="window.HermesCapabilities.openMcpToolsFilterModal(this.dataset.mcpId)">🎛️ Tool-Filter</button>
+                                ${isHttp ? `<button class="topbar-btn" style="font-size:0.74rem; color:#c084fc;" data-mcp-id="${esc(id)}" onclick="window.HermesCapabilities.startMcpOAuth(this.dataset.mcpId)">🔑 OAuth Login</button>` : ''}
+                                <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" data-mcp-id="${esc(id)}" onclick="window.HermesCapabilities.removeMcpServer(this.dataset.mcpId)">🗑️ Entfernen</button>
                             </div>
                         </div>
                     `;
@@ -1240,11 +1240,11 @@
                             <div style="display:flex; gap:0.4rem; justify-content:flex-end; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
                                 ${item.installed ? `
                                     ${item.auth_type === 'oauth' || item.transport === 'http'
-                                        ? `<button class="topbar-btn" style="font-size:0.74rem; color:#c084fc;" onclick="window.HermesCapabilities.startMcpOAuth('${esc(item.name)}')">🔑 OAuth Login</button>`
+                                        ? `<button class="topbar-btn" style="font-size:0.74rem; color:#c084fc;" data-mcp-name="${esc(item.name)}" onclick="window.HermesCapabilities.startMcpOAuth(this.dataset.mcpName)">🔑 OAuth Login</button>`
                                         : ''}
                                     <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.switchMcpSubTab('installed')">In Server-Liste öffnen</button>
                                 ` : `
-                                    <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" onclick="window.HermesCapabilities.promptCatalogInstall('${esc(item.name)}')">⬇️ Installieren</button>
+                                    <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" data-mcp-name="${esc(item.name)}" onclick="window.HermesCapabilities.promptCatalogInstall(this.dataset.mcpName)">⬇️ Installieren</button>
                                 `}
                             </div>
                         </div>
@@ -1295,7 +1295,7 @@
             `).join('')}
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
                 <button class="topbar-btn" onclick="window.HermesCapabilities.closeOverlay()">Abbrechen</button>
-                <button class="topbar-btn" style="background:rgba(16,185,129,0.2); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" onclick="window.HermesCapabilities.submitCatalogInstallForm('${esc(name)}')">⬇️ Installieren & aktivieren</button>
+                <button class="topbar-btn" style="background:rgba(16,185,129,0.2); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" data-mcp-name="${esc(name)}" onclick="window.HermesCapabilities.submitCatalogInstallForm(this.dataset.mcpName)">⬇️ Installieren & aktivieren</button>
             </div>
         `);
     }
@@ -1390,7 +1390,7 @@
             </label>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
                 <button class="topbar-btn" onclick="window.HermesCapabilities.closeOverlay()">Abbrechen</button>
-                <button class="topbar-btn" style="background:rgba(56,189,248,0.2); border-color:rgba(56,189,248,0.45); color:#e0f2fe;" onclick="window.HermesCapabilities.saveMcpToolsFilter('${esc(id)}')">💾 Filter speichern</button>
+                <button class="topbar-btn" style="background:rgba(56,189,248,0.2); border-color:rgba(56,189,248,0.45); color:#e0f2fe;" data-mcp-id="${esc(id)}" onclick="window.HermesCapabilities.saveMcpToolsFilter(this.dataset.mcpId)">💾 Filter speichern</button>
             </div>
         `);
     }
@@ -1427,8 +1427,12 @@
                 notice(`⚠️ OAuth-Start fehlgeschlagen: ${data.error || 'nicht unterstützt'}`);
                 return;
             }
+            const safeHttpUrl = (u) => {
+                const s = String(u || '').trim();
+                return /^https?:\/\//i.test(s) ? s : '';
+            };
             const flowId = data.flow_id;
-            const authUrl = data.authorization_url;
+            const authUrl = safeHttpUrl(data.authorization_url);
             openOverlay(`MCP OAuth Anmeldung: ${name}`, `
                 <div id="mcp-oauth-status-box" style="padding:0.75rem; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; font-size:0.82rem; color:var(--text-secondary);">
                     Status: <strong id="mcp-oauth-status-text">${esc(data.status || 'starting')}</strong>
@@ -1440,7 +1444,7 @@
                     </a>
                 </div>
                 <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                    <button class="topbar-btn" onclick="window.HermesCapabilities.cancelMcpOAuth('${esc(flowId || '')}')">Abbrechen</button>
+                    <button class="topbar-btn" data-flow-id="${esc(flowId || '')}" onclick="window.HermesCapabilities.cancelMcpOAuth(this.dataset.flowId)">Abbrechen</button>
                 </div>
             `);
             if (authUrl) {
@@ -1463,11 +1467,14 @@
                 const snap = await res.json();
                 const statusEl = document.getElementById('mcp-oauth-status-text');
                 if (statusEl) statusEl.textContent = snap.status || 'starting';
-                if (snap.authorization_url) {
+                const nextAuthUrl = (/^https?:\/\//i.test(String(snap.authorization_url || '').trim()))
+                    ? String(snap.authorization_url).trim()
+                    : '';
+                if (nextAuthUrl) {
                     const wrap = document.getElementById('mcp-oauth-link-wrap');
                     const link = document.getElementById('mcp-oauth-link');
                     if (wrap) wrap.style.display = 'block';
-                    if (link && link.href !== snap.authorization_url) link.href = snap.authorization_url;
+                    if (link && link.href !== nextAuthUrl) link.href = nextAuthUrl;
                 }
                 if (snap.status === 'approved' || snap.status === 'error') {
                     clearInterval(state.oauthPollers[flowId]);
@@ -1720,7 +1727,7 @@
             const reqEnv = Array.isArray(p.requires_env) ? p.requires_env : [];
             const isInstalledInMkt = state.pluginsSubTab === 'marketplace' && (p.is_installed || state.pluginsData.installed.some(i => i.id === p.id));
             const bridgeBtn = (state.pluginsSubTab === 'installed' && p.bridge_supported === true)
-                ? `<button class="topbar-btn" style="font-size:0.74rem; ${p.runtime_loaded ? 'border-color:rgba(248,113,113,0.45); color:#fca5a5;' : 'border-color:rgba(99,102,241,0.5); color:#a5b4fc;'}" onclick="window.HermesCapabilities.togglePluginBridge('${esc(p.id)}', ${p.runtime_loaded ? 'true' : 'false'})">${p.runtime_loaded ? '⏹ Bridge stoppen' : '▶ Bridge starten'}</button>`
+                ? `<button class="topbar-btn" style="font-size:0.74rem; ${p.runtime_loaded ? 'border-color:rgba(248,113,113,0.45); color:#fca5a5;' : 'border-color:rgba(99,102,241,0.5); color:#a5b4fc;'}" data-plugin-id="${esc(p.id)}" data-loaded="${p.runtime_loaded ? 'true' : 'false'}" onclick="window.HermesCapabilities.togglePluginBridge(this.dataset.pluginId, this.dataset.loaded === 'true')">${p.runtime_loaded ? '⏹ Bridge stoppen' : '▶ Bridge starten'}</button>`
                 : '';
             return `
                 <div class="cap-card" data-plugin-id="${esc(p.id)}" style="padding:0.9rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; gap:0.5rem; opacity:${state.pluginsSubTab === 'installed' && !on ? '0.72' : '1'};">
@@ -1739,7 +1746,7 @@
                         </div>
                         ${state.pluginsSubTab === 'installed' ? `
                             <label class="cap-plugin-toggle-lbl" style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${on ? '#34d399' : '#94a3b8'};">
-                                <input type="checkbox" ${on ? 'checked' : ''} onchange="window.HermesCapabilities.togglePlugin('${esc(p.id)}', this.checked, this)">
+                                <input type="checkbox" ${on ? 'checked' : ''} data-plugin-id="${esc(p.id)}" onchange="window.HermesCapabilities.togglePlugin(this.dataset.pluginId, this.checked, this)">
                                 <span class="cap-plugin-toggle-text">${on ? 'Aktiv' : 'Aus'}</span>
                             </label>
                         ` : ''}
@@ -1755,13 +1762,13 @@
                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
                         ${state.pluginsSubTab === 'installed' ? `
                             ${bridgeBtn}
-                            <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.openPluginSettingsModal('${esc(p.id)}')">⚙️ Einstellungen</button>
-                            ${!p.is_builtin ? `<button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" onclick="window.HermesCapabilities.uninstallPlugin('${esc(p.id)}')">🗑️ Deinstallieren</button>` : ''}
+                            <button class="topbar-btn" style="font-size:0.74rem;" data-plugin-id="${esc(p.id)}" onclick="window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
+                            ${!p.is_builtin ? `<button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" data-plugin-id="${esc(p.id)}" onclick="window.HermesCapabilities.uninstallPlugin(this.dataset.pluginId)">🗑️ Deinstallieren</button>` : ''}
                         ` : (isInstalledInMkt ? `
-                            <button class="topbar-btn" style="font-size:0.74rem;" onclick="window.HermesCapabilities.openPluginSettingsModal('${esc(p.id)}')">⚙️ Einstellungen</button>
+                            <button class="topbar-btn" style="font-size:0.74rem;" data-plugin-id="${esc(p.id)}" onclick="window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
                             <span style="font-size:0.73rem; color:#34d399; display:inline-flex; align-items:center; padding:0 6px;">✓ Installiert</span>
                         ` : `
-                            <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" onclick="window.HermesCapabilities.installPlugin('${esc(p.id)}')">⬇️ Installieren</button>
+                            <button class="topbar-btn" style="font-size:0.74rem; background:rgba(16,185,129,0.18); border-color:rgba(16,185,129,0.45); color:#6ee7b7;" data-plugin-id="${esc(p.id)}" onclick="window.HermesCapabilities.installPlugin(this.dataset.pluginId)">⬇️ Installieren</button>
                         `)}
                     </div>
                 </div>
@@ -1931,7 +1938,7 @@
                     ${p.description ? `<div style="color:var(--text-secondary); margin-top:2px;">${esc(p.description)}</div>` : ''}
                 </div>
                 <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:0.78rem; font-weight:600; color:${on ? '#34d399' : '#94a3b8'}; flex-shrink:0;">
-                    <input type="checkbox" id="plugin-modal-enabled-chk" ${on ? 'checked' : ''} onchange="window.HermesCapabilities.togglePlugin('${esc(p.id)}', this.checked)">
+                    <input type="checkbox" id="plugin-modal-enabled-chk" ${on ? 'checked' : ''} data-plugin-id="${esc(p.id)}" onchange="window.HermesCapabilities.togglePlugin(this.dataset.pluginId, this.checked)">
                     <span>Aktiv</span>
                 </label>
             </div>
@@ -1982,7 +1989,7 @@
             </div>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:0.6rem; padding-top:0.6rem; border-top:1px solid var(--border);">
                 <button type="button" class="btn-outline topbar-btn" onclick="window.HermesCapabilities.closeOverlay()">Abbrechen</button>
-                <button type="button" class="btn-send topbar-btn" style="background:var(--accent, #38bdf8); color:#041019; border:none; font-weight:600;" onclick="window.HermesCapabilities.savePluginSettings('${esc(p.id)}', false)">💾 Speichern</button>
+                <button type="button" class="btn-send topbar-btn" style="background:var(--accent, #38bdf8); color:#041019; border:none; font-weight:600;" data-plugin-id="${esc(p.id)}" onclick="window.HermesCapabilities.savePluginSettings(this.dataset.pluginId, false)">💾 Speichern</button>
             </div>
         `);
     }

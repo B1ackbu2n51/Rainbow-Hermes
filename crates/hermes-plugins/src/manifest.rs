@@ -610,6 +610,10 @@ pub struct ManifestParse {
 /// missing or empty. An empty document parses as an empty manifest (upstream `... or {}`).
 /// Errors only on YAML syntax problems or a non-mapping top level (upstream #14066).
 pub fn parse_manifest_text(text: &str, default_name: &str) -> anyhow::Result<ManifestParse> {
+    const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+    if text.len() > MAX_MANIFEST_BYTES {
+        anyhow::bail!("plugin.yaml überschreitet 1-MiB-Größenlimit");
+    }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text); // upstream reads utf-8-sig
     let yaml_value: serde_yaml::Value = serde_yaml::from_str(text)
         .map_err(|err| anyhow::anyhow!("YAML-Parsefehler in plugin.yaml: {err}"))?;
@@ -739,6 +743,7 @@ fn scan_directory(dir: &Path, root: &Path, depth: u32, out: &mut PluginDiscovery
 
     let mut children: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
+        .filter(|entry| !entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true))
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_dir()

@@ -34,14 +34,21 @@ fn now_unix_secs() -> f64 {
 }
 
 fn generate_pairing_code() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let bytes = *uuid::Uuid::new_v4().as_bytes();
-    (0..6)
-        .map(|i| {
-            let idx = (bytes[i] as usize) % ALPHABET.len();
-            ALPHABET[idx] as char
-        })
-        .collect()
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // 31 chars
+    // Rejection sampling (< 248 = 31 * 8) eliminates modulo bias.
+    const LIMIT: u8 = 248;
+    let mut code = String::with_capacity(6);
+    while code.len() < 6 {
+        for &b in uuid::Uuid::new_v4().as_bytes() {
+            if b < LIMIT {
+                code.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if code.len() == 6 {
+                    break;
+                }
+            }
+        }
+    }
+    code
 }
 
 impl StateDb {
@@ -142,6 +149,7 @@ impl StateDb {
         chat_id: &str,
         username: Option<&str>,
     ) -> Result<PairingRecord> {
+        let platform_norm = platform.trim().to_ascii_lowercase();
         let now = now_unix_secs();
         let cutoff = now - PAIRING_CODE_TTL_SECS;
         let conn = self.conn.lock();
@@ -154,9 +162,9 @@ impl StateDb {
             .query_row(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
                  FROM platform_pairing
-                 WHERE platform = ?1 AND user_id = ?2 AND approved = 0 AND created_at >= ?3
+                 WHERE LOWER(platform) = ?1 AND user_id = ?2 AND approved = 0 AND created_at >= ?3
                  ORDER BY created_at DESC LIMIT 1",
-                params![platform, user_id, cutoff],
+                params![platform_norm, user_id, cutoff],
                 |r| {
                     Ok(PairingRecord {
                         code: r.get(0)?,
@@ -178,11 +186,11 @@ impl StateDb {
         conn.execute(
             "INSERT INTO platform_pairing (code, platform, user_id, chat_id, username, approved, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![code, platform, user_id, chat_id, username, now],
+            params![code, platform_norm, user_id, chat_id, username, now],
         )?;
         Ok(PairingRecord {
             code,
-            platform: platform.to_string(),
+            platform: platform_norm,
             user_id: user_id.to_string(),
             chat_id: chat_id.to_string(),
             username: username.map(String::from),
@@ -226,10 +234,11 @@ impl StateDb {
     }
 
     pub fn is_platform_user_paired(&self, platform: &str, user_id: &str) -> Result<bool> {
+        let platform_norm = platform.trim().to_ascii_lowercase();
         let conn = self.read_conn();
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM platform_pairing WHERE platform = ?1 AND user_id = ?2 AND approved = 1",
-            params![platform, user_id],
+            "SELECT COUNT(*) FROM platform_pairing WHERE LOWER(platform) = ?1 AND user_id = ?2 AND approved = 1",
+            params![platform_norm, user_id],
             |r| r.get(0),
         )?;
         Ok(count > 0)
@@ -240,11 +249,12 @@ impl StateDb {
         let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(p) = platform {
+            let p_norm = p.trim().to_ascii_lowercase();
             let mut stmt = conn.prepare(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
-                 FROM platform_pairing WHERE approved = 0 AND platform = ?1 AND created_at >= ?2 ORDER BY created_at DESC",
+                 FROM platform_pairing WHERE approved = 0 AND LOWER(platform) = ?1 AND created_at >= ?2 ORDER BY created_at DESC",
             )?;
-            let rows = stmt.query_map(params![p, cutoff], |r| {
+            let rows = stmt.query_map(params![p_norm, cutoff], |r| {
                 Ok(PairingRecord {
                     code: r.get(0)?,
                     platform: r.get(1)?,

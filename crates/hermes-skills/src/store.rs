@@ -103,9 +103,28 @@ impl SkillsStore {
 
     /// Get the content of an installed skill's SKILL.md.
     pub fn get_skill_content(&self, name: &str) -> Result<Option<(String, PathBuf)>> {
-        let skill_path = self.base_path.join(name);
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || Path::new(trimmed).is_absolute()
+        {
+            anyhow::bail!("Ungültiger Skill-Name '{}'", name);
+        }
+        let skill_path = self.base_path.join(trimmed);
         if !skill_path.is_dir() {
             return Ok(None);
+        }
+        if let (Ok(canon_base), Ok(canon_skill)) = (
+            std::fs::canonicalize(&self.base_path),
+            std::fs::canonicalize(&skill_path),
+        ) && !canon_skill.starts_with(&canon_base)
+        {
+            anyhow::bail!("Skill-Pfad außerhalb des Stores abgelehnt: '{}'", name);
         }
 
         let skill_md = skill_path.join("SKILL.md");
@@ -120,7 +139,7 @@ impl SkillsStore {
 
     /// Create a new local skill (POST /api/skills).
     pub fn create_skill(&self, name: &str, content: &str) -> Result<PathBuf> {
-        let sanitized = sanitize_name(name);
+        let sanitized = require_sanitized_name(name)?;
         let skill_path = self.base_path.join(&sanitized);
 
         std::fs::create_dir_all(&skill_path)
@@ -136,7 +155,7 @@ impl SkillsStore {
 
     /// Update the content of an installed skill (PUT /api/skills/content).
     pub fn update_skill_content(&self, name: &str, content: &str) -> Result<()> {
-        let sanitized = sanitize_name(name);
+        let sanitized = require_sanitized_name(name)?;
         let skill_md = self.base_path.join(&sanitized).join("SKILL.md");
 
         if !skill_md.exists() {
@@ -152,7 +171,7 @@ impl SkillsStore {
 
     /// Uninstall a local skill (remove its directory).
     pub fn uninstall_skill(&self, name: &str) -> Result<()> {
-        let sanitized = sanitize_name(name);
+        let sanitized = require_sanitized_name(name)?;
         let skill_path = self.base_path.join(&sanitized);
 
         if !skill_path.exists() {
@@ -168,7 +187,7 @@ impl SkillsStore {
 
     /// Archive a skill (move to .archive/).
     pub fn archive_skill(&self, name: &str) -> Result<PathBuf> {
-        let sanitized = sanitize_name(name);
+        let sanitized = require_sanitized_name(name)?;
         let src = self.base_path.join(&sanitized);
         let archive_dir = self.base_path.join(ARCHIVE_DIR);
 
@@ -193,15 +212,17 @@ impl SkillsStore {
 
     /// Restore an archived skill (move back from .archive/).
     pub fn restore_skill(&self, name: &str) -> Result<()> {
-        let sanitized = sanitize_name(name);
+        let sanitized = require_sanitized_name(name)?;
         let archive_dir = self.base_path.join(ARCHIVE_DIR);
+        let prefix = format!("{}-", sanitized);
 
-        // Find the skill in archive by prefix match.
+        // Find exact archived timestamp entry `<sanitized>-<digits>` (avoids colliding e.g. `foo-bar-*` for `foo`).
         let archived = if let Ok(entries) = archive_dir.read_dir() {
             entries.filter_map(|e| e.ok()).find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("{}-", sanitized))
+                let fname = e.file_name();
+                let s = fname.to_string_lossy();
+                s.strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
             })
         } else {
             None
@@ -223,10 +244,11 @@ impl SkillsStore {
 
     /// Write index-cache entries for a source (mirrors upstream structure).
     pub fn write_index_cache(&self, source_id: &str, entries: &[IndexCacheEntry]) -> Result<()> {
+        let safe_source = validate_source_id(source_id)?;
         let cache_file = self
             .base_path
             .join(INDEX_CACHE_DIR)
-            .join(format!("{}.json", source_id));
+            .join(format!("{}.json", safe_source));
 
         let json = serde_json::to_string_pretty(entries).context("serialize index cache")?;
 
@@ -239,10 +261,11 @@ impl SkillsStore {
 
     /// Read index-cache entries for a source. Returns empty vec if not found.
     pub fn read_index_cache(&self, source_id: &str) -> Result<Vec<IndexCacheEntry>> {
+        let safe_source = validate_source_id(source_id)?;
         let cache_file = self
             .base_path
             .join(INDEX_CACHE_DIR)
-            .join(format!("{}.json", source_id));
+            .join(format!("{}.json", safe_source));
 
         if !cache_file.exists() {
             return Ok(Vec::new());
@@ -342,6 +365,43 @@ impl SkillsStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }
+}
+
+/// Validates and sanitizes a skill name, rejecting empty / traversal / underscore-only names.
+fn require_sanitized_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        anyhow::bail!("Ungültiger Skill-Name '{}'", name);
+    }
+    let sanitized = sanitize_name(trimmed);
+    if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
+        anyhow::bail!("Ungültiger Skill-Name '{}'", name);
+    }
+    Ok(sanitized)
+}
+
+/// Validates an index-cache `source_id` so it cannot escape `index-cache/`.
+fn validate_source_id(source_id: &str) -> Result<&str> {
+    let s = source_id.trim();
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains("..")
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains('\0')
+    {
+        anyhow::bail!("Ungültige Source-ID '{}'", source_id);
+    }
+    Ok(s)
 }
 
 /// Sanitize a skill name for filesystem use.
@@ -573,6 +633,33 @@ mod store_tests {
         assert!(cache_file.exists());
         assert_eq!(store.read_index_cache("local")?.len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn store_blocks_empty_uninstall_wipe_traversal_and_prefix_collision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SkillsStore::new(dir.path());
+        assert_eq!(store.base_path(), dir.path());
+
+        store.create_skill("foo", "# Foo\n")?;
+        store.create_skill("foo-bar", "# FooBar\n")?;
+
+        // Empty / dot / slash inputs MUST fail instead of wiping base_path or reading parent dirs
+        for bad in ["", "   ", ".", "..", "../outside", "sub/skill", "..\\win"] {
+            assert!(store.create_skill(bad, "# x").is_err(), "create should reject {bad:?}");
+            assert!(store.uninstall_skill(bad).is_err(), "uninstall should reject {bad:?}");
+            assert!(store.get_skill_content(bad).is_err(), "get_skill_content should reject {bad:?}");
+            assert!(store.write_index_cache(bad, &[]).is_err(), "write_index_cache should reject {bad:?}");
+            assert!(store.read_index_cache(bad).is_err(), "read_index_cache should reject {bad:?}");
+        }
+        assert!(store.get_skill_content("foo")?.is_some(), "valid skill must NOT have been wiped");
+
+        // Archiving `foo-bar` must NOT satisfy restore("foo")
+        store.archive_skill("foo-bar")?;
+        assert!(store.restore_skill("foo").is_err());
+        store.restore_skill("foo-bar")?;
+        assert!(store.get_skill_content("foo-bar")?.is_some());
         Ok(())
     }
 }

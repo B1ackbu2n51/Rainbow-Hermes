@@ -1674,15 +1674,14 @@ pub async fn submit_oauth_code(
     Json(json!({ "ok": true, "session_id": body.session_id, "status": "approved" })).into_response()
 }
 
-/// Constant-time string comparison (F-15 convention).
+/// Length- and content-constant string comparison via SHA-256 digests (F-15 convention).
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.len() != bb.len() {
-        return false;
-    }
+    use sha2::Digest as _;
+    let da = sha2::Sha256::digest(a.as_bytes());
+    let db = sha2::Sha256::digest(b.as_bytes());
     let mut diff: u8 = 0;
-    for i in 0..ab.len() {
-        diff |= ab[i] ^ bb[i];
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
     }
     diff == 0
 }

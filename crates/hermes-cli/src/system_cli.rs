@@ -193,7 +193,11 @@ fn parse_pyproject_pins(text: &str) -> Vec<(String, String)> {
         if t.starts_with('#') || !(t.starts_with('"') || t.starts_with('\'')) {
             continue;
         }
-        let inner = t.trim_matches(|c| c == '"' || c == '\'').to_string();
+        let inner = t
+            .trim_end_matches(',')
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string();
         for part in inner.split(',') {
             if let Some((n, v)) = parse_requirements_pins(part).into_iter().next() {
                 pins.push((n, v));
@@ -690,6 +694,8 @@ const UNSAFE_ROOT_BINARIES: &[&str] = &[
     "kill", "killall", "pkill",
     "halt", "shutdown", "reboot", "poweroff", "init",
     "del", "format", "truncate", "mkswap",
+    "sh", "bash", "zsh", "dash", "fish", "pwsh", "powershell", "powershell.exe",
+    "cmd", "cmd.exe", "python", "python3", "node", "perl", "ruby",
 ];
 
 /// true, wenn der Befehl Shell-Operatoren enthält (kein sicherer Präfix ableitbar).
@@ -2186,7 +2192,11 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
     };
 
     // LAN-Token-Generierung (Parität K-01/F-01).
-    let non_loopback = host == "0.0.0.0" || host == "::";
+    let non_loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .map(|ip| !ip.is_loopback())
+        .unwrap_or_else(|_| !host.eq_ignore_ascii_case("localhost"));
     if non_loopback && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty()) {
         let generated = uuid::Uuid::new_v4().simple().to_string();
         unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
@@ -2221,4 +2231,95 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_root_binaries_blocks_shells_and_interpreters() {
+        for bin in [
+            "rm", "sudo", "sh", "bash", "zsh", "dash", "fish", "pwsh", "powershell", "cmd",
+            "python", "python3", "node", "perl", "ruby",
+        ] {
+            assert!(
+                UNSAFE_ROOT_BINARIES.contains(&bin),
+                "expected '{bin}' in UNSAFE_ROOT_BINARIES"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_requirements_and_pyproject_pins_extracts_exact_pins_only() {
+        let reqs = "\
+# comment
+-r base.txt
+requests[security]==2.32.3 ; python_version >= '3.10'
+flask>=3.0.0
+numpy==2.1.0
+";
+        assert_eq!(
+            parse_requirements_pins(reqs),
+            vec![
+                ("requests".to_string(), "2.32.3".to_string()),
+                ("numpy".to_string(), "2.1.0".to_string()),
+            ]
+        );
+
+        let pyproj = r#"
+[project]
+dependencies = [
+    "httpx==0.27.2",
+    "pydantic>=2.0",
+]
+"#;
+        assert_eq!(
+            parse_pyproject_pins(pyproj),
+            vec![("httpx".to_string(), "0.27.2".to_string())]
+        );
+    }
+
+    #[test]
+    fn discover_mcp_and_plugin_components_parse_isolated_home() {
+        let _lock = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::set_isolated(tmp.path());
+
+        std::fs::write(
+            tmp.path().join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "gh": { "command": "/usr/bin/npx", "args": ["-y", "@modelcontextprotocol/server-github@2025.1.2"] },
+                    "py": { "command": "uvx", "args": ["mcp-server-sqlite==1.0.4"] },
+                    "unpinned": { "command": "npx", "args": ["some-latest-pkg"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pdir = tmp.path().join("plugins").join("demo");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("requirements.txt"), "rich==13.9.4\n").unwrap();
+
+        let mcp = discover_mcp_components();
+        assert!(mcp.iter().any(|c| c.ecosystem == "npm" && c.name == "@modelcontextprotocol/server-github" && c.version == "2025.1.2"));
+        assert!(mcp.iter().any(|c| c.ecosystem == "PyPI" && c.name == "mcp-server-sqlite" && c.version == "1.0.4"));
+        assert_eq!(mcp.iter().filter(|c| c.source == "mcp:unpinned").count(), 0);
+
+        let plugs = discover_plugin_components(tmp.path());
+        assert_eq!(plugs.len(), 1);
+        assert_eq!(plugs[0].name, "rich");
+        assert_eq!(plugs[0].source, "plugin:demo");
+    }
+
+    #[test]
+    fn validate_profile_name_and_severity_order() {
+        assert!(validate_profile_name("work-01").is_ok());
+        assert!(validate_profile_name("../evil").is_err());
+        assert!(validate_profile_name("UpperCase").is_err());
+        assert_eq!(severity_order("unknown"), 0);
+        assert!(severity_order("critical") > severity_order("high"));
+        assert!(severity_order("high") > severity_order("moderate"));
+    }
 }

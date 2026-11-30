@@ -24,6 +24,44 @@ mod system_cli;
 // WP-6.5: Platform-/Messaging-Kommandos (whatsapp/whatsapp-cloud/slack/send/logs/prompt-size/login).
 mod platforms_cli;
 mod eval_cli;
+mod openclaw_migrate;
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    pub struct EnvGuard {
+        prev_home: Option<std::ffi::OsString>,
+        prev_root: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        pub fn set_isolated(dir: &std::path::Path) -> Self {
+            let prev_home = std::env::var_os("RUSTY_HERMES_HOME");
+            let prev_root = std::env::var_os("RUSTY_HERMES_STATE_ROOT");
+            unsafe {
+                std::env::set_var("RUSTY_HERMES_HOME", dir);
+                std::env::set_var("RUSTY_HERMES_STATE_ROOT", dir);
+            }
+            Self { prev_home, prev_root }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                    None => std::env::remove_var("RUSTY_HERMES_HOME"),
+                }
+                match &self.prev_root {
+                    Some(v) => std::env::set_var("RUSTY_HERMES_STATE_ROOT", v),
+                    None => std::env::remove_var("RUSTY_HERMES_STATE_ROOT"),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "rusty-hermes")]
@@ -223,6 +261,40 @@ enum Commands {
     Migrate {
         #[command(subcommand)]
         action: provider_cli::MigrateAction,
+    },
+    /// OpenClaw-Migration & nicht-destruktive Staging-Bereinigung (migrate/cleanup)
+    Claw {
+        #[command(subcommand)]
+        action: openclaw_migrate::ClawAction,
+    },
+    /// Importiert Arbeitsdaten aus fremden Agenten-Homes (z. B. `openclaw`)
+    ImportAgent {
+        /// Quell-Agent (unterstützt: `openclaw`)
+        agent: String,
+        /// Quellverzeichnis (Default: ~/.openclaw)
+        #[arg(long)]
+        source: Option<std::path::PathBuf>,
+        /// Zielverzeichnis (Default: ~/.hermes oder HERMES_HOME)
+        #[arg(long)]
+        target: Option<std::path::PathBuf>,
+        /// Migrationsumfang: minimal | user-data | full
+        #[arg(long, default_value = "full")]
+        preset: String,
+        /// Nur Vorschau ohne Schreibzugriff
+        #[arg(long)]
+        dry_run: bool,
+        /// Konflikte überschreiben (mit Pre-Migration-Backup)
+        #[arg(long)]
+        overwrite: bool,
+        /// Caution-/Dangerous-Skills erzwingen
+        #[arg(long)]
+        force: bool,
+        /// Secrets explizit mitmigrieren
+        #[arg(long)]
+        migrate_secrets: bool,
+        /// Bericht als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
     },
     // ── WP-6.2: Ops-Kommandos (Parität zu upstream `hermes`) ────────────────
     /// Browser-Profil-Sperren auflösen (close-profile)
@@ -634,6 +706,11 @@ enum Commands {
         /// Ergebnis als JSON ausgeben
         #[arg(long = "json")]
         json_flag: bool,
+    },
+    /// RL-Umgebungen & ShareGPT-Trajektorien (list/run/compress/inspect)
+    Rl {
+        #[command(subcommand)]
+        action: eval_cli::RlAction,
     },
     /// Veraltetes Alias-Kommando (hidden) — zeigt eine Deprecation-Meldung
     #[command(hide = true)]
@@ -1376,6 +1453,7 @@ pub(crate) async fn cmd_mcp(db: Arc<StateDb>, action: McpAction) -> Result<()> {
                     toolset,
                     all_tools,
                     read_only,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -2183,7 +2261,11 @@ async fn main() -> Result<()> {
             // K-01/F-01: Standard-Bind ist 127.0.0.1; LAN-Zugriff nur explizit via --host 0.0.0.0.
             // Bindet an alle Schnittstellen ohne gesetztes HERMES_GATEWAY_TOKEN, wird ein zufälliges
             // Session-Token generiert (Loopback bleibt offen) — kein unauthentifizierter LAN-RCE mehr.
-            let non_loopback = host == "0.0.0.0" || host == "::";
+            let non_loopback = host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map(|ip| !ip.is_loopback())
+                .unwrap_or_else(|_| !host.eq_ignore_ascii_case("localhost"));
             if non_loopback
                 && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty())
             {
@@ -2264,6 +2346,31 @@ async fn main() -> Result<()> {
             .await?
         }
         Some(Commands::Migrate { action }) => provider_cli::cmd_migrate(&db, action)?,
+        Some(Commands::Claw { action }) => {
+            std::process::exit(openclaw_migrate::cmd_claw(&db, action)?)
+        }
+        Some(Commands::ImportAgent {
+            agent: src_agent,
+            source,
+            target,
+            preset,
+            dry_run,
+            overwrite,
+            force,
+            migrate_secrets,
+            json_flag,
+        }) => std::process::exit(openclaw_migrate::cmd_import_agent(
+            &db,
+            src_agent,
+            source,
+            target,
+            preset,
+            dry_run,
+            overwrite,
+            force,
+            migrate_secrets,
+            json_flag,
+        )?),
         // ── WP-6.2: Ops-Kommandos ────────────────────────────────────────────
         Some(Commands::Browser { action }) => std::process::exit(ops_cli::cmd_browser(action)?),
         Some(Commands::Worktree { action }) => std::process::exit(ops_cli::cmd_worktree(action)?),
@@ -2399,6 +2506,9 @@ async fn main() -> Result<()> {
             )
             .await?,
         ),
+        Some(Commands::Rl { action }) => {
+            std::process::exit(eval_cli::cmd_rl(Some(agent.clone()), action).await?)
+        }
         Some(Commands::Login { provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure }) => {
             std::process::exit(platforms_cli::cmd_login(provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure)?)
         }

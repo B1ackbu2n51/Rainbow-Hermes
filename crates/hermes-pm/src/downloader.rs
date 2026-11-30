@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) hermes-pm-rust/1.0";
-const LOOPBACK_PREFIXES: [&str; 3] = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
 const CONNECTIONS: usize = 8;
 
 /// A single download source (upstream `Source`).
@@ -127,13 +126,31 @@ impl<'a> Progress<'a> {
     }
 }
 
-fn url_allowed(url: &str) -> Result<(), DownloadError> {
-    if url.starts_with("https://") || LOOPBACK_PREFIXES.iter().any(|p| url.starts_with(p)) {
-        Ok(())
-    } else {
-        Err(DownloadError::Other(format!(
-            "refusing non-https url: {url}"
-        )))
+fn url_allowed(raw: &str) -> Result<(), DownloadError> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| {
+        DownloadError::Other(format!("refusing invalid download url '{raw}': {e}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DownloadError::Other(format!(
+            "refusing url with embedded credentials: {raw}"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                Ok(())
+            } else {
+                Err(DownloadError::Other(format!("refusing non-https url: {raw}")))
+            }
+        }
+        _ => Err(DownloadError::Other(format!("refusing unsupported scheme in url: {raw}"))),
     }
 }
 
@@ -411,6 +428,15 @@ pub fn run_sources(
         .user_agent(UA)
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(120 * 60))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 8 {
+                attempt.error("too many redirects")
+            } else if url_allowed(attempt.url().as_str()).is_err() {
+                attempt.error("redirect to disallowed url blocked")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|e| DownloadError::Other(format!("cannot build http client: {e}")))?;
 
@@ -683,7 +709,7 @@ fn fetch_ranged(
         }
 
         // Checkpoint the durable snapshot.
-        let snapshot = state.lock().unwrap().clone();
+        let snapshot = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         write_sidecar(side, part, &snapshot, remote, &source.sha256)
             .map_err(|e| DownloadError::Other(e.to_string()))?;
         covered = coalesce(snapshot);
@@ -1154,5 +1180,18 @@ mod tests {
         .unwrap();
         assert!(saw_total, "progress reported the known total");
         assert_eq!(last_done, body.len() as u64);
+    }
+
+    #[test]
+    fn url_allowed_blocks_userinfo_non_https_and_fragment_spoof() {
+        assert!(url_allowed("https://example.com/pkg.tar.gz").is_ok());
+        assert!(url_allowed("http://127.0.0.1:8080/a.bin").is_ok());
+        assert!(url_allowed("http://[::1]:8080/a.bin").is_ok());
+        assert!(url_allowed("http://localhost:8080/a.bin").is_ok());
+        assert!(url_allowed("http://example.com/a.bin").is_err());
+        assert!(url_allowed("https://user:pass@127.0.0.1/a.bin").is_err());
+        assert!(url_allowed("http://127.0.0.1@evil.com/a.bin").is_err());
+        assert!(url_allowed("file:///etc/passwd").is_err());
+        assert!(url_allowed("http://evil.com#http://127.0.0.1:8080/").is_err());
     }
 }

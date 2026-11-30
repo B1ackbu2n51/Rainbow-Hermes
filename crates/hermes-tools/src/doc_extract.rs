@@ -219,7 +219,18 @@ fn notebook_output_text(output: &Value) -> String {
     )
 }
 
+const MAX_ZIP_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NOTEBOOK_BYTES: u64 = 64 * 1024 * 1024;
+
 fn extract_notebook(path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Not a valid notebook: {}", e))?;
+    if meta.len() > MAX_NOTEBOOK_BYTES {
+        return Err(format!(
+            "Notebook too large ({} bytes, limit {} bytes)",
+            meta.len(),
+            MAX_NOTEBOOK_BYTES
+        ));
+    }
     let raw = std::fs::read(path).map_err(|e| format!("Not a valid notebook: {}", e))?;
     // utf-8-sig + errors=replace wie im Original
     let text = String::from_utf8_lossy(&raw);
@@ -309,9 +320,14 @@ fn notebook_outputs(cell: &Map<String, Value>) -> String {
 // ── DOCX ─────────────────────────────────────────────────────────────────
 
 fn read_zip_entry(zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
-    let mut f = zf.by_name(name).ok()?;
+    use std::io::Read;
+    let f = zf.by_name(name).ok()?;
+    let mut limited = f.take((MAX_ZIP_ENTRY_BYTES + 1) as u64);
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut f, &mut buf).ok()?;
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
@@ -843,6 +859,23 @@ mod tests {
         assert!(out.contains("name\twert"), "{}", out);
         assert!(out.contains("alice\t42"), "{}", out);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_extract_rejects_malformed_zip_and_missing_files() {
+        let dir = tmp_dir();
+        let bad_docx = dir.join("corrupt.docx");
+        let bad_xlsx = dir.join("corrupt.xlsx");
+        let bad_nb = dir.join("corrupt.ipynb");
+        std::fs::write(&bad_docx, b"not a zip").unwrap();
+        std::fs::write(&bad_xlsx, b"PK\x03\x04truncated").unwrap();
+        std::fs::write(&bad_nb, b"{broken json").unwrap();
+
+        assert!(extract_document_text(bad_docx.to_str().unwrap()).is_err());
+        assert!(extract_document_text(bad_xlsx.to_str().unwrap()).is_err());
+        assert!(extract_document_text(bad_nb.to_str().unwrap()).is_err());
+        assert!(extract_document_text(dir.join("missing.db").to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

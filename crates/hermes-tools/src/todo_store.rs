@@ -511,9 +511,10 @@ impl TodoFileStore {
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(v) = serde_json::from_str::<Value>(&raw)
         {
-            let todos = v.get("todos").cloned().unwrap_or_else(|| json!([]));
             let revision = v.get("revision").and_then(Value::as_i64);
-            store.restore(todos.as_array().unwrap(), revision);
+            if let Some(arr) = v.get("todos").and_then(Value::as_array) {
+                store.restore(arr, revision);
+            }
         }
         Self { path, store }
     }

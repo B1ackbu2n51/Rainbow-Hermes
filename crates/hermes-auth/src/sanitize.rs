@@ -203,24 +203,64 @@ pub fn sanitize_borrowed_credential_payload(
         }
     }
 
-    // Remove all secret-payload keys (metadata such as scope/client_id is preserved).
-    let to_remove: Vec<String> = payload
-        .keys()
-        .filter(|k| is_secret_payload_key(k))
-        .cloned()
-        .collect();
-    for k in to_remove {
-        payload.remove(&k);
-    }
+    // Remove all secret-payload keys recursively (including nested objects/arrays).
+    strip_secrets_in_map(payload);
 
     if let Some(fp) = fingerprint {
         payload.insert("secret_fingerprint".to_string(), Value::String(fp));
     }
 }
 
+fn strip_secrets_in_map(map: &mut Map<String, Value>) {
+    let to_remove: Vec<String> = map
+        .keys()
+        .filter(|k| is_secret_payload_key(k))
+        .cloned()
+        .collect();
+    for k in to_remove {
+        map.remove(&k);
+    }
+    for v in map.values_mut() {
+        strip_secrets_in_value(v);
+    }
+}
+
+fn strip_secrets_in_value(val: &mut Value) {
+    match val {
+        Value::Object(m) => strip_secrets_in_map(m),
+        Value::Array(arr) => {
+            for item in arr {
+                strip_secrets_in_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_strips_nested_secrets_in_borrowed_payloads() {
+        let mut map = serde_json::json!({
+            "source": "device_code",
+            "scope": "read",
+            "oauth": {
+                "access_token": "secret-nested-at",
+                "nested": [{ "clientSecret": "secret-nested-cs", "client_id": "pub-id" }]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        sanitize_borrowed_credential_payload(&mut map, None);
+        let oauth = map["oauth"].as_object().unwrap();
+        assert!(!oauth.contains_key("access_token"));
+        let nested_obj = oauth["nested"][0].as_object().unwrap();
+        assert!(!nested_obj.contains_key("clientSecret"));
+        assert_eq!(nested_obj["client_id"], "pub-id");
+    }
 
     #[test]
     fn normalize_key_cases() {

@@ -141,3 +141,56 @@ impl std::ops::Deref for SwappedDb {
         unsafe { &*self.inner.kept.ptr_at(idx) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn swapped_db_isolates_concurrent_scoped_tasks_and_keeps_deref_stable() {
+        let db0 = Arc::new(StateDb::open_in_memory().unwrap());
+        let db1 = Arc::new(StateDb::open_in_memory().unwrap());
+        let db2 = Arc::new(StateDb::open_in_memory().unwrap());
+        db0.set_config("profile.tag", "zero").unwrap();
+        db1.set_config("profile.tag", "one").unwrap();
+        db2.set_config("profile.tag", "two").unwrap();
+
+        let swapped = SwappedDb::new(Arc::clone(&db0));
+        let held_ref: &StateDb = &swapped;
+        assert_eq!(held_ref.get_config("profile.tag").unwrap().as_deref(), Some("zero"));
+
+        // Force many swaps so AppendOnlyArcPool Vec reallocates while held_ref remains live.
+        for i in 0..40 {
+            let extra = Arc::new(StateDb::open_in_memory().unwrap());
+            extra.set_config("extra", &i.to_string()).unwrap();
+            swapped.swap(extra);
+        }
+        swapped.swap(Arc::clone(&db0)); // Duplicate pointer must be reused
+        assert_eq!(held_ref.get_config("profile.tag").unwrap().as_deref(), Some("zero"));
+        assert_eq!(swapped.opened_count(), 41);
+
+        let s1 = swapped.clone();
+        let s2 = swapped.clone();
+        let h1 = tokio::spawn(scope_profile_db(Arc::clone(&db1), async move {
+            tokio::task::yield_now().await;
+            (
+                s1.current().get_config("profile.tag").unwrap(),
+                s1.get_config("profile.tag").unwrap(),
+            )
+        }));
+        let h2 = tokio::spawn(scope_profile_db(Arc::clone(&db2), async move {
+            tokio::task::yield_now().await;
+            (
+                s2.current().get_config("profile.tag").unwrap(),
+                s2.get_config("profile.tag").unwrap(),
+            )
+        }));
+
+        let (c1, d1) = h1.await.unwrap();
+        let (c2, d2) = h2.await.unwrap();
+        assert_eq!(c1.as_deref(), Some("one"));
+        assert_eq!(d1.as_deref(), Some("one"));
+        assert_eq!(c2.as_deref(), Some("two"));
+        assert_eq!(d2.as_deref(), Some("two"));
+    }
+}

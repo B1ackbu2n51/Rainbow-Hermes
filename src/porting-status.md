@@ -7,32 +7,32 @@ Details zur Architektur: [`architecture.md`](architecture.md) · Modulinventar: 
 
 **Rusty Hermes** ist ein vollständiges **17-Crate-Rust-Workspace** mit nativer WebView2-Desktop-App (`hermes-desktop`), Axum-HTTP/SSE/WS/JSON-RPC-Gateway (`hermes-gateway`), CLI (`hermes-cli`) und Ratatui-TUI (`hermes-tui`).
 
-- **Modularisierte Kern-Crates:** `crates/hermes-agent/src/lib.rs` (ehemals 10.883 Zeilen) und `crates/hermes-gateway/src/lib.rs` (ehemals 7.653 Zeilen) sind in fokussierte Fachmodule bzw. das Verzeichnismodul `gateway_server/` + ausgelagerte `tests.rs` aufgeteilt — bei 100% API-Kompatibilität.
-- **Desktop & Web-UI:** Einheitliches Command Center + 4-Button-Nav-Rail, modulare `ui/js/*.js`-Controller, Multi-Profile-Switching (`X-Hermes-Profile`), integrierte Profile/Persona/Verhalten-Verwaltung (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`), editierbare Persona-Presets, Subagenten-Matrix, `🧩 Skill`-Badges & `/skill`, Hintergrund-Memory-Extraktor und ConPTY-Terminals.
-- **Audio & Tools:** 71 registrierte Agent-Tools; lokales Faster-Whisper STT (inkl. PyAV >= 19 Kompatibilitäts-Shim) und Edge/Piper/Windows-TTS; portables Pfad-Discovery ohne hartcodierte Dev-Pfade.
+- **Modularisierte Kern-Crates:** `crates/hermes-agent`, `crates/hermes-gateway` (`gateway_server/`, `rpc/`, `local_models/`) und `crates/hermes-desktop/ui/js/` (24 Controller-Module) sind sauber modularisiert.
+- **Desktop & Web-UI:** Einheitliches Command Center + 4-Button-Nav-Rail (`.rail-btn`), 22 Themes, Split-View, Multi-Profile-Switching (`X-Hermes-Profile`), integrierte `SOUL.md`/`AGENTS.md`/`USER.md`/`MEMORY.md`-Verwaltung, Subagenten-Matrix, Autonome Goals & Session-Inbox, Hintergrund-Memory-Extraktor, ConPTY/POSIX-PTY-Terminals und gehärtete `data-*`-Event-Bindung (`ui_controllers_test.mjs`).
+- **Tools, Provider & Plattformen (v0.3.0):** **77 registrierte Agent-Tools in 59 Toolsets** (41 Core-Tools), **40 inferenzfähige Provider** (Chat Completions, Responses API, Anthropic, Gemini, Bedrock, Vertex AI), **16 native Messaging-Plattform-Adapter**, `skills_guard`-Scanner & Skills Hub, ACP-Engine (`hermes acp`), fail-closed MCP-Server (`hermes mcp serve` + `/api/mcp/serve`), OpenClaw-Migration (`hermes claw migrate`), Batch/Eval/RL-Harness, Windows UIA / Linux Computer-Use, SSH/Modal/Daytona/Vercel Remote-Sandboxes sowie aktiver Linux-Landlock-LSM und Ed25519-signierter Staged Updater.
 
 ## 2. Paritätsstatus je Oberfläche
 
 | Oberfläche | Status | Anmerkung |
 |---|---|---|
-| **CLI** | ✅ 72 Commands | `model`, `tools`, `gateway`, `tui`, `kanban`, `pm`, `skills`, `memory`, `auth`, `doctor`, … |
-| **Gateway-API** | ✅ vollständig | REST, SSE (`/api/sessions/{id}/chat/stream`), WS (`/api/ws/events`, `/api/ws` JSON-RPC 2.0), PTY, Audio, Local Models, MCP Catalog/OAuth |
-| **Tools** | ✅ 71 Tools | Shell, Files, Git, Web, Python-Kernel, CDP-Browser, Kanban, Memory, Skills, Delegation, Desktop-UI, Media/Platform |
-| **Desktop / GUI** | ✅ WebView2 + Web-UI | Single-Source-of-Truth (`crates/hermes-desktop/ui/`) via `rust_embed` im Gateway |
-| **TUI** | ✅ Ratatui | Chat-REPL, Session-Browser, Approvals, Clarify, Model-Picker |
-| **Plattformen** | ⚠️ teilweise | Telegram/Discord/Slack aktiv; WhatsApp-Engine als dokumentierte Seam |
+| **CLI** | ✅ 81 Commands | `model`, `tools`, `gateway`, `tui`, `kanban`, `pm`, `skills`, `acp`, `mcp`, `claw`, `batch`, `eval`, `rl`, `debug`, `update`, `security`, `doctor`, … |
+| **Gateway-API** | ✅ vollständig | REST, SSE (`/api/sessions/{id}/chat/stream`), WS (`/api/ws/events`, `/api/ws` JSON-RPC 2.0), PTY, Audio, Local Models, MCP-OAuth, `/api/runs`, `/api/goals`, `/api/mcp/serve` |
+| **Tools** | ✅ 77 Tools / 59 Toolsets | Shell, Files, Git, 7 Web-Search-APIs + Scraper, Python-Kernel, CDP & Cloud Browser, Windows UIA / Linux Computer-Use, Kanban, Memory (+ Mem0/Honcho/ByteRover), Skills, Delegation, Email/SMS, Media/Platform |
+| **Desktop / GUI** | ✅ WebView2 / WebKitGTK | Single-Source-of-Truth (`crates/hermes-desktop/ui/`) via `rust_embed` im Gateway; XSS-/Iframe-Sandbox-/CSP-gehärtet |
+| **TUI** | ✅ Ratatui | Chat-REPL, Session-Browser, Approvals, Clarify, Model-Picker, Null-Area-Schutz |
+| **Plattformen** | ✅ 16 native Adapter | Telegram, Discord, Slack, Matrix, Signal, E-Mail, WhatsApp/Cloud, Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX + opt. Python-Bridge |
 
 ## 3. Build & Verifikation
 
 ```powershell
 cargo check --workspace --all-targets
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 node crates/hermes-desktop/tests/ui_controllers_test.mjs
 
-# Release-Builds
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1          # Windows → .\bin\
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1    # Linux (.deb) → .\bin\linux\
+# Release-Builds (Standard-Installer)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard          # Windows → .\bin\
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant Standard    # Linux (.deb + Installer via Docker) → .\bin\linux\
 ```
 
 ## 4. Dokumentations-Karte

@@ -181,9 +181,19 @@ pub fn attach_profile_query(base: &str, profile: Option<&str>) -> String {
     format!("{base}{sep}profile={p}")
 }
 
+/// Extrahiert sicher den TCP-Port aus URLs wie `http://127.0.0.1:9910/api/ws?profile=work`.
+pub fn parse_gateway_port(url: &str) -> u16 {
+    let without_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8808)
+}
+
 /// Startet das Gateway als Kind-Prozess, wenn kein Port antwortet (Local-Bootstrap).
 pub async fn spawn_gateway_if_needed(url: &str) -> Result<Option<std::process::Child>> {
-    let port = url.rsplit_once(':').and_then(|p| p.1.parse::<u16>().ok()).unwrap_or(8808);
+    let port = parse_gateway_port(url);
     if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
         return Ok(None); // schon erreichbar
     }
@@ -193,4 +203,41 @@ pub async fn spawn_gateway_if_needed(url: &str) -> Result<Option<std::process::C
         .spawn()
         .map_err(|e| anyhow!("Gateway-Start fehlgeschlagen: {e}"))?;
     Ok(Some(child))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    #[test]
+    fn parse_gateway_port_handles_paths_queries_ipv6_and_fallbacks() {
+        assert_eq!(parse_gateway_port("http://127.0.0.1:9123/api/ws?profile=work"), 9123);
+        assert_eq!(parse_gateway_port("https://[::1]:7788/chat?x=1"), 7788);
+        assert_eq!(parse_gateway_port("http://127.0.0.1/no-port?k=1:2"), 8808);
+        assert_eq!(parse_gateway_port("not-a-url"), 8808);
+    }
+
+    #[test]
+    fn attach_profile_query_and_map_key_handle_edge_cases() {
+        assert_eq!(attach_profile_query("http://127.0.0.1:8808", None), "http://127.0.0.1:8808");
+        assert_eq!(attach_profile_query("http://127.0.0.1:8808", Some("default")), "http://127.0.0.1:8808");
+        assert_eq!(
+            attach_profile_query("http://127.0.0.1:8808", Some("work")),
+            "http://127.0.0.1:8808?profile=work"
+        );
+        assert_eq!(
+            attach_profile_query("http://127.0.0.1:8808?token=x", Some("work")),
+            "http://127.0.0.1:8808?token=x&profile=work"
+        );
+        assert_eq!(
+            attach_profile_query("http://127.0.0.1:8808?profile=old", Some("work")),
+            "http://127.0.0.1:8808?profile=old"
+        );
+
+        assert_eq!(map_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), Key::Quit);
+        assert_eq!(map_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)), Key::Quit);
+        assert_eq!(map_key(KeyEvent::new(KeyCode::Char('ö'), KeyModifiers::NONE)), Key::Char('ö'));
+        assert_eq!(map_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Key::Enter);
+    }
 }

@@ -629,6 +629,13 @@ impl StateDb {
              FROM messages WHERE session_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3",
             &[&session_id, &around_message_id, &((window + 1) as i64)],
         )?;
+        if before.is_empty() {
+            return Ok(MessagesAround {
+                window: Vec::new(),
+                messages_before: 0,
+                messages_after: 0,
+            });
+        }
         let after = self.fetch_messages_ordered(
             &conn,
             "SELECT id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp \
@@ -638,7 +645,7 @@ impl StateDb {
         let window_msgs: Vec<(i64, Message)> =
             before.iter().rev().chain(after.iter()).cloned().collect();
         Ok(MessagesAround {
-            messages_before: (before.len() - 1) as i64,
+            messages_before: before.len().saturating_sub(1) as i64,
             messages_after: after.len() as i64,
             window: window_msgs,
         })
@@ -696,6 +703,7 @@ impl StateDb {
             let conn = self.read_conn();
             let cols = "id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp";
             match keep_roles {
+                Some([]) => {}
                 Some(roles) => {
                     let placeholders: Vec<String> =
                         (0..roles.len()).map(|i| format!("?{}", i + 3)).collect();

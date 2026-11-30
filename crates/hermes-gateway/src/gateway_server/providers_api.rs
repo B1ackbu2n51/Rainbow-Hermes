@@ -38,10 +38,7 @@ impl GatewayServer {
         };
         static DISCOVER_CLIENT: std::sync::LazyLock<reqwest::Client> =
             std::sync::LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_millis(1800))
-                    .build()
-                    .unwrap_or_default()
+                crate::custom_endpoints::probe_http_client(std::time::Duration::from_millis(1800))
             });
         let client = &*DISCOVER_CLIENT;
         let mut servers: Vec<serde_json::Value> = Vec::with_capacity(endpoints.len());
@@ -49,14 +46,14 @@ impl GatewayServer {
             let root = format!("http://{}:{}", ep.host, ep.port);
             let is_lan = ep.host != "127.0.0.1" && ep.host != "localhost";
             let parsed = if ep.provider_type == "ollama" {
-                let ps = Self::fetch_json_short(&client, &format!("{}/api/ps", root)).await;
+                let ps = Self::fetch_json_short(client, &format!("{}/api/ps", root)).await;
                 let tags_json = json!({
                     "models": ep.models.iter().map(|m| json!({ "name": m })).collect::<Vec<_>>()
                 });
                 crate::lm_monitor::parse_ollama_models_snapshot(ps.as_ref(), Some(&tags_json))
             } else {
-                let v0 = Self::fetch_json_short(&client, &format!("{}/api/v0/models", root)).await;
-                let v1 = Self::fetch_json_short(&client, &format!("{}/api/v1/models", root)).await;
+                let v0 = Self::fetch_json_short(client, &format!("{}/api/v0/models", root)).await;
+                let v1 = Self::fetch_json_short(client, &format!("{}/api/v1/models", root)).await;
                 let openai_v1 = json!({
                     "data": ep.models.iter().map(|m| json!({ "id": m })).collect::<Vec<_>>()
                 });
@@ -383,6 +380,16 @@ impl GatewayServer {
                 }));
             }
         }
+        if let Err(msg) = crate::custom_endpoints::validate_probe_url(&base_url) {
+            return Json(json!({
+                "ok": false,
+                "reachable": false,
+                "provider": provider_id,
+                "model_count": 0,
+                "models": [],
+                "message": msg
+            }));
+        }
 
         if key_required && api_key.as_deref().unwrap_or("").is_empty() {
             return Json(json!({
@@ -397,10 +404,7 @@ impl GatewayServer {
 
         static PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> =
             std::sync::LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(7))
-                    .build()
-                    .unwrap_or_default()
+                crate::custom_endpoints::probe_http_client(std::time::Duration::from_secs(7))
             });
 
         match Self::fetch_provider_models_live(&PROBE_CLIENT, &base_url, api_key.as_deref(), kind).await {
@@ -511,10 +515,7 @@ impl GatewayServer {
 
         static BATCH_PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> =
             std::sync::LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(6))
-                    .build()
-                    .unwrap_or_default()
+                crate::custom_endpoints::probe_http_client(std::time::Duration::from_secs(6))
             });
         let client = BATCH_PROBE_CLIENT.clone();
 

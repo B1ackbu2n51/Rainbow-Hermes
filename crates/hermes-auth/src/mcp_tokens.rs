@@ -56,8 +56,22 @@ pub fn save_mcp_tokens_in(
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or("tokens.json");
-    let tmp_path = path.with_file_name(format!("{fname}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp_path, &json)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{fname}.tmp-{}-{seq}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        let _ = f.sync_all();
+    }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;

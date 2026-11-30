@@ -169,6 +169,7 @@ pub struct MultiProviderImageGen {
     pub api_key_override: Option<String>,
     pub base_url_override: Option<String>,
     pub allow_private_endpoints: bool,
+    pub config_overrides: std::collections::HashMap<String, String>,
 }
 
 impl MultiProviderImageGen {
@@ -176,13 +177,56 @@ impl MultiProviderImageGen {
         Self::default()
     }
 
-    fn resolve_provider(&self) -> Option<(String, String, String)> {
-        let env = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+    pub fn from_configs(configs: &std::collections::HashMap<String, String>) -> Self {
+        let get = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                configs
+                    .get(*k)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
         };
+        let allow_private = get(&[
+            "image_generation.allow_private_endpoints",
+            "image_gen.allow_private_endpoints",
+        ])
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true"));
+        Self {
+            preferred_provider: get(&["image_generation.provider", "image_gen.provider"]),
+            api_key_override: get(&["image_generation.api_key", "image_gen.api_key"]),
+            base_url_override: get(&["image_generation.base_url", "image_gen.base_url"]),
+            allow_private_endpoints: allow_private,
+            config_overrides: configs.clone(),
+        }
+    }
+
+    fn resolve_key(&self, cfg_keys: &[&str], env_key: &str) -> Option<String> {
+        if let Some(k) = self
+            .api_key_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_string());
+        }
+        for k in cfg_keys {
+            if let Some(v) = self
+                .config_overrides
+                .get(*k)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+        std::env::var(env_key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn resolve_provider(&self) -> Option<(String, String, String)> {
         let order: Vec<&str> = match self.preferred_provider.as_deref() {
             Some(p) if !p.trim().is_empty() => vec![p.trim()],
             _ => vec!["fal", "openai", "xai", "openrouter", "deepinfra", "krea", "meta_ai"],
@@ -190,18 +234,34 @@ impl MultiProviderImageGen {
         for pid in order {
             let norm = pid.to_ascii_lowercase();
             let (default_base, key) = match norm.as_str() {
-                "fal" => ("https://fal.run", self.api_key_override.clone().or_else(|| env("FAL_KEY"))),
-                "openai" => ("https://api.openai.com", self.api_key_override.clone().or_else(|| env("OPENAI_API_KEY"))),
-                "xai" => ("https://api.x.ai", self.api_key_override.clone().or_else(|| env("XAI_API_KEY"))),
-                "openrouter" => ("https://openrouter.ai/api", self.api_key_override.clone().or_else(|| env("OPENROUTER_API_KEY"))),
-                "deepinfra" => ("https://api.deepinfra.com", self.api_key_override.clone().or_else(|| env("DEEPINFRA_API_KEY"))),
-                "krea" => ("https://api.krea.ai", self.api_key_override.clone().or_else(|| env("KREA_API_KEY"))),
+                "fal" => (
+                    "https://fal.run",
+                    self.resolve_key(&["FAL_KEY", "image_generation.fal_api_key", "image_gen.fal_api_key"], "FAL_KEY"),
+                ),
+                "openai" => (
+                    "https://api.openai.com",
+                    self.resolve_key(&["OPENAI_API_KEY", "image_generation.openai_api_key", "image_gen.openai_api_key"], "OPENAI_API_KEY"),
+                ),
+                "xai" => (
+                    "https://api.x.ai",
+                    self.resolve_key(&["XAI_API_KEY", "image_generation.xai_api_key", "image_gen.xai_api_key"], "XAI_API_KEY"),
+                ),
+                "openrouter" => (
+                    "https://openrouter.ai/api",
+                    self.resolve_key(&["OPENROUTER_API_KEY", "image_generation.openrouter_api_key", "image_gen.openrouter_api_key"], "OPENROUTER_API_KEY"),
+                ),
+                "deepinfra" => (
+                    "https://api.deepinfra.com",
+                    self.resolve_key(&["DEEPINFRA_API_KEY", "image_generation.deepinfra_api_key", "image_gen.deepinfra_api_key"], "DEEPINFRA_API_KEY"),
+                ),
+                "krea" => (
+                    "https://api.krea.ai",
+                    self.resolve_key(&["KREA_API_KEY", "image_generation.krea_api_key", "image_gen.krea_api_key"], "KREA_API_KEY"),
+                ),
                 "meta_ai" | "meta" => (
                     "https://api.meta.ai",
-                    self.api_key_override
-                        .clone()
-                        .or_else(|| env("META_AI_API_KEY"))
-                        .or_else(|| env("CUSTOM_API_KEY")),
+                    self.resolve_key(&["META_AI_API_KEY", "CUSTOM_API_KEY", "image_generation.meta_ai_api_key"], "META_AI_API_KEY")
+                        .or_else(|| self.resolve_key(&["CUSTOM_API_KEY"], "CUSTOM_API_KEY")),
                 ),
                 _ => continue,
             };
@@ -513,6 +573,19 @@ fn dispatch_generate(
     }
 }
 
+/// Run `image_generate` using SQLite/env `configs` unless an explicit custom provider was injected.
+pub fn run_image_generate_with_configs(
+    args: &Value,
+    configs: &std::collections::HashMap<String, String>,
+) -> String {
+    let active = active_image_gen_provider();
+    if active.name() != "not-available" && active.name() != "multi-provider-image" {
+        return run_image_generate(args, Some(active.as_ref()));
+    }
+    let cfg_backend = MultiProviderImageGen::from_configs(configs);
+    run_image_generate(args, Some(&cfg_backend))
+}
+
 /// Run the `image_generate` tool against an explicit provider (or the active seam when None).
 /// Returns upstream-format JSON: success result dict, `_provider_error` envelope, or
 /// `tool_error` for argument validation.
@@ -738,6 +811,7 @@ mod tests {
                 api_key_override: Some("key-test".into()),
                 base_url_override: Some(base.clone()),
                 allow_private_endpoints: true,
+                ..Default::default()
             };
             assert!(p.is_available());
             let out = run_image_generate(&json!({"prompt": "mountain sunset"}), Some(&p));
@@ -745,5 +819,114 @@ mod tests {
             assert_eq!(v["success"], true, "{pid}: {out}");
             assert_eq!(v["image"], expected, "{pid}");
         }
+    }
+
+    #[test]
+    fn multi_provider_image_gen_from_configs_reads_sqlite_map_without_env() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_srv = std::sync::Arc::clone(&captured_headers);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let cap_req = std::sync::Arc::clone(&cap_srv);
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 { break raw.len(); }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    }).unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    cap_req.lock().unwrap().push(head.clone());
+                    let body = if head.contains("images/generations") {
+                        r#"{"data":[{"url":"https://cdn.example/sqlite-img.png"}]}"#
+                    } else if head.contains("fal-ai") {
+                        r#"{"images":[{"url":"https://cdn.fal.ai/sqlite.png"}]}"#
+                    } else if head.contains("v1/generate") {
+                        r#"{"url":"https://api.krea.ai/k.png"}"#
+                    } else {
+                        r#"{"choices":[{"message":{"images":[{"image_url":{"url":"https://or.example/sqlite.png"}}]}}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        for (pid, key_name, key_val, expected_url) in [
+            ("deepinfra", "image_gen.deepinfra_api_key", "di-sqlite-1", "https://cdn.example/sqlite-img.png"),
+            ("krea", "image_gen.krea_api_key", "kr-sqlite-2", "https://api.krea.ai/k.png"),
+            ("openai", "image_gen.openai_api_key", "oa-sqlite-3", "https://cdn.example/sqlite-img.png"),
+            ("fal", "image_gen.fal_api_key", "fal-sqlite-4", "https://cdn.fal.ai/sqlite.png"),
+        ] {
+            let mut cfgs = std::collections::HashMap::new();
+            cfgs.insert("image_gen.provider".into(), pid.into());
+            cfgs.insert("image_gen.base_url".into(), base.clone());
+            cfgs.insert("image_gen.allow_private_endpoints".into(), "true".into());
+            cfgs.insert(key_name.into(), key_val.into());
+            let out = run_image_generate_with_configs(
+                &json!({"prompt": "cyberpunk owl", "aspect_ratio": "square"}),
+                &cfgs,
+            );
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["success"], true, "{pid}: {out}");
+            assert_eq!(v["image"], expected_url, "{pid}: {out}");
+        }
+        let hdrs = captured_headers.lock().unwrap();
+        assert!(hdrs.iter().any(|h| h.contains("Bearer di-sqlite-1")));
+        assert!(hdrs.iter().any(|h| h.contains("Key fal-sqlite-4")));
+    }
+
+    #[test]
+    fn image_gen_from_configs_blocks_ssrf_and_propagates_http_errors() {
+        use std::io::{Read, Write};
+        let mut ssrf_cfg = std::collections::HashMap::new();
+        ssrf_cfg.insert("image_gen.provider".into(), "openai".into());
+        ssrf_cfg.insert("image_gen.openai_api_key".into(), "k".into());
+        ssrf_cfg.insert("image_gen.base_url".into(), "http://169.254.169.254".into());
+        let blocked = run_image_generate_with_configs(&json!({"prompt": "test"}), &ssrf_cfg);
+        let bv: Value = serde_json::from_str(&blocked).unwrap();
+        assert_eq!(bv["success"], false);
+        assert_eq!(bv["error_type"], "ssrf_blocked");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let body = r#"{"error":"bad key"}"#;
+                let resp = format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        let mut err_cfg = std::collections::HashMap::new();
+        err_cfg.insert("image_gen.provider".into(), "openai".into());
+        err_cfg.insert("image_gen.openai_api_key".into(), "bad".into());
+        err_cfg.insert("image_gen.base_url".into(), format!("http://127.0.0.1:{port}"));
+        err_cfg.insert("image_gen.allow_private_endpoints".into(), "true".into());
+        let out = run_image_generate_with_configs(&json!({"prompt": "test"}), &err_cfg);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["success"], false);
     }
 }

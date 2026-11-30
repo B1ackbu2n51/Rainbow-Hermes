@@ -2901,6 +2901,16 @@ pub fn run_kanban_tool(name: &str, args: &Value) -> String {
                     "Pfad ist gesperrt (permissions.blocked_paths): {path}"
                 ));
             }
+            const MAX_KANBAN_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
+            if let Ok(meta) = std::fs::metadata(path)
+                && meta.len() > MAX_KANBAN_ATTACH_BYTES
+            {
+                return tool_error(&format!(
+                    "attachment too large ({} bytes, limit {} MiB)",
+                    meta.len(),
+                    MAX_KANBAN_ATTACH_BYTES / (1024 * 1024)
+                ));
+            }
             let data = match std::fs::read(path) {
                 Ok(d) => d,
                 Err(e) => return tool_error(&format!("cannot read {path}: {e}")),

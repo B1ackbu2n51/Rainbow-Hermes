@@ -52,7 +52,10 @@ impl InferenceProvider {
                 break;
             }
         }
-        let authority = s.split('/').next().unwrap_or("").trim();
+        let authority = s.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if authority.contains('@') {
+            return (String::new(), None);
+        }
         if let Some(inner) = authority.strip_prefix('[')
             && let Some((v6_host, after)) = inner.split_once(']')
         {
@@ -575,5 +578,58 @@ impl InferenceProvider {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn parse_host_and_port_handles_schemes_ipv6_ports_and_userinfo() {
+        assert_eq!(
+            InferenceProvider::parse_host_and_port("http://127.0.0.1:11434/v1"),
+            ("127.0.0.1".to_string(), Some(11434))
+        );
+        assert_eq!(
+            InferenceProvider::parse_host_and_port("https://[::1]:8443/api"),
+            ("::1".to_string(), Some(8443))
+        );
+        assert_eq!(
+            InferenceProvider::parse_host_and_port("http://user:pass@192.168.1.20:1234/"),
+            (String::new(), None)
+        );
+        assert_eq!(
+            InferenceProvider::parse_host_and_port("[2001:db8::1]"),
+            ("2001:db8::1".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn ip_classifiers_and_ipconfig_parser_prioritize_physical_gateway_lan() {
+        assert!(InferenceProvider::is_private_lan_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(InferenceProvider::is_private_lan_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(InferenceProvider::is_private_lan_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(!InferenceProvider::is_private_lan_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+
+        assert!(InferenceProvider::is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(InferenceProvider::is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!InferenceProvider::is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 254)));
+
+        let ipconfig_sample = "\
+Ethernet-Adapter vEthernet (WSL):
+
+   IPv4-Adresse  . . . . . . . . . . : 172.25.16.1
+   Standardgateway . . . . . . . . . :
+
+Drahtlos-LAN-Adapter WLAN:
+
+   IPv4-Adresse  . . . . . . . . . . : 192.168.178.42
+   Standardgateway . . . . . . . . . : 192.168.178.1
+";
+        let ips = InferenceProvider::parse_windows_ipconfig_lan_ips(ipconfig_sample);
+        assert!(!ips.is_empty());
+        assert_eq!(ips[0], Ipv4Addr::new(192, 168, 178, 42));
     }
 }

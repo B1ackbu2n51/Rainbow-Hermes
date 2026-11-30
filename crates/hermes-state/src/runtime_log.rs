@@ -41,7 +41,13 @@ pub fn log_file_path() -> Option<PathBuf> {
 fn sanitize_single_line(msg: &str) -> String {
     let cleaned: String = msg
         .chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().count() <= MAX_LINE_CHARS {
@@ -55,17 +61,17 @@ fn sanitize_single_line(msg: &str) -> String {
 /// Appends one formatted log line to the in-memory ringbuffer and configured rotating file.
 pub fn append_log(level: &str, target: &str, message: &str) {
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let lvl_upper = level.trim().to_ascii_uppercase();
+    let lvl_upper = sanitize_single_line(level).to_ascii_uppercase();
     let lvl = if lvl_upper.is_empty() {
         "INFO"
     } else {
         lvl_upper.as_str()
     };
-    let tgt_trim = target.trim();
-    let tgt = if tgt_trim.is_empty() {
+    let tgt_clean = sanitize_single_line(target);
+    let tgt = if tgt_clean.is_empty() {
         "hermes"
     } else {
-        tgt_trim
+        tgt_clean.as_str()
     };
     let body = sanitize_single_line(message);
     let line = format!("[{ts}] [{lvl}] [{tgt}] {body}");
@@ -97,8 +103,13 @@ pub fn append_log(level: &str, target: &str, message: &str) {
         }
     }
     if std::env::var_os("HERMES_LOG_JSON").is_some_and(|v| v == "1" || v == "true") {
-        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-        eprintln!("{{\"ts\":\"{ts}\",\"level\":\"{lvl}\",\"target\":\"{tgt}\",\"msg\":\"{escaped}\"}}");
+        let json_line = serde_json::json!({
+            "ts": ts,
+            "level": lvl,
+            "target": tgt,
+            "msg": body,
+        });
+        eprintln!("{json_line}");
     }
 }
 

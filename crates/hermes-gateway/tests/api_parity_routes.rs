@@ -49,7 +49,7 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
         let fake_root =
             std::env::temp_dir().join(format!("wp23_fake_upstream_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(fake_root.join("agent"))?;
-        for name in ["telegram", "whatsapp"] {
+        for name in ["telegram", "whatsapp", "wecom"] {
             let dir = fake_root.join("plugins").join("platforms").join(name);
             std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
             std::fs::write(dir.join("adapter.py"), "# WP-2.3 test stub adapter\n")?;
@@ -124,8 +124,10 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
             "explicit bridge must be pending in the bridge lane: {status}"
         );
 
-        // 4) Bridge-only platform (whatsapp) enabled → routes to the bridge automatically.
+        // 4) Bridge-only platform (wecom) enabled + explicit whatsapp.backend=bridge → route to bridge.
+        handle.db.set_config("wecom.enabled", "true")?;
         handle.db.set_config("whatsapp.enabled", "true")?;
+        handle.db.set_config("whatsapp.backend", "bridge")?;
         client
             .post(format!("{base}/api/platforms/reload"))
             .send()
@@ -142,8 +144,13 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p == "whatsapp"),
-            "non-native platforms must route to the bridge: {status}"
+                .any(|p| p == "wecom")
+                && status["pending_bridge"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == "whatsapp"),
+            "non-native and bridge-overridden platforms must route to the bridge: {status}"
         );
 
         // 5) Back to native → registered synchronously again.
@@ -265,9 +272,10 @@ async fn p3_openai_responses_roundtrip() -> Result<()> {
     }).await
 }
 
-/// P3: Generic platform webhook ingress — native platforms (telegram/discord/slack) are
-/// blocked from unsigned bridge injection (403); bridge platforms (whatsapp) require configured
-/// `webhook_secret` fail-closed (401) and deliver cleanly once authenticated; unknown platforms → 404.
+/// P3: Generic platform webhook ingress — native platforms (telegram/discord/slack/whatsapp…) are
+/// blocked from unsigned bridge injection (403); bridge platforms (wecom) require configured
+/// `webhook_secret` fail-closed (401) and deliver cleanly once authenticated; dedicated native
+/// signed webhooks verify fail-closed; unknown platforms → 404.
 #[tokio::test]
 async fn p3_platform_webhook_ingress() -> Result<()> {
     run_with_timeout(120, "webhook ingress test timed out", async {
@@ -276,18 +284,20 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
         let client = client();
         let base = handle.base_url.clone();
 
-        // Native platform (telegram) must be rejected on generic bridge ingress (403).
-        let native_resp = client
-            .post(format!("{base}/api/platforms/telegram/events"))
-            .json(&json!({ "chat_id": "tg-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
-            .send()
-            .await?;
-        assert_eq!(native_resp.status(), 403);
+        // Native platforms (telegram, whatsapp) must be rejected on generic bridge ingress (403).
+        for native in ["telegram", "whatsapp"] {
+            let native_resp = client
+                .post(format!("{base}/api/platforms/{native}/events"))
+                .json(&json!({ "chat_id": "c-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
+                .send()
+                .await?;
+            assert_eq!(native_resp.status(), 403, "{native} must reject generic ingress");
+        }
 
-        // Bridge platform (whatsapp) without configured webhook_secret fails closed (401).
+        // Bridge platform (wecom) without configured webhook_secret fails closed (401).
         let unauth_resp = client
-            .post(format!("{base}/api/platforms/whatsapp/events"))
-            .json(&json!({ "chat_id": "wa-42", "user_id": "u1", "text": "hallo" }))
+            .post(format!("{base}/api/platforms/wecom/events"))
+            .json(&json!({ "chat_id": "wc-42", "user_id": "u1", "text": "hallo" }))
             .send()
             .await?;
         assert_eq!(unauth_resp.status(), 401);
@@ -295,11 +305,11 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
         // Configure webhook_secret and authenticate with X-Hermes-Platform-Secret → delivered.
         handle
             .db
-            .set_config("messaging.whatsapp.webhook_secret", "test-bridge-secret")?;
+            .set_config("messaging.wecom.webhook_secret", "test-bridge-secret")?;
         let resp: Value = client
-            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .post(format!("{base}/api/platforms/wecom/events"))
             .header("x-hermes-platform-secret", "test-bridge-secret")
-            .json(&json!({ "chat_id": "wa-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
+            .json(&json!({ "chat_id": "wc-42", "user_id": "u1", "username": "alice", "text": "hallo" }))
             .send()
             .await?
             .json()
@@ -309,9 +319,9 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
 
         // Flexible field names (message + conversation.id) on bridge platform.
         let resp: Value = client
-            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .post(format!("{base}/api/platforms/wecom/events"))
             .header("x-hermes-platform-secret", "test-bridge-secret")
-            .json(&json!({ "conversation": { "id": "wa-7" }, "sender": { "id": "u9" }, "message": "hi" }))
+            .json(&json!({ "conversation": { "id": "wc-7" }, "sender": { "id": "u9" }, "message": "hi" }))
             .send()
             .await?
             .json()
@@ -338,12 +348,143 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
 
         // No message content on authenticated bridge platform → 400.
         let status = client
-            .post(format!("{base}/api/platforms/whatsapp/events"))
+            .post(format!("{base}/api/platforms/wecom/events"))
             .header("x-hermes-platform-secret", "test-bridge-secret")
             .json(&json!({ "chat_id": "c" }))
             .send()
             .await?;
         assert_eq!(status.status(), 400);
+
+        // Dedicated native signed webhook ingress routes (WhatsApp Cloud, LINE, Teams, Google Chat, BlueBubbles)
+        handle.db.set_config("whatsapp_cloud.enabled", "true")?;
+        handle.db.set_config("whatsapp_cloud.access_token", "wa-tok")?;
+        handle.db.set_config("whatsapp_cloud.phone_number_id", "1001")?;
+        handle.db.set_config("whatsapp_cloud.app_secret", "wa-app-sec")?;
+        handle.db.set_config("whatsapp_cloud.verify_token", "wa-vt-1")?;
+        handle.db.set_config("line.enabled", "true")?;
+        handle.db.set_config("line.channel_access_token", "line-tok")?;
+        handle.db.set_config("line.channel_secret", "line-sec-1")?;
+        handle.db.set_config("teams.enabled", "true")?;
+        handle.db.set_config("teams.app_id", "bot-app-id")?;
+        handle.db.set_config("teams.webhook_secret", "teams-sec-1")?;
+        handle.db.set_config("google_chat.enabled", "true")?;
+        handle.db.set_config("google_chat.verification_token", "gchat-vt-1")?;
+        handle.db.set_config("bluebubbles.enabled", "true")?;
+        handle.db.set_config("bluebubbles.server_url", "http://127.0.0.1:9999")?;
+        handle.db.set_config("bluebubbles.password", "bb-pw-1")?;
+        client.post(format!("{base}/api/platforms/reload")).send().await?.error_for_status()?;
+
+        // 1) WhatsApp Cloud GET challenge & POST HMAC
+        let bad_chal = client
+            .get(format!("{base}/api/platforms/whatsapp_cloud/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=ch1"))
+            .send()
+            .await?;
+        assert_eq!(bad_chal.status(), 403);
+        let ok_chal = client
+            .get(format!("{base}/api/platforms/whatsapp_cloud/webhook?hub.mode=subscribe&hub.verify_token=wa-vt-1&hub.challenge=ch_ok"))
+            .send()
+            .await?;
+        assert_eq!(ok_chal.status(), 200);
+        assert_eq!(ok_chal.text().await?, "ch_ok");
+
+        let wa_body = serde_json::to_vec(&json!({ "entry": [] }))?;
+        let wa_sig = hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter::compute_signature("wa-app-sec", &wa_body);
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/whatsapp_cloud/webhook"))
+                .header("x-hub-signature-256", "sha256=bad")
+                .body(wa_body.clone())
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/whatsapp_cloud/webhook"))
+                .header("x-hub-signature-256", wa_sig)
+                .body(wa_body)
+                .send()
+                .await?
+                .status(),
+            200
+        );
+
+        // 2) LINE HMAC
+        let line_body = serde_json::to_vec(&json!({ "events": [] }))?;
+        let line_sig = hermes_platforms::line::LineAdapter::compute_signature("line-sec-1", &line_body);
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/line/webhook"))
+                .header("x-line-signature", "bad")
+                .body(line_body.clone())
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/line/webhook"))
+                .header("x-line-signature", line_sig)
+                .body(line_body)
+                .send()
+                .await?
+                .status(),
+            200
+        );
+
+        // 3) Teams Bearer/Secret
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/teams/messages"))
+                .header("x-teams-secret", "wrong")
+                .json(&json!({ "type": "message", "text": "hi" }))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/teams/messages"))
+                .header("x-teams-secret", "teams-sec-1")
+                .json(&json!({ "type": "ping" }))
+                .send()
+                .await?
+                .status(),
+            200
+        );
+
+        // 4) Google Chat verification token
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/google_chat/events"))
+                .json(&json!({ "token": "wrong", "type": "MESSAGE" }))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/google_chat/events"))
+                .json(&json!({ "token": "gchat-vt-1", "type": "ADDED_TO_SPACE" }))
+                .send()
+                .await?
+                .status(),
+            200
+        );
+
+        // 5) BlueBubbles password/secret
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/bluebubbles/webhook"))
+                .json(&json!({ "type": "typing" }))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/bluebubbles/webhook?password=bb-pw-1"))
+                .json(&json!({ "type": "typing" }))
+                .send()
+                .await?
+                .status(),
+            200
+        );
 
         handle.shutdown().await?;
         Ok(())

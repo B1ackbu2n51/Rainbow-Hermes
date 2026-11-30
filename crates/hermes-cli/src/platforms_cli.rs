@@ -1248,3 +1248,42 @@ impl IfEmptyOrDefault for String {
         if self.is_empty() { "(keine)".into() } else { self }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_whatsapp_validates_mode_and_persists_configs() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert!(
+            cmd_whatsapp(&db, Some("invalid-mode".into()), None, false, false).is_err(),
+            "invalid mode must error"
+        );
+        assert_eq!(
+            cmd_whatsapp(
+                &db,
+                Some("self-chat".into()),
+                Some("+49123,+49456".into()),
+                true,
+                false,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(db.get_config("whatsapp.mode").unwrap().as_deref(), Some("self-chat"));
+        assert_eq!(db.get_config("whatsapp.enabled").unwrap().as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn level_rank_fmt_kb_and_deprecated_login() {
+        assert_eq!(level_rank("DEBUG"), Some(0));
+        assert_eq!(level_rank("ERROR"), Some(3));
+        assert_eq!(level_rank("NOPE"), None);
+        assert_eq!(fmt_kb(2048), "2.0 KB");
+        assert_eq!(
+            cmd_login(None, None, None, None, None, true, 1.0, None, false).unwrap(),
+            0
+        );
+    }
+}

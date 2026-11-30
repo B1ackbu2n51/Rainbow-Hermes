@@ -183,7 +183,11 @@ impl ProcessRegistry {
         crate::sanitize_child_env(&mut c);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
-        let effective_limits = limits.clone().with_working_dir(working_dir);
+        let mut effective_limits = limits.clone().with_working_dir(working_dir);
+        if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
+            // Landlock würde Container-Launcher (bwrap/docker/podman) selbst einschränken.
+            effective_limits.sandbox_mode = None;
+        }
         crate::sandbox::configure_unix_process_group(&mut c, &effective_limits);
         let mut job_guard = crate::sandbox::ChildJobGuard::new(&effective_limits);
 
@@ -257,7 +261,11 @@ impl ProcessRegistry {
         if let Some(job) = jobs.get_mut(id) {
             job.output.extend_from_slice(chunk);
             if job.output.len() > OUTPUT_CAP {
-                let excess = job.output.len() - OUTPUT_CAP;
+                let mut excess = job.output.len() - OUTPUT_CAP;
+                while excess < job.output.len() && (job.output[excess] & 0b1100_0000) == 0b1000_0000
+                {
+                    excess += 1;
+                }
                 job.output.drain(..excess);
                 job.read_pos = job.read_pos.saturating_sub(excess);
             }
@@ -361,11 +369,12 @@ impl ProcessRegistry {
             crate::sandbox::kill_process_group(p);
         }
         if let Some(mut child) = child {
-            let ok = child.kill().await.is_ok();
-            if ok && let Some(job) = self.jobs.lock().get_mut(id) {
+            let child_ok = child.kill().await.is_ok();
+            let killed = child_ok || pgid.is_some();
+            if killed && let Some(job) = self.jobs.lock().get_mut(id) {
                 job.info.status = JobStatus::Killed;
             }
-            return ok;
+            return killed;
         }
         pgid.is_some()
     }

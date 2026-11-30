@@ -444,26 +444,57 @@ pub fn resolve_provider_defaults(
         "azure_openai" => cfg_or_env(configs, "AZURE_OPENAI_ENDPOINT")
             .unwrap_or_else(|| spec.default_base_url.to_string()),
         "bedrock" => {
-            if let Some(explicit) = cfg_or_env(configs, "BEDROCK_BASE_URL") {
+            if let Some(mut explicit) = cfg_or_env(configs, "BEDROCK_BASE_URL") {
+                if crate::protocols::detect_protocol(&explicit) != ProviderProtocol::BedrockConverse
+                    && !explicit.contains("#bedrock")
+                {
+                    explicit.push_str("#bedrock");
+                }
                 explicit
             } else {
-                let region = cfg_or_env(configs, "AWS_REGION")
+                let raw_region = cfg_or_env(configs, "AWS_REGION")
                     .or_else(|| cfg_or_env(configs, "AWS_DEFAULT_REGION"))
                     .unwrap_or_else(|| "us-east-1".to_string());
+                let region: String = raw_region
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                let region = if region.is_empty() { "us-east-1".to_string() } else { region };
                 format!("https://bedrock-runtime.{region}.amazonaws.com")
             }
         }
         "vertex" => {
-            if let Some(explicit) = cfg_or_env(configs, "VERTEX_BASE_URL") {
+            if let Some(mut explicit) = cfg_or_env(configs, "VERTEX_BASE_URL") {
+                if crate::protocols::detect_protocol(&explicit) != ProviderProtocol::VertexAi
+                    && !explicit.contains("#vertex")
+                {
+                    explicit.push_str("#vertex");
+                }
                 explicit
             } else {
-                let loc = cfg_or_env(configs, "GOOGLE_CLOUD_LOCATION")
+                let raw_loc = cfg_or_env(configs, "GOOGLE_CLOUD_LOCATION")
                     .or_else(|| cfg_or_env(configs, "VERTEX_LOCATION"))
                     .unwrap_or_else(|| "us-central1".to_string());
-                if let Some(proj) = cfg_or_env(configs, "GOOGLE_CLOUD_PROJECT")
+                let loc: String = raw_loc
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                let loc = if loc.is_empty() { "us-central1".to_string() } else { loc };
+                if let Some(raw_proj) = cfg_or_env(configs, "GOOGLE_CLOUD_PROJECT")
                     .or_else(|| cfg_or_env(configs, "VERTEX_PROJECT"))
                 {
-                    format!("https://{loc}-aiplatform.googleapis.com/v1/projects/{proj}/locations/{loc}")
+                    let proj: String = raw_proj
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                        .collect();
+                    if proj.is_empty() || proj.contains("..") {
+                        format!("https://{loc}-aiplatform.googleapis.com/v1")
+                    } else {
+                        format!("https://{loc}-aiplatform.googleapis.com/v1/projects/{proj}/locations/{loc}")
+                    }
                 } else {
                     format!("https://{loc}-aiplatform.googleapis.com/v1")
                 }

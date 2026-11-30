@@ -14,6 +14,8 @@ pub struct SignalAdapter {
     client: reqwest::Client,
     api_url: String,
     phone_number: String,
+    allowed_senders: Vec<String>,
+    allowed_groups: Vec<String>,
 }
 
 fn encode_segment(seg: &str) -> String {
@@ -38,6 +40,40 @@ impl SignalAdapter {
                 .unwrap_or_default(),
             api_url: api_url.trim_end_matches('/').to_string(),
             phone_number: phone_number.trim().to_string(),
+            allowed_senders: Vec::new(),
+            allowed_groups: Vec::new(),
+        }
+    }
+
+    pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
+        self.allowed_senders = senders
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_allowed_groups(mut self, groups: Vec<String>) -> Self {
+        self.allowed_groups = groups
+            .into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn normalize_signal_id(id: &str) -> String {
+        let trimmed = id.trim().strip_prefix("signal:").unwrap_or(id.trim()).trim();
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
+            .collect();
+        let digits = compact.strip_prefix('+').unwrap_or(&compact);
+        if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
+            format!("+{digits}")
+        } else {
+            trimmed.to_ascii_lowercase()
         }
     }
 
@@ -110,11 +146,38 @@ impl SignalAdapter {
         if !status.is_success() {
             return Err(format!("Signal API HTTP {}: {}", status.as_u16(), body));
         }
+        let own_id = Self::normalize_signal_id(&self.phone_number);
         let msgs = body
             .as_array()
             .map(|arr| {
                 arr.iter()
                     .filter_map(Self::normalize_envelope)
+                    .filter(|pm| {
+                        let norm_sender = Self::normalize_signal_id(&pm.user_id);
+                        if !own_id.is_empty() && norm_sender == own_id {
+                            return false;
+                        }
+                        if !self.allowed_senders.is_empty()
+                            && !self
+                                .allowed_senders
+                                .iter()
+                                .any(|s| Self::normalize_signal_id(s) == norm_sender)
+                        {
+                            return false;
+                        }
+                        if let Some(raw_gid) = pm.chat_id.strip_prefix("group.")
+                            && !self.allowed_groups.is_empty()
+                        {
+                            let group_allowed = self.allowed_groups.iter().any(|g| {
+                                let norm_g = g.trim().strip_prefix("group.").unwrap_or(g.trim());
+                                norm_g == raw_gid || g.trim() == pm.chat_id
+                            });
+                            if !group_allowed {
+                                return false;
+                            }
+                        }
+                        true
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -272,5 +335,205 @@ mod tests {
         assert_eq!(msgs[0].text, "Ping");
         assert_eq!(adapter.send("+491599", "Pong").await.unwrap(), "1700000005000");
         adapter.react("+491599", "1700000000000", "✅").await.unwrap();
+    }
+
+    #[test]
+    fn signal_normalize_signal_id_handles_e164_spaces_prefix_and_uuids() {
+        assert_eq!(SignalAdapter::normalize_signal_id("signal:+49 151-123456"), "+49151123456");
+        assert_eq!(SignalAdapter::normalize_signal_id("49151123456"), "+49151123456");
+        assert_eq!(
+            SignalAdapter::normalize_signal_id("A1B2C3D4-E5F6-7890-ABCD-1234567890AB"),
+            "a1b2c3d4-e5f6-7890-abcd-1234567890ab"
+        );
+    }
+
+    #[test]
+    fn signal_blocks_sourcename_spoofing_in_auth_and_accepts_uuid_fallback() {
+        let uuid_env = json!({
+            "envelope": {
+                "sourceUuid": "11111111-2222-3333-4444-555555555555",
+                "sourceName": "+49151999999",
+                "dataMessage": { "timestamp": 1730000003000i64, "message": "UUID Ping" }
+            }
+        });
+        let pm = SignalAdapter::normalize_envelope(&uuid_env).unwrap();
+        assert_eq!(pm.user_id, "11111111-2222-3333-4444-555555555555");
+
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.set_config("signal.allowed_users", "+49151999999").unwrap();
+        // sourceName == allowlist number MUST NOT authorize a different UUID/sender!
+        assert!(!crate::is_platform_sender_authorized(
+            &db,
+            "signal",
+            &pm.user_id,
+            pm.username.as_deref(),
+        ));
+        assert!(crate::is_platform_sender_authorized(
+            &db,
+            "signal",
+            "49 151 999999",
+            None,
+        ));
+    }
+
+    #[test]
+    fn signal_ignores_empty_or_missing_datamessage() {
+        assert!(SignalAdapter::normalize_envelope(&json!({"envelope": {"sourceNumber": "+49151", "dataMessage": {"message": "  "}}})).is_none());
+        assert!(SignalAdapter::normalize_envelope(&json!({"envelope": {"sourceNumber": "+49151"}})).is_none());
+    }
+
+    #[tokio::test]
+    async fn signal_receive_filters_own_phone_spoofed_sourcename_allowed_senders_and_groups() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = json!([
+                        { "envelope": { "sourceNumber": "+491500", "dataMessage": { "timestamp": 1, "message": "Own echo" } } },
+                        { "envelope": { "sourceNumber": "+491588", "sourceName": "+491511", "dataMessage": { "timestamp": 2, "message": "Spoofed" } } },
+                        { "envelope": { "sourceNumber": "+491511", "dataMessage": { "timestamp": 3, "message": "Bad group", "groupInfo": { "groupId": "grpBAD" } } } },
+                        { "envelope": { "sourceNumber": "+49 1511", "dataMessage": { "timestamp": 4, "message": "Good group", "groupInfo": { "groupId": "grpOK" } } } }
+                    ])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let adapter = SignalAdapter::new(&format!("http://127.0.0.1:{port}"), "+491500")
+            .with_allowed_senders(vec!["491511".into()])
+            .with_allowed_groups(vec!["group.grpOK".into()]);
+        let msgs = adapter.receive_once().await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Good group");
+        assert_eq!(msgs[0].chat_id, "group.grpOK");
+    }
+
+    #[tokio::test]
+    async fn signal_propagates_http_errors_and_chunks_long_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sc = Arc::clone(&send_count);
+        let fm = Arc::clone(&fail_mode);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let sc = Arc::clone(&sc);
+                let fm = Arc::clone(&fm);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break raw.len(); }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    }).unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let (status, body) = if fm.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", json!({"error":"down"}).to_string())
+                    } else {
+                        if head.contains("/v2/send") {
+                            sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        ("200 OK", json!({"timestamp": 1730000009000i64}).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let adapter = SignalAdapter::new(&format!("http://127.0.0.1:{port}"), "+491500");
+        adapter.send("+491599", &"S".repeat(5000)).await.unwrap();
+        assert_eq!(send_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        fail_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(adapter.receive_once().await.unwrap_err().contains("HTTP 500"));
+        assert!(adapter.send("+491599", "hi").await.unwrap_err().contains("HTTP 500"));
+        assert!(adapter.react("+491599", "1", "👍").await.unwrap_err().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn signal_normalizes_quoted_reply_and_fractional_timestamp() {
+        let env = json!({
+            "envelope": {
+                "sourceNumber": "+491522222222",
+                "sourceName": "Bob",
+                "dataMessage": {
+                    "timestamp": 1730000008000i64,
+                    "message": "Antwort mit Quote",
+                    "quote": { "id": 1730000001000i64 }
+                }
+            }
+        });
+        let pm = SignalAdapter::normalize_envelope(&env).unwrap();
+        assert_eq!(pm.reply_to_message_id.as_deref(), Some("1730000001000"));
+        assert!((pm.timestamp - 1730000008.0).abs() < 0.01);
+        assert_eq!(pm.username.as_deref(), Some("Bob"));
+    }
+
+    #[tokio::test]
+    async fn signal_send_strips_platform_prefix_in_recipients_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let cap_srv = Arc::clone(&captured);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let hdr_end = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 { break raw.len(); }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                };
+                let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                let cl = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                }).unwrap_or(0);
+                while raw.len() < hdr_end + cl {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                *cap_srv.lock().await = String::from_utf8_lossy(&raw).to_string();
+                let body = json!({"timestamp": 1730000012000i64}).to_string();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let adapter = SignalAdapter::new(&format!("http://127.0.0.1:{port}"), "+491500");
+        adapter.send("signal:+491599", "Test").await.unwrap();
+        let raw_req = captured.lock().await;
+        assert!(raw_req.contains("\"+491599\""));
+        assert!(!raw_req.contains("signal:+491599"));
     }
 }

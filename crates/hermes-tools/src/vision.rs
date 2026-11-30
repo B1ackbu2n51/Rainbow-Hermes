@@ -485,15 +485,21 @@ pub fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
 
 /// Resolve an image source: local path, http(s) URL (fetched), or data: URL.
 pub async fn resolve_image_source(image_url: &str) -> Result<ResolvedImage, String> {
+    let default_guard =
+        crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
     let bytes = if let Some(data_url) = image_url.strip_prefix("data:") {
         decode_data_url(data_url)?
     } else if image_url.starts_with("http://") || image_url.starts_with("https://") {
+        default_guard.check_url(image_url)?;
         let resp = crate::shared_http_client()
             .get(image_url)
             .timeout(std::time::Duration::from_secs(60))
             .send()
             .await
             .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?;
+        if let Err(e) = default_guard.check_url(resp.url().as_str()) {
+            return Err(format!("Bild-Redirect blockiert: {e}"));
+        }
         if !resp.status().is_success() {
             return Err(format!(
                 "Bild-Download fehlgeschlagen: HTTP {} für {image_url}",
@@ -513,9 +519,23 @@ pub async fn resolve_image_source(image_url: &str) -> Result<ResolvedImage, Stri
         }
         bytes.to_vec()
     } else {
+        if default_guard.path_blocked(image_url) {
+            return Err(format!(
+                "Pfad ist gesperrt (permissions.blocked_paths): {image_url}"
+            ));
+        }
         let path = std::path::PathBuf::from(image_url.replace('\\', "/"));
         if !path.exists() {
             return Err(format!("Datei nicht gefunden: {image_url}"));
+        }
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > (MAX_BASE64_BYTES as u64) * 2
+        {
+            return Err(format!(
+                "Bilddatei zu groß: {} Bytes (Limit ~{} MB)",
+                meta.len(),
+                MAX_BASE64_BYTES * 2 / (1024 * 1024)
+            ));
         }
         std::fs::read(&path)
             .map_err(|e| format!("Datei konnte nicht gelesen werden ({image_url}): {e}"))?
@@ -1018,5 +1038,32 @@ mod tests {
             MAX_EMBED_TARGET_BYTES
         );
         assert_eq!(resolve_embed_target_bytes(Some(1024 * 1024)), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn resolve_image_source_blocks_ssrf_and_secret_paths_before_io() {
+        for ssrf in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/img.png",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                resolve_image_source(ssrf).await.is_err(),
+                "resolve_image_source must reject SSRF URL: {ssrf}"
+            );
+        }
+
+        for secret in [
+            "/home/alice/.master.key",
+            "/home/alice/.ssh/id_rsa",
+            "C:\\state\\hermes.db",
+            "C:\\Users\\alice\\.kube\\config",
+        ] {
+            let err = resolve_image_source(secret).await.unwrap_err();
+            assert!(
+                err.contains("gesperrt"),
+                "expected blocked-path error for {secret}, got: {err}"
+            );
+        }
     }
 }

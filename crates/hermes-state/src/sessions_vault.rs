@@ -442,24 +442,26 @@ impl StateDb {
     /// Konfigurationen (`configs`), Vault (`vault_items`) und Skills bleiben erhalten.
     pub fn clear_all_chat_history(&self) -> Result<(usize, usize)> {
         let conn = self.conn.lock();
-        let msg_count: i64 = conn
+        let tx = conn.unchecked_transaction()?;
+        let msg_count: i64 = tx
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap_or(0);
-        let sess_count: i64 = conn
+        let sess_count: i64 = tx
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap_or(0);
-        let _ = conn.execute("DELETE FROM session_model_usage", []);
-        let _ = conn.execute("DELETE FROM checkpoints", []);
-        let _ = conn.execute("DELETE FROM todos", []);
-        let _ = conn.execute("DELETE FROM async_delegations", []);
-        let _ = conn.execute("DELETE FROM goals", []);
-        let _ = conn.execute("DELETE FROM session_inbox", []);
-        conn.execute("DELETE FROM messages", [])?;
-        conn.execute("DELETE FROM sessions", [])?;
-        let _ = conn.execute(
+        let _ = tx.execute("DELETE FROM session_model_usage", []);
+        let _ = tx.execute("DELETE FROM checkpoints", []);
+        let _ = tx.execute("DELETE FROM todos", []);
+        let _ = tx.execute("DELETE FROM async_delegations", []);
+        let _ = tx.execute("DELETE FROM goals", []);
+        let _ = tx.execute("DELETE FROM session_inbox", []);
+        tx.execute("DELETE FROM messages", [])?;
+        tx.execute("DELETE FROM sessions", [])?;
+        let _ = tx.execute(
             "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
             [],
         );
+        tx.commit()?;
         Ok((sess_count.max(0) as usize, msg_count.max(0) as usize))
     }
 

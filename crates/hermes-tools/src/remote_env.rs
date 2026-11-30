@@ -100,7 +100,7 @@ pub fn is_http_remote_backend(backend: &str) -> bool {
     )
 }
 
-fn non_empty<'a>(val: &'a Option<String>, env_var: &str) -> Option<String> {
+fn non_empty(val: &Option<String>, env_var: &str) -> Option<String> {
     val.as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -450,5 +450,173 @@ mod tests {
         .await
         .unwrap_err();
         assert!(v_err.contains("HTTP 502"), "{v_err}");
+    }
+
+    #[tokio::test]
+    async fn remote_url_ssrf_blocks_loopback_ipv6_local_domain_and_file_scheme() {
+        for bad in [
+            "http://127.0.0.1:8080/exec",
+            "http://[::1]:8080/exec",
+            "http://10.0.0.5/exec",
+            "http://192.168.1.10/exec",
+            "https://localhost/exec",
+            "https://internal.local/exec",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_remote_url(bad, false, "test").await.is_err(),
+                "{bad} must be blocked when allow_private=false"
+            );
+        }
+        assert!(validate_remote_url("http://127.0.0.1:8080/exec", true, "test").await.is_ok());
+        assert!(validate_remote_url("http://169.254.169.254/latest", true, "test").await.is_err());
+        assert!(validate_remote_url("http://metadata.google.internal/v1", true, "test").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn daytona_and_vercel_missing_credentials_and_sandbox_ids_fail_closed() {
+        assert!(
+            exec_daytona("id", &RemoteExecConfig { backend: "daytona".into(), ..Default::default() })
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_daytona("id", &RemoteExecConfig { backend: "daytona".into(), daytona_api_key: Some("k".into()), ..Default::default() })
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_vercel("id", &RemoteExecConfig { backend: "vercel".into(), ..Default::default() })
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_vercel("id", &RemoteExecConfig { backend: "vercel".into(), vercel_token: Some("t".into()), ..Default::default() })
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_remote("id", &RemoteExecConfig { backend: "unknown-cloud".into(), ..Default::default() })
+                .await
+                .unwrap_err()
+                .contains("Unbekanntes")
+        );
+    }
+
+    #[tokio::test]
+    async fn vercel_happy_path_and_modal_daytona_error_status_propagation() {
+        let (v_url, v_rx) = spawn_mock_http("200 OK", r#"{"stdout":"vercel-ok","stderr":"warn","exitCode":2}"#).await;
+        let v_res = exec_vercel(
+            "cargo --version",
+            &RemoteExecConfig {
+                backend: "vercel".into(),
+                vercel_api_url: Some(v_url),
+                vercel_token: Some("vtok".into()),
+                vercel_sandbox_id: Some("vsb-1".into()),
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_res.stdout, "vercel-ok");
+        assert_eq!(v_res.stderr, "warn");
+        assert_eq!(v_res.exit_code, 2);
+        let req = v_rx.await.unwrap();
+        assert!(req.contains("/v1/sandboxes/vsb-1/cmd"));
+        assert!(req.contains("Bearer vtok"));
+
+        let (m_url, _) = spawn_mock_http("500 Internal Server Error", r#"{"error":"boom"}"#).await;
+        assert!(
+            exec_modal(
+                "ls",
+                &RemoteExecConfig {
+                    backend: "modal".into(),
+                    modal_endpoint: Some(m_url),
+                    modal_token_id: Some("id".into()),
+                    modal_token_secret: Some("sec".into()),
+                    allow_private_endpoints: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .contains("HTTP 500")
+        );
+
+        let (d_url, _) = spawn_mock_http("403 Forbidden", r#"{"error":"denied"}"#).await;
+        assert!(
+            exec_daytona(
+                "ls",
+                &RemoteExecConfig {
+                    backend: "daytona".into(),
+                    daytona_api_url: Some(d_url),
+                    daytona_api_key: Some("k".into()),
+                    daytona_sandbox_id: Some("s1".into()),
+                    allow_private_endpoints: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .contains("HTTP 403")
+        );
+    }
+
+    #[tokio::test]
+    async fn modal_missing_tokens_fail_closed() {
+        assert!(
+            exec_modal("id", &RemoteExecConfig {
+                backend: "modal".into(),
+                modal_endpoint: Some("https://modal.run/exec".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_url_rejects_bad_chars_and_empty_host() {
+        assert!(validate_remote_url("not a url", false, "test").await.is_err());
+        assert!(validate_remote_url("https://:8080/exec", false, "test").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_remote_routes_all_three_backends_uniformly() {
+        let (url, _) = spawn_mock_http("200 OK", r#"{"stdout":"routed","stderr":"","exit_code":0}"#).await;
+        let out = exec_remote(
+            "echo ok",
+            &RemoteExecConfig {
+                backend: "MODAL".into(),
+                modal_endpoint: Some(url),
+                modal_token_id: Some("id".into()),
+                modal_token_secret: Some("sec".into()),
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.backend, "modal");
+        assert_eq!(out.stdout, "routed");
+    }
+
+    #[tokio::test]
+    async fn daytona_validates_sandbox_id_against_path_traversal() {
+        let err = exec_daytona(
+            "id",
+            &RemoteExecConfig {
+                backend: "daytona".into(),
+                daytona_api_url: Some("https://app.daytona.io".into()),
+                daytona_api_key: Some("k".into()),
+                daytona_sandbox_id: Some("../../etc/passwd".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Sandbox-ID") || err.contains("Ungültig"), "{err}");
     }
 }

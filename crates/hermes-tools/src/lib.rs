@@ -61,7 +61,7 @@ pub use context_engine::{
 };
 pub use projects::{Project, ProjectFolder, ProjectStore, run_desktop_project};
 // WP-1.2: session_search (upstream tools/session_search_tool.py).
-pub use file_ops::{SearchOptions, patch_file, search_files};
+pub use file_ops::{SearchOptions, patch_file, search_files, search_files_with_guardrails};
 pub use mcp_and_browser::{BrowserController, McpClient, McpTool};
 pub use memory::{DEFAULT_MEMORY_CHAR_LIMIT, memory_schema, resolve_global_memory_path, run_memory_tool};
 pub use session_search::run_session_search;
@@ -72,7 +72,7 @@ pub use browser_cdp::{CdpClient, CdpEvent};
 pub use browser::{
     BrowserSessionSnapshot, DEFAULT_SESSION_ID, browser_cdp_schema, browser_dialog_schema,
     browser_exec_schema, browser_vault_schema, forget_session, run_browser_cdp, run_browser_dialog,
-    run_browser_exec, run_browser_vault, session_snapshot,
+    run_browser_exec, run_browser_exec_with_configs, run_browser_vault, session_snapshot,
 };
 pub use browser_session::{
     BrowserSession, BrowserSessionConfig, PendingDialog, chrome_available, http_get,
@@ -104,7 +104,8 @@ pub use yuanbao::{
 // WP-1.3a: desktop control seam (upstream tools/computer_use_tool.py + tools/computer_use/).
 pub use computer_use::{
     ComputerUseBackend, NotAvailableComputerUseBackend, active_computer_use_backend,
-    computer_use_schema, run_computer_use, run_computer_use_with_backend, set_computer_use_backend,
+    computer_use_schema, install_native_os_computer_use_if_unset, run_computer_use,
+    run_computer_use_with_backend, set_computer_use_backend,
 };
 // WP-1.4: Kanban board & dispatcher (upstream kanban system — 15 tools + SQLite store).
 pub use kanban::{
@@ -201,7 +202,7 @@ pub fn build_sanitized_windows_env_block() -> Vec<u16> {
     let mut pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| !is_sensitive_child_env_key(k))
         .collect();
-    pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut block: Vec<u16> = Vec::with_capacity(4096);
     for (k, v) in pairs {
         if k.contains('\0') || v.contains('\0') {

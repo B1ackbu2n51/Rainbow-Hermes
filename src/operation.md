@@ -3,12 +3,13 @@
 ## Build & Tests
 
 ```powershell
-cargo check --workspace --all-targets   # 0 Fehler erwartet
-cargo clippy --workspace -- -D warnings # 0 Warnings erwartet
-cargo test --workspace                  # vollständige Rust-Testsuite (alle 17 Crates)
-node crates/hermes-desktop/tests/ui_controllers_test.mjs  # 32 Frontend-/UI-Tests
-powershell -File .\build.ps1            # Windows Release-Build → .\bin\ + %LOCALAPPDATA%\rusty-hermes\bin\
-powershell -File .\build-linux.ps1      # Linux Release-Build (.deb + Binaries via Docker) → .\bin\linux\
+cargo check --workspace --all-targets          # 0 Fehler erwartet
+cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings erwartet
+cargo test --workspace                         # vollständige Rust-Testsuite (alle 17 Crates)
+node crates/hermes-desktop/tests/ui_controllers_test.mjs  # 51 Frontend-/UI- & XSS-Regressionstests
+cargo run -p hermes-dev-tools -- audit .       # Codebase-Hygiene (Line-Endings, Pfade, unwraps)
+powershell -File .\build.ps1 -Variant Standard       # Windows Standard-Build → .\bin\ + %LOCALAPPDATA%\rusty-hermes\bin\
+powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.deb + Installer via Docker) → .\bin\linux\
 ```
 
 ## Ports & Endpunkte
@@ -30,6 +31,10 @@ Status-Check: `GET /api/status` → `{"status":"healthy","backend":"rusty-hermes
 | `RUSTY_HERMES_PROFILE` | Aktives Profil (isolierte State-DB & Persona-Dateien) |
 | `RUSTY_HERMES_NO_BROWSER` | `=1`: Browser-Fenster beim Desktop-Start überspringen |
 | `HERMES_GATEWAY_TOKEN` | API-Token für LAN/Remote-Zugriff (unset → Auto-Generierung bei Non-Loopback-Bind) |
+| `HERMES_REQUIRE_TOKEN_ON_LOOPBACK` | `=1`: Erzwingt Gateway-Authentifizierung auch über `127.0.0.1` |
+| `HERMES_SIGNING_KEY` | Pfad zum Ed25519-Signierschlüssel beim Release-Build (`SHA256SUMS.txt.sig`) |
+| `HERMES_RELEASE_SIGNING_PUBKEY` | Optionaler Build-/Runtime-Public-Key-Override (Base64 Ed25519, nur via Env) |
+| `RUSTY_HERMES_TOOLSET` | Vorausgewähltes Toolset-Profil beim Start (`default`, `safe`, `hermes-webhook`, `full`) |
 | `HERMES_PLUGINS_DIR` / `HERMES_SKILLS_DIR` | Verzeichnis-Overrides für Plugins/Skills |
 | `HERMES_MODELS_DIR` / `HERMES_WHISPER_PYTHON` | Optionale Pfade für lokale Whisper-Modelle / Python-Venv |
 | `HERMES_SOUL_PATH` / `HERMES_MEMORY_PATH` | Explizite Pfade für `SOUL.md` / `MEMORY.md` |

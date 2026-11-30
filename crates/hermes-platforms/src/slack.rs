@@ -158,14 +158,14 @@ impl SlackAdapter {
     }
 }
 
-/// Konstante Zeitvergleich (vermeidet Timing-Side-Channels bei der Signature).
+/// Längen- und inhaltskonstanter Vergleich über SHA-256-Digests (kein Timing-Orakel).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha2::Digest as _;
+    let da = sha2::Sha256::digest(a);
+    let db = sha2::Sha256::digest(b);
     let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
     }
     diff == 0
 }

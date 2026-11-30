@@ -446,8 +446,18 @@ impl GatewayServer {
                 | "update.require_signature"
                 | "update.signing_pubkey"
                 | "update.github_api_base"
+                | "update.docker_image"
                 | "permissions.disable_default_blocked_paths"
-        )
+                | "browser.chrome_path"
+                | "browser.command"
+                | "terminal.ssh_command"
+                | "python.executable"
+                | "gateway.api_token"
+                | "gateway.auth_password"
+                | "gateway.basic_auth_password"
+                | "security.master_key"
+        ) || lower.starts_with("tts.providers.")
+            || lower.starts_with("stt.providers.")
     }
 
     pub(crate) fn mask_config_value_if_sensitive(key: &str, value: &str) -> String {

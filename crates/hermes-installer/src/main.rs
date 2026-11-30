@@ -489,10 +489,70 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_remote_server_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\'' | '"' | ';' | '|' | '&' | '$' | '`')
+        })
+    {
+        anyhow::bail!("Ungültige Server-URL (Leerzeichen/Steuerzeichen/Shell-Metazeichen nicht erlaubt)");
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        anyhow::bail!("Server-URL muss mit https:// (oder lokal http://) beginnen: {trimmed}");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        anyhow::bail!("Ungültige Autorität oder eingebettete Credentials in Server-URL: {trimmed}");
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| authority.split(':').next().unwrap_or(""))
+        .to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let allow_http = env::var("HERMES_ALLOW_INSECURE_HTTP").is_ok_and(|v| v == "1" || v == "true");
+    if !is_https && !is_loopback && !allow_http {
+        anyhow::bail!(
+            "Unverschlüsseltes http:// für Remote-Server '{host}' abgelehnt (https:// erforderlich oder HERMES_ALLOW_INSECURE_HTTP=1 setzen)"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_remote_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        anyhow::bail!("Ungültiges Remote-Token (erlaubt sind nur A-Z, a-z, 0-9, _ . -)");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+fn sanitize_desktop_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+        .collect()
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
 
-    // ── Remote Support Mode (unverändert) ────────────────────────────────────
+    // ── Remote Support Mode ──────────────────────────────────────────────────
     let cli = parse_args(&args);
 
     if cli.show_version {
@@ -500,8 +560,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let Some(token) = cli.remote_token {
-        let server = cli.server.unwrap_or_else(|| "http://127.0.0.1:8808".to_string());
+    if let Some(raw_token) = cli.remote_token {
+        let token = validate_remote_token(&raw_token)?;
+        let raw_server = cli.server.unwrap_or_else(|| "http://127.0.0.1:8808".to_string());
+        let server = validate_remote_server_url(&raw_server)?;
+        let ps_server = escape_ps_single_quoted(&server);
+        let ps_token = escape_ps_single_quoted(&token);
         println!(
             "{}",
             "=================================================".cyan()
@@ -524,19 +588,24 @@ fn main() -> Result<()> {
         {
             // Force TLS 1.2 so Invoke-RestMethod works on older Windows defaults.
             let cmd = format!(
-                "& {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '{}/api/remote/client.ps1' | iex; Connect-Hermes -Token '{}' -Server '{}' }}",
-                server, token, server
+                "& {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 $u = '{ps_server}/api/remote/client.ps1'; \
+                 $body = (Invoke-WebRequest -Uri $u -UseBasicParsing).Content; \
+                 if (-not $body) {{ throw 'Leeres Remote-Client-Skript' }}; \
+                 iex $body; Connect-Hermes -Token '{ps_token}' -Server '{ps_server}' }}"
             );
 
-            let _ = Command::new("powershell")
+            let _ = spawn_silent_command("powershell")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                 .status();
         }
         #[cfg(not(windows))]
         {
             let cmd = format!(
-                "irm '{}/api/remote/client.ps1' | iex; Connect-Hermes -Token '{}' -Server '{}'",
-                server, token, server
+                "$u = '{ps_server}/api/remote/client.ps1'; \
+                 $body = (Invoke-WebRequest -Uri $u -UseBasicParsing).Content; \
+                 if (-not $body) {{ throw 'Leeres Remote-Client-Skript' }}; \
+                 iex $body; Connect-Hermes -Token '{ps_token}' -Server '{ps_server}'"
             );
             match Command::new("pwsh")
                 .args(["-NoProfile", "-Command", &cmd])
@@ -580,19 +649,22 @@ pub(crate) fn render_linux_desktop_entry(
     working_dir: &Path,
     icon_name_or_path: &str,
 ) -> String {
-    let exec_path = target.display().to_string().replace('"', "\\\"");
+    let exec_path = sanitize_desktop_field(&target.display().to_string())
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let work_path = sanitize_desktop_field(&working_dir.display().to_string());
+    let icon_clean = sanitize_desktop_field(icon_name_or_path);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Rusty Hermes\n\
          Comment=Rusty Hermes AI Coding Agent\n\
          Exec=\"{exec_path}\" %U\n\
-         Path={}\n\
-         Icon={icon_name_or_path}\n\
+         Path={work_path}\n\
+         Icon={icon_clean}\n\
          Terminal=false\n\
          Categories=Development;Utility;\n\
-         StartupWMClass=hermes-desktop\n",
-        working_dir.display()
+         StartupWMClass=hermes-desktop\n"
     )
 }
 
@@ -885,15 +957,31 @@ fn install_ghidra_bundle(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str
     let _ = fs::create_dir_all(&tools_dir);
     let ps_dir = tools_dir.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+        "$ErrorActionPreference = 'Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest' -Headers @{{'User-Agent'='RustyHermesInstaller'}}; \
-         $asset = $rel.assets | Where-Object {{ $_.name -match '^ghidra_.*\\.zip$' }} | Select-Object -First 1; \
-         if (-not $asset) {{ throw 'Kein Ghidra-Release-ZIP gefunden' }}; \
-         $zip = Join-Path $env:TEMP $asset.name; \
-         Write-Host ('Lade ' + $asset.name + ' herunter...'); \
-         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; \
-         Expand-Archive -Path $zip -DestinationPath '{ps_dir}' -Force; \
-         Remove-Item $zip -Force -ErrorAction SilentlyContinue; \
+         $asset = $rel.assets | Where-Object {{ $_.name -match '^ghidra_[0-9A-Za-z._-]+\\.zip$' }} | Select-Object -First 1; \
+         if (-not $asset) {{ throw 'Kein gueltiges Ghidra-Release-ZIP gefunden' }}; \
+         if ($asset.browser_download_url -notlike 'https://github.com/NationalSecurityAgency/ghidra/releases/download/*') {{ \
+             throw ('Unerwartete Download-Quelle: ' + $asset.browser_download_url) \
+         }}; \
+         $leaf = Split-Path -Leaf $asset.name; \
+         if ($leaf -ne $asset.name -or $leaf -match '\\.\\.') {{ throw 'Unsicherer Archivname' }}; \
+         $tmpDir = Join-Path $env:TEMP ('hermes-ghidra-' + [guid]::NewGuid().ToString('N')); \
+         New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null; \
+         $zip = Join-Path $tmpDir $leaf; \
+         try {{ \
+             Write-Host ('Lade ' + $leaf + ' herunter...'); \
+             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; \
+             if ($rel.body -match 'SHA-256[^0-9A-Fa-f]*([0-9A-Fa-f]{{64}})') {{ \
+                 $expected = $Matches[1].ToLower(); \
+                 $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower(); \
+                 if ($actual -ne $expected) {{ throw ('Ghidra SHA-256 Pruefung fehlgeschlagen: ' + $actual + ' != ' + $expected) }} \
+             }}; \
+             Expand-Archive -Path $zip -DestinationPath '{ps_dir}' -Force; \
+         }} finally {{ \
+             Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue; \
+         }}; \
          $gdir = Get-ChildItem '{ps_dir}' -Directory -Filter 'ghidra*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1; \
          if ($gdir) {{ [Environment]::SetEnvironmentVariable('GHIDRA_INSTALL_DIR', $gdir.FullName, 'User'); Write-Host ('GHIDRA_INSTALL_DIR=' + $gdir.FullName) }}"
     );
@@ -1329,7 +1417,7 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
              try {{ \
                  $rel = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -Headers @{{'User-Agent'='RustyHermesInstaller'}}; \
                  $lts = $rel | Where-Object {{ $_.lts -and $_.lts -ne $false }} | Select-Object -First 1; \
-                 if ($lts -and $lts.version) {{ $ver = [string]$lts.version }} \
+                 if ($lts -and $lts.version -and ([string]$lts.version -match '^v\\d+\\.\\d+\\.\\d+$')) {{ $ver = [string]$lts.version }} \
              }} catch {{}}; \
              $zip = Join-Path $env:TEMP ('node-' + $ver + '-win-x64.zip'); \
              $tmp = Join-Path $env:TEMP ('hermes-node-' + [guid]::NewGuid().ToString('N')); \
@@ -1338,7 +1426,7 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
                  $archiveName = 'node-' + $ver + '-win-x64.zip'; \
                  Write-Host ('Lade ' + $archiveName + ' & SHASUMS256.txt herunter...'); \
                  $sums = (Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/SHASUMS256.txt') -UseBasicParsing).Content; \
-                 $expectedLine = ($sums -split \"`n\") | Where-Object {{ $_ -match ([regex]::Escape($archiveName) + '$') }} | Select-Object -First 1; \
+                 $expectedLine = ($sums -split '\\r?\\n') | Where-Object {{ $_ -match ('^([0-9a-fA-F]{{64}})\\s+\\*?' + [regex]::Escape($archiveName) + '\\s*$') }} | Select-Object -First 1; \
                  if (-not $expectedLine) {{ throw ('SHA-256 Eintrag fehlt fuer ' + $archiveName) }}; \
                  $expectedHash = ($expectedLine -split '\\s+')[0].Trim().ToLower(); \
                  Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/' + $archiveName) -OutFile $zip; \
@@ -1388,11 +1476,33 @@ pub(crate) fn voice_venv_python(state_root: &Path) -> PathBuf {
     }
 }
 
+fn resolve_win_system_tool(program: &std::ffi::OsStr) -> PathBuf {
+    let raw = program.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    let sys_root = env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let sys32 = PathBuf::from(sys_root).join("System32");
+    let candidate = match lower.as_str() {
+        "powershell" | "powershell.exe" => sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe"),
+        "where" | "where.exe" => sys32.join("where.exe"),
+        "cmd" | "cmd.exe" => sys32.join("cmd.exe"),
+        _ => return PathBuf::from(program),
+    };
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from(program)
+    }
+}
+
 fn spawn_silent_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(program);
+        let resolved = resolve_win_system_tool(program.as_ref());
+        let mut cmd = Command::new(resolved);
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
     }
@@ -1874,7 +1984,15 @@ pub(crate) fn upsert_shell_path_block(existing: &str, export_dirs: &[PathBuf]) -
         out.push_str(START_MARK);
         out.push('\n');
         for d in unique_dirs {
-            let escaped = d.replace('\\', "\\\\").replace('"', "\\\"");
+            let clean: String = d
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+                .collect();
+            let escaped = clean
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`");
             out.push_str(&format!(
                 "case \":$PATH:\" in\n    *:\"{escaped}\":*) ;;\n    *) export PATH=\"{escaped}:$PATH\" ;;\nesac\n"
             ));
@@ -2053,9 +2171,10 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
             fi
         }
         VER="$(fetch_to_stdout 'https://nodejs.org/dist/index.json' 2>/dev/null | tr '}' '\n' | grep '"lts":"' | head -n1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' || true)"
-        if [ -z "$VER" ]; then
-            VER="v26.13.1"
-        fi
+        case "$VER" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) VER="v26.13.1" ;;
+        esac
         TMP_DIR="$(mktemp -d)"
         cleanup() { rm -rf "$TMP_DIR"; }
         trap cleanup EXIT
@@ -2063,7 +2182,7 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
         TAR_PATH="$TMP_DIR/node.tar.xz"
         SUM_PATH="$TMP_DIR/SHASUMS256.txt"
         fetch_to_file "https://nodejs.org/dist/${VER}/SHASUMS256.txt" "$SUM_PATH"
-        EXPECTED_HASH="$(grep "  ${TAR_NAME}$" "$SUM_PATH" | awk '{print $1}' | head -n1)"
+        EXPECTED_HASH="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${TAR_NAME}$" "$SUM_PATH" | awk '{print $1}' | head -n1)"
         if [ -z "$EXPECTED_HASH" ]; then
             echo "Node.js SHA-256 entry missing for $TAR_NAME" >&2
             exit 1
@@ -2079,7 +2198,7 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
             exit 1
         fi
         mkdir -p "$TMP_DIR/extract"
-        tar -xJf "$TAR_PATH" -C "$TMP_DIR/extract"
+        tar --no-same-owner -xJf "$TAR_PATH" -C "$TMP_DIR/extract"
         INNER="$(find "$TMP_DIR/extract" -mindepth 1 -maxdepth 1 -type d | head -n1)"
         if [ -z "$INNER" ] || [ ! -x "$INNER/bin/node" ]; then
             exit 1
@@ -2509,5 +2628,34 @@ mod wp71b_tests {
             );
         }
         assert_ne!(PIPER_VOICE_ONNX_SHA256, PIPER_VOICE_JSON_SHA256);
+    }
+
+    #[test]
+    fn remote_url_token_and_escaping_guards() {
+        assert!(validate_remote_server_url("https://hermes.example.com:8443/").is_ok());
+        assert!(validate_remote_server_url("http://127.0.0.1:8808").is_ok());
+        assert!(validate_remote_server_url("http://localhost:8808").is_ok());
+        assert!(validate_remote_server_url("http://remote.example.com:8808").is_err());
+        assert!(validate_remote_server_url("https://user@hermes.example.com").is_err());
+        assert!(validate_remote_server_url("https://x';calc;#").is_err());
+
+        assert!(validate_remote_token("tok_abc-123.XYZ").is_ok());
+        assert!(validate_remote_token("bad';calc").is_err());
+        assert!(validate_remote_token("").is_err());
+
+        assert_eq!(escape_ps_single_quoted("a'b''c"), "a''b''''c");
+
+        let entry = render_linux_desktop_entry(
+            Path::new("/tmp/bin\nExec=evil"),
+            Path::new("/tmp/work\r\nX=1"),
+            "icon\nName=bad",
+        );
+        assert!(!entry.lines().any(|l| l.starts_with("Exec=evil") || l.starts_with("X=1") || l.starts_with("Name=bad")));
+        assert!(!entry.contains('\r'));
+
+        let path_block = upsert_shell_path_block("", &[PathBuf::from("/opt/$HOME/`id`\"/bin\nrm -rf /")]);
+        assert!(!path_block.contains("\nrm -rf /"));
+        assert!(path_block.contains("\\$HOME"));
+        assert!(path_block.contains("\\`id\\`"));
     }
 }

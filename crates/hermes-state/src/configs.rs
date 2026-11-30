@@ -23,7 +23,13 @@ impl StateDb {
 
     pub(crate) fn decrypt_if_needed(raw: String) -> String {
         if secrets::is_encrypted_value(&raw) {
-            secrets::unprotect_secret(&raw).unwrap_or(raw)
+            match secrets::unprotect_secret(&raw) {
+                Ok(plain) => plain,
+                Err(e) => {
+                    tracing::warn!("Secret-Entschlüsselung fehlgeschlagen (liefere leeren Wert statt Ciphertext): {e}");
+                    String::new()
+                }
+            }
         } else {
             raw
         }
@@ -357,5 +363,71 @@ impl StateDb {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_config_encrypts_at_rest_and_decrypts_on_read() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = StateDb::open_for_profile("default", tmp.path().join("hermes.db"))?;
+        db.set_config("OPENAI_API_KEY", "sk-test-super-secret-123")?;
+
+        // Raw DB column must not contain plaintext secret.
+        let raw_val: String = {
+            let conn = db.conn.lock();
+            conn.query_row(
+                "SELECT value FROM configs WHERE key = 'OPENAI_API_KEY'",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        assert_ne!(raw_val, "sk-test-super-secret-123");
+        assert!(
+            raw_val.starts_with("enc:"),
+            "expected encrypted value prefix, got: {raw_val}"
+        );
+        assert_eq!(
+            db.get_config("OPENAI_API_KEY")?.as_deref(),
+            Some("sk-test-super-secret-123")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_write_pairs_todo_crud_and_import_detach_on_error() -> Result<()> {
+        let pairs = StateDb::config_write_pairs("toolsets", "web,terminal");
+        assert!(pairs.iter().any(|(k, v)| k == "toolsets" && v == "web,terminal"));
+        assert!(pairs.iter().any(|(k, v)| k == "toolset.web" && v == "true"));
+        assert!(pairs.iter().any(|(k, v)| k == "toolset.terminal" && v == "true"));
+
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_todo", "cli", None)?;
+        let id1 = db.todo_add("s_todo", "Audit updater")?;
+        let id2 = db.todo_add("s_todo", "Write tests")?;
+        db.todo_set_done("s_todo", id1, true)?;
+        let list = db.todo_list("s_todo")?;
+        assert_eq!(list.len(), 2);
+        // Open items first (`done ASC, id ASC`)
+        assert_eq!(list[0].id, id2);
+        assert!(!list[0].done);
+        assert_eq!(list[1].id, id1);
+        assert!(list[1].done);
+
+        assert_eq!(db.todo_clear_completed("s_todo")?, 1);
+        db.todo_remove("s_todo", id2)?;
+        assert!(db.todo_list("s_todo")?.is_empty());
+
+        // Corrupt import file must fail cleanly without leaving DB wedged or attached.
+        let tmp = tempfile::tempdir()?;
+        let corrupt = tmp.path().join("bad.db");
+        std::fs::write(&corrupt, b"not a sqlite database")?;
+        assert!(db.import_from_state_db(&corrupt).is_err());
+        db.set_config("after.corrupt.import", "ok")?;
+        assert_eq!(db.get_config("after.corrupt.import")?.as_deref(), Some("ok"));
+        Ok(())
     }
 }

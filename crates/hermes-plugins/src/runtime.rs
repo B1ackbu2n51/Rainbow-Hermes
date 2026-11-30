@@ -169,19 +169,29 @@ pub fn resolve_shim_path() -> Option<PathBuf> {
     None
 }
 
+/// Returns `true` if a host environment variable holds sensitive credentials/config that should not leak to plugins.
+pub(crate) fn is_sensitive_plugin_env(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up == "HERMES_GATEWAY_TOKEN"
+        || up == "HERMES_MASTER_KEY"
+        || up == "HERMES_SIGNING_KEY"
+        || up == "HERMES_KEYSTORE_PATH"
+        || up == "DATABASE_URL"
+        || up == "GOOGLE_APPLICATION_CREDENTIALS"
+        || up.starts_with("AWS_")
+        || up.starts_with("AZURE_")
+        || up.ends_with("_API_KEY")
+        || up.ends_with("_SECRET")
+        || up.ends_with("_TOKEN")
+        || up.ends_with("_PASSWORD")
+        || up.ends_with("_PASS")
+        || up.ends_with("_PRIVATE_KEY")
+}
+
 /// Strips sensitive host environment variables from plugin subprocesses before explicit plugin `envs` are applied.
 pub(crate) fn sanitize_plugin_child_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
-        let up = k.to_ascii_uppercase();
-        if up == "HERMES_GATEWAY_TOKEN"
-            || up == "HERMES_MASTER_KEY"
-            || up == "HERMES_SIGNING_KEY"
-            || up == "HERMES_KEYSTORE_PATH"
-            || up.starts_with("AWS_")
-            || up.ends_with("_API_KEY")
-            || up.ends_with("_SECRET")
-            || up.ends_with("_TOKEN")
-        {
+        if is_sensitive_plugin_env(&k) {
             cmd.env_remove(&k);
         }
     }
@@ -491,9 +501,14 @@ impl PluginManager {
 
     /// Spawn a plugin process and complete its load handshake. Fails if the name is already running.
     pub async fn spawn_plugin(&self, name: &str, config: ShimConfig) -> Result<()> {
+        if self.runtimes.lock().await.contains_key(name) {
+            bail!("Plugin '{name}' läuft bereits");
+        }
         let runtime = PluginRuntime::spawn(&config).await?;
         let mut runtimes = self.runtimes.lock().await;
         if runtimes.contains_key(name) {
+            drop(runtimes);
+            drop(runtime);
             bail!("Plugin '{name}' läuft bereits");
         }
         runtimes.insert(name.to_string(), runtime);
@@ -785,5 +800,26 @@ mod tests {
             message: "boom".into(),
         };
         assert!(err.to_string().contains("[load]"));
+    }
+
+    #[test]
+    fn sensitive_plugin_env_vars_are_identified() {
+        for key in [
+            "HERMES_GATEWAY_TOKEN",
+            "HERMES_MASTER_KEY",
+            "OPENAI_API_KEY",
+            "DB_PASSWORD",
+            "SMTP_PASS",
+            "DATABASE_URL",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_CLIENT_SECRET",
+            "SSH_PRIVATE_KEY",
+        ] {
+            assert!(is_sensitive_plugin_env(key), "should strip {key}");
+        }
+        for safe in ["PATH", "HOME", "USERPROFILE", "LANG", "HERMES_HOME"] {
+            assert!(!is_sensitive_plugin_env(safe), "should preserve {safe}");
+        }
     }
 }

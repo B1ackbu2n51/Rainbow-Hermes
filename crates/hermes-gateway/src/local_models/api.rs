@@ -789,8 +789,9 @@ pub async fn status_handler(State(state): State<AppState>) -> Response {
         let client = CLIENT.get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("client builds")
+                .unwrap_or_default()
         });
         if let Ok((l, _)) = runtime::loaded_models(client, base).await {
             loaded = l;

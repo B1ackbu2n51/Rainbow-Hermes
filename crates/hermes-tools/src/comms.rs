@@ -384,9 +384,7 @@ pub async fn email_read(
                 .or_else(|| t.strip_prefix("message-id:"))
             {
                 message_id = Some(v.trim().to_string());
-            } else if t.contains("BODY") {
-                in_body = true;
-            } else if t.is_empty() && !from.is_empty() {
+            } else if t.contains("BODY") || (t.is_empty() && !from.is_empty()) {
                 in_body = true;
             } else if in_body {
                 body.push(t.to_string());

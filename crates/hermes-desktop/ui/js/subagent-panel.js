@@ -795,10 +795,10 @@
             ? `<div class="delegate-tool-context">${esc(String(descFromArgs).slice(0, 400))}</div>`
             : '';
         const openChildBtn = childSid
-            ? `<button type="button" class="h-delegate-btn" onclick="event.stopPropagation(); if (typeof openAgentSession === 'function') openAgentSession('${esc(childSid)}')">↗ Child-Session</button>`
+            ? `<button type="button" class="h-delegate-btn" data-session-id="${esc(childSid)}" onclick="event.stopPropagation(); if (typeof openAgentSession === 'function') openAgentSession(this.dataset.sessionId)">↗ Child-Session</button>`
             : '';
         const inspectBtn = delId
-            ? `<button type="button" class="h-delegate-btn" onclick="event.stopPropagation(); if (window.HermesSubagents) window.HermesSubagents.inspectFromChat(null, '${esc(delId)}')">👁 Transkript</button>`
+            ? `<button type="button" class="h-delegate-btn" data-delegate-id="${esc(delId)}" onclick="event.stopPropagation(); if (window.HermesSubagents) window.HermesSubagents.inspectFromChat(null, this.dataset.delegateId)">👁 Transkript</button>`
             : '';
 
         return `

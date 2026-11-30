@@ -214,9 +214,10 @@ fn resolve_cli_bin() -> Result<PathBuf> {
         return Ok(pb);
     }
 
-    // 2) Workspace target dir: crates/hermes-testkit → ../../target/debug.
+    // 2) Active test-runner target directory (e.g. target/<triple>/debug for `--target x86_64-pc-windows-gnu`),
+    //    then plain workspace target/debug and well-known target triples.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_debug = manifest_dir.join("../..").join("target").join("debug");
+    let target_root = manifest_dir.join("../..").join("target");
     let primary_name = if cfg!(windows) {
         "hermes-cli.exe"
     } else {
@@ -228,13 +229,30 @@ fn resolve_cli_bin() -> Result<PathBuf> {
         "hermes-cli.exe"
     };
 
-    for name in [primary_name, fallback_name] {
-        let candidate = target_debug.join(name);
-        if candidate.exists() {
-            return Ok(candidate);
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    }
+    search_dirs.push(target_root.join("debug"));
+    for triple in ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"] {
+        search_dirs.push(target_root.join(triple).join("debug"));
+    }
+
+    for dir in &search_dirs {
+        for name in [primary_name, fallback_name] {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
         }
     }
 
+    let target_debug = target_root.join("debug");
     Err(anyhow!(
         "hermes-cli binary not found at {} — build it first (cargo build -p hermes-cli) or set RUSTY_HERMES_CLI_BIN",
         target_debug.join(primary_name).display()

@@ -25,6 +25,7 @@ pub struct EmailConfig {
     pub from_address: String,
     pub use_tls: bool,
     pub poll_interval_secs: u64,
+    pub allowed_senders: Vec<String>,
 }
 
 impl EmailConfig {
@@ -56,6 +57,7 @@ impl EmailConfig {
             .unwrap_or(15)
             .max(3);
         let from_address = get("email.address").unwrap_or_else(|| username.clone());
+        let allowed_senders = crate::configured_allowlist_entries(configs, "email");
         Some(Self {
             imap_host,
             imap_port,
@@ -66,6 +68,7 @@ impl EmailConfig {
             from_address,
             use_tls,
             poll_interval_secs,
+            allowed_senders,
         })
     }
 }
@@ -86,20 +89,37 @@ fn quote_imap_str(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn format_smtp_addr(addr: &str) -> Result<String, String> {
+/// Extrahiert eine kanonische E-Mail-Adresse (nutzt das *letzte* `<...>`-Paar zur
+/// Abwehr von Display-Name-Spoofing wie `"admin@trusted.org <attacker@evil.com>"`).
+pub fn extract_canonical_email_addr(addr: &str) -> Result<String, String> {
     let trimmed = addr.trim();
     validate_no_header_crlf(trimmed, "address")?;
-    let email = if let (Some(l), Some(r)) = (trimmed.find('<'), trimmed.rfind('>'))
-        && r > l
-    {
+    let email = if let (Some(l), Some(r)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if r <= l || !trimmed[r + 1..].trim().is_empty() {
+            return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
+        }
         trimmed[l + 1..r].trim()
+    } else if trimmed.contains('<') || trimmed.contains('>') {
+        return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
     } else {
         trimmed
     };
-    if email.is_empty() || !email.contains('@') || email.chars().any(char::is_whitespace) {
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || email.chars().any(char::is_whitespace)
+    {
         return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
     }
     Ok(email.to_string())
+}
+
+fn format_smtp_addr(addr: &str) -> Result<String, String> {
+    extract_canonical_email_addr(addr)
 }
 
 enum MailConn {
@@ -240,11 +260,21 @@ async fn read_imap_until_tag(conn: &mut MailConn, tag: &str) -> Result<Vec<Strin
     }
 }
 
-fn extract_email_headers_and_body(raw_lines: &[String]) -> (String, String, Option<String>, String) {
+#[derive(Debug, Default)]
+struct ParsedEmail {
+    from: String,
+    subject: String,
+    msg_id: Option<String>,
+    auto_submitted: Option<String>,
+    precedence: Option<String>,
+    list_id: Option<String>,
+    x_autoresponse_suppress: Option<String>,
+    body: String,
+}
+
+fn parse_email_headers_and_body(raw_lines: &[String]) -> ParsedEmail {
     let joined = raw_lines.join("\n");
-    let mut from = String::new();
-    let mut subject = String::new();
-    let mut msg_id = None;
+    let mut parsed = ParsedEmail::default();
     let mut body_parts = Vec::new();
     let mut in_body = false;
 
@@ -253,28 +283,85 @@ fn extract_email_headers_and_body(raw_lines: &[String]) -> (String, String, Opti
         if trimmed.starts_with("* ") && trimmed.contains("FETCH") {
             continue;
         }
-        if trimmed == ")" || trimmed.starts_with("A") && trimmed.contains(" OK ") {
+        if trimmed == ")" || (trimmed.starts_with('A') && trimmed.contains(" OK ")) {
             continue;
         }
-        if let Some(v) = trimmed.strip_prefix("From:").or_else(|| trimmed.strip_prefix("from:")) {
-            from = v.trim().to_string();
-        } else if let Some(v) = trimmed.strip_prefix("Subject:").or_else(|| trimmed.strip_prefix("subject:")) {
-            subject = v.trim().to_string();
-        } else if let Some(v) = trimmed
-            .strip_prefix("Message-ID:")
-            .or_else(|| trimmed.strip_prefix("Message-Id:"))
-            .or_else(|| trimmed.strip_prefix("message-id:"))
-        {
-            msg_id = Some(v.trim().to_string());
-        } else if trimmed.contains("BODY[TEXT]") {
+        if trimmed.contains("BODY[TEXT]") {
             in_body = true;
-        } else if trimmed.is_empty() && !from.is_empty() {
-            in_body = true;
-        } else if in_body {
+            continue;
+        }
+        if !in_body {
+            if trimmed.is_empty() && !parsed.from.is_empty() {
+                in_body = true;
+                continue;
+            }
+            if let Some((name, val)) = trimmed.split_once(':') {
+                let key = name.trim().to_ascii_lowercase();
+                let value = val.trim().to_string();
+                match key.as_str() {
+                    "from" => parsed.from = value,
+                    "subject" => parsed.subject = value,
+                    "message-id" => parsed.msg_id = Some(value),
+                    "auto-submitted" => parsed.auto_submitted = Some(value),
+                    "precedence" => parsed.precedence = Some(value),
+                    "list-id" => parsed.list_id = Some(value),
+                    "x-auto-response-suppress" | "x-autoresponse-suppress" => {
+                        parsed.x_autoresponse_suppress = Some(value);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
             body_parts.push(trimmed.to_string());
         }
     }
-    (from, subject, msg_id, body_parts.join("\n").trim().to_string())
+    parsed.body = body_parts.join("\n").trim().to_string();
+    parsed
+}
+
+#[allow(dead_code)]
+fn extract_email_headers_and_body(raw_lines: &[String]) -> (String, String, Option<String>, String) {
+    let p = parse_email_headers_and_body(raw_lines);
+    (p.from, p.subject, p.msg_id, p.body)
+}
+
+fn is_automated_or_bulk_email(sender: &str, parsed: &ParsedEmail) -> bool {
+    if let Some(auto) = parsed.auto_submitted.as_deref()
+        && !auto.trim().is_empty()
+        && !auto.trim().eq_ignore_ascii_case("no")
+    {
+        return true;
+    }
+    if let Some(prec) = parsed.precedence.as_deref() {
+        let p = prec.trim().to_ascii_lowercase();
+        if matches!(p.as_str(), "bulk" | "junk" | "list") {
+            return true;
+        }
+    }
+    if let Some(lid) = parsed.list_id.as_deref()
+        && !lid.trim().is_empty()
+    {
+        return true;
+    }
+    if let Some(sup) = parsed.x_autoresponse_suppress.as_deref() {
+        let s = sup.trim().to_ascii_lowercase();
+        if !s.is_empty() && s != "none" && s != "0" {
+            return true;
+        }
+    }
+    let local = sender
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    local == "mailer-daemon"
+        || local == "postmaster"
+        || local == "noreply"
+        || local == "no-reply"
+        || local.starts_with("noreply+")
+        || local.starts_with("no-reply+")
+        || local.starts_with("bounce+")
+        || local == "bounces"
 }
 
 impl EmailAdapter {
@@ -426,13 +513,46 @@ impl EmailAdapter {
         for (idx, seq) in seqs.into_iter().take(limit.max(1)).enumerate() {
             let tag = format!("F{}", idx + 1);
             let cmd = format!(
-                "{tag} FETCH {seq} (BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)] BODY[TEXT])\r\n"
+                "{tag} FETCH {seq} (BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID AUTO-SUBMITTED PRECEDENCE LIST-ID X-AUTO-RESPONSE-SUPPRESS X-AUTORESPONSE-SUPPRESS)] BODY[TEXT])\r\n"
             );
             conn.write_all(cmd.as_bytes()).await?;
             let fetch_lines = read_imap_until_tag(&mut conn, &tag).await?;
-            let (from, subject, msg_id, body) = extract_email_headers_and_body(&fetch_lines);
-            let sender = format_smtp_addr(&from).unwrap_or_else(|_| from.clone());
-            if !sender.is_empty() {
+            let parsed = parse_email_headers_and_body(&fetch_lines);
+            let Ok(sender) = extract_canonical_email_addr(&parsed.from) else {
+                tracing::debug!("email: malformierter From-Header verworfen: {:?}", parsed.from);
+                continue;
+            };
+            let own_from = extract_canonical_email_addr(&self.cfg.from_address).ok();
+            let own_user = extract_canonical_email_addr(&self.cfg.username).ok();
+            if own_from
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(&sender))
+                || own_user
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&sender))
+            {
+                continue;
+            }
+            if is_automated_or_bulk_email(&sender, &parsed) {
+                tracing::debug!("email: Auto-/Bulk-Mail von {sender} verworfen");
+                continue;
+            }
+            if !self.cfg.allowed_senders.is_empty()
+                && !self.cfg.allowed_senders.iter().any(|allowed| {
+                    extract_canonical_email_addr(allowed)
+                        .ok()
+                        .as_deref()
+                        .unwrap_or(allowed.trim())
+                        .eq_ignore_ascii_case(&sender)
+                })
+            {
+                tracing::info!("email: Absender {sender} nicht in allowed_senders");
+                continue;
+            }
+            let subject = parsed.subject;
+            let msg_id = parsed.msg_id;
+            let body = parsed.body;
+            {
                 let text = if subject.is_empty() {
                     body
                 } else {
@@ -500,6 +620,7 @@ mod tests {
             from_address: "bot@example.com".into(),
             use_tls: false,
             poll_interval_secs: 15,
+            allowed_senders: vec![],
         };
         let adapter_err = EmailAdapter::new(cfg_err);
         let inj = adapter_err
@@ -591,6 +712,7 @@ mod tests {
             from_address: "bot@example.com".into(),
             use_tls: false,
             poll_interval_secs: 15,
+            allowed_senders: vec![],
         });
         let unseen = adapter.fetch_unseen(5).await.unwrap();
         assert_eq!(unseen.len(), 1);
@@ -607,5 +729,263 @@ mod tests {
         assert!(transcript.contains("MAIL FROM:<bot@example.com>"));
         assert!(transcript.contains("RCPT TO:<alice@example.com>"));
         assert!(transcript.contains("..dot line test"));
+    }
+
+    #[test]
+    fn email_extract_canonical_addr_blocks_display_spoofing_and_malformed() {
+        assert_eq!(
+            extract_canonical_email_addr("\"admin@trusted.org\" <attacker@evil.com>").unwrap(),
+            "attacker@evil.com"
+        );
+        assert_eq!(
+            extract_canonical_email_addr("admin@trusted.org <attacker@evil.com>").unwrap(),
+            "attacker@evil.com"
+        );
+        assert!(extract_canonical_email_addr("<trusted@example.com> evil").is_err());
+        assert!(extract_canonical_email_addr("no-at-sign").is_err());
+        assert!(extract_canonical_email_addr("user@nodot").is_err());
+        assert!(extract_canonical_email_addr("evil\r\nBcc: a@b.com <u@ex.com>").is_err());
+        assert!(extract_canonical_email_addr("Alice <unclosed@example.com").is_err());
+    }
+
+    #[test]
+    fn email_config_from_map_reads_allowed_senders_aliases() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("email.imap_host".into(), "imap.ex.com".into());
+        map.insert("email.smtp_host".into(), "smtp.ex.com".into());
+        map.insert("email.username".into(), "bot@ex.com".into());
+        map.insert("email.password".into(), "pw".into());
+        map.insert("email.allowed_senders".into(), "alice@ex.com".into());
+        map.insert("messaging.email.allowlist".into(), "bob@ex.com".into());
+        let cfg = EmailConfig::from_map(&map).unwrap();
+        assert!(cfg.allowed_senders.contains(&"alice@ex.com".to_string()));
+        assert!(cfg.allowed_senders.contains(&"bob@ex.com".to_string()));
+    }
+
+    async fn run_mock_imap_fetch_case(fetch_messages: Vec<String>, cfg: EmailConfig) -> Vec<PlatformMessage> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = fetch_messages.len();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut br = BufReader::new(sock);
+            br.get_mut().write_all(b"* OK ready\r\n").await.unwrap();
+            let mut line = String::new();
+            while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let tag = line.split_whitespace().next().unwrap_or("A0").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("LOGIN") || upper.contains("SELECT") {
+                    br.get_mut().write_all(format!("{tag} OK done\r\n").as_bytes()).await.unwrap();
+                } else if upper.contains("SEARCH") {
+                    let seqs: String = (1..=count).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+                    br.get_mut().write_all(format!("* SEARCH {seqs}\r\n{tag} OK\r\n").as_bytes()).await.unwrap();
+                } else if upper.contains("FETCH ") {
+                    let seq: usize = line.split_whitespace().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let hdr = &fetch_messages[seq - 1];
+                    let txt = "Body text\r\n";
+                    let resp = format!(
+                        "* {seq} FETCH (BODY[HEADER.FIELDS (...)] {{{}}}\r\n{hdr}BODY[TEXT] {{{}}}\r\n{txt})\r\n{tag} OK\r\n",
+                        hdr.len(),
+                        txt.len()
+                    );
+                    br.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                } else if upper.contains("LOGOUT") {
+                    br.get_mut().write_all(format!("{tag} OK Bye\r\n").as_bytes()).await.unwrap();
+                    break;
+                }
+                line.clear();
+            }
+        });
+        let mut c = cfg;
+        c.imap_port = port;
+        EmailAdapter::new(c).fetch_unseen(20).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn email_imap_drops_malformed_self_bulk_auto_submitted_daemon_and_unlisted() {
+        let msgs = vec![
+            // 1. Malformed From (no @, no raw fallback!)
+            "From: malformed-sender\r\nSubject: Bad\r\n\r\n".into(),
+            // 2. Self mail
+            "From: Bot <bot@ex.com>\r\nSubject: Self\r\n\r\n".into(),
+            // 3. Auto-Submitted
+            "From: alice@ex.com\r\nAuto-Submitted: auto-replied\r\nSubject: OOO\r\n\r\n".into(),
+            // 4. Precedence: bulk
+            "From: alice@ex.com\r\nPrecedence: bulk\r\nSubject: Newsletter\r\n\r\n".into(),
+            // 5. List-Id
+            "From: alice@ex.com\r\nList-Id: <list.ex.com>\r\nSubject: List\r\n\r\n".into(),
+            // 6. X-Auto-Response-Suppress
+            "From: alice@ex.com\r\nX-Auto-Response-Suppress: OOF\r\nSubject: OOF\r\n\r\n".into(),
+            // 7. mailer-daemon / noreply
+            "From: MAILER-DAEMON@ex.com\r\nSubject: Bounce\r\n\r\n".into(),
+            "From: noreply@ex.com\r\nSubject: Automated\r\n\r\n".into(),
+            // 8. Spoofed display name trying to pose as alice@ex.com
+            "From: \"alice@ex.com\" <mallory@evil.com>\r\nSubject: Spoof\r\n\r\n".into(),
+            // 9. Legitimate allowlisted human email (with Auto-Submitted: no)
+            "From: Alice <alice@ex.com>\r\nAuto-Submitted: no\r\nSubject: Real Question\r\nMessage-ID: <ok1@ex.com>\r\n\r\n".into(),
+        ];
+        let res = run_mock_imap_fetch_case(
+            msgs,
+            EmailConfig {
+                imap_host: "127.0.0.1".into(),
+                imap_port: 0,
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: 1,
+                username: "bot-auth@ex.com".into(),
+                password: "pw".into(),
+                from_address: "bot@ex.com".into(),
+                use_tls: false,
+                poll_interval_secs: 15,
+                allowed_senders: vec!["alice@ex.com".into()],
+            },
+        )
+        .await;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].user_id, "alice@ex.com");
+        assert!(res[0].text.contains("Real Question"));
+        assert_eq!(res[0].reply_to_message_id.as_deref(), Some("<ok1@ex.com>"));
+    }
+
+    #[tokio::test]
+    async fn email_bot_runner_pairing_causes_zero_smtp_backscatter_unless_opted_in() {
+        struct CountingEmailAdapter {
+            sent: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        }
+        #[async_trait]
+        impl PlatformAdapter for CountingEmailAdapter {
+            fn name(&self) -> &'static str { "email" }
+            async fn run(self: Arc<Self>, _: tokio::sync::mpsc::UnboundedSender<PlatformMessage>) {
+                std::future::pending::<()>().await;
+            }
+            async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
+                self.sent.lock().unwrap().push((chat_id.into(), content.into()));
+                Ok("ok".into())
+            }
+        }
+
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = Arc::new(hermes_agent::AgentLoop::new(Arc::clone(&db)));
+        let runner = Arc::new(crate::BotRunner::new(Arc::clone(&db), agent));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.add_adapter(Arc::new(CountingEmailAdapter { sent: Arc::clone(&sent) }));
+        let handles = runner.start();
+
+        // 1. Default (`email.pairing_reply` unset): creates pairing code in DB but sends 0 emails (no backscatter!)
+        runner.push_message(PlatformMessage {
+            platform: "email".into(),
+            chat_id: "stranger@spammer.tld".into(),
+            user_id: "stranger@spammer.tld".into(),
+            username: None,
+            text: "Buy cheap meds".into(),
+            reply_to_message_id: None,
+            timestamp: 1.0,
+        });
+        let mut got_pairing = false;
+        for _ in 0..80 {
+            if !db.list_pending_pairings(Some("email")).unwrap().is_empty() {
+                got_pairing = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(got_pairing, "pairing code must still be created");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(sent.lock().unwrap().is_empty(), "zero SMTP backscatter by default");
+
+        // 2. Explicit opt-in `email.pairing_reply = true` sends pairing email
+        db.set_config("email.pairing_reply", "true").unwrap();
+        runner.push_message(PlatformMessage {
+            platform: "email".into(),
+            chat_id: "user2@example.org".into(),
+            user_id: "user2@example.org".into(),
+            username: None,
+            text: "Hello".into(),
+            reply_to_message_id: None,
+            timestamp: 2.0,
+        });
+        let mut sent_reply = false;
+        for _ in 0..80 {
+            if sent.lock().unwrap().iter().any(|(to, _)| to == "user2@example.org") {
+                sent_reply = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sent_reply);
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[test]
+    fn email_parse_headers_handles_case_insensitivity() {
+        let lines = vec![
+            "from: Alice <alice@ex.com>".to_string(),
+            "SUBJECT: Mixed Case".to_string(),
+            "message-id: <mc1@ex.com>".to_string(),
+            "auto-submitted: auto-generated".to_string(),
+            "".to_string(),
+            "Payload line".to_string(),
+        ];
+        let parsed = parse_email_headers_and_body(&lines);
+        assert_eq!(parsed.from, "Alice <alice@ex.com>");
+        assert_eq!(parsed.subject, "Mixed Case");
+        assert_eq!(parsed.msg_id.as_deref(), Some("<mc1@ex.com>"));
+        assert!(is_automated_or_bulk_email("alice@ex.com", &parsed));
+    }
+
+    #[tokio::test]
+    async fn email_send_rejects_crlf_in_recipient_and_missing_smtp_host() {
+        let adapter = EmailAdapter::new(EmailConfig {
+            imap_host: "127.0.0.1".into(),
+            imap_port: 143,
+            smtp_host: "".into(),
+            smtp_port: 587,
+            username: "bot@ex.com".into(),
+            password: "pw".into(),
+            from_address: "bot@ex.com".into(),
+            use_tls: false,
+            poll_interval_secs: 15,
+            allowed_senders: vec![],
+        });
+        assert!(adapter.send_email("u@ex.com", "Subj", "Hi", None).await.unwrap_err().contains("smtp_host"));
+
+        let adapter2 = EmailAdapter::new(EmailConfig {
+            imap_host: "127.0.0.1".into(),
+            imap_port: 143,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 1025,
+            username: "bot@ex.com".into(),
+            password: "pw".into(),
+            from_address: "bot@ex.com".into(),
+            use_tls: false,
+            poll_interval_secs: 15,
+            allowed_senders: vec![],
+        });
+        assert!(adapter2.send_email("u@ex.com\r\nRcpt: x@y.z", "Subj", "Hi", None).await.is_err());
+        assert!(adapter2.send_email("u@ex.com", "Subj", "Hi", Some("<id>\nX-Evil: 1")).await.is_err());
+    }
+
+    #[test]
+    fn email_extract_legacy_tuple_helper_delegates_to_structured_parser() {
+        let lines = vec![
+            "From: Bob <bob@ex.com>".to_string(),
+            "Subject: Hello".to_string(),
+            "".to_string(),
+            "Line 1".to_string(),
+        ];
+        let (f, s, m, b) = extract_email_headers_and_body(&lines);
+        assert_eq!(f, "Bob <bob@ex.com>");
+        assert_eq!(s, "Hello");
+        assert!(m.is_none());
+        assert_eq!(b, "Line 1");
+    }
+
+    #[test]
+    fn email_sender_authorization_is_case_insensitive_and_rejects_spoofed_username() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.set_config("email.allowed_senders", "Alice@Example.com").unwrap();
+        assert!(crate::is_platform_sender_authorized(&db, "email", "alice@example.com", None));
+        assert!(!crate::is_platform_sender_authorized(&db, "email", "evil@attacker.tld", Some("Alice@Example.com")));
     }
 }

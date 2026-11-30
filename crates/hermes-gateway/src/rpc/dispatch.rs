@@ -894,22 +894,26 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }),
         ),
         "project.facts" => {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            // Git-Info (best-effort, nur wenn Repo vorhanden).
-            let git_branch = std::process::Command::new("git")
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            let git_repo = std::process::Command::new("git")
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let (cwd, git_branch, git_repo) = tokio::task::spawn_blocking(|| {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let git_branch = std::process::Command::new("git")
+                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                let git_repo = std::process::Command::new("git")
+                    .args(["rev-parse", "--show-toplevel"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                (cwd, git_branch, git_repo)
+            })
+            .await
+            .unwrap_or_else(|_| (String::new(), None, None));
             rpc_result(
                 id,
                 json!({ "ok": true, "cwd": cwd, "git_branch": git_branch, "git_repo_root": git_repo }),
@@ -968,6 +972,21 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 .get("include_values")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if include_values
+                && state
+                    .db
+                    .get_config("vault.locked")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1")
+            {
+                return rpc_error(
+                    id,
+                    -32603,
+                    "vault.list: Vault ist gesperrt (vault.unlock vor Klartext-Export erforderlich)",
+                );
+            }
             match state.db.vault_list(include_values) {
                 Ok(items) => rpc_result(id, json!({ "ok": true, "items": items })),
                 Err(e) => rpc_error(id, -32603, &format!("vault.list: {e}")),
@@ -1432,6 +1451,16 @@ pub async fn handle_rpc_ws(mut socket: WebSocket, state: AppState) {
                 };
                 match msg {
                     WsMessage::Text(text) => {
+                        const MAX_RPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+                        if line_buf.len().saturating_add(text.len()) > MAX_RPC_FRAME_BYTES {
+                            let err = rpc_error(
+                                Value::Null,
+                                -32600,
+                                "RPC frame exceeds maximum buffer limit (8 MiB)",
+                            );
+                            let _ = socket.send(WsMessage::Text(err.into())).await;
+                            break;
+                        }
                         line_buf.push_str(&text.to_string());
                         // Alle kompletten Zeilen dispatchen (Newline-delimited, wie im Original).
                         while let Some(nl) = line_buf.find('\n') {

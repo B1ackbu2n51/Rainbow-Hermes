@@ -332,7 +332,10 @@ impl Facts {
                 _ => return false, // Legacy fact: pre-dates digest-bound identity.
             }
         }
-        (store_root.join(fact["entry"].as_str().unwrap_or_default())).exists()
+        let Some(entry) = fact["entry"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        store_root.join(entry).exists()
     }
 
     /// The package's env with `{{store}}` templates resolved against `store_root`.
@@ -795,5 +798,17 @@ mod tests {
             path.with_extension("corrupt").exists(),
             "nonempty unparsable state kept for post-mortem"
         );
+    }
+
+    #[test]
+    fn facts_missing_entry_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let mut facts = Facts::new(dir.path().join("facts.json"));
+        facts
+            .merge_and_write("uv", serde_json::json!({ "version": "0.13.5" }))
+            .unwrap();
+        assert!(!facts.installed("uv", Some("0.13.5"), &store_root, None));
     }
 }

@@ -99,7 +99,7 @@ pub fn enabled_plugins_ordered(
             None => disabled_from_config(&config),
         };
         for name in enabled_from_config(&config) {
-            if disabled_set.contains(&name) {
+            if !is_safe_plugin_segment(&name) || disabled_set.contains(&name) {
                 continue;
             }
             let dir = home.join(&name);
@@ -112,7 +112,7 @@ pub fn enabled_plugins_ordered(
     // Explicit enabled list: append any not already present (in given order).
     if let Some(list) = enabled {
         for name in list {
-            if !result.iter().any(|(n, _)| n == name) {
+            if is_safe_plugin_segment(name) && !result.iter().any(|(n, _)| n == name) {
                 for home in homes
                     .iter()
                     .map(PathBuf::as_path)
@@ -128,6 +128,18 @@ pub fn enabled_plugins_ordered(
         }
     }
     result
+}
+
+fn is_safe_plugin_segment(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && t != "."
+        && t != ".."
+        && !t.contains("..")
+        && !t.contains('/')
+        && !t.contains('\\')
+        && !t.contains('\0')
+        && !Path::new(t).is_absolute()
 }
 
 /// Write a plugin home's config (enabled/disabled lists), creating the file.
@@ -211,5 +223,23 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::write(config_path(&home), "{ not json").unwrap();
         assert!(read_home_selection(&home).is_none());
+    }
+
+    #[test]
+    fn traversal_plugin_names_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("plugins");
+        fs::create_dir_all(home.join("valid")).unwrap();
+        write_home_selection(
+            &home,
+            &["../evil".to_string(), "sub\\bad".to_string(), "valid".to_string()],
+            &[],
+        )
+        .unwrap();
+        let ordered = enabled_plugins_ordered(std::slice::from_ref(&home), None, None, None);
+        assert_eq!(
+            ordered.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["valid"]
+        );
     }
 }

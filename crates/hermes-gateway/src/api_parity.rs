@@ -303,9 +303,15 @@ pub async fn platform_events_handler(
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
     let platform_lower = platform.trim().to_ascii_lowercase();
-    // Native Plattformen (Telegram, Discord, Slack) nutzen ihre eigenen signierten Adapter/Routen
+    // Native Plattformen nutzen ihre eigenen signierten Adapter/Routen
     // — niemals ungesicherten Bypass über `/api/platforms/SLACK/events` zulassen.
-    if matches!(platform_lower.as_str(), "slack" | "telegram" | "discord") {
+    let configs = state.db.get_all_configs().unwrap_or_default();
+    let is_native_active = matches!(platform_lower.as_str(), "slack" | "telegram" | "discord")
+        || (hermes_plugins::platform_selection::NATIVE_PLATFORMS
+            .contains(&platform_lower.as_str())
+            && hermes_plugins::platform_selection::select_backend(&configs, &platform_lower)
+                == hermes_plugins::platform_selection::PlatformBackend::Native);
+    if is_native_active {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({

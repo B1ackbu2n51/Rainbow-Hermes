@@ -319,6 +319,17 @@ async fn discord_request(
     params: &[(&str, String)],
     body: Option<&Value>,
 ) -> Result<Value, DiscordApiError> {
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+    {
+        return Err(DiscordApiError {
+            status: 400,
+            body: format!("invalid Discord API path: {path}"),
+        });
+    }
     let url = format!("{DISCORD_API_BASE}{path}");
     let mut req = match method {
         "GET" => client.get(&url),

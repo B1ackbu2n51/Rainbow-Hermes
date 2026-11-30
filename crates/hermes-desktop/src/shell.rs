@@ -543,7 +543,7 @@ pub fn register_deep_link_protocol() {
             && !hopen.is_null()
     };
     if opened {
-        let command = format!("{exe} %1");
+        let command = format!("\"{exe}\" \"%1\"");
         let v_name = win::to_wide(""); // default value: the command line
         let v_data = win::to_wide(&command);
         let ok = unsafe {

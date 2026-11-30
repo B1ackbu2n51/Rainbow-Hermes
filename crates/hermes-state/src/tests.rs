@@ -1133,4 +1133,77 @@ use hermes_types::{Message, Role, ToolCall};
         assert_eq!(db.get_delegation("del_done")?.unwrap().status, "completed");
         Ok(())
     }
+
+    #[test]
+    fn idempotency_keys_roundtrip_and_ttl_cleanup() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_idem", "api", None)?;
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO idempotency_keys (idempotency_key, session_id, response_json, created_at) VALUES ('stale_key', 's_idem', '{\"old\":1}', 1.0)",
+                [],
+            )?;
+        }
+        db.store_idempotent_response("fresh_key", Some("s_idem"), r#"{"ok":true,"n":42}"#)?;
+        assert!(db.get_idempotent_response("stale_key")?.is_none());
+        assert_eq!(
+            db.get_idempotent_response("fresh_key")?.as_deref(),
+            Some(r#"{"ok":true,"n":42}"#)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn branch_session_copies_up_to_message_and_rejects_missing_source() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_src_branch", "cli", Some("gpt-5"))?;
+        let mk = |id: &str, text: &str| Message {
+            id: id.into(),
+            role: Role::User,
+            content: Some(text.into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let _r1 = db.append_message("s_src_branch", &mk("m1", "first"))?;
+        let r2 = db.append_message("s_src_branch", &mk("m2", "second"))?;
+        let _r3 = db.append_message("s_src_branch", &mk("m3", "third"))?;
+
+        let copied = db.branch_session("s_src_branch", "s_branch_out", r2)?;
+        assert_eq!(copied, 2);
+        let msgs = db.get_messages("s_branch_out")?;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content.as_deref(), Some("first"));
+        assert_eq!(msgs[1].content.as_deref(), Some("second"));
+
+        assert!(db.branch_session("no_such_src", "s_branch_err", i64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_ledger_roundtrip_and_failure_status() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        let d_fail = db.record_platform_delivery("telegram", "chat-1", Some("u-1"), "msg1")?;
+        let d_ok = db.record_platform_delivery("telegram", "chat-1", Some("u-1"), "msg2")?;
+
+        assert_eq!(db.get_platform_delivery(&d_fail)?.unwrap().status, "pending");
+        db.finish_platform_delivery(&d_fail, false, Some("network timeout"))?;
+        db.finish_platform_delivery(&d_ok, true, None)?;
+
+        let failed = db.get_platform_delivery(&d_fail)?.unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error.as_deref(), Some("network timeout"));
+
+        let delivered = db.get_platform_delivery(&d_ok)?.unwrap();
+        assert_eq!(delivered.status, "delivered");
+        assert!(delivered.delivered_at.is_some());
+
+        let list = db.list_platform_deliveries("telegram", Some("chat-1"), 10)?;
+        assert_eq!(list.len(), 2);
+        Ok(())
+    }
 }

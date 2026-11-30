@@ -216,13 +216,29 @@ impl GatewayServer {
             );
         }
 
-        // Redirect-URI aus dem Host-Header ableiten (Fallback: 127.0.0.1:<port>).
-        let host = headers
+        // Redirect-URI nur auf verifiziertes Loopback beschränken (verhindert Host-Header-Injection / OAuth-Token-Diebstahl).
+        let validated_host = headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|h| {
+                if let Ok(u) = reqwest::Url::parse(&format!("http://{h}")) {
+                    u.username().is_empty()
+                        && u.password().is_none()
+                        && u.path() == "/"
+                        && u.query().is_none()
+                        && u.fragment().is_none()
+                        && matches!(
+                            u.host_str().map(|s| s.to_ascii_lowercase()).as_deref(),
+                            Some("127.0.0.1" | "localhost" | "[::1]")
+                        )
+                } else {
+                    false
+                }
+            })
             .map(str::to_string)
             .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
-        let redirect_uri = format!("http://{host}/api/mcp/oauth/callback/{name}");
+        let redirect_uri = format!("http://{validated_host}/api/mcp/oauth/callback/{name}");
 
         // Flow anlegen (429/409-Semantik wie upstream).
         let flow_id = {
@@ -243,8 +259,13 @@ impl GatewayServer {
         // Worker starten: Discovery → PKCE/Device → Callback-Wait → Token-Exchange.
         let url = entry.url.clone().unwrap_or_default();
         let wait_flow_id = flow_id.clone();
+        let oauth_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
         tokio::spawn(crate::mcp_oauth::run_oauth_flow(
-            reqwest::Client::new(),
+            oauth_client,
             state.mcp_oauth.clone(),
             flow_id,
             name,

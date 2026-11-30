@@ -65,7 +65,7 @@ async fn create_goal_handler(
     }
     let configs = state.db.get_all_configs().unwrap_or_default();
     let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-    if let Some(ref vcmd) = req.verify_command.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(vcmd) = req.verify_command.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(reason) = guardrails
             .destructive_block_reason(vcmd)
             .or_else(|| guardrails.command_blocked_path_reason(vcmd))
@@ -75,7 +75,7 @@ async fn create_goal_handler(
             "error": format!("verify_command durch Sicherheits-Guardrails abgelehnt: {}", reason)
         }));
     }
-    if let Some(ref wp) = req.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(wp) = req.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && guardrails.path_blocked(wp)
     {
         return Json(json!({

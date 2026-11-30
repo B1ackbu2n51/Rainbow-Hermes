@@ -8,12 +8,22 @@
 //! Die Agent-Tools `send_message`/`react_to_message` nutzen umgekehrt die
 //! Platform-Sender-Registry in hermes-agent — kein Zirkel.
 
+pub mod bluebubbles;
 pub mod discord;
 pub mod email;
+pub mod google_chat;
+pub mod irc;
+pub mod line;
 pub mod matrix;
+pub mod mattermost;
+pub mod ntfy;
 pub mod signal;
+pub mod simplex;
 pub mod slack;
+pub mod teams;
 pub mod telegram;
+pub mod whatsapp;
+pub mod whatsapp_cloud;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -222,31 +232,25 @@ impl BotRunner {
         handles
     }
 
-    /// Prüft Allowlist, Open-Access oder DB-Pairing (Fail-Closed).
+    /// Prüft Allowlist, Open-Access oder DB-Pairing (Fail-Closed, Anti-Spoofing & Anti-Backscatter).
     async fn authorize_or_pair(&self, msg: &PlatformMessage) -> bool {
         let configs = self.db.get_all_configs().unwrap_or_default();
-        if let Some(raw) = configs.get(&format!("messaging.{}.allowlist", msg.platform)) {
-            let entries: Vec<String> = raw
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !entries.is_empty() {
-                let allowed = is_platform_sender_authorized(
-                    &self.db,
-                    &msg.platform,
-                    &msg.user_id,
-                    msg.username.as_deref(),
+        let allowlist = configured_allowlist_entries(&configs, &msg.platform);
+        if !allowlist.is_empty() {
+            let allowed = is_platform_sender_authorized(
+                &self.db,
+                &msg.platform,
+                &msg.user_id,
+                msg.username.as_deref(),
+            );
+            if !allowed {
+                tracing::info!(
+                    "platform message ignored (allowlist): {} from {}",
+                    msg.platform,
+                    msg.user_id
                 );
-                if !allowed {
-                    tracing::info!(
-                        "platform message ignored (allowlist): {} from {}",
-                        msg.platform,
-                        msg.username.clone().unwrap_or_else(|| msg.user_id.clone())
-                    );
-                }
-                return allowed;
             }
+            return allowed;
         }
 
         if is_platform_sender_authorized(
@@ -273,11 +277,16 @@ impl BotRunner {
                 "code": rec.code,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             }));
-            let notice = format!(
-                "🔐 Pairing erforderlich (Fail-Closed).\nDein Pairing-Code lautet: `{}`\nBitte in der Rusty-Hermes UI oder via `POST /api/platforms/pairings/{}/approve` freigeben.",
-                rec.code, rec.code
-            );
-            let _ = self.send(&msg.platform, &msg.chat_id, &notice).await;
+            // Kein SMTP-Backscatter an beliebige fremde Absender auf `email`, außer explizit opt-in.
+            let should_send_pairing_reply = msg.platform != "email"
+                || config_bool(&configs, "email.pairing_reply");
+            if should_send_pairing_reply {
+                let notice = format!(
+                    "🔐 Pairing erforderlich (Fail-Closed).\nDein Pairing-Code lautet: `{}`\nBitte in der Rusty-Hermes UI oder via `POST /api/platforms/pairings/{}/approve` freigeben.",
+                    rec.code, rec.code
+                );
+                let _ = self.send(&msg.platform, &msg.chat_id, &notice).await;
+            }
         }
         false
     }
@@ -407,6 +416,68 @@ impl BotRunner {
     }
 }
 
+fn normalize_phone_identifier(s: &str) -> Option<String> {
+    let stripped: String = s
+        .trim()
+        .trim_start_matches("whatsapp:")
+        .trim_start_matches("tel:")
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
+        .collect();
+    let digits = stripped.strip_prefix('+').unwrap_or(&stripped);
+    if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("+{digits}"))
+    } else {
+        None
+    }
+}
+
+/// Liest konfigurierte Allowlist-Einträge aus DB-Configs (`messaging.<p>.allowlist`,
+/// `<p>.allowed_users`, `<p>.allowed_senders`, `<p>.allow_from`) sowie optionalen Env-Vars.
+pub fn configured_allowlist_entries(
+    configs: &std::collections::HashMap<String, String>,
+    platform: &str,
+) -> Vec<String> {
+    let p = platform.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return Vec::new();
+    }
+    let config_keys = [
+        format!("messaging.{p}.allowlist"),
+        format!("{p}.allowed_users"),
+        format!("{p}.allowed_senders"),
+        format!("{p}.allow_from"),
+    ];
+    let env_prefix = p.to_ascii_uppercase().replace('-', "_");
+    let env_keys = [
+        format!("{env_prefix}_ALLOWED_USERS"),
+        format!("{env_prefix}_ALLOWED_SENDERS"),
+        format!("{env_prefix}_ALLOW_FROM"),
+    ];
+
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    };
+
+    for key in &config_keys {
+        if let Some(raw) = configs.get(key) {
+            push_raw(raw);
+        }
+    }
+    for env_key in &env_keys {
+        if let Ok(raw) = std::env::var(env_key) {
+            push_raw(&raw);
+        }
+    }
+    out
+}
+
 /// Gemeinsame Fail-Closed-Autorisierungsprüfung für eingehende Plattform-Nachrichten
 /// UND Inline-Callbacks (z. B. Telegram `callback_query`-Approvals).
 pub fn is_platform_sender_authorized(
@@ -419,33 +490,45 @@ pub fn is_platform_sender_authorized(
     if uid.is_empty() {
         return false;
     }
+    let p = platform.trim().to_ascii_lowercase();
     let configs = db.get_all_configs().unwrap_or_default();
-    if let Some(raw) = configs.get(&format!("messaging.{platform}.allowlist")) {
-        let entries: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !entries.is_empty() {
-            let uname = username.unwrap_or("").trim();
-            return entries.iter().any(|e| {
-                if e == uid {
-                    return true;
+    let entries = configured_allowlist_entries(&configs, &p);
+    if !entries.is_empty() {
+        let uname = username.unwrap_or("").trim();
+        let uid_phone = normalize_phone_identifier(uid);
+        return entries.iter().any(|e| {
+            if e == uid {
+                return true;
+            }
+            match p.as_str() {
+                "email" | "matrix" | "irc" => e.eq_ignore_ascii_case(uid),
+                "signal" | "whatsapp" | "whatsapp_cloud" | "bluebubbles" => {
+                    if let (Some(a), Some(b)) = (normalize_phone_identifier(e), uid_phone.as_ref())
+                        && &a == b
+                    {
+                        return true;
+                    }
+                    e.eq_ignore_ascii_case(uid)
                 }
-                if platform.eq_ignore_ascii_case("discord") {
+                "discord" => {
                     // Discord-Allowlists verlangen numerische User-ID oder explizites `@handle` (nie freier Display-Name).
-                    return !uname.is_empty()
+                    !uname.is_empty()
                         && e.starts_with('@')
-                        && e.trim_start_matches('@').eq_ignore_ascii_case(uname);
+                        && e.trim_start_matches('@').eq_ignore_ascii_case(uname)
                 }
-                !uname.is_empty() && (e == uname || e.trim_start_matches('@') == uname)
-            });
-        }
+                "telegram" | "slack" => {
+                    !uname.is_empty() && (e == uname || e.trim_start_matches('@') == uname)
+                }
+                // Alle übrigen Adapter (Teams, Google Chat, LINE, Mattermost, ntfy, SimpleX, …):
+                // Strikt kanonische `user_id`-Prüfung — Display-Namen werden niemals akzeptiert.
+                _ => false,
+            }
+        });
     }
-    if config_bool(&configs, &format!("messaging.{platform}.open_access")) {
+    if config_bool(&configs, &format!("messaging.{p}.open_access")) {
         return true;
     }
-    db.is_platform_user_paired(platform, uid).unwrap_or(false)
+    db.is_platform_user_paired(&p, uid).unwrap_or(false)
 }
 
 /// Liest ein Config-Flag als bool ("true"/"1" = an).
@@ -493,6 +576,40 @@ pub fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
         chunks.push(String::new());
     }
     chunks
+}
+
+/// Längen- und inhaltskonstanter Vergleich über SHA-256-Digests gegen Timing-Angriffe.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::Digest as _;
+    let da = sha2::Sha256::digest(a);
+    let db = sha2::Sha256::digest(b);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
+    }
+    diff == 0
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+pub(crate) fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

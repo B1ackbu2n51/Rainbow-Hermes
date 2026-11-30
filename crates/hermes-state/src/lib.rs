@@ -63,13 +63,15 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+type ConfigCache = Arc<parking_lot::RwLock<Option<Arc<std::collections::HashMap<String, String>>>>>;
+
 #[derive(Clone)]
 pub struct StateDb {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) read_pool: Arc<Vec<Mutex<Connection>>>,
     pub(crate) read_rr: Arc<AtomicUsize>,
     pub(crate) profile_name: String,
-    pub(crate) config_cache: Arc<parking_lot::RwLock<Option<Arc<std::collections::HashMap<String, String>>>>>,
+    pub(crate) config_cache: ConfigCache,
     pub(crate) config_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 impl StateDb {

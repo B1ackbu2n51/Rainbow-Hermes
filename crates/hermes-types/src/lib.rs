@@ -249,5 +249,150 @@ mod tests {
         let json = serde_json::to_string(&endpoint).expect("Serialize ok");
         assert!(json.contains("lm_studio"));
         assert!(json.contains("1234"));
+        let decoded: DiscoveredEndpoint = serde_json::from_str(&json).expect("Deserialize ok");
+        assert_eq!(decoded, endpoint);
+    }
+
+    #[test]
+    fn test_attachment_is_image_and_aliases() {
+        let by_mime = Attachment {
+            mime: Some("  IMAGE/WebP ".to_string()),
+            ..Default::default()
+        };
+        assert!(by_mime.is_image());
+
+        let by_data_url = Attachment {
+            mime: Some("application/octet-stream".to_string()),
+            data_url: "  DATA:Image/JPEG;base64,/9j/4AAQ ".to_string(),
+            ..Default::default()
+        };
+        assert!(by_data_url.is_image());
+
+        for ext in [".png", ".JPG", ".jpeg", ".Gif", ".webp", ".BMP"] {
+            let by_ext = Attachment {
+                name: Some(format!("capture{ext}")),
+                ..Default::default()
+            };
+            assert!(by_ext.is_image(), "expected image for extension {ext}");
+        }
+
+        for non_img in [
+            Attachment::default(),
+            Attachment {
+                name: Some("photo.png.exe".to_string()),
+                mime: Some("application/x-msdownload".to_string()),
+                data_url: "data:text/plain;base64,SGVsbG8=".to_string(),
+                ..Default::default()
+            },
+            Attachment {
+                name: Some("notes.pdf".to_string()),
+                mime: Some("application/pdf".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!non_img.is_image(), "unexpected image match: {non_img:?}");
+        }
+
+        let alias_json = r#"{
+            "name": "doc.txt",
+            "mime_type": "text/plain",
+            "url": "https://example.com/doc.txt",
+            "text_content": "hello",
+            "size": 5,
+            "local_path": "/tmp/doc.txt"
+        }"#;
+        let parsed: Attachment = serde_json::from_str(alias_json).expect("alias parse");
+        assert_eq!(parsed.mime.as_deref(), Some("text/plain"));
+        assert_eq!(parsed.data_url, "https://example.com/doc.txt");
+        assert_eq!(parsed.text_content.as_deref(), Some("hello"));
+        assert_eq!(parsed.size, Some(5));
+        assert_eq!(parsed.local_path.as_deref(), Some("/tmp/doc.txt"));
+
+        let canonical = serde_json::to_string(&parsed).expect("serialize canonical");
+        assert!(canonical.contains("\"dataUrl\":"));
+        assert!(canonical.contains("\"textContent\":"));
+        assert!(canonical.contains("\"localPath\":"));
+    }
+
+    #[test]
+    fn test_roles_tool_call_and_message_defaults() {
+        for (raw, expected) in [
+            ("\"system\"", Role::System),
+            ("\"user\"", Role::User),
+            ("\"assistant\"", Role::Assistant),
+            ("\"tool\"", Role::Tool),
+        ] {
+            let parsed: Role = serde_json::from_str(raw).expect("valid role");
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), raw);
+        }
+        assert!(serde_json::from_str::<Role>("\"moderator\"").is_err());
+
+        let call_without_type: ToolCall =
+            serde_json::from_str(r#"{"id":"tc_1","function":{"name":"fs_read","arguments":"{}"}}"#)
+                .expect("tool call defaults type");
+        assert_eq!(call_without_type.call_type, "function");
+
+        let minimal_msg: Message =
+            serde_json::from_str(r#"{"role":"assistant"}"#).expect("minimal message defaults");
+        assert!(!minimal_msg.id.is_empty());
+        assert_ne!(
+            uuid::Uuid::parse_str(&minimal_msg.id).expect("valid uuid v4"),
+            uuid::Uuid::nil()
+        );
+        let compact = serde_json::to_value(&minimal_msg).expect("serialize minimal");
+        assert!(compact.get("reasoning").is_none());
+        assert!(compact.get("tool_calls").is_none());
+        assert!(compact.get("attachments").is_none());
+    }
+
+    #[test]
+    fn test_jsonrpc_gateway_event_and_model_profile_envelopes() {
+        let bare_req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":"req-1","method":"ping"}"#)
+                .expect("params default null");
+        assert_eq!(bare_req.params, serde_json::Value::Null);
+        assert!(
+            serde_json::from_str::<JsonRpcRequest>(r#"{"jsonrpc":"2.0","id":1}"#).is_err()
+        );
+
+        let ok_resp = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: serde_json::json!(42),
+            result: Some(serde_json::json!({"ok": true})),
+            error: None,
+        };
+        let ok_val = serde_json::to_value(&ok_resp).unwrap();
+        assert!(ok_val.get("error").is_none());
+        assert_eq!(ok_val["result"]["ok"], true);
+
+        let err_resp = JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: serde_json::json!(null),
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32601,
+                message: "Method not found".to_string(),
+                data: Some(serde_json::json!({"method": "bogus"})),
+            }),
+        };
+        let err_json = serde_json::to_string(&err_resp).unwrap();
+        assert!(!err_json.contains("\"result\""));
+        let err_decoded: JsonRpcResponse = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(err_decoded, err_resp);
+
+        let ev: GatewayEvent =
+            serde_json::from_str(r#"{"event":"stream.delta","payload":{"text":"hi"}}"#)
+                .expect("gateway event auto timestamp");
+        assert_eq!(ev.event, "stream.delta");
+        assert_eq!(ev.payload["text"], "hi");
+
+        let profile: ModelProfile = serde_json::from_str(
+            r#"{"id":"m1","name":"Local Qwen","provider":"lm_studio","endpoint":"http://127.0.0.1:1234/v1","api_key":null,"context_length":32768,"is_local":true}"#,
+        )
+        .expect("model profile defaults extra");
+        assert!(profile.extra.is_empty());
+        assert!(profile.is_local);
+        assert_eq!(serde_json::from_str::<ModelProfile>(&serde_json::to_string(&profile).unwrap()).unwrap(), profile);
     }
 }

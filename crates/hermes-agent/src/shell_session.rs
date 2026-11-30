@@ -167,6 +167,44 @@ pub(crate) fn persist_session_shell_updates(session_id: &str, db: &Arc<StateDb>,
     persist_session_shell_updates_guarded(session_id, db, cmd, base_dir, None);
 }
 
+fn is_blocked_session_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "PATH"
+            | "PATHEXT"
+            | "COMSPEC"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "CDPATH"
+            | "GLOBIGNORE"
+            | "HOME"
+            | "USERPROFILE"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "SSLKEYLOGFILE"
+            | "NODE_OPTIONS"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "HERMES_HOME"
+            | "HERMES_GATEWAY_TOKEN"
+            | "HERMES_MASTER_KEY"
+            | "HERMES_SIGNING_KEY"
+            | "HERMES_KEYSTORE_PATH"
+            | "HERMES_REQUIRE_TOKEN_ON_LOOPBACK"
+            | "HERMES_ALLOW_INSECURE_HTTP"
+            | "HERMES_AGENT_ROOT"
+            | "RUSTY_HERMES_HOME"
+            | "RUSTY_HERMES_PYTHON"
+            | "RUSTY_HERMES_UPSTREAM"
+    ) || up.starts_with("LD_")
+        || up.starts_with("DYLD_")
+        || up.starts_with("PYTHON")
+}
+
 pub(crate) fn persist_session_shell_updates_guarded(
     session_id: &str,
     db: &Arc<StateDb>,
@@ -189,6 +227,9 @@ pub(crate) fn persist_session_shell_updates_guarded(
         let mut guard = clarify_lock(&SESSION_SHELL_ENVS);
         let map = guard.entry(session_id.to_string()).or_default();
         for (k, v) in new_envs {
+            if is_blocked_session_env_key(&k) {
+                continue;
+            }
             if map.len() < 32 || map.contains_key(&k) {
                 map.insert(k, v);
             }
@@ -209,6 +250,88 @@ pub(crate) struct TerminalBackendConfig {
     pub ssh_identity_file: Option<String>,
     pub ssh_cwd: Option<String>,
     pub ssh_control_master: bool,
+    pub ssh_strict_host_key_checking: Option<String>,
+    pub ssh_known_hosts: Option<String>,
+}
+
+impl TerminalBackendConfig {
+    /// Liest die Terminal-Backend-Konfiguration aus `StateDb` mit Env-Var-Fallbacks.
+    pub(crate) fn from_db_and_env(db: &hermes_state::StateDb) -> Self {
+        let get_cfg = |cfg_key: &str, env_key: &str| -> Option<String> {
+            db.get_config(cfg_key)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var(env_key)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        };
+        let backend = db
+            .get_config("terminal.backend")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("TERMINAL_ENV").ok())
+            .unwrap_or_else(|| "local".to_string());
+        let ssh_port = get_cfg("terminal.ssh_port", "SSH_PORT").and_then(|v| v.parse::<u16>().ok());
+        let ssh_control_master = db
+            .get_config("terminal.ssh_control_master")
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        Self {
+            backend,
+            docker_container: get_cfg("terminal.docker_container", "TERMINAL_DOCKER_CONTAINER"),
+            docker_workdir: get_cfg("terminal.docker_workdir", "TERMINAL_DOCKER_WORKDIR"),
+            docker_shell: get_cfg("terminal.docker_shell", "TERMINAL_DOCKER_SHELL"),
+            ssh_host: get_cfg("terminal.ssh_host", "SSH_HOST"),
+            ssh_user: get_cfg("terminal.ssh_user", "SSH_USER"),
+            ssh_port,
+            ssh_identity_file: get_cfg("terminal.ssh_identity_file", "SSH_KEY"),
+            ssh_cwd: get_cfg("terminal.ssh_cwd", "SSH_CWD"),
+            ssh_control_master,
+            ssh_strict_host_key_checking: get_cfg(
+                "terminal.ssh_strict_host_key_checking",
+                "SSH_STRICT_HOST_KEY_CHECKING",
+            ),
+            ssh_known_hosts: get_cfg("terminal.ssh_known_hosts", "SSH_KNOWN_HOSTS"),
+        }
+    }
+}
+
+fn resolve_ssh_host_key_opts(cfg: &TerminalBackendConfig) -> std::result::Result<Vec<String>, String> {
+    let mut opts = Vec::new();
+    let mode = cfg
+        .ssh_strict_host_key_checking
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("accept-new")
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "yes" | "accept-new" | "no") {
+        return Err(format!(
+            "Ungültiger Wert für 'terminal.ssh_strict_host_key_checking': '{mode}' (erlaubt: yes, accept-new, no)."
+        ));
+    }
+    opts.push("-o".to_string());
+    opts.push(format!("StrictHostKeyChecking={mode}"));
+    if let Some(kh) = cfg
+        .ssh_known_hosts
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if kh.starts_with('-') || kh.contains(['\0', '\r', '\n']) {
+            return Err(format!("Ungültiger Pfad für 'terminal.ssh_known_hosts': '{kh}'."));
+        }
+        opts.push("-o".to_string());
+        opts.push(format!("UserKnownHostsFile={kh}"));
+    }
+    Ok(opts)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +453,7 @@ pub(crate) fn build_isolated_terminal_command(
                 "-o".to_string(),
                 "ConnectTimeout=10".to_string(),
             ];
+            argv.extend(resolve_ssh_host_key_opts(cfg)?);
             #[cfg(unix)]
             if cfg.ssh_control_master {
                 argv.extend([
@@ -425,6 +549,7 @@ fn validate_scp_target_and_flags(
         host.to_string()
     };
     let mut argv = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+    argv.extend(resolve_ssh_host_key_opts(cfg)?);
     if let Some(port) = cfg.ssh_port.filter(|p| *p > 0) {
         argv.push("-P".to_string());
         argv.push(port.to_string());
@@ -446,6 +571,23 @@ fn validate_scp_target_and_flags(
 }
 
 #[allow(dead_code)]
+pub(crate) fn validate_scp_local_path_guarded(
+    local_path: &str,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> std::result::Result<(), String> {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(['\0', '\r', '\n']) {
+        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
+    }
+    if guardrails.path_blocked(trimmed) {
+        return Err(format!(
+            "Lokaler SCP-Pfad ist gesperrt (permissions.blocked_paths): '{local_path}'"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_scp_upload_args(
     local_path: &str,
     remote_path: &str,
@@ -454,7 +596,7 @@ pub(crate) fn build_scp_upload_args(
     if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
         return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
     }
-    if remote_path.contains(['\0', '\r', '\n']) {
+    if remote_path.starts_with('-') || remote_path.contains(['\0', '\r', '\n']) {
         return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
     }
     let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
@@ -472,11 +614,74 @@ pub(crate) fn build_scp_download_args(
     if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
         return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
     }
-    if remote_path.contains(['\0', '\r', '\n']) {
+    if remote_path.starts_with('-') || remote_path.contains(['\0', '\r', '\n']) {
         return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
     }
     let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
     argv.push(format!("{target}:{remote_path}"));
     argv.push(local_path.to_string());
     Ok(argv)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_scp_upload_args_guarded(
+    local_path: &str,
+    remote_path: &str,
+    cfg: &TerminalBackendConfig,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> std::result::Result<Vec<String>, String> {
+    validate_scp_local_path_guarded(local_path, guardrails)?;
+    guardrails.read_allowed(local_path)?;
+    build_scp_upload_args(local_path, remote_path, cfg)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_scp_download_args_guarded(
+    remote_path: &str,
+    local_path: &str,
+    cfg: &TerminalBackendConfig,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> std::result::Result<Vec<String>, String> {
+    validate_scp_local_path_guarded(local_path, guardrails)?;
+    guardrails.write_allowed(local_path)?;
+    build_scp_download_args(remote_path, local_path, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_session_env_keys_stop_loader_and_hermes_hijack() {
+        for bad in [
+            "PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "COMSPEC",
+            "HERMES_GATEWAY_TOKEN",
+            "HERMES_MASTER_KEY",
+            "RUSTY_HERMES_HOME",
+            "NODE_OPTIONS",
+        ] {
+            assert!(is_blocked_session_env_key(bad), "should block {bad}");
+        }
+        assert!(!is_blocked_session_env_key("HERMES_PERSIST_OK"));
+        assert!(!is_blocked_session_env_key("MY_APP_MODE"));
+    }
+
+    #[test]
+    fn extract_shell_state_updates_parses_export_and_env() {
+        let dir = std::env::temp_dir().join(format!("hermes-sh-sess-{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (final_dir, envs) = extract_shell_state_updates(
+            "cd sub && export FOO='bar baz'",
+            Some(&dir.to_string_lossy()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(final_dir.unwrap().ends_with("sub"));
+        assert_eq!(envs, vec![("FOO".to_string(), "bar baz".to_string())]);
+    }
 }

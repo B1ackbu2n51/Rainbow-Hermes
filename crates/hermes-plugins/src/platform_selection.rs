@@ -22,6 +22,16 @@ pub const NATIVE_PLATFORMS: &[&str] = &[
     "matrix",
     "signal",
     "email",
+    "whatsapp",
+    "whatsapp_cloud",
+    "teams",
+    "google_chat",
+    "irc",
+    "line",
+    "mattermost",
+    "ntfy",
+    "bluebubbles",
+    "simplex",
 ];
 
 /// The 28 upstream platform adapter directories (`plugins/platforms/*`). `homeassistant` is
@@ -184,16 +194,16 @@ mod tests {
 
     #[test]
     fn explicit_native_wins_over_bridge_default() {
-        let cfg = configs(&[("whatsapp.backend", "native")]);
-        assert_eq!(select_backend(&cfg, "whatsapp"), PlatformBackend::Native);
+        let cfg = configs(&[("wecom.backend", "native")]);
+        assert_eq!(select_backend(&cfg, "wecom"), PlatformBackend::Native);
     }
 
     #[test]
     fn unknown_backend_value_falls_back_to_the_default_rule() {
         let cfg = configs(&[("telegram.backend", "wasm")]);
         assert_eq!(select_backend(&cfg, "telegram"), PlatformBackend::Native);
-        let cfg = configs(&[("whatsapp.backend", "")]);
-        assert_eq!(select_backend(&cfg, "whatsapp"), PlatformBackend::Bridge);
+        let cfg = configs(&[("wecom.backend", "")]);
+        assert_eq!(select_backend(&cfg, "wecom"), PlatformBackend::Bridge);
     }
 
     #[test]

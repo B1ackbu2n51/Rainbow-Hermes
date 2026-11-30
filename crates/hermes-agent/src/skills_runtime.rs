@@ -261,3 +261,43 @@ pub fn format_active_skills_prompt(
     ));
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_skill_description_and_resolve_from_roots_respect_config_flags() {
+        let folded = "---\nname: demo\ndescription: >\n  First line\n  second line.\n---\n# Heading\nBody";
+        assert_eq!(
+            extract_skill_description(folded).as_deref(),
+            Some("First line second line.")
+        );
+
+        let fallback = "# Plain Skill\n\nThis paragraph describes the skill.\n";
+        assert_eq!(
+            extract_skill_description(fallback).as_deref(),
+            Some("Plain Skill")
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!("hermes_skills_rt_{}", uuid::Uuid::new_v4().simple()));
+        let enabled_dir = tmp_dir.join("alpha");
+        let disabled_dir = tmp_dir.join("beta");
+        std::fs::create_dir_all(&enabled_dir).unwrap();
+        std::fs::create_dir_all(&disabled_dir).unwrap();
+        std::fs::write(enabled_dir.join("SKILL.md"), "---\ndescription: Alpha helper\n---\n# Alpha\n").unwrap();
+        std::fs::write(disabled_dir.join("SKILL.md"), "---\ndescription: Beta helper\n---\n# Beta\n").unwrap();
+
+        let mut cfgs = HashMap::new();
+        cfgs.insert("skill.beta.enabled".into(), "false".into());
+        let resolved = resolve_active_skills_with_paths_from_roots(&cfgs, std::slice::from_ref(&tmp_dir));
+        let names: Vec<&str> = resolved.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"alpha"), "{names:?}");
+        assert!(!names.contains(&"beta"), "{names:?}");
+
+        let prompt = format_active_skills_prompt(&tmp_dir, &resolved);
+        assert!(prompt.contains("alpha/SKILL.md"));
+        assert!(prompt.contains("Alpha helper"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

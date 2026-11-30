@@ -150,3 +150,24 @@ pub fn take_session_delegations(session_id: &str) -> Vec<String> {
         .and_then(|mut g| g.remove(session_id))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_clear_and_take_session_delegations_are_isolated() {
+        let s1 = format!("del_s1_{}", uuid::Uuid::new_v4().simple());
+        let s2 = format!("del_s2_{}", uuid::Uuid::new_v4().simple());
+
+        track_session_delegation(&s1, "d1");
+        track_session_delegation(&s1, "d1"); // duplicate ignored
+        track_session_delegation(&s1, "d2");
+        track_session_delegation(&s2, "d3");
+
+        clear_session_delegation(&s1, "d1");
+        assert_eq!(take_session_delegations(&s1), vec!["d2".to_string()]);
+        assert!(take_session_delegations(&s1).is_empty());
+        assert_eq!(take_session_delegations(&s2), vec!["d3".to_string()]);
+    }
+}

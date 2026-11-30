@@ -86,6 +86,26 @@ pub enum SandboxBackend {
     Podman(String),
 }
 
+pub(crate) fn sanitize_container_image(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let safe = !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.len() <= 256
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'));
+    if safe {
+        trimmed.to_string()
+    } else {
+        tracing::warn!(
+            target: "hermes_tools.sandbox",
+            image = trimmed,
+            "Ungültiges Container-Image in permissions.sandbox_image — Fallback auf alpine:3.20"
+        );
+        "alpine:3.20".to_string()
+    }
+}
+
 impl SandboxBackend {
     pub fn from_configs(configs: &HashMap<String, String>) -> Self {
         let raw = configs
@@ -94,8 +114,7 @@ impl SandboxBackend {
             .unwrap_or_default();
         let image = configs
             .get("permissions.sandbox_image")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_container_image(s))
             .unwrap_or_else(|| "alpine:3.20".to_string());
         match raw.as_str() {
             "bwrap" | "bubblewrap" => Self::Bwrap,
@@ -206,6 +225,7 @@ pub fn wrap_command_for_backend(
             } else {
                 "podman"
             };
+            let safe_image = sanitize_container_image(image);
             let args = vec![
                 "run".to_string(),
                 "--rm".to_string(),
@@ -222,7 +242,7 @@ pub fn wrap_command_for_backend(
                 format!("{abs_dir}:/workspace"),
                 "-w".to_string(),
                 "/workspace".to_string(),
-                image.clone(),
+                safe_image,
                 "sh".to_string(),
                 "-c".to_string(),
                 cmd.to_string(),
@@ -696,5 +716,37 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn sanitize_container_image_blocks_flags_and_shell_metachars() {
+        assert_eq!(sanitize_container_image("ubuntu:24.04"), "ubuntu:24.04");
+        assert_eq!(
+            sanitize_container_image("ghcr.io/org/app@sha256:abcdef01"),
+            "ghcr.io/org/app@sha256:abcdef01"
+        );
+        for bad in [
+            "",
+            "   ",
+            "--privileged",
+            "-v=/:/host",
+            "alpine;id",
+            "alpine$(whoami)",
+            "ubuntu:latest\n--net=host",
+        ] {
+            assert_eq!(
+                sanitize_container_image(bad),
+                "alpine:3.20",
+                "bad container image '{bad}' must fall back cleanly"
+            );
+        }
+
+        let mut cfgs = HashMap::new();
+        cfgs.insert("permissions.sandbox_backend".into(), "docker".into());
+        cfgs.insert("permissions.sandbox_image".into(), "--privileged".into());
+        assert_eq!(
+            SandboxBackend::from_configs(&cfgs),
+            SandboxBackend::Docker("alpine:3.20".into())
+        );
     }
 }

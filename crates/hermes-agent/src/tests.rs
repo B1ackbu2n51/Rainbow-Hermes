@@ -3423,6 +3423,8 @@ fn terminal_backend_builder_enforces_docker_and_ssh_without_local_fallback() {
                 "BatchMode=yes".into(),
                 "-o".into(),
                 "ConnectTimeout=10".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
                 "-p".into(),
                 "2222".into(),
                 "-i".into(),
@@ -4258,4 +4260,342 @@ async fn skill_manage_creates_patches_scans_and_blocks_dangerous_skill() -> Resu
     assert_eq!(bval["ok"], false, "{bad_out}");
     assert_eq!(bval["blocked"], true, "{bad_out}");
     Ok(())
+}
+
+#[test]
+fn terminal_backend_from_db_and_env_ssh_host_keys_and_scp_guardrails() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.set_config("terminal.backend", "ssh").unwrap();
+    db.set_config("terminal.ssh_host", "10.0.0.77").unwrap();
+    db.set_config("terminal.ssh_user", "deploy").unwrap();
+    db.set_config("terminal.ssh_port", "2222").unwrap();
+    db.set_config("terminal.ssh_strict_host_key_checking", "yes").unwrap();
+    db.set_config("terminal.ssh_known_hosts", "/etc/ssh/known_hosts").unwrap();
+
+    let cfg = crate::shell_session::TerminalBackendConfig::from_db_and_env(&db);
+    assert_eq!(cfg.backend, "ssh");
+    assert_eq!(cfg.ssh_host.as_deref(), Some("10.0.0.77"));
+    assert_eq!(cfg.ssh_user.as_deref(), Some("deploy"));
+    assert_eq!(cfg.ssh_port, Some(2222));
+
+    let cmd = crate::shell_session::build_isolated_terminal_command("id", "id", &cfg).unwrap();
+    match cmd {
+        crate::shell_session::IsolatedCommand::Direct { program, argv } => {
+            assert_eq!(program, "ssh");
+            assert!(argv.contains(&"StrictHostKeyChecking=yes".into()));
+            assert!(argv.contains(&"UserKnownHostsFile=/etc/ssh/known_hosts".into()));
+            assert!(argv.contains(&"deploy@10.0.0.77".into()));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Invalid strict mode / option injection fails closed
+    let bad_mode = crate::shell_session::TerminalBackendConfig {
+        backend: "ssh".into(),
+        ssh_host: Some("10.0.0.77".into()),
+        ssh_strict_host_key_checking: Some("no\r\nProxyCommand=evil".into()),
+        ..Default::default()
+    };
+    assert!(crate::shell_session::build_isolated_terminal_command("id", "id", &bad_mode).is_err());
+
+    // Leading-dash remote path injection in SCP blocked
+    assert!(crate::shell_session::build_scp_upload_args("ok.txt", "-oProxyCommand=evil", &cfg).is_err());
+    assert!(crate::shell_session::build_scp_download_args("-J evil", "ok.txt", &cfg).is_err());
+
+    // Blocked local paths (.master.key, hermes.db, .ssh, .kube, .aws, .npmrc, .netrc, .git-credentials, *.pem, *.kdbx)
+    let tmp_dir = std::env::temp_dir().join(format!("hermes_scp_test_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ws_ok = tmp_dir.join("notes.txt");
+    std::fs::write(&ws_ok, "safe").unwrap();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+
+    for sensitive in [
+        "/home/user/.hermes/.master.key",
+        "/home/user/.hermes/hermes.db",
+        "/home/user/.ssh/id_rsa",
+        "/home/user/.kube/config",
+        "/home/user/.aws/credentials",
+        "/home/user/.npmrc",
+        "/home/user/.netrc",
+        "/home/user/.git-credentials",
+        "/tmp/client.pem",
+        "/tmp/passwords.kdbx",
+    ] {
+        assert!(
+            crate::shell_session::validate_scp_local_path_guarded(sensitive, &guardrails).is_err(),
+            "SCP must block sensitive path {sensitive}"
+        );
+        assert!(
+            crate::shell_session::build_scp_upload_args_guarded(sensitive, "/tmp/dst", &cfg, &guardrails).is_err(),
+            "guarded upload must block {sensitive}"
+        );
+        assert!(
+            crate::shell_session::build_scp_download_args_guarded("/tmp/src", sensitive, &cfg, &guardrails).is_err(),
+            "guarded download must block {sensitive}"
+        );
+    }
+
+    let ok_up = crate::shell_session::build_scp_upload_args_guarded(
+        ws_ok.to_str().unwrap(),
+        "/tmp/notes.txt",
+        &cfg,
+        &guardrails,
+    )
+    .unwrap();
+    assert_eq!(ok_up.last().unwrap(), "deploy@10.0.0.77:/tmp/notes.txt");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn tool_dispatch_wires_image_and_video_gen_from_sqlite_configs() -> Result<()> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut sock = stream;
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let hdr_end = loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break raw.len(); }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                };
+                let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                let cl = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                }).unwrap_or(0);
+                while raw.len() < hdr_end + cl {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = if head.contains("videos") {
+                    r#"{"video":{"url":"https://cdn.example/dispatched.mp4"}}"#
+                } else {
+                    r#"{"data":[{"url":"https://cdn.example/dispatched.png"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let base = format!("http://127.0.0.1:{port}");
+    db.set_config("image_gen.provider", "openai")?;
+    db.set_config("image_gen.openai_api_key", "img-sqlite-k")?;
+    db.set_config("image_gen.base_url", &base)?;
+    db.set_config("image_gen.allow_private_endpoints", "true")?;
+    db.set_config("video_gen.provider", "openai")?;
+    db.set_config("video_gen.openai_api_key", "vid-sqlite-k")?;
+    db.set_config("video_gen.base_url", &base)?;
+    db.set_config("video_gen.allow_private_endpoints", "true")?;
+
+    let allowed: std::collections::HashSet<String> = ["image_generate".into(), "video_generate".into()].into_iter().collect();
+    let (_, img_out) = execute_tool(
+        "image_generate",
+        r#"{"prompt":"a lighthouse"}"#,
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s-media",
+        false,
+        30,
+    )
+    .await;
+    let img_v: Value = serde_json::from_str(&img_out)?;
+    assert_eq!(img_v["success"], true, "{img_out}");
+    assert_eq!(img_v["image"], "https://cdn.example/dispatched.png");
+
+    let (_, vid_out) = execute_tool(
+        "video_generate",
+        r#"{"prompt":"waves"}"#,
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s-media",
+        false,
+        30,
+    )
+    .await;
+    let vid_v: Value = serde_json::from_str(&vid_out)?;
+    assert_eq!(vid_v["success"], true, "{vid_out}");
+    assert_eq!(vid_v["video"], "https://cdn.example/dispatched.mp4");
+    Ok(())
+}
+
+#[test]
+fn scp_and_ssh_reject_whitespace_shell_metacharacters_and_dash_users() {
+    let base = crate::shell_session::TerminalBackendConfig {
+        backend: "ssh".into(),
+        ssh_host: Some("10.0.0.5".into()),
+        ..Default::default()
+    };
+    for bad_user in ["-oProxyCommand=x", "a;id", "u$(whoami)", "a@b"] {
+        let mut cfg = base.clone();
+        cfg.ssh_user = Some(bad_user.into());
+        assert!(crate::shell_session::build_isolated_terminal_command("ls", "ls", &cfg).is_err(), "{bad_user}");
+    }
+    for bad_host in ["-Jevil", "host name", "h|cat", "h\nid"] {
+        let mut cfg = base.clone();
+        cfg.ssh_host = Some(bad_host.into());
+        assert!(crate::shell_session::build_isolated_terminal_command("ls", "ls", &cfg).is_err(), "{bad_host}");
+    }
+}
+
+#[test]
+fn ssh_key_and_cwd_reject_newline_and_leading_dash_injection() {
+    let mut cfg = crate::shell_session::TerminalBackendConfig {
+        backend: "ssh".into(),
+        ssh_host: Some("10.0.0.5".into()),
+        ssh_identity_file: Some("-oProxyCommand=pwn".into()),
+        ..Default::default()
+    };
+    assert!(crate::shell_session::build_isolated_terminal_command("ls", "ls", &cfg).is_err());
+
+    cfg.ssh_identity_file = None;
+    cfg.ssh_cwd = Some("/tmp\nrm -rf /".into());
+    assert!(crate::shell_session::build_isolated_terminal_command("ls", "ls", &cfg).is_err());
+}
+
+#[test]
+fn scp_local_path_validation_rejects_empty_leading_dash_and_newlines() {
+    let g = hermes_tools::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+    for bad in ["", "   ", "-rf", "a\nb", "a\0b"] {
+        assert!(crate::shell_session::validate_scp_local_path_guarded(bad, &g).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn terminal_backend_from_db_normalizes_lowercase_and_reads_remote_http_keys() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.set_config("terminal.backend", "  DaYtOnA ").unwrap();
+    db.set_config("terminal.daytona_api_url", "https://daytona.example").unwrap();
+    db.set_config("terminal.daytona_sandbox_id", "sb_99").unwrap();
+    db.set_config("terminal.allow_private_endpoints", "true").unwrap();
+
+    let cfg = crate::shell_session::TerminalBackendConfig::from_db_and_env(&db);
+    assert_eq!(
+        crate::shell_session::build_isolated_terminal_command("id", "id", &cfg).unwrap(),
+        crate::shell_session::IsolatedCommand::HttpRemote("daytona".into())
+    );
+    let remote = hermes_tools::remote_env::RemoteExecConfig::from_configs(&db.get_all_configs().unwrap(), None, 60);
+    assert_eq!(remote.backend, "daytona");
+    assert_eq!(remote.daytona_api_url.as_deref(), Some("https://daytona.example"));
+    assert_eq!(remote.daytona_sandbox_id.as_deref(), Some("sb_99"));
+    assert!(remote.allow_private_endpoints);
+}
+
+#[tokio::test]
+async fn execute_tool_blocks_secret_paths_ssrf_and_external_tts_writes() {
+    let base_tmp = std::env::temp_dir().join(format!("hermes_exec_guard_{}", uuid::Uuid::new_v4().simple()));
+    let ws = base_tmp.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    db.create_session("s_guard", "desktop", None).unwrap();
+    db.set_config("permissions.sandbox_mode", "project").unwrap();
+    db.set_config("terminal.cwd", ws.to_str().unwrap()).unwrap();
+
+    let allowed: std::collections::HashSet<String> = [
+        "fs_read",
+        "fs_list",
+        "search_files",
+        "git_status",
+        "vision_analyze",
+        "kanban_attach",
+        "kanban_attach_url",
+        "text_to_speech",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    for (tool, args) in [
+        ("fs_read", json!({"path": "/tmp/s/.master.key"})),
+        ("fs_read", json!({"path": "C:\\state\\hermes.db"})),
+        ("fs_list", json!({"path": "/home/u/.ssh"})),
+        ("search_files", json!({"pattern": "k", "path": "/home/u/.kube"})),
+        ("git_status", json!({"path": "/home/u/.aws"})),
+        ("vision_analyze", json!({"image_url": "/tmp/.master.key"})),
+        ("kanban_attach", json!({"task_id": "t1", "path": "/tmp/hermes.db"})),
+    ] {
+        let (_, out) = execute_tool(
+            tool,
+            &args.to_string(),
+            &allowed,
+            65536,
+            "auto",
+            &db,
+            "s_guard",
+            false,
+            5,
+        )
+        .await;
+        assert!(
+            out.contains("gesperrt") || out.contains("blocked"),
+            "tool {tool} with {args} must be blocked, got: {out}"
+        );
+    }
+
+    let (_, ssrf_out) = execute_tool(
+        "kanban_attach_url",
+        r#"{"task_id":"t1","url":"http://169.254.169.254/latest/meta-data"}"#,
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_guard",
+        false,
+        5,
+    )
+    .await;
+    assert!(
+        ssrf_out.contains("gesperrt")
+            || ssrf_out.contains("blocked")
+            || ssrf_out.contains("blockiert")
+            || ssrf_out.contains("SSRF")
+            || ssrf_out.contains("privat")
+            || ssrf_out.contains("verweigert")
+            || ssrf_out.contains("ungültig"),
+        "kanban_attach_url must block SSRF URL, got: {ssrf_out}"
+    );
+
+    let ext_audio = if cfg!(windows) {
+        r"C:\nonexistent-outside-workspace\leak.mp3"
+    } else {
+        "/var/tmp/nonexistent-outside-workspace/leak.mp3"
+    };
+    let (_, tts_out) = execute_tool(
+        "text_to_speech",
+        &json!({ "text": "hello", "output_path": ext_audio }).to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_guard",
+        false,
+        5,
+    )
+    .await;
+    assert!(
+        !std::path::Path::new(ext_audio).exists()
+            && (tts_out.contains("gesperrt")
+                || tts_out.contains("project")
+                || tts_out.contains("außerhalb")
+                || tts_out.contains("Schreibzugriff")
+                || tts_out.contains("blockiert")),
+        "external text_to_speech output_path must be blocked in project mode, got: {tts_out}"
+    );
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }

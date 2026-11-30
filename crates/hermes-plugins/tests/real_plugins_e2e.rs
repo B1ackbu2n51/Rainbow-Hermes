@@ -508,6 +508,9 @@ fn route(
 
 /// Interpreter with `requests` + `numpy`: the prebuilt test venv, or a freshly built one.
 fn ensure_plugins_venv_python() -> Option<PathBuf> {
+    static VENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = VENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let data = data_dir();
     for candidate in [
         data.join(".venv-plugins")
@@ -520,38 +523,68 @@ fn ensure_plugins_venv_python() -> Option<PathBuf> {
         }
     }
     // Build on demand: <base python> -m venv + pip install requests numpy.
-    let base_candidates: Vec<PathBuf> = std::env::var_os("RUSTY_HERMES_PYTHON")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(std::iter::once(PathBuf::from("python")))
-        .chain(std::iter::once(PathBuf::from("python3")))
-        .collect();
+    // Ignore MSYS/MinGW Python where wheel installs (numpy) fail or emit POSIX venv layouts.
+    let mut base_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("RUSTY_HERMES_PYTHON") {
+        base_candidates.push(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let py_root = PathBuf::from(local).join("Programs").join("Python");
+            for ver in ["Python312", "Python311", "Python313", "Python314"] {
+                let p = py_root.join(ver).join("python.exe");
+                if p.is_file() {
+                    base_candidates.push(p);
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = PathBuf::from(profile).join("miniconda3").join("python.exe");
+            if p.is_file() {
+                base_candidates.push(p);
+            }
+        }
+    }
+    base_candidates.push(PathBuf::from("python"));
+    base_candidates.push(PathBuf::from("python3"));
+
     let venv_dir = data.join(".venv-plugins");
     for base in &base_candidates {
-        if std::process::Command::new(base)
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        let base_str = base.to_string_lossy().to_ascii_lowercase();
+        if base_str.contains("msys64") || base_str.contains("mingw") {
             continue;
+        }
+        let Ok(out) = std::process::Command::new(base).arg("--version").output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        if venv_dir.exists() {
+            let _ = std::fs::remove_dir_all(&venv_dir);
         }
         let create = std::process::Command::new(base)
             .args(["-m", "venv"])
             .arg(&venv_dir)
             .status();
-        if create.is_err() || !create.ok().map(|s| s.success()).unwrap_or(false) {
+        if !create.map(|s| s.success()).unwrap_or(false) {
             continue;
         }
-        let venv_python = [
+        let Some(venv_python) = [
             venv_dir.join("Scripts").join("python.exe"),
             venv_dir.join("bin").join("python"),
         ]
         .into_iter()
-        .find(|candidate| candidate.is_file())?;
+        .find(|candidate| candidate.is_file()) else {
+            continue;
+        };
         let pip = std::process::Command::new(&venv_python)
             .args(["-m", "pip", "install", "--quiet", "requests", "numpy"])
             .status();
-        if pip.ok().map(|s| s.success()).unwrap_or(false) {
+        if pip.map(|s| s.success()).unwrap_or(false)
+            && python_has_packages(&venv_python, &["requests", "numpy"])
+        {
             return Some(venv_python);
         }
     }

@@ -848,6 +848,13 @@ fn synthesize_elevenlabs_tts(
         .ok_or_else(|| "ElevenLabs TTS benötigt ELEVENLABS_API_KEY.".to_string())?;
     let voice_id =
         tts_config_str(tts_config, &["elevenlabs", "voice_id"]).unwrap_or("21m00Tcm4TlvDq8ikWAM");
+    if voice_id.is_empty()
+        || !voice_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(format!("Ungültige ElevenLabs voice_id '{voice_id}'"));
+    }
     let model_id = tts_config_str(tts_config, &["elevenlabs", "model_id"])
         .unwrap_or("eleven_multilingual_v2");
     let output = base_path.with_extension("mp3");
@@ -2020,7 +2027,7 @@ pub fn run_text_to_speech(
             base_path.clone()
         } else {
             base_path.with_file_name(format!(
-                "{}.{}",
+                "{}_part{}",
                 base_path
                     .file_name()
                     .and_then(|f| f.to_str())

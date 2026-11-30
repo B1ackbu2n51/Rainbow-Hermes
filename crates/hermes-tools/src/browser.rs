@@ -42,6 +42,8 @@ pub struct BrowserSessionSnapshot {
     pub launched: bool,
     pub debug_port: Option<u16>,
     pub user_data_dir: Option<PathBuf>,
+    pub cloud_provider: Option<String>,
+    pub cloud_session_id: Option<String>,
 }
 
 /// Snapshot of the session with the given id (None when unregistered).
@@ -56,6 +58,8 @@ pub async fn session_snapshot(id: &str) -> Option<BrowserSessionSnapshot> {
         launched: s.is_launched(),
         debug_port: s.debug_port(),
         user_data_dir: s.user_data_dir().map(Path::to_path_buf),
+        cloud_provider: s.cloud_provider().map(str::to_string),
+        cloud_session_id: s.cloud_session_id().map(str::to_string),
     })
 }
 
@@ -196,6 +200,15 @@ const EXEC_ACTIONS: &[&str] = &[
 
 /// Runs one `browser_exec` action. Returns the result JSON string (never panics).
 pub async fn run_browser_exec(args: &Value) -> String {
+    let empty = HashMap::new();
+    run_browser_exec_with_configs(args, &empty).await
+}
+
+/// Runs one `browser_exec` action using SQLite/env `configs` for cloud/remote browser routing.
+pub async fn run_browser_exec_with_configs(
+    args: &Value,
+    configs: &HashMap<String, String>,
+) -> String {
     let session_id = args
         .get("session")
         .and_then(Value::as_str)
@@ -211,6 +224,37 @@ pub async fn run_browser_exec(args: &Value) -> String {
 
     let session_arc = get_or_create_session(session_id);
     let mut session = session_arc.lock().await;
+
+    if action != "close" {
+        if action == "navigate" || action == "goto_url" {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.is_empty() {
+                return err_json(format!("Fehler: 'url' fehlt für action={action}"));
+            }
+        } else if action == "js"
+            && args.get("expression").and_then(Value::as_str).unwrap_or("").is_empty()
+        {
+            return err_json("Fehler: 'expression' fehlt für action=js");
+        } else if action == "fill_input"
+            && (args.get("selector").and_then(Value::as_str).unwrap_or("").is_empty()
+                || args
+                    .get("text")
+                    .or_else(|| args.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty())
+        {
+            return err_json("Fehler: 'selector' und 'text' fehlen für action=fill_input");
+        } else if action == "click_at_xy"
+            && (args.get("x").and_then(Value::as_f64).is_none()
+                || args.get("y").and_then(Value::as_f64).is_none())
+        {
+            return err_json("Fehler: 'x' und 'y' fehlen für action=click_at_xy");
+        }
+        if let Err(e) = session.ensure_launched_with_configs(configs).await {
+            return err_json(e);
+        }
+    }
 
     match action {
         "navigate" | "goto_url" => {
@@ -372,9 +416,20 @@ pub async fn run_browser_exec(args: &Value) -> String {
 
         "close" => {
             let port = session.debug_port();
+            let cloud_info = session
+                .cloud_provider()
+                .zip(session.cloud_session_id())
+                .map(|(p, sid)| (p.to_string(), sid.to_string()));
             match session.close() {
                 Ok(()) => {
                     BROWSER_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(session_id); // drop the (now un-launched) registry entry
+                    drop(session);
+                    if let Some((provider, sid)) = cloud_info {
+                        let _ = crate::cloud_browser::close_cloud_browser_session(
+                            &provider, &sid, configs,
+                        )
+                        .await;
+                    }
                     json!({ "success": true, "session": session_id, "debug_port": port }).to_string()
                 }
                 Err(e) => err_json(e),
@@ -1058,10 +1113,17 @@ pub async fn run_browser_vault(args: &Value) -> String {
                         return !id_match;
                     }
                     let row_host = row.get("host").and_then(Value::as_str).unwrap_or("");
+                    let row_url_host = row
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(|u| reqwest::Url::parse(u).ok())
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
                     let row_label = row.get("label").and_then(Value::as_str).unwrap_or("");
                     let host_match = provider.eq_ignore_ascii_case(host)
                         || row_host.eq_ignore_ascii_case(host)
-                        || row_label.to_lowercase().contains(&host.to_lowercase());
+                        || (!row_url_host.is_empty() && row_url_host.eq_ignore_ascii_case(host))
+                        || row_label.eq_ignore_ascii_case(host);
                     if !host_match {
                         return true;
                     }
@@ -1699,5 +1761,163 @@ mod tests {
         srv.abort();
         let _ = run_browser_exec(&json!({ "action": "close", "session": session })).await;
         std::fs::remove_dir_all(&tmp_home).ok();
+    }
+
+    #[tokio::test]
+    async fn browser_exec_with_configs_launches_cloud_browserbase_cdp_and_releases_on_close() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Mock CDP WebSocket server
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let cdp_methods = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let cdp_srv = std::sync::Arc::clone(&cdp_methods);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                let log = std::sync::Arc::clone(&cdp_srv);
+                tokio::spawn(async move {
+                    if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                        let (mut tx, mut rx) = ws.split();
+                        while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = rx.next().await {
+                            if let Ok(req) = serde_json::from_str::<Value>(txt.as_ref()) {
+                                let id = req["id"].as_u64().unwrap_or(1);
+                                let method = req["method"].as_str().unwrap_or("").to_string();
+                                log.lock().await.push(method.clone());
+                                let result = if method == "Runtime.evaluate" {
+                                    json!({ "result": { "type": "string", "value": "cloud-js-ok" } })
+                                } else if method == "Page.navigate" {
+                                    json!({ "frameId": "f1" })
+                                } else {
+                                    json!({})
+                                };
+                                let reply = json!({ "id": id, "result": result }).to_string();
+                                let _ = tx.send(tokio_tungstenite::tungstenite::Message::text(reply)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2) Mock Browserbase REST API (create session -> returns ws://127.0.0.1:{ws_port}; close -> logs release)
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_reqs = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let http_srv = std::sync::Arc::clone(&http_reqs);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = http_listener.accept().await {
+                let log = std::sync::Arc::clone(&http_srv);
+                let ws_url = format!("ws://127.0.0.1:{ws_port}/devtools/browser/bb1");
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break raw.len(); }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    }).unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    log.lock().await.push(head.lines().next().unwrap_or("").to_string());
+                    let body = json!({ "id": "bb_e2e_1", "connectUrl": ws_url }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfgs = std::collections::HashMap::new();
+        cfgs.insert("browser.backend".into(), "browserbase".into());
+        cfgs.insert("browser.allow_private_endpoints".into(), "true".into());
+        cfgs.insert("BROWSERBASE_API_KEY".into(), "bb-e2e-key".into());
+        cfgs.insert("browser.browserbase_api_url".into(), format!("http://127.0.0.1:{http_port}"));
+
+        let sid = format!("cloud-e2e-{}", uuid::Uuid::new_v4().simple());
+        forget_session(&sid);
+
+        let nav = parse(&run_browser_exec_with_configs(
+            &json!({"action":"navigate","url":"https://example.org","session":sid}),
+            &cfgs,
+        ).await);
+        assert_eq!(nav["success"], true, "{nav}");
+
+        let js = parse(&run_browser_exec_with_configs(
+            &json!({"action":"js","expression":"'ok'","session":sid}),
+            &cfgs,
+        ).await);
+        assert_eq!(js["success"], true, "{js}");
+        assert_eq!(js["result"], "cloud-js-ok");
+
+        let closed = parse(&run_browser_exec_with_configs(
+            &json!({"action":"close","session":sid}),
+            &cfgs,
+        ).await);
+        assert_eq!(closed["success"], true, "{closed}");
+
+        let methods = cdp_methods.lock().await;
+        assert!(methods.contains(&"Page.navigate".to_string()));
+        assert!(methods.contains(&"Runtime.evaluate".to_string()));
+
+        let reqs = http_reqs.lock().await;
+        assert!(reqs.iter().any(|r| r.contains("POST /v1/sessions ")));
+        assert!(reqs.iter().any(|r| r.contains("POST /v1/sessions/bb_e2e_1 ")));
+    }
+
+    #[tokio::test]
+    async fn browser_vault_delete_by_host_ignores_substring_lookalikes() {
+        let tmp = std::env::temp_dir().join(format!("hermes-vault-del-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _guard = EnvGuard::set("RUSTY_HERMES_HOME", tmp.to_str().unwrap());
+
+        let u = parse(&run_browser_vault(&json!({ "action": "unlock" })).await);
+        assert_eq!(u["success"], true, "{u}");
+
+        let s1 = parse(
+            &run_browser_vault(&json!({
+                "action": "save_login",
+                "host": "example.com",
+                "username": "alice@example.com",
+                "password": "p1"
+            }))
+            .await,
+        );
+        assert_eq!(s1["success"], true, "{s1}");
+
+        let s2 = parse(
+            &run_browser_vault(&json!({
+                "action": "save_login",
+                "host": "evil-example.com",
+                "username": "bob@evil-example.com",
+                "password": "p2"
+            }))
+            .await,
+        );
+        assert_eq!(s2["success"], true, "{s2}");
+
+        let del = parse(&run_browser_vault(&json!({ "action": "delete", "host": "example.com" })).await);
+        assert_eq!(del["success"], true, "{del}");
+
+        let list = parse(&run_browser_vault(&json!({ "action": "list" })).await);
+        let creds = list["credentials"].as_array().unwrap();
+        assert_eq!(creds.len(), 1, "expected only evil-example.com to remain: {list}");
+        let handle = creds[0]["handle"].as_str().unwrap();
+        let insp = parse(&run_browser_vault(&json!({ "action": "inspect", "handle": handle })).await);
+        assert_eq!(insp["host"], "evil-example.com", "{insp}");
+
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

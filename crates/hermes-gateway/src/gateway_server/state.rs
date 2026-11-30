@@ -102,9 +102,66 @@ pub struct PlatformState {
     pub(super) handles: Vec<tokio::task::JoinHandle<()>>,
     /// Slack-Ingress ist HTTP-basiert → separater Zugriff für die Events-Route.
     pub(super) slack_adapter: Option<Arc<hermes_platforms::slack::SlackAdapter>>,
+    pub(super) whatsapp_cloud_adapter:
+        Option<Arc<hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter>>,
+    pub(super) line_adapter: Option<Arc<hermes_platforms::line::LineAdapter>>,
+    pub(super) teams_adapter: Option<Arc<hermes_platforms::teams::TeamsAdapter>>,
+    pub(super) google_chat_adapter:
+        Option<Arc<hermes_platforms::google_chat::GoogleChatAdapter>>,
+    pub(super) bluebubbles_adapter:
+        Option<Arc<hermes_platforms::bluebubbles::BlueBubblesAdapter>>,
     /// WP-2.3 P2: Plattformen, deren Bridge-Adapter gerade asynchron geladen wird
     /// (der Consumer muss starten, auch wenn noch kein nativer Adapter registriert ist).
     pub(super) pending_bridge: Vec<String>,
+}
+
+fn split_csv_keys(configs: &std::collections::HashMap<String, String>, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(raw) = configs.get(*k) {
+            for part in raw.split(',') {
+                let s = part.trim();
+                if !s.is_empty() && !out.iter().any(|x: &String| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn register_native_adapter<A: hermes_platforms::PlatformAdapter + 'static>(
+    name: &'static str,
+    runner: &Arc<hermes_platforms::BotRunner>,
+    adapter: &Arc<A>,
+    supports_react: bool,
+) {
+    use hermes_agent::platform_registry as pr;
+    let send_a = Arc::clone(adapter);
+    let react_fn = if supports_react {
+        let react_a = Arc::clone(adapter);
+        Some(Arc::new(move |chat_id: &str, message_id: &str, emoji: &str| {
+            let c = chat_id.to_string();
+            let m = message_id.to_string();
+            let e = emoji.to_string();
+            let a = Arc::clone(&react_a);
+            Box::pin(async move { a.react(&c, &m, &e).await })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        }) as pr::ReactFn)
+    } else {
+        None
+    };
+    pr::register_platform_sender(pr::PlatformSender {
+        name,
+        send_fn: Arc::new(move |chat_id, content| {
+            let c = chat_id.to_string();
+            let t = content.to_string();
+            let a = Arc::clone(&send_a);
+            Box::pin(async move { a.send(&c, &t).await })
+        }),
+        react_fn,
+    });
+    runner.add_adapter(Arc::clone(adapter) as Arc<dyn hermes_platforms::PlatformAdapter>);
 }
 
 impl PlatformState {
@@ -119,6 +176,17 @@ impl PlatformState {
             Arc::clone(agent),
         ));
         let mut slack_adapter: Option<Arc<hermes_platforms::slack::SlackAdapter>> = None;
+        let mut whatsapp_cloud_adapter: Option<
+            Arc<hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter>,
+        > = None;
+        let mut line_adapter: Option<Arc<hermes_platforms::line::LineAdapter>> = None;
+        let mut teams_adapter: Option<Arc<hermes_platforms::teams::TeamsAdapter>> = None;
+        let mut google_chat_adapter: Option<
+            Arc<hermes_platforms::google_chat::GoogleChatAdapter>,
+        > = None;
+        let mut bluebubbles_adapter: Option<
+            Arc<hermes_platforms::bluebubbles::BlueBubblesAdapter>,
+        > = None;
 
         // WP-2.3 P2: Bridge-Handles (asynchron geladene Python-Adapter) + Pending-Liste.
         let mut bridge_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -322,12 +390,17 @@ impl PlatformState {
                             .collect()
                     })
                     .unwrap_or_default();
-                let adapter = Arc::new(hermes_platforms::matrix::MatrixAdapter::new(
-                    hs,
-                    token,
-                    configs.get("matrix.user_id").map(String::as_str),
-                    rooms,
-                ));
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "matrix");
+                let adapter = Arc::new(
+                    hermes_platforms::matrix::MatrixAdapter::new(
+                        hs,
+                        token,
+                        configs.get("matrix.user_id").map(String::as_str),
+                        rooms,
+                    )
+                    .with_allowed_senders(allowed_senders),
+                );
                 let send_a = Arc::clone(&adapter);
                 let react_a = Arc::clone(&adapter);
                 pr::register_platform_sender(pr::PlatformSender {
@@ -358,7 +431,23 @@ impl PlatformState {
             {
                 spawn_bridge("signal");
             } else {
-                let adapter = Arc::new(hermes_platforms::signal::SignalAdapter::new(api_url, phone));
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "signal");
+                let allowed_groups: Vec<String> = configs
+                    .get("signal.group_allow_from")
+                    .or_else(|| configs.get("signal.allowed_groups"))
+                    .map(|s| {
+                        s.split(',')
+                            .map(|g| g.trim().to_string())
+                            .filter(|g| !g.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let adapter = Arc::new(
+                    hermes_platforms::signal::SignalAdapter::new(api_url, phone)
+                        .with_allowed_senders(allowed_senders)
+                        .with_allowed_groups(allowed_groups),
+                );
                 let send_a = Arc::clone(&adapter);
                 let react_a = Arc::clone(&adapter);
                 pr::register_platform_sender(pr::PlatformSender {
@@ -402,31 +491,338 @@ impl PlatformState {
             }
         }
 
-        // WP-2.3 P2: Die übrigen Upstream-Plattformen routen auf die Bridge, sobald sie
-        // aktiviert sind (`{platform}.enabled`) — es gibt für sie keinen nativen Adapter.
-        for name in hermes_plugins::platform_selection::UPSTREAM_PLATFORMS_WITH_ADAPTER {
-            if hermes_plugins::platform_selection::NATIVE_PLATFORMS.contains(name) {
-                continue;
+        if hermes_platforms::config_bool(&configs, "whatsapp.enabled") {
+            if hermes_plugins::platform_selection::select_backend(&configs, "whatsapp")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("whatsapp");
+            } else {
+                let url = configs
+                    .get("whatsapp.bridge_url")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("http://127.0.0.1:3001");
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "whatsapp");
+                let allowed_groups = split_csv_keys(
+                    &configs,
+                    &["whatsapp.group_allow_from", "whatsapp.allowed_groups"],
+                );
+                let adapter = Arc::new(
+                    hermes_platforms::whatsapp::WhatsAppAdapter::new(
+                        url,
+                        configs.get("whatsapp.bridge_token").map(String::as_str),
+                        configs.get("whatsapp.own_jid").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders)
+                    .with_allowed_groups(allowed_groups),
+                );
+                register_native_adapter("whatsapp", &runner, &adapter, true);
             }
+        }
+        if hermes_platforms::config_bool(&configs, "whatsapp_cloud.enabled")
+            && let Some(token) = configs
+                .get("whatsapp_cloud.access_token")
+                .filter(|s| !s.trim().is_empty())
+            && let Some(phone_id) = configs
+                .get("whatsapp_cloud.phone_number_id")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "whatsapp_cloud")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("whatsapp_cloud");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "whatsapp_cloud");
+                let adapter = Arc::new(
+                    hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter::new(
+                        token,
+                        phone_id,
+                        configs
+                            .get("whatsapp_cloud.app_secret")
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs
+                            .get("whatsapp_cloud.verify_token")
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs.get("whatsapp_cloud.api_base").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders),
+                );
+                register_native_adapter("whatsapp_cloud", &runner, &adapter, true);
+                whatsapp_cloud_adapter = Some(adapter);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "teams.enabled")
+            && let Some(app_id) = configs
+                .get("teams.app_id")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "teams")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("teams");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "teams");
+                let allowed_channels = split_csv_keys(&configs, &["teams.allowed_channels"]);
+                let adapter = Arc::new(
+                    hermes_platforms::teams::TeamsAdapter::new(
+                        app_id,
+                        configs
+                            .get("teams.app_password")
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs
+                            .get("teams.webhook_secret")
+                            .or_else(|| configs.get("messaging.teams.webhook_secret"))
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs.get("teams.oauth_url").map(String::as_str),
+                        configs.get("teams.service_url").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders)
+                    .with_allowed_channels(allowed_channels),
+                );
+                register_native_adapter("teams", &runner, &adapter, false);
+                teams_adapter = Some(adapter);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "google_chat.enabled") {
+            if hermes_plugins::platform_selection::select_backend(&configs, "google_chat")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("google_chat");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "google_chat");
+                let allowed_spaces = split_csv_keys(
+                    &configs,
+                    &["google_chat.allowed_spaces", "google_chat.spaces"],
+                );
+                let adapter = Arc::new(
+                    hermes_platforms::google_chat::GoogleChatAdapter::new(
+                        configs
+                            .get("google_chat.verification_token")
+                            .or_else(|| configs.get("messaging.google_chat.webhook_secret"))
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs.get("google_chat.access_token").map(String::as_str),
+                        configs.get("google_chat.webhook_url").map(String::as_str),
+                        configs.get("google_chat.api_base").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders)
+                    .with_allowed_spaces(allowed_spaces),
+                );
+                register_native_adapter("google_chat", &runner, &adapter, false);
+                google_chat_adapter = Some(adapter);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "irc.enabled")
+            && let Some(server) = configs.get("irc.server").filter(|s| !s.trim().is_empty())
+            && let Some(nick) = configs.get("irc.nick").filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "irc")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("irc");
+            } else {
+                let use_tls = configs
+                    .get("irc.use_tls")
+                    .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+                    .unwrap_or(true);
+                let port = configs
+                    .get("irc.port")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .unwrap_or(if use_tls { 6697 } else { 6667 });
+                let adapter = Arc::new(hermes_platforms::irc::IrcAdapter::new(
+                    hermes_platforms::irc::IrcConfig {
+                        server: server.trim().to_string(),
+                        port,
+                        nick: nick.trim().to_string(),
+                        password: configs
+                            .get("irc.password")
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned(),
+                        channels: split_csv_keys(&configs, &["irc.channels"]),
+                        use_tls,
+                        allowed_senders: hermes_platforms::configured_allowlist_entries(
+                            &configs, "irc",
+                        ),
+                    },
+                ));
+                register_native_adapter("irc", &runner, &adapter, false);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "line.enabled")
+            && let Some(token) = configs
+                .get("line.channel_access_token")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "line")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("line");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "line");
+                let adapter = Arc::new(
+                    hermes_platforms::line::LineAdapter::new(
+                        token,
+                        configs
+                            .get("line.channel_secret")
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        configs.get("line.api_base").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders),
+                );
+                register_native_adapter("line", &runner, &adapter, false);
+                line_adapter = Some(adapter);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "mattermost.enabled")
+            && let Some(url) = configs
+                .get("mattermost.url")
+                .filter(|s| !s.trim().is_empty())
+            && let Some(token) = configs
+                .get("mattermost.token")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "mattermost")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("mattermost");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "mattermost");
+                let allowed_channels =
+                    split_csv_keys(&configs, &["mattermost.allowed_channels"]);
+                let adapter = Arc::new(
+                    hermes_platforms::mattermost::MattermostAdapter::new(url, token)
+                        .with_allowed_senders(allowed_senders)
+                        .with_allowed_channels(allowed_channels),
+                );
+                register_native_adapter("mattermost", &runner, &adapter, true);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "ntfy.enabled")
+            && let Some(topic) = configs
+                .get("ntfy.topic")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "ntfy")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("ntfy");
+            } else {
+                let server_url = configs
+                    .get("ntfy.server_url")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("https://ntfy.sh");
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "ntfy");
+                let adapter = Arc::new(
+                    hermes_platforms::ntfy::NtfyAdapter::new(
+                        server_url,
+                        topic,
+                        configs.get("ntfy.token").map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders),
+                );
+                register_native_adapter("ntfy", &runner, &adapter, false);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "bluebubbles.enabled")
+            && let Some(url) = configs
+                .get("bluebubbles.server_url")
+                .filter(|s| !s.trim().is_empty())
+            && let Some(pw) = configs
+                .get("bluebubbles.password")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "bluebubbles")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("bluebubbles");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "bluebubbles");
+                let adapter = Arc::new(
+                    hermes_platforms::bluebubbles::BlueBubblesAdapter::new(
+                        url,
+                        pw,
+                        configs
+                            .get("bluebubbles.webhook_secret")
+                            .or_else(|| configs.get("messaging.bluebubbles.webhook_secret"))
+                            .map(String::as_str),
+                    )
+                    .with_allowed_senders(allowed_senders),
+                );
+                register_native_adapter("bluebubbles", &runner, &adapter, true);
+                bluebubbles_adapter = Some(adapter);
+            }
+        }
+        if hermes_platforms::config_bool(&configs, "simplex.enabled")
+            && let Some(ws_url) = configs
+                .get("simplex.ws_url")
+                .filter(|s| !s.trim().is_empty())
+        {
+            if hermes_plugins::platform_selection::select_backend(&configs, "simplex")
+                == hermes_plugins::platform_selection::PlatformBackend::Bridge
+            {
+                spawn_bridge("simplex");
+            } else {
+                let allowed_senders =
+                    hermes_platforms::configured_allowlist_entries(&configs, "simplex");
+                let adapter = Arc::new(
+                    hermes_platforms::simplex::SimplexAdapter::new(ws_url)
+                        .with_allowed_senders(allowed_senders),
+                );
+                register_native_adapter("simplex", &runner, &adapter, false);
+            }
+        }
+
+        // WP-2.3 P2: Die übrigen Upstream-Plattformen routen auf die Bridge (inkl. explizitem
+        // `{platform}.backend = "bridge"` auf nativen Plattformen), sobald `{platform}.enabled`.
+        for name in hermes_plugins::platform_selection::UPSTREAM_PLATFORMS_WITH_ADAPTER {
             if !hermes_platforms::config_bool(&configs, &format!("{name}.enabled")) {
                 continue;
             }
-            if hermes_plugins::platform_selection::select_backend(&configs, name)
-                != hermes_plugins::platform_selection::PlatformBackend::Bridge
+            let backend = hermes_plugins::platform_selection::select_backend(&configs, name);
+            if hermes_plugins::platform_selection::NATIVE_PLATFORMS.contains(name)
+                && backend != hermes_plugins::platform_selection::PlatformBackend::Bridge
             {
+                continue;
+            }
+            if backend != hermes_plugins::platform_selection::PlatformBackend::Bridge {
                 tracing::debug!(
                     platform = name,
                     "explizites '{name}.backend=native' ohne nativen Adapter — übersprungen"
                 );
                 continue;
             }
-            spawn_bridge(name);
+            // Vermeide doppeltes Bridge-Spawning, falls der obige Block schon gespawnt hat.
+            if !pending_bridge.iter().any(|p| p == name)
+                && let Some(handle) = Self::spawn_bridge_platform(&runner, name, &configs)
+            {
+                bridge_handles.push(handle);
+                pending_bridge.push(name.to_string());
+            }
         }
 
         Self {
             runner: Some(runner),
             handles: bridge_handles,
             slack_adapter,
+            whatsapp_cloud_adapter,
+            line_adapter,
+            teams_adapter,
+            google_chat_adapter,
+            bluebubbles_adapter,
             pending_bridge,
         }
     }
@@ -493,6 +889,10 @@ impl AppState {
         remote_manager: Arc<RemoteSessionManager>,
         port: u16,
     ) -> Self {
+        static OS_CU_INIT: std::sync::Once = std::sync::Once::new();
+        OS_CU_INIT.call_once(|| {
+            hermes_tools::computer_use::install_native_os_computer_use_if_unset();
+        });
         let (tx, _rx) = tokio::sync::broadcast::channel(256);
         // Phase 1: Clarify-Event-Hook — UI wird bei Registrierung einer Clarify-Anfrage informiert.
         let clarify_tx = tx.clone();
@@ -704,6 +1104,11 @@ impl AppState {
         }
         ps.runner = fresh.runner;
         ps.slack_adapter = fresh.slack_adapter;
+        ps.whatsapp_cloud_adapter = fresh.whatsapp_cloud_adapter;
+        ps.line_adapter = fresh.line_adapter;
+        ps.teams_adapter = fresh.teams_adapter;
+        ps.google_chat_adapter = fresh.google_chat_adapter;
+        ps.bluebubbles_adapter = fresh.bluebubbles_adapter;
         ps.pending_bridge = fresh.pending_bridge;
         ps.runner
             .as_ref()
@@ -1008,15 +1413,24 @@ impl AppState {
 
         // Externe HMAC-signierte Webhook-Ingress-Endpunkte (prüfen eigene kryptografische Signatur im Handler).
         let is_login_post = req_method == axum::http::Method::POST && req_path == "/api/auth/login";
-        let is_signed_external_ingress = req_method == axum::http::Method::POST
-            && (req_path == "/api/platforms/slack/events"
-                || req_path
+        let is_signed_external_ingress = (req_method == axum::http::Method::GET
+            && req_path == "/api/platforms/whatsapp_cloud/webhook")
+            || (req_method == axum::http::Method::POST
+                && (matches!(
+                    req_path.as_str(),
+                    "/api/platforms/slack/events"
+                        | "/api/platforms/whatsapp_cloud/webhook"
+                        | "/api/platforms/line/webhook"
+                        | "/api/platforms/teams/messages"
+                        | "/api/platforms/google_chat/events"
+                        | "/api/platforms/bluebubbles/webhook"
+                ) || req_path
                     .strip_prefix("/api/webhooks/")
                     .is_some_and(|route| {
                         !route.is_empty()
                             && !route.contains('/')
                             && !matches!(route, "routes" | "events" | "outbound")
-                    }));
+                    })));
 
         if peer.ip().is_loopback() {
             // CSRF-/DNS-Rebinding-Schutz: gilt auch bei Cookie-Auth (nur expliziter Authorization: Bearer/Basic Header überspringt Origin-Checks).
@@ -1056,7 +1470,24 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+            let mcp_http_requires_auth = if req_path == "/api/mcp/serve" {
+                let cur = state.db.current();
+                let allow_write = cur
+                    .get_config("mcp.server.allow_write")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+                let all_tools = cur
+                    .get_config("mcp.server.all_tools")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+                expected_api_token.is_some() || allow_write || all_tools
+            } else {
+                false
+            };
             let mode_enforces_loopback = matches!(auth_mode.as_str(), "basic" | "self_hosted")
+                || mcp_http_requires_auth
                 || (require_loopback_token && expected_api_token.is_some());
             if mode_enforces_loopback && !has_valid_auth {
                 let mut builder = axum::response::Response::builder()
@@ -1145,15 +1576,14 @@ impl AppState {
         }
     }
 
-    /// F-15: Konstant-time String-Vergleich (Timing-Seitenkanal vermeiden).
+    /// F-15: Längen- und inhaltskonstanter Vergleich über SHA-256-Digests (kein Timing-/Längen-Orakel).
     pub(super) fn constant_time_eq(a: &str, b: &str) -> bool {
-        let (ab, bb) = (a.as_bytes(), b.as_bytes());
-        if ab.len() != bb.len() {
-            return false;
-        }
+        use sha2::Digest as _;
+        let da = sha2::Sha256::digest(a.as_bytes());
+        let db = sha2::Sha256::digest(b.as_bytes());
         let mut diff: u8 = 0;
-        for i in 0..ab.len() {
-            diff |= ab[i] ^ bb[i];
+        for i in 0..32 {
+            diff |= da[i] ^ db[i];
         }
         diff == 0
     }

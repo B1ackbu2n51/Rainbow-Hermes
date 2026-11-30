@@ -69,22 +69,35 @@ pub struct SearchOptions {
 
 /// Führt eine Datei-/Content-Suche aus und liefert ein formatiertes Ergebnis.
 pub fn search_files(opts: &SearchOptions) -> Result<String> {
+    let default_guard =
+        crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+    search_files_with_guardrails(opts, &default_guard)
+}
+
+/// Wie [`search_files`], aber mit expliziter [`GuardrailConfig`] aus der aktiven Laufzeitkonfiguration.
+pub fn search_files_with_guardrails(
+    opts: &SearchOptions,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
     let base = Path::new(&opts.path);
     if !base.exists() {
         return Err(anyhow!("Pfad existiert nicht: {}", opts.path));
     }
 
     if opts.target == "files" {
-        search_files_mode(opts, base)
+        search_files_mode(opts, base, guard)
     } else {
-        search_content_mode(opts, base)
+        search_content_mode(opts, base, guard)
     }
 }
 
-fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
+fn search_files_mode(
+    opts: &SearchOptions,
+    base: &Path,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
     let re = regex::Regex::new(&glob_to_regex(&opts.pattern))
         .with_context(|| format!("Ungültiges Glob-Pattern: {}", opts.pattern))?;
-    let default_guard = crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
     let mut hits: Vec<String> = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
@@ -94,7 +107,7 @@ fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
             continue;
         }
         let p = entry.path();
-        if default_guard.path_blocked(&p.to_string_lossy()) {
+        if guard.path_blocked(&p.to_string_lossy()) {
             continue;
         }
         // Junk-Verzeichnisse überspringen
@@ -134,7 +147,11 @@ fn search_files_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
     }
 }
 
-fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
+fn search_content_mode(
+    opts: &SearchOptions,
+    base: &Path,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
     let re = regex::Regex::new(&opts.pattern)
         .with_context(|| format!("Ungültiges Regex-Pattern: {}", opts.pattern))?;
     let glob_re = opts
@@ -144,7 +161,6 @@ fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
         .transpose()
         .context("Ungültiger file_glob")?;
 
-    let default_guard = crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
     let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
 
     for entry in walkdir::WalkDir::new(base)
@@ -155,7 +171,7 @@ fn search_content_mode(opts: &SearchOptions, base: &Path) -> Result<String> {
             continue;
         }
         let p = entry.path();
-        if default_guard.path_blocked(&p.to_string_lossy()) {
+        if guard.path_blocked(&p.to_string_lossy()) {
             continue;
         }
         let rel = p.strip_prefix(base).unwrap_or(p);
@@ -307,9 +323,11 @@ pub fn patch_file(
 
     let file_norm: Vec<String> = file_lines.iter().map(|l| normalize_line(l)).collect();
     let mut matches: Vec<(usize, usize)> = Vec::new(); // (start_idx, end_idx_exclusive)
-    for i in 0..file_norm.len().saturating_sub(old_norm.len()) + 1 {
-        if file_norm[i..i + old_norm.len()] == old_norm[..] {
-            matches.push((i, i + old_norm.len()));
+    if !old_norm.is_empty() && old_norm.len() <= file_norm.len() {
+        for i in 0..=file_norm.len() - old_norm.len() {
+            if file_norm[i..i + old_norm.len()] == old_norm[..] {
+                matches.push((i, i + old_norm.len()));
+            }
         }
     }
 
@@ -493,6 +511,23 @@ mod tests {
         assert!(updated.contains("Fußzeile ✓"), "{updated}");
         assert!(!updated.contains("erste   Zeile"), "{updated}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_patch_fuzzy_longer_than_file_no_panic() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("short.txt");
+        std::fs::write(&p, "only one line\n").unwrap();
+        let err = patch_file(
+            p.to_str().unwrap(),
+            "line one\nline two\nline three\nline four\n",
+            "x",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("nicht gefunden"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

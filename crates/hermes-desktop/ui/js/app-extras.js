@@ -488,7 +488,7 @@ async function runChatSearch() {
         if (!d.ok) { countEl.textContent = 'Fehler: ' + (d.error || '?'); return; }
         const results = d.results || [];
         countEl.textContent = results.length + ' Treffer';
-        resBox.innerHTML = results.map(h => '<div class="dropdown-item" style="white-space:normal;" onclick="jumpToSearchResult(' + h.message_id + ', \'' + escapeHtml(h.session_id) + '\')"><strong>' + escapeHtml(h.session_id) + '</strong> <span style="font-size:0.7rem; color:var(--text-secondary);">[' + escapeHtml(h.role) + ']</span><br><span style="font-size:0.75rem;">' + escapeHtml(h.snippet) + '</span></div>').join('') || '<div style="padding:0.6rem; font-size:0.8rem; color:var(--text-secondary);">Keine Treffer</div>';
+        resBox.innerHTML = results.map(h => '<div class="dropdown-item" style="white-space:normal;" data-mid="' + Number(h.message_id || 0) + '" data-sid="' + escapeHtml(h.session_id) + '" onclick="jumpToSearchResult(Number(this.dataset.mid), this.dataset.sid)"><strong>' + escapeHtml(h.session_id) + '</strong> <span style="font-size:0.7rem; color:var(--text-secondary);">[' + escapeHtml(h.role) + ']</span><br><span style="font-size:0.75rem;">' + escapeHtml(h.snippet) + '</span></div>').join('') || '<div style="padding:0.6rem; font-size:0.8rem; color:var(--text-secondary);">Keine Treffer</div>';
         resBox.style.display = 'block';
     } catch (e) { countEl.textContent = 'Fehler: ' + e.message; }
 }
@@ -900,7 +900,7 @@ async function renderAgentsPanel() {
         list.forEach(it => { (groups[it.parent_session_id || '?'] = groups[it.parent_session_id || '?'] || []).push(it); });
         tree.innerHTML = Object.entries(groups).map(([pid, items]) => '<div style="border:1px solid var(--border); border-radius:8px; padding:0.6rem;">' +
             '<div style="font-weight:bold; font-size:0.85rem; margin-bottom:0.4rem;">📌 Parent-Session: ' + escapeHtml(pid) + '</div>' +
-            items.map(it => '<div class="dropdown-item" style="white-space:normal;" onclick="openAgentSession(\'' + escapeHtml(it.child_session_id || '') + '\')">' +
+            items.map(it => '<div class="dropdown-item" style="white-space:normal;" data-sid="' + escapeHtml(it.child_session_id || '') + '" onclick="openAgentSession(this.dataset.sid)">' +
                 '<strong>' + agentStatusIcon(it.status) + ' ' + escapeHtml((it.goal || (it.id || '').slice(0, 12))).slice(0, 90) + '</strong><br>' +
                 '<span style="font-size:0.7rem; color:var(--text-secondary);">→ ' + escapeHtml(it.child_session_id || '?') + ' (' + escapeHtml(it.status || 'unknown') + ')</span></div>').join('') +
             '</div>').join('');

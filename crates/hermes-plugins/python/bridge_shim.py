@@ -535,9 +535,17 @@ def _prepare_sys_path(plugin_dir: str, extra_sys_path: list[str], adapter: bool)
         if entry and os.path.isdir(entry) and entry not in sys.path:
             sys.path.append(entry)
     if adapter:
-        current = plugin_dir
+        if plugin_dir not in sys.path:
+            sys.path.append(plugin_dir)
+        # Walk parents to expose package roots (e.g. parent of `plugins/`), but skip
+        # `plugins/platforms` itself so adapter dir names (`discord/`, `slack/`) cannot
+        # shadow third-party PyPI packages (`import discord`).
+        current = os.path.dirname(plugin_dir)
         while True:
-            if current not in sys.path:
+            if (
+                os.path.basename(current) != "platforms"
+                and current not in sys.path
+            ):
                 sys.path.append(current)
             parent = os.path.dirname(current)
             if parent == current:
@@ -568,8 +576,13 @@ def _import_adapter(plugin_dir: str, module_name: str) -> types.ModuleType:
     resolve against sibling files. The underscore-prefixed package name can never shadow a
     stdlib or third-party module, and the adapter dir itself stays on sys.path for bare
     sibling imports."""
+    if not module_name or os.path.isabs(module_name) or "/" in module_name or "\\" in module_name or ".." in module_name:
+        raise ValueError(f"invalid adapter module name: {module_name!r}")
     file_name = module_name if module_name.endswith(".py") else f"{module_name}.py"
-    adapter_file = os.path.join(plugin_dir, file_name)
+    real_plugin = os.path.realpath(plugin_dir)
+    adapter_file = os.path.realpath(os.path.join(real_plugin, file_name))
+    if os.path.commonpath([real_plugin, adapter_file]) != real_plugin:
+        raise ValueError(f"adapter path escapes plugin directory: {module_name!r}")
     if not os.path.isfile(adapter_file):
         raise FileNotFoundError(f"adapter module not found: {adapter_file}")
     mod_name = file_name[:-3]

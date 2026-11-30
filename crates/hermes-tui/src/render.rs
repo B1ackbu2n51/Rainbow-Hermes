@@ -278,6 +278,9 @@ fn render_hints(state: &TuiState, frame: &mut Frame, area: Rect) {
         Mode::Approval { .. } => "Zahlentaste antworten · Esc überspringen",
         Mode::Clarify { .. } => "Zahlentaste wählen · Enter bestätigen · Esc abbrechen",
     };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let buf = frame.buffer_mut();
     for (x, ch) in hint.chars().enumerate() {
         if x as u16 + area.x >= area.right() {
@@ -390,7 +393,10 @@ fn parse_inline_spans(line: &str) -> Vec<ratatui::text::Span<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_markdown_lines;
+    use super::{render, render_markdown_lines};
+    use crate::state::{ModelOption, Mode, SessionInfo, SkillEntry, TuiState};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::style::{Color, Modifier};
 
     #[test]
@@ -403,5 +409,61 @@ mod tests {
         assert!(lines[1].spans.iter().any(|s| s.content == "fett" && s.style.add_modifier.contains(Modifier::BOLD)));
         assert!(lines[1].spans.iter().any(|s| s.content == "code" && s.style.fg == Some(Color::Yellow)));
         assert_eq!(lines[3].spans[0].style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn render_handles_zero_and_tiny_rects_across_all_modes_without_panic() {
+        let mut s = TuiState::new();
+        s.input = "Hallo Ümlaute €".to_string();
+        let modes = vec![
+            Mode::Chat,
+            Mode::Sessions,
+            Mode::ModelPicker {
+                options: vec![ModelOption {
+                    id: "m1".into(),
+                    label: "Modell".into(),
+                    provider: "p".into(),
+                }],
+                cursor: 0,
+                filter: String::new(),
+            },
+            Mode::SkillsStatus {
+                skills: vec![SkillEntry {
+                    name: "s".into(),
+                    description: "d".into(),
+                    enabled: true,
+                }],
+                toolsets: vec![("web".into(), true)],
+                cursor: 0,
+            },
+            Mode::Approval {
+                prompt_id: "p1".into(),
+                options: vec!["approve".into(), "deny".into()],
+            },
+            Mode::Clarify {
+                id: "c1".into(),
+                questions: vec![serde_json::json!({
+                    "qid": "q1",
+                    "question": "Frage?",
+                    "choices": ["A", "B"]
+                })],
+                current: 0,
+                selected: vec![0],
+                answers: Default::default(),
+            },
+        ];
+        s.sessions.push(SessionInfo {
+            id: "sess-1".into(),
+            title: "Titel".into(),
+            updated_at: None,
+        });
+
+        for mode in modes {
+            s.mode = mode;
+            for (w, h) in [(0, 0), (1, 1), (10, 2), (80, 24)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| render(&s, f)).unwrap();
+            }
+        }
     }
 }
