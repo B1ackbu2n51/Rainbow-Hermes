@@ -368,16 +368,39 @@ fn repo_name_from_url(url: &str) -> String {
         .unwrap_or_else(|| "plugin".into())
 }
 
-/// Recursive directory copy (std-only; the workspace has no walkdir dependency here).
+/// Recursive directory copy (std-only; rejects symlinks via `fs::symlink_metadata`).
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    let src_meta = fs::symlink_metadata(src)
+        .with_context(|| format!("Quellverzeichnis nicht lesbar: {}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        bail!(
+            "Symlink als Plugin-Quelle ist aus Sicherheitsgründen nicht erlaubt: {}",
+            src.display()
+        );
+    }
+    if let Ok(dst_meta) = fs::symlink_metadata(dst)
+        && dst_meta.file_type().is_symlink()
+    {
+        bail!(
+            "Symlink am Plugin-Zielpfad ist nicht erlaubt: {}",
+            dst.display()
+        );
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Symlink im Plugin-Verzeichnis blockiert: {}",
+                path.display()
+            );
+        }
         let target = dst.join(entry.file_name());
-        if path.is_dir() {
+        if meta.is_dir() {
             copy_dir_all(&path, &target)?;
-        } else {
+        } else if meta.is_file() {
             fs::copy(&path, &target)?;
         }
     }
@@ -436,14 +459,21 @@ fn read_staged_manifest(dir: &Path) -> Option<hermes_plugins::manifest::PluginMa
     None
 }
 
-/// Upstream `_sanitize_plugin_name` (install paths): no separators, traversal or empty names.
+/// Upstream `_sanitize_plugin_name` (install paths): strictly `[A-Za-z0-9._-]`, no leading `.`/`-`, no `..`.
 fn sanitize_install_name(name: &str) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name == "." || name == ".." {
-        bail!("Ungültiger Plugin-Name: '{name}'");
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        bail!("Ungültiger Plugin-Name: '{name}' (keine Trennzeichen/Traversal erlaubt)");
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.starts_with('-')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!(
+            "Ungültiger Plugin-Name: '{name}' (erlaubt sind nur [A-Za-z0-9._-] ohne führenden '.' oder '-')"
+        );
     }
     Ok(name.to_string())
 }
@@ -812,11 +842,45 @@ mod tests {
     #[test]
     fn sanitize_install_name_rejects_traversal_and_separators() {
         assert_eq!(sanitize_install_name("my-plugin").unwrap(), "my-plugin");
+        assert_eq!(sanitize_install_name("Plugin_1.2").unwrap(), "Plugin_1.2");
         assert!(sanitize_install_name("").is_err());
+        assert!(sanitize_install_name(".").is_err());
         assert!(sanitize_install_name("..").is_err());
+        assert!(sanitize_install_name(".hidden").is_err());
+        assert!(sanitize_install_name("-flag").is_err());
+        assert!(sanitize_install_name("foo..bar").is_err());
+        assert!(sanitize_install_name("C:ads").is_err());
+        assert!(sanitize_install_name("bad:stream").is_err());
+        assert!(sanitize_install_name("bad\x07ctrl").is_err());
         assert!(sanitize_install_name("../escape").is_err());
         assert!(sanitize_install_name("a/b").is_err());
         assert!(sanitize_install_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn copy_dir_all_copies_regular_files_and_rejects_symlinks() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("sub")).unwrap();
+        fs::write(src.path().join("sub").join("ok.txt"), "hello").unwrap();
+        copy_dir_all(src.path(), &dst.path().join("copied")).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.path().join("copied").join("sub").join("ok.txt")).unwrap(),
+            "hello"
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "nope").unwrap();
+        let link = src.path().join("leak.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &link).is_ok();
+        if linked {
+            let err = copy_dir_all(src.path(), &dst.path().join("blocked")).unwrap_err();
+            assert!(err.to_string().contains("Symlink"));
+        }
     }
 
     #[test]

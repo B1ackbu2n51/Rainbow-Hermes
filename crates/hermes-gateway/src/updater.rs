@@ -639,9 +639,33 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
             "error": format!("SHA256SUMS-URL abgelehnt (nicht vertrauenswürdiger Host): {}", sums_url)
         });
     }
+    let read_bounded = |mut resp: reqwest::Response, max_bytes: usize, label: &'static str| async move {
+        if let Some(len) = resp.content_length()
+            && len > max_bytes as u64
+        {
+            return Err(format!(
+                "{label} ist leer oder zu groß (Content-Length {len} > {max_bytes} Bytes)."
+            ));
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("{label} konnte nicht gelesen werden: {e}"))?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "{label} ist leer oder zu groß (überschreitet {max_bytes} Bytes)."
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, String>(out)
+    };
+
     let sums_bytes = match build_req(sums_url).send().await {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) if !b.is_empty() && b.len() <= 2 * 1024 * 1024 => b,
+        Ok(r) if r.status().is_success() => match read_bounded(r, 2 * 1024 * 1024, "SHA256SUMS.txt").await {
+            Ok(b) if !b.is_empty() => b,
             Ok(_) => {
                 return json!({
                     "ok": false,
@@ -655,7 +679,7 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
                     "ok": false,
                     "channel": "github",
                     "repo": repo,
-                    "error": format!("SHA256SUMS.txt konnte nicht gelesen werden: {}", e)
+                    "error": format!("Release abgelehnt (Fail-Closed): {e}")
                 });
             }
         },
@@ -719,14 +743,32 @@ async fn github_channel_async(db: &hermes_state::StateDb, dry_run: bool) -> Valu
             });
         }
         let sig_txt = match build_req(sig_url).send().await {
-            Ok(r) if r.status().is_success() => match r.text().await {
-                Ok(t) => t,
+            Ok(r) if r.status().is_success() => match read_bounded(r, 16 * 1024, "SHA256SUMS.txt.sig").await {
+                Ok(b) if !b.is_empty() => match String::from_utf8(b) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return json!({
+                            "ok": false,
+                            "channel": "github",
+                            "repo": repo,
+                            "error": "Release abgelehnt: SHA256SUMS.txt.sig ist kein gültiges UTF-8."
+                        });
+                    }
+                },
+                Ok(_) => {
+                    return json!({
+                        "ok": false,
+                        "channel": "github",
+                        "repo": repo,
+                        "error": "Release abgelehnt (Fail-Closed): SHA256SUMS.txt.sig ist leer."
+                    });
+                }
                 Err(e) => {
                     return json!({
                         "ok": false,
                         "channel": "github",
                         "repo": repo,
-                        "error": format!("SHA256SUMS.txt.sig nicht lesbar: {}", e)
+                        "error": format!("Release abgelehnt (Fail-Closed): {e}")
                     });
                 }
             },
@@ -1565,6 +1607,7 @@ mod tests {
                         match m {
                             4 => u,
                             5 => b,
+                            6 => "A".repeat(2 * 1024 * 1024 + 128),
                             _ => g,
                         }
                     }
@@ -1583,6 +1626,7 @@ mod tests {
                             3 => f,
                             4 => u,
                             5 => b,
+                            7 => "S".repeat(16 * 1024 + 64),
                             _ => g,
                         }
                     }
@@ -1636,6 +1680,17 @@ mod tests {
         let res_bad_sha = run_update_async(&db, false).await;
         assert_eq!(res_bad_sha["ok"], false, "{res_bad_sha}");
         assert!(res_bad_sha["error"].as_str().unwrap().contains("SHA-256"));
+
+        // 6b. Fail-closed bounded streaming read on oversized SHA256SUMS.txt (> 2 MiB) & SHA256SUMS.txt.sig (> 16 KiB)
+        mode.store(6, Ordering::SeqCst);
+        let res_big_sums = run_update_async(&db, false).await;
+        assert_eq!(res_big_sums["ok"], false, "{res_big_sums}");
+        assert!(res_big_sums["error"].as_str().unwrap().contains("SHA256SUMS.txt"));
+
+        mode.store(7, Ordering::SeqCst);
+        let res_big_sig = run_update_async(&db, false).await;
+        assert_eq!(res_big_sig["ok"], false, "{res_big_sig}");
+        assert!(res_big_sig["error"].as_str().unwrap().contains("SHA256SUMS.txt.sig"));
 
         // 7. Valid signed release stages ONLY (no auto-launch)
         mode.store(0, Ordering::SeqCst);

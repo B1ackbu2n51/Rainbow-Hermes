@@ -486,6 +486,158 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
             200
         );
 
+        // 6) Valid signature/auth + malformed JSON -> 400 BAD_REQUEST (distinct from 401/403 bad signature)
+        let bad_json = b"{malformed-json".to_vec();
+        let wa_bad_json_sig = hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter::compute_signature("wa-app-sec", &bad_json);
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/whatsapp_cloud/webhook"))
+                .header("x-hub-signature-256", wa_bad_json_sig)
+                .body(bad_json.clone())
+                .send()
+                .await?
+                .status(),
+            400
+        );
+        let line_bad_json_sig = hermes_platforms::line::LineAdapter::compute_signature("line-sec-1", &bad_json);
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/line/webhook"))
+                .header("x-line-signature", line_bad_json_sig)
+                .body(bad_json.clone())
+                .send()
+                .await?
+                .status(),
+            400
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/teams/messages"))
+                .header("x-teams-secret", "teams-sec-1")
+                .body(bad_json.clone())
+                .send()
+                .await?
+                .status(),
+            400
+        );
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/bluebubbles/webhook?password=bb-pw-1"))
+                .body(bad_json)
+                .send()
+                .await?
+                .status(),
+            400
+        );
+
+        // 7) 1 MiB body limit on all 6 external platform webhook routes -> 413 PAYLOAD_TOO_LARGE
+        let oversized = vec![b'x'; 1024 * 1024 + 32];
+        for route in [
+            "/api/platforms/slack/events",
+            "/api/platforms/whatsapp_cloud/webhook",
+            "/api/platforms/line/webhook",
+            "/api/platforms/teams/messages",
+            "/api/platforms/google_chat/events",
+            "/api/platforms/bluebubbles/webhook",
+        ] {
+            let st = client
+                .post(format!("{base}{route}"))
+                .body(oversized.clone())
+                .send()
+                .await?
+                .status();
+            assert_eq!(st, 413, "route {route} must reject >1MiB webhook payload with 413");
+        }
+
+        // 8) Messaging UI save + toggle + status across all 16 native platforms (with live restart_platforms)
+        let expected_token_keys: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("telegram", Some("telegram.bot_token"), None),
+            ("discord", Some("discord.bot_token"), None),
+            ("slack", Some("slack.bot_token"), Some("slack.signing_secret")),
+            ("matrix", Some("matrix.access_token"), None),
+            ("signal", None, None),
+            ("email", Some("email.password"), None),
+            ("whatsapp", Some("whatsapp.bridge_token"), None),
+            ("whatsapp_cloud", Some("whatsapp_cloud.access_token"), Some("whatsapp_cloud.app_secret")),
+            ("teams", Some("teams.app_password"), Some("teams.webhook_secret")),
+            ("google_chat", Some("google_chat.verification_token"), Some("google_chat.verification_token")),
+            ("irc", Some("irc.password"), None),
+            ("line", Some("line.channel_access_token"), Some("line.channel_secret")),
+            ("mattermost", Some("mattermost.token"), None),
+            ("ntfy", Some("ntfy.token"), None),
+            ("bluebubbles", Some("bluebubbles.password"), Some("bluebubbles.webhook_secret")),
+            ("simplex", None, None),
+        ];
+        for (plat, primary_key, secret_key) in expected_token_keys {
+            let tok_val = if *plat == "simplex" {
+                "ws://127.0.0.1:15225".to_string()
+            } else {
+                format!("tok-{plat}-live")
+            };
+            let sec_val = format!("sec-{plat}-live");
+            let save_res: Value = client
+                .post(format!("{base}/api/messaging/save"))
+                .json(&json!({
+                    "id": plat,
+                    "token": tok_val,
+                    "signing_secret": sec_val,
+                    "allowlist": ["alice"],
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(save_res["success"], true, "messaging/save failed for {plat}: {save_res}");
+            if let Some(pk) = primary_key {
+                // Note: for google_chat, signing_secret also maps to google_chat.verification_token
+                let expected = if *secret_key == Some(*pk) { &sec_val } else { &tok_val };
+                assert_eq!(
+                    handle.db.get_config(pk)?.as_deref(),
+                    Some(expected.as_str()),
+                    "primary key {pk} mismatch for {plat}"
+                );
+            }
+            if let Some(sk) = secret_key {
+                assert_eq!(
+                    handle.db.get_config(sk)?.as_deref(),
+                    Some(sec_val.as_str()),
+                    "secret key {sk} mismatch for {plat}"
+                );
+            }
+            let tog_res: Value = client
+                .post(format!("{base}/api/messaging/toggle"))
+                .json(&json!({ "id": plat, "running": true }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(tog_res["success"], true, "messaging/toggle failed for {plat}: {tog_res}");
+            assert_eq!(handle.db.get_config(&format!("{plat}.enabled"))?.as_deref(), Some("true"));
+        }
+
+        // Verify live reload happened on messaging/save + toggle WITHOUT manual /api/platforms/reload:
+        // LINE should immediately verify against the new `sec-line-live` secret!
+        let live_line_body = serde_json::to_vec(&json!({ "events": [] }))?;
+        let live_line_sig = hermes_platforms::line::LineAdapter::compute_signature("sec-line-live", &live_line_body);
+        assert_eq!(
+            client.post(format!("{base}/api/platforms/line/webhook"))
+                .header("x-line-signature", live_line_sig)
+                .body(live_line_body)
+                .send()
+                .await?
+                .status(),
+            200
+        );
+
+        let status_res: Value = client
+            .get(format!("{base}/api/messaging/status"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let status_arr = status_res["platforms"].as_array().unwrap();
+        for (plat, _, _) in expected_token_keys {
+            let entry = status_arr.iter().find(|p| p["id"] == *plat).unwrap_or_else(|| panic!("missing {plat}"));
+            assert_eq!(entry["enabled"], true, "{plat} enabled should be true: {entry}");
+            assert_eq!(entry["token_set"], true, "{plat} token_set should be true: {entry}");
+        }
+
         handle.shutdown().await?;
         Ok(())
     }).await

@@ -25,10 +25,8 @@ impl MockMirror {
         let thread_body = body.clone();
         let thread_requests = Arc::clone(&requests);
         let handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if let Ok(stream) = stream {
-                    let _ = handle_one(stream, &thread_body, &thread_requests);
-                }
+            for stream in listener.incoming().flatten() {
+                let _ = handle_one(stream, &thread_body, &thread_requests);
             }
         });
         Self {

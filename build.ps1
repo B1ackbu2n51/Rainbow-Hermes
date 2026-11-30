@@ -8,7 +8,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:HERMES_BUILD_VARIANT = if ($Variant -eq "TL") { "tl" } else { "standard" }
 $extraPathDirs = @(
     (Join-Path $env:USERPROFILE ".cargo\bin"),
     "C:\msys64\mingw64\bin",
@@ -20,6 +19,26 @@ if ($extraPathDirs.Count -gt 0) {
 
 $projectRoot = $PSScriptRoot
 Set-Location $projectRoot
+
+$tlRoot = $null
+if ($Variant -eq "TL" -or $Variant -eq "Both") {
+    $tlCandidates = @(
+        (Join-Path $projectRoot "local-tl"),
+        (Join-Path (Split-Path $projectRoot -Parent) "Hermes_releases\local-tl")
+    )
+    $tlRoot = $tlCandidates | Where-Object { (Test-Path (Join-Path $_ "skills")) -or (Test-Path (Join-Path $_ "default-state-skills")) } | Select-Object -First 1
+    if (-not $tlRoot) {
+        Write-Host "Fehler: -Variant $Variant gewaehlt, aber weder local-tl/ noch ..\Hermes_releases\local-tl existiert." -ForegroundColor Red
+        exit 1
+    }
+}
+if ($Variant -eq "TL") {
+    $env:HERMES_BUILD_VARIANT = "tl"
+    $env:HERMES_TL_DIR = $tlRoot
+} else {
+    $env:HERMES_BUILD_VARIANT = "standard"
+    Remove-Item Env:HERMES_TL_DIR -ErrorAction SilentlyContinue
+}
 
 $cargoTomlRaw = Get-Content (Join-Path $projectRoot "Cargo.toml") -Raw -Encoding UTF8
 $verMatch = [regex]::Match($cargoTomlRaw, '(?ms)^\[workspace\.package\][^\[]*?^\s*version\s*=\s*"(?<ver>\d+\.\d+\.\d+)"')
@@ -125,14 +144,23 @@ if ($postSynced) {
 
 Write-Host "`nKopiere Binaries in Projektordner ($projectBinDir)..." -ForegroundColor Cyan
 
-# Alte versionierte Installer-Kopien aus bin/ entfernen, damit nur das aktuelle Release bleibt.
-Get-ChildItem -Path $projectBinDir -Filter "hermes-installer-v*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+# Alte versionierte Installer-Kopien passend zur gewählten Variante aus bin/ entfernen,
+# sodass -Variant TL niemals eine vorhandene hermes-installer-v$appVersion.exe überschreibt oder löscht.
+if ($Variant -eq "TL") {
+    Get-ChildItem -Path $projectBinDir -Filter "hermes-installer-v*-TL.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+} elseif ($Variant -eq "Standard") {
+    Get-ChildItem -Path $projectBinDir -Filter "hermes-installer-v*.exe" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*-TL.exe" } | Remove-Item -Force -ErrorAction SilentlyContinue
+} else {
+    Get-ChildItem -Path $projectBinDir -Filter "hermes-installer-v*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+$installerVersionedName = if ($Variant -eq "TL") { "hermes-installer-v$appVersion-TL.exe" } else { "hermes-installer-v$appVersion.exe" }
 
 $binaries = @(
     # WP-9.1: desktop/cli kommen aus dem Payload-Snapshot (dieselbe Quelle wie das Installer-Embedding)
     @{ Src = "hermes-desktop.exe";   Dests = @("rusty-hermes-desktop.exe", "hermes-desktop.exe"); SrcDir = $payloadDir },
     @{ Src = "hermes-cli.exe";       Dests = @("hermes.exe", "hermes-cli.exe"); SrcDir = $payloadDir },
-    @{ Src = "hermes-installer.exe"; Dests = @("hermes-installer.exe", "hermes-remote-agent.exe"); VersionedProjDest = "hermes-installer-v$appVersion.exe" },
+    @{ Src = "hermes-installer.exe"; Dests = @("hermes-installer.exe", "hermes-remote-agent.exe"); VersionedProjDest = $installerVersionedName },
     # F-17: dev-tools war bisher nur manuell in bin\ — jetzt Teil des Build-Laufs.
     @{ Src = "hermes-dev-tools.exe"; Dests = @("hermes-dev-tools.exe") },
     # WP-9.2-Fix: WebView2Loader.dll (Repo-Kopie in dlls/) — ohne sie startet das Desktop-Fenster nicht.
@@ -176,15 +204,6 @@ foreach ($b in $binaries) {
 
 Write-Host ""
 if ($Variant -eq "Both") {
-    $tlCandidates = @(
-        (Join-Path $projectRoot "local-tl"),
-        (Join-Path (Split-Path $projectRoot -Parent) "Hermes_releases\local-tl")
-    )
-    $tlRoot = $tlCandidates | Where-Object { (Test-Path (Join-Path $_ "skills")) -or (Test-Path (Join-Path $_ "default-state-skills")) } | Select-Object -First 1
-    if (-not $tlRoot) {
-        Write-Host "Fehler: -Variant Both gewaehlt, aber weder local-tl/ noch ..\Hermes_releases\local-tl existiert." -ForegroundColor Red
-        exit 1
-    }
     Write-Host "Baue zusaetzliche TL-Variante (mit Timeline-Skills aus $tlRoot)..." -ForegroundColor Cyan
     $env:HERMES_BUILD_VARIANT = "tl"
     $env:HERMES_TL_DIR = $tlRoot
@@ -199,10 +218,10 @@ if ($Variant -eq "Both") {
     $tlDst = Join-Path $projectBinDir "hermes-installer-v$appVersion-TL.exe"
     Copy-Item $tlSrc $tlDst -Force
     Write-Host "  [OK] [Release-TL] $tlDst" -ForegroundColor Green
-    $env:HERMES_BUILD_VARIANT = "standard"
-    Remove-Item Env:HERMES_TL_DIR -ErrorAction SilentlyContinue
     Write-Host ""
 }
+$env:HERMES_BUILD_VARIANT = "standard"
+Remove-Item Env:HERMES_TL_DIR -ErrorAction SilentlyContinue
 # WP-9.3: SHA-256-Manifest fuer den Update-/Distributions-Flow (+ optionale Ed25519-Signatur via HERMES_SIGNING_KEY).
 $manifest = Join-Path $projectBinDir "SHA256SUMS.txt"
 Get-ChildItem -Path $projectBinDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | ForEach-Object {

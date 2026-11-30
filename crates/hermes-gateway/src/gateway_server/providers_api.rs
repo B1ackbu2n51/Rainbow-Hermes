@@ -360,27 +360,58 @@ impl GatewayServer {
             }
         });
 
-        // SSRF-Exfiltrationsschutz: Ein bereits gespeicherter API-Key darf nie an einen
-        // abweichenden Caller-Host geschickt werden (nur an den konfigurierten Provider-Host).
-        if using_stored_key && api_key.is_some() && caller_base_url.is_some() {
-            let default_host = reqwest::Url::parse(&default_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-            let req_host = reqwest::Url::parse(&base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-            if default_host.is_none() || req_host != default_host {
+        // SSRF- & Downgrade-Exfiltrationsschutz: Ein bereits gespeicherter API-Key darf nur über
+        // HTTPS (oder exakt identisches Loopback-Scheme+Host+Port der Default-URL) und bei
+        // expliziter `caller_base_url` nur bei exakter Übereinstimmung von Scheme + Host + Port
+        // gegen die Katalog-/Default-Basis-URL gesendet werden.
+        if using_stored_key && api_key.is_some() {
+            let norm_origin = |raw: &str| -> Option<(String, String, u16)> {
+                let u = reqwest::Url::parse(raw.trim()).ok()?;
+                let scheme = u.scheme().to_ascii_lowercase();
+                let host = u
+                    .host_str()?
+                    .trim_matches(['[', ']'])
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                let port = u.port_or_known_default()?;
+                Some((scheme, host, port))
+            };
+            let req_origin = norm_origin(&base_url);
+            let def_origin = norm_origin(&default_url);
+            let is_req_loopback = req_origin
+                .as_ref()
+                .is_some_and(|(_, h, _)| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1"));
+            let exact_catalog_match = req_origin.is_some() && req_origin == def_origin;
+            let https_ok = req_origin
+                .as_ref()
+                .is_some_and(|(scheme, _, _)| scheme == "https");
+
+            if caller_base_url.is_some() && !exact_catalog_match {
                 return Json(json!({
                     "ok": false,
                     "reachable": false,
                     "provider": provider_id,
                     "model_count": 0,
                     "models": [],
-                    "message": "Gespeicherte API-Schlüssel dürfen nicht an einen abweichenden Host gesendet werden. Bitte api_key explizit übergeben."
+                    "message": "Gespeicherte API-Schlüssel dürfen nicht an abweichende Scheme/Host/Port-Ziele gesendet werden. Bitte api_key explizit übergeben."
+                }));
+            }
+            if !https_ok && !(is_req_loopback && exact_catalog_match) {
+                return Json(json!({
+                    "ok": false,
+                    "reachable": false,
+                    "provider": provider_id,
+                    "model_count": 0,
+                    "models": [],
+                    "message": "Gespeicherte API-Schlüssel werden zum Schutz vor Klartext-Leaks nur über https:// übertragen."
                 }));
             }
         }
-        if let Err(msg) = crate::custom_endpoints::validate_probe_url(&base_url) {
+        let allow_private = configs
+            .get("security.allow_private_urls")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+            .unwrap_or(!using_stored_key || spec.is_none());
+        if let Err(msg) = crate::custom_endpoints::validate_probe_url_dns(&base_url, allow_private).await {
             return Json(json!({
                 "ok": false,
                 "reachable": false,
@@ -524,11 +555,31 @@ impl GatewayServer {
             job: ProbeJob,
             res: Result<(u16, Vec<String>), (Option<u16>, String)>,
         }
+        let allow_private_cfg = configs
+            .get("security.allow_private_urls")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+            .unwrap_or(true);
         let mut set = tokio::task::JoinSet::new();
         for (idx, job) in jobs.into_iter().enumerate() {
             let c = client.clone();
             set.spawn(async move {
-                let res = Self::fetch_provider_models_live(&c, &job.base_url, job.api_key.as_deref(), job.kind).await;
+                let res = match crate::custom_endpoints::validate_probe_url_dns(
+                    &job.base_url,
+                    allow_private_cfg,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        Self::fetch_provider_models_live(
+                            &c,
+                            &job.base_url,
+                            job.api_key.as_deref(),
+                            job.kind,
+                        )
+                        .await
+                    }
+                    Err(msg) => Err((None, msg)),
+                };
                 ProbeOutcome { idx, job, res }
             });
         }

@@ -2026,14 +2026,18 @@ pub fn run_text_to_speech(
         let target = if chunks.len() == 1 {
             base_path.clone()
         } else {
-            base_path.with_file_name(format!(
-                "{}_part{}",
-                base_path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or("tts"),
-                i + 1
-            ))
+            let stem = base_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tts");
+            let ext_suffix = base_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            base_path.with_file_name(format!("{stem}_part{}{ext_suffix}", i + 1))
         };
         match backend.synthesize_with_config(chunk, &target, tts_config) {
             Ok(path) => final_paths.push(path),
@@ -2438,6 +2442,63 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_chunk_tts_preserves_stem_and_extension_without_overwriting() {
+        struct WritingMockTts;
+        impl TtsProvider for WritingMockTts {
+            fn name(&self) -> &str {
+                "mock-mp3"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn synthesize(&self, text: &str, base_path: &Path) -> Result<String, String> {
+                let final_path = base_path.with_extension("mp3");
+                if let Some(parent) = final_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&final_path, text.as_bytes()).map_err(|e| e.to_string())?;
+                Ok(final_path.to_string_lossy().into_owned())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hermes_tts_parts_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_base = dir.join("speech.mp3");
+        // Create text long enough (> 5000 chars) to split into 2+ chunks
+        let s1 = format!("{}. ", "Erster Satz mit Inhalt".repeat(150));
+        let s2 = format!("{}.", "Zweiter Satz mit Inhalt".repeat(150));
+        let long_text = format!("{s1}{s2}");
+
+        let raw = run_text_to_speech(
+            &json!({
+                "text": long_text,
+                "output_path": out_base.to_string_lossy(),
+            }),
+            Some(&WritingMockTts),
+            &Value::Null,
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["success"], true, "{raw}");
+        let paths: Vec<String> = parsed["file_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(paths.len() >= 2, "expected multiple chunks, got: {paths:?}");
+        assert!(paths[0].ends_with("speech_part1.mp3"), "got: {}", paths[0]);
+        assert!(paths[1].ends_with("speech_part2.mp3"), "got: {}", paths[1]);
+        assert_ne!(paths[0], paths[1], "chunks must never overwrite speech.mp3");
+        assert!(Path::new(&paths[0]).exists() && Path::new(&paths[1]).exists());
+        let c1 = std::fs::read_to_string(&paths[0]).unwrap();
+        let c2 = std::fs::read_to_string(&paths[1]).unwrap();
+        assert!(c1.contains("Erster Satz"));
+        assert!(c2.contains("Zweiter Satz"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 
 use crate::{PlatformAdapter, PlatformMessage};
@@ -95,7 +97,7 @@ pub fn extract_canonical_email_addr(addr: &str) -> Result<String, String> {
     let trimmed = addr.trim();
     validate_no_header_crlf(trimmed, "address")?;
     let email = if let (Some(l), Some(r)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if r <= l || !trimmed[r + 1..].trim().is_empty() {
+        if r <= l || !trimmed[r + 1..].trim().is_empty() || trimmed[..l].contains(['<', '>']) {
             return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
         }
         trimmed[l + 1..r].trim()
@@ -111,6 +113,7 @@ pub fn extract_canonical_email_addr(addr: &str) -> Result<String, String> {
         || domain.is_empty()
         || domain.contains('@')
         || !domain.contains('.')
+        || email.contains([',', ';'])
         || email.chars().any(char::is_whitespace)
     {
         return Err(format!("Ungültige E-Mail-Adresse '{trimmed}'"));
@@ -121,6 +124,12 @@ pub fn extract_canonical_email_addr(addr: &str) -> Result<String, String> {
 fn format_smtp_addr(addr: &str) -> Result<String, String> {
     extract_canonical_email_addr(addr)
 }
+
+const MAIL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PROTOCOL_LINE_BYTES: usize = 64 * 1024;
+const MAX_IMAP_LITERAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DRAIN_LITERAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SMTP_CONT_LINES: usize = 128;
 
 enum MailConn {
     Plain(BufReader<TcpStream>),
@@ -140,9 +149,9 @@ impl MailConn {
             let connector = native_tls::TlsConnector::new()
                 .map_err(|e| format!("TLS-Init fehlgeschlagen: {e}"))?;
             let async_conn = tokio_native_tls::TlsConnector::from(connector);
-            let stream = async_conn
-                .connect(host, tcp)
+            let stream = tokio::time::timeout(MAIL_IO_TIMEOUT, async_conn.connect(host, tcp))
                 .await
+                .map_err(|_| format!("TLS-Handshake-Timeout mit {host}:{port}"))?
                 .map_err(|e| format!("TLS-Handshake mit {host}:{port} fehlgeschlagen: {e}"))?;
             Ok(Self::Tls(Box::new(BufReader::new(stream))))
         } else {
@@ -150,19 +159,92 @@ impl MailConn {
         }
     }
 
-    async fn read_line(&mut self, buf: &mut String) -> Result<usize, String> {
+    async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+        r: &mut R,
+        buf: &mut String,
+        max_bytes: usize,
+    ) -> Result<usize, String> {
         buf.clear();
+        let mut raw = Vec::new();
+        tokio::time::timeout(MAIL_IO_TIMEOUT, async {
+            loop {
+                let chunk = r.fill_buf().await.map_err(|e| e.to_string())?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let to_take = nl_pos + 1;
+                    if raw.len() + to_take > max_bytes {
+                        r.consume(to_take);
+                        return Err(format!(
+                            "Protokollzeile überschreitet Limit ({max_bytes} Bytes)"
+                        ));
+                    }
+                    raw.extend_from_slice(&chunk[..to_take]);
+                    r.consume(to_take);
+                    break;
+                }
+                let len = chunk.len();
+                if raw.len() + len > max_bytes {
+                    r.consume(len);
+                    return Err(format!(
+                        "Protokollzeile überschreitet Limit ({max_bytes} Bytes)"
+                    ));
+                }
+                raw.extend_from_slice(chunk);
+                r.consume(len);
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "Mail I/O Read-Timeout".to_string())??;
+        buf.push_str(&String::from_utf8_lossy(&raw));
+        Ok(raw.len())
+    }
+
+    async fn read_line(&mut self, buf: &mut String) -> Result<usize, String> {
         match self {
-            Self::Plain(r) => r.read_line(buf).await.map_err(|e| e.to_string()),
-            Self::Tls(r) => r.read_line(buf).await.map_err(|e| e.to_string()),
+            Self::Plain(r) => Self::read_line_bounded(r, buf, MAX_PROTOCOL_LINE_BYTES).await,
+            Self::Tls(r) => Self::read_line_bounded(&mut **r, buf, MAX_PROTOCOL_LINE_BYTES).await,
         }
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        match self {
-            Self::Plain(r) => r.read_exact(buf).await.map(|_| ()).map_err(|e| e.to_string()),
-            Self::Tls(r) => r.read_exact(buf).await.map(|_| ()).map_err(|e| e.to_string()),
-        }
+        let fut = async {
+            match self {
+                Self::Plain(r) => r.read_exact(buf).await.map(|_| ()).map_err(|e| e.to_string()),
+                Self::Tls(r) => r.read_exact(buf).await.map(|_| ()).map_err(|e| e.to_string()),
+            }
+        };
+        tokio::time::timeout(MAIL_IO_TIMEOUT, fut)
+            .await
+            .map_err(|_| "Mail I/O Literal-Read-Timeout".to_string())?
+    }
+
+    async fn drain_exact(&mut self, mut remaining: usize) -> Result<(), String> {
+        let fut = async {
+            let mut scratch = [0u8; 8192];
+            while remaining > 0 {
+                let step = remaining.min(scratch.len());
+                match self {
+                    Self::Plain(r) => r
+                        .read_exact(&mut scratch[..step])
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())?,
+                    Self::Tls(r) => r
+                        .read_exact(&mut scratch[..step])
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())?,
+                }
+                remaining -= step;
+            }
+            Ok::<(), String>(())
+        };
+        tokio::time::timeout(MAIL_IO_TIMEOUT, fut)
+            .await
+            .map_err(|_| "Mail I/O Literal-Drain-Timeout".to_string())?
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
@@ -173,10 +255,15 @@ impl MailConn {
             s.get_mut().write_all(d).await.map_err(|e| e.to_string())?;
             s.get_mut().flush().await.map_err(|e| e.to_string())
         }
-        match self {
-            Self::Plain(r) => write_flush(r, data).await,
-            Self::Tls(r) => write_flush(r, data).await,
-        }
+        let fut = async {
+            match self {
+                Self::Plain(r) => write_flush(r, data).await,
+                Self::Tls(r) => write_flush(r, data).await,
+            }
+        };
+        tokio::time::timeout(MAIL_IO_TIMEOUT, fut)
+            .await
+            .map_err(|_| "Mail I/O Write-Timeout".to_string())?
     }
 
     async fn upgrade_starttls(self, host: &str) -> Result<Self, String> {
@@ -186,9 +273,9 @@ impl MailConn {
                 let connector = native_tls::TlsConnector::new()
                     .map_err(|e| format!("STARTTLS-Init fehlgeschlagen: {e}"))?;
                 let async_conn = tokio_native_tls::TlsConnector::from(connector);
-                let stream = async_conn
-                    .connect(host, tcp)
+                let stream = tokio::time::timeout(MAIL_IO_TIMEOUT, async_conn.connect(host, tcp))
                     .await
+                    .map_err(|_| "STARTTLS-Handshake-Timeout".to_string())?
                     .map_err(|e| format!("STARTTLS-Handshake fehlgeschlagen: {e}"))?;
                 Ok(Self::Tls(Box::new(BufReader::new(stream))))
             }
@@ -201,18 +288,29 @@ async fn read_smtp_reply(conn: &mut MailConn) -> Result<(u16, String), String> {
     let mut full = String::new();
     let mut line = String::new();
     let mut code = 0u16;
+    let mut lines_read = 0usize;
     loop {
+        lines_read += 1;
+        if lines_read > MAX_SMTP_CONT_LINES {
+            return Err("SMTP-Antwort überschreitet maximale Zeilenanzahl".to_string());
+        }
         let n = conn.read_line(&mut line).await?;
         if n == 0 {
             return Err("SMTP-Verbindung unerwartet geschlossen".to_string());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() >= 3 && let Ok(c) = trimmed[..3].parse::<u16>() {
+        let has_digit_code = if let Some(prefix3) = trimmed.get(..3)
+            && prefix3.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(c) = prefix3.parse::<u16>()
+        {
             code = c;
-        }
+            true
+        } else {
+            false
+        };
         full.push_str(trimmed);
         full.push('\n');
-        if trimmed.as_bytes().get(3) == Some(&b'-') {
+        if has_digit_code && trimmed.as_bytes().get(3) == Some(&b'-') {
             continue;
         }
         break;
@@ -220,49 +318,147 @@ async fn read_smtp_reply(conn: &mut MailConn) -> Result<(u16, String), String> {
     Ok((code, full))
 }
 
-async fn read_imap_until_tag(conn: &mut MailConn, tag: &str) -> Result<Vec<String>, String> {
-    let mut lines = Vec::new();
+fn parse_imap_literal_spec(protocol_line: &str) -> Option<usize> {
+    let rest = protocol_line.strip_suffix('}')?;
+    let open = rest.rfind('{')?;
+    let num_part = rest[open + 1..]
+        .strip_suffix('+')
+        .unwrap_or(&rest[open + 1..]);
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_part.parse::<usize>().ok()
+}
+
+fn match_imap_tag_completion(protocol_line: &str, tag: &str) -> Option<&'static str> {
+    let after_tag = protocol_line.strip_prefix(tag)?.strip_prefix(' ')?;
+    for status in ["OK", "NO", "BAD"] {
+        if after_tag.eq_ignore_ascii_case(status)
+            || (after_tag.len() > status.len()
+                && after_tag[..status.len()].eq_ignore_ascii_case(status)
+                && after_tag.as_bytes()[status.len()] == b' ')
+        {
+            return Some(status);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ImapUntaggedResponse {
+    first_line: String,
+    literals: Vec<(Option<Vec<u8>>, String)>,
+}
+
+struct ImapCommandOutcome {
+    responses: Vec<ImapUntaggedResponse>,
+    oversized_literal: Option<usize>,
+}
+
+async fn read_imap_responses_until_tag(
+    conn: &mut MailConn,
+    tag: &str,
+) -> Result<ImapCommandOutcome, String> {
+    let mut responses = Vec::new();
     let mut line = String::new();
-    let ok_prefix = format!("{tag} OK");
-    let no_prefix = format!("{tag} NO");
-    let bad_prefix = format!("{tag} BAD");
+    let mut oversized_literal: Option<usize> = None;
+
     loop {
         let n = conn.read_line(&mut line).await?;
         if n == 0 {
             return Err("IMAP-Verbindung unerwartet geschlossen".to_string());
         }
-        let mut combined = line.trim_end_matches(['\r', '\n']).to_string();
-        // Falls Zeile ein IMAP-Literal `{N}` enthält, genau N Bytes nachlesen.
-        if let Some(open) = combined.rfind('{')
-            && combined.ends_with('}')
-            && let Ok(lit_len) = combined[open + 1..combined.len() - 1].parse::<usize>()
-            && lit_len <= 2 * 1024 * 1024
-        {
-            let mut lit_buf = vec![0u8; lit_len];
-            conn.read_exact(&mut lit_buf).await?;
-            combined.push('\n');
-            combined.push_str(&String::from_utf8_lossy(&lit_buf));
-            // Trailing line after literal
-            let _ = conn.read_line(&mut line).await;
+        let first_seg = line.trim_end_matches(['\r', '\n']).to_string();
+
+        // Tag-Abschluss wird ausschließlich auf Top-Level-Protokollzeilen außerhalb von Literalen geprüft!
+        if let Some(status) = match_imap_tag_completion(&first_seg, tag) {
+            let mut cur = first_seg.clone();
+            while let Some(lit_len) = parse_imap_literal_spec(&cur) {
+                if lit_len > MAX_DRAIN_LITERAL_BYTES {
+                    return Err(format!(
+                        "IMAP-Literal ({lit_len} Bytes) überschreitet maximales Drain-Limit"
+                    ));
+                }
+                conn.drain_exact(lit_len).await?;
+                let n_cont = conn.read_line(&mut line).await?;
+                if n_cont == 0 {
+                    return Err("IMAP-Verbindung unerwartet geschlossen".to_string());
+                }
+                cur = line.trim_end_matches(['\r', '\n']).to_string();
+            }
+            return match status {
+                "OK" => Ok(ImapCommandOutcome {
+                    responses,
+                    oversized_literal,
+                }),
+                _ => Err(format!("IMAP-Fehler ({tag}): {first_seg}")),
+            };
         }
-        let is_done_ok = combined.starts_with(&ok_prefix);
-        let is_err = combined.starts_with(&no_prefix) || combined.starts_with(&bad_prefix);
-        lines.push(combined);
-        if is_done_ok {
-            return Ok(lines);
+
+        let mut literals = Vec::new();
+        let mut cur_seg = first_seg.clone();
+        while let Some(lit_len) = parse_imap_literal_spec(&cur_seg) {
+            if lit_len > MAX_DRAIN_LITERAL_BYTES {
+                return Err(format!(
+                    "IMAP-Literal ({lit_len} Bytes) überschreitet maximales Drain-Limit"
+                ));
+            }
+            let lit_opt = if lit_len <= MAX_IMAP_LITERAL_BYTES {
+                let mut lit_buf = vec![0u8; lit_len];
+                conn.read_exact(&mut lit_buf).await?;
+                Some(lit_buf)
+            } else {
+                conn.drain_exact(lit_len).await?;
+                oversized_literal = Some(lit_len);
+                None
+            };
+            let n_cont = conn.read_line(&mut line).await?;
+            if n_cont == 0 {
+                return Err("IMAP-Verbindung unerwartet geschlossen (nach Literal)".to_string());
+            }
+            cur_seg = line.trim_end_matches(['\r', '\n']).to_string();
+            literals.push((lit_opt, cur_seg.clone()));
         }
-        if is_err {
-            return Err(format!(
-                "IMAP-Fehler ({tag}): {}",
-                lines.last().cloned().unwrap_or_default()
-            ));
+
+        responses.push(ImapUntaggedResponse {
+            first_line: first_seg,
+            literals,
+        });
+    }
+}
+
+async fn read_imap_until_tag(conn: &mut MailConn, tag: &str) -> Result<Vec<String>, String> {
+    let outcome = read_imap_responses_until_tag(conn, tag).await?;
+    if let Some(len) = outcome.oversized_literal {
+        return Err(format!(
+            "IMAP-Literal ({len} Bytes) überschreitet Limit ({MAX_IMAP_LITERAL_BYTES} Bytes)"
+        ));
+    }
+    let mut lines = Vec::new();
+    for resp in outcome.responses {
+        if resp.literals.is_empty() {
+            lines.push(resp.first_line);
+        } else {
+            lines.push(resp.first_line);
+            let total = resp.literals.len();
+            for (idx, (lit_opt, cont)) in resp.literals.into_iter().enumerate() {
+                if let Some(bytes) = lit_opt {
+                    lines.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                let trimmed_cont = cont.trim();
+                if !(idx + 1 == total && trimmed_cont == ")") && !trimmed_cont.is_empty() {
+                    lines.push(cont);
+                }
+            }
         }
     }
+    Ok(lines)
 }
 
 #[derive(Debug, Default)]
 struct ParsedEmail {
     from: String,
+    invalid_from: bool,
     subject: String,
     msg_id: Option<String>,
     auto_submitted: Option<String>,
@@ -272,49 +468,218 @@ struct ParsedEmail {
     body: String,
 }
 
+fn normalize_email_body(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
+
+fn parse_rfc5322_header_block(raw_header_text: &str, parsed: &mut ParsedEmail) {
+    let mut unfolded: Vec<String> = Vec::new();
+    for raw_line in raw_header_text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            // Erste Leerzeile beendet den RFC-5322-Headerblock bedingungslos!
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(prev) = unfolded.last_mut() {
+                let cont = line.trim();
+                if !cont.is_empty() {
+                    if !prev.ends_with(' ') {
+                        prev.push(' ');
+                    }
+                    prev.push_str(cont);
+                }
+            }
+            continue;
+        }
+        unfolded.push(line.to_string());
+    }
+
+    let mut from_count = 0usize;
+    for line in &unfolded {
+        if let Some((name, val)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() || key.chars().any(char::is_whitespace) {
+                continue;
+            }
+            let value = val.trim().to_string();
+            match key.as_str() {
+                "from" => {
+                    from_count += 1;
+                    if from_count == 1 {
+                        parsed.from = value;
+                    } else {
+                        parsed.from.clear();
+                        parsed.invalid_from = true;
+                    }
+                }
+                "subject" => parsed.subject = value,
+                "message-id" => parsed.msg_id = Some(value),
+                "auto-submitted" => parsed.auto_submitted = Some(value),
+                "precedence" => parsed.precedence = Some(value),
+                "list-id" => parsed.list_id = Some(value),
+                "x-auto-response-suppress" | "x-autoresponse-suppress" => {
+                    parsed.x_autoresponse_suppress = Some(value);
+                }
+                _ => {}
+            }
+        }
+    }
+    if from_count != 1 {
+        parsed.from.clear();
+        parsed.invalid_from = true;
+    }
+}
+
+fn parse_fetch_responses(responses: &[ImapUntaggedResponse]) -> ParsedEmail {
+    for resp in responses {
+        let first_upper = resp.first_line.to_ascii_uppercase();
+        if !(resp.first_line.starts_with("* ") && first_upper.contains("FETCH")) {
+            continue;
+        }
+        if !resp.literals.is_empty() {
+            let mut header_raw: Option<String> = None;
+            let mut body_raw: Option<String> = None;
+            let mut full_raw: Option<String> = None;
+            for (idx, (lit_opt, _cont)) in resp.literals.iter().enumerate() {
+                let Some(bytes) = lit_opt.as_ref() else {
+                    continue;
+                };
+                let desc = if idx == 0 {
+                    resp.first_line.as_str()
+                } else {
+                    resp.literals[idx - 1].1.as_str()
+                };
+                let desc_upper = desc.to_ascii_uppercase();
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                if desc_upper.contains("BODY[HEADER") || desc_upper.contains("RFC822.HEADER") {
+                    header_raw = Some(text);
+                } else if desc_upper.contains("BODY[TEXT]") || desc_upper.contains("RFC822.TEXT") {
+                    body_raw = Some(text);
+                } else if desc_upper.contains("BODY[]") || desc_upper.contains("RFC822") {
+                    full_raw = Some(text);
+                }
+            }
+            if let Some(hdr) = header_raw {
+                let mut parsed = ParsedEmail::default();
+                parse_rfc5322_header_block(&hdr, &mut parsed);
+                if let Some(b) = body_raw {
+                    parsed.body = normalize_email_body(&b);
+                }
+                return parsed;
+            }
+            if let Some(full) = full_raw {
+                return parse_email_headers_and_body(&[full]);
+            }
+        }
+    }
+    let fallback: Vec<String> = responses.iter().map(|r| r.first_line.clone()).collect();
+    parse_email_headers_and_body(&fallback)
+}
+
+fn is_imap_tag_status_line(line: &str) -> bool {
+    let Some((tag, rest)) = line.split_once(' ') else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (rest.eq_ignore_ascii_case("OK")
+            || rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("OK ")))
+}
+
 fn parse_email_headers_and_body(raw_lines: &[String]) -> ParsedEmail {
+    if raw_lines.is_empty() {
+        return ParsedEmail {
+            invalid_from: true,
+            ..Default::default()
+        };
+    }
+
+    let has_imap_framing = raw_lines.first().is_some_and(|l| {
+        let t = l.trim_end_matches(['\r', '\n']);
+        t.starts_with("* ") && t.to_ascii_uppercase().contains("FETCH")
+    });
+
+    // Strukturierter Pfad, wenn `raw_lines` direkt aus `read_imap_until_tag` (Descriptor + Literal-Paare) stammt.
+    if has_imap_framing && parse_imap_literal_spec(raw_lines[0].trim()).is_some() {
+        let mut idx = 0usize;
+        let mut header_raw: Option<&str> = None;
+        let mut body_raw: Option<&str> = None;
+        while idx + 1 < raw_lines.len() {
+            let desc = raw_lines[idx].trim();
+            if parse_imap_literal_spec(desc).is_none() {
+                break;
+            }
+            let payload = raw_lines[idx + 1].as_str();
+            let desc_upper = desc.to_ascii_uppercase();
+            if desc_upper.contains("BODY[HEADER") || desc_upper.contains("RFC822.HEADER") {
+                header_raw = Some(payload);
+            } else if desc_upper.contains("BODY[TEXT]") || desc_upper.contains("RFC822.TEXT") {
+                body_raw = Some(payload);
+            }
+            idx += 2;
+        }
+        if let Some(hdr) = header_raw {
+            let mut parsed = ParsedEmail::default();
+            parse_rfc5322_header_block(hdr, &mut parsed);
+            if let Some(b) = body_raw {
+                parsed.body = normalize_email_body(b);
+            }
+            return parsed;
+        }
+    }
+
     let joined = raw_lines.join("\n");
-    let mut parsed = ParsedEmail::default();
+    let all_lines: Vec<&str> = joined.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut end = all_lines.len();
+    if has_imap_framing {
+        while end > 0 && all_lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        if end > 0 && is_imap_tag_status_line(all_lines[end - 1].trim()) {
+            end -= 1;
+        }
+        if end > 0 && all_lines[end - 1].trim() == ")" {
+            end -= 1;
+        }
+    }
+
+    let mut header_lines = Vec::new();
     let mut body_parts = Vec::new();
     let mut in_body = false;
 
-    for line in joined.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.starts_with("* ") && trimmed.contains("FETCH") {
-            continue;
-        }
-        if trimmed == ")" || (trimmed.starts_with('A') && trimmed.contains(" OK ")) {
-            continue;
-        }
-        if trimmed.contains("BODY[TEXT]") {
-            in_body = true;
-            continue;
-        }
+    for &trimmed in &all_lines[..end] {
         if !in_body {
-            if trimmed.is_empty() && !parsed.from.is_empty() {
+            if has_imap_framing && trimmed.starts_with("* ") && trimmed.to_ascii_uppercase().contains("FETCH") {
+                continue;
+            }
+            if trimmed.trim().to_ascii_uppercase().starts_with("BODY[TEXT]") {
                 in_body = true;
                 continue;
             }
-            if let Some((name, val)) = trimmed.split_once(':') {
-                let key = name.trim().to_ascii_lowercase();
-                let value = val.trim().to_string();
-                match key.as_str() {
-                    "from" => parsed.from = value,
-                    "subject" => parsed.subject = value,
-                    "message-id" => parsed.msg_id = Some(value),
-                    "auto-submitted" => parsed.auto_submitted = Some(value),
-                    "precedence" => parsed.precedence = Some(value),
-                    "list-id" => parsed.list_id = Some(value),
-                    "x-auto-response-suppress" | "x-autoresponse-suppress" => {
-                        parsed.x_autoresponse_suppress = Some(value);
-                    }
-                    _ => {}
-                }
+            // Bedingungsloser Übergang von Headern zu Body bei der allerersten Leerzeile!
+            if trimmed.is_empty() {
+                in_body = true;
+                continue;
             }
+            header_lines.push(trimmed);
         } else {
-            body_parts.push(trimmed.to_string());
+            if body_parts.is_empty()
+                && has_imap_framing
+                && trimmed.trim().to_ascii_uppercase().starts_with("BODY[TEXT]")
+            {
+                continue;
+            }
+            body_parts.push(trimmed);
         }
     }
+
+    let mut parsed = ParsedEmail::default();
+    let header_block = header_lines.join("\n");
+    parse_rfc5322_header_block(&header_block, &mut parsed);
     parsed.body = body_parts.join("\n").trim().to_string();
     parsed
 }
@@ -399,7 +764,22 @@ impl EmailAdapter {
             return Err(format!("SMTP EHLO-Fehler ({code}): {ehlo_resp}"));
         }
 
-        if self.cfg.use_tls && !implicit_tls && ehlo_resp.to_ascii_uppercase().contains("STARTTLS") {
+        if self.cfg.use_tls && !implicit_tls {
+            let advertises_starttls = ehlo_resp.lines().any(|l| {
+                let trimmed = l.trim();
+                trimmed.get(4..).is_some_and(|cap| {
+                    cap.split_whitespace()
+                        .next()
+                        .is_some_and(|tok| tok.eq_ignore_ascii_case("STARTTLS"))
+                })
+            });
+            if !advertises_starttls {
+                let _ = conn.write_all(b"QUIT\r\n").await;
+                return Err(
+                    "SMTP-Server unterstützt kein STARTTLS, aber email.use_tls=true (Abbruch vor AUTH zum Downgrade-Schutz)"
+                        .to_string(),
+                );
+            }
             conn.write_all(b"STARTTLS\r\n").await?;
             let (scode, smsg) = read_smtp_reply(&mut conn).await?;
             if scode != 220 {
@@ -448,8 +828,11 @@ impl EmailAdapter {
             payload.push_str(&format!("In-Reply-To: {reply_id}\r\n"));
         }
         payload.push_str("\r\n");
-        for line in body.lines() {
-            let clean = line.trim_end_matches('\r');
+        let normalized_body = body
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\0', "");
+        for clean in normalized_body.lines() {
             if clean.starts_with('.') {
                 payload.push('.');
             }
@@ -516,8 +899,18 @@ impl EmailAdapter {
                 "{tag} FETCH {seq} (BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID AUTO-SUBMITTED PRECEDENCE LIST-ID X-AUTO-RESPONSE-SUPPRESS X-AUTORESPONSE-SUPPRESS)] BODY[TEXT])\r\n"
             );
             conn.write_all(cmd.as_bytes()).await?;
-            let fetch_lines = read_imap_until_tag(&mut conn, &tag).await?;
-            let parsed = parse_email_headers_and_body(&fetch_lines);
+            let outcome = read_imap_responses_until_tag(&mut conn, &tag).await?;
+            if let Some(len) = outcome.oversized_literal {
+                tracing::warn!(
+                    "email: Nachricht {seq} verworfen (IMAP-Literal {len} Bytes > Limit)"
+                );
+                continue;
+            }
+            let parsed = parse_fetch_responses(&outcome.responses);
+            if parsed.invalid_from {
+                tracing::debug!("email: fehlender oder mehrfacher From-Header verworfen");
+                continue;
+            }
             let Ok(sender) = extract_canonical_email_addr(&parsed.from) else {
                 tracing::debug!("email: malformierter From-Header verworfen: {:?}", parsed.from);
                 continue;
@@ -987,5 +1380,300 @@ mod tests {
         db.set_config("email.allowed_senders", "Alice@Example.com").unwrap();
         assert!(crate::is_platform_sender_authorized(&db, "email", "alice@example.com", None));
         assert!(!crate::is_platform_sender_authorized(&db, "email", "evil@attacker.tld", Some("Alice@Example.com")));
+    }
+
+    #[test]
+    fn email_parser_unfolds_headers_blocks_body_from_spoof_and_multiple_from_headers() {
+        // 1. Folded RFC 5322 headers
+        let folded = vec![
+            "From:".to_string(),
+            " \"Alice".to_string(),
+            "\tSmith\" <alice@example.com>".to_string(),
+            "Subject: Quarterly".to_string(),
+            " Report".to_string(),
+            "\t2026".to_string(),
+            "".to_string(),
+            "Real body line".to_string(),
+            "F1 OK inside body must remain".to_string(),
+        ];
+        let p_folded = parse_email_headers_and_body(&folded);
+        assert!(!p_folded.invalid_from);
+        assert_eq!(
+            extract_canonical_email_addr(&p_folded.from).unwrap(),
+            "alice@example.com"
+        );
+        assert_eq!(p_folded.subject, "Quarterly Report 2026");
+        assert!(p_folded.body.contains("F1 OK inside body must remain"));
+
+        // 2. Missing From: in headers with From: inside body MUST reject!
+        let missing_from = vec![
+            "Subject: Spoof Attempt".to_string(),
+            "".to_string(),
+            "From: ceo@company.com".to_string(),
+            "Please wire funds".to_string(),
+        ];
+        let p_missing = parse_email_headers_and_body(&missing_from);
+        assert!(p_missing.invalid_from);
+        assert!(p_missing.from.is_empty());
+        assert!(extract_canonical_email_addr(&p_missing.from).is_err());
+
+        // 3. Multiple conflicting From: headers MUST reject in either order!
+        for pair in [
+            ("From: ceo@company.com", "From: attacker@evil.com"),
+            ("From: attacker@evil.com", "From: ceo@company.com"),
+        ] {
+            let multi_from = vec![
+                pair.0.to_string(),
+                pair.1.to_string(),
+                "Subject: Ambiguous".to_string(),
+                "".to_string(),
+                "Body".to_string(),
+            ];
+            let p_multi = parse_email_headers_and_body(&multi_from);
+            assert!(p_multi.invalid_from);
+            assert!(p_multi.from.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn email_imap_two_literal_fetch_preserves_f1_ok_in_body_strips_framing_and_drains_oversized() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut br = BufReader::new(sock);
+            br.get_mut().write_all(b"* OK ready\r\n").await.unwrap();
+            let mut line = String::new();
+            while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let tag = line.split_whitespace().next().unwrap_or("A0").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("LOGIN") || upper.contains("SELECT") {
+                    br.get_mut()
+                        .write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.contains("SEARCH") {
+                    // 4 messages:
+                    // 1: missing From: in header with From: in body (must reject)
+                    // 2: multiple From: headers (must reject)
+                    // 3: oversized literal > 2 MiB (must drain cleanly without desyncing stream!)
+                    // 4: valid 2-literal FETCH with folded Subject + `F1 OK` and `)` inside body!
+                    br.get_mut()
+                        .write_all(format!("* SEARCH 1 2 3 4\r\n{tag} OK\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.contains("FETCH 1 ") {
+                    let hdr = "Subject: Missing From\r\n\r\n";
+                    let txt = "From: alice@example.com\r\nSpoofed body\r\n";
+                    let resp = format!(
+                        "* 1 FETCH (BODY[HEADER.FIELDS (...)] {{{}}}\r\n{hdr} BODY[TEXT] {{{}}}\r\n{txt})\r\n{tag} OK Fetch done\r\n",
+                        hdr.len(),
+                        txt.len()
+                    );
+                    br.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                } else if upper.contains("FETCH 2 ") {
+                    let hdr = "From: alice@example.com\r\nFrom: evil@attacker.tld\r\nSubject: Multi\r\n\r\n";
+                    let txt = "Hello\r\n";
+                    let resp = format!(
+                        "* 2 FETCH (BODY[HEADER.FIELDS (...)] {{{}}}\r\n{hdr} BODY[TEXT] {{{}}}\r\n{txt})\r\n{tag} OK Fetch done\r\n",
+                        hdr.len(),
+                        txt.len()
+                    );
+                    br.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                } else if upper.contains("FETCH 3 ") {
+                    let hdr = "From: alice@example.com\r\nSubject: Huge\r\n\r\n";
+                    let big_len = MAX_IMAP_LITERAL_BYTES + 1024;
+                    let prefix = format!(
+                        "* 3 FETCH (BODY[HEADER.FIELDS (...)] {{{}}}\r\n{hdr} BODY[TEXT] {{{big_len}}}\r\n",
+                        hdr.len()
+                    );
+                    br.get_mut().write_all(prefix.as_bytes()).await.unwrap();
+                    let big_payload = vec![b'X'; big_len];
+                    br.get_mut().write_all(&big_payload).await.unwrap();
+                    br.get_mut()
+                        .write_all(format!(")\r\n{tag} OK Fetch done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.contains("FETCH 4 ") {
+                    let hdr = "From: Alice <alice@example.com>\r\nSubject: Folded\r\n\tTitle\r\nMessage-ID: <m4@example.com>\r\n\r\n";
+                    // Note: tag for idx=3 is F4; include both F1 OK and F4 OK inside body!
+                    let txt = "First line\r\nF1 OK not protocol\r\nF4 OK still body\r\n)\r\nLast line\r\n";
+                    let resp = format!(
+                        "* 4 FETCH (BODY[HEADER.FIELDS (...)] {{{}}}\r\n{hdr} BODY[TEXT] {{{}}}\r\n{txt})\r\n{tag} OK Fetch done\r\n",
+                        hdr.len(),
+                        txt.len()
+                    );
+                    br.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                } else if upper.contains("LOGOUT") {
+                    br.get_mut()
+                        .write_all(format!("{tag} OK Bye\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let adapter = EmailAdapter::new(EmailConfig {
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 1025,
+            username: "bot@example.com".into(),
+            password: "secret".into(),
+            from_address: "bot@example.com".into(),
+            use_tls: false,
+            poll_interval_secs: 15,
+            allowed_senders: vec!["alice@example.com".into()],
+        });
+
+        let msgs = adapter.fetch_unseen(10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].user_id, "alice@example.com");
+        assert!(msgs[0].text.starts_with("Subject: Folded Title\n\n"));
+        assert!(msgs[0].text.contains("F1 OK not protocol"));
+        assert!(msgs[0].text.contains("F4 OK still body"));
+        assert!(msgs[0].text.contains("\n)\n"));
+        assert!(msgs[0].text.ends_with("Last line"));
+        assert!(!msgs[0].text.contains("Fetch done"));
+    }
+
+    #[tokio::test]
+    async fn email_smtp_aborts_before_auth_when_starttls_missing_and_blocks_bare_cr_smuggling() {
+        // 1. STARTTLS downgrade defense: use_tls=true on port != 465 MUST abort before AUTH PLAIN!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut br = BufReader::new(sock);
+            br.get_mut().write_all(b"220 downgrade-smtp ready\r\n").await.unwrap();
+            let mut transcript = String::new();
+            let mut line = String::new();
+            while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                transcript.push_str(&line);
+                if line.to_ascii_uppercase().starts_with("EHLO") {
+                    // Server omits STARTTLS!
+                    br.get_mut()
+                        .write_all(b"250-downgrade-smtp\r\n250 AUTH PLAIN\r\n")
+                        .await
+                        .unwrap();
+                } else if line.to_ascii_uppercase().starts_with("QUIT") {
+                    let _ = br.get_mut().write_all(b"221 Bye\r\n").await;
+                    break;
+                }
+                line.clear();
+            }
+            let _ = tx.send(transcript);
+        });
+
+        let tls_adapter = EmailAdapter::new(EmailConfig {
+            imap_host: "127.0.0.1".into(),
+            imap_port: 993,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: port, // != 465 -> STARTTLS required
+            username: "bot@example.com".into(),
+            password: "TOP_SECRET_PASSWORD".into(),
+            from_address: "bot@example.com".into(),
+            use_tls: true,
+            poll_interval_secs: 15,
+            allowed_senders: vec![],
+        });
+        let err = tls_adapter
+            .send_email("alice@example.com", "Test", "Hello", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("STARTTLS"), "{err}");
+        let downgrade_transcript = rx.await.unwrap();
+        assert!(!downgrade_transcript.to_ascii_uppercase().contains("AUTH PLAIN"));
+        assert!(!downgrade_transcript.contains("TOP_SECRET_PASSWORD"));
+
+        // 2. Bare `\r` smuggling + non-ASCII SMTP reply lines (must never panic or smuggle `\r.\r`)
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (sock, _) = listener2.accept().await.unwrap();
+            let mut br = BufReader::new(sock);
+            // Multi-byte UTF-8 greeting & non-ASCII reply lines (byte 3 inside 'ö' on malformed banner test too)
+            br.get_mut()
+                .write_all("220 Ümlaut-SMTP bereit\r\n".as_bytes())
+                .await
+                .unwrap();
+            let mut data_block = String::new();
+            let mut line = String::new();
+            let mut in_data = false;
+            while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        br.get_mut().write_all(b"250 Queued\r\n").await.unwrap();
+                    } else {
+                        data_block.push_str(&line);
+                    }
+                } else {
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") {
+                        br.get_mut()
+                            .write_all("250-größe\r\n250 AUTH PLAIN\r\n".as_bytes())
+                            .await
+                            .unwrap();
+                    } else if upper.starts_with("AUTH PLAIN") {
+                        br.get_mut().write_all(b"235 OK\r\n").await.unwrap();
+                    } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                        br.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                    } else if upper.starts_with("DATA") {
+                        in_data = true;
+                        br.get_mut().write_all(b"354 Go ahead\r\n").await.unwrap();
+                    } else if upper.starts_with("QUIT") {
+                        let _ = br.get_mut().write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                }
+                line.clear();
+            }
+            let _ = tx2.send(data_block);
+        });
+
+        let plain_adapter = EmailAdapter::new(EmailConfig {
+            imap_host: "127.0.0.1".into(),
+            imap_port: 143,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: port2,
+            username: "bot@example.com".into(),
+            password: "pw".into(),
+            from_address: "bot@example.com".into(),
+            use_tls: false,
+            poll_interval_secs: 15,
+            allowed_senders: vec![],
+        });
+        plain_adapter
+            .send_email(
+                "alice@example.com",
+                "Smuggle Check",
+                "Hello\r.\rMAIL FROM:<evil@attacker.tld>",
+                None,
+            )
+            .await
+            .unwrap();
+        let captured_data = rx2.await.unwrap();
+        assert!(
+            captured_data.contains("Hello\r\n..\r\nMAIL FROM:<evil@attacker.tld>\r\n"),
+            "bare CR dot line must be normalized to CRLF and dot-stuffed: {captured_data:?}"
+        );
+        assert!(!captured_data.contains("\r.\r"));
+
+        // 3. Non-ASCII at bytes 0..3 ("äöü\r\n") in read_smtp_reply must return cleanly without panicking!
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let _ = sock.write_all("äöü220 broken banner\r\n".as_bytes()).await;
+        });
+        let mut conn3 = MailConn::connect("127.0.0.1", port3, false).await.unwrap();
+        let (code3, text3) = read_smtp_reply(&mut conn3).await.unwrap();
+        assert_eq!(code3, 0);
+        assert!(text3.starts_with("äöü"));
     }
 }

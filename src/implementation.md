@@ -9,7 +9,7 @@ Dieses Kapitel dokumentiert den **verifizierten aktuellen Code- und Modulstand**
 | `hermes-types` | Gemeinsame Typen (`Role`, `Attachment`, JSON-RPC) | `lib.rs` |
 | `hermes-state` | SQLite-WAL + FTS5/Vektoren, Multi-Profile-Isolation, DPAPI/AEAD Secrets, `spawn-ledger.json` | `lib.rs` (`StateDb`), `configs`, `secrets`, `swapped`, `fts`, `messages`, `goals`, `runs`, `ledger` |
 | `hermes-auth` | Credential-Pool, Cooldowns, Sanitizer, MCP-Token-Store | `store`, `model`, `pool`, `sanitize`, `mcp_tokens`, `home` |
-| `hermes-providers` | Discovery, 40 Provider, 5 Protokolle (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex) | `lib.rs`, `protocols`, `catalog`, `discovery`, `schema_sanitizer` |
+| `hermes-providers` | Discovery, 40 Provider, 6 Protokolle (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex) | `lib.rs`, `protocols`, `catalog`, `discovery`, `schema_sanitizer` |
 | `hermes-skills` | Skill-Store, Hub-Quellen (`skills.sh`, GitHub-Taps, ClawHub), `skills_guard` & Curator | `lib.rs`, `guard`, `store`, `sources`, `curator`, `types` |
 | `hermes-pm` | Paket- & Environment-Manager (`hermes pm`) | `lock`, `store`, `downloader`, `environments`, … |
 | `hermes-plugins` | Native Plugin-Auswahl & Python-Bridge (stdio JSON-RPC) | `bridge`, `runtime`, `manifest`, `providers`, `platform_selection`, `selection` |

@@ -375,6 +375,22 @@ mod aead_box {
         }
     }
 
+    fn try_load_os_keyring(account: &str) -> Option<[u8; 32]> {
+        try_read_os_keyring(account)
+    }
+
+    pub(super) fn verify_keyring_store_outcome(
+        exit_ok: bool,
+        stderr: &[u8],
+        expected_key: &[u8; 32],
+        readback: Option<[u8; 32]>,
+    ) -> bool {
+        if !exit_ok || !stderr.trim_ascii().is_empty() {
+            return false;
+        }
+        readback.as_ref() == Some(expected_key)
+    }
+
     fn try_store_os_keyring(account: &str, key: &[u8; 32]) -> bool {
         if !os_keyring_enabled() {
             return false;
@@ -393,7 +409,7 @@ mod aead_box {
                 ])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
             else {
                 return false;
@@ -401,11 +417,22 @@ mod aead_box {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(encoded.as_bytes());
             }
-            return child.wait().map(|s| s.success()).unwrap_or(false);
+            let Ok(out) = child.wait_with_output() else {
+                return false;
+            };
+            verify_keyring_store_outcome(
+                out.status.success(),
+                &out.stderr,
+                key,
+                try_load_os_keyring(account),
+            )
         }
         #[cfg(target_os = "macos")]
         {
             // Pass secret via `security -i` stdin so the master key never appears in `ps` argv.
+            // Note: `security -i` can exit 0 even when the subcommand fails on stderr, so we
+            // MUST check both empty stderr AND a live `try_load_os_keyring(account)` readback
+            // matching `key` before reporting success!
             let safe_acct = account.replace(['"', '\\', '\n', '\r'], "");
             let safe_enc = encoded.replace(['"', '\\', '\n', '\r'], "");
             let script = format!(
@@ -415,19 +442,36 @@ mod aead_box {
                 .arg("-i")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
             else {
                 return false;
             };
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(script.as_bytes());
+                if stdin.write_all(script.as_bytes()).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
             }
-            return child.wait().map(|s| s.success()).unwrap_or(false);
+            let Ok(out) = child.wait_with_output() else {
+                return false;
+            };
+            verify_keyring_store_outcome(
+                out.status.success(),
+                &out.stderr,
+                key,
+                try_load_os_keyring(account),
+            )
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (account, encoded);
+            let _ = (
+                account,
+                encoded,
+                try_load_os_keyring as fn(&str) -> Option<[u8; 32]>,
+                verify_keyring_store_outcome as fn(bool, &[u8], &[u8; 32], Option<[u8; 32]>) -> bool,
+            );
             false
         }
     }
@@ -493,7 +537,12 @@ mod aead_box {
             && let Some(legacy_key) = decode_key_b64(&raw)
         {
             let stored_keyring = try_store_os_keyring(&account, &legacy_key);
-            let stored_file = write_isolated_key_file(&keystore_path, &legacy_key).is_ok();
+            let stored_file = write_isolated_key_file(&keystore_path, &legacy_key).is_ok()
+                && std::fs::read_to_string(&keystore_path)
+                    .ok()
+                    .and_then(|s| decode_key_b64(&s))
+                    .as_ref()
+                    == Some(&legacy_key);
             if stored_keyring || stored_file {
                 scrub_and_remove_file(&legacy_path);
             }
@@ -802,5 +851,24 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("HERMES_KEYSTORE_PATH", v) },
             None => unsafe { std::env::remove_var("HERMES_KEYSTORE_PATH") },
         }
+    }
+
+    #[test]
+    fn keyring_store_outcome_requires_zero_exit_empty_stderr_and_matching_readback() {
+        let key = [0x5Au8; 32];
+        let wrong = [0x11u8; 32];
+        // Valid: exit 0, empty stderr, matching readback
+        assert!(aead_box::verify_keyring_store_outcome(true, b"", &key, Some(key)));
+        assert!(aead_box::verify_keyring_store_outcome(true, b"  \n", &key, Some(key)));
+        // macOS `security -i` failure case: exit 0, error on stderr, readback None or stale
+        assert!(!aead_box::verify_keyring_store_outcome(
+            true,
+            b"security: SecKeychainItemCreateFromContent: User interaction is not allowed.\n",
+            &key,
+            Some(key)
+        ));
+        assert!(!aead_box::verify_keyring_store_outcome(true, b"", &key, None));
+        assert!(!aead_box::verify_keyring_store_outcome(true, b"", &key, Some(wrong)));
+        assert!(!aead_box::verify_keyring_store_outcome(false, b"", &key, Some(key)));
     }
 }

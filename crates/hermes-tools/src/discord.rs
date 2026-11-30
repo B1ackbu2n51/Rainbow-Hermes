@@ -310,6 +310,28 @@ impl std::fmt::Display for DiscordApiError {
     }
 }
 
+pub(crate) fn validate_discord_api_path(path: &str) -> Result<(), DiscordApiError> {
+    let lower = path.to_ascii_lowercase();
+    let has_encoded_traversal = ["%2e", "%2f", "%5c", "%3f", "%23", "%00"]
+        .iter()
+        .any(|seq| lower.contains(seq));
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\0')
+        || has_encoded_traversal
+        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DiscordApiError {
+            status: 400,
+            body: format!("invalid Discord API path: {path}"),
+        });
+    }
+    Ok(())
+}
+
 /// Upstream `_discord_request`: one REST call; non-2xx → [`DiscordApiError`] with bounded body.
 async fn discord_request(
     client: &reqwest::Client,
@@ -319,17 +341,7 @@ async fn discord_request(
     params: &[(&str, String)],
     body: Option<&Value>,
 ) -> Result<Value, DiscordApiError> {
-    if !path.starts_with('/')
-        || path.contains("..")
-        || path.contains('\\')
-        || path.contains('?')
-        || path.contains('#')
-    {
-        return Err(DiscordApiError {
-            status: 400,
-            body: format!("invalid Discord API path: {path}"),
-        });
-    }
+    validate_discord_api_path(path)?;
     let url = format!("{DISCORD_API_BASE}{path}");
     let mut req = match method {
         "GET" => client.get(&url),
@@ -1329,5 +1341,32 @@ mod tests {
 
         assert_eq!(channel_type_name(0), "text");
         assert_eq!(channel_type_name(42), "unknown(42)");
+    }
+
+    #[test]
+    fn discord_api_path_rejects_percent_encoded_traversal_whitespace_and_control_chars() {
+        assert!(validate_discord_api_path("/guilds/12345/channels").is_ok());
+        assert!(validate_discord_api_path("/users/@me/guilds").is_ok());
+
+        for bad in [
+            "guilds/123",
+            "/channels/123/../456",
+            "/channels/123/%2e%2e/users/@me",
+            "/channels/123/%2E%2E%2Fadmin",
+            "/channels/123%2fmessages",
+            "/channels/123%5cmessages",
+            "/channels/123%3flimit=1",
+            "/channels/123%23frag",
+            "/channels/123%00null",
+            "/channels/123 /messages",
+            "/channels/123\t/messages",
+            "/channels/123\r\nX-Injected: 1",
+            "/channels/123\0",
+        ] {
+            assert!(
+                validate_discord_api_path(bad).is_err(),
+                "validate_discord_api_path must reject: {bad:?}"
+            );
+        }
     }
 }

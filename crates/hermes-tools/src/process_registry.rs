@@ -280,6 +280,8 @@ impl ProcessRegistry {
             && let Ok(Some(status)) = child.try_wait()
         {
             job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+            job.pgid = None;
+            job.child = None;
         }
         Some(job.info.clone())
     }
@@ -292,6 +294,8 @@ impl ProcessRegistry {
                 && let Ok(Some(status)) = child.try_wait()
             {
                 job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+                job.pgid = None;
+                job.child = None;
             }
         }
         let mut infos: Vec<JobInfo> = jobs.values().map(|j| j.info.clone()).collect();
@@ -328,6 +332,8 @@ impl ProcessRegistry {
             && let Ok(Some(status)) = child.try_wait()
         {
             job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+            job.pgid = None;
+            job.child = None;
         }
         let info = job.info.clone();
         let new_output = String::from_utf8_lossy(&job.output[job.read_pos..]).to_string();
@@ -354,29 +360,43 @@ impl ProcessRegistry {
         }
     }
 
-    /// Tötet einen laufenden Job. Liefert true bei Erfolg.
+    /// Tötet einen laufenden Job. Liefert true nur wenn der Prozess tatsächlich beendet wurde
+    /// (nie false-positive für bereits beendete Prozesse und kein SIGKILL auf recycelte PIDs).
     pub async fn kill(&self, id: &str) -> bool {
-        // Child aus der Map nehmen (nicht Clone-able), dann killen
         let (child, pgid, guard) = {
             let mut jobs = self.jobs.lock();
-            match jobs.get_mut(id) {
-                Some(j) => (j.child.take(), j.pgid.take(), j._job_guard.take()),
-                None => (None, None, None),
+            let Some(j) = jobs.get_mut(id) else {
+                return false;
+            };
+            if j.info.status.is_finished() {
+                j.pgid = None;
+                j.child = None;
+                return false;
             }
+            if let Some(ch) = j.child.as_mut()
+                && let Ok(Some(status)) = ch.try_wait()
+            {
+                j.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+                j.pgid = None;
+                j.child = None;
+                return false;
+            }
+            (j.child.take(), j.pgid.take(), j._job_guard.take())
         };
-        drop(guard);
-        if let Some(p) = pgid {
-            crate::sandbox::kill_process_group(p);
-        }
+        let mut child_ok = false;
         if let Some(mut child) = child {
-            let child_ok = child.kill().await.is_ok();
-            let killed = child_ok || pgid.is_some();
-            if killed && let Some(job) = self.jobs.lock().get_mut(id) {
-                job.info.status = JobStatus::Killed;
-            }
-            return killed;
+            child_ok = child.kill().await.is_ok();
+            let _ = child.wait().await;
         }
-        pgid.is_some()
+        let pg_ok = pgid.is_some_and(crate::sandbox::kill_process_group);
+        drop(guard);
+        let killed = child_ok || pg_ok;
+        if killed
+            && let Some(job) = self.jobs.lock().get_mut(id)
+        {
+            job.info.status = JobStatus::Killed;
+        }
+        killed
     }
 
     /// Kompletter Output-Buffer des Jobs (lossy UTF-8).
@@ -463,6 +483,13 @@ mod tests {
                 .any(|j| j.id == info.id)
         );
         let _ = PROCESS_REGISTRY.wait(&info.id, 5).await;
+        // Killing an already-exited job must return false and leave status Exited (not Killed)
+        assert!(
+            !PROCESS_REGISTRY.kill(&info.id).await,
+            "kill on already-exited job must return false"
+        );
+        let (after_kill, _) = PROCESS_REGISTRY.poll(&info.id).unwrap();
+        assert!(matches!(after_kill.status, JobStatus::Exited(_)));
         PROCESS_REGISTRY.remove(&info.id);
     }
 }

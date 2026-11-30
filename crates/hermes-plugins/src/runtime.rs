@@ -369,6 +369,9 @@ impl ShimClient {
             tracing::warn!(target: "hermes_plugins.runtime", "Bridge-Prozess beendet: {reason}");
             self.dead_reason = Some(reason.to_string());
         }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
     }
 }
 
@@ -820,6 +823,90 @@ mod tests {
         }
         for safe in ["PATH", "HOME", "USERPROFILE", "LANG", "HERMES_HOME"] {
             assert!(!is_sensitive_plugin_env(safe), "should preserve {safe}");
+        }
+    }
+
+    #[test]
+    fn bridge_shim_prepare_sys_path_bounds_ancestor_walk_and_never_exposes_roots_or_tmp() {
+        let Ok(python) = resolve_interpreter(&None) else {
+            return; // skip only if no Python interpreter is available in minimal CI
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_root = tmp.path().join("workspace_root");
+        let adapter_dir = pkg_root.join("plugins").join("platforms").join("slack");
+        std::fs::create_dir_all(&adapter_dir).unwrap();
+
+        let py_code = r#"
+import importlib.util, json, os, sys, tempfile
+spec = importlib.util.spec_from_file_location("bridge_shim", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+before = list(sys.path)
+mod._prepare_sys_path(sys.argv[2], [], True)
+added_adapter = sys.path[len(before):]
+sys.path[:] = before
+# Direct child of system tempdir: tempdir itself MUST NOT be added!
+tmp_child = os.path.join(tempfile.gettempdir(), "isolated_plugin_test")
+mod._prepare_sys_path(tmp_child, [], False)
+added_general = sys.path[len(before):]
+sys.path[:] = before
+print(json.dumps({"adapter": added_adapter, "general": added_general, "tmp": os.path.realpath(tempfile.gettempdir())}))
+"#;
+        let out = std::process::Command::new(&python)
+            .args([
+                "-c",
+                py_code,
+                SHIM_PATH,
+                &adapter_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("spawn python for shim test");
+        assert!(
+            out.status.success(),
+            "python shim test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let adapter_paths: Vec<String> = parsed["adapter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let tmp_real = parsed["tmp"].as_str().unwrap();
+
+        // Must expose `<pkg_root>/plugins` and `<pkg_root>`, skip `platforms`, and NEVER climb to `tmp.path()`, system temp, or `/` / `C:\`!
+        assert!(adapter_paths.iter().any(|p| p.ends_with("workspace_root")));
+        assert!(adapter_paths.iter().any(|p| p.ends_with("plugins")));
+        assert!(!adapter_paths.iter().any(|p| p.ends_with("platforms")));
+        assert!(
+            !adapter_paths.iter().any(|p| p == tmp.path().to_string_lossy().as_ref()),
+            "must stop at parent of plugins, got: {adapter_paths:?}"
+        );
+        assert!(
+            !adapter_paths.iter().any(|p| p == "/" || p.ends_with(":\\") || p == tmp_real),
+            "must never expose filesystem or temp root: {adapter_paths:?}"
+        );
+
+        let general_paths: Vec<String> = parsed["general"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !general_paths.iter().any(|p| os_path_eq(p, tmp_real)),
+            "general plugin directly under tempdir must not add tempdir to sys.path: {general_paths:?}"
+        );
+    }
+
+    fn os_path_eq(a: &str, b: &str) -> bool {
+        let na = a.trim_end_matches(['/', '\\']);
+        let nb = b.trim_end_matches(['/', '\\']);
+        if cfg!(windows) {
+            na.eq_ignore_ascii_case(nb)
+        } else {
+            na == nb
         }
     }
 }

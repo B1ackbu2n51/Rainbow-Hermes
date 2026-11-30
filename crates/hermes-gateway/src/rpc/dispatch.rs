@@ -17,6 +17,89 @@ pub(crate) fn rpc_error(id: Value, code: i64, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
+/// Prüft Credentials für `vault.lock` / `vault.unlock`:
+/// - Ist `vault.passphrase_hash` konfiguriert, muss `params.passphrase` (bzw. `password`) als
+///   SHA-256-Hex-Digest (optional mit `sha256:`-Präfix) konstantzeitig übereinstimmen.
+/// - Andernfalls, falls Gateway-Authentifizierung aktiv ist (`effective_api_token()` oder Basic-Auth),
+///   muss `params.token` / `params.passphrase` / `params.password` verifiziert werden.
+/// - Ist weder eine Vault-Passphrase noch Gateway-Auth konfiguriert (rein lokaler ungeschützter Modus),
+///   bleibt der explizite Sperr-/Entsperr-Schalter ohne Secret nutzbar.
+fn verify_vault_rpc_auth(state: &AppState, params: &Value) -> Result<(), &'static str> {
+    let cur = state.db.current();
+    if state.has_undecryptable_auth_secret() || cur.is_config_undecryptable("vault.passphrase_hash") {
+        return Err("Authentifizierungsgeheimnis im Vault/Gateway ist nicht entschlüsselbar");
+    }
+    let passphrase_hash = cur
+        .get_config("vault.passphrase_hash")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(expected_raw) = passphrase_hash {
+        let candidate = params
+            .get("passphrase")
+            .or_else(|| params.get("password"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if candidate.is_empty() {
+            return Err("Passphrase erforderlich (vault.passphrase_hash ist aktiv)");
+        }
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(candidate.as_bytes());
+        let mut hex_out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_out, "{b:02x}");
+        }
+        let expected_norm = expected_raw
+            .strip_prefix("sha256:")
+            .or_else(|| expected_raw.strip_prefix("SHA256:"))
+            .unwrap_or(expected_raw.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        if !AppState::constant_time_eq(&hex_out, &expected_norm) {
+            return Err("Ungültige Vault-Passphrase");
+        }
+        return Ok(());
+    }
+
+    if state.effective_api_token().is_some() {
+        let candidate = params
+            .get("token")
+            .or_else(|| params.get("passphrase"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if candidate.is_empty() || !state.verify_api_token(candidate) {
+            return Err("Gültiges Gateway-Token (oder Passphrase) erforderlich");
+        }
+        return Ok(());
+    }
+
+    if state.active_auth_mode() == "basic" && state.is_auth_configured() {
+        let candidate = params
+            .get("password")
+            .or_else(|| params.get("passphrase"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let expected_pass = cur
+            .get_config("gateway.basic_password")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if candidate.is_empty()
+            || expected_pass.is_empty()
+            || !AppState::constant_time_eq(candidate, &expected_pass)
+        {
+            return Err("Gültiges Gateway-Passwort erforderlich");
+        }
+        return Ok(());
+    }
+
+    Ok(())
+}
+
 /// Session-Snapshot im Stil des Originals (`session.resume`-Result).
 pub(crate) fn session_snapshot(state: &AppState, session_id: &str) -> Option<Value> {
     let msgs = state.db.get_messages_with_ids(session_id).ok()?;
@@ -258,7 +341,7 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 ("", _) | (_, None) => {
                     rpc_error(id, -32602, "config.set: key und value erforderlich")
                 }
-                (k, Some(_)) if crate::GatewayServer::is_http_blocked_config_key(k) => rpc_error(
+                (k, Some(_)) if crate::AppState::is_http_blocked_config_key(k) => rpc_error(
                     id,
                     -32602,
                     &format!("config.set: Schlüssel '{k}' ist über RPC gesperrt"),
@@ -271,10 +354,32 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 {
                     rpc_result(id, json!({ "ok": true, "skipped_redacted": true }))
                 }
-                (k, Some(v)) => match state.db.set_config(k, &v) {
-                    Ok(()) => rpc_result(id, json!({ "ok": true })),
-                    Err(e) => rpc_error(id, -32603, &format!("config.set fehlgeschlagen: {e}")),
-                },
+                (k, Some(v)) => {
+                    let pairs = hermes_state::StateDb::config_write_pairs(k, &v);
+                    for (pk, _) in &pairs {
+                        if crate::AppState::is_http_blocked_config_key(pk) {
+                            return rpc_error(
+                                id,
+                                -32602,
+                                &format!("config.set: Schlüssel '{pk}' ist über RPC gesperrt"),
+                            );
+                        }
+                    }
+                    for (pk, pv) in &pairs {
+                        if let Err(e) = state.db.set_config(pk, pv) {
+                            return rpc_error(id, -32603, &format!("config.set fehlgeschlagen: {e}"));
+                        }
+                    }
+                    let trimmed_val = v.trim();
+                    if !trimmed_val.is_empty() {
+                        if k == "model" {
+                            let _ = state.db.set_config("model.default", trimmed_val);
+                        } else if k == "model.default" {
+                            let _ = state.db.set_config("model", trimmed_val);
+                        }
+                    }
+                    rpc_result(id, json!({ "ok": true }))
+                }
             }
         }
 
@@ -1003,6 +1108,9 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }
         }
         "vault.lock" | "vault.unlock" => {
+            if let Err(msg) = verify_vault_rpc_auth(state, &params) {
+                return rpc_error(id, -32602, &format!("{method}: {msg}"));
+            }
             let locked = method == "vault.lock";
             match state
                 .db
@@ -1125,10 +1233,14 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             let configs = state.db.get_all_configs().unwrap_or_default();
             let approval_mode = configs
                 .get("security.approval_mode")
+                .or_else(|| configs.get("permissions.approval_mode"))
                 .or_else(|| configs.get("approvals.mode"))
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "smart".to_string());
-            if approval_mode == "manual" {
+            if matches!(
+                approval_mode.as_str(),
+                "manual" | "manuell" | "immer" | "always" | "ask" | "plan" | "strict"
+            ) {
                 return rpc_error(
                     id,
                     -32602,
@@ -1242,7 +1354,12 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                     "connectors.connect: unbekanntes Platform-Name oder fehlendes Token",
                 );
             }
-            let _ = state.db.set_config(&format!("{name}.bot_token"), &token);
+            if let Some(pk) = GatewayServer::native_platform_primary_token_key(&name) {
+                let _ = state.db.set_config(pk, &token);
+            } else {
+                let _ = state.db.set_config(&format!("{name}.bot_token"), &token);
+            }
+            let _ = state.db.set_config(&format!("messaging.{name}.token"), &token);
             let _ = state.db.set_config(&format!("{name}.enabled"), "1");
             rpc_result(id, json!({ "ok": true, "platform": name }))
         }
@@ -1255,7 +1372,12 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                     &format!("connectors.accounts.remove: unbekanntes Platform '{name}'"),
                 );
             }
-            let _ = state.db.set_config(&format!("{name}.bot_token"), "");
+            if let Some(pk) = GatewayServer::native_platform_primary_token_key(&name) {
+                let _ = state.db.set_config(pk, "");
+            } else {
+                let _ = state.db.set_config(&format!("{name}.bot_token"), "");
+            }
+            let _ = state.db.set_config(&format!("messaging.{name}.token"), "");
             let _ = state.db.set_config(&format!("{name}.enabled"), "0");
             rpc_result(id, json!({ "ok": true, "platform": name }))
         }

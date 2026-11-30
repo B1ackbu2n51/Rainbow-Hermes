@@ -281,20 +281,13 @@ pub async fn handle_mcp_rpc_message(
                 ));
             }
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let db_mode = agent
-                .db
-                .current()
+            let cur_db = agent.db.current();
+            let db_mode = cur_db
                 .get_config("security.approval_mode")
                 .ok()
                 .flatten()
-                .or_else(|| {
-                    agent
-                        .db
-                        .current()
-                        .get_config("permissions.approval_mode")
-                        .ok()
-                        .flatten()
-                })
+                .or_else(|| cur_db.get_config("permissions.approval_mode").ok().flatten())
+                .or_else(|| cur_db.get_config("approvals.mode").ok().flatten())
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
@@ -302,11 +295,15 @@ pub async fn handle_mcp_rpc_message(
                 .approval_mode_override
                 .as_deref()
                 .map(|m| m.trim().to_ascii_lowercase());
+            let is_manual_like = |m: &str| {
+                matches!(
+                    m,
+                    "manual" | "manuell" | "immer" | "always" | "ask" | "plan" | "strict"
+                )
+            };
             let approval_mode = if opts.read_only
-                || matches!(db_mode.as_str(), "manual" | "immer" | "always")
-                || ov_mode
-                    .as_deref()
-                    .is_some_and(|m| matches!(m, "manual" | "immer" | "always"))
+                || is_manual_like(db_mode.as_str())
+                || ov_mode.as_deref().is_some_and(is_manual_like)
             {
                 "manual"
             } else if let Some(ref ov) = ov_mode {
@@ -455,10 +452,7 @@ pub async fn mcp_serve_http_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let auth_mode = state.active_auth_mode();
-    let auth_configured = state.effective_api_token().is_some()
-        || auth_mode == "basic"
-        || auth_mode == "session";
+    let auth_configured = state.is_auth_configured();
     if (allow_write || all_tools) && !auth_configured {
         return (
             StatusCode::FORBIDDEN,
@@ -488,7 +482,8 @@ pub async fn mcp_serve_http_handler(
         read_only: !allow_write,
         approval_mode_override: http_approval_override,
     };
-    match handle_mcp_rpc_message(&state.agent, &opts, &msg).await {
+    let active_agent = state.active_agent();
+    match handle_mcp_rpc_message(&active_agent, &opts, &msg).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -860,6 +855,146 @@ mod tests {
             .unwrap();
         assert!(!target.exists(), "HTTP default manual approval must prevent silent overwrite: {resp}");
         assert!(resp["result"]["content"][0]["text"].as_str().unwrap_or("").contains("Freigabe") || resp["result"]["isError"] == true, "{resp}");
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_http_enforces_manual_floor_even_when_db_has_smart_or_auto_and_recognizes_aliases() {
+        let (tmp, db, agent) = make_mcp_agent();
+        db.set_config("gateway.token", "tok-floor-2").unwrap();
+        db.set_config("mcp.server.allow_write", "true").unwrap();
+        db.set_config("mcp.server.all_tools", "true").unwrap();
+        db.set_config("security.approval_timeout", "1").unwrap();
+
+        let (base, h) = spawn_mcp_http_gateway(Arc::clone(&db), Arc::clone(&agent)).await;
+        let client = reqwest::Client::new();
+
+        for permissive in ["smart", "auto"] {
+            db.set_config("security.approval_mode", permissive).unwrap();
+            let target = tmp.path().join(format!("http_floor_{permissive}.txt"));
+            let resp: Value = client
+                .post(format!("{base}/api/mcp/serve"))
+                .header(reqwest::header::AUTHORIZATION, "Bearer tok-floor-2")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fs_write",
+                        "arguments": { "path": target.to_string_lossy(), "content": "blocked" }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(
+                !target.exists(),
+                "HTTP MCP must enforce manual floor even when security.approval_mode={permissive}: {resp}"
+            );
+            assert!(
+                resp["result"]["content"][0]["text"].as_str().unwrap_or("").contains("Freigabe")
+                    || resp["result"]["isError"] == true,
+                "{resp}"
+            );
+        }
+
+        // Also verify `approvals.mode` + `"ask"`, `"plan"`, `"manuell"`, `"strict"` act as a manual floor
+        db.delete_config("security.approval_mode").unwrap();
+        db.delete_config("permissions.approval_mode").unwrap();
+        for strict_alias in ["ask", "plan", "manuell", "strict"] {
+            db.set_config("approvals.mode", strict_alias).unwrap();
+            let target = tmp.path().join(format!("alias_floor_{strict_alias}.txt"));
+            let opts = McpServerOptions {
+                toolset: None,
+                all_tools: true,
+                read_only: false,
+                approval_mode_override: Some("smart".into()),
+            };
+            let res = handle_mcp_rpc_message(
+                &agent,
+                &opts,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "fs_write",
+                        "arguments": { "path": target.to_string_lossy(), "content": "blocked" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !target.exists(),
+                "approvals.mode='{strict_alias}' must enforce manual floor: {res}"
+            );
+        }
+
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_http_profile_scope_runs_before_token_gate_for_target_profile() {
+        use axum::extract::ConnectInfo;
+
+        let (_tmp_def, db_default, agent_default) = make_mcp_agent();
+        let (_tmp_oth, db_other, agent_other) = make_mcp_agent();
+        // Default profile has neither allow_write nor gateway.token; `other` has allow_write + all_tools + token!
+        db_other.set_config("mcp.server.allow_write", "true").unwrap();
+        db_other.set_config("mcp.server.all_tools", "true").unwrap();
+        db_other.set_config("gateway.token", "secret").unwrap();
+
+        let remote = Arc::new(crate::RemoteSessionManager::new());
+        let mut state = AppState::new(agent_default, db_default, remote, 0);
+        state.api_token = None;
+        let cron_other = Arc::new(crate::bots_and_cron::CronScheduler::with_persistence(Arc::clone(&db_other)));
+        state.profile_pool.seed("other", Arc::clone(&db_other), Arc::clone(&agent_other), cron_other);
+
+        let router = crate::GatewayServer::create_router(state).layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                req.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    42124,
+                ))));
+                next.run(req).await
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service()).await;
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // Without credentials -> 401 because profile_scope_middleware scopes `other` BEFORE token_gate!
+        let unauth = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header("X-Hermes-Profile", "other")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // With `Bearer secret` -> 200 and exposes write tools from `other` profile!
+        let authed = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header("X-Hermes-Profile", "other")
+            .header(reqwest::header::AUTHORIZATION, "Bearer secret")
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        let body: Value = authed.json().await.unwrap();
+        let tools = body["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "fs_write"), "{body}");
+
         h.abort();
     }
 }

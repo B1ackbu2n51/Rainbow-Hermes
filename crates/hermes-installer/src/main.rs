@@ -492,13 +492,18 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
 pub(crate) fn validate_remote_server_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty()
-        || trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '\'' | '"' | ';' | '|' | '&' | '$' | '`')
+        || !trimmed.chars().all(|c| {
+            c.is_ascii()
+                && (c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        ':' | '/' | '.' | '-' | '_' | '~' | '[' | ']' | '?' | '=' | '%' | '+'
+                    ))
         })
     {
-        anyhow::bail!("Ungültige Server-URL (Leerzeichen/Steuerzeichen/Shell-Metazeichen nicht erlaubt)");
+        anyhow::bail!(
+            "Ungültige Server-URL (nur druckbare ASCII RFC-3986-Zeichen erlaubt; Leerzeichen, Steuerzeichen, Unicode-Quotes und Metazeichen sind blockiert)"
+        );
     }
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -516,6 +521,9 @@ pub(crate) fn validate_remote_server_url(raw: &str) -> Result<String> {
         .and_then(|s| s.split(']').next())
         .unwrap_or_else(|| authority.split(':').next().unwrap_or(""))
         .to_ascii_lowercase();
+    if host.is_empty() {
+        anyhow::bail!("Fehlender Hostname in Server-URL: {trimmed}");
+    }
     let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
     let allow_http = env::var("HERMES_ALLOW_INSECURE_HTTP").is_ok_and(|v| v == "1" || v == "true");
     if !is_https && !is_loopback && !allow_http {
@@ -540,7 +548,16 @@ pub(crate) fn validate_remote_token(raw: &str) -> Result<String> {
 }
 
 pub(crate) fn escape_ps_single_quoted(raw: &str) -> String {
-    raw.replace('\'', "''")
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn sanitize_desktop_field(raw: &str) -> String {
@@ -564,8 +581,6 @@ fn main() -> Result<()> {
         let token = validate_remote_token(&raw_token)?;
         let raw_server = cli.server.unwrap_or_else(|| "http://127.0.0.1:8808".to_string());
         let server = validate_remote_server_url(&raw_server)?;
-        let ps_server = escape_ps_single_quoted(&server);
-        let ps_token = escape_ps_single_quoted(&token);
         println!(
             "{}",
             "=================================================".cyan()
@@ -587,28 +602,33 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         {
             // Force TLS 1.2 so Invoke-RestMethod works on older Windows defaults.
-            let cmd = format!(
-                "& {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                 $u = '{ps_server}/api/remote/client.ps1'; \
+            // Pass server & token strictly via environment variables (never interpolated into -Command).
+            let cmd = "& { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 $srv = $env:HERMES_REMOTE_SERVER; $tok = $env:HERMES_REMOTE_TOKEN; \
+                 if (-not $srv -or -not $tok) { throw 'Fehlende Remote-Parameter' }; \
+                 $u = $srv + '/api/remote/client.ps1'; \
                  $body = (Invoke-WebRequest -Uri $u -UseBasicParsing).Content; \
-                 if (-not $body) {{ throw 'Leeres Remote-Client-Skript' }}; \
-                 iex $body; Connect-Hermes -Token '{ps_token}' -Server '{ps_server}' }}"
-            );
+                 if (-not $body) { throw 'Leeres Remote-Client-Skript' }; \
+                 iex $body; Connect-Hermes -Token $tok -Server $srv }";
 
             let _ = spawn_silent_command("powershell")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+                .env("HERMES_REMOTE_SERVER", &server)
+                .env("HERMES_REMOTE_TOKEN", &token)
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
                 .status();
         }
         #[cfg(not(windows))]
         {
-            let cmd = format!(
-                "$u = '{ps_server}/api/remote/client.ps1'; \
+            let cmd = "$srv = $env:HERMES_REMOTE_SERVER; $tok = $env:HERMES_REMOTE_TOKEN; \
+                 if (-not $srv -or -not $tok) { throw 'Fehlende Remote-Parameter' }; \
+                 $u = $srv + '/api/remote/client.ps1'; \
                  $body = (Invoke-WebRequest -Uri $u -UseBasicParsing).Content; \
-                 if (-not $body) {{ throw 'Leeres Remote-Client-Skript' }}; \
-                 iex $body; Connect-Hermes -Token '{ps_token}' -Server '{ps_server}'"
-            );
+                 if (-not $body) { throw 'Leeres Remote-Client-Skript' }; \
+                 iex $body; Connect-Hermes -Token $tok -Server $srv";
             match Command::new("pwsh")
-                .args(["-NoProfile", "-Command", &cmd])
+                .env("HERMES_REMOTE_SERVER", &server)
+                .env("HERMES_REMOTE_TOKEN", &token)
+                .args(["-NoProfile", "-Command", cmd])
                 .status()
             {
                 Ok(_) => {}
@@ -697,7 +717,7 @@ fn create_desktop_shortcut(target: &Path, working_dir: &Path) -> Result<PathBuf>
     let desktop = desktop_dir().context("Desktop-Verzeichnis nicht gefunden")?;
 
     let lnk = desktop.join("Rusty Hermes.lnk");
-    let esc = |p: &Path| p.display().to_string().replace('\'', "''");
+    let esc = |p: &Path| escape_ps_single_quoted(&p.display().to_string());
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell;\
          $s = $ws.CreateShortcut('{}');\
@@ -803,14 +823,37 @@ pub(crate) fn detect_tshark() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn detect_ghidra_dir(state_root: &Path) -> Option<PathBuf> {
+    let is_ghidra_home = |p: &Path| p.join("ghidraRun.bat").is_file() || p.join("ghidraRun").is_file();
+
     if let Ok(env_dir) = env::var("GHIDRA_INSTALL_DIR") {
-        let p = PathBuf::from(env_dir.trim());
-        if p.join("ghidraRun.bat").is_file() || p.join("ghidraRun").is_file() {
-            return Some(p);
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_ghidra_home(&p) {
+                return Some(p);
+            }
         }
     }
-    let tools_dir = state_root.join("tools");
-    for root in [tools_dir.as_path(), Path::new(r"C:\AI\ghidra"), Path::new(r"C:\")] {
+
+    let mut search_roots: Vec<PathBuf> = vec![state_root.join("tools")];
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let lad = PathBuf::from(local_app_data);
+        search_roots.push(lad.join("Programs").join("ghidra"));
+        search_roots.push(lad.join("Programs"));
+    }
+    if let Ok(user_profile) = env::var("USERPROFILE") {
+        let up = PathBuf::from(user_profile);
+        search_roots.push(up.join("ghidra"));
+        search_roots.push(up.join("tools"));
+    }
+    search_roots.push(PathBuf::from(r"C:\Program Files\ghidra"));
+    search_roots.push(PathBuf::from(r"C:\Program Files"));
+    search_roots.push(PathBuf::from(r"C:\"));
+
+    for root in &search_roots {
+        if is_ghidra_home(root) {
+            return Some(root.clone());
+        }
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -818,7 +861,7 @@ pub(crate) fn detect_ghidra_dir(state_root: &Path) -> Option<PathBuf> {
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.to_ascii_lowercase().starts_with("ghidra"))
-                    && (p.join("ghidraRun.bat").is_file() || p.join("ghidraRun").is_file())
+                    && is_ghidra_home(&p)
                 {
                     return Some(p);
                 }
@@ -955,7 +998,7 @@ fn install_ghidra_bundle(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str
     }
     let tools_dir = state_root.join("tools");
     let _ = fs::create_dir_all(&tools_dir);
-    let ps_dir = tools_dir.to_string_lossy().replace('\'', "''");
+    let ps_dir = escape_ps_single_quoted(&tools_dir.to_string_lossy());
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
@@ -977,6 +1020,8 @@ fn install_ghidra_bundle(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str
                  $expected = $Matches[1].ToLower(); \
                  $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower(); \
                  if ($actual -ne $expected) {{ throw ('Ghidra SHA-256 Pruefung fehlgeschlagen: ' + $actual + ' != ' + $expected) }} \
+             }} else {{ \
+                 throw 'Keine SHA-256-Pruefsumme im Ghidra-Release gefunden (Fail-Closed)' \
              }}; \
              Expand-Archive -Path $zip -DestinationPath '{ps_dir}' -Force; \
          }} finally {{ \
@@ -1259,7 +1304,7 @@ fn prepend_dirs_to_user_path(dirs: &[PathBuf]) {
     prepend_dirs_to_current_process_path(dirs);
     let array_items: Vec<String> = dirs
         .iter()
-        .map(|d| format!("'{}'", d.to_string_lossy().replace('\'', "''")))
+        .map(|d| format!("'{}'", escape_ps_single_quoted(&d.to_string_lossy())))
         .collect();
     let script = format!(
         "$u = [Environment]::GetEnvironmentVariable('Path', 'User'); \
@@ -1402,7 +1447,7 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
     }
     if detect_node(state_root).is_none() {
         let dest = state_root.join("tools").join("nodejs");
-        let ps_dest = dest.to_string_lossy().replace('\'', "''");
+        let ps_dest = escape_ps_single_quoted(&dest.to_string_lossy());
         on_progress(
             85,
             &format!(
@@ -2171,10 +2216,9 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
             fi
         }
         VER="$(fetch_to_stdout 'https://nodejs.org/dist/index.json' 2>/dev/null | tr '}' '\n' | grep '"lts":"' | head -n1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' || true)"
-        case "$VER" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) VER="v26.13.1" ;;
-        esac
+        if ! printf '%s\n' "$VER" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            VER="v26.13.1"
+        fi
         TMP_DIR="$(mktemp -d)"
         cleanup() { rm -rf "$TMP_DIR"; }
         trap cleanup EXIT
@@ -2182,16 +2226,16 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
         TAR_PATH="$TMP_DIR/node.tar.xz"
         SUM_PATH="$TMP_DIR/SHASUMS256.txt"
         fetch_to_file "https://nodejs.org/dist/${VER}/SHASUMS256.txt" "$SUM_PATH"
-        EXPECTED_HASH="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${TAR_NAME}$" "$SUM_PATH" | awk '{print $1}' | head -n1)"
-        if [ -z "$EXPECTED_HASH" ]; then
+        EXPECTED_HASH="$(awk -v tar="$TAR_NAME" '$2 == tar || $2 == ("*" tar) { print tolower($1); exit }' "$SUM_PATH")"
+        if ! printf '%s\n' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
             echo "Node.js SHA-256 entry missing for $TAR_NAME" >&2
             exit 1
         fi
         fetch_to_file "https://nodejs.org/dist/${VER}/${TAR_NAME}" "$TAR_PATH"
         if command -v sha256sum >/dev/null 2>&1; then
-            ACTUAL_HASH="$(sha256sum "$TAR_PATH" | awk '{print $1}')"
+            ACTUAL_HASH="$(sha256sum "$TAR_PATH" | awk '{print tolower($1)}')"
         else
-            ACTUAL_HASH="$(shasum -a 256 "$TAR_PATH" | awk '{print $1}')"
+            ACTUAL_HASH="$(shasum -a 256 "$TAR_PATH" | awk '{print tolower($1)}')"
         fi
         if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
             echo "Node.js SHA-256 mismatch: $ACTUAL_HASH != $EXPECTED_HASH" >&2
@@ -2633,17 +2677,54 @@ mod wp71b_tests {
     #[test]
     fn remote_url_token_and_escaping_guards() {
         assert!(validate_remote_server_url("https://hermes.example.com:8443/").is_ok());
+        assert!(validate_remote_server_url("https://[::1]:8443").is_ok());
         assert!(validate_remote_server_url("http://127.0.0.1:8808").is_ok());
         assert!(validate_remote_server_url("http://localhost:8808").is_ok());
         assert!(validate_remote_server_url("http://remote.example.com:8808").is_err());
         assert!(validate_remote_server_url("https://user@hermes.example.com").is_err());
         assert!(validate_remote_server_url("https://x';calc;#").is_err());
+        // C-2: Reject ALL Unicode smart quotes (U+2018..U+201F), parens, braces, backslashes & non-ASCII
+        for smart in [
+            "\u{2018}", "\u{2019}", "\u{201a}", "\u{201b}", "\u{201c}", "\u{201d}", "\u{201e}",
+            "\u{201f}", "(", ")", "{", "}", "\\", "#", "&",
+        ] {
+            let payload = format!("https://hermes.example.com/{smart}calc");
+            assert!(
+                validate_remote_server_url(&payload).is_err(),
+                "expected URL character {smart:?} to be rejected: {payload}"
+            );
+        }
 
         assert!(validate_remote_token("tok_abc-123.XYZ").is_ok());
         assert!(validate_remote_token("bad';calc").is_err());
+        assert!(validate_remote_token("bad\u{2019}calc").is_err());
         assert!(validate_remote_token("").is_err());
 
         assert_eq!(escape_ps_single_quoted("a'b''c"), "a''b''''c");
+        assert_eq!(
+            escape_ps_single_quoted("x\u{2018}y\u{2019}z\u{201a}w\u{201b}q"),
+            "x\u{2018}\u{2018}y\u{2019}\u{2019}z\u{201a}\u{201a}w\u{201b}\u{201b}q"
+        );
+
+        #[cfg(windows)]
+        {
+            let prev_ghidra = std::env::var("GHIDRA_INSTALL_DIR").ok();
+            unsafe { std::env::remove_var("GHIDRA_INSTALL_DIR") };
+            let tmp = std::env::temp_dir().join(format!(
+                "hermes_ghidra_detect_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            let gdir = tmp.join("tools").join("ghidra_11.3_PUBLIC");
+            fs::create_dir_all(&gdir).expect("mkdir ghidra test dir");
+            fs::write(gdir.join("ghidraRun.bat"), "@echo off\r\n").expect("write ghidraRun.bat");
+            let detected = detect_ghidra_dir(&tmp);
+            if let Some(prev) = prev_ghidra {
+                unsafe { std::env::set_var("GHIDRA_INSTALL_DIR", prev) };
+            }
+            let _ = fs::remove_dir_all(&tmp);
+            assert_eq!(detected.as_deref(), Some(gdir.as_path()));
+        }
 
         let entry = render_linux_desktop_entry(
             Path::new("/tmp/bin\nExec=evil"),

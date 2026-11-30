@@ -1221,8 +1221,12 @@ fn authorize_proxy_request(
     let supplied = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(str::trim);
+        .and_then(|s| {
+            let trimmed = s.trim();
+            let (scheme, rest) = trimmed.split_once(char::is_whitespace)?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+        })
+        .filter(|t| !t.is_empty());
     let ok = supplied.is_some_and(|got| {
         hermes_platforms::constant_time_eq(got.as_bytes(), expected_tok.as_bytes())
     });
@@ -1239,11 +1243,20 @@ fn authorize_proxy_request(
     }
 }
 
-/// Forwardet eine Anfrage an den Upstream und leitet Status+Body weiter (non-streaming).
+fn format_proxy_auth_hint(has_proxy_token: bool) -> &'static str {
+    if has_proxy_token {
+        "Auth required: pass Authorization: Bearer <HERMES_PROXY_TOKEN> in client requests — the proxy verifies it and attaches your upstream credential."
+    } else {
+        "Loopback mode (no HERMES_PROXY_TOKEN set): any client bearer token is accepted locally — the proxy attaches your real credential."
+    }
+}
+
+/// Forwardet eine Anfrage an den Upstream und leitet Status, Content-Type und Body weiter (non-streaming).
 async fn proxy_forward(
     state: axum::extract::State<ProxyState>,
     path: &str,
     method: reqwest::Method,
+    content_type: Option<&str>,
     body: Option<axum::body::Bytes>,
 ) -> axum::response::Response {
     let url = format!("{}/{}", state.base_url.trim_end_matches('/'), path);
@@ -1252,14 +1265,31 @@ async fn proxy_forward(
         req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
     }
     if let Some(body) = body {
-        req = req.body(body);
+        let ct = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/json");
+        req = req.header(reqwest::header::CONTENT_TYPE, ct).body(body);
+    } else if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::CONTENT_TYPE, ct);
     }
     match req.send().await {
         Ok(resp) => {
             let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+            let resp_ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let bytes = resp.bytes().await.unwrap_or_default();
-            (status, bytes).into_response()
+            let mut axum_resp = (status, bytes).into_response();
+            if let Some(ct_val) = resp_ct.and_then(|s| axum::http::HeaderValue::from_str(&s).ok()) {
+                axum_resp
+                    .headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, ct_val);
+            }
+            axum_resp
         }
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
@@ -1288,7 +1318,7 @@ async fn proxy_models(
     if let Some(resp) = authorize_proxy_request(&headers, state.proxy_token.as_deref()) {
         return resp;
     }
-    proxy_forward(state, "models", reqwest::Method::GET, None).await
+    proxy_forward(state, "models", reqwest::Method::GET, None, None).await
 }
 
 async fn proxy_chat_completions(
@@ -1298,6 +1328,11 @@ async fn proxy_chat_completions(
     if let Some(resp) = authorize_proxy_request(req.headers(), state.proxy_token.as_deref()) {
         return resp;
     }
+    let incoming_ct = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
     let body = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
         Ok(b) => Some(b),
@@ -1309,7 +1344,14 @@ async fn proxy_chat_completions(
                 .into_response();
         }
     };
-    proxy_forward(state, "chat/completions", reqwest::Method::POST, body).await
+    proxy_forward(
+        state,
+        "chat/completions",
+        reqwest::Method::POST,
+        incoming_ct.as_deref(),
+        body,
+    )
+    .await
 }
 
 pub async fn cmd_proxy(db: &StateDb, action: ProxyAction) -> Result<i32> {
@@ -1393,6 +1435,7 @@ pub async fn cmd_proxy(db: &StateDb, action: ProxyAction) -> Result<i32> {
                 return Ok(2);
             }
 
+            let has_proxy_token = proxy_token.is_some();
             let state = ProxyState {
                 client: reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(300))
@@ -1424,8 +1467,9 @@ pub async fn cmd_proxy(db: &StateDb, action: ProxyAction) -> Result<i32> {
             let actual_port = listener.local_addr().context("Local-Adresse")?.port();
 
             println!(
-                "Starting Hermes proxy for {}\n  Listening on:  http://{host}:{actual_port}/v1\n  Forwarding to: {base_url}\n  Use any bearer token in the client — the proxy attaches your real credential.\n\nPress Ctrl+C to stop.",
-                adapter.display_name
+                "Starting Hermes proxy for {}\n  Listening on:  http://{host}:{actual_port}/v1\n  Forwarding to: {base_url}\n  {}\n\nPress Ctrl+C to stop.",
+                adapter.display_name,
+                format_proxy_auth_hint(has_proxy_token),
             );
             axum::serve(listener, app)
                 .await
@@ -2387,6 +2431,65 @@ mod tests {
             "bearer top-secret-token".parse().unwrap(),
         );
         assert!(authorize_proxy_request(&headers, Some("top-secret-token")).is_none());
+
+        // L-2: Mixed/uppercase BEARER scheme + extra whitespace accepted
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "BEARER   top-secret-token".parse().unwrap(),
+        );
+        assert!(authorize_proxy_request(&headers, Some("top-secret-token")).is_none());
+
+        assert!(format_proxy_auth_hint(true).contains("HERMES_PROXY_TOKEN"));
+        assert!(!format_proxy_auth_hint(true).contains("any bearer token"));
+        assert!(format_proxy_auth_hint(false).contains("Loopback mode"));
+    }
+
+    #[tokio::test]
+    async fn proxy_forward_sets_default_json_content_type_and_preserves_upstream_content_type() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|headers: axum::http::HeaderMap, body: String| async move {
+                let ct = headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                    json!({ "seen_ct": ct, "echo": body }).to_string(),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let state = ProxyState {
+            client: reqwest::Client::new(),
+            base_url: format!("http://127.0.0.1:{upstream_port}/v1"),
+            token: Some("upstream-key".into()),
+            proxy_token: Some("proxy-secret".into()),
+            display_name: "MockUpstream".into(),
+        };
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(axum::http::header::AUTHORIZATION, "BEARER proxy-secret")
+            .body(axum::body::Body::from(r#"{"model":"x"}"#))
+            .unwrap();
+        let resp = proxy_chat_completions(axum::extract::State(state), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["seen_ct"], "application/json");
     }
 
     #[tokio::test]

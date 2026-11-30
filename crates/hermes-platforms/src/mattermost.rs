@@ -41,7 +41,13 @@ impl MattermostAdapter {
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
         self.allowed_senders = senders
             .into_iter()
-            .map(|s| s.trim().to_string())
+            .map(|s| {
+                s.trim()
+                    .strip_prefix("mattermost:")
+                    .unwrap_or(s.trim())
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         self
@@ -75,12 +81,12 @@ impl MattermostAdapter {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| format!("Mattermost /users/me fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Mattermost /users/me fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let v: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Mattermost /users/me JSON-Fehler ({status}): {e}"))?;
+            .map_err(|e| format!("Mattermost /users/me JSON-Fehler ({status}): {}", e.without_url()))?;
         let uid = v["id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -155,38 +161,123 @@ impl MattermostAdapter {
         &self,
         inbound: &tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
     ) -> Result<(), String> {
-        let cached_own = self.bot_user_id.read().await.clone();
-        let own_id = match cached_own {
-            Some(id) => Some(id),
-            None => self.fetch_me().await.ok(),
+        // Eigene Bot-User-ID MUSS vor jedem WS-Dispatch bekannt sein (Selbst-Echo-Schutz).
+        let own_id = match self.bot_user_id.read().await.clone() {
+            Some(id) => id,
+            None => self.fetch_me().await?,
         };
-        let (mut ws, _) = connect_async(&self.ws_url())
-            .await
-            .map_err(|e| format!("Mattermost WS connect fehlgeschlagen: {e}"))?;
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async(&self.ws_url()),
+        )
+        .await
+        .map_err(|_| "Mattermost WS connect Timeout".to_string())?
+        .map_err(|e| format!("Mattermost WS connect fehlgeschlagen: {e}"))?;
+
         let auth = json!({
             "seq": 1,
             "action": "authentication_challenge",
             "data": { "token": self.token }
         });
-        ws.send(Message::Text(auth.to_string().into()))
-            .await
-            .map_err(|e| format!("Mattermost WS auth send fehlgeschlagen: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ws.send(Message::Text(auth.to_string().into())),
+        )
+        .await
+        .map_err(|_| "Mattermost WS auth send Timeout".to_string())?
+        .map_err(|e| format!("Mattermost WS auth send fehlgeschlagen: {e}"))?;
 
-        while let Some(frame) = ws.next().await {
+        // Warte auf explizite Bestätigung von `authentication_challenge` (`seq_reply: 1, status: "OK"`).
+        let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut authenticated = false;
+        while !authenticated {
+            let remaining = auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("Mattermost WS authentication_challenge Timeout".to_string());
+            }
+            let frame = tokio::time::timeout(remaining, ws.next())
+                .await
+                .map_err(|_| "Mattermost WS authentication_challenge Timeout".to_string())?;
             match frame {
-                Ok(Message::Text(txt)) => {
+                Some(Ok(Message::Text(txt))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt)
-                        && let Some(pm) = self.normalize_ws_event(&v, own_id.as_deref())
+                        && v["seq_reply"].as_i64() == Some(1)
                     {
-                        let _ = inbound.send(pm);
+                        if v["status"].as_str() == Some("OK") {
+                            authenticated = true;
+                        } else {
+                            return Err(format!(
+                                "Mattermost WS authentication_challenge abgelehnt: {v}"
+                            ));
+                        }
                     }
                 }
-                Ok(Message::Close(_)) => return Err("Mattermost WS geschlossen".into()),
-                Err(e) => return Err(format!("Mattermost WS Fehler: {e}")),
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Pong(p))).await;
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err("Mattermost WS vor Authentifizierung geschlossen".into());
+                }
+                Some(Err(e)) => return Err(format!("Mattermost WS Auth-Fehler: {e}")),
                 _ => {}
             }
         }
-        Ok(())
+
+        let mut last_rx = tokio::time::Instant::now();
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+        ping_interval.tick().await;
+
+        loop {
+            tokio::select! {
+                frame = ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(txt))) => {
+                            last_rx = tokio::time::Instant::now();
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                                && let Some(pm) = self.normalize_ws_event(&v, Some(&own_id))
+                            {
+                                let _ = inbound.send(pm);
+                            }
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            last_rx = tokio::time::Instant::now();
+                            if tokio::time::timeout(Duration::from_secs(10), ws.send(Message::Pong(p)))
+                                .await
+                                .map_err(|_| "Pong Timeout".to_string())
+                                .and_then(|r| r.map_err(|e| e.to_string()))
+                                .is_err()
+                            {
+                                return Err("Mattermost WS Pong fehlgeschlagen".into());
+                            }
+                        }
+                        Some(Ok(Message::Pong(_)) | Ok(Message::Binary(_))) => {
+                            last_rx = tokio::time::Instant::now();
+                        }
+                        Some(Ok(Message::Close(_))) | None => {
+                            return Err("Mattermost WS geschlossen".into());
+                        }
+                        Some(Err(e)) => return Err(format!("Mattermost WS Fehler: {e}")),
+                        _ => {}
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(90) {
+                        return Err("Mattermost WS Idle-Timeout".into());
+                    }
+                    if tokio::time::timeout(
+                        Duration::from_secs(10),
+                        ws.send(Message::Ping(Vec::<u8>::new().into())),
+                    )
+                    .await
+                    .map_err(|_| "Ping Timeout".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    .is_err()
+                    {
+                        return Err("Mattermost WS Ping fehlgeschlagen".into());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -228,7 +319,7 @@ impl PlatformAdapter for MattermostAdapter {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("Mattermost send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("Mattermost send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -258,7 +349,7 @@ impl PlatformAdapter for MattermostAdapter {
             }))
             .send()
             .await
-            .map_err(|e| format!("Mattermost react fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Mattermost react fehlgeschlagen: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("Mattermost react HTTP {}", resp.status().as_u16()));
         }
@@ -443,5 +534,42 @@ mod tests {
         let adapter = MattermostAdapter::new(&format!("http://127.0.0.1:{port}"), "bad-pat");
         assert!(adapter.send("mattermost:ch1", "hi").await.unwrap_err().contains("403"));
         assert!(adapter.react("ch1", "p1", "👍").await.unwrap_err().contains("403"));
+        // When `/users/me` fails (`own_id` unknown), `run_ws_once` MUST refuse to connect/dispatch!
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(adapter.run_ws_once(&tx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mattermost_ws_verifies_authentication_challenge_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws.next().await; // auth challenge frame
+            // Reject auth challenge (`status: "FAIL"`) + try sending a posted event right after
+            ws.send(Message::Text(
+                json!({ "seq_reply": 1, "status": "FAIL" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "event": "posted",
+                    "data": { "post": { "id": "p1", "channel_id": "c1", "user_id": "u1", "message": "Unauth!" } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let adapter = MattermostAdapter::new(&format!("http://127.0.0.1:{port}"), "bad-tok");
+        *adapter.bot_user_id.write().await = Some("bot-id".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = adapter.run_ws_once(&tx).await.unwrap_err();
+        assert!(err.contains("authentication_challenge"), "{err}");
+        assert!(rx.try_recv().is_err(), "must never dispatch events on failed auth");
     }
 }

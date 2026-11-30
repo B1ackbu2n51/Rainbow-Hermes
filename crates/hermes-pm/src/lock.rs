@@ -632,12 +632,11 @@ mod tests {
             1,
             "\"any\" target fallback"
         );
-        assert_eq!(
+        assert!(
             again.artifacts("bws", "win32-x64")[0]["url"]
                 .as_str()
                 .unwrap()
-                .contains("msvc"),
-            true
+                .contains("msvc")
         );
         assert!(again.artifacts("nope", "win32-x64").is_empty());
     }

@@ -278,29 +278,127 @@ impl GatewayServer {
     /* ----------------------------------------------------------------------
     MESSAGING PLATFORMS (BOTS) HANDLERS
     ---------------------------------------------------------------------- */
+    pub(crate) const NATIVE_MESSAGING_PLATFORMS: &[&str] = &[
+        "telegram",
+        "discord",
+        "slack",
+        "matrix",
+        "signal",
+        "email",
+        "whatsapp",
+        "whatsapp_cloud",
+        "teams",
+        "google_chat",
+        "irc",
+        "line",
+        "mattermost",
+        "ntfy",
+        "bluebubbles",
+        "simplex",
+    ];
+
+    pub(crate) fn is_native_messaging_platform(id: &str) -> bool {
+        Self::NATIVE_MESSAGING_PLATFORMS.contains(&id)
+    }
+
+    /// Primärer Token-/Secret-Konfigurationsschlüssel pro nativer Plattform gemäß `PlatformState::build`.
+    pub(crate) fn native_platform_primary_token_key(id: &str) -> Option<&'static str> {
+        match id {
+            "telegram" => Some("telegram.bot_token"),
+            "discord" => Some("discord.bot_token"),
+            "slack" => Some("slack.bot_token"),
+            "matrix" => Some("matrix.access_token"),
+            "signal" => None,
+            "email" => Some("email.password"),
+            "whatsapp" => Some("whatsapp.bridge_token"),
+            "whatsapp_cloud" => Some("whatsapp_cloud.access_token"),
+            "teams" => Some("teams.app_password"),
+            "google_chat" => Some("google_chat.verification_token"),
+            "irc" => Some("irc.password"),
+            "line" => Some("line.channel_access_token"),
+            "mattermost" => Some("mattermost.token"),
+            "ntfy" => Some("ntfy.token"),
+            "bluebubbles" => Some("bluebubbles.password"),
+            "simplex" => None,
+            _ => None,
+        }
+    }
+
+    /// Sekundärer Webhook-/Signing-Secret-Schlüssel pro nativer Plattform gemäß `PlatformState::build`.
+    pub(crate) fn native_platform_signing_secret_key(id: &str) -> Option<&'static str> {
+        match id {
+            "slack" => Some("slack.signing_secret"),
+            "whatsapp_cloud" => Some("whatsapp_cloud.app_secret"),
+            "teams" => Some("teams.webhook_secret"),
+            "google_chat" => Some("google_chat.verification_token"),
+            "line" => Some("line.channel_secret"),
+            "bluebubbles" => Some("bluebubbles.webhook_secret"),
+            _ => None,
+        }
+    }
+
+    fn native_platform_token_is_set(
+        id: &str,
+        configs: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        let non_empty = |k: &str| configs.get(k).is_some_and(|v| !v.trim().is_empty());
+        if let Some(primary) = Self::native_platform_primary_token_key(id)
+            && non_empty(primary)
+        {
+            return true;
+        }
+        if non_empty(&format!("messaging.{id}.token")) {
+            return true;
+        }
+        match id {
+            "signal" => non_empty("signal.phone_number") && non_empty("signal.api_url"),
+            "whatsapp" => non_empty("whatsapp.bridge_url"),
+            "google_chat" => {
+                non_empty("google_chat.access_token")
+                    || non_empty("google_chat.webhook_url")
+                    || non_empty("messaging.google_chat.webhook_secret")
+            }
+            "irc" => non_empty("irc.server") && non_empty("irc.nick"),
+            "ntfy" => non_empty("ntfy.topic"),
+            "simplex" => non_empty("simplex.ws_url"),
+            _ => false,
+        }
+    }
+
     pub(super) async fn messaging_status_handler(
         State(state): State<AppState>,
     ) -> Json<serde_json::Value> {
         let mut platforms = state.messaging_manager.list().await;
-        // Phase 3: Echten Plattform-Runner + Config in den Status spiegeln (statt Stub-Werten)
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let active = ps
-            .runner
-            .as_ref()
-            .map(|r| r.registered_platforms())
-            .unwrap_or_default();
+        // Phase 3: Echten Plattform-Runner + Config in den Status spiegeln (für alle 16 nativen Plattformen)
+        let (active, handles_non_empty, pending_bridge) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let active = ps
+                .runner
+                .as_ref()
+                .map(|r| r.registered_platforms())
+                .unwrap_or_default();
+            (active, !ps.handles.is_empty(), ps.pending_bridge.clone())
+        };
         let configs = state.db.get_all_configs().unwrap_or_default();
         for p in platforms.iter_mut() {
-            if matches!(p.id.as_str(), "telegram" | "discord" | "slack") {
-                p.running = active.contains(&p.id) && !ps.handles.is_empty();
-                let key = format!("{}.bot_token", p.id);
-                p.token_set = configs
-                    .get(&key)
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false);
+            if Self::is_native_messaging_platform(p.id.as_str()) {
+                let enabled_key = format!("{}.enabled", p.id);
+                if configs.contains_key(&enabled_key) {
+                    p.enabled = hermes_platforms::config_bool(&configs, &enabled_key);
+                }
+                p.running = (active.contains(&p.id) && handles_non_empty)
+                    || pending_bridge.contains(&p.id);
+                p.token_set = Self::native_platform_token_is_set(&p.id, &configs);
+                if let Some(raw_al) = configs.get(&format!("messaging.{}.allowlist", p.id)) {
+                    p.allowlist = raw_al
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
             }
         }
         Json(json!({ "platforms": platforms }))
@@ -381,17 +479,23 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(payload): Json<MessagingSavePayload>,
     ) -> Json<serde_json::Value> {
+        let id = payload.id.trim().to_string();
+        let is_native = Self::is_native_messaging_platform(&id);
         let mut effective_token = payload.token.clone();
         if let Some(ref t) = payload.token {
             if crate::env_api::is_redacted_preview(t) || Self::is_masked_secret(t) {
                 effective_token = None;
             } else {
+                let trimmed_tok = t.trim();
                 let _ = state
                     .db
-                    .set_config(&format!("messaging.{}.token", payload.id), t);
-                // Phase 3: Zusätzlich in den Config-Key des Plattform-Adapters schreiben
-                if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
-                    let _ = state.db.set_config(&format!("{}.bot_token", payload.id), t);
+                    .set_config(&format!("messaging.{id}.token"), trimmed_tok);
+                if let Some(primary_key) = Self::native_platform_primary_token_key(&id) {
+                    let _ = state.db.set_config(primary_key, trimmed_tok);
+                } else if id == "simplex"
+                    && (trimmed_tok.starts_with("ws://") || trimmed_tok.starts_with("wss://"))
+                {
+                    let _ = state.db.set_config("simplex.ws_url", trimmed_tok);
                 }
             }
         }
@@ -403,24 +507,50 @@ impl GatewayServer {
             {
                 let _ = state
                     .db
-                    .set_config(&format!("messaging.{}.signing_secret", payload.id), trimmed);
-                if payload.id == "slack" {
-                    let _ = state.db.set_config("slack.signing_secret", trimmed);
+                    .set_config(&format!("messaging.{id}.signing_secret"), trimmed);
+                if let Some(secret_key) = Self::native_platform_signing_secret_key(&id) {
+                    let _ = state.db.set_config(secret_key, trimmed);
                 }
             }
         }
-        // Phase 3: Allowlist in der Config persistieren (BotRunner filtert danach)
+        // Phase 3: Allowlist in der Config persistieren (BotRunner & Adapter filtern danach)
         if let Some(ref al) = payload.allowlist {
-            let _ = state.db.set_config(
-                &format!("messaging.{}.allowlist", payload.id),
-                &al.join(","),
-            );
+            let _ = state
+                .db
+                .set_config(&format!("messaging.{id}.allowlist"), &al.join(","));
         }
-        match state
+        if is_native {
+            let enabled_key = format!("{id}.enabled");
+            if let Some(en) = payload.enabled {
+                let _ = state
+                    .db
+                    .set_config(&enabled_key, if en { "true" } else { "false" });
+                let _ = state.messaging_manager.toggle_daemon(&id, en).await;
+            } else if state.db.get_config(&enabled_key).ok().flatten().is_none() {
+                let cur_en = state
+                    .messaging_manager
+                    .list()
+                    .await
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .is_some_and(|p| p.enabled);
+                let _ = state
+                    .db
+                    .set_config(&enabled_key, if cur_en { "true" } else { "false" });
+            }
+        }
+        let update_res = state
             .messaging_manager
-            .update(&payload.id, effective_token, payload.allowlist)
-            .await
-        {
+            .update(&id, effective_token, payload.allowlist)
+            .await;
+        if is_native {
+            let active = state.restart_platforms();
+            return match update_res {
+                Ok(_) => Json(json!({ "success": true, "active_platforms": active })),
+                Err(e) => Json(json!({ "success": false, "error": e })),
+            };
+        }
+        match update_res {
             Ok(_) => Json(json!({ "success": true })),
             Err(e) => Json(json!({ "success": false, "error": e })),
         }
@@ -430,16 +560,17 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(payload): Json<MessagingTogglePayload>,
     ) -> Json<serde_json::Value> {
-        // Phase 3: Toggle schreibt in die Config und (neu)startet den echten Plattform-Runner
-        if matches!(payload.id.as_str(), "telegram" | "discord" | "slack") {
+        let id = payload.id.trim().to_string();
+        // Phase 3: Toggle schreibt `{id}.enabled` für alle 16 nativen Plattformen und startet den Plattform-Runner neu
+        if Self::is_native_messaging_platform(&id) {
             let _ = state.db.set_config(
-                &format!("{}.enabled", payload.id),
+                &format!("{id}.enabled"),
                 if payload.running { "true" } else { "false" },
             );
             let active = state.restart_platforms();
             match state
                 .messaging_manager
-                .toggle_daemon(&payload.id, payload.running)
+                .toggle_daemon(&id, payload.running)
                 .await
             {
                 Ok(_) => Json(
@@ -450,7 +581,7 @@ impl GatewayServer {
         } else {
             match state
                 .messaging_manager
-                .toggle_daemon(&payload.id, payload.running)
+                .toggle_daemon(&id, payload.running)
                 .await
             {
                 Ok(_) => Json(json!({ "success": true, "running": payload.running })),

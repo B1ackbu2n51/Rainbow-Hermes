@@ -162,9 +162,26 @@ impl PairingStore {
             return None;
         }
 
-        // CSPRNG: UUID-v4-Bytes (OS-CSPRNG); 256 % 32 == 0 → keine Modulo-Bias.
-        let u = uuid::Uuid::new_v4();
-        let bytes = u.as_bytes();
+        // Uniform CSPRNG via `ring::rand::SystemRandom` (256 % 32 == 0 → no modulo bias, no UUIDv4 version/variant bias).
+        let mut bytes = [0u8; CODE_LENGTH];
+        {
+            use ring::rand::{SecureRandom, SystemRandom};
+            if SystemRandom::new().fill(&mut bytes).is_err() {
+                let u1 = uuid::Uuid::new_v4();
+                let u2 = uuid::Uuid::new_v4();
+                let raw = [
+                    u1.as_bytes()[0],
+                    u1.as_bytes()[1],
+                    u1.as_bytes()[2],
+                    u1.as_bytes()[3],
+                    u1.as_bytes()[4],
+                    u1.as_bytes()[5],
+                    u2.as_bytes()[0],
+                    u2.as_bytes()[1],
+                ];
+                bytes.copy_from_slice(&raw[..CODE_LENGTH]);
+            }
+        }
         let code: String = (0..CODE_LENGTH).map(|i| ALPHABET[bytes[i] as usize % 32] as char).collect();
 
         // Codes nur als Hash auf Disk.
@@ -432,18 +449,11 @@ async fn pairing_approve_handler(
         return Json(json!({ "ok": true, "user": user }));
     }
     let req_plat = body.platform.trim();
-    if !req_plat.is_empty()
-        && let Ok(pending_rows) = state.db.list_pending_pairings(None)
-        && pending_rows
-            .iter()
-            .any(|r| r.code.eq_ignore_ascii_case(body.code.trim()) && !r.platform.eq_ignore_ascii_case(req_plat))
+    let expected_plat = (!req_plat.is_empty()).then_some(req_plat);
+    if let Ok(Some(rec)) = state
+        .db
+        .approve_pairing_code_for_platform(&body.code, expected_plat)
     {
-        return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
-    }
-    if let Ok(Some(rec)) = state.db.approve_pairing_code(&body.code) {
-        if !req_plat.is_empty() && !rec.platform.eq_ignore_ascii_case(req_plat) {
-            return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
-        }
         let _ = state.event_bus.send(
             json!({
                 "type": "platform_pairing_approved",
@@ -463,6 +473,14 @@ async fn pairing_approve_handler(
                 "approved_at": rec.created_at
             }
         }));
+    }
+    if !req_plat.is_empty()
+        && let Ok(pending_rows) = state.db.list_pending_pairings(None)
+        && pending_rows
+            .iter()
+            .any(|r| r.code.eq_ignore_ascii_case(body.code.trim()) && !r.platform.eq_ignore_ascii_case(req_plat))
+    {
+        return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
     }
     Json(json!({ "ok": false, "error": "invalid or expired code" }))
 }

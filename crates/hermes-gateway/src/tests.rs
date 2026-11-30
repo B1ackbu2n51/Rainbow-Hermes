@@ -1442,14 +1442,34 @@ async fn plugins_skills_hub_and_import_enforce_guardrails_and_traversal_blocks()
     assert_eq!(bad_ssh["ok"], false, "{bad_ssh}");
 
     for blocked_key in [
+        "gateway.token",
+        "gateway.session_secret",
+        "gateway.auth_mode",
+        "gateway.basic_password",
+        "gateway.api_token",
+        "local_runtime.command",
+        "mcp.server.allow_write",
+        "mcp.server.all_tools",
+        "security.yolo_mode",
+        "security.yolo",
+        "security.master_key",
+        "security.encrypt_secrets",
+        "security.allow_private_urls",
+        "vault.locked",
+        "vault.passphrase_hash",
+        "plugins.roots",
+        "permissions.disable_default_blocked_paths",
+        "permissions.sandbox_image",
+        "browser.chrome_path",
+        "browser.command",
+        "terminal.ssh_command",
+        "python.executable",
+        "shell_hooks",
+        "shell_hooks.pre",
         "update.require_signature",
         "update.signing_pubkey",
         "tts.providers.edge.command",
         "stt.providers.whisper.command",
-        "terminal.ssh_command",
-        "python.executable",
-        "gateway.api_token",
-        "security.master_key",
     ] {
         let cfg_res: serde_json::Value = client
             .post(format!("{gw_base}/api/config"))
@@ -1462,6 +1482,41 @@ async fn plugins_skills_hub_and_import_enforce_guardrails_and_traversal_blocks()
             .unwrap();
         assert_eq!(cfg_res["ok"], false, "key '{blocked_key}' must be HTTP-blocked: {cfg_res}");
     }
+
+    // Stored API key exfiltration / HTTP cleartext downgrade check on POST /api/providers/test-key
+    db.set_config("OPENAI_API_KEY", "sk-stored-openai-key").unwrap();
+    let downgrade_res: serde_json::Value = client
+        .post(format!("{gw_base}/api/providers/test-key"))
+        .json(&serde_json::json!({
+            "provider": "openai",
+            "base_url": "http://api.openai.com/v1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        downgrade_res["ok"], false,
+        "stored API key must never be sent over cleartext http:// downgrade: {downgrade_res}"
+    );
+    let port_mismatch_res: serde_json::Value = client
+        .post(format!("{gw_base}/api/providers/test-key"))
+        .json(&serde_json::json!({
+            "provider": "openai",
+            "base_url": "https://api.openai.com:8443/v1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        port_mismatch_res["ok"], false,
+        "stored API key must never be sent to mismatched port: {port_mismatch_res}"
+    );
 
     gw_handle.abort();
 }

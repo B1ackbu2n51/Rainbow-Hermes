@@ -199,8 +199,8 @@ impl InferenceProvider {
             .unwrap_or(false)
     }
 
-    /// Blocks leaking packed AWS Bedrock credentials (`AKIA...:secret:region`) as an OpenAI Bearer token.
-    fn is_packed_aws_key(key: &str) -> bool {
+    /// Blocks leaking packed AWS Bedrock credentials (`AKIA...:secret:region`) as an OpenAI/Anthropic/Vertex Bearer or API key.
+    pub(crate) fn is_packed_aws_key(key: &str) -> bool {
         let t = key.trim();
         (t.starts_with("AKIA") || t.starts_with("ASIA")) && t.split(':').count() >= 3
     }
@@ -852,7 +852,7 @@ impl InferenceProvider {
         if trimmed_input.trim().is_empty() {
             return Err(anyhow::anyhow!("Embeddings-Eingabe darf nicht leer sein"));
         }
-        let base = self.base_url.trim_end_matches('/');
+        let base = protocols::strip_protocol_fragment(&self.base_url);
         let url = if base.ends_with("/v1") {
             format!("{}/embeddings", base)
         } else {
@@ -865,6 +865,11 @@ impl InferenceProvider {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(anyhow::anyhow!(
+                    "AWS Bedrock-Credentials dürfen nicht als Embeddings-Bearer-Token gesendet werden"
+                ));
+            }
             req = req.bearer_auth(key.trim());
         }
         let resp = req.send().await?;
@@ -899,7 +904,7 @@ impl InferenceProvider {
         tools: Option<&[Value]>,
         opts: &InferenceOptions,
         stream: bool,
-    ) -> reqwest::RequestBuilder {
+    ) -> std::result::Result<reqwest::RequestBuilder, ProviderCallError> {
         let url = self.anthropic_messages_url();
         let mut system_parts: Vec<String> = Vec::new();
         let mut msgs: Vec<Value> = Vec::new();
@@ -1047,9 +1052,16 @@ impl InferenceProvider {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Auth,
+                    status: Some(401),
+                    message: "AWS Bedrock-Credentials dürfen nicht als Anthropic x-api-key gesendet werden (URL/Protokoll prüfen).".to_string(),
+                });
+            }
             req = req.header("x-api-key", key.as_str());
         }
-        req.header("anthropic-version", "2023-06-01")
+        Ok(req.header("anthropic-version", "2023-06-01"))
     }
 
     fn anthropic_response_to_openai(val: &Value) -> Value {
@@ -1128,7 +1140,7 @@ impl InferenceProvider {
             service_tier: None,
             ..Default::default()
         };
-        let req = self.build_anthropic_request(model, messages, tools, &opts, false);
+        let req = self.build_anthropic_request(model, messages, tools, &opts, false)?;
         let val: Value = self.send_and_check(req, "Anthropic-Inferenz").await?;
         Ok(Self::anthropic_response_to_openai(&val))
     }
@@ -1142,7 +1154,7 @@ impl InferenceProvider {
         opts: InferenceOptions,
         mut callbacks: StreamCallbacks,
     ) -> std::result::Result<Value, ProviderCallError> {
-        let req = self.build_anthropic_request(model, messages, tools, &opts, true);
+        let req = self.build_anthropic_request(model, messages, tools, &opts, true)?;
         let (status_u16, is_sse, resp) = self.post_for_stream(req, "Anthropic-Inferenz").await?;
         if !is_sse {
             let val = Self::read_json_fallback(resp, status_u16, "Anthropic-Inferenz").await?;

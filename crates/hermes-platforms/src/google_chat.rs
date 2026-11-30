@@ -7,13 +7,15 @@
 //! Gateway-Ingress: `POST /api/platforms/google_chat/events` (Fail-Closed: verlangt
 //! `google_chat.verification_token` in Payload `token`, `Bearer`- oder `X-Goog-Chat-Token`-Header).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::{PlatformAdapter, PlatformMessage, constant_time_eq};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, constant_time_eq};
+
+const GCHAT_DEDUP_CAPACITY: usize = 1024;
 
 pub struct GoogleChatAdapter {
     client: reqwest::Client,
@@ -23,6 +25,7 @@ pub struct GoogleChatAdapter {
     default_webhook_url: Option<String>,
     allowed_senders: Vec<String>,
     allowed_spaces: Vec<String>,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl GoogleChatAdapter {
@@ -52,13 +55,18 @@ impl GoogleChatAdapter {
                 .map(str::to_string),
             allowed_senders: Vec::new(),
             allowed_spaces: Vec::new(),
+            seen_ids: Mutex::new(BoundedDedupCache::new(GCHAT_DEDUP_CAPACITY)),
         }
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
         self.allowed_senders = senders
             .into_iter()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| {
+                crate::email::extract_canonical_email_addr(&s)
+                    .unwrap_or_else(|_| s.trim().to_string())
+                    .to_ascii_lowercase()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         self
@@ -71,6 +79,62 @@ impl GoogleChatAdapter {
             .filter(|s| !s.is_empty())
             .collect();
         self
+    }
+
+    fn is_safe_resource_segment(seg: &str) -> bool {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.contains("..")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    pub fn validate_space_name(raw: &str) -> Result<&str, String> {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("Steuerzeichen in Google-Chat-Space nicht erlaubt: '{raw:?}'"));
+        }
+        let s = raw.trim();
+        let Some(id) = s.strip_prefix("spaces/") else {
+            return Err(format!(
+                "Ungültiger Google-Chat-Space '{raw}' (erwartet 'spaces/<id>')"
+            ));
+        };
+        if !Self::is_safe_resource_segment(id) {
+            return Err(format!("Ungültige Zeichen in Google-Chat-Space '{raw}'"));
+        }
+        Ok(s)
+    }
+
+    pub fn validate_thread_name<'a>(
+        raw: &'a str,
+        expected_space: Option<&str>,
+    ) -> Result<&'a str, String> {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("Steuerzeichen in Google-Chat-Thread nicht erlaubt: '{raw:?}'"));
+        }
+        let t = raw.trim();
+        let parts: Vec<&str> = t.split('/').collect();
+        if parts.len() != 4
+            || parts[0] != "spaces"
+            || parts[2] != "threads"
+            || !Self::is_safe_resource_segment(parts[1])
+            || !Self::is_safe_resource_segment(parts[3])
+        {
+            return Err(format!(
+                "Ungültiger Google-Chat-Thread '{raw}' (erwartet 'spaces/<id>/threads/<tid>')"
+            ));
+        }
+        if let Some(sp) = expected_space
+            && let Some(sp_id) = sp.strip_prefix("spaces/")
+            && parts[1] != sp_id
+        {
+            return Err(format!(
+                "Google-Chat-Thread '{raw}' gehört nicht zu Space '{sp}'"
+            ));
+        }
+        Ok(t)
     }
 
     pub fn verify_token(
@@ -127,40 +191,53 @@ impl GoogleChatAdapter {
         if sender["type"].as_str() == Some("BOT") {
             return Ok(None);
         }
-        let canonical_user = sender["name"]
+        let raw_user_name = sender["name"]
             .as_str()
-            .or_else(|| sender["email"].as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let email = sender["email"].as_str().map(|s| s.trim().to_ascii_lowercase());
-        if canonical_user.is_empty() {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let verified_email = sender["email"]
+            .as_str()
+            .and_then(|s| crate::email::extract_canonical_email_addr(s).ok())
+            .map(|s| s.to_ascii_lowercase());
+        let canonical_user = if let Some(n) = raw_user_name {
+            n.to_ascii_lowercase()
+        } else if let Some(em) = &verified_email {
+            em.clone()
+        } else {
             return Ok(None);
-        }
+        };
         if !self.allowed_senders.is_empty()
             && !self.allowed_senders.iter().any(|allowed| {
                 allowed == &canonical_user
-                    || email.as_deref().is_some_and(|em| allowed == em)
+                    || verified_email.as_deref().is_some_and(|em| allowed == em)
             })
         {
             return Ok(None);
         }
 
-        let space = event["space"]["name"]
+        let space_raw = event["space"]["name"]
             .as_str()
             .or_else(|| event["chat"]["messagePayload"]["space"]["name"].as_str())
             .or_else(|| msg["space"]["name"].as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if space.is_empty() {
+            .unwrap_or("");
+        if space_raw.is_empty() {
             return Ok(None);
         }
+        let space = Self::validate_space_name(space_raw)?.to_string();
         if !self.allowed_spaces.is_empty()
             && !self.allowed_spaces.iter().any(|s| s == &space)
         {
             return Ok(None);
         }
+
+        let thread_opt = if let Some(t_raw) = msg["thread"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            Some(Self::validate_thread_name(t_raw, Some(&space))?.to_string())
+        } else {
+            None
+        };
 
         let text = msg["argumentText"]
             .as_str()
@@ -172,16 +249,45 @@ impl GoogleChatAdapter {
             return Ok(None);
         }
 
+        let msg_name = msg["name"].as_str().map(str::trim).unwrap_or("");
+        if !msg_name.is_empty() {
+            let is_fresh = self
+                .seen_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(msg_name);
+            if !is_fresh {
+                return Ok(None);
+            }
+        }
+
+        let username = if raw_user_name.is_some() {
+            if let Some(em) = verified_email {
+                Some(em)
+            } else {
+                sender["displayName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|d| {
+                        !d.is_empty()
+                            && !d.contains('@')
+                            && !d.to_ascii_lowercase().starts_with("users/")
+                    })
+                    .map(str::to_string)
+            }
+        } else {
+            sender["displayName"].as_str().map(str::to_string)
+        };
+
         Ok(Some(PlatformMessage {
             platform: "google_chat".to_string(),
             chat_id: space,
             user_id: canonical_user,
-            username: sender["displayName"].as_str().map(str::to_string),
+            username,
             text,
-            reply_to_message_id: msg["thread"]["name"]
-                .as_str()
-                .or_else(|| msg["name"].as_str())
-                .map(str::to_string),
+            reply_to_message_id: thread_opt.or_else(|| {
+                (!msg_name.is_empty()).then(|| msg_name.to_string())
+            }),
             timestamp: chrono::Utc::now().timestamp() as f64,
         }))
     }
@@ -199,13 +305,18 @@ impl PlatformAdapter for GoogleChatAdapter {
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
         let space = chat_id.strip_prefix("google_chat:").unwrap_or(chat_id).trim();
-        let (target_space, thread_name) = match space.split_once("::thread::") {
-            Some((s, t)) => (s.trim(), Some(t.trim())),
+        let (raw_space, raw_thread) = match space.split_once("::thread::") {
+            Some((s, t)) if !t.trim().is_empty() => (s.trim(), Some(t.trim())),
+            Some((s, _)) => (s.trim(), None),
             None => (space, None),
         };
+        let target_space = Self::validate_space_name(raw_space)?;
+        let thread_name = match raw_thread {
+            Some(t) => Some(Self::validate_thread_name(t, Some(target_space))?),
+            None => None,
+        };
         let url = if let Some(tok) = &self.access_token {
-            let space_path = target_space.trim_start_matches('/');
-            let mut u = format!("{}/{space_path}/messages", self.api_base);
+            let mut u = format!("{}/{target_space}/messages", self.api_base);
             if thread_name.is_some() {
                 u.push_str("?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD");
             }
@@ -222,7 +333,7 @@ impl PlatformAdapter for GoogleChatAdapter {
                     .json(&payload)
                     .send()
                     .await
-                    .map_err(|e| format!("Google Chat send fehlgeschlagen: {e}"))?;
+                    .map_err(|e| format!("Google Chat send fehlgeschlagen: {}", e.without_url()))?;
                 let status = resp.status();
                 let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                 if !status.is_success() {
@@ -245,7 +356,7 @@ impl PlatformAdapter for GoogleChatAdapter {
                 .json(&json!({ "text": chunk }))
                 .send()
                 .await
-                .map_err(|e| format!("Google Chat Webhook send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("Google Chat Webhook send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -429,5 +540,86 @@ mod tests {
 
         fail.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(wh_adapter.send("spaces/S1", "fail").await.unwrap_err().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn google_chat_rejects_space_traversal_deduplicates_replays_and_matches_bot_runner_auth() {
+        let adapter = GoogleChatAdapter::new("tok-sec", Some("oauth"), None, None);
+
+        for bad_space in [
+            "../admin",
+            "spaces/../admin",
+            "spaces/AAA/../../v1/users",
+            "spaces/AAA?key=evil",
+            "spaces/AAA#frag",
+            "spaces/AAA%2f..",
+            "spaces/AAA\\evil",
+            "spaces/AAA bbb",
+            "spaces/AAA\r\n",
+            "users/1001",
+        ] {
+            assert!(
+                GoogleChatAdapter::validate_space_name(bad_space).is_err(),
+                "must reject invalid space {bad_space:?}"
+            );
+            let ev = json!({
+                "token": "tok-sec",
+                "space": { "name": bad_space },
+                "message": {
+                    "name": "spaces/AAA/messages/m1",
+                    "sender": { "name": "users/1001", "type": "HUMAN" },
+                    "text": "hi"
+                }
+            });
+            assert!(
+                adapter.handle_event(&ev, None, None).is_err(),
+                "handle_event must reject traversal space {bad_space:?}"
+            );
+            assert!(
+                adapter.send(bad_space, "hi").await.is_err(),
+                "send must reject traversal space {bad_space:?}"
+            );
+        }
+
+        // Bad thread_name (traversal or cross-space mismatch) rejected too
+        assert!(
+            adapter
+                .send("spaces/AAA::thread::spaces/BBB/threads/t1", "hi")
+                .await
+                .is_err()
+        );
+        assert!(
+            adapter
+                .send("spaces/AAA::thread::spaces/AAA/threads/t1?x=1", "hi")
+                .await
+                .is_err()
+        );
+
+        // Webhook replay protection on `message.name`
+        let replay_ev = json!({
+            "token": "tok-sec",
+            "space": { "name": "spaces/AAA" },
+            "message": {
+                "name": "spaces/AAA/messages/replay-1",
+                "sender": { "name": "users/1001", "email": "Alice@Example.com", "displayName": "Alice", "type": "HUMAN" },
+                "text": "Once only"
+            }
+        });
+        let first = adapter.handle_event(&replay_ev, None, None).unwrap();
+        assert!(first.is_some());
+        let second = adapter.handle_event(&replay_ev, None, None).unwrap();
+        assert!(second.is_none(), "replayed Google Chat message.name must be ignored");
+
+        // End-to-end parity with `is_platform_sender_authorized` when sender has both `users/...` and verified `email`
+        let pm = first.unwrap();
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.set_config("google_chat.allowed_senders", "alice@example.com")
+            .unwrap();
+        assert!(crate::is_platform_sender_authorized(
+            &db,
+            "google_chat",
+            &pm.user_id,
+            pm.username.as_deref()
+        ));
     }
 }

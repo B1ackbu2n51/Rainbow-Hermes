@@ -35,6 +35,15 @@ function cycleLang() {
 }
 
 // ── Notification Center + Toasts (4.3) ───────────────────────
+function escExtrasAttr(s) {
+    return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/`/g, '&#96;');
+}
 const NotifCenter = { items: [], unread: 0 };
 function pushNotification(icon, title, body, sessionId) {
     NotifCenter.items.unshift({ icon, title, body: body || '', ts: Date.now(), sessionId });
@@ -81,7 +90,7 @@ function renderNotificationPanel() {
         p.innerHTML = '<div style="padding:1rem; font-size:0.8rem; color:var(--text-secondary); text-align:center;">Keine Benachrichtigungen</div>';
     } else {
         p.innerHTML = '<div style="display:flex; justify-content:space-between; padding:0.35rem 0.6rem; border-bottom:1px solid var(--border); font-size:0.7rem; color:var(--text-secondary);"><span>Benachrichtigungen</span><span onclick="clearNotifications()" style="cursor:pointer;">Alle gelesen</span></div>' +
-            NotifCenter.items.slice(0, 30).map((n, i) => '<div class="dropdown-item" style="white-space:normal; line-height:1.3;" onclick="openNotification(' + i + ')"><strong>' + escapeHtml(n.icon) + ' ' + escapeHtml(n.title) + '</strong><br><span style="font-size:0.72rem; color:var(--text-secondary);">' + escapeHtml(n.body) + '</span></div>').join('');
+            NotifCenter.items.slice(0, 30).map((n, i) => '<div class="dropdown-item" style="white-space:normal; line-height:1.3;" data-notif-idx="' + Number(i) + '" onclick="openNotification(Number(this.dataset.notifIdx))"><strong>' + escapeHtml(n.icon) + ' ' + escapeHtml(n.title) + '</strong><br><span style="font-size:0.72rem; color:var(--text-secondary);">' + escapeHtml(n.body) + '</span></div>').join('');
     }
     NotifCenter.unread = 0; updateNotifBadge();
 }
@@ -197,14 +206,14 @@ function renderProfileList(activeName) {
     let profiles = window.__profiles || [];
     if (!profiles.length) profiles = [{ name: 'default', is_default: true, active: !activeName || activeName === 'default' }];
     box.innerHTML = '<div style="padding:0.3rem 0.5rem; font-size:0.7rem; font-weight:bold; color:var(--text-secondary); text-transform:uppercase;">Profile (isolierte DB + SOUL.md)</div>' + profiles.map(p => {
-        const enc = encodeURIComponent(p.name);
+        const safeName = escExtrasAttr(p.name);
         const actions = p.is_default ? '' : (
             '<span class="profile-row-actions">' +
-            `<button type="button" class="profile-icon-btn" onclick="event.stopPropagation(); renameProfile(decodeURIComponent('${enc}'))" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Umbenennen"'}>✏️</button>` +
-            `<button type="button" class="profile-icon-btn" onclick="event.stopPropagation(); deleteProfile(decodeURIComponent('${enc}'))" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Löschen"'}>🗑️</button>` +
+            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" onclick="event.stopPropagation(); renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Umbenennen"'}>✏️</button>` +
+            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" onclick="event.stopPropagation(); deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Löschen"'}>🗑️</button>` +
             '</span>'
         );
-        return `<div class="dropdown-item profile-row-item ${p.active ? 'is-active' : ''}" onclick="switchProfile(decodeURIComponent('${enc}'))" title="${p.active ? 'Aktiv' : 'Wechseln'}${p.has_soul ? ' • SOUL.md vorhanden' : ''}">` +
+        return `<div class="dropdown-item profile-row-item ${p.active ? 'is-active' : ''}" data-profile-name="${safeName}" onclick="switchProfile(this.dataset.profileName)" title="${p.active ? 'Aktiv' : 'Wechseln'}${p.has_soul ? ' • SOUL.md vorhanden' : ''}">` +
             `<span class="profile-row-main">${p.active ? '🟢' : '⚪'} ${escapeHtml(p.name)}${p.is_default ? ' (Standard)' : ''}${p.has_soul ? ' <span title="SOUL.md vorhanden">🧠</span>' : ''}</span>` +
             actions +
             '</div>';
@@ -839,8 +848,8 @@ function renderSubagentMatrix(mountId) {
                 <select class="input-select" data-matrix-field="profile">${profOptions}</select>
                 <input type="text" class="input-text" data-matrix-field="model" value="${escapeHtml(r.model || '')}" placeholder="Modell (leer = Profil)">
                 <select class="input-select" data-matrix-field="toolset">${tsOptions}</select>
-                <button type="button" class="btn-outline" style="padding:0.28rem 0.5rem;" onclick="deleteSubagentMatrixRow('${mountId}', ${idx})" title="Regel entfernen">🗑️</button>
-                <input type="text" class="input-text subagent-matrix-row-inst" data-matrix-field="instructions" value="${escapeHtml(r.instructions || '')}" placeholder="Optionale Rollen-Anweisung für den Subagenten (z. B. Fokus, Ausgabeformat)...">
+                <button type="button" class="btn-outline" style="padding:0.28rem 0.5rem;" data-mount-id="${escExtrasAttr(mountId)}" data-matrix-idx="${Number(idx)}" onclick="deleteSubagentMatrixRow(this.dataset.mountId, Number(this.dataset.matrixIdx))" title="Regel entfernen">🗑️</button>
+                <input type="text" class="input-text subagent-matrix-row-inst" data-matrix-field="instructions" value="${escExtrasAttr(r.instructions || '')}" placeholder="Optionale Rollen-Anweisung für den Subagenten (z. B. Fokus, Ausgabeformat)...">
             </div>
         `;
     }).join('');
@@ -853,9 +862,9 @@ function renderSubagentMatrix(mountId) {
                     <div class="card-hint">Verknüpft Aufgaben-Typen (z. B. Lesen, Analyse, Coding, Review) mit einem Profil (inkl. dessen <code>SOUL.md</code>/Modell) und Toolset. Der Master-Agent nutzt passende Rollen automatisch via <code>delegate_task</code>.</div>
                 </div>
                 <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                    <button type="button" class="btn-outline" onclick="addSubagentMatrixRow('${mountId}')">➕ Regel</button>
-                    <button type="button" class="btn-outline" onclick="resetSubagentMatrixDefault('${mountId}')">↺ Standard</button>
-                    <button type="button" class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="saveSubagentMatrixFromMount('${mountId}')">💾 Matrix speichern</button>
+                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" onclick="addSubagentMatrixRow(this.dataset.mountId)">➕ Regel</button>
+                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" onclick="resetSubagentMatrixDefault(this.dataset.mountId)">↺ Standard</button>
+                    <button type="button" class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-mount-id="${escExtrasAttr(mountId)}" onclick="saveSubagentMatrixFromMount(this.dataset.mountId)">💾 Matrix speichern</button>
                 </div>
             </div>
             <div class="subagent-matrix-table">
@@ -900,8 +909,8 @@ async function renderAgentsPanel() {
         list.forEach(it => { (groups[it.parent_session_id || '?'] = groups[it.parent_session_id || '?'] || []).push(it); });
         tree.innerHTML = Object.entries(groups).map(([pid, items]) => '<div style="border:1px solid var(--border); border-radius:8px; padding:0.6rem;">' +
             '<div style="font-weight:bold; font-size:0.85rem; margin-bottom:0.4rem;">📌 Parent-Session: ' + escapeHtml(pid) + '</div>' +
-            items.map(it => '<div class="dropdown-item" style="white-space:normal;" data-sid="' + escapeHtml(it.child_session_id || '') + '" onclick="openAgentSession(this.dataset.sid)">' +
-                '<strong>' + agentStatusIcon(it.status) + ' ' + escapeHtml((it.goal || (it.id || '').slice(0, 12))).slice(0, 90) + '</strong><br>' +
+            items.map(it => '<div class="dropdown-item" style="white-space:normal;" data-sid="' + escExtrasAttr(it.child_session_id || '') + '" onclick="openAgentSession(this.dataset.sid)">' +
+                '<strong>' + agentStatusIcon(it.status) + ' ' + escapeHtml(String(it.goal || String(it.id || '').slice(0, 12)).slice(0, 90)) + '</strong><br>' +
                 '<span style="font-size:0.7rem; color:var(--text-secondary);">→ ' + escapeHtml(it.child_session_id || '?') + ' (' + escapeHtml(it.status || 'unknown') + ')</span></div>').join('') +
             '</div>').join('');
     } catch (e) { tree.innerHTML = '<div style="color:#ef4444;">Fehler: ' + escapeHtml(e.message) + '</div>'; }
@@ -1272,7 +1281,7 @@ function renderPickerList(filter) {
     const items = pickerSessions.filter(s => !f || ((s.title || '') + ' ' + s.id).toLowerCase().includes(f));
     if (!items.length) { list.innerHTML = '<div style="color:var(--text-secondary); font-size:0.78rem; padding:0.5rem;">Keine Session gefunden.</div>'; return; }
     list.innerHTML = items.map((s, i) => `
-        <div class="session-item ${i === 0 ? 'active' : ''}" data-pidx="${i}" onclick="pickerSelect('${escapeHtml(s.id)}')" style="cursor:pointer;">
+        <div class="session-item ${i === 0 ? 'active' : ''}" data-pidx="${i}" data-session-id="${escExtrasAttr(s.id)}" onclick="pickerSelect(this.dataset.sessionId)" style="cursor:pointer;">
             <div class="session-item-title">${escapeHtml(s.title || s.id)}</div>
             <span class="session-count-badge" style="${s.message_count ? '' : 'display:none'}">${s.message_count}</span>
         </div>`).join('');

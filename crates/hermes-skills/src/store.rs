@@ -57,15 +57,21 @@ impl SkillsStore {
             if name_str.starts_with('.') && name_str != ARCHIVE_DIR {
                 continue;
             }
-
-            let skill_path = entry.path();
-            if !skill_path.is_dir() {
+            if entry
+                .file_type()
+                .map(|ft| ft.is_symlink() || !ft.is_dir())
+                .unwrap_or(true)
+            {
                 continue;
             }
 
-            // Check for SKILL.md.
+            let skill_path = entry.path();
+            // Check for SKILL.md (ignoring symlinks).
             let skill_md = skill_path.join("SKILL.md");
-            if !skill_md.exists() {
+            if std::fs::symlink_metadata(&skill_md)
+                .map(|m| m.file_type().is_symlink() || !m.is_file())
+                .unwrap_or(true)
+            {
                 continue;
             }
 
@@ -103,34 +109,21 @@ impl SkillsStore {
 
     /// Get the content of an installed skill's SKILL.md.
     pub fn get_skill_content(&self, name: &str) -> Result<Option<(String, PathBuf)>> {
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed == "."
-            || trimmed == ".."
-            || trimmed.contains("..")
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('\0')
-            || Path::new(trimmed).is_absolute()
-        {
-            anyhow::bail!("Ungültiger Skill-Name '{}'", name);
-        }
+        let trimmed = validate_raw_skill_name(name)?;
+        ensure_not_symlink(&self.base_path)?;
         let skill_path = self.base_path.join(trimmed);
+        ensure_not_symlink(&skill_path)?;
         if !skill_path.is_dir() {
             return Ok(None);
         }
-        if let (Ok(canon_base), Ok(canon_skill)) = (
-            std::fs::canonicalize(&self.base_path),
-            std::fs::canonicalize(&skill_path),
-        ) && !canon_skill.starts_with(&canon_base)
-        {
-            anyhow::bail!("Skill-Pfad außerhalb des Stores abgelehnt: '{}'", name);
-        }
+        ensure_existing_within_base(&self.base_path, &skill_path)?;
 
         let skill_md = skill_path.join("SKILL.md");
+        ensure_not_symlink(&skill_md)?;
         if !skill_md.exists() {
             return Ok(Some((String::new(), skill_md)));
         }
+        ensure_existing_within_base(&self.base_path, &skill_md)?;
 
         let content = std::fs::read_to_string(&skill_md)
             .with_context(|| format!("read SKILL.md for '{}'", name))?;
@@ -140,12 +133,20 @@ impl SkillsStore {
     /// Create a new local skill (POST /api/skills).
     pub fn create_skill(&self, name: &str, content: &str) -> Result<PathBuf> {
         let sanitized = require_sanitized_name(name)?;
+        ensure_not_symlink(&self.base_path)?;
         let skill_path = self.base_path.join(&sanitized);
+        ensure_not_symlink(&skill_path)?;
 
         std::fs::create_dir_all(&skill_path)
             .with_context(|| format!("create skill dir '{}'", sanitized))?;
+        ensure_not_symlink(&skill_path)?;
+        ensure_existing_within_base(&self.base_path, &skill_path)?;
 
         let skill_md = skill_path.join("SKILL.md");
+        ensure_not_symlink(&skill_md)?;
+        if skill_md.exists() {
+            ensure_existing_within_base(&self.base_path, &skill_md)?;
+        }
         std::fs::write(&skill_md, content)
             .with_context(|| format!("write SKILL.md for '{}'", sanitized))?;
 
@@ -156,11 +157,17 @@ impl SkillsStore {
     /// Update the content of an installed skill (PUT /api/skills/content).
     pub fn update_skill_content(&self, name: &str, content: &str) -> Result<()> {
         let sanitized = require_sanitized_name(name)?;
-        let skill_md = self.base_path.join(&sanitized).join("SKILL.md");
+        ensure_not_symlink(&self.base_path)?;
+        let skill_path = self.base_path.join(&sanitized);
+        ensure_not_symlink(&skill_path)?;
+        let skill_md = skill_path.join("SKILL.md");
+        ensure_not_symlink(&skill_md)?;
 
         if !skill_md.exists() {
             anyhow::bail!("Skill '{}' not found", name);
         }
+        ensure_existing_within_base(&self.base_path, &skill_path)?;
+        ensure_existing_within_base(&self.base_path, &skill_md)?;
 
         std::fs::write(&skill_md, content)
             .with_context(|| format!("update SKILL.md for '{}'", sanitized))?;
@@ -172,11 +179,14 @@ impl SkillsStore {
     /// Uninstall a local skill (remove its directory).
     pub fn uninstall_skill(&self, name: &str) -> Result<()> {
         let sanitized = require_sanitized_name(name)?;
+        ensure_not_symlink(&self.base_path)?;
         let skill_path = self.base_path.join(&sanitized);
+        ensure_not_symlink(&skill_path)?;
 
         if !skill_path.exists() {
             anyhow::bail!("Skill '{}' not found", name);
         }
+        ensure_existing_within_base(&self.base_path, &skill_path)?;
 
         std::fs::remove_dir_all(&skill_path)
             .with_context(|| format!("remove skill dir '{}'", sanitized))?;
@@ -188,12 +198,16 @@ impl SkillsStore {
     /// Archive a skill (move to .archive/).
     pub fn archive_skill(&self, name: &str) -> Result<PathBuf> {
         let sanitized = require_sanitized_name(name)?;
+        ensure_not_symlink(&self.base_path)?;
         let src = self.base_path.join(&sanitized);
+        ensure_not_symlink(&src)?;
         let archive_dir = self.base_path.join(ARCHIVE_DIR);
+        ensure_not_symlink(&archive_dir)?;
 
         if !src.exists() {
             anyhow::bail!("Skill '{}' not found", name);
         }
+        ensure_existing_within_base(&self.base_path, &src)?;
 
         // Use timestamp to avoid collisions.
         let archived_name = format!(
@@ -202,6 +216,7 @@ impl SkillsStore {
             chrono::Utc::now().format("%Y%m%d%H%M%S")
         );
         let dest = archive_dir.join(&archived_name);
+        ensure_not_symlink(&dest)?;
 
         std::fs::rename(&src, &dest)
             .with_context(|| format!("archive skill '{}' to '{}'", sanitized, archived_name))?;
@@ -213,7 +228,9 @@ impl SkillsStore {
     /// Restore an archived skill (move back from .archive/).
     pub fn restore_skill(&self, name: &str) -> Result<()> {
         let sanitized = require_sanitized_name(name)?;
+        ensure_not_symlink(&self.base_path)?;
         let archive_dir = self.base_path.join(ARCHIVE_DIR);
+        ensure_not_symlink(&archive_dir)?;
         let prefix = format!("{}-", sanitized);
 
         // Find exact archived timestamp entry `<sanitized>-<digits>` (avoids colliding e.g. `foo-bar-*` for `foo`).
@@ -233,7 +250,9 @@ impl SkillsStore {
         };
 
         let src = entry.path();
+        ensure_not_symlink(&src)?;
         let dest = self.base_path.join(&sanitized);
+        ensure_not_symlink(&dest)?;
 
         std::fs::rename(&src, &dest)
             .with_context(|| format!("restore skill '{}' from archive", sanitized))?;
@@ -245,10 +264,21 @@ impl SkillsStore {
     /// Write index-cache entries for a source (mirrors upstream structure).
     pub fn write_index_cache(&self, source_id: &str, entries: &[IndexCacheEntry]) -> Result<()> {
         let safe_source = validate_source_id(source_id)?;
-        let cache_file = self
-            .base_path
-            .join(INDEX_CACHE_DIR)
-            .join(format!("{}.json", safe_source));
+        ensure_not_symlink(&self.base_path)?;
+        let cache_dir = self.base_path.join(INDEX_CACHE_DIR);
+        ensure_not_symlink(&cache_dir)?;
+        std::fs::create_dir_all(&cache_dir).context("create index-cache dir")?;
+        let (_, canon_cache_dir) = ensure_existing_within_base(&self.base_path, &cache_dir)?;
+
+        let cache_file = cache_dir.join(format!("{}.json", safe_source));
+        ensure_not_symlink(&cache_file)?;
+        if cache_file.exists() {
+            let canon_file = std::fs::canonicalize(&cache_file)
+                .with_context(|| format!("canonicalize index-cache file '{}'", cache_file.display()))?;
+            if !canon_file.starts_with(&canon_cache_dir) {
+                anyhow::bail!("Index-Cache-Ziel liegt außerhalb von index-cache: '{}'", source_id);
+            }
+        }
 
         let json = serde_json::to_string_pretty(entries).context("serialize index cache")?;
 
@@ -262,14 +292,16 @@ impl SkillsStore {
     /// Read index-cache entries for a source. Returns empty vec if not found.
     pub fn read_index_cache(&self, source_id: &str) -> Result<Vec<IndexCacheEntry>> {
         let safe_source = validate_source_id(source_id)?;
-        let cache_file = self
-            .base_path
-            .join(INDEX_CACHE_DIR)
-            .join(format!("{}.json", safe_source));
+        ensure_not_symlink(&self.base_path)?;
+        let cache_dir = self.base_path.join(INDEX_CACHE_DIR);
+        ensure_not_symlink(&cache_dir)?;
+        let cache_file = cache_dir.join(format!("{}.json", safe_source));
+        ensure_not_symlink(&cache_file)?;
 
         if !cache_file.exists() {
             return Ok(Vec::new());
         }
+        ensure_existing_within_base(&self.base_path, &cache_file)?;
 
         let content = std::fs::read_to_string(&cache_file)
             .with_context(|| format!("read index-cache for '{}'", source_id))?;
@@ -299,18 +331,17 @@ impl SkillsStore {
 
     /// Install a skill bundle from a resolved adapter result.
     pub fn install_bundle(&self, meta: &SkillMeta, bundle: &SkillBundle) -> Result<PathBuf> {
-        let sanitized = sanitize_name(&meta.name);
-        if sanitized.is_empty() {
-            anyhow::bail!("Skill-Name darf nicht leer sein");
-        }
+        let sanitized = require_sanitized_name(&meta.name)?;
+        ensure_not_symlink(&self.base_path)?;
         let skill_path = self.base_path.join(&sanitized);
+        ensure_not_symlink(&skill_path)?;
 
         std::fs::create_dir_all(&skill_path)
             .with_context(|| format!("create skill dir '{}'", sanitized))?;
-        let canon_root = std::fs::canonicalize(&skill_path)
-            .unwrap_or_else(|_| skill_path.clone());
+        ensure_not_symlink(&skill_path)?;
+        let (_, canon_root) = ensure_existing_within_base(&self.base_path, &skill_path)?;
 
-        // Write all files from the bundle (strict path-traversal guard).
+        // Write all files from the bundle (strict path-traversal + symlink guard).
         for (rel_path, content) in &bundle.files {
             if !crate::guard::is_safe_bundle_rel_path(rel_path) {
                 anyhow::bail!(
@@ -318,16 +349,34 @@ impl SkillsStore {
                     rel_path
                 );
             }
-            let norm = rel_path.replace('\\', "/");
-            let file_path = skill_path.join(&norm);
+            let norm = rel_path.trim().replace('\\', "/");
+            let mut walk_check = skill_path.clone();
+            let segments: Vec<&str> = norm.split('/').collect();
+            for seg in &segments {
+                walk_check.push(seg);
+                ensure_not_symlink(&walk_check)?;
+            }
+            let file_path = walk_check;
             if let Some(parent) = file_path.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("create parent dir for '{}'", rel_path))?;
-                if let Ok(canon_parent) = std::fs::canonicalize(parent)
-                    && !canon_parent.starts_with(&canon_root)
-                {
+                ensure_not_symlink(parent)?;
+                let canon_parent = std::fs::canonicalize(parent)
+                    .with_context(|| format!("canonicalize parent dir for '{}'", rel_path))?;
+                if !canon_parent.starts_with(&canon_root) {
                     anyhow::bail!(
                         "Zielpfad liegt außerhalb des Skill-Verzeichnisses: '{}'",
+                        rel_path
+                    );
+                }
+            }
+            ensure_not_symlink(&file_path)?;
+            if file_path.exists() {
+                let canon_file = std::fs::canonicalize(&file_path)
+                    .with_context(|| format!("canonicalize bundle target '{}'", rel_path))?;
+                if !canon_file.starts_with(&canon_root) {
+                    anyhow::bail!(
+                        "Zieldatei liegt außerhalb des Skill-Verzeichnisses: '{}'",
                         rel_path
                     );
                 }
@@ -344,8 +393,10 @@ impl SkillsStore {
             "repo": meta.repo,
             "installed_at": chrono::Utc::now().to_rfc3339(),
         });
+        let origin_path = skill_path.join(".hub-origin.json");
+        ensure_not_symlink(&origin_path)?;
         let _ = std::fs::write(
-            skill_path.join(".hub-origin.json"),
+            origin_path,
             serde_json::to_string_pretty(&origin_meta).unwrap_or_default(),
         );
 
@@ -355,8 +406,11 @@ impl SkillsStore {
 
     /// Reads recorded `.hub-origin.json` metadata if a skill was installed from a hub source.
     pub fn read_hub_origin_identifier(&self, name: &str) -> Option<String> {
-        let sanitized = sanitize_name(name);
-        let p = self.base_path.join(&sanitized).join(".hub-origin.json");
+        let sanitized = require_sanitized_name(name).ok()?;
+        let skill_dir = self.base_path.join(&sanitized);
+        ensure_not_symlink(&skill_dir).ok()?;
+        let p = skill_dir.join(".hub-origin.json");
+        ensure_not_symlink(&p).ok()?;
         let raw = std::fs::read_to_string(p).ok()?;
         let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
         val["identifier"]
@@ -367,8 +421,40 @@ impl SkillsStore {
     }
 }
 
-/// Validates and sanitizes a skill name, rejecting empty / traversal / underscore-only names.
-fn require_sanitized_name(name: &str) -> Result<String> {
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("Symlink im Skills-Store abgelehnt: '{}'", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("symlink_metadata fehlgeschlagen für '{}'", path.display())),
+    }
+}
+
+fn ensure_existing_within_base(base: &Path, existing_target: &Path) -> Result<(PathBuf, PathBuf)> {
+    let canon_base = std::fs::canonicalize(base).with_context(|| {
+        format!(
+            "canonicalize fehlgeschlagen für Skills-Store-Basis '{}'",
+            base.display()
+        )
+    })?;
+    let canon_target = std::fs::canonicalize(existing_target).with_context(|| {
+        format!(
+            "canonicalize fehlgeschlagen für Skills-Store-Pfad '{}'",
+            existing_target.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canon_base) {
+        anyhow::bail!(
+            "Skill-Pfad außerhalb des Stores abgelehnt: '{}'",
+            existing_target.display()
+        );
+    }
+    Ok((canon_base, canon_target))
+}
+
+fn validate_raw_skill_name(name: &str) -> Result<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed == "."
@@ -376,11 +462,18 @@ fn require_sanitized_name(name: &str) -> Result<String> {
         || trimmed.contains("..")
         || trimmed.contains('/')
         || trimmed.contains('\\')
-        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
         || Path::new(trimmed).is_absolute()
     {
         anyhow::bail!("Ungültiger Skill-Name '{}'", name);
     }
+    Ok(trimmed)
+}
+
+/// Validates and sanitizes a skill name, rejecting empty / traversal / colon / control-char / underscore-only names.
+fn require_sanitized_name(name: &str) -> Result<String> {
+    let trimmed = validate_raw_skill_name(name)?;
     let sanitized = sanitize_name(trimmed);
     if sanitized.is_empty() || sanitized.chars().all(|c| c == '_') {
         anyhow::bail!("Ungültiger Skill-Name '{}'", name);
@@ -388,7 +481,7 @@ fn require_sanitized_name(name: &str) -> Result<String> {
     Ok(sanitized)
 }
 
-/// Validates an index-cache `source_id` so it cannot escape `index-cache/`.
+/// Validates an index-cache `source_id` so it cannot escape `index-cache/` or use drive-relative/control chars.
 fn validate_source_id(source_id: &str) -> Result<&str> {
     let s = source_id.trim();
     if s.is_empty()
@@ -397,7 +490,9 @@ fn validate_source_id(source_id: &str) -> Result<&str> {
         || s.contains("..")
         || s.contains('/')
         || s.contains('\\')
-        || s.contains('\0')
+        || s.contains(':')
+        || s.chars().any(|c| c.is_control())
+        || Path::new(s).is_absolute()
     {
         anyhow::bail!("Ungültige Source-ID '{}'", source_id);
     }
@@ -660,6 +755,137 @@ mod store_tests {
         assert!(store.restore_skill("foo").is_err());
         store.restore_skill("foo-bar")?;
         assert!(store.get_skill_content("foo-bar")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn store_rejects_drive_relative_colons_control_chars_bad_bundle_names_and_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let outside_secret = outside.path().join("secret.md");
+        std::fs::write(&outside_secret, "SECRET_OUTSIDE")?;
+        let store = SkillsStore::new(dir.path());
+
+        // Drive-relative colons, ADS colons, control chars, and punctuation-only names must fail
+        for bad in ["C:escape", "skill:ads", "bad\nname", "bad\rname", "bad\tname", "bad\0name"] {
+            assert!(store.create_skill(bad, "# x").is_err(), "create must reject {bad:?}");
+            assert!(store.get_skill_content(bad).is_err(), "get must reject {bad:?}");
+            assert!(store.update_skill_content(bad, "# x").is_err(), "update must reject {bad:?}");
+            assert!(store.write_index_cache(bad, &[]).is_err(), "write_index_cache must reject {bad:?}");
+        }
+
+        // install_bundle must enforce require_sanitized_name (reject punctuation-only / colon names & colon rel_paths)
+        let mut ok_files = std::collections::HashMap::new();
+        ok_files.insert("SKILL.md".to_string(), "# Ok\n".to_string());
+        for bad_meta_name in ["!!!", "C:evil", "bad\nname"] {
+            let b_meta = SkillMeta {
+                name: bad_meta_name.to_string(),
+                description: "d".to_string(),
+                source: "mock".to_string(),
+                identifier: None,
+                trust_level: None,
+                repo: None,
+                tags: vec![],
+            };
+            let b_bundle = SkillBundle {
+                name: bad_meta_name.to_string(),
+                description: None,
+                source: None,
+                identifier: None,
+                files: ok_files.clone(),
+            };
+            assert!(
+                store.install_bundle(&b_meta, &b_bundle).is_err(),
+                "install_bundle must reject meta.name={bad_meta_name:?}"
+            );
+        }
+
+        let mut ads_files = std::collections::HashMap::new();
+        ads_files.insert("SKILL.md:ads".to_string(), "# Bad".to_string());
+        let good_meta = SkillMeta {
+            name: "valid-bundle".to_string(),
+            description: "d".to_string(),
+            source: "mock".to_string(),
+            identifier: None,
+            trust_level: None,
+            repo: None,
+            tags: vec![],
+        };
+        assert!(
+            store
+                .install_bundle(
+                    &good_meta,
+                    &SkillBundle {
+                        name: "valid-bundle".into(),
+                        description: None,
+                        source: None,
+                        identifier: None,
+                        files: ads_files,
+                    }
+                )
+                .is_err()
+        );
+
+        // Symlink rejection on skill dir, SKILL.md, bundle destination, and index-cache file
+        store.create_skill("real-skill", "# Real\n")?;
+        let sym_skill_dir = dir.path().join("sym-skill");
+        #[cfg(unix)]
+        let dir_sym_ok = std::os::unix::fs::symlink(outside.path(), &sym_skill_dir).is_ok();
+        #[cfg(windows)]
+        let dir_sym_ok = std::os::windows::fs::symlink_dir(outside.path(), &sym_skill_dir).is_ok();
+        if dir_sym_ok {
+            assert!(store.get_skill_content("sym-skill").is_err());
+            assert!(store.create_skill("sym-skill", "# overwrite").is_err());
+            assert!(store.update_skill_content("sym-skill", "# overwrite").is_err());
+            let sym_meta = SkillMeta {
+                name: "sym-skill".into(),
+                description: "d".into(),
+                source: "mock".into(),
+                identifier: None,
+                trust_level: None,
+                repo: None,
+                tags: vec![],
+            };
+            assert!(
+                store
+                    .install_bundle(
+                        &sym_meta,
+                        &SkillBundle {
+                            name: "sym-skill".into(),
+                            description: None,
+                            source: None,
+                            identifier: None,
+                            files: ok_files.clone(),
+                        }
+                    )
+                    .is_err()
+            );
+        }
+
+        let real_md = dir.path().join("real-skill").join("SKILL.md");
+        std::fs::remove_file(&real_md)?;
+        #[cfg(unix)]
+        let file_sym_ok = std::os::unix::fs::symlink(&outside_secret, &real_md).is_ok();
+        #[cfg(windows)]
+        let file_sym_ok = std::os::windows::fs::symlink_file(&outside_secret, &real_md).is_ok();
+        if file_sym_ok {
+            assert!(store.get_skill_content("real-skill").is_err());
+            assert!(store.update_skill_content("real-skill", "OVERWRITE").is_err());
+            assert!(store.create_skill("real-skill", "OVERWRITE").is_err());
+            assert_eq!(std::fs::read_to_string(&outside_secret)?, "SECRET_OUTSIDE");
+        }
+
+        let sym_cache = dir.path().join(INDEX_CACHE_DIR).join("symcache.json");
+        #[cfg(unix)]
+        let cache_sym_ok = std::os::unix::fs::symlink(&outside_secret, &sym_cache).is_ok();
+        #[cfg(windows)]
+        let cache_sym_ok = std::os::windows::fs::symlink_file(&outside_secret, &sym_cache).is_ok();
+        if cache_sym_ok {
+            assert!(store.write_index_cache("symcache", &[]).is_err());
+            assert!(store.read_index_cache("symcache").is_err());
+            assert_eq!(std::fs::read_to_string(&outside_secret)?, "SECRET_OUTSIDE");
+        }
+
         Ok(())
     }
 }

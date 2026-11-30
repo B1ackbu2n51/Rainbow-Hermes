@@ -119,7 +119,10 @@ pub use discord::{
 };
 // WP-1.3a: vision suite (upstream tools/vision_tools.py).
 pub use guardrails::{GuardrailConfig, is_destructive_command};
-pub use vision::{VisionHistoryBudget, run_vision_analyze, vision_analyze_schema};
+pub use vision::{
+    VisionHistoryBudget, resolve_image_source, resolve_image_source_with_guardrails,
+    run_vision_analyze, run_vision_analyze_with_guardrails, vision_analyze_schema,
+};
 
 pub const DEFAULT_MAX_BYTES: usize = 16_000;
 pub const HEAD_RATIO: f64 = 0.40; // 40% Head
@@ -535,7 +538,7 @@ impl ToolExecutor {
             Ok(res) => res.context("Fehler beim Warten auf den Befehl")?,
             Err(_) => {
                 if let Some(pid) = child_pid {
-                    sandbox::kill_process_group(pid);
+                    let _ = sandbox::kill_process_group(pid);
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;

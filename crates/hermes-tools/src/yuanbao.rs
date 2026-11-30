@@ -1129,8 +1129,16 @@ pub fn extract_media(content: &str) -> (Vec<(String, bool)>, String) {
     (media, cleaned)
 }
 
-fn expand_user(path: &str) -> String {
-    if let Some(stripped) = path.strip_prefix("~/")
+pub fn expand_user(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    {
+        return home;
+    }
+    if let Some(stripped) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
         && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
     {
         return format!("{home}/{stripped}");
@@ -1178,17 +1186,17 @@ pub fn run_yb_send_dm_with_adapter(args: &Value, adapter: Option<&dyn YuanbaoAda
     {
         if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
             parsed_media.push((
-                p.to_string(),
+                expand_user(p),
                 item.get("is_voice")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             ));
         } else if let Some(arr) = item.as_array()
-            && arr.len() >= 2
+            && !arr.is_empty()
         {
             parsed_media.push((
-                arr[0].as_str().unwrap_or("").to_string(),
-                arr[1].as_bool().unwrap_or(false),
+                expand_user(arr[0].as_str().unwrap_or("")),
+                arr.get(1).and_then(|v| v.as_bool()).unwrap_or(false),
             ));
         }
     }

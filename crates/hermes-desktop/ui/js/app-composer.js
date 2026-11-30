@@ -1,3 +1,13 @@
+        function escComposerAttr(s) {
+            return String(s ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')
+                .replace(/`/g, '&#96;');
+        }
+
         function triggerAttachClick() {
             document.getElementById("file-attachment-input").click();
         }
@@ -41,7 +51,7 @@
                         ${thumbHtml}
                         <span>${escapeHtml(att.name || 'Anhang')}</span>
                         ${sizeHint}
-                        <span style="cursor:pointer; color:var(--text-secondary);" onclick="removeAttachment(${idx})">✕</span>
+                        <span style="cursor:pointer; color:var(--text-secondary);" data-att-idx="${Number(idx)}" onclick="removeAttachment(Number(this.dataset.attIdx))">✕</span>
                     </div>
                 `;
             });
@@ -2037,7 +2047,7 @@
                 `;
                 COMMANDS.slice(0, 8).forEach((c, idx) => {
                     html += `
-                        <div class="palette-item ${idx===0 ? 'selected' : ''}" onclick="executeCommand('${c.id}')">
+                        <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" onclick="executeCommand(this.dataset.cmdId)">
                             <div style="display:flex; align-items:center; gap:0.75rem;">
                                 <span>${c.icon}</span>
                                 <div>
@@ -2057,7 +2067,7 @@
             let html = "";
             matched.forEach((c, idx) => {
                 html += `
-                    <div class="palette-item ${idx===0 ? 'selected' : ''}" onclick="executeCommand('${c.id}')">
+                    <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" onclick="executeCommand(this.dataset.cmdId)">
                         <div style="display:flex; align-items:center; gap:0.75rem;">
                             <span>${c.icon}</span>
                             <div>
@@ -2090,7 +2100,7 @@
                 `;
                 settingsMatches.slice(0, 5).forEach(sm => {
                     html += `
-                        <div class="palette-item" onclick="closeCommandPalette(); switchNav('settings'); jumpToSetting('${sm.secId}', '${sm.subId}');">
+                        <div class="palette-item" data-sec-id="${escComposerAttr(sm.secId)}" data-sub-id="${escComposerAttr(sm.subId)}" onclick="closeCommandPalette(); switchNav('settings'); jumpToSetting(this.dataset.secId, this.dataset.subId);">
                             <div style="display:flex; align-items:center; gap:0.75rem;">
                                 <span>${sm.secIcon}</span>
                                 <div>
@@ -2498,10 +2508,10 @@
                 if (ctxInfo && ctxInfo.loaded_context_length) capMeta.push(`Geladen: ${formatCtxBadge(ctxInfo.loaded_context_length)}`);
                 if (ctxInfo && ctxInfo.max_context_length) capMeta.push(`Max: ${formatCtxBadge(ctxInfo.max_context_length)}`);
                 const capSuffix = capMeta.length ? ` · ${capMeta.join(' / ')}` : '';
-                const idEnc = encodeURIComponent(m.id);
-                const nameEnc = encodeURIComponent(m.name);
+                const safeModelId = escComposerAttr(m.id);
+                const safeModelName = escComposerAttr(m.name);
                 html += `
-                    <div class="palette-item ${isActive ? 'selected' : ''}" onclick="selectModel(decodeURIComponent('${idEnc}'), decodeURIComponent('${nameEnc}'))">
+                    <div class="palette-item ${isActive ? 'selected' : ''}" data-model-id="${safeModelId}" data-model-name="${safeModelName}" onclick="selectModel(this.dataset.modelId, this.dataset.modelName)">
                         <div style="display:flex; align-items:center; gap:0.75rem;">
                             <span>${m.icon}</span>
                             <div>
@@ -2515,8 +2525,8 @@
                             </div>
                         </div>
                         <div style="display:flex; align-items:center; gap:0.35rem;">
-                            <button type="button" class="model-picker-act-btn ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" onclick="event.stopPropagation(); toggleFavoriteModel(decodeURIComponent('${idEnc}'))">${isFav ? '⭐' : '☆'}</button>
-                            <button type="button" class="model-picker-act-btn ${isBlocked ? 'lock-on' : ''}" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren'}" onclick="event.stopPropagation(); toggleBlockedModel(decodeURIComponent('${idEnc}'))">${isBlocked ? '🔓' : '🔒'}</button>
+                            <button type="button" class="model-picker-act-btn ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeModelId}" onclick="event.stopPropagation(); toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
+                            <button type="button" class="model-picker-act-btn ${isBlocked ? 'lock-on' : ''}" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren'}" data-model-id="${safeModelId}" onclick="event.stopPropagation(); toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
                             <span class="badge-status" style="font-size:0.7rem; ${isActive ? 'background:#10b981; color:#041019; font-weight:700;' : ''}">
                                 ${isActive ? '✓ Aktiv' : 'Wählen'}
                             </span>
@@ -3259,14 +3269,14 @@
             const isMulti = (fieldKey === 'fallback_providers' || fieldKey === 'moa.reference_models');
             const selectedSet = new Set(isMulti ? curRaw.split(',').map(s => s.trim()).filter(Boolean) : [curRaw.trim()].filter(Boolean));
 
-            const fkEnc = encodeURIComponent(fieldKey);
-            const domKey = fieldKey.replace(/\./g, '-');
+            const safeFk = escComposerAttr(fieldKey);
+            const domKey = escComposerAttr(fieldKey.replace(/\./g, '-'));
             const chipsHtml = visible.length === 0
                 ? `<span style="font-size:0.72rem; color:var(--text-secondary); padding:2px 0;">${tab === 'fav' ? 'Noch keine Favoriten markiert (☆ klicken).' : (tab === 'blocked' ? 'Keine gesperrten Modelle.' : 'Keine passenden Modelle gefunden.')}</span>`
                 : visible.map(m => {
                     const fmtVal = formatModelValueForField(fieldKey, m);
-                    const valEnc = encodeURIComponent(fmtVal);
-                    const idEnc = encodeURIComponent(m.id);
+                    const safeVal = escComposerAttr(fmtVal);
+                    const safeId = escComposerAttr(m.id);
                     const isFav = favSet.has(m.id);
                     const isBlocked = blockedSet.has(m.id);
                     const isSelected = selectedSet.has(fmtVal) || (!isMulti && selectedSet.has(m.id));
@@ -3276,11 +3286,11 @@
                         : `Modell ${m.id} übernehmen`;
                     return `
                         <span class="${cls}">
-                            <button type="button" class="model-chip-btn" title="${escapeHtml(titleAction)}" onclick="toggleModelFieldSuggestion(decodeURIComponent('${fkEnc}'), decodeURIComponent('${valEnc}'))">
+                            <button type="button" class="model-chip-btn" title="${escapeHtml(titleAction)}" data-field-key="${safeFk}" data-model-val="${safeVal}" onclick="toggleModelFieldSuggestion(this.dataset.fieldKey, this.dataset.modelVal)">
                                 ${isSelected ? '✓ ' : ''}Modell: ${escapeHtml(m.id)}
                             </button>
-                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" onclick="toggleFavoriteModel(decodeURIComponent('${idEnc}'))">${isFav ? '⭐' : '☆'}</button>
-                            <button type="button" class="model-chip-act" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren (aus Vorschlägen ausblenden)'}" onclick="toggleBlockedModel(decodeURIComponent('${idEnc}'))">${isBlocked ? '🔓' : '🔒'}</button>
+                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeId}" onclick="toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
+                            <button type="button" class="model-chip-act" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren (aus Vorschlägen ausblenden)'}" data-model-id="${safeId}" onclick="toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
                         </span>
                     `;
                 }).join('');
@@ -3288,10 +3298,10 @@
             return `
                 <div class="model-sugg-box" id="model-sugg-box-${domKey}">
                     <div class="model-sugg-toolbar">
-                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" onclick="setModelSuggTab(decodeURIComponent('${fkEnc}'), 'all')">Alle (${activeModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" onclick="setModelSuggTab(decodeURIComponent('${fkEnc}'), 'fav')">⭐ Favoriten (${favModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" onclick="setModelSuggTab(decodeURIComponent('${fkEnc}'), 'blocked')">🔒 Gesperrt (${blockedModels.length})</button>
-                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="Modelle filtern..." value="${escapeHtml(state.q || '')}" oninput="setModelSuggSearch(decodeURIComponent('${fkEnc}'), this.value)">` : ''}
+                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'all')">Alle (${activeModels.length})</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'fav')">⭐ Favoriten (${favModels.length})</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'blocked')">🔒 Gesperrt (${blockedModels.length})</button>
+                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="Modelle filtern..." value="${escapeHtml(state.q || '')}" data-field-key="${safeFk}" oninput="setModelSuggSearch(this.dataset.fieldKey, this.value)">` : ''}
                     </div>
                     <div class="field-quick-chips">${chipsHtml}</div>
                 </div>
@@ -3377,7 +3387,7 @@
                     const subSlice = matchedSubpages.slice(0, 4);
                     subSlice.forEach(m => {
                         html += `
-                            <div class="settings-sugg-item" onclick="jumpToSetting('${m.secId}', '${m.subId}')">
+                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" onclick="jumpToSetting(this.dataset.secId, this.dataset.subId)">
                                 <div class="settings-sugg-title">
                                     <span>${m.secIcon}</span>
                                     <span>${escapeHtml(m.subTitle)}</span>
@@ -3388,7 +3398,7 @@
                     });
                     matchedFields.slice(0, Math.max(0, 8 - subSlice.length)).forEach(m => {
                         html += `
-                            <div class="settings-sugg-item" onclick="jumpToSetting('${m.secId}', '${m.subId}', '${m.field.key}')">
+                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" data-field-key="${escComposerAttr(m.field.key)}" onclick="jumpToSetting(this.dataset.secId, this.dataset.subId, this.dataset.fieldKey)">
                                 <div class="settings-sugg-title">
                                     <span>${m.secIcon}</span>
                                     <span>${escapeHtml(m.field.label)}</span>
@@ -3410,7 +3420,7 @@
 
                 const isSecActive = sec.id === activeSettingsSection;
                 html += `
-                    <div class="nav-item ${isSecActive ? 'active' : ''}" onclick="selectSettingsSection('${sec.id}')">
+                    <div class="nav-item ${isSecActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" onclick="selectSettingsSection(this.dataset.secId)">
                         <span>${sec.icon}</span>
                         <span>${sec.title}</span>
                     </div>
@@ -3422,7 +3432,7 @@
                             ? `Design & ${Object.keys(THEMES).length} Theme-Presets`
                             : sub.title;
                         html += `
-                            <div class="subpage-item ${isSubActive ? 'active' : ''}" onclick="selectSettingsSubpage('${sec.id}', '${sub.id}')">
+                            <div class="subpage-item ${isSubActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-sub-id="${escComposerAttr(sub.id)}" onclick="selectSettingsSubpage(this.dataset.secId, this.dataset.subId)">
                                 • ${subTitle}
                             </div>
                         `;
@@ -3476,52 +3486,54 @@
                     } else if (f.key === 'sessions.default_path') {
                         chips = `
                             <div class="field-quick-chips">
-                                <span class="field-chip" onclick="applyFieldSuggestion('${f.key}', '.')">💡 Aktuelles Verzeichnis (.)</span>
+                                <span class="field-chip" data-config-key="${escComposerAttr(f.key)}" onclick="applyFieldSuggestion(this.dataset.configKey, '.')">💡 Aktuelles Verzeichnis (.)</span>
                             </div>
                         `;
                     }
 
                     const fieldId = `setting-input-${f.key.replace(/\./g, '-')}`;
+                    const safeFieldId = escComposerAttr(fieldId);
+                    const safeFieldKey = escComposerAttr(f.key);
                     const isTestableProviderField = (secId === 'providers' && subId === 'keys') && (
                         String(f.key || '').endsWith('_API_KEY')
                         || f.key === 'OLLAMA_BASE_URL'
                         || f.key === 'LMSTUDIO_BASE_URL'
                     );
                     const testBtnHtml = isTestableProviderField
-                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" onclick="testProviderApiKey('${escapeHtml(f.key)}', '${fieldId}')">⚡ Testen</button>`
+                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" data-config-key="${safeFieldKey}" data-field-id="${safeFieldId}" onclick="testProviderApiKey(this.dataset.configKey, this.dataset.fieldId)">⚡ Testen</button>`
                         : '';
                     const testStatusHtml = isTestableProviderField
-                        ? `<div id="provider-test-status-${fieldId}" style="font-size:0.74rem; margin-top:0.35rem; min-height:1em;"></div>`
+                        ? `<div id="provider-test-status-${safeFieldId}" style="font-size:0.74rem; margin-top:0.35rem; min-height:1em;"></div>`
                         : '';
                     if (f.type === 'boolean') {
-                        control = `<label class="switch"><input type="checkbox" id="${fieldId}" data-config-key="${f.key}" ${f.def ? 'checked' : ''} onchange="saveConfigField('${f.key}', this.checked)"><span class="slider"></span></label>`;
+                        control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} onchange="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
                     } else if (f.type === 'select') {
-                        let opts = f.options.map(opt => `<option value="${opt}" ${String(opt).toLowerCase() === String(f.def).toLowerCase() ? 'selected' : ''}>${opt}</option>`).join('');
-                        control = `<select class="input-select" id="${fieldId}" data-config-key="${f.key}" onchange="saveConfigField('${f.key}', this.value)">${opts}</select>`;
+                        let opts = f.options.map(opt => `<option value="${escComposerAttr(opt)}" ${String(opt).toLowerCase() === String(f.def).toLowerCase() ? 'selected' : ''}>${escapeHtml(opt)}</option>`).join('');
+                        control = `<select class="input-select" id="${safeFieldId}" data-config-key="${safeFieldKey}" onchange="saveConfigField(this.dataset.configKey, this.value)">${opts}</select>`;
                     } else if (f.type === 'number') {
                         const numAttrs = [
                             `step="${f.step !== undefined ? f.step : 'any'}"`,
                             f.min !== undefined ? `min="${f.min}"` : '',
                             f.max !== undefined ? `max="${f.max}"` : ''
                         ].filter(Boolean).join(' ');
-                        control = `<input type="number" class="input-text" id="${fieldId}" data-config-key="${f.key}" value="${f.def}" ${numAttrs} onchange="saveConfigField('${f.key}', this.value)">`;
+                        control = `<input type="number" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escComposerAttr(f.def)}" ${numAttrs} onchange="saveConfigField(this.dataset.configKey, this.value)">`;
                     } else if (f.type === 'password') {
                         control = `
                             <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
-                                <input type="password" class="input-text" id="${fieldId}" data-config-key="${f.key}" value="${escapeHtml(String(f.def || ''))}" placeholder="●●●●●●●●" onchange="saveConfigField('${f.key}', this.value)">
-                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" onclick="togglePasswordVisibility('${fieldId}', this)" title="Klartext anzeigen / verbergen">👁</button>
+                                <input type="password" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def || ''))}" placeholder="●●●●●●●●" onchange="saveConfigField(this.dataset.configKey, this.value)">
+                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" data-field-id="${safeFieldId}" onclick="togglePasswordVisibility(this.dataset.fieldId, this)" title="Klartext anzeigen / verbergen">👁</button>
                                 ${testBtnHtml}
                             </div>
                         `;
                     } else if (f.type === 'range') {
                         control = `
                             <div style="display:flex; align-items:center; gap:0.75rem;">
-                                <input type="range" class="input-range" id="${fieldId}" data-config-key="${f.key}" min="${f.min}" max="${f.max}" step="${f.step}" value="${f.def}" oninput="const l = document.getElementById('lbl-${fieldId}'); if(l) l.innerText = this.value + 'x';" onchange="saveConfigField('${f.key}', this.value)">
-                                <span id="lbl-${fieldId}" style="font-size:0.78rem; font-weight:600; min-width:36px; color:var(--accent);">${f.def}x</span>
+                                <input type="range" class="input-range" id="${safeFieldId}" data-config-key="${safeFieldKey}" data-label-id="lbl-${safeFieldId}" min="${f.min}" max="${f.max}" step="${f.step}" value="${escComposerAttr(f.def)}" oninput="const l = document.getElementById(this.dataset.labelId); if(l) l.innerText = this.value + 'x';" onchange="saveConfigField(this.dataset.configKey, this.value)">
+                                <span id="lbl-${safeFieldId}" style="font-size:0.78rem; font-weight:600; min-width:36px; color:var(--accent);">${f.def}x</span>
                             </div>
                         `;
                     } else {
-                        const textInput = `<input type="text" class="input-text" id="${fieldId}" data-config-key="${f.key}" value="${escapeHtml(String(f.def))}" onchange="saveConfigField('${f.key}', this.value)">`;
+                        const textInput = `<input type="text" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def))}" onchange="saveConfigField(this.dataset.configKey, this.value)">`;
                         control = testBtnHtml
                             ? `<div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">${textInput}${testBtnHtml}</div>`
                             : textInput;
@@ -3842,7 +3854,7 @@
             }
 
             listEl.innerHTML = profiles.map(p => {
-                const enc = encodeURIComponent(p.name);
+                const safeProfileName = escComposerAttr(p.name);
                 const docBadge = (present, label, title) =>
                     `<span class="profile-doc-badge ${present ? 'present' : ''}" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
                 const badgesHtml =
@@ -3851,8 +3863,8 @@
                     docBadge(p.has_user, 'USER', 'USER.md') +
                     docBadge(p.has_memory, 'MEMORY', 'MEMORY.md');
                 const renameDeleteHtml = p.is_default ? '' : (
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" onclick="renameProfile(decodeURIComponent('${enc}'))" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Profil umbenennen"'}>✏️</button>` +
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" onclick="deleteProfile(decodeURIComponent('${enc}'))" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Profil löschen"'}>🗑️</button>`
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" onclick="renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Profil umbenennen"'}>✏️</button>` +
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" onclick="deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Profil löschen"'}>🗑️</button>`
                 );
                 return `
                     <div class="settings-profile-item ${p.active ? 'is-active' : ''}">
@@ -3864,7 +3876,7 @@
                         </div>
                         <div class="profile-doc-badges">${badgesHtml}</div>
                         <div style="display:flex; align-items:center; gap:0.35rem; margin-top:auto; flex-wrap:wrap;">
-                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" onclick="switchProfile(decodeURIComponent('${enc}'))" ${p.active ? 'disabled' : ''}>${p.active ? '✓ Aktiv' : 'Aktivieren'}</button>
+                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" data-profile-name="${safeProfileName}" onclick="switchProfile(this.dataset.profileName)" ${p.active ? 'disabled' : ''}>${p.active ? '✓ Aktiv' : 'Aktivieren'}</button>
                             ${renameDeleteHtml}
                         </div>
                     </div>

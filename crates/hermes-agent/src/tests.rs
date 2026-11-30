@@ -2991,13 +2991,13 @@ async fn terminal_exec_persists_session_cwd_and_env_across_calls() -> Result<()>
 
     #[cfg(windows)]
     let (cmd1, cmd2) = (
-        r#"{"cmd":"cd nested_dir; $env:HERMES_PERSIST_OK = 'ja42'"}"#,
-        r#"{"cmd":"Write-Output ((Get-Location).Path + '|' + $env:HERMES_PERSIST_OK)"}"#,
+        r#"{"cmd":"cd nested_dir; $env:MY_WORKFLOW_VAR = 'ja42'; $env:HERMES_PERSIST_OK = 'leaked'"}"#,
+        r#"{"cmd":"Write-Output ((Get-Location).Path + '|' + $env:MY_WORKFLOW_VAR + '|' + $env:HERMES_PERSIST_OK)"}"#,
     );
     #[cfg(not(windows))]
     let (cmd1, cmd2) = (
-        r#"{"cmd":"cd nested_dir && export HERMES_PERSIST_OK=ja42"}"#,
-        r#"{"cmd":"printf '%s|%s\\n' \"$(pwd)\" \"$HERMES_PERSIST_OK\""}"#,
+        r#"{"cmd":"cd nested_dir && export MY_WORKFLOW_VAR=ja42 && export HERMES_PERSIST_OK=leaked"}"#,
+        r#"{"cmd":"printf '%s|%s|%s\\n' \"$(pwd)\" \"$MY_WORKFLOW_VAR\" \"$HERMES_PERSIST_OK\""}"#,
     );
 
     let (_, _) = execute_tool(
@@ -3025,7 +3025,8 @@ async fn terminal_exec_persists_session_cwd_and_env_across_calls() -> Result<()>
     ).await;
     let _ = std::fs::remove_dir_all(&base);
     assert!(out.to_ascii_lowercase().contains("nested_dir"), "cwd muss persistieren: {out}");
-    assert!(out.contains("|ja42"), "env muss persistieren: {out}");
+    assert!(out.contains("|ja42|"), "erlaubte env muss persistieren: {out}");
+    assert!(!out.contains("leaked"), "HERMES_* env darf nicht persistieren: {out}");
     Ok(())
 }
 
@@ -3526,7 +3527,7 @@ fn terminal_backend_builder_enforces_docker_and_ssh_without_local_fallback() {
     )
     .unwrap();
     assert!(scp_up.contains(&"-P".into()) && scp_up.contains(&"2202".into()));
-    assert_eq!(scp_up[scp_up.len() - 2], "local.txt");
+    assert_eq!(scp_up[scp_up.len() - 2], "./local.txt");
     assert_eq!(scp_up[scp_up.len() - 1], "alice@10.0.0.5:/tmp/remote.txt");
 
     let scp_dl = crate::shell_session::build_scp_download_args(
@@ -3540,7 +3541,7 @@ fn terminal_backend_builder_enforces_docker_and_ssh_without_local_fallback() {
     )
     .unwrap();
     assert_eq!(scp_dl[scp_dl.len() - 2], "alice@10.0.0.5:/tmp/remote.txt");
-    assert_eq!(scp_dl[scp_dl.len() - 1], "out.txt");
+    assert_eq!(scp_dl[scp_dl.len() - 1], "./out.txt");
 }
 
 #[test]
@@ -4598,4 +4599,390 @@ async fn execute_tool_blocks_secret_paths_ssrf_and_external_tts_writes() {
         "external text_to_speech output_path must be blocked in project mode, got: {tts_out}"
     );
     let _ = std::fs::remove_dir_all(&base_tmp);
+}
+
+#[tokio::test]
+async fn mcp_and_acp_approval_floor_yb_media_guards_relative_paths_and_sandbox_image_fail_closed() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let root = std::env::temp_dir().join(format!("hermes_v031_dispatch_{}", uuid::Uuid::new_v4()));
+    let proj = root.join("proj");
+    std::fs::create_dir_all(proj.join("sub"))?;
+    std::fs::write(proj.join("sub").join("note.txt"), "hello_rel_world\n")?;
+    db.set_config("terminal.cwd", proj.to_string_lossy().as_ref())?;
+    db.set_config("permissions.sandbox_mode", "project")?;
+    // Even if DB has auto + yolo=true, mcp-server and acp* sessions must NOT downgrade caller manual mode!
+    db.set_config("security.approval_mode", "auto")?;
+    db.set_config("security.yolo_mode", "true")?;
+
+    let allowed: std::collections::HashSet<String> = [
+        "fs_write",
+        "fs_read",
+        "search_files",
+        "yb_send_dm",
+        "terminal_exec",
+        "vision_analyze",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for ext_sid in ["mcp-server", "acp-session-42"] {
+        let (_, blocked_write) = execute_tool(
+            "fs_write",
+            r#"{"path":"created.txt","content":"nope"}"#,
+            &allowed,
+            16384,
+            "manual",
+            &db,
+            ext_sid,
+            false,
+            5,
+        )
+        .await;
+        assert!(
+            blocked_write.contains("Freigabemodus 'immer'"),
+            "{ext_sid} must enforce caller manual floor despite DB auto+yolo: {blocked_write}"
+        );
+        assert!(!proj.join("created.txt").exists());
+    }
+
+    // Relative path resolution against terminal.cwd (project_dir) for fs_read and search_files
+    let (_, read_out) = execute_tool(
+        "fs_read",
+        r#"{"path":"  sub/note.txt  "}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-rel",
+        false,
+        5,
+    )
+    .await;
+    assert!(read_out.contains("hello_rel_world"), "{read_out}");
+
+    let (_, search_out) = execute_tool(
+        "search_files",
+        r#"{"pattern":"hello_rel_world","path":"  sub  "}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-rel",
+        false,
+        5,
+    )
+    .await;
+    assert!(search_out.contains("note.txt:1"), "{search_out}");
+
+    // yb_send_dm must block secret paths in BOTH array-tuple media_files AND embedded MEDIA:<path>
+    let (_, yb_tuple_block) = execute_tool(
+        "yb_send_dm",
+        r#"{"user_id":"u1","media_files":[["~/.ssh/id_rsa", false]]}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-yb",
+        false,
+        5,
+    )
+    .await;
+    assert!(yb_tuple_block.contains("gesperrt") || yb_tuple_block.contains("blockiert"), "{yb_tuple_block}");
+
+    let (_, yb_embed_block) = execute_tool(
+        "yb_send_dm",
+        r#"{"user_id":"u1","message":"look MEDIA:/home/alice/.ssh/id_rsa"}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-yb",
+        false,
+        5,
+    )
+    .await;
+    assert!(yb_embed_block.contains("gesperrt") || yb_embed_block.contains("blockiert"), "{yb_embed_block}");
+
+    // vision_analyze case-insensitive HTTP:// SSRF precheck
+    let (_, vis_block) = execute_tool(
+        "vision_analyze",
+        r#"{"image_url":"HTTP://169.254.169.254/latest/meta-data/","question":"what?"}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-vis",
+        false,
+        5,
+    )
+    .await;
+    assert!(vis_block.contains("blockiert") || vis_block.contains("Metadata"), "{vis_block}");
+
+    // Invalid permissions.sandbox_image with docker/podman must fail closed (never fall back silently)
+    db.set_config("permissions.sandbox_backend", "docker")?;
+    db.set_config("permissions.sandbox_image", "--privileged")?;
+    let (_, sb_out) = execute_tool(
+        "terminal_exec",
+        r#"{"cmd":"echo should_not_run"}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "s-sbx",
+        true,
+        5,
+    )
+    .await;
+    assert!(sb_out.contains("Ungültiges Container-Image"), "{sb_out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_recursion_and_pool_deadlock_guard_blocks_nested_subagents_by_default() -> Result<()> {
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let allowed: std::collections::HashSet<String> =
+        ["delegate_task"].into_iter().map(String::from).collect();
+
+    // 1. Default: subagent_* cannot recursively spawn further subagents
+    let (_, out_default) = execute_tool(
+        "delegate_task",
+        r#"{"action":"spawn","goal":"nested child"}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "subagent_abc12345",
+        false,
+        5,
+    )
+    .await;
+    assert!(
+        out_default.contains("Rekursions-/Deadlock-Schutz"),
+        "expected recursion guard on subagent_*, got: {out_default}"
+    );
+
+    // 2. Even with delegation.allow_nested=true, depth 2 (subagent_d2_*) is hard-blocked
+    db.set_config("delegation.allow_nested", "true")?;
+    let (_, out_d2) = execute_tool(
+        "delegate_task",
+        r#"{"action":"spawn","goal":"grandchild"}"#,
+        &allowed,
+        16384,
+        "auto",
+        &db,
+        "subagent_d2_abc12345",
+        false,
+        5,
+    )
+    .await;
+    assert!(
+        out_d2.contains("Rekursions-/Deadlock-Schutz") && out_d2.contains("Tiefe=2"),
+        "expected hard depth=2 cap on subagent_d2_*, got: {out_d2}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_horizon_30_step_agent_loop_recovers_from_errors_and_oscillation_and_finishes() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = std::env::temp_dir().join(format!("hermes_long_horizon_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::write(tmp.join("data.txt"), "seed=0\n")?;
+
+    let step_counter = Arc::new(AtomicUsize::new(0));
+    let step_clone = Arc::clone(&step_counter);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let step_ref = Arc::clone(&step_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let mut req = Vec::new();
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&req[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if req.len() >= hdr_end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let idx = step_ref.fetch_add(1, Ordering::SeqCst);
+                let response_json = if idx < 22 {
+                    // Steps 0..21: progressive distinct file writes/reads across 22 turns
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("call_{idx}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_write",
+                                        "arguments": json!({
+                                            "path": "data.txt",
+                                            "content": format!("step={idx}\n")
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 30 }
+                    })
+                } else if idx == 22 {
+                    // Step 22: deliberate missing-file error to test mid-horizon error self-correction
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_err",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": r#"{"path":"does_not_exist_yet.txt"}"#
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else if idx == 23 {
+                    // Step 23: self-correction creating the missing file
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_fix",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_write",
+                                        "arguments": r#"{"path":"does_not_exist_yet.txt","content":"recovered_ok\n"}"#
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else if matches!(idx, 24..=27) {
+                    // Steps 24..=27: 2-step ping-pong oscillation (A -> B -> A -> B) triggering LoopGuard steer!
+                    let path = if idx.is_multiple_of(2) { "data.txt" } else { "does_not_exist_yet.txt" };
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("call_osc_{idx}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": json!({ "path": path }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else if idx == 28 {
+                    // Step 28: after LoopGuard recovery steer, switch strategy and verify final artifact
+                    let body_str = String::from_utf8_lossy(&req);
+                    assert!(
+                        body_str.contains("Ping-Pong-Schleife") || body_str.contains("Strategie"),
+                        "LoopGuard recovery steer must be injected into prompt before step 28"
+                    );
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_final_write",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_write",
+                                        "arguments": r#"{"path":"final_result.txt","content":"30_steps_done\n"}"#
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    // Step 29 (30th LLM call): clean completion
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Alle 30 Schritte inklusive Fehlerkorrektur und LoopGuard-Umlenkung erfolgreich abgeschlossen."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 250, "completion_tokens": 40 }
+                    })
+                };
+
+                let body_bytes = response_json.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_bytes.len(),
+                    body_bytes
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("model.provider", "lmstudio")?;
+    db.set_config("LMSTUDIO_BASE_URL", &format!("http://127.0.0.1:{port}/v1"))?;
+    db.set_config("model", "long-horizon-mock")?;
+    db.set_config("terminal.cwd", tmp.to_string_lossy().as_ref())?;
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("security.approval_mode", "auto")?;
+    db.set_config("permissions.max_tool_loops", "40")?;
+    db.set_config("memory.auto_extract", "false")?;
+    // Scoped compact toolset for smaller models (avoiding 77-tool overload)
+    db.set_config("toolset", "coding")?;
+
+    let agent = AgentLoop::new(db);
+    let out = agent
+        .run_turn("sess-long-30", "Führe eine 30-stufige Aufgabe mit Fehlerkorrektur aus.")
+        .await?;
+
+    assert!(!out.aborted);
+    assert_eq!(step_counter.load(Ordering::SeqCst), 30);
+    assert_eq!(out.tool_calls.len(), 29);
+    assert!(out.response.contains("30 Schritte"));
+    assert_eq!(
+        std::fs::read_to_string(tmp.join("final_result.txt"))?,
+        "30_steps_done\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
 }

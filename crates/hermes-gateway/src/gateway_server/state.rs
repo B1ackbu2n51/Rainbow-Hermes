@@ -923,17 +923,12 @@ impl AppState {
         }
         // Crash recovery: any prior `running` delegations from an abrupt shutdown become `interrupted`.
         let _ = db.recover_orphaned_running_delegations();
-        // K-01: Optionales API-Token zur Härtung des Gateways (Env oder persistent über `gateway.token`).
+        // K-01: Globales API-Token aus `HERMES_GATEWAY_TOKEN` (Profil-spezifische `gateway.token`-Werte
+        // werden dynamisch über `effective_api_token()` / `verify_api_token()` pro Profil-Scope gelesen).
         let api_token = std::env::var("HERMES_GATEWAY_TOKEN")
             .ok()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                db.get_config("gateway.token")
-                    .ok()
-                    .flatten()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.trim().is_empty())
-            });
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         // K-03: Cron-Jobs & History überleben Neustarts (Persistenz in der State-DB)
         let cron_scheduler = Arc::new(CronScheduler::with_persistence(db.clone()));
         // Stage A: JSON-RPC-Hub + Turn-Gate; Event-Pump routet event_bus → attached RPC-Clients.
@@ -1150,6 +1145,9 @@ impl AppState {
     /// Query-Parameter `?token=` nur für WebSocket-Upgrades & Browser-Download-Links erlauben,
     /// damit Tokens auf regulären REST-Routen nicht in URLs/Logs leaken.
     pub fn effective_api_token(&self) -> Option<String> {
+        if self.has_undecryptable_auth_secret() {
+            return None;
+        }
         self.api_token.clone().or_else(|| {
             self.db
                 .current()
@@ -1159,6 +1157,70 @@ impl AppState {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
         })
+    }
+
+    /// Prüft, ob ein verschlüsseltes Auth-Secret (`gateway.token`, `gateway.basic_password`,
+    /// `gateway.session_secret`) in der aktuellen Profil-DB korrumpiert/unentschlüsselbar ist.
+    pub(crate) fn has_undecryptable_auth_secret(&self) -> bool {
+        let cur = self.db.current();
+        cur.is_config_undecryptable("gateway.token")
+            || cur.is_config_undecryptable("gateway.basic_password")
+            || cur.is_config_undecryptable("gateway.session_secret")
+    }
+
+    /// Prüft ein übergebenes API-Token konstantzeitig sowohl gegen das aktuelle Ziel-Profil
+    /// (`gateway.token`) als auch gegen ein globales `HERMES_GATEWAY_TOKEN` (`self.api_token`).
+    pub(crate) fn verify_api_token(&self, got: &str) -> bool {
+        if got.is_empty() || self.has_undecryptable_auth_secret() {
+            return false;
+        }
+        let env_ok = self
+            .api_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .is_some_and(|exp| Self::constant_time_eq(got, exp));
+        let db_ok = self
+            .db
+            .current()
+            .get_config("gateway.token")
+            .ok()
+            .flatten()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .is_some_and(|exp| Self::constant_time_eq(got, &exp));
+        env_ok || db_ok
+    }
+
+    /// Prüft, ob für den aktiven `gateway.auth_mode` tatsächlich vollständige Credentials vorliegen.
+    pub(crate) fn is_auth_configured(&self) -> bool {
+        if self.has_undecryptable_auth_secret() {
+            return false;
+        }
+        let cur = self.db.current();
+        match self.active_auth_mode().as_str() {
+            "basic" => {
+                cur.get_config("gateway.basic_user")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| !u.trim().is_empty())
+                    && cur
+                        .get_config("gateway.basic_password")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| !p.is_empty())
+            }
+            "session" => self.session_hmac_key().is_some(),
+            "self_hosted" => {
+                cur.get_config("gateway.trusted_proxy_header")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| !h.trim().is_empty())
+                    || self.effective_api_token().is_some()
+            }
+            // "token" | "cookie"
+            _ => self.effective_api_token().is_some(),
+        }
     }
 
     pub fn active_auth_mode(&self) -> String {
@@ -1349,24 +1411,24 @@ impl AppState {
                 })
             });
 
-        let has_valid_header_token = match (&expected_api_token, &header_token) {
-            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
-            _ => false,
-        };
-        let has_valid_query_token = match (&expected_api_token, &query_token) {
-            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
-            _ => false,
-        };
-        let has_valid_raw_cookie = match (&expected_api_token, &cookie_token) {
-            (Some(expected), Some(got)) => Self::constant_time_eq(got, expected),
-            _ => false,
-        };
-        let has_valid_signed_session = cookie_token
+        let auth_secret_corrupt = state.has_undecryptable_auth_secret();
+        let has_valid_header_token = header_token
             .as_deref()
-            .is_some_and(|tok| state.verify_session_token(tok));
-        let has_valid_basic = basic_creds
-            .as_ref()
-            .is_some_and(|(u, p)| state.verify_basic_credentials(u, p));
+            .is_some_and(|got| state.verify_api_token(got));
+        let has_valid_query_token = query_token
+            .as_deref()
+            .is_some_and(|got| state.verify_api_token(got));
+        let has_valid_raw_cookie = cookie_token
+            .as_deref()
+            .is_some_and(|got| state.verify_api_token(got));
+        let has_valid_signed_session = !auth_secret_corrupt
+            && cookie_token
+                .as_deref()
+                .is_some_and(|tok| state.verify_session_token(tok));
+        let has_valid_basic = !auth_secret_corrupt
+            && basic_creds
+                .as_ref()
+                .is_some_and(|(u, p)| state.verify_basic_credentials(u, p));
 
         let trusted_proxy_header = state
             .db
@@ -1482,14 +1544,15 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-                expected_api_token.is_some() || allow_write || all_tools
+                expected_api_token.is_some() || auth_secret_corrupt || allow_write || all_tools
             } else {
                 false
             };
             let mode_enforces_loopback = matches!(auth_mode.as_str(), "basic" | "self_hosted")
                 || mcp_http_requires_auth
-                || (require_loopback_token && expected_api_token.is_some());
-            if mode_enforces_loopback && !has_valid_auth {
+                || require_loopback_token
+                || auth_secret_corrupt;
+            if auth_secret_corrupt || (mode_enforces_loopback && !has_valid_auth) {
                 let mut builder = axum::response::Response::builder()
                     .status(401)
                     .header("content-type", "application/json");
@@ -1516,21 +1579,8 @@ impl AppState {
             return next.run(req).await;
         }
 
-        // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes Token bzw. Basic-Creds niemals öffnen!
-        let auth_configured = if auth_mode == "basic" {
-            let cur = state.db.current();
-            cur.get_config("gateway.basic_user")
-                .ok()
-                .flatten()
-                .is_some_and(|u| !u.trim().is_empty())
-                && cur
-                    .get_config("gateway.basic_password")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| !p.is_empty())
-        } else {
-            expected_api_token.is_some()
-        };
+        // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes Token bzw. gültige Auth-Creds niemals öffnen!
+        let auth_configured = !auth_secret_corrupt && state.is_auth_configured();
         if !auth_configured {
             return axum::response::Response::builder()
                 .status(401)
@@ -1577,7 +1627,7 @@ impl AppState {
     }
 
     /// F-15: Längen- und inhaltskonstanter Vergleich über SHA-256-Digests (kein Timing-/Längen-Orakel).
-    pub(super) fn constant_time_eq(a: &str, b: &str) -> bool {
+    pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
         use sha2::Digest as _;
         let da = sha2::Sha256::digest(a.as_bytes());
         let db = sha2::Sha256::digest(b.as_bytes());
@@ -1770,6 +1820,99 @@ mod token_gate_tests {
             .unwrap();
         assert_eq!(good_login.status(), reqwest::StatusCode::OK);
         h_lo.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_require_token_fails_closed_when_token_missing_or_undecryptable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("loopback_fail_closed.db");
+        let db = Arc::new(StateDb::open(&db_path).unwrap());
+        db.set_config("gateway.require_loopback_token", "true").unwrap();
+
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let remote = Arc::new(crate::RemoteSessionManager::new());
+        let mut state = AppState::new(agent, Arc::clone(&db), remote, 0);
+        state.api_token = None;
+
+        assert!(!state.is_auth_configured());
+        let (lo_base, h_lo) = spawn_peer_router(state.clone(), [127, 0, 0, 1]).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1) require_loopback_token=true with NO token configured MUST return 401 (never bypass)
+        assert_eq!(
+            client.get(format!("{lo_base}/api/status")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client.get(format!("{lo_base}/api/auth/bootstrap")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // 2) Inject undecryptable `enc:...` ciphertext in `gateway.token` (even with require_loopback_token=false
+        //    and session_secret present): loopback, bootstrap, and login MUST all fail closed (401)!
+        db.set_config("gateway.require_loopback_token", "false").unwrap();
+        db.set_config("gateway.auth_mode", "session").unwrap();
+        db.set_config("gateway.session_secret", "valid-hmac-secret").unwrap();
+        db.set_config("gateway.token", "enc:aead:v1:corrupted!!!").unwrap();
+        // Re-open DB so cache reflects the corrupted encrypted row
+        let db2 = Arc::new(StateDb::open(&db_path).unwrap());
+        assert!(db2.is_config_undecryptable("gateway.token"));
+        let agent2 = Arc::new(AgentLoop::new(Arc::clone(&db2)));
+        let mut state2 = AppState::new(agent2, Arc::clone(&db2), Arc::new(crate::RemoteSessionManager::new()), 0);
+        state2.api_token = None;
+        assert!(!state2.is_auth_configured());
+
+        let (lo_corrupt, h_corrupt) = spawn_peer_router(state2, [127, 0, 0, 1]).await;
+        assert_eq!(
+            client.get(format!("{lo_corrupt}/api/status")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let boot_corrupt = client
+            .get(format!("{lo_corrupt}/api/auth/bootstrap"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(boot_corrupt.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(!boot_corrupt.headers().contains_key(reqwest::header::SET_COOKIE));
+
+        h_lo.abort();
+        h_corrupt.abort();
+    }
+
+    #[tokio::test]
+    async fn is_auth_configured_checks_actual_credentials_per_mode() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let mut state = AppState::new(agent, Arc::clone(&db), Arc::new(crate::RemoteSessionManager::new()), 0);
+        state.api_token = None;
+
+        // token mode without token -> false
+        assert!(!state.is_auth_configured());
+
+        // basic mode with empty credentials -> false; only true when BOTH user and password exist
+        db.set_config("gateway.auth_mode", "basic").unwrap();
+        assert!(!state.is_auth_configured());
+        db.set_config("gateway.basic_user", "admin").unwrap();
+        assert!(!state.is_auth_configured());
+        db.set_config("gateway.basic_password", "secret").unwrap();
+        assert!(state.is_auth_configured());
+
+        // session mode -> requires session_hmac_key (session_secret, token, or basic_password)
+        db.delete_config("gateway.basic_password").unwrap();
+        db.set_config("gateway.auth_mode", "session").unwrap();
+        assert!(!state.is_auth_configured());
+        db.set_config("gateway.session_secret", "hmac-key").unwrap();
+        assert!(state.is_auth_configured());
+
+        // self_hosted mode -> requires explicit trusted_proxy_header or effective_api_token
+        db.delete_config("gateway.session_secret").unwrap();
+        db.set_config("gateway.auth_mode", "self_hosted").unwrap();
+        assert!(!state.is_auth_configured());
+        db.set_config("gateway.trusted_proxy_header", "Remote-User").unwrap();
+        assert!(state.is_auth_configured());
     }
 }
 

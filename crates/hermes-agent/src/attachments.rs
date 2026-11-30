@@ -24,6 +24,7 @@ pub(crate) fn append_system_block(api_messages: &mut Vec<Value>, note: &str) {
 }
 
 const MAX_INLINE_TEXT_ATTACHMENT_CHARS: usize = 80_000;
+pub(crate) const MAX_ATTACHMENT_B64_CHARS: usize = 48 * 1024 * 1024;
 
 fn is_text_like_attachment(name: Option<&str>, mime: Option<&str>) -> bool {
     if let Some(m) = mime {
@@ -129,6 +130,40 @@ pub(crate) fn prepare_attachments_for_turn(
         if !has_data && !has_text && !has_path {
             continue;
         }
+        let trimmed_du = src.data_url.trim();
+        if trimmed_du.len() > MAX_ATTACHMENT_B64_CHARS {
+            let label = src
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Anhang");
+            let placeholder = format!(
+                "[Anhang '{label}' abgelehnt: Daten-URL überschreitet das Sicherheitslimit von {} MiB ({} Zeichen)]",
+                MAX_ATTACHMENT_B64_CHARS / (1024 * 1024),
+                trimmed_du.len()
+            );
+            out.push(hermes_types::Attachment {
+                name: src.name.clone(),
+                mime: if src.local_path.is_some() || src.text_content.is_some() {
+                    src.mime.clone()
+                } else {
+                    Some("text/plain".to_string())
+                },
+                size: src.size.or(Some((trimmed_du.len() * 3 / 4) as u64)),
+                data_url: String::new(),
+                local_path: src.local_path.clone(),
+                text_content: src.text_content.clone().or_else(|| {
+                    if src.local_path.is_none() {
+                        Some(placeholder)
+                    } else {
+                        None
+                    }
+                }),
+            });
+            continue;
+        }
+
         let mut att = src.clone();
         if att.is_image() {
             out.push(att);
@@ -146,12 +181,19 @@ pub(crate) fn prepare_attachments_for_turn(
             continue;
         }
 
-        const MAX_ATTACHMENT_B64_CHARS: usize = 48 * 1024 * 1024;
-        if let Some((meta, b64)) = att
-            .data_url
-            .trim()
-            .strip_prefix("data:")
-            .and_then(|s| s.split_once(";base64,"))
+        let du_trimmed = att.data_url.trim();
+        let data_rest = if du_trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            Some(&du_trimmed[5..])
+        } else {
+            None
+        };
+        if let Some((meta, b64)) = data_rest.and_then(|s| {
+            let pos = find_ascii_case_insensitive(s, ";base64,")?;
+            Some((&s[..pos], &s[pos + ";base64,".len()..]))
+        })
             && b64.trim().len() <= MAX_ATTACHMENT_B64_CHARS
             && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
         {
@@ -213,6 +255,20 @@ fn escape_xml_attr(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub(crate) fn escape_closing_attachment_tag(input: &str) -> String {
+    const NEEDLE: &str = "</attachment";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, NEEDLE) {
+        out.push_str(&rest[..pos]);
+        out.push_str("&lt;");
+        out.push_str(&rest[pos + 1..pos + NEEDLE.len()]);
+        rest = &rest[pos + NEEDLE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> String {
     let raw_name = att
         .name
@@ -243,9 +299,7 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
         } else {
             txt.clone()
         };
-        let body = body_raw
-            .replace("</attachment", "&lt;/attachment")
-            .replace("</ATTACHMENT", "&lt;/ATTACHMENT");
+        let body = escape_closing_attachment_tag(&body_raw);
         return format!("<attachment name=\"{name}\" mime=\"{mime}\">\n{body}\n</attachment>");
     }
 
@@ -253,15 +307,25 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
         .size
         .map(|s| format!(", {}", format_attachment_size(s)))
         .unwrap_or_default();
+    let trimmed_du = att.data_url.trim();
     if let Some(path) = &att.local_path {
         format!(
             "[Angehängte Datei: {name} ({mime}{size_part}) | Lokal gespeichert unter: {path} — nutze Tools wie read_file oder terminal_exec (z. B. Python/pdftotext), um den Inhalt auszulesen.]"
         )
-    } else if !att.data_url.trim().is_empty() {
+    } else if trimmed_du.len() > MAX_ATTACHMENT_B64_CHARS {
         format!(
-            "[Angehängte Datei: {name} ({mime}{size_part}) | Quelle: {}]",
-            att.data_url.trim()
+            "[Angehängte Datei: {name} ({mime}{size_part}) — abgelehnt: Daten-URL überschreitet das Sicherheitslimit von {} MiB]",
+            MAX_ATTACHMENT_B64_CHARS / (1024 * 1024)
         )
+    } else if trimmed_du
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        format!(
+            "[Angehängte Datei: {name} ({mime}{size_part}) — Inline-Daten konnten nicht dekodiert werden]"
+        )
+    } else if !trimmed_du.is_empty() {
+        format!("[Angehängte Datei: {name} ({mime}{size_part}) | Quelle: {trimmed_du}]")
     } else {
         format!("[Angehängte Datei: {name} ({mime}{size_part})]")
     }
@@ -303,7 +367,26 @@ pub(crate) fn push_history_message_with_mode(
             let mut image_atts: Vec<&hermes_types::Attachment> = Vec::new();
             for (idx, att) in atts.iter().enumerate() {
                 if att.is_image() {
-                    if !att.data_url.trim().is_empty() {
+                    let du = att.data_url.trim();
+                    if du.len() > MAX_ATTACHMENT_B64_CHARS {
+                        let img_name = att
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(escape_xml_attr)
+                            .unwrap_or_else(|| format!("Bild {}", idx + 1));
+                        let block = format!(
+                            "[Angehängtes Bild: {img_name} — abgelehnt: Daten-URL überschreitet das Sicherheitslimit von {} MiB]",
+                            MAX_ATTACHMENT_B64_CHARS / (1024 * 1024)
+                        );
+                        if combined_text.trim().is_empty() {
+                            combined_text = block;
+                        } else {
+                            combined_text.push_str("\n\n");
+                            combined_text.push_str(&block);
+                        }
+                    } else if !du.is_empty() {
                         image_atts.push(att);
                     }
                 } else {
@@ -728,6 +811,61 @@ mod think_tests {
         assert!(rendered.contains("&quot;"));
         assert!(rendered.contains("&lt;/attachment&gt;") || rendered.contains("&lt;/attachment"));
         assert_eq!(rendered.matches("</attachment>").count(), 1);
+
+        // Mixed-case </Attachment> and </AtTaChMeNt> must ALSO be escaped
+        let mixed = hermes_types::Attachment {
+            name: Some("mix.txt".to_string()),
+            mime: Some("text/plain".to_string()),
+            size: Some(40),
+            data_url: String::new(),
+            local_path: None,
+            text_content: Some("a </Attachment> b </AtTaChMeNt attr=1> c".to_string()),
+        };
+        let rendered_mix = super::format_non_image_attachment(&mixed, 0);
+        assert!(rendered_mix.contains("&lt;/Attachment>"), "{rendered_mix}");
+        assert!(rendered_mix.contains("&lt;/AtTaChMeNt attr=1>"), "{rendered_mix}");
+        assert_eq!(rendered_mix.to_ascii_lowercase().matches("</attachment").count(), 1);
+    }
+
+    #[test]
+    fn oversized_image_and_non_image_data_urls_are_replaced_with_safe_placeholder() {
+        let huge = format!("data:application/pdf;base64,{}", "A".repeat(super::MAX_ATTACHMENT_B64_CHARS + 64));
+        let non_img = hermes_types::Attachment {
+            name: Some("giant.pdf".to_string()),
+            mime: Some("application/pdf".to_string()),
+            size: None,
+            data_url: huge.clone(),
+            local_path: None,
+            text_content: None,
+        };
+        let rendered = super::format_non_image_attachment(&non_img, 0);
+        assert!(rendered.contains("abgelehnt"), "{rendered}");
+        assert!(rendered.len() < 512, "must never inline >48 MiB data_url (len={})", rendered.len());
+
+        let img = hermes_types::Attachment {
+            name: Some("giant.png".to_string()),
+            mime: Some("image/png".to_string()),
+            size: None,
+            data_url: format!("data:image/png;base64,{}", "B".repeat(super::MAX_ATTACHMENT_B64_CHARS + 64)),
+            local_path: None,
+            text_content: None,
+        };
+        let msg = hermes_types::Message {
+            id: "msg_giant_img".to_string(),
+            role: hermes_types::Role::User,
+            content: Some("Schau mal".to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: Some(vec![img]),
+            timestamp: chrono::Utc::now(),
+        };
+        let mut api_msgs = Vec::new();
+        super::push_history_message_with_mode(&mut api_msgs, &msg, true);
+        let serialized = serde_json::to_string(&api_msgs).unwrap();
+        assert!(serialized.contains("abgelehnt"), "{serialized}");
+        assert!(serialized.len() < 1024, "oversized image data_url must never enter prompt");
     }
 }
 

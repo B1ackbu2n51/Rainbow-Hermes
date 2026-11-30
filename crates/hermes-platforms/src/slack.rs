@@ -27,7 +27,7 @@ pub enum SlackIngress {
     Ignored,
 }
 
-use crate::{PlatformAdapter, PlatformMessage};
+use crate::{PlatformAdapter, PlatformMessage, constant_time_eq};
 
 pub struct SlackAdapter {
     client: reqwest::Client,
@@ -39,13 +39,16 @@ pub struct SlackAdapter {
 impl SlackAdapter {
     pub fn new(bot_token: &str, signing_secret: &str, api_base: Option<&str>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap_or_default(),
             api_base: api_base
                 .unwrap_or("https://slack.com/api")
                 .trim_end_matches('/')
                 .to_string(),
-            bot_token: bot_token.to_string(),
-            signing_secret: signing_secret.to_string(),
+            bot_token: bot_token.trim().to_string(),
+            signing_secret: signing_secret.trim().to_string(),
         }
     }
 
@@ -65,6 +68,9 @@ impl SlackAdapter {
 
     /// Verifiziert Signature + Timestamp-Fenster (±300 s gemäß Slack-Spezifikation gegen Replay-Angriffe).
     pub fn verify_signature(&self, timestamp: &str, signature: &str, body: &[u8]) -> bool {
+        if self.signing_secret.trim().is_empty() {
+            return false;
+        }
         let ts: i64 = match timestamp.parse() {
             Ok(t) => t,
             Err(_) => return false,
@@ -73,8 +79,8 @@ impl SlackAdapter {
         if (now - ts).abs() > 300 {
             return false;
         }
-        let expected = Self::compute_signature(&self.signing_secret, timestamp, body);
-        constant_time_eq(expected.as_bytes(), signature.as_bytes())
+        let expected = Self::compute_signature(self.signing_secret.trim(), timestamp, body);
+        constant_time_eq(expected.as_bytes(), signature.trim().as_bytes())
     }
 
     /// Wandelt ein event_callback-Message oder `app_mention` in ein normalisiertes Message um (None = nicht relevant).
@@ -87,13 +93,20 @@ impl SlackAdapter {
         if event.get("subtype").is_some() || event["bot_id"].is_string() {
             return None;
         }
+        let user_id = event["user"].as_str()?.trim().to_string();
+        if user_id.is_empty() {
+            return None;
+        }
         let text = event["text"].as_str()?.to_string();
         if text.trim().is_empty() {
             return None;
         }
-        let channel = event["channel"].as_str()?.to_string();
+        let channel = event["channel"].as_str()?.trim().to_string();
+        if channel.is_empty() {
+            return None;
+        }
         let thread_ts = event["thread_ts"].as_str().map(String::from);
-        let reply_or_thread = thread_ts.clone().or_else(|| {
+        let reply_or_thread = thread_ts.or_else(|| {
             if etype == "app_mention" {
                 event["ts"].as_str().map(String::from)
             } else {
@@ -103,7 +116,7 @@ impl SlackAdapter {
         Some(PlatformMessage {
             platform: "slack".into(),
             chat_id: channel,
-            user_id: event["user"].as_str().unwrap_or_default().to_string(),
+            user_id,
             username: None, // Slack-Events tragen keinen Display-Namen (würde users.lookup brauchen)
             reply_to_message_id: reply_or_thread,
             text,
@@ -146,8 +159,11 @@ impl SlackAdapter {
             .json(&params)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
-        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
         if body["ok"].as_bool() != Some(true) {
             return Err(format!(
                 "Slack API-Fehler: {}",
@@ -156,18 +172,6 @@ impl SlackAdapter {
         }
         Ok(body)
     }
-}
-
-/// Längen- und inhaltskonstanter Vergleich über SHA-256-Digests (kein Timing-Orakel).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha2::Digest as _;
-    let da = sha2::Sha256::digest(a);
-    let db = sha2::Sha256::digest(b);
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= da[i] ^ db[i];
-    }
-    diff == 0
 }
 
 #[async_trait]
@@ -182,9 +186,10 @@ impl PlatformAdapter for SlackAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
-        let (channel, thread_ts) = match chat_id.split_once("::") {
-            Some((ch, ts)) if !ts.trim().is_empty() => (ch, Some(ts.trim())),
-            _ => (chat_id, None),
+        let raw = chat_id.strip_prefix("slack:").unwrap_or(chat_id).trim();
+        let (channel, thread_ts) = match raw.split_once("::") {
+            Some((ch, ts)) if !ts.trim().is_empty() => (ch.trim(), Some(ts.trim())),
+            _ => (raw, None),
         };
         let mut last_ts = String::new();
         for chunk in crate::chunk_message(content, 3900) {
@@ -199,9 +204,10 @@ impl PlatformAdapter for SlackAdapter {
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let channel = chat_id.strip_prefix("slack:").unwrap_or(chat_id).trim();
         self.call(
             "reactions.add",
-            json!({ "channel": chat_id, "timestamp": message_id, "name": emoji }),
+            json!({ "channel": channel, "timestamp": message_id, "name": emoji }),
         )
         .await
         .map(|_| ())
@@ -287,6 +293,19 @@ mod tests {
         let body = br#"{"type":"event_callback"}"#;
         let ts = chrono::Utc::now().timestamp().to_string();
         assert!(adapter().process_event(&ts, "v0=deadbeef", body).is_err());
+    }
+
+    #[test]
+    fn test_empty_signing_secret_fails_closed() {
+        let body = br#"{"type":"url_verification","challenge":"c"}"#;
+        let ts = chrono::Utc::now().timestamp().to_string();
+        // Even if attacker computes HMAC with empty key `""`, empty/whitespace signing_secret MUST fail closed!
+        let forged_sig = SlackAdapter::compute_signature("", &ts, body);
+        for empty_sec in ["", "   "] {
+            let unconfigured = SlackAdapter::new("xoxb-test", empty_sec, None);
+            assert!(!unconfigured.verify_signature(&ts, &forged_sig, body));
+            assert!(unconfigured.process_event(&ts, &forged_sig, body).is_err());
+        }
     }
 
     #[tokio::test]

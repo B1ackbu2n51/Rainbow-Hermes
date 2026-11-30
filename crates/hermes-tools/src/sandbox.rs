@@ -86,23 +86,37 @@ pub enum SandboxBackend {
     Podman(String),
 }
 
-pub(crate) fn sanitize_container_image(raw: &str) -> String {
+/// Prüft `permissions.sandbox_image` strikt (keine Flags, keine Metazeichen, keine leeren Strings).
+/// Schlägt geschlossen (`Err`) fehl, damit `tool_dispatch` / `shell_session` ungültige Images hart ablehnen können.
+pub fn validate_container_image(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let safe = !trimmed.is_empty()
         && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
         && trimmed.len() <= 256
         && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'));
     if safe {
-        trimmed.to_string()
+        Ok(trimmed.to_string())
     } else {
-        tracing::warn!(
-            target: "hermes_tools.sandbox",
-            image = trimmed,
-            "Ungültiges Container-Image in permissions.sandbox_image — Fallback auf alpine:3.20"
-        );
-        "alpine:3.20".to_string()
+        Err(format!(
+            "Ungültiges Container-Image in permissions.sandbox_image: '{trimmed}'"
+        ))
+    }
+}
+
+pub(crate) fn sanitize_container_image(raw: &str) -> String {
+    match validate_container_image(raw) {
+        Ok(valid) => valid,
+        Err(_) => {
+            tracing::warn!(
+                target: "hermes_tools.sandbox",
+                image = raw.trim(),
+                "Ungültiges Container-Image in permissions.sandbox_image — Fallback auf alpine:3.20"
+            );
+            "alpine:3.20".to_string()
+        }
     }
 }
 
@@ -354,7 +368,7 @@ impl ChildJobGuard {
 impl Drop for ChildJobGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            kill_process_group(pid);
+            let _ = kill_process_group(pid);
         }
     }
 }
@@ -575,18 +589,20 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
 #[cfg(not(unix))]
 pub fn configure_unix_process_group(_cmd: &mut tokio::process::Command, _limits: &SandboxLimits) {}
 
-/// Beendet die gesamte Unix-Process-Group eines Kindprozesses.
+/// Beendet die gesamte Unix-Process-Group eines Kindprozesses (`true` wenn `libc::kill == 0`).
 #[cfg(unix)]
-pub fn kill_process_group(pid: u32) {
+pub fn kill_process_group(pid: u32) -> bool {
     if pid > 0 {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) == 0 }
+    } else {
+        false
     }
 }
 
 #[cfg(not(unix))]
-pub fn kill_process_group(_pid: u32) {}
+pub fn kill_process_group(_pid: u32) -> bool {
+    false
+}
 
 /// Aktiviert (sofern vom Linux-Kernel unterstützt) eine restriktive Landlock-LSM-Sandbox
 /// für den aktuellen Prozess/Thread: `ro_dirs` (lesend+ausführbar) und `rw_dirs` (lesend+schreibend).
@@ -748,5 +764,11 @@ mod tests {
             SandboxBackend::from_configs(&cfgs),
             SandboxBackend::Docker("alpine:3.20".into())
         );
+        assert!(validate_container_image("ubuntu:24.04").is_ok());
+        assert!(validate_container_image("--privileged").is_err());
+        assert!(validate_container_image("").is_err());
+        assert!(validate_container_image("repo/../evil:latest").is_err());
+        #[cfg(not(unix))]
+        assert!(!kill_process_group(999_999));
     }
 }

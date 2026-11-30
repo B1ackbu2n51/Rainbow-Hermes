@@ -1417,6 +1417,143 @@ pub async fn run_computer_use(args: &Value) -> String {
     run_computer_use_with_backend(args, &*backend).await
 }
 
+fn validate_action_arguments(action: &str, args: &Value) -> Option<String> {
+    if let Some(app_val) = args.get("app")
+        && !app_val.is_null()
+    {
+        let Some(app) = app_val.as_str() else {
+            return Some("`app` must be a string".to_string());
+        };
+        let trimmed = app.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+        {
+            return Some(format!("Ungültiger App-Name: {app:?}"));
+        }
+    }
+
+    for coord_field in ["coordinate", "from_coordinate", "to_coordinate"] {
+        if let Some(cv) = args.get(coord_field)
+            && !cv.is_null()
+        {
+            let Some(arr) = cv.as_array() else {
+                return Some(format!("`{coord_field}` must be an array [x, y]"));
+            };
+            if arr.len() != 2 {
+                return Some(format!("`{coord_field}` must contain exactly 2 integers [x, y]"));
+            }
+            let (Some(x), Some(y)) = (arr[0].as_i64(), arr[1].as_i64()) else {
+                return Some(format!("`{coord_field}` coordinates must be integers"));
+            };
+            if !(0..=65_535).contains(&x) || !(0..=65_535).contains(&y) {
+                return Some(format!(
+                    "`{coord_field}` coordinates must be non-negative integers in 0..=65535 (got [{x}, {y}])"
+                ));
+            }
+        }
+    }
+
+    for elem_field in ["element", "from_element", "to_element"] {
+        if let Some(ev) = args.get(elem_field)
+            && !ev.is_null()
+        {
+            let Some(id) = ev.as_i64() else {
+                return Some(format!("`{elem_field}` must be a positive integer"));
+            };
+            if id < 1 {
+                return Some(format!("`{elem_field}` must be >= 1 (got {id})"));
+            }
+        }
+    }
+
+    let has_target = |elem_k: &str, coord_k: &str| -> bool {
+        args.get(elem_k).is_some_and(|v| !v.is_null())
+            || args.get(coord_k).is_some_and(|v| !v.is_null())
+    };
+
+    match action {
+        "click" | "double_click" | "right_click" | "middle_click" | "move" => {
+            if !has_target("element", "coordinate") {
+                return Some(format!(
+                    "`{action}` requires either `element` or `coordinate: [x, y]`"
+                ));
+            }
+        }
+        "drag" => {
+            let has_from = has_target("from_element", "from_coordinate")
+                || args.get("coordinate").is_some_and(|v| !v.is_null());
+            let has_to = has_target("to_element", "to_coordinate");
+            if !has_from || !has_to {
+                return Some(
+                    "`drag` requires (`from_element` or `from_coordinate`) and (`to_element` or `to_coordinate`)"
+                        .to_string(),
+                );
+            }
+        }
+        "type" => {
+            if args.get("text").and_then(Value::as_str).is_none() {
+                return Some("`type` requires a `text` string".to_string());
+            }
+        }
+        "set_value" => {
+            let has_val = args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .is_some();
+            if !has_val || !has_target("element", "coordinate") {
+                return Some(
+                    "`set_value` requires `value` and (`element` or `coordinate`)".to_string(),
+                );
+            }
+        }
+        "key" => {
+            let Some(raw_keys) = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+            else {
+                return Some("`key` requires a non-empty `keys` string".to_string());
+            };
+            let trimmed = raw_keys.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+                || canon_key_combo(trimmed).is_empty()
+            {
+                return Some(format!("invalid `keys` specification: {raw_keys:?}"));
+            }
+        }
+        "wait" => {
+            if let Some(sv) = args.get("seconds")
+                && !sv.is_null()
+            {
+                let Some(secs) = sv.as_f64() else {
+                    return Some("`seconds` must be a number".to_string());
+                };
+                if !secs.is_finite() || !(0.0..=30.0).contains(&secs) {
+                    return Some(format!(
+                        "`seconds` for `wait` must be between 0.0 and 30.0 (got {secs})"
+                    ));
+                }
+            }
+        }
+        "focus_app"
+            if args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none() =>
+        {
+            return Some("`focus_app` requires a non-empty `app` name".to_string());
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Dispatch against an explicit backend (test seam; [`run_computer_use`] uses the active one).
 pub async fn run_computer_use_with_backend(
     args: &Value,
@@ -1459,6 +1596,10 @@ pub async fn run_computer_use_with_backend(
             )
         })
         .to_string();
+    }
+
+    if let Some(val_err) = validate_action_arguments(&action, args) {
+        return json!({ "error": val_err }).to_string();
     }
 
     match backend.execute(&action, args).await {
@@ -1644,9 +1785,16 @@ mod tests {
         assert_eq!(calls[0].0, "capture");
         assert_eq!(calls[0].1["app"].as_str().unwrap(), "Safari");
 
-        // set/active round-trip (global wiring used by the agent registration).
-        set_computer_use_backend(Arc::new(NotAvailableComputerUseBackend));
-        assert!(!active_computer_use_backend().is_available());
+        // set/active round-trip (global wiring used by the agent registration) without polluting global state.
+        {
+            let _lock = GLOBAL_BACKEND_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = ACTIVE_BACKEND.lock().clone();
+            set_computer_use_backend(Arc::new(NotAvailableComputerUseBackend));
+            assert!(!active_computer_use_backend().is_available());
+            *ACTIVE_BACKEND.lock() = prev;
+        }
     }
 
     #[cfg(windows)]
@@ -1722,14 +1870,44 @@ mod tests {
         assert!(err.contains("Ungültiger App-Name"), "{err}");
     }
 
+    static GLOBAL_BACKEND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn native_os_computer_use_backend_reports_expected_platform_name_and_installs_once() {
+        struct SentinelBackend;
+        #[async_trait]
+        impl ComputerUseBackend for SentinelBackend {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &str {
+                "custom-sentinel"
+            }
+            async fn execute(&self, _action: &str, _args: &Value) -> Result<Value, String> {
+                Ok(json!({"ok": true}))
+            }
+        }
+
+        let _lock = GLOBAL_BACKEND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = ACTIVE_BACKEND.lock().clone();
+        struct RestoreGuard(Option<Arc<dyn ComputerUseBackend>>);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                *ACTIVE_BACKEND.lock() = self.0.take();
+            }
+        }
+        let _restore = RestoreGuard(saved);
+
+        *ACTIVE_BACKEND.lock() = None;
         install_native_os_computer_use_if_unset();
         #[cfg(windows)]
         {
             let backend = WindowsComputerUseBackend::new();
             assert!(backend.is_available());
             assert_eq!(backend.name(), "windows-uia");
+            assert_eq!(active_computer_use_backend().name(), "windows-uia");
         }
         #[cfg(target_os = "linux")]
         {
@@ -1739,24 +1917,103 @@ mod tests {
                 .any(|t| LinuxComputerUseBackend::tool_exists(t));
             assert_eq!(backend.is_available(), has_gui_tools);
             assert_eq!(backend.name(), "linux-x11-wayland");
+            if has_gui_tools {
+                assert_eq!(active_computer_use_backend().name(), "linux-x11-wayland");
+            }
         }
+
+        // Idempotency: once an explicit backend is set, install_native_os_computer_use_if_unset must NOT overwrite it.
+        set_computer_use_backend(Arc::new(SentinelBackend));
+        install_native_os_computer_use_if_unset();
+        assert_eq!(active_computer_use_backend().name(), "custom-sentinel");
         assert_eq!(NotAvailableComputerUseBackend.name(), "not-available");
     }
 
     #[tokio::test]
     async fn computer_use_coordinate_key_wait_and_app_validation() {
-        let backend = NotAvailableComputerUseBackend;
+        struct AvailableMockBackend {
+            executed: parking_lot::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ComputerUseBackend for AvailableMockBackend {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &str {
+                "mock-available"
+            }
+            async fn execute(&self, action: &str, _args: &Value) -> Result<Value, String> {
+                self.executed.lock().push(action.to_string());
+                Ok(json!({"ok": true, "action": action}))
+            }
+        }
+
+        let backend = AvailableMockBackend {
+            executed: parking_lot::Mutex::new(Vec::new()),
+        };
+
         let bad_click = run_computer_use_with_backend(&json!({"action": "click"}), &backend).await;
         let v: Value = serde_json::from_str(&bad_click).unwrap();
-        assert!(v["error"].as_str().is_some());
+        let err = v["error"].as_str().expect("missing target must error");
+        assert!(
+            err.contains("element") || err.contains("coordinate"),
+            "expected click target validation error, got: {err}"
+        );
 
-        let neg_click = run_computer_use_with_backend(&json!({"action": "click", "coordinate": [-5, 10]}), &backend).await;
+        let neg_click = run_computer_use_with_backend(
+            &json!({"action": "click", "coordinate": [-5, 10]}),
+            &backend,
+        )
+        .await;
         let v: Value = serde_json::from_str(&neg_click).unwrap();
-        assert!(v["error"].as_str().is_some());
+        let err = v["error"].as_str().expect("negative coordinate must error");
+        assert!(
+            err.contains("non-negative") || err.contains("coordinate"),
+            "expected negative coordinate error, got: {err}"
+        );
 
-        let bad_wait = run_computer_use_with_backend(&json!({"action": "wait", "seconds": -2}), &backend).await;
+        let bad_wait = run_computer_use_with_backend(
+            &json!({"action": "wait", "seconds": -2}),
+            &backend,
+        )
+        .await;
         let v: Value = serde_json::from_str(&bad_wait).unwrap();
-        assert!(v["error"].as_str().is_some());
+        let err = v["error"].as_str().expect("negative wait must error");
+        assert!(
+            err.contains("seconds") || err.contains("0.0"),
+            "expected wait seconds error, got: {err}"
+        );
+
+        let bad_key = run_computer_use_with_backend(
+            &json!({"action": "key", "keys": "-flag"}),
+            &backend,
+        )
+        .await;
+        let v: Value = serde_json::from_str(&bad_key).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("keys"), "{bad_key}");
+
+        let bad_app = run_computer_use_with_backend(
+            &json!({"action": "focus_app", "app": "--help"}),
+            &backend,
+        )
+        .await;
+        let v: Value = serde_json::from_str(&bad_app).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("App-Name"), "{bad_app}");
+
+        assert!(
+            backend.executed.lock().is_empty(),
+            "invalid inputs must never reach backend.execute()"
+        );
+
+        // Valid inputs DO reach the available backend and succeed
+        let ok_click = run_computer_use_with_backend(
+            &json!({"action": "click", "coordinate": [100, 200]}),
+            &backend,
+        )
+        .await;
+        let ok_v: Value = serde_json::from_str(&ok_click).unwrap();
+        assert_eq!(ok_v["ok"], true, "{ok_click}");
+        assert_eq!(backend.executed.lock().as_slice(), &["click"]);
 
         // Linux argv builder handles scroll, key aliases & rejects bad values cleanly
         let (p, args) = build_linux_action_argv(

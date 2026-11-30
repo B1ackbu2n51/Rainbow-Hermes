@@ -527,6 +527,9 @@ pub async fn eject_model(
     let Some(base_url) = endpoint_for_status(profile, configs) else {
         return Err(EjectError::NoServer);
     };
+    crate::custom_endpoints::validate_probe_url_dns(&base_url, true)
+        .await
+        .map_err(EjectError::Request)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()

@@ -78,6 +78,25 @@ impl StateDb {
         }
     }
 
+    /// Prüft, ob für `key` ein verschlüsselter Secret-Wert (`enc:...`) gespeichert ist, dessen
+    /// Entschlüsselung fehlschlägt (z. B. fehlender/rotierter Master-Key oder Korruption).
+    /// Ermöglicht Fail-Closed-Checks im Gateway, damit ein nicht entschlüsselbares `gateway.token`
+    /// niemals als „kein Token konfiguriert“ (offener Zugriff) fehlinterpretiert wird.
+    pub fn is_config_undecryptable(&self, key: &str) -> bool {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM configs WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .ok();
+        match raw {
+            Some(r) if secrets::is_encrypted_value(&r) => secrets::unprotect_secret(&r).is_err(),
+            _ => false,
+        }
+    }
+
     /// Löscht einen persistenten Konfigurationswert (WP-3.3: Custom-Endpoints-CRUD).
     pub fn delete_config(&self, key: &str) -> Result<()> {
         {
@@ -428,6 +447,27 @@ mod tests {
         assert!(db.import_from_state_db(&corrupt).is_err());
         db.set_config("after.corrupt.import", "ok")?;
         assert_eq!(db.get_config("after.corrupt.import")?.as_deref(), Some("ok"));
+        Ok(())
+    }
+
+    #[test]
+    fn undecryptable_encrypted_config_reports_corrupt_and_never_leaks_ciphertext() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.set_config("gateway.token", "plain-tok")?;
+        assert!(!db.is_config_undecryptable("gateway.token"));
+        assert!(!db.is_config_undecryptable("missing.key"));
+
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO configs (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params!["gateway.token", "enc:aead:v1:not-valid-base64-ciphertext!!!"],
+            )?;
+        }
+        db.invalidate_config_cache();
+
+        assert!(db.is_config_undecryptable("gateway.token"));
+        assert_eq!(db.get_config("gateway.token")?.as_deref(), Some(""));
         Ok(())
     }
 }

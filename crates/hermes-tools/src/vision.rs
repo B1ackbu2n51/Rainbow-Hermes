@@ -68,17 +68,26 @@ pub fn resolve_embed_target_bytes(raw: Option<i64>) -> usize {
 /// Stable identity for an image source (upstream `_image_key`): data URLs hash, URLs drop
 /// their fragment, local paths are resolved. Region crops are NOT part of the key.
 pub fn image_key(image_url: &str) -> String {
-    if let Some(payload) = image_url.strip_prefix("data:") {
+    let trimmed = image_url.trim();
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        let payload = &trimmed[5..];
         let mut h = Sha256::new();
         h.update(payload.as_bytes());
         let hex = format!("{:x}", h.finalize());
         return format!("data:{}", &hex[..32]);
     }
-    let stripped = image_url
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches("file://");
+    let without_frag = trimmed.split('#').next().unwrap_or("");
+    let stripped = if without_frag
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        &without_frag[7..]
+    } else {
+        without_frag
+    };
     if stripped.contains("://") {
         return format!("url:{stripped}");
     }
@@ -240,7 +249,7 @@ pub fn detect_image_mime_type(data: &[u8]) -> Option<&'static str> {
 /// `image/<subtype>` of a `data:image/...` URL the inline-image wire paths reject; None for
 /// accepted rasters and non-data URLs (upstream `unsupported_inline_image_media_type`).
 pub fn unsupported_inline_image_media_type(url: &str) -> Option<String> {
-    let header = url.split(',').next().unwrap_or("").to_lowercase();
+    let header = url.trim().split(',').next().unwrap_or("").to_lowercase();
     if !header.starts_with("data:image/") {
         return None;
     }
@@ -483,67 +492,171 @@ pub fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+pub(crate) fn read_file_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    let exceeded = (buf.len() as u64) > limit;
+    Ok((buf, exceeded))
+}
+
 /// Resolve an image source: local path, http(s) URL (fetched), or data: URL.
 pub async fn resolve_image_source(image_url: &str) -> Result<ResolvedImage, String> {
-    let default_guard =
-        crate::guardrails::GuardrailConfig::from_configs(&std::collections::HashMap::new());
-    let bytes = if let Some(data_url) = image_url.strip_prefix("data:") {
-        decode_data_url(data_url)?
-    } else if image_url.starts_with("http://") || image_url.starts_with("https://") {
-        default_guard.check_url(image_url)?;
-        let resp = crate::shared_http_client()
-            .get(image_url)
-            .timeout(std::time::Duration::from_secs(60))
-            .send()
-            .await
-            .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?;
-        if let Err(e) = default_guard.check_url(resp.url().as_str()) {
-            return Err(format!("Bild-Redirect blockiert: {e}"));
+    let default_guard = crate::guardrails::GuardrailConfig::default();
+    resolve_image_source_with_guardrails(image_url, &default_guard).await
+}
+
+/// Resolve an image source under an explicit [`crate::guardrails::GuardrailConfig`]:
+/// case-insensitive scheme matching (`data:`, `http://`, `https://`), per-hop DNS SSRF
+/// validation + IP pinning across up to 5 manual redirects, incremental streaming byte cap,
+/// and single-open `Read::take(limit + 1)` for local files.
+pub async fn resolve_image_source_with_guardrails(
+    image_url: &str,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<ResolvedImage, String> {
+    const MAX_DOWNLOAD_BYTES: usize = MAX_BASE64_BYTES * 3 / 4 + 1024;
+    const MAX_REDIRECTS: usize = 5;
+
+    let trimmed = image_url.trim();
+    let bytes = if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        decode_data_url(&trimmed[5..])?
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        let mut current_url = trimmed.to_string();
+        let mut downloaded = None;
+        for hop in 0..=MAX_REDIRECTS {
+            let addrs = guard.check_url_with_dns(&current_url).await.map_err(|e| {
+                if hop == 0 {
+                    e
+                } else {
+                    format!("Bild-Redirect blockiert: {e}")
+                }
+            })?;
+            let mut parsed = reqwest::Url::parse(&current_url)
+                .map_err(|e| format!("Ungültige Bild-URL ({current_url}): {e}"))?;
+            let host_raw = parsed
+                .host_str()
+                .ok_or_else(|| format!("Bild-URL ohne Host ({current_url})"))?
+                .to_string();
+            let host_clean = crate::guardrails::GuardrailConfig::normalize_url_host(&host_raw);
+
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(60));
+            if host_clean.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+                if host_raw.ends_with('.') {
+                    let _ = parsed.set_host(Some(&host_clean));
+                }
+                builder = if addrs.len() == 1 {
+                    builder.resolve(&host_clean, addrs[0])
+                } else {
+                    builder.resolve_to_addrs(&host_clean, &addrs)
+                };
+            }
+            let client = builder
+                .build()
+                .map_err(|e| format!("HTTP-Client-Fehler ({current_url}): {e}"))?;
+
+            let mut resp = client
+                .get(parsed.clone())
+                .send()
+                .await
+                .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?;
+
+            if resp.status().is_redirection() {
+                if hop >= MAX_REDIRECTS {
+                    return Err(format!(
+                        "Bild-Redirect blockiert: Zu viele Redirects (max. {MAX_REDIRECTS}) für {image_url}"
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("Bild-Redirect ohne gültigen Location-Header ({current_url})")
+                    })?;
+                let next_url = parsed
+                    .join(loc)
+                    .map_err(|e| format!("Ungültige Bild-Redirect-URL '{loc}': {e}"))?;
+                current_url = next_url.to_string();
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Bild-Download fehlgeschlagen: HTTP {} für {image_url}",
+                    resp.status()
+                ));
+            }
+            if let Some(cl) = resp.content_length()
+                && cl > MAX_DOWNLOAD_BYTES as u64
+            {
+                return Err(format!(
+                    "Bild zu groß: {} Bytes (Limit ~{} MB)",
+                    cl,
+                    MAX_BASE64_BYTES / (1024 * 1024)
+                ));
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?
+            {
+                if buf.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                    return Err(format!(
+                        "Bild zu groß: > {} Bytes (Limit ~{} MB)",
+                        MAX_DOWNLOAD_BYTES,
+                        MAX_BASE64_BYTES / (1024 * 1024)
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            downloaded = Some(buf);
+            break;
         }
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Bild-Download fehlgeschlagen: HTTP {} für {image_url}",
-                resp.status()
-            ));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Bild-Download fehlgeschlagen ({image_url}): {e}"))?;
-        if bytes.len() > MAX_BASE64_BYTES * 3 / 4 + 1024 {
-            return Err(format!(
-                "Bild zu groß: {} Bytes (Limit ~{} MB)",
-                bytes.len(),
-                MAX_BASE64_BYTES / (1024 * 1024)
-            ));
-        }
-        bytes.to_vec()
+        downloaded.ok_or_else(|| format!("Bild-Download fehlgeschlagen ({image_url})"))?
     } else {
-        if default_guard.path_blocked(image_url) {
+        if guard.path_blocked(trimmed) {
             return Err(format!(
                 "Pfad ist gesperrt (permissions.blocked_paths): {image_url}"
             ));
         }
-        let path = std::path::PathBuf::from(image_url.replace('\\', "/"));
-        if !path.exists() {
-            return Err(format!("Datei nicht gefunden: {image_url}"));
-        }
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.len() > (MAX_BASE64_BYTES as u64) * 2
-        {
+        let path = std::path::PathBuf::from(trimmed.replace('\\', "/"));
+        let max_file_bytes = (MAX_BASE64_BYTES as u64) * 2;
+        let (buf, exceeded) = read_file_bounded(&path, max_file_bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("Datei nicht gefunden: {image_url}")
+            } else {
+                format!("Datei konnte nicht gelesen werden ({image_url}): {e}")
+            }
+        })?;
+        if exceeded {
             return Err(format!(
-                "Bilddatei zu groß: {} Bytes (Limit ~{} MB)",
-                meta.len(),
+                "Bilddatei zu groß: > {} Bytes (Limit ~{} MB)",
+                max_file_bytes,
                 MAX_BASE64_BYTES * 2 / (1024 * 1024)
             ));
         }
-        std::fs::read(&path)
-            .map_err(|e| format!("Datei konnte nicht gelesen werden ({image_url}): {e}"))?
+        buf
     };
 
     let mime = detect_image_mime_type(&bytes)
         .map(str::to_string)
-        .unwrap_or_else(|| mime_from_extension(image_url).to_string());
+        .unwrap_or_else(|| mime_from_extension(trimmed).to_string());
     Ok(ResolvedImage {
         dims: parse_image_dimensions(&bytes),
         bytes,
@@ -707,6 +820,16 @@ pub fn validate_region(region: &Value, width: u32, height: u32) -> Result<Option
 /// `{"success", "analysis"}` plus `payload` (multimodal messages), `image` metadata and a
 /// documented `note` field (the fork provider layer cannot carry images yet).
 pub async fn run_vision_analyze(args: &Value, session_id: Option<&str>) -> String {
+    let default_guard = crate::guardrails::GuardrailConfig::default();
+    run_vision_analyze_with_guardrails(args, session_id, &default_guard).await
+}
+
+/// Run `vision_analyze` under explicit guardrails (enforcing configured SSRF / allow_private / blocked_paths).
+pub async fn run_vision_analyze_with_guardrails(
+    args: &Value,
+    session_id: Option<&str>,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> String {
     let image_url = args["image_url"].as_str().unwrap_or("").trim();
     let question = args["question"].as_str().unwrap_or("").trim();
     if image_url.is_empty() || question.is_empty() {
@@ -731,7 +854,7 @@ pub async fn run_vision_analyze(args: &Value, session_id: Option<&str>) -> Strin
         return json!({"success": false, "error": refusal, "analysis": ""}).to_string();
     }
 
-    let source = match resolve_image_source(image_url).await {
+    let source = match resolve_image_source_with_guardrails(image_url, guard).await {
         Ok(s) => s,
         Err(e) => {
             budget.release_embed(sid, image_url);
@@ -1065,5 +1188,110 @@ mod tests {
                 "expected blocked-path error for {secret}, got: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_image_source_case_insensitive_schemes_redirects_and_streaming_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Case-insensitive DATA: URL
+        let png = make_png(16, 16);
+        let b64 = B64.encode(&png);
+        let upper_data = format!("DATA:IMAGE/PNG;BASE64,{b64}");
+        let resolved = resolve_image_source(&upper_data).await.unwrap();
+        assert_eq!(resolved.mime, "image/png");
+        assert_eq!(resolved.dims, Some((16, 16)));
+        assert!(image_key(&upper_data).starts_with("data:"));
+
+        // 2. Bounded local file reader caps at limit + 1
+        let tmp_dir = std::env::temp_dir().join(format!("hermes_vis_bound_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let big_file = tmp_dir.join("big.bin");
+        std::fs::write(&big_file, vec![b'A'; 512]).unwrap();
+        let (read_buf, exceeded) = read_file_bounded(&big_file, 128).unwrap();
+        assert!(exceeded);
+        assert_eq!(read_buf.len(), 129);
+        std::fs::remove_dir_all(&tmp_dir).ok();
+
+        // 3. HTTP manual redirect checks every hop against guardrails & enforces max 5 redirects
+        let mut cfg_map = std::collections::HashMap::new();
+        cfg_map.insert("security.allow_private_urls".into(), "true".into());
+        cfg_map.insert("permissions.allow_localhost".into(), "true".into());
+        let local_guard = crate::guardrails::GuardrailConfig::from_configs(&cfg_map);
+
+        // 3a. Redirect to cloud metadata IP is blocked even when allow_private_urls=true
+        let meta_redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let meta_port = meta_redir_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = meta_redir_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err = resolve_image_source_with_guardrails(
+            &format!("HTTP://127.0.0.1:{meta_port}/start.png"),
+            &local_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("Redirect") || err.contains("Metadata"),
+            "expected metadata redirect block, got: {err}"
+        );
+
+        // 3b. >5 redirects rejected
+        let loop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let loop_port = loop_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                if let Ok((mut s, _)) = loop_listener.accept().await {
+                    let mut req = [0u8; 512];
+                    let _ = s.read(&mut req).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{loop_port}/next\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let loop_err = resolve_image_source_with_guardrails(
+            &format!("http://127.0.0.1:{loop_port}/start"),
+            &local_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(loop_err.contains("Redirects"), "got: {loop_err}");
+
+        // 4. Streaming body exceeding MAX_BASE64_BYTES * 3 / 4 + 1024 without Content-Length is aborted
+        let stream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_port = stream_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = stream_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n")
+                    .await;
+                let chunk = vec![0x42u8; 64 * 1024];
+                // Attempt to stream ~16.5 MiB (limit is MAX_BASE64_BYTES * 3 / 4 + 1024 ~= 15 MiB); client will abort early
+                for _ in 0..264 {
+                    if s.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let big_err = resolve_image_source_with_guardrails(
+            &format!("http://127.0.0.1:{stream_port}/huge.png"),
+            &local_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(big_err.contains("zu groß"), "got: {big_err}");
     }
 }

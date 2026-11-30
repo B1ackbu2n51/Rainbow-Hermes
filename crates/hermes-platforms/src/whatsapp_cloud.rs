@@ -8,7 +8,7 @@
 //! Gateway-Ingress: `GET`/`POST /api/platforms/whatsapp_cloud/webhook` (Fail-Closed:
 //! ohne konfiguriertes `app_secret`/`verify_token` wird jede Anfrage abgewiesen).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,9 +16,10 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use crate::{PlatformAdapter, PlatformMessage, constant_time_eq, encode_hex};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, constant_time_eq, encode_hex};
 
 type HmacSha256 = Hmac<Sha256>;
+const WA_CLOUD_DEDUP_CAPACITY: usize = 1024;
 
 pub struct WhatsAppCloudAdapter {
     client: reqwest::Client,
@@ -28,6 +29,7 @@ pub struct WhatsAppCloudAdapter {
     app_secret: String,
     verify_token: String,
     allowed_senders: Vec<String>,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl WhatsAppCloudAdapter {
@@ -52,6 +54,7 @@ impl WhatsAppCloudAdapter {
             app_secret: app_secret.trim().to_string(),
             verify_token: verify_token.trim().to_string(),
             allowed_senders: Vec::new(),
+            seen_ids: Mutex::new(BoundedDedupCache::new(WA_CLOUD_DEDUP_CAPACITY)),
         }
     }
 
@@ -65,21 +68,7 @@ impl WhatsAppCloudAdapter {
     }
 
     pub fn normalize_wa_phone(raw: &str) -> String {
-        let stripped = raw
-            .trim()
-            .strip_prefix("whatsapp:")
-            .unwrap_or(raw.trim())
-            .trim();
-        let compact: String = stripped
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
-            .collect();
-        let digits = compact.strip_prefix('+').unwrap_or(&compact);
-        if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
-            format!("+{digits}")
-        } else {
-            stripped.to_ascii_lowercase()
-        }
+        crate::canonicalize_messaging_address(raw)
     }
 
     /// Berechnet `X-Hub-Signature-256` (`sha256=<hex>`).
@@ -190,6 +179,20 @@ impl WhatsAppCloudAdapter {
                     {
                         continue;
                     }
+                    let wamid = m["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(id) = wamid {
+                        let is_fresh = self
+                            .seen_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .check_and_insert(id);
+                        if !is_fresh {
+                            continue;
+                        }
+                    }
                     let ts = m["timestamp"]
                         .as_str()
                         .and_then(|s| s.parse::<f64>().ok())
@@ -201,7 +204,7 @@ impl WhatsAppCloudAdapter {
                         user_id: sender.clone(),
                         username: profile_by_wa_id.get(&sender).cloned(),
                         text,
-                        reply_to_message_id: m["id"].as_str().map(str::to_string),
+                        reply_to_message_id: wamid.map(str::to_string),
                         timestamp: ts,
                     });
                 }
@@ -245,7 +248,7 @@ impl PlatformAdapter for WhatsAppCloudAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("WhatsApp Cloud send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("WhatsApp Cloud send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -259,6 +262,7 @@ impl PlatformAdapter for WhatsAppCloudAdapter {
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
         let to = chat_id
             .strip_prefix("whatsapp_cloud:")
+            .or_else(|| chat_id.strip_prefix("whatsapp:"))
             .unwrap_or(chat_id)
             .trim()
             .trim_start_matches('+');
@@ -279,7 +283,7 @@ impl PlatformAdapter for WhatsAppCloudAdapter {
             }))
             .send()
             .await
-            .map_err(|e| format!("WhatsApp Cloud react fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("WhatsApp Cloud react fehlgeschlagen: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!(
                 "WhatsApp Cloud react HTTP {}",
@@ -452,5 +456,28 @@ mod tests {
         let adapter = WhatsAppCloudAdapter::new("bad", "123", "sec", "vt", Some(&format!("http://127.0.0.1:{port}")));
         assert!(adapter.send("whatsapp_cloud:+49170", "hi").await.unwrap_err().contains("401"));
         assert!(adapter.react("whatsapp_cloud:+49170", "m1", "👍").await.unwrap_err().contains("401"));
+    }
+
+    #[test]
+    fn wa_cloud_deduplicates_replayed_wamid() {
+        let adapter = WhatsAppCloudAdapter::new("tok", "pn", "sec", "vt", None);
+        let payload = json!({
+            "entry": [{
+                "changes": [{
+                    "value": {
+                        "messages": [
+                            { "from": "49170111222", "id": "wamid.replay.1", "text": { "body": "Hello" } }
+                        ]
+                    }
+                }]
+            }]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let sig = WhatsAppCloudAdapter::compute_signature("sec", &raw);
+        assert_eq!(adapter.process_webhook(&sig, &raw).unwrap().len(), 1);
+        assert!(
+            adapter.process_webhook(&sig, &raw).unwrap().is_empty(),
+            "replayed WhatsApp Cloud wamid must be ignored"
+        );
     }
 }

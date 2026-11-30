@@ -34,7 +34,10 @@ pub struct DiscordAdapter {
 impl DiscordAdapter {
     pub fn new(bot_token: &str, api_base: Option<&str>, gateway_url: Option<&str>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap_or_default(),
             api_base: api_base
                 .unwrap_or("https://discord.com/api/v10")
                 .trim_end_matches('/')
@@ -58,8 +61,11 @@ impl DiscordAdapter {
         if content.trim().is_empty() {
             return None;
         }
-        let chat_id = d["channel_id"].as_str()?.to_string();
-        let user_id = d["author"]["id"].as_str().unwrap_or_default().to_string();
+        let chat_id = d["channel_id"].as_str()?.trim().to_string();
+        let user_id = d["author"]["id"].as_str()?.trim().to_string();
+        if chat_id.is_empty() || user_id.is_empty() {
+            return None;
+        }
         // Security: Niemals frei änderbares `global_name` (Display-Name) als Username nutzen —
         // nur den Account-Handle `author.username` (Allowlists matchen auf Discord primär gegen `user_id`).
         let username = d["author"]["username"].as_str().map(String::from);
@@ -108,10 +114,14 @@ impl DiscordAdapter {
         inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
     ) -> Result<(), String> {
         // 1. WS-Verbindung
-        let ws = tokio_tungstenite::connect_async(url)
-            .await
-            .map_err(|e| e.to_string())?
-            .0;
+        let ws = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .map_err(|_| "Discord-WS-Connect-Timeout".to_string())?
+        .map_err(|e| e.to_string())?
+        .0;
         let (ws_tx, mut ws_rx) = ws.split();
 
         // 2. Outbound-Queue: ein Writer-Task besitzt den Sink (SplitSink ist nicht Clone),
@@ -270,19 +280,20 @@ impl PlatformAdapter for DiscordAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
+        let target = chat_id.strip_prefix("discord:").unwrap_or(chat_id).trim();
         let mut last_id = String::new();
         for chunk in crate::chunk_message(content, 2000) {
             let resp: Value = self
                 .client
-                .post(format!("{}/channels/{}/messages", self.api_base, chat_id))
+                .post(format!("{}/channels/{}/messages", self.api_base, target))
                 .header("Authorization", self.auth_header())
                 .json(&json!({ "content": chunk }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.without_url().to_string())?
                 .json()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.without_url().to_string())?;
             if resp.get("id").is_none() {
                 return Err(format!(
                     "Discord API-Fehler: {}",
@@ -295,10 +306,11 @@ impl PlatformAdapter for DiscordAdapter {
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let target = chat_id.strip_prefix("discord:").unwrap_or(chat_id).trim();
         let url = format!(
             "{}/channels/{}/messages/{}/reactions/{}/@me",
             self.api_base,
-            chat_id,
+            target,
             message_id,
             Self::percent_encode_emoji(emoji)
         );
@@ -308,7 +320,7 @@ impl PlatformAdapter for DiscordAdapter {
             .header("Authorization", self.auth_header())
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
         if !resp.status().is_success() {
             return Err(format!(
                 "Discord Reaction fehlgeschlagen (HTTP {})",
@@ -536,7 +548,7 @@ mod tests {
             .await
             .unwrap();
         assert!(gw_resp["url"].as_str().is_some());
-        assert_eq!(auth_rx.await.unwrap(), true);
+        assert!(auth_rx.await.unwrap());
         http_srv.abort();
 
         // 3. op 7 (Reconnect) triggers clean return of run_once so loop can reconnect

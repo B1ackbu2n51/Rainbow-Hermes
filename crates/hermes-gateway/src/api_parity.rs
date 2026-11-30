@@ -302,6 +302,12 @@ pub async fn platform_events_handler(
     Path(platform): Path<String>,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
+    if body.len() > 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "ok": false, "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+        );
+    }
     let platform_lower = platform.trim().to_ascii_lowercase();
     // Native Plattformen nutzen ihre eigenen signierten Adapter/Routen
     // — niemals ungesicherten Bypass über `/api/platforms/SLACK/events` zulassen.

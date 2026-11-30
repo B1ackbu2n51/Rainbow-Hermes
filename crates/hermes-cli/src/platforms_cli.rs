@@ -145,9 +145,12 @@ pub fn cmd_whatsapp(
 /// Real Backend: verwaltet die echten Config-Keys (`whatsapp_cloud.*`). Dokumentiertes Deferral:
 /// der Cloud-API-Adapter + Setup-Wizard laufen über den Python-Bridge-Backend (kein nativer
 /// Rust-Adapter) → ehrlich gemeldet (G1).
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_whatsapp_cloud(
     db: &StateDb,
     token: Option<String>,
+    phone_number_id: Option<String>,
+    app_secret: Option<String>,
     verify_token: Option<String>,
     webhook_url: Option<String>,
     enable: bool,
@@ -156,7 +159,13 @@ pub fn cmd_whatsapp_cloud(
     println!("{}", "☤ WhatsApp Business Cloud API Setup".bold().cyan());
 
     if let Some(t) = &token {
-        db.set_config("whatsapp_cloud.token", t)?;
+        db.set_config("whatsapp_cloud.access_token", t)?;
+    }
+    if let Some(p) = &phone_number_id {
+        db.set_config("whatsapp_cloud.phone_number_id", p)?;
+    }
+    if let Some(s) = &app_secret {
+        db.set_config("whatsapp_cloud.app_secret", s)?;
     }
     if let Some(v) = &verify_token {
         db.set_config("whatsapp_cloud.verify_token", v)?;
@@ -174,29 +183,37 @@ pub fn cmd_whatsapp_cloud(
     }
 
     let configs = db.get_all_configs()?;
-    let has_token = configs.get("whatsapp_cloud.token").map(|v| !v.trim().is_empty()).unwrap_or(false);
-    let webhook = configs.get("whatsapp_cloud.webhook_url").cloned().unwrap_or_else(|| "(nicht gesetzt)".into());
+    let has_token = configs
+        .get("whatsapp_cloud.access_token")
+        .or_else(|| configs.get("whatsapp_cloud.token"))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let phone_id = configs
+        .get("whatsapp_cloud.phone_number_id")
+        .cloned()
+        .unwrap_or_else(|| "(nicht gesetzt)".into());
+    let webhook = configs
+        .get("whatsapp_cloud.webhook_url")
+        .cloned()
+        .unwrap_or_else(|| "(nicht gesetzt)".into());
     let enabled = configs.get("whatsapp_cloud.enabled").map(|v| v == "true").unwrap_or(false);
 
     println!(
         "  Access-Token:   {}",
         if has_token { "gesetzt".green().to_string() } else { "(nicht gesetzt)".yellow().to_string() }
     );
+    println!("  Phone-ID:       {}", phone_id);
     println!("  Webhook-URL:    {}", webhook);
     println!(
         "  Aktiviert:      {}",
         if enabled { "ja".green().to_string() } else { "nein".yellow().to_string() }
     );
 
-    // Ehrliche Seam (G1): Cloud-API-Adapter + Setup-Wizard sind im Rust-Fork nicht verfügbar.
+    // Ehrliche Seam (G1): Interaktiver Setup-Wizard ist im Rust-Fork nicht verfügbar;
+    // der native Rust-Adapter (`WhatsAppCloudAdapter`) arbeitet direkt mit den gesetzten Keys.
     println!(
         "\n  {}",
-        "ℹ Cloud-API-Adapter & Setup-Wizard: nicht verfügbar in der Rust-Fork.".yellow()
-    );
-    println!(
-        "{}",
-        "    Der Meta-Cloud-API-Adapter läuft über den Python-Bridge-Backend (Business-Konto +\n    öffentliche Webhook-URL erforderlich). Config-Keys sind gesetzt (dokumentiertes Deferral)."
-            .dimmed()
+        "ℹ Interaktiver Setup-Wizard: nicht verfügbar in der Rust-Fork (nativer Cloud-API-Adapter nutzt whatsapp_cloud.access_token & whatsapp_cloud.phone_number_id).".yellow()
     );
     Ok(0)
 }
@@ -445,24 +462,78 @@ fn print_next_steps(target: &Path) {
 
 // ─────────────────────────────── send ────────────────────────────────────────
 
-/// Konfigurierte Plattformen auflösen (echte Config-Keys) → Name → hat-Token.
+/// Konfigurierte Plattformen auflösen (echte Config-Keys) → Name → primärer Config-Key.
 fn configured_platforms(configs: &std::collections::HashMap<String, String>) -> Vec<(&'static str, &'static str)> {
+    let has_non_empty = |k: &str| configs.get(k).is_some_and(|v| !v.trim().is_empty());
     let mut out = Vec::new();
-    // (name, token-config-key) — nur Plattformen mit nativen Rust-Adapters.
-    for (name, key) in [
-        ("telegram", "telegram.bot_token"),
-        ("discord", "discord.bot_token"),
-        ("slack", "slack.bot_token"),
-        ("matrix", "matrix.access_token"),
-        ("signal", "signal.api_url"),
-        ("email", "email.username"),
-    ] {
-        let has = configs.get(key).map(|v| !v.trim().is_empty()).unwrap_or(false);
-        if has {
-            out.push((name, key));
+    let checks: &[(&str, &str, &[&str])] = &[
+        ("telegram", "telegram.bot_token", &["telegram.bot_token"]),
+        ("discord", "discord.bot_token", &["discord.bot_token"]),
+        ("slack", "slack.bot_token", &["slack.bot_token"]),
+        ("matrix", "matrix.access_token", &["matrix.access_token"]),
+        ("signal", "signal.api_url", &["signal.api_url"]),
+        ("email", "email.username", &["email.username"]),
+        (
+            "whatsapp",
+            "whatsapp.bridge_url",
+            &["whatsapp.bridge_url", "whatsapp.bridge_token"],
+        ),
+        (
+            "whatsapp_cloud",
+            "whatsapp_cloud.access_token",
+            &["whatsapp_cloud.access_token", "whatsapp_cloud.token"],
+        ),
+        ("teams", "teams.app_id", &["teams.app_id"]),
+        (
+            "google_chat",
+            "google_chat.access_token",
+            &["google_chat.access_token", "google_chat.webhook_url"],
+        ),
+        ("irc", "irc.server", &["irc.server"]),
+        ("line", "line.channel_access_token", &["line.channel_access_token"]),
+        ("mattermost", "mattermost.token", &["mattermost.token"]),
+        ("ntfy", "ntfy.topic", &["ntfy.topic", "ntfy.server_url"]),
+        (
+            "bluebubbles",
+            "bluebubbles.password",
+            &["bluebubbles.password", "bluebubbles.server_url"],
+        ),
+        ("simplex", "simplex.ws_url", &["simplex.ws_url"]),
+    ];
+    for &(name, primary_key, candidates) in checks {
+        let configured = candidates.iter().any(|k| has_non_empty(k))
+            || (name == "whatsapp" && configs.get("whatsapp.enabled").is_some_and(|v| v == "true"));
+        if configured {
+            out.push((name, primary_key));
         }
     }
     out
+}
+
+fn parse_send_target(target: &str) -> (String, Option<String>) {
+    match target.split_once(':') {
+        None => {
+            let plat = target.trim().to_lowercase().replace('-', "_");
+            (plat, None)
+        }
+        Some((plat_raw, rest)) => {
+            let plat = plat_raw.trim().to_lowercase().replace('-', "_");
+            let raw_chat = if matches!(plat.as_str(), "telegram" | "discord" | "slack") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                rest
+            };
+            let cid = raw_chat.trim();
+            (
+                plat,
+                if cid.is_empty() {
+                    None
+                } else {
+                    Some(cid.to_string())
+                },
+            )
+        }
+    }
 }
 
 /// `hermes send` — pipe text to a configured messaging platform (no running gateway required).
@@ -501,9 +572,9 @@ pub async fn cmd_send(
         }
     };
 
-    let platform = target.split(':').next().unwrap_or("").trim().to_lowercase();
+    let (platform, parsed_chat_id) = parse_send_target(&target);
 
-    if !mentions.is_empty() && platform != "whatsapp" {
+    if !mentions.is_empty() && !matches!(platform.as_str(), "whatsapp" | "whatsapp_cloud") {
         eprintln!("hermes send: --mention wird nur für WhatsApp-Ziele unterstützt.");
         return Ok(2);
     }
@@ -537,12 +608,8 @@ pub async fn cmd_send(
     // WhatsApp-Mentions: native JID-Erwähnung (Upstream-Parität; Adapter-seitig wird sie ignoriert).
     let _ = &mentions;
 
-    // Ziel parsen: platform[:chat_id[:thread]].
-    let parts: Vec<&str> = target.splitn(3, ':').collect();
-    let chat_id: Option<String> = parts.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-
     // Bare platform → Home-Channel aus Config (Upstream-Semantik).
-    let chat_id = match chat_id {
+    let chat_id = match parsed_chat_id {
         Some(c) => c,
         None => {
             let key = format!("{platform}.home_chat");
@@ -653,7 +720,166 @@ async fn dispatch_send(
             let adapter = hermes_platforms::email::EmailAdapter::new(cfg);
             adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
         }
-        // Ehrliche Seam (G1): kein nativer Rust-Adapter → Bridge-Backend erforderlich.
+        "whatsapp" => {
+            let bridge_url = get("whatsapp.bridge_url");
+            let bridge_token = get("whatsapp.bridge_token");
+            let enabled = get("whatsapp.enabled").is_some_and(|v| v == "true");
+            if bridge_url.is_none() && bridge_token.is_none() && !enabled {
+                return Err(anyhow!(
+                    "WhatsApp nicht konfiguriert (whatsapp.bridge_url fehlt — ohne gekoppelte Baileys-Bridge hat WhatsApp keinen nativen Adapter aktiv)"
+                ));
+            }
+            let url = bridge_url.unwrap_or_else(|| "http://127.0.0.1:3001".to_string());
+            let adapter = hermes_platforms::whatsapp::WhatsAppAdapter::new(
+                &url,
+                bridge_token.as_deref(),
+                get("whatsapp.own_jid").as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "whatsapp_cloud" => {
+            let access_token = get("whatsapp_cloud.access_token")
+                .or_else(|| get("whatsapp_cloud.token"))
+                .ok_or_else(|| anyhow!("WhatsApp Cloud nicht konfiguriert (whatsapp_cloud.access_token fehlt)"))?;
+            let phone_id = get("whatsapp_cloud.phone_number_id")
+                .ok_or_else(|| anyhow!("WhatsApp Cloud nicht konfiguriert (whatsapp_cloud.phone_number_id fehlt)"))?;
+            let app_secret = get("whatsapp_cloud.app_secret").unwrap_or_default();
+            let verify_token = get("whatsapp_cloud.verify_token").unwrap_or_default();
+            let adapter = hermes_platforms::whatsapp_cloud::WhatsAppCloudAdapter::new(
+                &access_token,
+                &phone_id,
+                &app_secret,
+                &verify_token,
+                get("whatsapp_cloud.api_base").as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "teams" => {
+            let app_id = get("teams.app_id")
+                .ok_or_else(|| anyhow!("Teams nicht konfiguriert (teams.app_id fehlt)"))?;
+            let app_password = get("teams.app_password")
+                .ok_or_else(|| anyhow!("Teams nicht konfiguriert (teams.app_password fehlt)"))?;
+            let webhook_secret = get("teams.webhook_secret")
+                .or_else(|| get("messaging.teams.webhook_secret"))
+                .unwrap_or_default();
+            let adapter = hermes_platforms::teams::TeamsAdapter::new(
+                &app_id,
+                &app_password,
+                &webhook_secret,
+                get("teams.oauth_url").as_deref(),
+                get("teams.service_url").as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "google_chat" => {
+            let access_token = get("google_chat.access_token");
+            let webhook_url = get("google_chat.webhook_url");
+            let target_is_url = chat_id.starts_with("http://") || chat_id.starts_with("https://");
+            if access_token.is_none() && webhook_url.is_none() && !target_is_url {
+                return Err(anyhow!(
+                    "Google Chat nicht konfiguriert (google_chat.access_token oder google_chat.webhook_url fehlt)"
+                ));
+            }
+            let verification_token = get("google_chat.verification_token")
+                .or_else(|| get("messaging.google_chat.webhook_secret"))
+                .unwrap_or_default();
+            let adapter = hermes_platforms::google_chat::GoogleChatAdapter::new(
+                &verification_token,
+                access_token.as_deref(),
+                webhook_url.as_deref(),
+                get("google_chat.api_base").as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "irc" => {
+            let server = get("irc.server")
+                .ok_or_else(|| anyhow!("IRC nicht konfiguriert (irc.server fehlt)"))?;
+            let nick = get("irc.nick").unwrap_or_else(|| "hermes".to_string());
+            let use_tls = get("irc.use_tls")
+                .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0"))
+                .unwrap_or(true);
+            let port = get("irc.port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(if use_tls { 6697 } else { 6667 });
+            let channels = get("irc.channels")
+                .map(|s| {
+                    s.split(',')
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let adapter = hermes_platforms::irc::IrcAdapter::new(hermes_platforms::irc::IrcConfig {
+                server,
+                port,
+                nick,
+                password: get("irc.password"),
+                channels,
+                use_tls,
+                allowed_senders: Vec::new(),
+            });
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "line" => {
+            let token = get("line.channel_access_token")
+                .ok_or_else(|| anyhow!("LINE nicht konfiguriert (line.channel_access_token fehlt)"))?;
+            let secret = get("line.channel_secret").unwrap_or_default();
+            let adapter = hermes_platforms::line::LineAdapter::new(
+                &token,
+                &secret,
+                get("line.api_base").as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "mattermost" => {
+            let url = get("mattermost.url")
+                .or_else(|| get("mattermost.base_url"))
+                .ok_or_else(|| anyhow!("Mattermost nicht konfiguriert (mattermost.url fehlt)"))?;
+            let token = get("mattermost.token")
+                .ok_or_else(|| anyhow!("Mattermost nicht konfiguriert (mattermost.token fehlt)"))?;
+            let adapter = hermes_platforms::mattermost::MattermostAdapter::new(&url, &token);
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "ntfy" => {
+            let server_url = get("ntfy.server_url").or_else(|| get("ntfy.url"));
+            let topic_cfg = get("ntfy.topic");
+            let token = get("ntfy.token");
+            let enabled = get("ntfy.enabled").is_some_and(|v| v == "true");
+            if server_url.is_none() && topic_cfg.is_none() && token.is_none() && !enabled {
+                return Err(anyhow!(
+                    "ntfy nicht konfiguriert (ntfy.server_url oder ntfy.topic fehlt)"
+                ));
+            }
+            let resolved_url = server_url.unwrap_or_else(|| "https://ntfy.sh".to_string());
+            let resolved_topic = topic_cfg.unwrap_or_else(|| chat_id.to_string());
+            let adapter = hermes_platforms::ntfy::NtfyAdapter::new(
+                &resolved_url,
+                &resolved_topic,
+                token.as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "bluebubbles" => {
+            let server_url = get("bluebubbles.server_url")
+                .ok_or_else(|| anyhow!("BlueBubbles nicht konfiguriert (bluebubbles.server_url fehlt)"))?;
+            let password = get("bluebubbles.password")
+                .ok_or_else(|| anyhow!("BlueBubbles nicht konfiguriert (bluebubbles.password fehlt)"))?;
+            let webhook_secret = get("bluebubbles.webhook_secret")
+                .or_else(|| get("messaging.bluebubbles.webhook_secret"));
+            let adapter = hermes_platforms::bluebubbles::BlueBubblesAdapter::new(
+                &server_url,
+                &password,
+                webhook_secret.as_deref(),
+            );
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        "simplex" => {
+            let ws_url = get("simplex.ws_url")
+                .ok_or_else(|| anyhow!("SimpleX nicht konfiguriert (simplex.ws_url fehlt)"))?;
+            let adapter = hermes_platforms::simplex::SimplexAdapter::new(&ws_url);
+            adapter.send(chat_id, content).await.map_err(|e| anyhow!("{e}"))
+        }
+        // Ehrliche Seam (G1): unbekannte Plattform oder kein nativer Rust-Adapter.
         other => Err(anyhow!(
             "Plattform '{other}' hat keinen nativen Adapter in der Rust-Fork (Bridge-Backend erforderlich — dokumentiertes Deferral)"
         )),
@@ -1273,6 +1499,72 @@ mod tests {
         );
         assert_eq!(db.get_config("whatsapp.mode").unwrap().as_deref(), Some("self-chat"));
         assert_eq!(db.get_config("whatsapp.enabled").unwrap().as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn cmd_whatsapp_cloud_writes_access_token_and_all_16_platforms_resolve() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert_eq!(
+            cmd_whatsapp_cloud(
+                &db,
+                Some("meta-tok-123".into()),
+                Some("pn-999".into()),
+                Some("app-sec".into()),
+                Some("ver-tok".into()),
+                Some("https://example.org/wh".into()),
+                true,
+                false,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_config("whatsapp_cloud.access_token").unwrap().as_deref(),
+            Some("meta-tok-123")
+        );
+        assert_eq!(
+            db.get_config("whatsapp_cloud.phone_number_id").unwrap().as_deref(),
+            Some("pn-999")
+        );
+
+        let mut map = std::collections::HashMap::new();
+        for (k, v) in [
+            ("telegram.bot_token", "1"),
+            ("discord.bot_token", "1"),
+            ("slack.bot_token", "1"),
+            ("matrix.access_token", "1"),
+            ("signal.api_url", "http://127.0.0.1:8080"),
+            ("email.username", "a@b.c"),
+            ("whatsapp.bridge_url", "http://127.0.0.1:3001"),
+            ("whatsapp_cloud.access_token", "1"),
+            ("teams.app_id", "1"),
+            ("google_chat.access_token", "1"),
+            ("irc.server", "irc.example.org"),
+            ("line.channel_access_token", "1"),
+            ("mattermost.token", "1"),
+            ("ntfy.topic", "alerts"),
+            ("bluebubbles.password", "pw"),
+            ("simplex.ws_url", "ws://127.0.0.1:5225"),
+        ] {
+            map.insert(k.to_string(), v.to_string());
+        }
+        let names: Vec<&str> = configured_platforms(&map).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"whatsapp_cloud"));
+        assert!(names.contains(&"simplex"));
+
+        assert_eq!(
+            parse_send_target("simplex:contact:42"),
+            ("simplex".to_string(), Some("contact:42".to_string()))
+        );
+        assert_eq!(
+            parse_send_target("whatsapp-cloud:49170123456"),
+            ("whatsapp_cloud".to_string(), Some("49170123456".to_string()))
+        );
+        assert_eq!(
+            parse_send_target("telegram:12345:99"),
+            ("telegram".to_string(), Some("12345".to_string()))
+        );
     }
 
     #[test]

@@ -7,6 +7,40 @@ use axum::{
 use serde_json::json;
 use super::types::ConfigSetRequest;
 
+impl AppState {
+    /// Sicherheitskritische Konfigurationsschlüssel, die weder über HTTP (`POST /api/config`)
+    /// noch über WebSocket-RPC (`config.set`) überschrieben werden dürfen.
+    pub fn is_http_blocked_config_key(key: &str) -> bool {
+        let lower = key.trim().to_ascii_lowercase();
+        lower.starts_with("gateway.")
+            || lower.starts_with("update.")
+            || lower.starts_with("updates.")
+            || lower.starts_with("mcp.server.")
+            || lower.starts_with("tts.providers.")
+            || lower.starts_with("stt.providers.")
+            || lower.starts_with("shell_hooks")
+            || matches!(
+                lower.as_str(),
+                "local_runtime.command"
+                    | "permissions.disable_default_blocked_paths"
+                    | "permissions.sandbox_image"
+                    | "browser.chrome_path"
+                    | "browser.command"
+                    | "terminal.ssh_command"
+                    | "python.executable"
+                    | "platforms.python"
+                    | "security.master_key"
+                    | "security.yolo_mode"
+                    | "security.yolo"
+                    | "security.encrypt_secrets"
+                    | "security.allow_private_urls"
+                    | "vault.locked"
+                    | "vault.passphrase_hash"
+                    | "plugins.roots"
+            )
+    }
+}
+
 impl GatewayServer {
     /// Zero-Trust Desktop Bootstrap: tauscht `?token=` gegen ein `HttpOnly; SameSite=Strict`-Cookie ein
     /// und leitet auf `/` weiter, sodass das Token nie im WebView-JS/localStorage liegen muss.
@@ -17,17 +51,15 @@ impl GatewayServer {
         use axum::http::{HeaderValue, StatusCode, header};
         use axum::response::IntoResponse;
 
-        let effective = state.effective_api_token();
-        if let Some(expected) = effective.as_deref() {
-            let got = q.get("token").map(String::as_str).unwrap_or("");
-            if !AppState::constant_time_eq(got, expected) {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "ok": false, "error": "Unauthorized: invalid bootstrap token" })),
-                )
-                    .into_response();
-            }
+        let got = q.get("token").map(String::as_str).unwrap_or("");
+        if state.has_undecryptable_auth_secret() || got.is_empty() || !state.verify_api_token(got) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Unauthorized: invalid bootstrap token" })),
+            )
+                .into_response();
         }
+        let effective = state.effective_api_token();
         let mut resp = axum::response::Response::builder()
             .status(StatusCode::FOUND)
             .header(header::LOCATION, "/")
@@ -59,6 +91,13 @@ impl GatewayServer {
         use axum::response::IntoResponse;
 
         let mode = state.active_auth_mode();
+        if state.has_undecryptable_auth_secret() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Unauthorized: auth secret cannot be decrypted", "mode": mode })),
+            )
+                .into_response();
+        }
         let req_token = body["token"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let body_creds = match (body["username"].as_str(), body["password"].as_str()) {
             (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => {
@@ -71,12 +110,7 @@ impl GatewayServer {
             .and_then(|v| v.to_str().ok())
             .and_then(AppState::parse_basic_auth_header);
 
-        let token_ok = req_token.is_some_and(|got| {
-            state
-                .effective_api_token()
-                .as_deref()
-                .is_some_and(|exp| AppState::constant_time_eq(got, exp))
-        });
+        let token_ok = req_token.is_some_and(|got| state.verify_api_token(got));
         let basic_ok = body_creds
             .or(header_creds)
             .is_some_and(|(u, p)| state.verify_basic_credentials(&u, &p));
@@ -439,25 +473,7 @@ impl GatewayServer {
 
 
     pub(crate) fn is_http_blocked_config_key(key: &str) -> bool {
-        let lower = key.trim().to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "update.staged_installer_json"
-                | "update.require_signature"
-                | "update.signing_pubkey"
-                | "update.github_api_base"
-                | "update.docker_image"
-                | "permissions.disable_default_blocked_paths"
-                | "browser.chrome_path"
-                | "browser.command"
-                | "terminal.ssh_command"
-                | "python.executable"
-                | "gateway.api_token"
-                | "gateway.auth_password"
-                | "gateway.basic_auth_password"
-                | "security.master_key"
-        ) || lower.starts_with("tts.providers.")
-            || lower.starts_with("stt.providers.")
+        AppState::is_http_blocked_config_key(key)
     }
 
     pub(crate) fn mask_config_value_if_sensitive(key: &str, value: &str) -> String {

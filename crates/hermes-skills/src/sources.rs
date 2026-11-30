@@ -274,7 +274,98 @@ impl SourceRegistry {
 
 // ─────────────── Mock HTTP adapter (for testing against real HTTP) ───────────────
 
-/// An adapter that talks to a mock server via HTTP. Used in integration tests.
+fn is_ssrf_or_metadata_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o == [169, 254, 169, 254]
+                || v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_ssrf_or_metadata_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                || v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn validate_http_source_url(raw_url: &str) -> Result<reqwest::Url> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("Ungültige URL '{raw_url}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "URL-Scheme '{}' ist nicht erlaubt (nur http/https): {}",
+            parsed.scheme(),
+            raw_url
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!(
+            "URL mit eingebetteten Zugangsdaten (@-Authority) aus SSRF-Gründen blockiert: {}",
+            raw_url
+        );
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        anyhow::bail!("URL ohne Host abgelehnt: {raw_url}");
+    };
+    let host = host_raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        anyhow::bail!("URL ohne Host abgelehnt: {raw_url}");
+    }
+    if matches!(
+        host.as_str(),
+        "metadata" | "metadata.goog" | "metadata.google.internal" | "instance-data"
+    ) {
+        anyhow::bail!("Cloud-Metadata-Zugriff blockiert: {raw_url}");
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+    {
+        anyhow::bail!("Lokaler Hostname blockiert (SSRF-Schutz): {raw_url}");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_ssrf_or_metadata_ip(ip)
+    {
+        anyhow::bail!("Private/Loopback/Metadata-IP blockiert (SSRF-Schutz): {raw_url}");
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn check_content_length_cap(content_length: Option<u64>, max_bytes: usize) -> Result<()> {
+    if let Some(len) = content_length
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("HTTP response exceeds {max_bytes} byte safety limit ({len} bytes)");
+    }
+    Ok(())
+}
+
+/// An adapter that talks to a remote source via HTTP (SSRF-validated).
 pub struct HttpSourceAdapter {
     id: String,
     label: String,
@@ -302,12 +393,58 @@ impl HttpSourceAdapter {
             .context("build HttpSourceAdapter client")
     }
 
+    async fn send_guarded_get(url: &str) -> Result<reqwest::Response> {
+        let mut parsed = validate_http_source_url(url)?;
+        let host_raw = parsed
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("URL ohne Host"))?
+            .to_string();
+        let host = host_raw
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let client = if host.parse::<std::net::IpAddr>().is_err() {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .with_context(|| format!("DNS-Auflösung fehlgeschlagen für '{host}'"))?
+                .collect();
+            if addrs.is_empty() {
+                anyhow::bail!("DNS-Auflösung lieferte keine Adressen für '{host}'");
+            }
+            for addr in &addrs {
+                if is_ssrf_or_metadata_ip(addr.ip()) {
+                    anyhow::bail!(
+                        "DNS-Rebinding/SSRF-Ziel blockiert für '{host}': {}",
+                        addr.ip()
+                    );
+                }
+            }
+            if host_raw.ends_with('.') {
+                let _ = parsed.set_host(Some(&host));
+            }
+            let mut b = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none());
+            b = if addrs.len() == 1 {
+                b.resolve(&host, addrs[0])
+            } else {
+                b.resolve_to_addrs(&host, &addrs)
+            };
+            b.build().context("build HttpSourceAdapter client")?
+        } else {
+            Self::http_client()?
+        };
+        client
+            .get(parsed)
+            .send()
+            .await
+            .context("HTTP source request failed")
+    }
+
     async fn read_limited_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-        if let Some(len) = resp.content_length()
-            && len as usize > max_bytes
-        {
-            anyhow::bail!("HTTP response exceeds {max_bytes} byte safety limit ({len} bytes)");
-        }
+        check_content_length_cap(resp.content_length(), max_bytes)?;
         let mut resp = resp;
         let mut buf = Vec::new();
         while let Some(chunk) = resp.chunk().await.context("read HTTP chunk")? {
@@ -333,15 +470,11 @@ impl SourceAdapter for HttpSourceAdapter {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<SkillMeta>> {
         let url = format!(
             "{}/search?q={}&limit={}",
-            self.base_url,
+            self.base_url.trim_end_matches('/'),
             utf8_percent_encode(query, ENCODER),
             limit
         );
-        let resp = Self::http_client()?
-            .get(&url)
-            .send()
-            .await
-            .context("HTTP search request failed")?;
+        let resp = Self::send_guarded_get(&url).await?;
 
         if !resp.status().is_success() {
             anyhow::bail!("search returned {}", resp.status());
@@ -353,12 +486,8 @@ impl SourceAdapter for HttpSourceAdapter {
     }
 
     async fn list_all(&self) -> Result<Vec<SkillMeta>> {
-        let url = format!("{}/list", self.base_url);
-        let resp = Self::http_client()?
-            .get(&url)
-            .send()
-            .await
-            .context("HTTP list request failed")?;
+        let url = format!("{}/list", self.base_url.trim_end_matches('/'));
+        let resp = Self::send_guarded_get(&url).await?;
 
         if !resp.status().is_success() {
             anyhow::bail!("list returned {}", resp.status());
@@ -372,14 +501,10 @@ impl SourceAdapter for HttpSourceAdapter {
     async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
         let url = format!(
             "{}/resolve/{}",
-            self.base_url,
+            self.base_url.trim_end_matches('/'),
             utf8_percent_encode(identifier, ENCODER)
         );
-        let resp = Self::http_client()?
-            .get(&url)
-            .send()
-            .await
-            .context("HTTP resolve request failed")?;
+        let resp = Self::send_guarded_get(&url).await?;
 
         if resp.status() == 404 {
             return Ok(None);
@@ -1541,5 +1666,32 @@ mod sources_tests {
         assert_eq!(u_meta.name, "wk-or-url");
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_source_adapter_blocks_ssrf_targets_and_avoids_32bit_content_length_truncation() {
+        for bad_base in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://169.254.169.254",
+            "http://[fd00:ec2::254]",
+            "http://localhost:8080",
+            "http://sub.localhost.",
+            "http://box.local.",
+            "http://metadata.goog.",
+            "http://metadata.google.internal",
+            "https://user:pass@example.com",
+            "file:///etc",
+        ] {
+            let ad = HttpSourceAdapter::new("bad", "Bad", bad_base);
+            assert!(ad.search("x", 5).await.is_err(), "search must reject {bad_base}");
+            assert!(ad.list_all().await.is_err(), "list_all must reject {bad_base}");
+            assert!(ad.resolve("bad/skill").await.is_err(), "resolve must reject {bad_base}");
+        }
+
+        // > 4 GiB Content-Length ((u32::MAX as u64) + 42) must fail even if cast to 32-bit usize would wrap to 41
+        let over_4gib = (u32::MAX as u64) + 42;
+        assert!(check_content_length_cap(Some(over_4gib), 4 * 1024 * 1024).is_err());
+        assert!(check_content_length_cap(Some(1024), 4 * 1024 * 1024).is_ok());
     }
 }

@@ -359,30 +359,34 @@ impl GatewayServer {
                 "/api/platforms/reload",
                 post(Self::platforms_reload_handler),
             )
-            .route(
-                "/api/platforms/slack/events",
-                post(Self::slack_events_handler),
-            )
-            .route(
-                "/api/platforms/whatsapp_cloud/webhook",
-                get(Self::whatsapp_cloud_webhook_verify_handler)
-                    .post(Self::whatsapp_cloud_webhook_post_handler),
-            )
-            .route(
-                "/api/platforms/line/webhook",
-                post(Self::line_webhook_handler),
-            )
-            .route(
-                "/api/platforms/teams/messages",
-                post(Self::teams_messages_handler),
-            )
-            .route(
-                "/api/platforms/google_chat/events",
-                post(Self::google_chat_events_handler),
-            )
-            .route(
-                "/api/platforms/bluebubbles/webhook",
-                post(Self::bluebubbles_webhook_handler),
+            .merge(
+                Router::new()
+                    .route(
+                        "/api/platforms/slack/events",
+                        post(Self::slack_events_handler),
+                    )
+                    .route(
+                        "/api/platforms/whatsapp_cloud/webhook",
+                        get(Self::whatsapp_cloud_webhook_verify_handler)
+                            .post(Self::whatsapp_cloud_webhook_post_handler),
+                    )
+                    .route(
+                        "/api/platforms/line/webhook",
+                        post(Self::line_webhook_handler),
+                    )
+                    .route(
+                        "/api/platforms/teams/messages",
+                        post(Self::teams_messages_handler),
+                    )
+                    .route(
+                        "/api/platforms/google_chat/events",
+                        post(Self::google_chat_events_handler),
+                    )
+                    .route(
+                        "/api/platforms/bluebubbles/webhook",
+                        post(Self::bluebubbles_webhook_handler),
+                    )
+                    .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
             )
             .route(
                 "/api/platforms/deliveries",
@@ -781,15 +785,17 @@ impl GatewayServer {
             .fallback(web_ui::static_or_index_handler)
             // Base64-Bildanhänge in Chat-Requests (über Axums Standard-2-MiB-Limit hinaus) erlauben.
             .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
-            // Stufe 3: Pro-Request Profil-Scoping via X-Hermes-Profile / ?profile=.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                AppState::profile_scope_middleware,
-            ))
-            // Optionales API-Token-Gate, aktiviert via Env-Variablen HERMES_GATEWAY_TOKEN.
+            // Inneres Layer (wird NACH profile_scope_middleware ausgeführt): validiert Auth gegen das
+            // bereits gescopte Ziel-Profil (`TASK_PROFILE_DB`) UND/ODER globales `HERMES_GATEWAY_TOKEN`.
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 AppState::token_gate,
+            ))
+            // Äußeres Layer (in Axum zuletzt registriert → wird ZUERST ausgeführt): bindet
+            // `TASK_PROFILE_DB` aus `X-Hermes-Profile` / `?profile=`, bevor `token_gate` läuft.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                AppState::profile_scope_middleware,
             ))
             .with_state(state)
     }

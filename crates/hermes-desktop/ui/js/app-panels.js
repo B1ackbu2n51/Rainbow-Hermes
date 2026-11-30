@@ -1,3 +1,13 @@
+        function escPanelsAttr(s) {
+            return String(s ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')
+                .replace(/`/g, '&#96;');
+        }
+
         function onSettingsPersonaInput(val) {
             const targetFile = window.__settingsPersonaFile || 'SOUL.md';
             const profKey = getSettingsPersonaProfileKey();
@@ -176,8 +186,9 @@
 
                 const renderCards = (entries) => entries.map(([k, t]) => {
                     const isActive = k === activePreset;
+                    const safeKey = escPanelsAttr(k);
                     return `
-                        <div class="theme-card ${isActive ? 'active' : ''}" data-theme-preset="${k}" onclick="applyTheme('${k}');">
+                        <div class="theme-card ${isActive ? 'active' : ''}" data-theme-preset="${safeKey}" onclick="applyTheme(this.dataset.themePreset);">
                             <div class="theme-preview-bars">
                                 <div class="theme-bar" style="background:${t.vars['--bg-sidebar']};"></div>
                                 <div class="theme-bar" style="background:${t.vars['--bg-card']};"></div>
@@ -451,13 +462,13 @@
                                 <p class="page-desc">Automatische Erkennung und Verwaltung lokaler LLM-Server (LM Studio, Ollama, vLLM, LocalAI) mit VRAM-Preload.</p>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button class="btn-send" onclick="scanLocalInferenceServers('${type}')">⚡ Lokale Server scannen</button>
-                                <button class="btn-outline" onclick="scanLocalInferenceServers('${type}', { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
+                                <button class="btn-send" data-scan-type="${escPanelsAttr(type)}" onclick="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
+                                <button class="btn-outline" data-scan-type="${escPanelsAttr(type)}" onclick="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
                             </div>
                         </div>
                         <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.75rem;">
-                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" onkeydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost('${type}');}">
-                            <button type="button" class="btn-outline" onclick="scanDirectInferenceHost('${type}')">🔎 Host prüfen</button>
+                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(type)}" onkeydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
+                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(type)}" onclick="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
                         </div>
                     </div>
 
@@ -1262,9 +1273,9 @@
                                         </div>
                                     </div>
                                     <div style="display:flex; align-items:center; gap:0.75rem;">
-                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" onclick="testMcpProbe('${escapeHtml(s.id)}')">🔍 Testen</button>
-                                        <label class="switch"><input type="checkbox" ${s.enabled ? 'checked' : ''} onchange="toggleMcpServer('${escapeHtml(s.id)}', this.checked)"><span class="slider"></span></label>
-                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px; color:var(--danger);" onclick="removeMcpServer('${escapeHtml(s.id)}')">🗑️</button>
+                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" data-mcp-id="${escPanelsAttr(s.id)}" onclick="testMcpProbe(this.dataset.mcpId)">🔍 Testen</button>
+                                        <label class="switch"><input type="checkbox" ${s.enabled ? 'checked' : ''} data-mcp-id="${escPanelsAttr(s.id)}" onchange="toggleMcpServer(this.dataset.mcpId, this.checked)"><span class="slider"></span></label>
+                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px; color:var(--danger);" data-mcp-id="${escPanelsAttr(s.id)}" onclick="removeMcpServer(this.dataset.mcpId)">🗑️</button>
                                     </div>
                                 </div>
                             </div>
@@ -1288,7 +1299,7 @@
                                     </div>
                                 </div>
                                 <div style="display:flex; justify-content:flex-end;">
-                                    <button class="btn-send" style="padding:0.25rem 0.65rem; font-size:0.75rem;" onclick="toggleMcpServer('${escapeHtml(c.id)}', true)">
+                                    <button class="btn-send" style="padding:0.25rem 0.65rem; font-size:0.75rem;" data-mcp-id="${escPanelsAttr(c.id)}" onclick="toggleMcpServer(this.dataset.mcpId, true)">
                                         ➕ Aktivieren
                                     </button>
                                 </div>
@@ -1707,7 +1718,7 @@
                                 </div>
                             </div>
                             <div style="display:flex; justify-content:flex-end;">
-                                <button class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" onclick="openConnectorEditModal('${escapeHtml(c.id)}', '${escapeHtml(c.name)}', '${escapeHtml(c.endpoint || '')}')">
+                                <button class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-conn-id="${escPanelsAttr(c.id)}" data-conn-name="${escPanelsAttr(c.name)}" data-conn-endpoint="${escPanelsAttr(c.endpoint || '')}" onclick="openConnectorEditModal(this.dataset.connId, this.dataset.connName, this.dataset.connEndpoint)">
                                     🔑 Konfigurieren
                                 </button>
                             </div>
@@ -1923,7 +1934,7 @@
                                 <div class="card-label">Hintergrund-Daemon Ausführung</div>
                                 <div class="card-hint">Empfängt und beantwortet eingehende Nachrichten autonom.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" ${isRunning ? 'checked' : ''} onchange="toggleMessagingDaemon('${tab}', this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" ${isRunning ? 'checked' : ''} data-msg-tab="${escPanelsAttr(tab)}" onchange="toggleMessagingDaemon(this.dataset.msgTab, this.checked)"><span class="slider"></span></label>
                         </div>
                         ${tab !== 'webhooks' ? `
                         <div class="card-row" style="margin-top:0.6rem; padding-top:0.6rem; border-top:1px solid var(--border);">
@@ -1931,7 +1942,7 @@
                                 <div class="card-label">Live-Steering (<code>/steer</code>, <code>/steer!</code>, <code>!</code>)</div>
                                 <div class="card-hint">Erlaubt autorisierten Nutzern, laufende Agent-Turns über ${escapeHtml(p.name)} live umzulenken oder zu unterbrechen.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" ${allowLiveSteer ? 'checked' : ''} onchange="saveConfigField('messaging.${tab}.allow_live_steer', this.checked ? 'true' : 'false')"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" ${allowLiveSteer ? 'checked' : ''} data-config-key="messaging.${escPanelsAttr(tab)}.allow_live_steer" onchange="saveConfigField(this.dataset.configKey, this.checked ? 'true' : 'false')"><span class="slider"></span></label>
                         </div>` : ''}
                     </div>
 
@@ -1940,14 +1951,14 @@
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Bot-Token / API-Schlüssel</label>
                             <div style="display:flex; gap:0.5rem;">
                                 <input type="password" id="msg-token-input" class="input-text" placeholder="${tokenPlaceholder}" style="flex:1;">
-                                <button class="btn-send" style="padding:0.4rem 1rem;" onclick="saveMessagingToken('${tab}')">💾 Speichern</button>
+                                <button class="btn-send" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" onclick="saveMessagingToken(this.dataset.msgTab)">💾 Speichern</button>
                             </div>
                         </div>
                         <div>
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Zugelassene Benutzer-IDs (Allowlist, Komma-getrennt)</label>
                             <div style="display:flex; gap:0.5rem;">
                                 <input type="text" id="msg-allowlist-input" class="input-text" value="${escapeHtml((p.allowlist || []).join(', '))}" placeholder="z. B. 12345678, @mein_username" style="flex:1;">
-                                <button class="btn-outline" style="padding:0.4rem 1rem;" onclick="saveMessagingAllowlist('${tab}')">Aktualisieren</button>
+                                <button class="btn-outline" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" onclick="saveMessagingAllowlist(this.dataset.msgTab)">Aktualisieren</button>
                             </div>
                         </div>
                     </div>
@@ -2221,7 +2232,7 @@
                                     <div class="card-label"><code>${escapeHtml(r.name)}</code></div>
                                     <div class="card-hint">${r.insecure_no_auth ? '⚠ INSECURE_NO_AUTH (Validierung deaktiviert — nur für Tests)' : (r.has_secret ? 'Signaturprüfung aktiv' : 'Ohne Secret')}</div>
                                 </div>
-                                <button class="btn-outline" style="color:var(--danger); font-size:0.7rem; padding:2px 8px;" onclick="deleteWebhookRoute('${escapeHtml(r.name)}')">🗑 Löschen</button>
+                                <button class="btn-outline" style="color:var(--danger); font-size:0.7rem; padding:2px 8px;" data-route-name="${escPanelsAttr(r.name)}" onclick="deleteWebhookRoute(this.dataset.routeName)">🗑 Löschen</button>
                             </div>`).join('');
                 }
             } catch (err) {
@@ -2721,10 +2732,10 @@
                                     </div>
                                 </div>
                                 <div style="display:flex; align-items:center; gap:0.55rem; margin-left:1rem; flex-shrink:0;">
-                                    <button class="btn-send" style="font-size:0.75rem; padding:4px 10px; background:#10b981; color:#041019;" onclick="runCronJobNow('${escapeHtml(j.id)}')">▶️ Jetzt ausführen</button>
-                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 9px;" title="Cron-Job bearbeiten" onclick="openCronEditModal('${escapeHtml(j.id)}')">✏️ Bearbeiten</button>
-                                    <label class="switch"><input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleCronJob('${escapeHtml(j.id)}', this.checked)"><span class="slider"></span></label>
-                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" onclick="deleteCronJob('${escapeHtml(j.id)}')">🗑️</button>
+                                    <button class="btn-send" style="font-size:0.75rem; padding:4px 10px; background:#10b981; color:#041019;" data-job-id="${escPanelsAttr(j.id)}" onclick="runCronJobNow(this.dataset.jobId)">▶️ Jetzt ausführen</button>
+                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 9px;" title="Cron-Job bearbeiten" data-job-id="${escPanelsAttr(j.id)}" onclick="openCronEditModal(this.dataset.jobId)">✏️ Bearbeiten</button>
+                                    <label class="switch"><input type="checkbox" ${isEnabled ? 'checked' : ''} data-job-id="${escPanelsAttr(j.id)}" onchange="toggleCronJob(this.dataset.jobId, this.checked)"><span class="slider"></span></label>
+                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" data-job-id="${escPanelsAttr(j.id)}" onclick="deleteCronJob(this.dataset.jobId)">🗑️</button>
                                 </div>
                             </div>
                         </div>
@@ -3460,7 +3471,7 @@
                     const catLabel = v.custom ? 'Custom' : (v.category === 'endpoint' ? 'Endpoint' : 'Provider');
                     const badgeCls = v.custom ? 'vault-kind-address' : (v.category === 'endpoint' ? 'vault-kind-payment' : 'vault-kind-login');
                     return `
-                        <div class="vault-card" data-vault-key="${escapeHtml(key)}">
+                        <div class="vault-card" data-vault-key="${escPanelsAttr(key)}">
                             <div style="display:flex; align-items:center; gap:0.75rem;">
                                 <span class="vault-kind-badge ${badgeCls}">${catLabel}</span>
                                 <div style="flex:1; min-width:0;">
@@ -3470,8 +3481,8 @@
                                 <code style="font-size:0.72rem; color:#94a3b8;">${escapeHtml(v.redacted_value || '')}</code>
                             </div>
                             <div style="display:flex; gap:0.5rem;">
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" onclick="vaultCopy('${escapeHtml(key)}', this)">Kopieren</button>
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" onclick="vaultDelete('${escapeHtml(key)}')">Löschen</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-vault-key="${escPanelsAttr(key)}" onclick="vaultCopy(this.dataset.vaultKey, this)">Kopieren</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-vault-key="${escPanelsAttr(key)}" onclick="vaultDelete(this.dataset.vaultKey)">Löschen</button>
                             </div>
                         </div>`;
                 }).join('');

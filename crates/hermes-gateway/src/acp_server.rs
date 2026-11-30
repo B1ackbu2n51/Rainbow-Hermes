@@ -24,6 +24,9 @@ struct AcpRuntimeState {
     session_models: HashMap<String, String>,
     /// Shared hook registry used to forward `emit_agent_event` deltas to active ACP prompt turns.
     active_sessions: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// Active prompt turn refcount per session so concurrent prompts on the same `sessionId`
+    /// do not prematurely silence each other's `session/update` notifications.
+    active_turn_counts: HashMap<String, usize>,
     /// Sessions that received at least one real `agent_message_chunk` delta during the active turn.
     streamed_sessions: HashSet<String>,
 }
@@ -173,19 +176,33 @@ fn agent_event_to_acp_update(ev: &Value) -> Option<(String, Value)> {
                 "content": { "type": "text", "text": delta }
             })
         }
-        "tool_start" => json!({
+        "tool_start" | "tool_call" => json!({
             "sessionUpdate": "tool_call",
-            "toolCallId": ev["tool_call_id"].as_str().unwrap_or("tc_0"),
+            "toolCallId": ev["tool_call_id"]
+                .as_str()
+                .or_else(|| ev["call_id"].as_str())
+                .unwrap_or("tc_0"),
             "title": ev["tool"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("tool"),
             "status": "in_progress",
-            "rawInput": ev["args"].clone()
+            "rawInput": if !ev["args"].is_null() {
+                ev["args"].clone()
+            } else {
+                ev["args_summary"].clone()
+            }
         }),
-        "tool_complete" => json!({
+        "tool_complete" | "tool_result" => json!({
             "sessionUpdate": "tool_call_update",
-            "toolCallId": ev["tool_call_id"].as_str().unwrap_or("tc_0"),
+            "toolCallId": ev["tool_call_id"]
+                .as_str()
+                .or_else(|| ev["call_id"].as_str())
+                .unwrap_or("tc_0"),
             "title": ev["tool"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("tool"),
             "status": if ev["is_error"].as_bool().unwrap_or(false) { "failed" } else { "completed" },
-            "rawOutput": ev["output"].clone()
+            "rawOutput": if !ev["output"].is_null() {
+                ev["output"].clone()
+            } else {
+                ev["output_summary"].clone()
+            }
         }),
         _ => return None,
     };
@@ -245,6 +262,7 @@ where
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if method == "session/prompt" {
+            prompt_tasks.retain(|h| !h.is_finished());
             let agent_c = Arc::clone(&agent);
             let state_c = Arc::clone(&state);
             let tx_c = out_tx.clone();
@@ -554,7 +572,15 @@ async fn handle_prompt_request(
     let mut overrides = HashMap::new();
     {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        g.streamed_sessions.remove(&sid);
+        let was_zero = {
+            let cnt = g.active_turn_counts.entry(sid.clone()).or_insert(0);
+            let z = *cnt == 0;
+            *cnt += 1;
+            z
+        };
+        if was_zero {
+            g.streamed_sessions.remove(&sid);
+        }
         g.active_sessions.insert(sid.clone(), out_tx.clone());
         if let Some(cwd) = g.sessions_cwd.get(&sid) {
             overrides.insert("terminal.cwd".to_string(), cwd.clone());
@@ -573,8 +599,22 @@ async fn handle_prompt_request(
 
     let had_stream = {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        g.active_sessions.remove(&sid);
-        g.streamed_sessions.remove(&sid)
+        let remaining = match g.active_turn_counts.get_mut(&sid) {
+            Some(c) if *c > 1 => {
+                *c -= 1;
+                *c
+            }
+            _ => {
+                g.active_turn_counts.remove(&sid);
+                0
+            }
+        };
+        if remaining == 0 {
+            g.active_sessions.remove(&sid);
+            g.streamed_sessions.remove(&sid)
+        } else {
+            g.streamed_sessions.contains(&sid)
+        }
     };
 
     match res {
@@ -969,37 +1009,96 @@ mod tests {
 
     #[tokio::test]
     async fn acp_tool_events_forward_as_tool_call_notifications() {
+        use axum::{Router, body::Bytes, http::header, response::IntoResponse, routing::any};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sample_file = tmp.path().join("acp_tool_test.txt");
+        std::fs::write(&sample_file, "hello from acp tool").unwrap();
+        let sample_path = sample_file.to_string_lossy().to_string();
+
+        let call_no = Arc::new(AtomicUsize::new(0));
+        let call_no_srv = Arc::clone(&call_no);
+        let sample_path_srv = sample_path.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().fallback(any(move |_body: Bytes| {
+            let n = call_no_srv.fetch_add(1, Ordering::SeqCst);
+            let p = sample_path_srv.clone();
+            async move {
+                if n == 0 {
+                    let args_str = json!({ "path": p }).to_string();
+                    let chunk1 = json!({
+                        "choices": [{
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_acp_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": args_str
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    });
+                    let sse = format!("data: {chunk1}\n\ndata: [DONE]\n\n");
+                    ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Datei gelesen!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                }
+            }
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
         let (r, mut cw, db, task) = open_acp_duplex().await;
-        let endpoint = spawn_mock_llm_server().await.unwrap();
         db.set_config("model.provider", "custom").unwrap();
-        db.set_config("custom.endpoint.url", &endpoint).unwrap();
+        db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{port}/v1")).unwrap();
+        db.set_config("model.default", "mock-acp-tool-model").unwrap();
         let mut lines = r.lines();
 
         let sid = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await["result"]["sessionId"].as_str().unwrap().to_string();
-        let _turn_reg = hermes_agent::register_turn(&sid);
-        hermes_agent::emit_agent_event(json!({ "type": "tool_start", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "args": {"path":"a.rs"} }));
-        hermes_agent::emit_agent_event(json!({ "type": "tool_complete", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "output": "ok", "is_error": false }));
-        hermes_agent::unregister_turn(&sid);
 
-        // Prompt triggers active_session registration & streaming
-        cw.write_all(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"Hi"}]}}).to_string().as_bytes()).await.unwrap();
+        cw.write_all(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"Lies die Datei"}]}}).to_string().as_bytes()).await.unwrap();
         cw.write_all(b"\n").await.unwrap();
+
+        let mut saw_tool_call = false;
+        let mut saw_tool_call_update = false;
         let mut got_done = false;
-        for _ in 0..20 {
-            let v: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            if v["id"] == 2 {
+        for _ in 0..40 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["method"] == "session/update" && v["params"]["sessionId"] == sid {
+                match v["params"]["update"]["sessionUpdate"].as_str() {
+                    Some("tool_call") => {
+                        assert_eq!(v["params"]["update"]["title"], "fs_read");
+                        saw_tool_call = true;
+                    }
+                    Some("tool_call_update") => {
+                        assert_eq!(v["params"]["update"]["title"], "fs_read");
+                        assert_eq!(v["params"]["update"]["status"], "completed");
+                        saw_tool_call_update = true;
+                    }
+                    _ => {}
+                }
+            } else if v["id"] == 2 {
                 got_done = true;
                 break;
             }
         }
-        assert!(got_done);
+        assert!(got_done, "prompt did not finish");
+        assert!(saw_tool_call, "expected genuine tool_call session/update over duplex stream");
+        assert!(saw_tool_call_update, "expected genuine tool_call_update session/update over duplex stream");
 
-        // Direct unit check for tool_start / tool_complete event conversion
-        let (_, p1) = agent_event_to_acp_update(&json!({ "type": "tool_start", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "args": {} })).unwrap();
-        let (_, p2) = agent_event_to_acp_update(&json!({ "type": "tool_complete", "session_id": sid, "tool_call_id": "tc1", "tool": "read_file", "output": "ok", "is_error": false })).unwrap();
-        assert_eq!(p1["update"]["sessionUpdate"], "tool_call");
-        assert_eq!(p2["update"]["sessionUpdate"], "tool_call_update");
-        assert_eq!(p2["update"]["status"], "completed");
         drop(cw);
         task.await.unwrap().unwrap();
     }

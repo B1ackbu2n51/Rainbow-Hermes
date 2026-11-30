@@ -4,13 +4,18 @@
 //! `whatsapp.bridge_token`, `whatsapp.allowed_users` / `whatsapp.allowed_senders` / `whatsapp.allow_from`,
 //! `whatsapp.allowed_groups` / `whatsapp.group_allow_from`.
 
-use std::sync::{Arc, atomic::{AtomicI64, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::{PlatformAdapter, PlatformMessage};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage};
+
+const WHATSAPP_DEDUP_CAPACITY: usize = 512;
 
 pub struct WhatsAppAdapter {
     client: reqwest::Client,
@@ -20,10 +25,12 @@ pub struct WhatsAppAdapter {
     allowed_senders: Vec<String>,
     allowed_groups: Vec<String>,
     last_ts_ms: AtomicI64,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl WhatsAppAdapter {
     pub fn new(bridge_url: &str, bridge_token: Option<&str>, own_jid: Option<&str>) -> Self {
+        let initial_since_ms = chrono::Utc::now().timestamp_millis().max(1);
         Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -39,8 +46,14 @@ impl WhatsAppAdapter {
                 .filter(|s| !s.is_empty()),
             allowed_senders: Vec::new(),
             allowed_groups: Vec::new(),
-            last_ts_ms: AtomicI64::new(0),
+            last_ts_ms: AtomicI64::new(initial_since_ms),
+            seen_ids: Mutex::new(BoundedDedupCache::new(WHATSAPP_DEDUP_CAPACITY)),
         }
+    }
+
+    pub fn with_since_ms(self, since_ms: i64) -> Self {
+        self.last_ts_ms.store(since_ms.max(0), Ordering::Relaxed);
+        self
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
@@ -173,12 +186,12 @@ impl WhatsAppAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("WhatsApp poll fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("WhatsApp poll fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| format!("WhatsApp JSON-Fehler ({status}): {e}"))?;
+            .map_err(|e| format!("WhatsApp JSON-Fehler ({status}): {}", e.without_url()))?;
         if !status.is_success() {
             return Err(format!("WhatsApp Bridge HTTP {}: {body}", status.as_u16()));
         }
@@ -191,11 +204,20 @@ impl WhatsAppAdapter {
         let mut max_ts_ms = since;
         let mut out = Vec::new();
         for item in &arr {
-            if let Some(ts) = item["timestamp"].as_f64() {
-                let ts_ms = if ts > 1e12 { ts as i64 } else { (ts * 1000.0) as i64 };
-                if ts_ms > max_ts_ms {
-                    max_ts_ms = ts_ms;
+            let item_ts_ms = item["timestamp"].as_f64().and_then(|ts| {
+                if ts > 1e12 {
+                    Some(ts as i64)
+                } else if ts > 0.0 {
+                    Some((ts * 1000.0) as i64)
+                } else {
+                    None
                 }
+            });
+            if since > 0
+                && let Some(ts_ms) = item_ts_ms
+                && ts_ms < since
+            {
+                continue;
             }
             let Some(pm) = Self::normalize_event(item) else {
                 continue;
@@ -220,6 +242,34 @@ impl WhatsAppAdapter {
                     .any(|g| g.trim_end_matches("@g.us") == pm.chat_id.trim_end_matches("@g.us"))
             {
                 continue;
+            }
+            let dedup_key = item["id"]
+                .as_str()
+                .or_else(|| item["key"]["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "wa:{}:{}:{}:{}",
+                        pm.chat_id,
+                        pm.user_id,
+                        item_ts_ms.unwrap_or(0),
+                        pm.text
+                    )
+                });
+            let is_fresh = self
+                .seen_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(&dedup_key);
+            if !is_fresh {
+                continue;
+            }
+            if let Some(ts_ms) = item_ts_ms
+                && ts_ms > max_ts_ms
+            {
+                max_ts_ms = ts_ms;
             }
             out.push(pm);
         }
@@ -269,7 +319,7 @@ impl PlatformAdapter for WhatsAppAdapter {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("WhatsApp send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("WhatsApp send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -285,9 +335,10 @@ impl PlatformAdapter for WhatsAppAdapter {
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let to = chat_id.strip_prefix("whatsapp:").unwrap_or(chat_id).trim();
         let url = format!("{}/react", self.bridge_url);
         let mut req = self.client.post(&url).json(&json!({
-            "chat_id": chat_id,
+            "chat_id": to,
             "message_id": message_id,
             "emoji": emoji,
         }));
@@ -297,7 +348,7 @@ impl PlatformAdapter for WhatsAppAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("WhatsApp react fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("WhatsApp react fehlgeschlagen: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("WhatsApp react HTTP {}", resp.status().as_u16()));
         }
@@ -431,19 +482,23 @@ mod tests {
             Some("bridge-tok-1"),
             Some("+49170000000"),
         )
+        .with_since_ms(0)
         .with_allowed_senders(vec!["+49170111222".to_string()]);
         let msgs = adapter.poll_once().await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].user_id, "+49170111222");
         assert_eq!(msgs[0].text, "Allowed");
+        // Second poll against an inclusive bridge returning the exact same message IDs must NOT replay!
+        assert!(adapter.poll_once().await.unwrap().is_empty());
 
         let long_msg = "x".repeat(5000);
         let id = adapter.send("+49170111222", &long_msg).await.unwrap();
         assert_eq!(id, "wa-sent-1");
-        adapter.react("+49170111222", "m-allow", "👍").await.unwrap();
+        adapter.react("whatsapp:+49170111222", "m-allow", "👍").await.unwrap();
 
         let reqs = captured.lock().await;
         assert!(reqs.iter().any(|r| r.to_ascii_lowercase().contains("authorization: bearer bridge-tok-1")));
+        assert!(reqs.iter().any(|r| r.contains("POST /react") && !r.contains("whatsapp:+49170111222")));
         let send_reqs = reqs.iter().filter(|r| r.contains("POST /send")).count();
         assert_eq!(send_reqs, 2, "5000 chars should split into 2 chunks");
     }
@@ -498,7 +553,15 @@ mod tests {
             }
         });
 
+        // Default startup cursor (`since = now_ms`) skips historical messages (< now_ms)
+        let default_adapter = WhatsAppAdapter::new(&format!("http://127.0.0.1:{port}"), None, None);
+        assert!(
+            default_adapter.poll_once().await.unwrap().is_empty(),
+            "startup poll must skip historical messages older than now_ms"
+        );
+
         let adapter = WhatsAppAdapter::new(&format!("http://127.0.0.1:{port}"), None, None)
+            .with_since_ms(0)
             .with_allowed_groups(vec!["111@g.us".into()]);
         assert_eq!(adapter.name(), "whatsapp");
         let msgs = adapter.poll_once().await.unwrap();

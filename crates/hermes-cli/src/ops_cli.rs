@@ -2346,6 +2346,13 @@ pub fn cmd_project(db: &StateDb, action: ProjectAction) -> Result<i32> {
 pub enum HooksAction {
     /// List configured shell hooks + consent state
     List,
+    /// Approve consent (allowlist entry) for an event and exact command string
+    Approve {
+        /// Hook event name (e.g. pre_tool_call)
+        event: String,
+        /// Exact command string to allowlist
+        command: String,
+    },
     /// Fire a synthetic event through the matching hooks (dry run)
     Test {
         /// Hook event name (e.g. pre_tool_call)
@@ -2462,6 +2469,37 @@ pub fn cmd_hooks(db: &StateDb, action: HooksAction) -> Result<i32> {
             if let Some(outbound) = db.get_config("webhooks.outbound").ok().flatten() {
                 println!("\n  outbound webhooks: {}", outbound.dimmed());
             }
+            Ok(0)
+        }
+        HooksAction::Approve { event, command } => {
+            if !VALID_HOOKS.contains(&event.as_str()) {
+                bail!(
+                    "unknown hook event '{event}' (expected one of: {})",
+                    VALID_HOOKS.join(", ")
+                );
+            }
+            if command.trim().is_empty() {
+                bail!("hook command must not be empty");
+            }
+            let mut entries = load_allowlist();
+            let already = entries.iter().any(|e| {
+                e["event"].as_str() == Some(event.as_str())
+                    && e["command"].as_str() == Some(command.as_str())
+            });
+            if !already {
+                entries.push(json!({
+                    "event": event,
+                    "command": command,
+                    "approved_at": chrono::Utc::now().to_rfc3339(),
+                }));
+                save_allowlist(&entries)?;
+            }
+            println!(
+                "{} approved hook '{}' for event '{}'",
+                "✓".green(),
+                command.bold(),
+                event.cyan()
+            );
             Ok(0)
         }
         HooksAction::Test { event, for_tool, payload_file } => {
@@ -3457,6 +3495,70 @@ mod tests {
             approved_marker.exists(),
             "allowlisted hook command must execute cleanly"
         );
+
+        // M-5: `hermes hooks approve` writes shell-hooks-allowlist.json end-to-end and rejects invalid events
+        assert!(
+            cmd_hooks(
+                &db,
+                HooksAction::Approve {
+                    event: "not_a_valid_event".into(),
+                    command: "echo hi".into(),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            cmd_hooks(
+                &db,
+                HooksAction::Approve {
+                    event: "pre_tool_call".into(),
+                    command: "   ".into(),
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            cmd_hooks(
+                &db,
+                HooksAction::Approve {
+                    event: "pre_tool_call".into(),
+                    command: bad_cmd.clone(),
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert!(is_allowlisted("pre_tool_call", &bad_cmd));
+        // Idempotent duplicate approve does not duplicate entries
+        assert_eq!(
+            cmd_hooks(
+                &db,
+                HooksAction::Approve {
+                    event: "pre_tool_call".into(),
+                    command: bad_cmd.clone(),
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            load_allowlist()
+                .iter()
+                .filter(|e| e["command"].as_str() == Some(bad_cmd.as_str()))
+                .count(),
+            1
+        );
+        assert_eq!(
+            cmd_hooks(
+                &db,
+                HooksAction::Revoke {
+                    command: bad_cmd.clone(),
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!is_allowlisted("pre_tool_call", &bad_cmd));
     }
 
     #[test]

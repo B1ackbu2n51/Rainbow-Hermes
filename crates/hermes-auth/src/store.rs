@@ -110,13 +110,15 @@ impl AuthStore {
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or("auth.json");
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = path.with_file_name(format!("{fname}.tmp-{}-{seq}", std::process::id()));
-        {
+        let tmp_path = path.with_file_name(format!(
+            "{fname}.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res: Result<()> = (|| {
             use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(not(windows))]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -125,6 +127,11 @@ impl AuthStore {
             let mut f = opts.open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
             let _ = f.sync_all();
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
 
         // 0o600 best effort (Unix only — Windows file permissions are ignored here).
@@ -134,22 +141,103 @@ impl AuthStore {
             let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         }
 
-        std::fs::rename(&tmp_path, path)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(AuthStoreError::Io(e));
+        }
         Ok(())
     }
 }
 
-/// Advisory cross-process lock on the sidecar file `<path>.lock`.
+type InProcessSlot = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+static IN_PROCESS_STORE_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, InProcessSlot>>,
+> = std::sync::OnceLock::new();
+
+struct InProcessLockGuard {
+    slot: InProcessSlot,
+}
+
+impl InProcessLockGuard {
+    fn canonical_key(lock_path: &Path) -> PathBuf {
+        let resolved = if let Ok(canon) = std::fs::canonicalize(lock_path) {
+            canon
+        } else if let (Some(parent), Some(fname)) = (lock_path.parent(), lock_path.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                canon_parent.join(fname)
+            } else {
+                lock_path.to_path_buf()
+            }
+        } else {
+            lock_path.to_path_buf()
+        };
+        #[cfg(windows)]
+        {
+            PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            resolved
+        }
+    }
+
+    fn acquire(lock_path: &Path, deadline: Instant) -> Result<Self> {
+        let key = Self::canonical_key(lock_path);
+        let map_mutex =
+            IN_PROCESS_STORE_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let slot = {
+            let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            std::sync::Arc::clone(map.entry(key).or_insert_with(|| {
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()))
+            }))
+        };
+        let (mtx, cvar) = &*slot;
+        let mut held = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(AuthStoreError::LockTimeout(
+                    lock_path.display().to_string(),
+                ));
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (next_held, timeout_res) = cvar
+                .wait_timeout(held, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            held = next_held;
+            if timeout_res.timed_out() && *held {
+                return Err(AuthStoreError::LockTimeout(
+                    lock_path.display().to_string(),
+                ));
+            }
+        }
+        *held = true;
+        drop(held);
+        Ok(Self { slot })
+    }
+}
+
+impl Drop for InProcessLockGuard {
+    fn drop(&mut self) {
+        let (mtx, cvar) = &*self.slot;
+        let mut held = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        *held = false;
+        cvar.notify_one();
+    }
+}
+
+/// Advisory cross-process AND in-process lock on the sidecar file `<path>.lock`.
 ///
-/// Best-effort by design (no OS-level lock primitive is used): the holder writes its PID
-/// into the sidecar. A contender treats the lock as held while the sidecar exists AND
-/// contains a different *live* PID, retrying every 50 ms for up to 5 s and then failing
-/// with `AuthStoreError::LockTimeout`. Liveness is checked best-effort (`tasklist` on
-/// Windows, `kill(pid, 0)` on Unix); when it cannot be verified the lock is assumed held.
-/// `Drop` removes the sidecar (best effort). Stale locks from crashed holders are
-/// detected via the liveness check; this is advisory — correctness never depends on it.
+/// Same-process threads serialize per canonical lock path via `IN_PROCESS_STORE_LOCKS`
+/// before touching the filesystem. Cross-process holders write `<pid>:<uuid>` into the
+/// sidecar; empty sidecars are treated as live unless older than 2 seconds (preventing
+/// TOCTOU between `create_new` and `write_all`), and `Drop` only unlinks the sidecar if
+/// its contents still match this lock instance's `<pid>:<uuid>` token.
 pub struct StoreLock {
     path: PathBuf,
+    token: String,
+    in_proc: Option<InProcessLockGuard>,
 }
 
 impl StoreLock {
@@ -161,20 +249,33 @@ impl StoreLock {
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
+        let in_proc = InProcessLockGuard::acquire(&lock_path, deadline)?;
+        let token = format!("{}:{}", std::process::id(), uuid::Uuid::new_v4());
+
         loop {
             use std::io::Write as _;
             if !Self::held_by_other(&lock_path) {
-                // Remove stale lock (e.g. crashed/same-PID) then claim atomically with create_new(true).
                 if Self::can_break_lock(&lock_path) {
                     let _ = std::fs::remove_file(&lock_path);
                 }
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(not(windows))]
                 {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(Self { path: lock_path });
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                if let Ok(mut f) = opts.open(&lock_path) {
+                    if let Err(e) = f.write_all(token.as_bytes()) {
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(AuthStoreError::Io(e));
+                    }
+                    let _ = f.sync_all();
+                    return Ok(Self {
+                        path: lock_path,
+                        token,
+                        in_proc: Some(in_proc),
+                    });
                 }
             }
             if Instant::now() >= deadline {
@@ -198,21 +299,36 @@ impl StoreLock {
         p
     }
 
-    /// True when the sidecar exists and is held by another live process.
+    /// True when the sidecar exists and is held by another live process (or a fresh <2s write).
     fn held_by_other(lock_path: &Path) -> bool {
         let raw = match std::fs::read_to_string(lock_path) {
             Ok(r) => r,
-            Err(_) => return false, // no file → not held
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
         };
-        if raw.trim().is_empty() {
-            return false; // empty sidecar (interrupted write) → treat as free
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            // Only treat an empty lock file as stale if its modified() age exceeds 2 seconds
+            // (prevents breaking a concurrent process's lock between create_new and write_all).
+            let is_stale_empty = std::fs::metadata(lock_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                .is_some_and(|age| age > Duration::from_secs(2));
+            return !is_stale_empty;
         }
-        let pid: u32 = match raw.trim().parse() {
+        let pid_str = trimmed.split(':').next().unwrap_or("");
+        let pid: u32 = match pid_str.parse() {
             Ok(p) if p > 0 => p,
             _ => return true, // unparseable foreign content → conservatively assume held
         };
+        if let Some((_, token_uuid)) = trimmed.split_once(':')
+            && uuid::Uuid::parse_str(token_uuid).is_err()
+        {
+            return true;
+        }
         if pid == std::process::id() {
-            return false; // our own lock (fresh or stale from this process)
+            return false; // same-process concurrency is serialized by InProcessLockGuard
         }
         Self::pid_alive(pid)
     }
@@ -257,10 +373,11 @@ impl StoreLock {
 impl Drop for StoreLock {
     fn drop(&mut self) {
         if let Ok(raw) = std::fs::read_to_string(&self.path)
-            && raw.trim() == std::process::id().to_string()
+            && raw.trim() == self.token
         {
             let _ = std::fs::remove_file(&self.path);
         }
+        drop(self.in_proc.take());
     }
 }
 
@@ -356,14 +473,29 @@ mod tests {
         {
             let _lock = StoreLock::acquire(&path).unwrap();
             assert!(lock_path.exists());
-            // Sidecar contains our own PID.
+            // Sidecar contains `<pid>:<uuid>` token.
             let content = std::fs::read_to_string(&lock_path).unwrap();
-            assert_eq!(content.trim(), std::process::id().to_string());
+            let (pid_s, uuid_s) = content
+                .trim()
+                .split_once(':')
+                .expect("expected <pid>:<uuid> token");
+            assert_eq!(pid_s, std::process::id().to_string());
+            assert!(uuid::Uuid::parse_str(uuid_s).is_ok());
         }
         assert!(!lock_path.exists(), "drop must remove the lock sidecar");
 
-        // Re-acquire after release works.
-        let _lock2 = StoreLock::acquire(&path).unwrap();
+        // Re-acquire after release works; Drop must NOT unlink if sidecar token belongs to someone else.
+        {
+            let _lock2 = StoreLock::acquire(&path).unwrap();
+            std::fs::write(&lock_path, format!("{}:{}", std::process::id(), uuid::Uuid::new_v4()))
+                .unwrap();
+        }
+        assert!(
+            lock_path.exists(),
+            "Drop must NOT delete a sidecar whose <pid>:<uuid> token was overwritten"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        let _lock3 = StoreLock::acquire(&path).unwrap();
     }
 
     #[test]
@@ -375,12 +507,27 @@ mod tests {
         // No sidecar → not held.
         assert!(!StoreLock::held_by_other(&lock_path));
 
-        // Empty sidecar (interrupted write) → treated as free.
+        // Fresh empty sidecar (< 2s old, concurrent writer between create_new and write) → treated as HELD!
         std::fs::write(&lock_path, "").unwrap();
-        assert!(!StoreLock::held_by_other(&lock_path));
+        assert!(
+            StoreLock::held_by_other(&lock_path),
+            "fresh empty sidecar (< 2s) must be treated as held to prevent TOCTOU"
+        );
+
+        // Stale empty sidecar (> 2s old, crashed writer) → treated as free.
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(4))
+                .unwrap();
+        }
+        assert!(
+            !StoreLock::held_by_other(&lock_path),
+            "empty sidecar older than 2s must be treated as stale/free"
+        );
 
         // Our own PID (stale self-lock) → not held by other.
-        std::fs::write(&lock_path, format!("{}", std::process::id())).unwrap();
+        std::fs::write(&lock_path, format!("{}:{}", std::process::id(), uuid::Uuid::new_v4()))
+            .unwrap();
         assert!(!StoreLock::held_by_other(&lock_path));
 
         // Unparseable foreign content → conservatively assumed held.
@@ -405,25 +552,67 @@ mod tests {
         };
         let mut child = spawn.spawn().unwrap();
         let foreign_pid = child.id();
-        std::fs::write(&lock_path, foreign_pid.to_string()).unwrap();
+        std::fs::write(&lock_path, format!("{foreign_pid}:{}", uuid::Uuid::new_v4())).unwrap();
         assert!(
             StoreLock::held_by_other(&lock_path),
             "live foreign pid must count as held"
         );
         let _ = child.kill(); // best-effort cleanup
+        let _ = child.wait();
 
         // A PID in the valid range but far beyond any realistic process table entry →
         // dead → not held. (Out-of-range PIDs make `tasklist` error out, which this check
         // conservatively treats as "alive" — so stay inside the accepted filter range.)
-        std::fs::write(&lock_path, "99999999").unwrap();
+        std::fs::write(&lock_path, format!("99999999:{}", uuid::Uuid::new_v4())).unwrap();
         assert!(!StoreLock::held_by_other(&lock_path));
 
-        // With a free sidecar, acquire succeeds and writes our PID.
+        // With a free sidecar, acquire succeeds and writes `<pid>:<uuid>`.
         let _lock = StoreLock::acquire(&path).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&lock_path).unwrap().trim(),
-            std::process::id().to_string()
+        let written = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(
+            written.trim().starts_with(&format!("{}:", std::process::id())),
+            "got: {written}"
         );
+    }
+
+    #[test]
+    fn store_lock_serializes_concurrent_same_process_threads_without_lost_updates() {
+        let dir = temp_dir();
+        let path = dir.join("auth.json");
+        AuthStore::empty().save(&path).unwrap();
+
+        let active_in_crit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let overlap_detected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = path.clone();
+            let active = std::sync::Arc::clone(&active_in_crit);
+            let overlap = std::sync::Arc::clone(&overlap_detected);
+            handles.push(std::thread::spawn(move || {
+                let _lock = StoreLock::acquire(&p).expect("same-process thread lock");
+                let prev = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if prev > 0 {
+                    overlap.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let mut store = AuthStore::load(&p).unwrap();
+                store
+                    .providers
+                    .insert(format!("prov_{i}"), serde_json::json!({"idx": i}));
+                std::thread::sleep(Duration::from_millis(10));
+                store.save(&p).unwrap();
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            !overlap_detected.load(std::sync::atomic::Ordering::SeqCst),
+            "same-process StoreLock must never allow concurrent critical sections"
+        );
+        let final_store = AuthStore::load(&path).unwrap();
+        assert_eq!(final_store.providers.len(), 8, "all 8 concurrent updates must be preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

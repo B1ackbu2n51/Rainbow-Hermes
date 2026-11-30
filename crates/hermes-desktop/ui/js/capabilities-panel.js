@@ -45,13 +45,13 @@
     }
 
     function esc(v) {
-        if (typeof escapeHtml === 'function') return escapeHtml(String(v ?? ''));
         return String(v ?? '')
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
+            .replace(/'/g, '&#39;')
+            .replace(/`/g, '&#96;');
     }
 
     function notice(msg) {
@@ -181,7 +181,7 @@
                 <div style="display:flex; gap:0.4rem; border-bottom:1px solid var(--border); padding-bottom:0.5rem; flex-wrap:wrap;">
                     ${subTabs.map(t => `
                         <button class="topbar-btn" style="${state.skillsSubTab === t.id ? 'background:var(--accent-dim); border-color:var(--accent); color:var(--accent);' : 'opacity:0.8;'}"
-                            onclick="window.HermesCapabilities.switchSkillsSubTab('${t.id}')">${esc(t.label)}</button>
+                            data-subtab-id="${esc(t.id)}" onclick="window.HermesCapabilities.switchSkillsSubTab(this.dataset.subtabId)">${esc(t.label)}</button>
                     `).join('')}
                 </div>
 

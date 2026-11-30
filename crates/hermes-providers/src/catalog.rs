@@ -444,13 +444,13 @@ pub fn resolve_provider_defaults(
         "azure_openai" => cfg_or_env(configs, "AZURE_OPENAI_ENDPOINT")
             .unwrap_or_else(|| spec.default_base_url.to_string()),
         "bedrock" => {
-            if let Some(mut explicit) = cfg_or_env(configs, "BEDROCK_BASE_URL") {
-                if crate::protocols::detect_protocol(&explicit) != ProviderProtocol::BedrockConverse
-                    && !explicit.contains("#bedrock")
-                {
-                    explicit.push_str("#bedrock");
+            if let Some(explicit) = cfg_or_env(configs, "BEDROCK_BASE_URL") {
+                if crate::protocols::detect_protocol(&explicit) == ProviderProtocol::BedrockConverse {
+                    explicit
+                } else {
+                    let base_no_frag = explicit.split('#').next().unwrap_or(&explicit);
+                    format!("{base_no_frag}#bedrock")
                 }
-                explicit
             } else {
                 let raw_region = cfg_or_env(configs, "AWS_REGION")
                     .or_else(|| cfg_or_env(configs, "AWS_DEFAULT_REGION"))
@@ -465,13 +465,13 @@ pub fn resolve_provider_defaults(
             }
         }
         "vertex" => {
-            if let Some(mut explicit) = cfg_or_env(configs, "VERTEX_BASE_URL") {
-                if crate::protocols::detect_protocol(&explicit) != ProviderProtocol::VertexAi
-                    && !explicit.contains("#vertex")
-                {
-                    explicit.push_str("#vertex");
+            if let Some(explicit) = cfg_or_env(configs, "VERTEX_BASE_URL") {
+                if crate::protocols::detect_protocol(&explicit) == ProviderProtocol::VertexAi {
+                    explicit
+                } else {
+                    let base_no_frag = explicit.split('#').next().unwrap_or(&explicit);
+                    format!("{base_no_frag}#vertex")
                 }
-                explicit
             } else {
                 let raw_loc = cfg_or_env(configs, "GOOGLE_CLOUD_LOCATION")
                     .or_else(|| cfg_or_env(configs, "VERTEX_LOCATION"))
@@ -516,8 +516,12 @@ pub fn resolve_provider_defaults(
             cfg_or_env(configs, "OPENAI_USE_RESPONSES_API").as_deref(),
             Some("1") | Some("true")
         ));
-    if use_responses && !base_url.is_empty() && !base_url.contains("#responses") {
-        base_url.push_str("#responses");
+    if use_responses
+        && !base_url.is_empty()
+        && crate::protocols::detect_protocol(&base_url) != ProviderProtocol::OpenAiResponses
+    {
+        let base_no_frag = base_url.split('#').next().unwrap_or(&base_url).to_string();
+        base_url = format!("{base_no_frag}#responses");
     }
 
     let mut api_key = spec
@@ -588,5 +592,16 @@ mod tests {
         cfgs.insert("OPENAI_USE_RESPONSES_API".into(), "1".into());
         let (o_url, _) = resolve_provider_defaults(&cfgs, "openai").unwrap();
         assert!(o_url.ends_with("#responses"), "{o_url}");
+
+        // Existing `#...` fragments on explicit BEDROCK_BASE_URL / VERTEX_BASE_URL must be stripped before `#bedrock` / `#vertex`
+        cfgs.insert("BEDROCK_BASE_URL".into(), "https://proxy.example.com/v1#custom".into());
+        let (b_explicit, _) = resolve_provider_defaults(&cfgs, "bedrock").unwrap();
+        assert_eq!(b_explicit, "https://proxy.example.com/v1#bedrock");
+        assert_eq!(crate::protocols::detect_protocol(&b_explicit), ProviderProtocol::BedrockConverse);
+
+        cfgs.insert("VERTEX_BASE_URL".into(), "https://proxy.example.com/v1#openai".into());
+        let (v_explicit, _) = resolve_provider_defaults(&cfgs, "vertex").unwrap();
+        assert_eq!(v_explicit, "https://proxy.example.com/v1#vertex");
+        assert_eq!(crate::protocols::detect_protocol(&v_explicit), ProviderProtocol::VertexAi);
     }
 }

@@ -178,7 +178,8 @@ pub fn attach_profile_query(base: &str, profile: Option<&str>) -> String {
         return base.to_string();
     }
     let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}profile={p}")
+    let encoded = crate::client::percent_encode_query_component(p);
+    format!("{base}{sep}profile={encoded}")
 }
 
 /// Extrahiert sicher den TCP-Port aus URLs wie `http://127.0.0.1:9910/api/ws?profile=work`.

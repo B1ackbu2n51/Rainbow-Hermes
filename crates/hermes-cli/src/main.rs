@@ -340,7 +340,7 @@ enum Commands {
         #[command(subcommand)]
         action: ops_cli::ProjectAction,
     },
-    /// Shell-Hooks verwalten (list/test/revoke/doctor)
+    /// Shell-Hooks verwalten (list/approve/test/revoke/doctor)
     Hooks {
         #[command(subcommand)]
         action: ops_cli::HooksAction,
@@ -596,9 +596,15 @@ enum Commands {
     /// WhatsApp Business Cloud API einrichten (offizielles Meta-Adapter) — Config-Keys verwalten
     #[command(name = "whatsapp-cloud")]
     WhatsappCloud {
-        /// Access-Token der Meta-Cloud-API setzen
+        /// Access-Token der Meta-Cloud-API setzen (whatsapp_cloud.access_token)
         #[arg(long)]
         token: Option<String>,
+        /// Phone-Number-ID der Meta-Cloud-API setzen (whatsapp_cloud.phone_number_id)
+        #[arg(long)]
+        phone_number_id: Option<String>,
+        /// App-Secret für HMAC-Signaturprüfung setzen (whatsapp_cloud.app_secret)
+        #[arg(long)]
+        app_secret: Option<String>,
         /// Webhook-Verify-Token setzen
         #[arg(long)]
         verify_token: Option<String>,
@@ -2159,6 +2165,7 @@ async fn main() -> Result<()> {
     let agent = Arc::new(AgentLoop::new(db.clone()));
     hermes_agent::start_delegation_supervisor(hermes_state::SwappedDb::new(db.clone()));
     hermes_gateway::audio_api::install_builtin_audio_providers();
+    hermes_tools::computer_use::install_native_os_computer_use_if_unset();
 
     match cli.command {
         Some(Commands::Chat { session, tui }) => {
@@ -2268,11 +2275,15 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| !host.eq_ignore_ascii_case("localhost"));
             if non_loopback
                 && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty())
+                && db
+                    .get_config("gateway.token")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|t| t.trim().is_empty())
             {
                 let generated = uuid::Uuid::new_v4().simple().to_string();
-                // Edition 2024: set_var ist unsafe — hier sicher (Single-Threaded Startup, vor AppState::new).
-                unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
-                let _ = db.set_config("gateway.token", &generated);
+                // Persistiert in StateDb (`AppState::new` liest `gateway.token` aus StateDb — kein UB `env::set_var` im Tokio-Runtime).
+                db.set_config("gateway.token", &generated)?;
                 println!(
                     "{} Gateway bindet an ALLE Schnittstellen — LAN-Zugriff nur mit API-Token: {}",
                     "🔑".yellow(),
@@ -2280,7 +2291,7 @@ async fn main() -> Result<()> {
                 );
             } else if non_loopback {
                 println!(
-                    "{} Gateway bindet an ALLE Schnittstellen (API-Token aus HERMES_GATEWAY_TOKEN aktiv).",
+                    "{} Gateway bindet an ALLE Schnittstellen (API-Token aktiv).",
                     "ℹ".yellow()
                 );
             }
@@ -2468,8 +2479,25 @@ async fn main() -> Result<()> {
         Some(Commands::Whatsapp { mode, allowed_users, enable, disable }) => {
             std::process::exit(platforms_cli::cmd_whatsapp(&db, mode, allowed_users, enable, disable)?)
         }
-        Some(Commands::WhatsappCloud { token, verify_token, webhook_url, enable, disable }) => {
-            std::process::exit(platforms_cli::cmd_whatsapp_cloud(&db, token, verify_token, webhook_url, enable, disable)?)
+        Some(Commands::WhatsappCloud {
+            token,
+            phone_number_id,
+            app_secret,
+            verify_token,
+            webhook_url,
+            enable,
+            disable,
+        }) => {
+            std::process::exit(platforms_cli::cmd_whatsapp_cloud(
+                &db,
+                token,
+                phone_number_id,
+                app_secret,
+                verify_token,
+                webhook_url,
+                enable,
+                disable,
+            )?)
         }
         Some(Commands::Slack { action }) => std::process::exit(platforms_cli::cmd_slack(action)?),
         Some(Commands::Send { to, message, file, subject, mention, list_flag, quiet, json_flag }) => {

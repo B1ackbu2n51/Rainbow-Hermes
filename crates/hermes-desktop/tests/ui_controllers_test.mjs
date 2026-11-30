@@ -2776,4 +2776,204 @@ function loadController(ctx, filename) {
     assert.ok(overlayHtml.includes('data-flow-id="fl&#39;1"'), `flowId must bind safely via data-flow-id: ${overlayHtml}`);
 }
 
+// ── Test 43: v0.3.1 Zero-Dynamic-Inline-Handler Gate across all 24 ui/js/*.js + XSS Payload Regressions ──
+{
+    // 43a. Static scan across ALL 24 ui/js/*.js modules: ZERO `${` or dynamic string concat inside on*="..."
+    const allJsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js')).sort();
+    assert.ok(allJsFiles.length >= 24, `expected at least 24 JS modules in ui/js, got ${allJsFiles.length}`);
+    const allowedStaticPlusHandlers = new Set([
+        "const l = document.getElementById(this.dataset.labelId); if(l) l.innerText = this.value + 'x';",
+        "copyToClipboard((API_BASE || window.location.origin) + '/api/chat')",
+    ]);
+    for (const file of allJsFiles) {
+        const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
+        const handlerRe = /(?<![\w.-])on([a-zA-Z]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+        let m;
+        while ((m = handlerRe.exec(src)) !== null) {
+            const attrName = `on${m[1]}`;
+            const body = m[2] !== undefined ? m[2] : m[3];
+            const line = src.slice(0, m.index).split('\n').length;
+            assert.ok(
+                !body.includes('${'),
+                `${file}:${line} (${attrName}) must NOT interpolate \${...} inside inline event handler: ${m[0]}`
+            );
+            assert.ok(
+                !body.includes('decodeURIComponent(') && !body.includes('escapeHtml('),
+                `${file}:${line} (${attrName}) must NOT pass decodeURIComponent/escapeHtml inside inline event handler: ${m[0]}`
+            );
+            if (body.includes('+') && !allowedStaticPlusHandlers.has(body)) {
+                assert.fail(`${file}:${line} (${attrName}) contains unexpected '+' concatenation inside inline handler: ${m[0]}`);
+            }
+        }
+    }
+
+    // Grab canonical escapeHtml from app-events.js for sandboxed snippet evaluations
+    const evSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const escFnMatch = evSrc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n\s*\}/);
+    assert.ok(escFnMatch, 'escapeHtml must exist in app-events.js');
+
+    // 43b. Plugin IDs with apostrophes, quotes, and attribute-breakout XSS payloads
+    const xssPluginId = `plug'id" onmouseover="alert(1)`;
+    const mktXssPluginId = `mkt'id" onmouseover="alert(2)`;
+    const plugStart = evSrc.indexOf('let currentPluginsData =');
+    const plugEnd = evSrc.indexOf('async function togglePlugin(', plugStart);
+    assert.ok(plugStart !== -1 && plugEnd > plugStart, 'must locate renderPluginsComponent block in app-events.js');
+    const plugCtx = createSandbox({
+        fetchImpl: async () => ({
+            ok: true,
+            json: async () => ({
+                installed: [{
+                    id: xssPluginId,
+                    name: 'XSS Plugin',
+                    version: '1.0.0',
+                    description: 'Test',
+                    category: 'Security',
+                    author: 'Audit',
+                    enabled: true,
+                    is_builtin: false,
+                    status: 'rust-native',
+                }],
+                marketplace: [{
+                    id: mktXssPluginId,
+                    name: 'Mkt XSS',
+                    version: '1.0.0',
+                    description: 'Mkt',
+                    category: 'Security',
+                    author: 'Audit',
+                    installed: false,
+                    status: 'catalog',
+                }],
+            }),
+        }),
+    });
+    const plugContainer = createFakeElement('plugins-container');
+    const plugBody = createFakeElement('plugins-view-body');
+    plugCtx.elements.set('plugins-view-body', plugBody);
+    vm.runInContext(`${escFnMatch[0]}\n${evSrc.slice(plugStart, plugEnd)}`, plugCtx.sandbox, { filename: 'app-events-plugins-xss.js' });
+    await plugCtx.sandbox.renderPluginsComponent(plugContainer, 'installed');
+    assert.ok(plugBody.innerHTML.includes('data-plugin-id="plug&#39;id&quot; onmouseover=&quot;alert(1)"'), `installed plugin must escape quotes in data-plugin-id: ${plugBody.innerHTML}`);
+    assert.ok(plugBody.innerHTML.includes('onchange="togglePlugin(this.dataset.pluginId, this.checked)"'));
+    assert.ok(!/"\s+onmouseover\s*=\s*"/i.test(plugBody.innerHTML), `must not break out of attribute into onmouseover: ${plugBody.innerHTML}`);
+
+    plugCtx.sandbox.switchPluginsSubTab('marketplace');
+    assert.ok(plugBody.innerHTML.includes('data-plugin-id="mkt&#39;id&quot; onmouseover=&quot;alert(2)"'));
+    assert.ok(plugBody.innerHTML.includes('onclick="installPlugin(this.dataset.pluginId)"'));
+    assert.ok(!/"\s+onmouseover\s*=\s*"/i.test(plugBody.innerHTML));
+
+    // 43c. Workspace file paths & Git diff copy buffer with apostrophe/quote/script payloads
+    const coreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const gitStart = coreSrc.indexOf('async function loadGitReviewView()');
+    const wsEnd = coreSrc.indexOf('function switchDirectory(', gitStart);
+    const escAttrMatch = coreSrc.match(/function escHtmlAttr\(s\)\s*\{[\s\S]*?\n\s*\}/);
+    assert.ok(gitStart !== -1 && wsEnd > gitStart && escAttrMatch, 'must locate loadGitReviewView & loadWorkspaceFiles in app-core.js');
+    const copiedPayloads = [];
+    const maliciousDiff = `diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+const s = '); alert("xss"); // </script> \`tick\`;`;
+    const coreCtx = createSandbox({
+        fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.includes('/api/git/diff')) {
+                return { ok: true, json: async () => ({ status: ` M src/o'hare"x.rs`, diff: maliciousDiff }) };
+            }
+            if (u.includes('/api/files/list')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        entries: [
+                            { name: `sub'dir"x`, is_dir: true, size: 0 },
+                            { name: `main'file"x.rs`, is_dir: false, size: 128 },
+                        ],
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const gitBox = createFakeElement('git-review-container');
+    const treeBox = createFakeElement('file-tree-list');
+    coreCtx.elements.set('git-review-container', gitBox);
+    coreCtx.elements.set('file-tree-list', treeBox);
+    coreCtx.sandbox.copyToClipboard = (txt) => copiedPayloads.push(txt);
+    vm.runInContext(`${escFnMatch[0]}\n${escAttrMatch[0]}\n${coreSrc.slice(gitStart, wsEnd)}`, coreCtx.sandbox, { filename: 'app-core-xss.js' });
+
+    await coreCtx.sandbox.loadGitReviewView();
+    assert.match(gitBox.innerHTML, /data-copy-id="1"/);
+    assert.ok(gitBox.innerHTML.includes('onclick="copyStoredText(this.dataset.copyId)"'));
+    assert.ok(!gitBox.innerHTML.includes('onclick="copyToClipboard('));
+    coreCtx.sandbox.copyStoredText('1');
+    assert.deepEqual(copiedPayloads, [maliciousDiff]);
+
+    await coreCtx.sandbox.loadWorkspaceFiles(`pkg\\o'hare"parent\\leaf`);
+    assert.ok(treeBox.innerHTML.includes('data-dir-path="pkg/o&#39;hare&quot;parent"'));
+    assert.ok(treeBox.innerHTML.includes('onclick="switchDirectory(this.dataset.dirPath)"'));
+    assert.ok(treeBox.innerHTML.includes('onclick="previewFile(this.dataset.targetPath)"'));
+    assert.ok(treeBox.innerHTML.includes('main&#39;file&quot;x.rs'));
+
+    // 43d. Session picker XSS payload & delegation goal slicing BEFORE escapeHtml (no mid-entity '&qu')
+    const boundaryGoal = 'A'.repeat(89) + '"quoted-tail"';
+    const extrasCtx = createSandbox({
+        fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.includes('/api/sessions')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        sessions: [{ id: `sess'" onclick="alert(1)`, title: `T'itle"`, message_count: 3 }],
+                    }),
+                };
+            }
+            if (u.includes('/api/delegations')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        delegations: [{
+                            id: 'del-slice',
+                            parent_session_id: 'parent-1',
+                            child_session_id: `child'" onclick="alert(2)`,
+                            status: 'running',
+                            goal: boundaryGoal,
+                        }],
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const pickerOverlay = createFakeElement('session-picker-overlay', { style: { display: 'none' } });
+    const pickerList = createFakeElement('session-picker-list');
+    const agentsTree = createFakeElement('agents-tree');
+    extrasCtx.elements.set('session-picker-overlay', pickerOverlay);
+    extrasCtx.elements.set('session-picker-list', pickerList);
+    extrasCtx.elements.set('agents-tree', agentsTree);
+    extrasCtx.sandbox.__HERMES_AUX_WIN = true;
+    vm.runInContext(escFnMatch[0], extrasCtx.sandbox, { filename: 'escapeHtml.js' });
+    loadController(extrasCtx, 'app-extras.js');
+
+    await extrasCtx.sandbox.openSessionPicker();
+    assert.ok(pickerList.innerHTML.includes('data-session-id="sess&#39;&quot; onclick=&quot;alert(1)"'));
+    assert.ok(pickerList.innerHTML.includes('onclick="pickerSelect(this.dataset.sessionId)"'));
+
+    await extrasCtx.sandbox.renderAgentsPanel();
+    assert.ok(agentsTree.innerHTML.includes('data-sid="child&#39;&quot; onclick=&quot;alert(2)"'));
+    assert.ok(agentsTree.innerHTML.includes(`${'A'.repeat(89)}&quot;`), `90th char quote must be escaped AFTER slicing, got: ${agentsTree.innerHTML}`);
+    assert.doesNotMatch(agentsTree.innerHTML, /&qu(?!ot;)/, 'must never slice mid-HTML-entity');
+
+    // 43e. Artifact lightbox image preview escapes quotes/XSS in item.name and uses dataset binding
+    const artCtx = createSandbox({
+        fetchImpl: async () => ({
+            ok: true,
+            json: async () => ({ ok: true, content: 'data:image/png;base64,iVBORw0KGgo=' }),
+        }),
+    });
+    const artPane = createFakeElement('artifacts-preview-pane');
+    loadController(artCtx, 'artifacts-preview.js');
+    await artCtx.sandbox.HermesArtifacts.renderSelectedArtifact(artPane, {
+        name: `shot'" onload="alert(1).png`,
+        path: '/tmp/shot.png',
+        kind: 'images',
+    });
+    assert.ok(artPane.innerHTML.includes('data-item-name="shot&#39;&quot; onload=&quot;alert(1).png"'));
+    assert.ok(artPane.innerHTML.includes('onclick="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"'));
+    assert.ok(!/"\s+onload\s*=\s*"/i.test(artPane.innerHTML), `must not break out of attribute into onload handler: ${artPane.innerHTML}`);
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

@@ -17,12 +17,13 @@
     let feedbackMap = new Map(); // delegationId -> { msg, error }
 
     function esc(s) {
-        if (typeof global.escapeHtml === 'function') return global.escapeHtml(String(s || ''));
-        return String(s || '')
+        return String(s ?? '')
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/`/g, '&#96;');
     }
 
     function getApiBase() {

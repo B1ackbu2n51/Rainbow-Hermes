@@ -700,9 +700,11 @@ impl GatewayServer {
             return Json(json!({ "ok": false, "error": "Plugin-ID oder Pfad fehlt." }));
         }
         let enable = req.enabled.unwrap_or(true);
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let src_path = std::path::Path::new(raw);
         if src_path.is_dir() {
-            if hermes_tools::GuardrailConfig::default().path_blocked(raw) {
+            if guardrails.path_blocked(raw) {
                 return Json(json!({
                     "ok": false,
                     "error": "Lokales Plugin-Quellverzeichnis ist durch Guardrails blockiert.",
@@ -729,19 +731,14 @@ impl GatewayServer {
 
             let manifest_name = std::fs::read_to_string(src_path.join("plugin.yaml"))
                 .ok()
-                .and_then(|txt| {
-                    txt.lines().find_map(|l| {
-                        l.trim()
-                            .strip_prefix("name:")
-                            .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
-                    })
-                })
+                .and_then(|txt| serde_yaml::from_str::<Value>(&txt).ok())
+                .and_then(|v| v["name"].as_str().map(|s| s.trim().to_string()))
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     std::fs::read_to_string(src_path.join("plugin.json"))
                         .ok()
                         .and_then(|txt| serde_json::from_str::<Value>(&txt).ok())
-                        .and_then(|v| v["name"].as_str().map(str::to_string))
+                        .and_then(|v| v["name"].as_str().map(|s| s.trim().to_string()))
                         .filter(|s| !s.is_empty())
                 })
                 .or_else(|| {
@@ -888,52 +885,76 @@ impl GatewayServer {
         }))
     }
 
-    /// POST /api/plugins/dev-load {path} — Entwickler-Plugin aus plugin.json registrieren.
+    /// POST /api/plugins/dev-load {path} — Entwickler-Plugin aus plugin.json oder plugin.yaml registrieren.
     pub(super) async fn plugins_dev_load_handler(
         State(state): State<AppState>,
         Json(req): Json<PluginActionRequest>,
     ) -> Json<serde_json::Value> {
         let raw_path = req.id.trim();
-        if raw_path.is_empty() || hermes_tools::GuardrailConfig::default().path_blocked(raw_path) {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        if raw_path.is_empty() || guardrails.path_blocked(raw_path) {
             return Json(json!({ "ok": false, "error": "Ungültiger oder blockierter Manifest-Pfad." }));
         }
         let manifest_path = std::path::PathBuf::from(raw_path);
         if !manifest_path.is_file() {
             return Json(
-                json!({ "ok": false, "error": format!("plugin.json nicht gefunden: {}", req.id) }),
+                json!({ "ok": false, "error": format!("Plugin-Manifest nicht gefunden: {}", req.id) }),
             );
         }
-        let valid_name = manifest_path
+        let file_name = manifest_path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "plugin.json" || n == "plugin.yaml");
-        if !valid_name {
+            .unwrap_or("");
+        if file_name != "plugin.json" && file_name != "plugin.yaml" {
             return Json(json!({ "ok": false, "error": "Erwartet plugin.json oder plugin.yaml." }));
         }
         let content = match std::fs::read_to_string(&manifest_path) {
             Ok(c) => c,
             Err(e) => {
                 return Json(
-                    json!({ "ok": false, "error": format!("plugin.json nicht lesbar: {}", e) }),
+                    json!({ "ok": false, "error": format!("Manifest nicht lesbar: {}", e) }),
                 );
             }
         };
-        let pj: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                return Json(
-                    json!({ "ok": false, "error": format!("Ungültiges JSON in plugin.json: {}", e) }),
-                );
+        let pj: serde_json::Value = if file_name == "plugin.yaml" {
+            match serde_yaml::from_str(&content) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Json(
+                        json!({ "ok": false, "error": format!("Ungültiges YAML in plugin.yaml: {}", e) }),
+                    );
+                }
+            }
+        } else {
+            match serde_json::from_str(&content) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Json(
+                        json!({ "ok": false, "error": format!("Ungültiges JSON in plugin.json: {}", e) }),
+                    );
+                }
             }
         };
-        let name = match pj["name"].as_str() {
-            Some(n) => n.to_string(),
-            None => manifest_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("dev-plugin")
-                .to_string(),
-        };
+        let name = pj["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                manifest_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "dev-plugin".to_string());
+        if !hermes_plugins::selection::is_safe_plugin_name(&name) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Ungültiger Plugin-Name '{}' (Pfadtrenner / '..' nicht erlaubt).", name)
+            }));
+        }
         let version = pj["version"].as_str().unwrap_or("0.1.0").to_string();
         let description = pj["description"].as_str().unwrap_or("").to_string();
 
@@ -1090,7 +1111,7 @@ mod plugins_api_tests {
 
         // Uninstall removes copied dir + metadata
         let Json(un_res) = GatewayServer::plugins_uninstall_handler(
-            State(state),
+            State(state.clone()),
             Json(PluginActionRequest {
                 id: "safe-tool-plugin".to_string(),
                 enabled: None,
@@ -1099,5 +1120,73 @@ mod plugins_api_tests {
         .await;
         assert_eq!(un_res["ok"], true);
         assert!(!hermes_plugins::selection::plugins_dir().join("safe-tool-plugin").exists());
+
+        // 3) plugins_dev_load_handler supports plugin.yaml, validates is_safe_plugin_name, and honors custom blocked paths
+        let yaml_dev_dir = src_root.path().join("my-yaml-dev");
+        std::fs::create_dir_all(&yaml_dev_dir).unwrap();
+        let yaml_manifest = yaml_dev_dir.join("plugin.yaml");
+        std::fs::write(
+            &yaml_manifest,
+            "name: my-yaml-dev\nversion: 2.3.4\ndescription: YAML dev load test\n",
+        )
+        .unwrap();
+        let Json(dev_ok) = GatewayServer::plugins_dev_load_handler(
+            State(state.clone()),
+            Json(PluginActionRequest {
+                id: yaml_manifest.to_string_lossy().to_string(),
+                enabled: None,
+            }),
+        )
+        .await;
+        assert_eq!(dev_ok["ok"], true, "plugin.yaml dev-load failed: {dev_ok}");
+        assert_eq!(dev_ok["id"], "my-yaml-dev");
+        assert_eq!(dev_ok["version"], "2.3.4");
+
+        // Unsafe name (`../escape`) in plugin.yaml MUST be rejected
+        let bad_name_dir = src_root.path().join("bad-name-dev");
+        std::fs::create_dir_all(&bad_name_dir).unwrap();
+        let bad_yaml = bad_name_dir.join("plugin.yaml");
+        std::fs::write(&bad_yaml, "name: ../escape\nversion: 0.1.0\n").unwrap();
+        let Json(dev_bad_name) = GatewayServer::plugins_dev_load_handler(
+            State(state.clone()),
+            Json(PluginActionRequest {
+                id: bad_yaml.to_string_lossy().to_string(),
+                enabled: None,
+            }),
+        )
+        .await;
+        assert_eq!(dev_bad_name["ok"], false, "unsafe plugin name must fail: {dev_bad_name}");
+
+        // Custom GuardrailConfig blocked_paths from StateDb must be enforced by dev_load & install
+        let custom_blocked_dir = src_root.path().join("custom-blocked-zone");
+        std::fs::create_dir_all(&custom_blocked_dir).unwrap();
+        let blocked_manifest = custom_blocked_dir.join("plugin.yaml");
+        std::fs::write(&blocked_manifest, "name: zone-plugin\nversion: 0.1.0\n").unwrap();
+        state
+            .db
+            .set_config(
+                "permissions.blocked_paths",
+                &custom_blocked_dir.to_string_lossy(),
+            )
+            .unwrap();
+        let Json(dev_blocked) = GatewayServer::plugins_dev_load_handler(
+            State(state.clone()),
+            Json(PluginActionRequest {
+                id: blocked_manifest.to_string_lossy().to_string(),
+                enabled: None,
+            }),
+        )
+        .await;
+        assert_eq!(dev_blocked["ok"], false, "DB guardrail blocked_paths must block dev_load: {dev_blocked}");
+
+        let Json(inst_blocked) = GatewayServer::plugins_install_handler(
+            State(state),
+            Json(PluginActionRequest {
+                id: custom_blocked_dir.to_string_lossy().to_string(),
+                enabled: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(inst_blocked["ok"], false, "DB guardrail blocked_paths must block install: {inst_blocked}");
     }
 }

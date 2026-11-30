@@ -1199,11 +1199,11 @@ mod tests {
         let mut gstore = AuthStore::empty();
         gstore.credential_pool.insert(
             "a".to_string(),
-            vec![serde_json::to_value(&manual_entry("a", "gggaaa", "ka")).unwrap()],
+            vec![serde_json::to_value(manual_entry("a", "gggaaa", "ka")).unwrap()],
         );
         gstore.credential_pool.insert(
             "b".to_string(),
-            vec![serde_json::to_value(&manual_entry("b", "gggbbb", "kb")).unwrap()],
+            vec![serde_json::to_value(manual_entry("b", "gggbbb", "kb")).unwrap()],
         );
         gstore.save(&global_path).unwrap();
 
@@ -1211,7 +1211,7 @@ mod tests {
         let mut lstore = AuthStore::empty();
         lstore.credential_pool.insert(
             "a".to_string(),
-            vec![serde_json::to_value(&manual_entry("a", "lllaaa", "ka2")).unwrap()],
+            vec![serde_json::to_value(manual_entry("a", "lllaaa", "ka2")).unwrap()],
         );
         lstore.save(&local_path).unwrap();
 

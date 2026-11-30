@@ -126,7 +126,62 @@ impl<'a> Progress<'a> {
     }
 }
 
-fn url_allowed(raw: &str) -> Result<(), DownloadError> {
+fn is_loopback_url_host(url: &reqwest::Url) -> bool {
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn is_blocked_download_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_unspecified()
+                || oct[0] == 0
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || oct == [100, 100, 100, 200]
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                return true;
+            }
+            if v6.is_loopback() {
+                return false;
+            }
+            let seg = v6.segments();
+            let is_aws_imds = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_nat64 = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001);
+            if is_aws_imds || is_ula || is_nat64 {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_download_ip(std::net::IpAddr::V4(mapped));
+            }
+            if seg[0..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+pub(crate) fn url_allowed(raw: &str) -> Result<(), DownloadError> {
     let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| {
         DownloadError::Other(format!("refusing invalid download url '{raw}': {e}"))
     })?;
@@ -135,15 +190,35 @@ fn url_allowed(raw: &str) -> Result<(), DownloadError> {
             "refusing url with embedded credentials: {raw}"
         )));
     }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || matches!(
+            host.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data" | "local"
+        )
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Err(DownloadError::Other(format!(
+            "refusing blocked metadata/local hostname in url: {raw}"
+        )));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_blocked_download_ip(ip)
+    {
+        return Err(DownloadError::Other(format!(
+            "refusing metadata/link-local/reserved ip in url: {raw}"
+        )));
+    }
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
-            let host = parsed
-                .host_str()
-                .unwrap_or("")
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_ascii_lowercase();
             if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
                 Ok(())
             } else {
@@ -152,6 +227,22 @@ fn url_allowed(raw: &str) -> Result<(), DownloadError> {
         }
         _ => Err(DownloadError::Other(format!("refusing unsupported scheme in url: {raw}"))),
     }
+}
+
+pub(crate) fn redirect_allowed(
+    target: &reqwest::Url,
+    previous: &[reqwest::Url],
+) -> Result<(), &'static str> {
+    if previous.len() > 8 {
+        return Err("too many redirects");
+    }
+    if url_allowed(target.as_str()).is_err() {
+        return Err("redirect to disallowed url blocked");
+    }
+    if is_loopback_url_host(target) && previous.iter().any(|prev| !is_loopback_url_host(prev)) {
+        return Err("redirect from non-loopback origin to loopback blocked");
+    }
+    Ok(())
 }
 
 fn strong_etag(value: &str) -> String {
@@ -429,12 +520,9 @@ pub fn run_sources(
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(120 * 60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() > 8 {
-                attempt.error("too many redirects")
-            } else if url_allowed(attempt.url().as_str()).is_err() {
-                attempt.error("redirect to disallowed url blocked")
-            } else {
-                attempt.follow()
+            match redirect_allowed(attempt.url(), attempt.previous()) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
             }
         }))
         .build()
@@ -909,10 +997,8 @@ mod tests {
             let thread_body = body.clone();
             let thread_requests = Arc::clone(&requests);
             let handle = std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if let Ok(stream) = stream {
-                        let _ = handle_one(stream, &thread_body, &thread_requests);
-                    }
+                for stream in listener.incoming().flatten() {
+                    let _ = handle_one(stream, &thread_body, &thread_requests);
                 }
             });
             Self {
@@ -1066,7 +1152,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = Source::new("ftp://example.com/x", dir.path().join("x"));
         assert!(matches!(
-            run_sources(&[source], &dir.path(), None),
+            run_sources(&[source], dir.path(), None),
             Err(DownloadError::Other(_))
         ));
     }
@@ -1099,7 +1185,7 @@ mod tests {
     fn sidecar_identity_change_invalidates_ranges() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("k.part");
-        fs::write(&part, &vec![0u8; 1024]).unwrap();
+        fs::write(&part, vec![0u8; 1024]).unwrap();
         let side = dir.path().join("k.ranges");
         let remote_old = Remote {
             total: 1024,
@@ -1193,5 +1279,23 @@ mod tests {
         assert!(url_allowed("http://127.0.0.1@evil.com/a.bin").is_err());
         assert!(url_allowed("file:///etc/passwd").is_err());
         assert!(url_allowed("http://evil.com#http://127.0.0.1:8080/").is_err());
+        // Metadata and link-local IPs must be blocked even over https://
+        assert!(url_allowed("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(url_allowed("https://[fd00:ec2::254]/latest/meta-data").is_err());
+        assert!(url_allowed("https://[::169.254.169.254]/latest/meta-data").is_err());
+        assert!(url_allowed("https://metadata.google.internal/v1").is_err());
+        assert!(url_allowed("https://metadata.goog./v1").is_err());
+
+        // Redirect policy: external origin -> loopback (http or https) MUST be blocked!
+        let ext = reqwest::Url::parse("https://cdn.example.com/pkg.tar.gz").unwrap();
+        let lo_http = reqwest::Url::parse("http://127.0.0.1:8808/api/status").unwrap();
+        let lo_https = reqwest::Url::parse("https://localhost:8443/internal").unwrap();
+        let lo_v6 = reqwest::Url::parse("http://[::1]:8808/internal").unwrap();
+        assert!(redirect_allowed(&lo_http, std::slice::from_ref(&ext)).is_err());
+        assert!(redirect_allowed(&lo_https, std::slice::from_ref(&ext)).is_err());
+        assert!(redirect_allowed(&lo_v6, std::slice::from_ref(&ext)).is_err());
+        // Loopback -> loopback redirect in local tests remains allowed
+        let lo_mirror = reqwest::Url::parse("http://127.0.0.1:9000/blob.bin").unwrap();
+        assert!(redirect_allowed(&lo_mirror, std::slice::from_ref(&lo_http)).is_ok());
     }
 }

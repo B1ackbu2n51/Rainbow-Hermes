@@ -671,6 +671,20 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
     let futs = specs.into_iter().map(|(name, title, url)| {
         let c = client.clone();
         async move {
+            if crate::custom_endpoints::validate_probe_url_dns(&url, true)
+                .await
+                .is_err()
+            {
+                return json!({
+                    "name": name,
+                    "title": title,
+                    "url": url,
+                    "online": false,
+                    "latency_ms": Value::Null,
+                    "models": [],
+                    "active_model": Value::Null,
+                });
+            }
             let t0 = Instant::now();
             let probe_url = format!("{url}/v1/models");
             match c.get(&probe_url).send().await {
@@ -728,7 +742,7 @@ pub async fn run_benchmark_with_opts(
     book: &TrafficBook,
 ) -> Result<Value, String> {
     let base = url.trim().trim_end_matches('/');
-    crate::custom_endpoints::validate_probe_url(base)?;
+    crate::custom_endpoints::validate_probe_url_dns(base, true).await?;
     static BENCH_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         crate::custom_endpoints::probe_http_client(Duration::from_secs(120))
     });
@@ -913,7 +927,7 @@ pub async fn run_benchmark_streaming(
     };
 
     let base = url.trim().trim_end_matches('/');
-    if let Err(msg) = crate::custom_endpoints::validate_probe_url(base) {
+    if let Err(msg) = crate::custom_endpoints::validate_probe_url_dns(base, true).await {
         emit("error", json!({ "error": msg }));
         return;
     }

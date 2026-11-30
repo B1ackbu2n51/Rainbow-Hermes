@@ -6,7 +6,7 @@
 //! Gateway-Ingress: `POST /api/platforms/line/webhook` (Fail-Closed: verlangt
 //! `X-Line-Signature` als Base64-HMAC-SHA256 über den Request-Body).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,9 +15,10 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use crate::{PlatformAdapter, PlatformMessage, constant_time_eq};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, constant_time_eq};
 
 type HmacSha256 = Hmac<Sha256>;
+const LINE_DEDUP_CAPACITY: usize = 1024;
 
 pub struct LineAdapter {
     client: reqwest::Client,
@@ -25,6 +26,7 @@ pub struct LineAdapter {
     channel_access_token: String,
     channel_secret: String,
     allowed_senders: Vec<String>,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl LineAdapter {
@@ -45,13 +47,20 @@ impl LineAdapter {
             channel_access_token: channel_access_token.trim().to_string(),
             channel_secret: channel_secret.trim().to_string(),
             allowed_senders: Vec::new(),
+            seen_ids: Mutex::new(BoundedDedupCache::new(LINE_DEDUP_CAPACITY)),
         }
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
         self.allowed_senders = senders
             .into_iter()
-            .map(|s| s.trim().to_string())
+            .map(|s| {
+                s.trim()
+                    .strip_prefix("line:")
+                    .unwrap_or(s.trim())
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         self
@@ -114,6 +123,26 @@ impl LineAdapter {
             {
                 continue;
             }
+            let dedup_id = ev["webhookEventId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev["message"]["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(id) = dedup_id {
+                let is_fresh = self
+                    .seen_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_and_insert(id);
+                if !is_fresh {
+                    continue;
+                }
+            }
             let chat_id = ev["source"]["groupId"]
                 .as_str()
                 .or_else(|| ev["source"]["roomId"].as_str())
@@ -169,7 +198,7 @@ impl PlatformAdapter for LineAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("LINE send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("LINE send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
@@ -341,5 +370,25 @@ mod tests {
         fail_mode.store(true, std::sync::atomic::Ordering::Relaxed);
         let err = adapter.send("U_batch", "hi").await.unwrap_err();
         assert!(err.contains("401"));
+    }
+
+    #[test]
+    fn line_deduplicates_replayed_webhook_events() {
+        let adapter = LineAdapter::new("acc", "sec", None);
+        let payload = json!({
+            "events": [{
+                "webhookEventId": "01HXYZREPLAY",
+                "type": "message",
+                "source": { "type": "user", "userId": "U1" },
+                "message": { "id": "m_100", "type": "text", "text": "Hello once" }
+            }]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let sig = LineAdapter::compute_signature("sec", &raw);
+        assert_eq!(adapter.process_webhook(&sig, &raw).unwrap().len(), 1);
+        assert!(
+            adapter.process_webhook(&sig, &raw).unwrap().is_empty(),
+            "replayed LINE webhookEventId must be ignored"
+        );
     }
 }

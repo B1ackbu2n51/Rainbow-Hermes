@@ -215,6 +215,9 @@ impl BridgeClient {
             tracing::warn!(target: "hermes_plugins.bridge", "Bridge-Prozess beendet: {reason}");
             self.dead_reason = Some(reason.to_string());
         }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
     }
 }
 

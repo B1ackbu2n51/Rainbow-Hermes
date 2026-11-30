@@ -28,28 +28,67 @@ fn cfg_or_env(configs: &HashMap<String, String>, key: &str, env_key: &str) -> Op
         })
 }
 
-async fn validate_cloud_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim())
+async fn validate_cloud_url(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(reqwest::Url, Option<(String, Vec<std::net::SocketAddr>)>), String> {
+    let trimmed = raw.trim();
+    let mut url = reqwest::Url::parse(trimmed)
         .map_err(|e| format!("Ungültige Cloud-Browser-URL: {e}"))?;
     if !matches!(url.scheme(), "https" | "http") {
         return Err("Nur http/https erlaubt".to_string());
     }
-    let host = url.host_str().ok_or_else(|| "Host fehlt".to_string())?;
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if clean.eq_ignore_ascii_case("metadata.google.internal") {
-        return Err("Cloud-Metadata blockiert".to_string());
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Cloud-Browser-URL mit Userinfo (@) blockiert (SSRF-Schutz)".to_string());
     }
-    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
-        if GuardrailConfig::is_cloud_metadata_ip(ip) {
-            return Err("Cloud-Metadata-IP blockiert".to_string());
-        }
-        if !allow_private && GuardrailConfig::is_ssrf_blocked_ip(ip) {
-            return Err(format!("Private/Loopback-IP '{ip}' blockiert (SSRF-Schutz)"));
-        }
-    } else if !allow_private && (clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local")) {
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| "Host fehlt".to_string())?
+        .to_string();
+    let clean = GuardrailConfig::normalize_url_host(&host_raw);
+    if clean.is_empty() {
+        return Err("Host fehlt".to_string());
+    }
+    if GuardrailConfig::is_metadata_hostname(&clean) {
+        return Err("Cloud-Metadata blockiert (SSRF-Schutz)".to_string());
+    }
+    if !allow_private
+        && (GuardrailConfig::is_localhost_hostname(&clean)
+            || GuardrailConfig::is_local_mdns_hostname(&clean))
+    {
         return Err("Lokaler Host blockiert (SSRF-Schutz)".to_string());
     }
-    Ok(url)
+    let addrs = GuardrailConfig::validate_outbound_url_dns(trimmed, allow_private)
+        .await
+        .map_err(|e| format!("SSRF-Schutz: {e}"))?;
+    let pinned = if clean.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+        if host_raw.ends_with('.') {
+            let _ = url.set_host(Some(&clean));
+        }
+        Some((clean, addrs))
+    } else {
+        None
+    };
+    Ok((url, pinned))
+}
+
+fn build_cloud_client(
+    timeout_secs: u64,
+    pinned: Option<&(String, Vec<std::net::SocketAddr>)>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = pinned
+        && !addrs.is_empty()
+    {
+        builder = if addrs.len() == 1 {
+            builder.resolve(host, addrs[0])
+        } else {
+            builder.resolve_to_addrs(host, addrs)
+        };
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 pub async fn create_cloud_browser_session(
@@ -87,11 +126,6 @@ pub async fn create_cloud_browser_session(
     let allow_private = configs
         .get("browser.allow_private_endpoints")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
 
     match provider.as_str() {
         "browserbase" => {
@@ -101,7 +135,8 @@ pub async fn create_cloud_browser_session(
                 .unwrap_or_default();
             let base = cfg_or_env(configs, "browser.browserbase_api_url", "BROWSERBASE_API_URL")
                 .unwrap_or_else(|| "https://api.browserbase.com".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(20, pinned.as_ref())?;
             let url = format!("{}/v1/sessions", base_url.as_str().trim_end_matches('/'));
             let mut body = json!({});
             if !project_id.is_empty() {
@@ -132,7 +167,8 @@ pub async fn create_cloud_browser_session(
                 .ok_or_else(|| "BROWSER_USE_API_KEY fehlt".to_string())?;
             let base = cfg_or_env(configs, "browser.browser_use_api_url", "BROWSER_USE_API_URL")
                 .unwrap_or_else(|| "https://api.browser-use.com".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(20, pinned.as_ref())?;
             let url = format!("{}/api/v2/browsers", base_url.as_str().trim_end_matches('/'));
             let resp = client
                 .post(&url)
@@ -160,7 +196,8 @@ pub async fn create_cloud_browser_session(
                 .ok_or_else(|| "FIRECRAWL_API_KEY fehlt".to_string())?;
             let base = cfg_or_env(configs, "browser.firecrawl_api_url", "FIRECRAWL_API_URL")
                 .unwrap_or_else(|| "https://api.firecrawl.dev".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(20, pinned.as_ref())?;
             let url = format!("{}/v1/browser/session", base_url.as_str().trim_end_matches('/'));
             let resp = client
                 .post(&url)
@@ -186,7 +223,8 @@ pub async fn create_cloud_browser_session(
     }
 }
 
-/// Schließt (best-effort) eine Cloud-Browser-Session bei `browser_exec(action="close")`.
+/// Schließt eine Cloud-Browser-Session bei `browser_exec(action="close")` oder Rollback;
+/// gibt bei Nicht-2xx-Antworten `Err` zurück.
 pub async fn close_cloud_browser_session(
     provider: &str,
     session_id: &str,
@@ -204,11 +242,6 @@ pub async fn close_cloud_browser_session(
     let allow_private = configs
         .get("browser.allow_private_endpoints")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
     match provider.trim().to_ascii_lowercase().as_str() {
         "browserbase" => {
             let api_key = cfg_or_env(configs, "BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY")
@@ -218,7 +251,8 @@ pub async fn close_cloud_browser_session(
                     .unwrap_or_default();
             let base = cfg_or_env(configs, "browser.browserbase_api_url", "BROWSERBASE_API_URL")
                 .unwrap_or_else(|| "https://api.browserbase.com".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(10, pinned.as_ref())?;
             let url = format!(
                 "{}/v1/sessions/{}",
                 base_url.as_str().trim_end_matches('/'),
@@ -228,13 +262,22 @@ pub async fn close_cloud_browser_session(
             if !project_id.is_empty() {
                 body["projectId"] = json!(project_id);
             }
-            let _ = client
+            let resp = client
                 .post(&url)
                 .header("x-bb-api-key", &api_key)
                 .json(&body)
                 .send()
                 .await
                 .map_err(|e| format!("Browserbase-Close fehlgeschlagen: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Browserbase-Close HTTP {}: {}",
+                    status.as_u16(),
+                    text
+                ));
+            }
             Ok(())
         }
         "browser_use" | "browseruse" => {
@@ -242,19 +285,29 @@ pub async fn close_cloud_browser_session(
                 .ok_or_else(|| "BROWSER_USE_API_KEY fehlt".to_string())?;
             let base = cfg_or_env(configs, "browser.browser_use_api_url", "BROWSER_USE_API_URL")
                 .unwrap_or_else(|| "https://api.browser-use.com".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(10, pinned.as_ref())?;
             let url = format!(
                 "{}/api/v2/browsers/{}",
                 base_url.as_str().trim_end_matches('/'),
                 sid
             );
-            let _ = client
+            let resp = client
                 .delete(&url)
                 .header("X-Browser-Use-API-Key", &api_key)
                 .bearer_auth(&api_key)
                 .send()
                 .await
                 .map_err(|e| format!("Browser-Use-Close fehlgeschlagen: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Browser-Use-Close HTTP {}: {}",
+                    status.as_u16(),
+                    text
+                ));
+            }
             Ok(())
         }
         "firecrawl" => {
@@ -262,18 +315,28 @@ pub async fn close_cloud_browser_session(
                 .ok_or_else(|| "FIRECRAWL_API_KEY fehlt".to_string())?;
             let base = cfg_or_env(configs, "browser.firecrawl_api_url", "FIRECRAWL_API_URL")
                 .unwrap_or_else(|| "https://api.firecrawl.dev".to_string());
-            let base_url = validate_cloud_url(&base, allow_private).await?;
+            let (base_url, pinned) = validate_cloud_url(&base, allow_private).await?;
+            let client = build_cloud_client(10, pinned.as_ref())?;
             let url = format!(
                 "{}/v1/browser/session/{}",
                 base_url.as_str().trim_end_matches('/'),
                 sid
             );
-            let _ = client
+            let resp = client
                 .delete(&url)
                 .bearer_auth(&api_key)
                 .send()
                 .await
                 .map_err(|e| format!("Firecrawl-Close fehlgeschlagen: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Firecrawl-Close HTTP {}: {}",
+                    status.as_u16(),
+                    text
+                ));
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -444,5 +507,55 @@ mod tests {
         cfgs.insert("browser.browserbase_api_url".into(), format!("http://127.0.0.1:{port}"));
         let err = create_cloud_browser_session(&cfgs, Some("browserbase")).await.unwrap_err();
         assert!(err.contains("429") || err.contains("Browserbase"), "{err}");
+
+        // close_cloud_browser_session must return Err on non-2xx responses
+        let close_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let close_port = close_l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut sock, _)) = close_l.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"fail\"}")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+        let mut close_cfgs = HashMap::new();
+        close_cfgs.insert("browser.allow_private_endpoints".into(), "true".into());
+        close_cfgs.insert("BROWSERBASE_API_KEY".into(), "bb-k".into());
+        close_cfgs.insert("browser.browserbase_api_url".into(), format!("http://127.0.0.1:{close_port}"));
+        close_cfgs.insert("BROWSER_USE_API_KEY".into(), "bu-k".into());
+        close_cfgs.insert("browser.browser_use_api_url".into(), format!("http://127.0.0.1:{close_port}"));
+        close_cfgs.insert("FIRECRAWL_API_KEY".into(), "fc-k".into());
+        close_cfgs.insert("browser.firecrawl_api_url".into(), format!("http://127.0.0.1:{close_port}"));
+        for prov in ["browserbase", "browser_use", "firecrawl"] {
+            let cerr = close_cloud_browser_session(prov, "sess_fail", &close_cfgs)
+                .await
+                .unwrap_err();
+            assert!(cerr.contains("500"), "{prov}: {cerr}");
+        }
+
+        // Trailing dots, case-insensitive .LOCAL/*.localhost, metadata.goog, @ userinfo, unresolvable DNS
+        for bad_url in [
+            "http://localhost.:8080",
+            "http://SUB.LOCALHOST.",
+            "http://node.LOCAL.",
+            "http://metadata.goog.",
+            "https://user:pass@api.browserbase.com",
+            "https://unresolvable-cloud-browser-host-998877.invalid",
+        ] {
+            let mut c = HashMap::new();
+            c.insert("BROWSERBASE_API_KEY".into(), "k".into());
+            c.insert("browser.browserbase_api_url".into(), bad_url.into());
+            assert!(
+                create_cloud_browser_session(&c, Some("browserbase"))
+                    .await
+                    .is_err(),
+                "must reject {bad_url}"
+            );
+        }
     }
 }

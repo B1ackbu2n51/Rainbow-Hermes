@@ -10,6 +10,8 @@ use super::types::{
 };
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 
+const MAX_PLATFORM_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+
 impl GatewayServer {
     pub(super) async fn ws_events_handler(
         ws: WebSocketUpgrade,
@@ -357,11 +359,20 @@ impl GatewayServer {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(slack) = &ps.slack_adapter else {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
+        let (slack, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.slack_adapter.clone(), ps.runner.clone())
+        };
+        let Some(slack) = slack else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 Json(json!({ "error": "Slack ist nicht aktiviert" })),
@@ -375,22 +386,35 @@ impl GatewayServer {
             .get("x-slack-signature")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        match slack.process_event(timestamp, signature, &body) {
-            Ok(hermes_platforms::slack::SlackIngress::Challenge(challenge)) => (
+        if !slack.verify_signature(timestamp, signature, &body) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({ "error": "ungültige Slack-Signature" })),
+            );
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges JSON" })),
+            );
+        };
+        match v["type"].as_str() {
+            Some("url_verification") => (
                 axum::http::StatusCode::OK,
-                Json(json!({ "challenge": challenge })),
+                Json(json!({
+                    "challenge": v["challenge"].as_str().unwrap_or_default()
+                })),
             ),
-            Ok(hermes_platforms::slack::SlackIngress::Message(msg)) => {
-                if let Some(runner) = &ps.runner {
-                    runner.push_message(msg);
+            Some("event_callback") => {
+                if let (Some(msg), Some(r)) = (
+                    hermes_platforms::slack::SlackAdapter::normalize_event(&v["event"]),
+                    runner,
+                ) {
+                    r.push_message(msg);
                 }
                 (axum::http::StatusCode::OK, Json(json!({})))
             }
-            Ok(_) => (axum::http::StatusCode::OK, Json(json!({}))),
-            Err(e) => (
-                axum::http::StatusCode::FORBIDDEN,
-                Json(json!({ "error": e })),
-            ),
+            _ => (axum::http::StatusCode::OK, Json(json!({}))),
         }
     }
 
@@ -398,11 +422,14 @@ impl GatewayServer {
         State(state): State<AppState>,
         Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> (axum::http::StatusCode, String) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(wa) = &ps.whatsapp_cloud_adapter else {
+        let wa = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ps.whatsapp_cloud_adapter.clone()
+        };
+        let Some(wa) = wa else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 "whatsapp_cloud nicht aktiviert".to_string(),
@@ -423,11 +450,20 @@ impl GatewayServer {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(wa) = &ps.whatsapp_cloud_adapter else {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
+        let (wa, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.whatsapp_cloud_adapter.clone(), ps.runner.clone())
+        };
+        let Some(wa) = wa else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 Json(json!({ "error": "whatsapp_cloud nicht aktiviert" })),
@@ -437,20 +473,25 @@ impl GatewayServer {
             .get("x-hub-signature-256")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        match wa.process_webhook(sig, &body) {
-            Ok(msgs) => {
-                if let Some(runner) = &ps.runner {
-                    for m in msgs {
-                        runner.push_message(m);
-                    }
-                }
-                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
-            }
-            Err(e) => (
+        if !wa.verify_signature(sig, &body) {
+            return (
                 axum::http::StatusCode::FORBIDDEN,
-                Json(json!({ "error": e })),
-            ),
+                Json(json!({ "error": "Ungültige oder fehlende X-Hub-Signature-256" })),
+            );
         }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges Webhook-JSON" })),
+            );
+        };
+        let msgs = wa.parse_webhook_payload(&v);
+        if let Some(r) = runner {
+            for m in msgs {
+                r.push_message(m);
+            }
+        }
+        (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
     }
 
     pub(super) async fn line_webhook_handler(
@@ -458,11 +499,20 @@ impl GatewayServer {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(line) = &ps.line_adapter else {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
+        let (line, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.line_adapter.clone(), ps.runner.clone())
+        };
+        let Some(line) = line else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 Json(json!({ "error": "line nicht aktiviert" })),
@@ -472,20 +522,25 @@ impl GatewayServer {
             .get("x-line-signature")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        match line.process_webhook(sig, &body) {
-            Ok(msgs) => {
-                if let Some(runner) = &ps.runner {
-                    for m in msgs {
-                        runner.push_message(m);
-                    }
-                }
-                (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
-            }
-            Err(e) => (
+        if !line.verify_signature(sig, &body) {
+            return (
                 axum::http::StatusCode::FORBIDDEN,
-                Json(json!({ "error": e })),
-            ),
+                Json(json!({ "error": "Ungültige oder fehlende X-Line-Signature" })),
+            );
         }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges LINE JSON" })),
+            );
+        };
+        let msgs = line.parse_events(&v);
+        if let Some(r) = runner {
+            for m in msgs {
+                r.push_message(m);
+            }
+        }
+        (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
     }
 
     pub(super) async fn teams_messages_handler(
@@ -493,6 +548,12 @@ impl GatewayServer {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
         let (teams, runner) = {
             let ps = state
                 .platform_state
@@ -506,14 +567,20 @@ impl GatewayServer {
                 Json(json!({ "error": "teams nicht aktiviert" })),
             );
         };
+        let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let sec_h = headers.get("x-teams-secret").and_then(|v| v.to_str().ok());
+        if !teams.verify_inbound_auth(auth_h, sec_h) {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Teams Webhook-Authentifizierung fehlgeschlagen" })),
+            );
+        }
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Ungültiges JSON" })),
             );
         };
-        let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
-        let sec_h = headers.get("x-teams-secret").and_then(|v| v.to_str().ok());
         match teams.handle_activity(&v, auth_h, sec_h).await {
             Ok(maybe_msg) => {
                 if let (Some(msg), Some(r)) = (maybe_msg, runner) {
@@ -533,11 +600,20 @@ impl GatewayServer {
         headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(gchat) = &ps.google_chat_adapter else {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
+        let (gchat, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.google_chat_adapter.clone(), ps.runner.clone())
+        };
+        let Some(gchat) = gchat else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 Json(json!({ "error": "google_chat nicht aktiviert" })),
@@ -553,7 +629,7 @@ impl GatewayServer {
         let tok_h = headers.get("x-goog-chat-token").and_then(|v| v.to_str().ok());
         match gchat.handle_event(&v, auth_h, tok_h) {
             Ok(maybe_msg) => {
-                if let (Some(msg), Some(r)) = (maybe_msg, &ps.runner) {
+                if let (Some(msg), Some(r)) = (maybe_msg, runner) {
                     r.push_message(msg);
                 }
                 (axum::http::StatusCode::OK, Json(json!({ "ok": true })))
@@ -571,20 +647,23 @@ impl GatewayServer {
         Query(params): Query<std::collections::HashMap<String, String>>,
         body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        let ps = state
-            .platform_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(bb) = &ps.bluebubbles_adapter else {
+        if body.len() > MAX_PLATFORM_WEBHOOK_BODY_BYTES {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Webhook-Payload überschreitet das Limit von 1 MiB" })),
+            );
+        }
+        let (bb, runner) = {
+            let ps = state
+                .platform_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ps.bluebubbles_adapter.clone(), ps.runner.clone())
+        };
+        let Some(bb) = bb else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
                 Json(json!({ "error": "bluebubbles nicht aktiviert" })),
-            );
-        };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "Ungültiges JSON" })),
             );
         };
         let auth_h = headers.get("authorization").and_then(|v| v.to_str().ok());
@@ -592,9 +671,21 @@ impl GatewayServer {
             .get("x-bluebubbles-password")
             .and_then(|v| v.to_str().ok());
         let q_pw = params.get("password").map(String::as_str);
+        if !bb.verify_webhook_auth(auth_h, sec_h, q_pw) {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "BlueBubbles Secret/Password ungültig oder nicht konfiguriert (fail-closed)" })),
+            );
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Ungültiges JSON" })),
+            );
+        };
         match bb.handle_webhook(&v, auth_h, sec_h, q_pw) {
             Ok(maybe_msg) => {
-                if let (Some(msg), Some(r)) = (maybe_msg, &ps.runner) {
+                if let (Some(msg), Some(r)) = (maybe_msg, runner) {
                     r.push_message(msg);
                 }
                 (axum::http::StatusCode::OK, Json(json!({ "ok": true })))

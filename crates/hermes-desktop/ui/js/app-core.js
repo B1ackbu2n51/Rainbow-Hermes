@@ -882,7 +882,7 @@
                         </div>
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
                             <span style="font-size:0.75rem; color:#94a3b8; font-weight:600;">UNIFIED DIFF:</span>
-                            <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="copyToClipboard(decodeURIComponent('${encodeURIComponent(diffText)}'))">📋 Diff kopieren</button>
+                            <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-copy-id="${registerCopyBuffer(diffText)}" onclick="copyStoredText(this.dataset.copyId)">📋 Diff kopieren</button>
                         </div>
                         <div style="flex:1; overflow-y:auto; background:#060911; border:1px solid #1e293b; border-radius:6px; padding:0.5rem; font-family:monospace; font-size:0.72rem;">
                             ${diffLinesHtml || '<div style="color:#64748b; font-style:italic;">Kein Diff-Inhalt vorhanden (nur ungetrackte Dateien).</div>'}
@@ -893,6 +893,26 @@
                 box.innerHTML = html;
             } catch (e) {
                 box.innerHTML = `<div style="color:#ef4444; font-size:0.75rem;">Fehler beim Laden von Git: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        const __hermesCopyBuffer = new Map();
+        let __hermesCopySeq = 0;
+
+        function registerCopyBuffer(text) {
+            const id = ++__hermesCopySeq;
+            __hermesCopyBuffer.set(id, String(text ?? ""));
+            if (__hermesCopyBuffer.size > 64) {
+                const oldest = __hermesCopyBuffer.keys().next().value;
+                __hermesCopyBuffer.delete(oldest);
+            }
+            return id;
+        }
+
+        function copyStoredText(id) {
+            const key = Number(id);
+            if (__hermesCopyBuffer.has(key)) {
+                copyToClipboard(__hermesCopyBuffer.get(key));
             }
         }
 
@@ -917,7 +937,8 @@
                     const parentDir = parts.length > 0 ? parts.join('/') : ".";
                     html += `
                         <div style="cursor:pointer; padding:3px 6px; border-radius:4px; color:#38bdf8; font-weight:600; display:flex; align-items:center; gap:6px; background:rgba(56,189,248,0.06); margin-bottom:4px;" 
-                             onclick="switchDirectory('${parentDir}')">
+                             data-dir-path="${escHtmlAttr(parentDir)}"
+                             onclick="switchDirectory(this.dataset.dirPath)">
                             <span>📁</span> .. (Übergeordnetes Verzeichnis)
                         </div>
                     `;
@@ -934,17 +955,17 @@
                         const targetPath = (currentWorkspacePath === "." || !currentWorkspacePath)
                             ? ent.name
                             : `${currentWorkspacePath.replace(/\\/g, '/')}/${ent.name}`;
-                        const escapedTarget = targetPath.replace(/'/g, "\\'");
-                        const clickAction = ent.is_dir
-                            ? `switchDirectory('${escapedTarget}')`
-                            : `previewFile('${escapedTarget}')`;
+                        const clickAttr = ent.is_dir
+                            ? 'onclick="switchDirectory(this.dataset.targetPath)"'
+                            : 'onclick="previewFile(this.dataset.targetPath)"';
                         const sizeStr = ent.is_dir ? '' : `<span style="font-size:0.65rem; color:#64748b; margin-left:auto;">${ent.size > 1024 ? Math.round(ent.size/1024) + ' KB' : ent.size + ' B'}</span>`;
 
                         html += `
                             <div style="cursor:pointer; padding:3px 6px; border-radius:4px; display:flex; align-items:center; gap:6px;" 
                                  onmouseover="this.style.background='rgba(56,189,248,0.1)'" 
                                  onmouseout="this.style.background='transparent'" 
-                                 onclick="${clickAction}">
+                                 data-target-path="${escHtmlAttr(targetPath)}"
+                                 ${clickAttr}>
                                 <span>${icon}</span>
                                 <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(ent.name)}</span>
                                 ${sizeStr}
@@ -998,7 +1019,7 @@
                                 <span style="font-size:0.68rem; color:#64748b; margin-left:4px;">(${lineCount} Z., ${sizeStr})</span>
                             </div>
                             <div style="display:flex; gap:4px;">
-                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="copyToClipboard(decodeURIComponent('${encodeURIComponent(fileContent)}'))" title="Inhalt kopieren">📋</button>
+                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-copy-id="${registerCopyBuffer(fileContent)}" onclick="copyStoredText(this.dataset.copyId)" title="Inhalt kopieren">📋</button>
                                 <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="switchSideToolTab('files')" title="Zurück zur Dateiliste">✕ Zurück</button>
                             </div>
                         </div>
@@ -1041,7 +1062,13 @@
         }
 
         function escHtmlAttr(s) {
-            return escapeHtml(String(s || '')).replace(/"/g, '&quot;');
+            return String(s ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')
+                .replace(/`/g, '&#96;');
         }
 
         function getSessionDisplayTitle(sid, fallbackTitle) {
@@ -1233,10 +1260,10 @@
                 const isBusy = typeof isSessionTurnRunning === 'function' && isSessionTurnRunning(tab.sessionId);
                 const displayTitle = getSessionDisplayTitle(tab.sessionId, tab.title);
                 html += `
-                    <div class="chat-tab ${isActive ? 'active' : ''}" data-tab-idx="${idx}" data-sid="${escHtmlAttr(tab.sessionId)}" onclick="switchChatTab(${idx})" draggable="true" ondragstart="tabDragStart(event, ${idx})" ondragover="event.preventDefault()" ondrop="tabDrop(event, ${idx})" title="Klicken: fokussieren • Doppelklick: umbenennen • Rechtsklick: Menü • Ziehen: neu anordnen">
+                    <div class="chat-tab ${isActive ? 'active' : ''}" data-tab-idx="${idx}" data-sid="${escHtmlAttr(tab.sessionId)}" onclick="switchChatTab(Number(this.dataset.tabIdx))" draggable="true" ondragstart="tabDragStart(event, Number(this.dataset.tabIdx))" ondragover="event.preventDefault()" ondrop="tabDrop(event, Number(this.dataset.tabIdx))" title="Klicken: fokussieren • Doppelklick: umbenennen • Rechtsklick: Menü • Ziehen: neu anordnen">
                         ${isBusy ? '<span class="tab-busy-dot" title="Antwort wird generiert..."></span>' : '<span>💬</span>'}
-                        <span class="tab-title" ondblclick="event.stopPropagation(); startInlineRenameTab(${idx})">${escapeHtml(displayTitle)}</span>
-                        ${chatTabs.length > 1 ? `<span class="chat-tab-close" onclick="closeChatTab(${idx}, event)">✕</span>` : ''}
+                        <span class="tab-title" data-tab-idx="${idx}" ondblclick="event.stopPropagation(); startInlineRenameTab(Number(this.dataset.tabIdx))">${escapeHtml(displayTitle)}</span>
+                        ${chatTabs.length > 1 ? `<span class="chat-tab-close" data-tab-idx="${idx}" onclick="closeChatTab(Number(this.dataset.tabIdx), event)">✕</span>` : ''}
                     </div>
                 `;
             });
@@ -1982,7 +2009,7 @@
                     <div class="chat-load-older-bar">
                         <span>⬆️ ${startIdx} ältere Nachricht(en) ausgeblendet (${curTab.messages.length - startIdx} von ${curTab.messages.length} sichtbar)</span>
                         <span style="display:flex; gap:0.4rem;">
-                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" onclick="loadOlderChatMessages(${CHAT_RENDER_WINDOW_SIZE})">+ Weitere ${nextBatch}</button>
+                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-batch-size="${CHAT_RENDER_WINDOW_SIZE}" onclick="loadOlderChatMessages(Number(this.dataset.batchSize))">+ Weitere ${nextBatch}</button>
                             <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" onclick="loadOlderChatMessages(Infinity)">Alle anzeigen</button>
                         </span>
                     </div>

@@ -265,22 +265,26 @@ pub fn set_xai_video_backend(backend: Arc<dyn XaiVideoBackend>) {
     *xai_backend_slot().lock().unwrap_or_else(|e| e.into_inner()) = backend;
 }
 
-fn check_media_api_url(raw: &str, allow_private: bool) -> Result<(), String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Ungültige Video-API-URL: {e}"))?;
-    if !matches!(url.scheme(), "https" | "http") {
-        return Err("Nur http/https erlaubt".to_string());
+async fn check_media_api_url(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(String, Option<(String, Vec<std::net::SocketAddr>)>), String> {
+    crate::image_generation::check_media_api_url(raw, allow_private)
+        .await
+        .map_err(|(msg, _)| msg)
+}
+
+fn default_video_model_for_provider(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "xai" => "grok-imagine-video",
+        "openai" => "sora-2",
+        "krea" => "krea-video",
+        "fal" => "fal-ai/kling-video/v1.6/standard/text-to-video",
+        "runway" => "gen3a_turbo",
+        "openrouter" => "google/veo-2",
+        "deepinfra" => "wan-ai/Wan2.1-T2V-14B",
+        _ => "grok-imagine-video",
     }
-    if let Some(h) = url.host_str()
-        && let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
-    {
-        if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
-            return Err("Cloud-Metadata-IP blockiert".to_string());
-        }
-        if !allow_private && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
-            return Err(format!("Private/Loopback-IP '{ip}' blockiert"));
-        }
-    }
-    Ok(())
 }
 
 /// Echtes Multi-Provider-Video-Backend (xAI, FAL, OpenRouter, DeepInfra, Runway, OpenAI, Krea).
@@ -357,31 +361,72 @@ impl MultiProviderVideoGen {
             let (base, key) = match norm.as_str() {
                 "xai" => (
                     "https://api.x.ai",
-                    self.resolve_key(&["XAI_API_KEY", "video_gen.xai_api_key"], "XAI_API_KEY"),
+                    self.resolve_key(
+                        &["XAI_API_KEY", "video_gen.xai_api_key", "video_generation.xai_api_key"],
+                        "XAI_API_KEY",
+                    ),
                 ),
                 "fal" => (
                     "https://fal.run",
-                    self.resolve_key(&["FAL_KEY", "video_gen.fal_api_key"], "FAL_KEY"),
+                    self.resolve_key(
+                        &["FAL_KEY", "video_gen.fal_api_key", "video_generation.fal_api_key"],
+                        "FAL_KEY",
+                    ),
                 ),
                 "runway" => (
                     "https://api.dev.runwayml.com",
-                    self.resolve_key(&["RUNWAY_API_KEY", "video_gen.runway_api_key"], "RUNWAY_API_KEY"),
+                    self.resolve_key(
+                        &[
+                            "RUNWAY_API_KEY",
+                            "video_gen.runway_api_key",
+                            "video_generation.runway_api_key",
+                        ],
+                        "RUNWAY_API_KEY",
+                    ),
                 ),
                 "openrouter" => (
                     "https://openrouter.ai/api",
-                    self.resolve_key(&["OPENROUTER_API_KEY", "video_gen.openrouter_api_key"], "OPENROUTER_API_KEY"),
+                    self.resolve_key(
+                        &[
+                            "OPENROUTER_API_KEY",
+                            "video_gen.openrouter_api_key",
+                            "video_generation.openrouter_api_key",
+                        ],
+                        "OPENROUTER_API_KEY",
+                    ),
                 ),
                 "deepinfra" => (
                     "https://api.deepinfra.com",
-                    self.resolve_key(&["DEEPINFRA_API_KEY", "video_gen.deepinfra_api_key"], "DEEPINFRA_API_KEY"),
+                    self.resolve_key(
+                        &[
+                            "DEEPINFRA_API_KEY",
+                            "video_gen.deepinfra_api_key",
+                            "video_generation.deepinfra_api_key",
+                        ],
+                        "DEEPINFRA_API_KEY",
+                    ),
                 ),
                 "openai" => (
                     "https://api.openai.com",
-                    self.resolve_key(&["OPENAI_API_KEY", "video_gen.openai_api_key"], "OPENAI_API_KEY"),
+                    self.resolve_key(
+                        &[
+                            "OPENAI_API_KEY",
+                            "video_gen.openai_api_key",
+                            "video_generation.openai_api_key",
+                        ],
+                        "OPENAI_API_KEY",
+                    ),
                 ),
                 "krea" => (
                     "https://api.krea.ai",
-                    self.resolve_key(&["KREA_API_KEY", "video_gen.krea_api_key"], "KREA_API_KEY"),
+                    self.resolve_key(
+                        &[
+                            "KREA_API_KEY",
+                            "video_gen.krea_api_key",
+                            "video_generation.krea_api_key",
+                        ],
+                        "KREA_API_KEY",
+                    ),
                 ),
                 _ => continue,
             };
@@ -408,6 +453,12 @@ impl VideoGenProvider for MultiProviderVideoGen {
     }
 
     fn default_model(&self) -> String {
+        if let Some((pid, _, _)) = self.resolve_provider() {
+            return default_video_model_for_provider(&pid).to_string();
+        }
+        if let Some(pref) = self.preferred_provider.as_deref() {
+            return default_video_model_for_provider(pref).to_string();
+        }
         "grok-imagine-video".to_string()
     }
 
@@ -422,13 +473,18 @@ impl VideoGenProvider for MultiProviderVideoGen {
         let prompt_s = prompt.to_string();
         let kw = kwargs.clone();
         let allow_priv = self.allow_private_endpoints;
+        let provider_default_model = default_video_model_for_provider(&pid);
         crate::image_generation::run_sync_http(async move {
-            check_media_api_url(&base, allow_priv).map_err(|e| (e, "ssrf".into()))?;
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| (e.to_string(), "client".into()))?;
+            let (base, pinned) = check_media_api_url(&base, allow_priv)
+                .await
+                .map_err(|e| (e, "ssrf".into()))?;
+            let client = crate::image_generation::build_pinned_media_client(120, pinned.as_ref())
+                .map_err(|e| (e, "client".into()))?;
+            let effective_model = match kw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(m) if pid != "xai" && m == "grok-imagine-video" => provider_default_model,
+                Some(m) => m,
+                None => provider_default_model,
+            };
             let (url, auth_hdr, mut payload) = match pid.as_str() {
                 "fal" => (
                     format!("{base}/fal-ai/kling-video/v1.6/standard/text-to-video"),
@@ -438,15 +494,62 @@ impl VideoGenProvider for MultiProviderVideoGen {
                 "runway" => (
                     format!("{base}/v1/image_to_video"),
                     format!("Bearer {key}"),
-                    json!({ "promptText": prompt_s }),
+                    json!({ "model": effective_model, "promptText": prompt_s }),
                 ),
+                "openai" => {
+                    let ar = kw["aspect_ratio"].as_str().unwrap_or("16:9");
+                    let res = kw["resolution"].as_str().unwrap_or("720p");
+                    let size = match (ar, res) {
+                        ("9:16", "1080p") => "1080x1920",
+                        ("9:16", _) => "720x1280",
+                        ("1:1", _) => "1024x1024",
+                        (_, "1080p") => "1920x1080",
+                        _ => "1280x720",
+                    };
+                    let mut obj = json!({
+                        "model": effective_model,
+                        "prompt": prompt_s,
+                        "size": size,
+                    });
+                    if let Some(d) = kw.get("duration").and_then(Value::as_i64) {
+                        obj["seconds"] = json!(d);
+                    }
+                    if let Some(img) = kw.get("image_url").and_then(Value::as_str) {
+                        obj["input_reference"] = json!(img);
+                    }
+                    (
+                        format!("{base}/v1/videos/generations"),
+                        format!("Bearer {key}"),
+                        obj,
+                    )
+                }
+                "krea" => {
+                    let mut obj = json!({
+                        "model": effective_model,
+                        "prompt": prompt_s,
+                    });
+                    for k in ["duration", "aspect_ratio", "image_url", "seed"] {
+                        if let Some(v) = kw.get(k)
+                            && !v.is_null()
+                        {
+                            obj[k] = v.clone();
+                        }
+                    }
+                    (
+                        format!("{base}/v1/videos/generations"),
+                        format!("Bearer {key}"),
+                        obj,
+                    )
+                }
                 _ => (
                     format!("{base}/v1/videos/generations"),
                     format!("Bearer {key}"),
-                    json!({ "model": kw["model"].as_str().unwrap_or("grok-imagine-video"), "prompt": prompt_s }),
+                    json!({ "model": effective_model, "prompt": prompt_s }),
                 ),
             };
-            if let (Some(dst), Some(src)) = (payload.as_object_mut(), kw.as_object()) {
+            if !matches!(pid.as_str(), "openai" | "krea")
+                && let (Some(dst), Some(src)) = (payload.as_object_mut(), kw.as_object())
+            {
                 for k in ["duration", "aspect_ratio", "resolution", "image_url", "negative_prompt", "seed", "audio"] {
                     if let Some(v) = src.get(k) && !v.is_null() {
                         dst.insert(k.to_string(), v.clone());
@@ -511,10 +614,17 @@ impl HttpXaiVideoBackend {
         Self {
             api_key_override: get(&[
                 "video_gen.xai_api_key",
+                "video_generation.xai_api_key",
                 "XAI_API_KEY",
                 "video_gen.api_key",
+                "video_generation.api_key",
             ]),
-            base_url_override: get(&["video_gen.xai_base_url", "video_gen.base_url"]),
+            base_url_override: get(&[
+                "video_gen.xai_base_url",
+                "video_generation.xai_base_url",
+                "video_gen.base_url",
+                "video_generation.base_url",
+            ]),
             allow_private_endpoints: allow_private,
             config_overrides: configs.clone(),
         }
@@ -525,11 +635,20 @@ impl HttpXaiVideoBackend {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                self.config_overrides
-                    .get("XAI_API_KEY")
-                    .or_else(|| self.config_overrides.get("video_gen.xai_api_key"))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                [
+                    "XAI_API_KEY",
+                    "video_gen.xai_api_key",
+                    "video_generation.xai_api_key",
+                    "video_gen.api_key",
+                    "video_generation.api_key",
+                ]
+                .iter()
+                .find_map(|k| {
+                    self.config_overrides
+                        .get(*k)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
             })
             .or_else(|| {
                 std::env::var("XAI_API_KEY")
@@ -556,12 +675,11 @@ impl HttpXaiVideoBackend {
         let allow_priv = self.allow_private_endpoints;
         let p = path.to_string();
         match crate::image_generation::run_sync_http(async move {
-            check_media_api_url(&base, allow_priv).map_err(|e| (e, "ssrf".into()))?;
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| (e.to_string(), "client".into()))?;
+            let (base, pinned) = check_media_api_url(&base, allow_priv)
+                .await
+                .map_err(|e| (e, "ssrf".into()))?;
+            let client = crate::image_generation::build_pinned_media_client(120, pinned.as_ref())
+                .map_err(|e| (e, "client".into()))?;
             let resp = client
                 .post(format!("{base}{p}"))
                 .bearer_auth(&key)
@@ -1344,5 +1462,40 @@ mod tests {
         ssrf_cfg.insert("video_gen.base_url".into(), "http://169.254.169.254".into());
         let blocked: Value = serde_json::from_str(&run_video_generate_with_configs(&json!({"prompt":"hi"}), &ssrf_cfg)).unwrap();
         assert_eq!(blocked["success"], false);
+
+        // video_generation.<prov>_api_key aliases + provider-appropriate models (never grok-imagine-video on openai/krea)
+        let mut oa_alias = std::collections::HashMap::new();
+        oa_alias.insert("video_generation.provider".into(), "openai".into());
+        oa_alias.insert("video_generation.openai_api_key".into(), "oa-alias-k".into());
+        let oa_gen = MultiProviderVideoGen::from_configs(&oa_alias);
+        assert!(oa_gen.is_available());
+        assert_eq!(oa_gen.default_model(), "sora-2");
+
+        let mut kr_alias = std::collections::HashMap::new();
+        kr_alias.insert("video_generation.provider".into(), "krea".into());
+        kr_alias.insert("video_generation.krea_api_key".into(), "kr-alias-k".into());
+        let kr_gen = MultiProviderVideoGen::from_configs(&kr_alias);
+        assert!(kr_gen.is_available());
+        assert_eq!(kr_gen.default_model(), "krea-video");
+
+        let mut xai_alias = std::collections::HashMap::new();
+        xai_alias.insert("video_generation.xai_api_key".into(), "xai-alias-k".into());
+        assert!(HttpXaiVideoBackend::from_configs(&xai_alias).has_credentials());
+
+        // SSRF hostnames/userinfo/trailing-dot checks on video_generation
+        for bad_base in [
+            "http://localhost:9000",
+            "http://sub.localhost.",
+            "http://nas.local.",
+            "http://metadata.goog.",
+            "https://evil@api.x.ai",
+        ] {
+            let mut c = std::collections::HashMap::new();
+            c.insert("video_generation.provider".into(), "openai".into());
+            c.insert("video_generation.openai_api_key".into(), "k".into());
+            c.insert("video_generation.base_url".into(), bad_base.into());
+            let r: Value = serde_json::from_str(&run_video_generate_with_configs(&json!({"prompt":"hi"}), &c)).unwrap();
+            assert_eq!(r["success"], false, "{bad_base}");
+        }
     }
 }

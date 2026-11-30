@@ -27,6 +27,29 @@ use std::sync::Arc;
 mod helpers;
 pub(crate) use helpers::*;
 
+fn resolve_relative_against_project(
+    raw_path: &str,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_rel = !std::path::Path::new(trimmed).is_absolute()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+    if is_rel
+        && let Some(ref base) = guardrails.project_dir
+        && !base.trim().is_empty()
+    {
+        return std::path::Path::new(base.trim())
+            .join(trimmed)
+            .to_string_lossy()
+            .into_owned();
+    }
+    trimmed.to_string()
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_tool_guarded_inner(
@@ -92,7 +115,9 @@ async fn execute_tool_guarded_inner(
 
     // Live-Sync: Falls in der StateDb zur Laufzeit (z. B. per Klick auf den Statusbar-Button
     // #sb-approval mitten in einem laufenden Turn) ein Freigabemodus oder Yolo-Mode gesetzt wurde,
-    // hat dieser sofort Vorrang vor dem beim Turn-Start gecachten Wert.
+    // hat dieser im lokalen UI Vorrang. Bei externen Protokoll-Sessions (`mcp-server`, `acp*`)
+    // darf weder `live_db_mode` noch `security.yolo_mode` den vom Caller gesetzten `approval_mode`
+    // herabstufen (`Manual > Smart > Auto`, und `effective_yolo = false` außer bei `caller_mode == Auto`).
     let live_db_mode = db
         .get_config("security.approval_mode")
         .ok()
@@ -101,16 +126,44 @@ async fn execute_tool_guarded_inner(
         .or_else(|| db.get_config("approvals.mode").ok().flatten())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let has_live_ui_hook = live_db_mode.is_some() && clarify_lock(&AGENT_EVENT_HOOK).is_some();
-    let effective_approval_mode = live_db_mode.as_deref().unwrap_or(approval_mode);
-    let effective_yolo = db
+    let is_external_protocol_session =
+        session_id == "mcp-server" || session_id.starts_with("acp");
+    let caller_mode = approval::ApprovalMode::parse(approval_mode);
+    let mode_strictness = |m: approval::ApprovalMode| -> u8 {
+        match m {
+            approval::ApprovalMode::Auto => 0,
+            approval::ApprovalMode::Smart => 1,
+            approval::ApprovalMode::Manual => 2,
+        }
+    };
+    let parsed_mode = match live_db_mode.as_deref() {
+        Some(db_m) => {
+            let db_parsed = approval::ApprovalMode::parse(db_m);
+            if is_external_protocol_session
+                && mode_strictness(db_parsed) < mode_strictness(caller_mode)
+            {
+                caller_mode
+            } else {
+                db_parsed
+            }
+        }
+        None => caller_mode,
+    };
+    let has_live_ui_hook = !is_external_protocol_session
+        && live_db_mode.is_some()
+        && clarify_lock(&AGENT_EVENT_HOOK).is_some();
+    let raw_effective_yolo = db
         .get_config("security.yolo_mode")
         .ok()
         .flatten()
         .map(|v| v == "true" || v == "1")
         .unwrap_or(yolo);
+    let effective_yolo = if is_external_protocol_session {
+        caller_mode == approval::ApprovalMode::Auto && raw_effective_yolo
+    } else {
+        raw_effective_yolo
+    };
 
-    let parsed_mode = approval::ApprovalMode::parse(effective_approval_mode);
     let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
     let is_trust_mode = parsed_mode == approval::ApprovalMode::Auto;
     let is_smart_mode = parsed_mode == approval::ApprovalMode::Smart;
@@ -144,7 +197,7 @@ async fn execute_tool_guarded_inner(
             }
         }
     } else if matches!(name, "fs_write" | "patch") {
-        let path = args["path"].as_str().unwrap_or("");
+        let path = args["path"].as_str().map(str::trim).unwrap_or("");
         if !path.is_empty()
             && let Err(e) = guardrails.write_allowed(path)
         {
@@ -187,22 +240,45 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), e);
         }
     } else if matches!(name, "yb_send_dm" | "yb_send_sticker") {
+        let check_yb_media_path = |raw_p: &str| -> std::result::Result<(), String> {
+            let trimmed = raw_p.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            guardrails.read_allowed(trimmed)?;
+            let expanded = hermes_tools::yuanbao::expand_user(trimmed);
+            if expanded != trimmed {
+                guardrails.read_allowed(&expanded)?;
+            }
+            Ok(())
+        };
         for candidate in [args["path"].as_str(), args["image_path"].as_str()]
             .into_iter()
             .flatten()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
         {
-            if let Err(e) = guardrails.read_allowed(candidate) {
+            if let Err(e) = check_yb_media_path(candidate) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
             }
         }
         if let Some(arr) = args["media_files"].as_array() {
             for item in arr {
-                if let Some(p) = item["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && let Err(e) = guardrails.read_allowed(p)
+                let candidate = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_array().and_then(|a| a.first()).and_then(Value::as_str));
+                if let Some(p) = candidate
+                    && let Err(e) = check_yb_media_path(p)
                 {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            }
+        }
+        if let Some(msg) = args["message"].as_str() {
+            let (embedded, _) = hermes_tools::extract_media(msg);
+            for (media_path, _) in embedded {
+                if let Err(e) = check_yb_media_path(&media_path) {
                     audit_guardrail_block(db, session_id, name, "mutating", &e);
                     return (name.to_string(), e);
                 }
@@ -232,13 +308,22 @@ async fn execute_tool_guarded_inner(
             .or_else(|| args["image_path"].as_str())
             .unwrap_or("")
             .trim();
-        if img_ref.starts_with("http://") || img_ref.starts_with("https://") {
+        let is_http = img_ref
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || img_ref
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        let is_data = img_ref
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+        if is_http {
             if let Err(e) = guardrails.check_url(img_ref) {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
         } else if !img_ref.is_empty()
-            && !img_ref.starts_with("data:")
+            && !is_data
             && let Err(e) = guardrails.read_allowed(img_ref)
         {
             audit_guardrail_block(db, session_id, name, "safe", &e);
@@ -393,6 +478,21 @@ async fn execute_tool_guarded_inner(
                 }
                 Ok(IsolatedCommand::Local(cmd_to_run)) => {
                     let configs = db.get_all_configs().unwrap_or_default();
+                    let raw_sb_backend = configs
+                        .get("permissions.sandbox_backend")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(raw_sb_backend.as_str(), "docker" | "podman")
+                        && let Some(raw_img) = configs.get("permissions.sandbox_image")
+                        && let Err(img_err) =
+                            hermes_tools::sandbox::validate_container_image(raw_img)
+                    {
+                        audit_guardrail_block(db, session_id, name, "dangerous", &img_err);
+                        return (
+                            format!("Befehl blockiert ({}): {}", raw_sb_backend, raw_cmd),
+                            format!("Fehler: {}", img_err),
+                        );
+                    }
                     let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
                     let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                         .with_working_dir(dir);
@@ -536,11 +636,12 @@ async fn execute_tool_guarded_inner(
                         let configs = db.get_all_configs().unwrap_or_default();
                         let timeout_secs = args["timeout"].as_u64().unwrap_or(120).clamp(5, 600);
                         let cwd_opt = dir.map(str::to_string);
-                        let remote_cfg = hermes_tools::remote_env::RemoteExecConfig::from_configs(
+                        let mut remote_cfg = hermes_tools::remote_env::RemoteExecConfig::from_configs(
                             &configs,
                             cwd_opt,
                             timeout_secs,
                         );
+                        remote_cfg.backend = remote_backend.clone();
                         match hermes_tools::remote_env::exec_remote(raw_cmd, &remote_cfg).await {
                             Ok(res) => {
                                 let combined = match (res.stdout.is_empty(), res.stderr.is_empty()) {
@@ -701,8 +802,13 @@ async fn execute_tool_guarded_inner(
             }
         }
         "fs_list" => {
-            let path = args["path"].as_str().unwrap_or(".");
-            match std::fs::read_dir(path) {
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let resolved_path = resolve_relative_against_project(path, guardrails);
+            match std::fs::read_dir(&resolved_path) {
                 Ok(entries) => {
                     let mut files = Vec::new();
                     let mut dirs = Vec::new();
@@ -736,7 +842,8 @@ async fn execute_tool_guarded_inner(
             }
         }
         "fs_read" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = args["path"].as_str().map(str::trim).unwrap_or("");
+            let resolved_path = resolve_relative_against_project(path, guardrails);
             let file_read_max_chars: usize = db
                 .get_config("file_read_max_chars")
                 .ok()
@@ -746,8 +853,8 @@ async fn execute_tool_guarded_inner(
                 .unwrap_or(128_000);
             let effective_max_bytes = max_bytes.max(16_000).min(file_read_max_chars.saturating_mul(4).max(16_000));
             // Phase 1: Dokument-Extraktion (ipynb/docx/xlsx/sqlite) — wie Original read_file
-            if hermes_tools::doc_extract::is_extractable_document(path) {
-                return match hermes_tools::doc_extract::extract_document_text(path) {
+            if hermes_tools::doc_extract::is_extractable_document(&resolved_path) {
+                return match hermes_tools::doc_extract::extract_document_text(&resolved_path) {
                     Ok(text) => (
                         format!("fs_read: {} (document)", path),
                         ToolExecutor::clip_tool_output(&text, effective_max_bytes),
@@ -758,13 +865,13 @@ async fn execute_tool_guarded_inner(
                     ),
                 };
             }
-            match std::fs::read_to_string(path) {
+            match std::fs::read_to_string(&resolved_path) {
                 Ok(content) => {
-                    if std::path::Path::new(path)
+                    if std::path::Path::new(&resolved_path)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .is_some_and(|f| f.eq_ignore_ascii_case("SKILL.md"))
-                        && let Some(skill_name) = std::path::Path::new(path)
+                        && let Some(skill_name) = std::path::Path::new(&resolved_path)
                             .parent()
                             .and_then(|p| p.file_name())
                             .and_then(|s| s.to_str())
@@ -847,11 +954,12 @@ async fn execute_tool_guarded_inner(
             }
         }
         "fs_write" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = args["path"].as_str().map(str::trim).unwrap_or("");
+            let resolved_path = resolve_relative_against_project(path, guardrails);
             // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
             let content =
                 ToolExecutor::recover_escaped_newlines(args["content"].as_str().unwrap_or(""));
-            match std::fs::write(path, &content) {
+            match std::fs::write(&resolved_path, &content) {
                 Ok(_) => (
                     format!("fs_write: {}", path),
                     format!(
@@ -867,7 +975,11 @@ async fn execute_tool_guarded_inner(
             }
         }
         "git_status" => {
-            let path = args["path"].as_str().unwrap_or(".");
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
             // H-04: Pfad-Sanitizing verhindert Shell-Injection über das Tool-Argument
             let path_ok = !path.is_empty()
                 && path.len() <= 512
@@ -880,7 +992,7 @@ async fn execute_tool_guarded_inner(
             }
             match ToolExecutor::execute_command(
                 &format!("git -C \"{}\" status --short", path),
-                None,
+                guardrails.project_dir.as_deref(),
             )
             .await
             {
@@ -926,10 +1038,15 @@ async fn execute_tool_guarded_inner(
                 Some("files") => "files",
                 _ => "content",
             };
+            let raw_search_path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
             let opts = hermes_tools::SearchOptions {
                 pattern: pattern.to_string(),
                 target,
-                path: args["path"].as_str().unwrap_or(".").to_string(),
+                path: resolve_relative_against_project(raw_search_path, guardrails),
                 file_glob: args["file_glob"].as_str().map(String::from),
                 limit: args["limit"]
                     .as_u64()
@@ -948,7 +1065,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "patch" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = args["path"].as_str().map(str::trim).unwrap_or("");
+            let resolved_path = resolve_relative_against_project(path, guardrails);
             let old_s = args["old_string"].as_str().unwrap_or("");
             let new_s = args["new_string"].as_str().unwrap_or("");
             let replace_all = args["replace_all"].as_bool().unwrap_or(false);
@@ -958,7 +1076,7 @@ async fn execute_tool_guarded_inner(
                     "Fehler: 'path' und 'old_string' sind erforderlich".to_string(),
                 );
             }
-            let output = match hermes_tools::patch_file(path, old_s, new_s, replace_all) {
+            let output = match hermes_tools::patch_file(&resolved_path, old_s, new_s, replace_all) {
                 Ok(s) => s,
                 Err(e) => format!("Fehler: {}", e),
             };
@@ -1021,7 +1139,12 @@ async fn execute_tool_guarded_inner(
                     }
                 }
             }
-            if urls.is_empty() || urls.iter().any(|u| !u.starts_with("http")) {
+            if urls.is_empty()
+                || urls.iter().any(|u| {
+                    !(u.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                        || u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+                })
+            {
                 return (
                     "web_extract".to_string(),
                     "Fehler: 'url' oder 'urls' muss mit http(s):// beginnen".to_string(),
@@ -1370,6 +1493,28 @@ async fn execute_tool_guarded_inner(
                 Ok(())
             };
 
+            let has_symlink_on_path = |root: &std::path::Path, target: &std::path::Path| -> bool {
+                if std::fs::symlink_metadata(root)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                let mut cur = root.to_path_buf();
+                if let Ok(rel) = target.strip_prefix(root) {
+                    for comp in rel.components() {
+                        cur.push(comp.as_os_str());
+                        if std::fs::symlink_metadata(&cur)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+
             let result_val = match action.as_str() {
                 "scan" => {
                     if !skill_dir.exists() {
@@ -1392,14 +1537,16 @@ async fn execute_tool_guarded_inner(
                 }
                 "create" | "edit" | "write_file" => {
                     let content = args["content"].as_str().unwrap_or("");
+                    let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if content.trim().is_empty() {
                         json!({ "ok": false, "error": "Parameter 'content' fehlt." })
+                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                        json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if action == "create" && skill_dir.join("SKILL.md").exists() && !force {
                         json!({ "ok": false, "error": format!("Skill '{}' existiert bereits (nutze 'edit' oder force=true).", safe_name) })
                     } else if let Err(blocked) = check_content(content) {
                         blocked
                     } else {
-                        let dest = skill_dir.join(rel_file.replace('\\', "/"));
                         if let Some(parent) = dest.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -1428,6 +1575,8 @@ async fn execute_tool_guarded_inner(
                     let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if old_s.is_empty() {
                         json!({ "ok": false, "error": "Parameter 'old_string' fehlt." })
+                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                        json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if !dest.is_file() {
                         json!({ "ok": false, "error": format!("Datei '{}' nicht gefunden.", dest.display()) })
                     } else {
@@ -1457,6 +1606,8 @@ async fn execute_tool_guarded_inner(
                     let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if rel_file.eq_ignore_ascii_case("SKILL.md") {
                         json!({ "ok": false, "error": "SKILL.md kann nicht über remove_file gelöscht werden (nutze action='delete')." })
+                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                        json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if !dest.exists() {
                         json!({ "ok": false, "error": "Zieldatei existiert nicht." })
                     } else {
@@ -1469,6 +1620,8 @@ async fn execute_tool_guarded_inner(
                 "delete" => {
                     if !skill_dir.exists() {
                         json!({ "ok": false, "error": format!("Skill '{}' nicht gefunden.", safe_name) })
+                    } else if has_symlink_on_path(&skill_dir, &skill_dir) {
+                        json!({ "ok": false, "error": "Symlink-Skill-Verzeichnis abgelehnt." })
                     } else {
                         match std::fs::remove_dir_all(&skill_dir) {
                             Ok(()) => {
@@ -1517,7 +1670,9 @@ async fn execute_tool_guarded_inner(
 
         // ── WP-1.3a: Tools Batch B → hermes-tools modules (upstream canonical names) ──────────
         "vision_analyze" => {
-            let mut output = hermes_tools::run_vision_analyze(&args, Some(session_id)).await;
+            let mut output =
+                hermes_tools::run_vision_analyze_with_guardrails(&args, Some(session_id), guardrails)
+                    .await;
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&output)
                 && parsed.get("success").and_then(|v| v.as_bool()) == Some(true)
                 && let Some(payload_msgs) =
@@ -1583,7 +1738,21 @@ async fn execute_tool_guarded_inner(
 
         "image_generate" => {
             let configs = db.get_all_configs().unwrap_or_default();
-            let output = hermes_tools::image_generation::run_image_generate_with_configs(&args, &configs);
+            let args_owned = args.clone();
+            let output = match tokio::task::spawn_blocking(move || {
+                hermes_tools::image_generation::run_image_generate_with_configs(
+                    &args_owned,
+                    &configs,
+                )
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => hermes_tools::image_generation::provider_error(
+                    &format!("Hintergrund-Task fehlgeschlagen: {e}"),
+                    "runtime_error",
+                ),
+            };
             (
                 "image_generate".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1592,7 +1761,22 @@ async fn execute_tool_guarded_inner(
 
         "video_generate" => {
             let configs = db.get_all_configs().unwrap_or_default();
-            let output = hermes_tools::video_generation::run_video_generate_with_configs(&args, &configs);
+            let args_owned = args.clone();
+            let output = match tokio::task::spawn_blocking(move || {
+                hermes_tools::video_generation::run_video_generate_with_configs(
+                    &args_owned,
+                    &configs,
+                )
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => json!({
+                    "success": false,
+                    "error": format!("Hintergrund-Task fehlgeschlagen: {e}")
+                })
+                .to_string(),
+            };
             (
                 "video_generate".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1601,7 +1785,22 @@ async fn execute_tool_guarded_inner(
 
         "xai_video_edit" => {
             let configs = db.get_all_configs().unwrap_or_default();
-            let output = hermes_tools::video_generation::run_xai_video_edit_with_configs(&args, &configs);
+            let args_owned = args.clone();
+            let output = match tokio::task::spawn_blocking(move || {
+                hermes_tools::video_generation::run_xai_video_edit_with_configs(
+                    &args_owned,
+                    &configs,
+                )
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => json!({
+                    "success": false,
+                    "error": format!("Hintergrund-Task fehlgeschlagen: {e}")
+                })
+                .to_string(),
+            };
             (
                 "xai_video_edit".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -1610,7 +1809,22 @@ async fn execute_tool_guarded_inner(
 
         "xai_video_extend" => {
             let configs = db.get_all_configs().unwrap_or_default();
-            let output = hermes_tools::video_generation::run_xai_video_extend_with_configs(&args, &configs);
+            let args_owned = args.clone();
+            let output = match tokio::task::spawn_blocking(move || {
+                hermes_tools::video_generation::run_xai_video_extend_with_configs(
+                    &args_owned,
+                    &configs,
+                )
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => json!({
+                    "success": false,
+                    "error": format!("Hintergrund-Task fehlgeschlagen: {e}")
+                })
+                .to_string(),
+            };
             (
                 "xai_video_extend".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -2014,8 +2228,27 @@ async fn execute_tool_guarded_inner(
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
 
-                    // Subagent-Config aus der DB (Concurrency-Cap, Timeout, Modell/Provider)
+                    // Subagent-Config aus der DB (Concurrency-Cap, Timeout, Rekursionstiefe, Modell/Provider)
                     let configs = db.get_all_configs_arc().unwrap_or_default();
+                    let current_depth: usize = if session_id.starts_with("subagent_d2_") {
+                        2
+                    } else if session_id.starts_with("subagent_") {
+                        1
+                    } else {
+                        0
+                    };
+                    let allow_nested = configs
+                        .get("delegation.allow_nested")
+                        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+                    if current_depth >= 1 && (!allow_nested || current_depth >= 2) {
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Delegation abgelehnt (Rekursions-/Deadlock-Schutz, Tiefe={}): Subagenten dürfen standardmäßig keine weiteren Subagenten spawnen. Bearbeite die Teilaufgabe direkt und liefere das Ergebnis an die Eltern-Session zurück.",
+                                current_depth
+                            ),
+                        );
+                    }
                     let max_children: usize = configs
                         .get("delegation.max_concurrent_children")
                         .and_then(|s| s.parse::<usize>().ok())
@@ -2027,22 +2260,32 @@ async fn execute_tool_guarded_inner(
                         .filter(|n| *n > 0)
                         .unwrap_or(300);
 
-                    // Globaler Concurrency-Cap (laufende Delegationen über alle Sessions)
+                    // Globaler Concurrency-Cap (laufende Delegationen über alle Sessions;
+                    // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks)
+                    let effective_cap = if current_depth >= 1 {
+                        max_children.saturating_sub(1).max(1)
+                    } else {
+                        max_children
+                    };
                     if DELEGATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        >= max_children
+                        >= effective_cap
                     {
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         return (
                             name.to_string(),
                             format!(
                                 "Delegations-Limit erreicht (max. {} parallel). Warte auf eine laufende Delegation oder erhöhe delegation.max_concurrent_children.",
-                                max_children
+                                effective_cap
                             ),
                         );
                     }
 
                     let id = uuid::Uuid::new_v4().to_string();
-                    let child_session_id = format!("subagent_{}", &id[..8]);
+                    let child_session_id = if current_depth >= 1 {
+                        format!("subagent_d2_{}", &id[..8])
+                    } else {
+                        format!("subagent_{}", &id[..8])
+                    };
                     if db
                         .create_session(&child_session_id, "delegation", None)
                         .is_err()

@@ -1,11 +1,13 @@
 // Unified Diff Renderer & ChangedFilesCard (inspiriert von apps/desktop/src/components/chat/syntax-diff.tsx & changed-files-card.tsx)
 (function () {
     function esc(s) {
-        return String(s || '')
+        return String(s ?? '')
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/`/g, '&#96;');
     }
 
     function countDiffStats(diffText) {

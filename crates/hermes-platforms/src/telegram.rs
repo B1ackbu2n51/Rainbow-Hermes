@@ -22,7 +22,10 @@ pub struct TelegramAdapter {
 impl TelegramAdapter {
     pub fn new(bot_token: &str, api_base: Option<&str>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(70))
+                .build()
+                .unwrap_or_default(),
             api_base: api_base
                 .unwrap_or("https://api.telegram.org")
                 .trim_end_matches('/')
@@ -84,6 +87,9 @@ impl TelegramAdapter {
             .as_i64()
             .map(|i| i.to_string())
             .unwrap_or_default();
+        if user_id.is_empty() {
+            return None;
+        }
         let username = msg["from"]["username"].as_str().map(String::from);
         // Text oder Caption (Foto/Dokument) — reine Medien ohne Caption werden ignoriert.
         let text = msg["text"]
@@ -295,14 +301,16 @@ impl PlatformAdapter for TelegramAdapter {
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> Result<String, String> {
+        let target = chat_id.strip_prefix("telegram:").unwrap_or(chat_id).trim();
         let mut last_id = String::new();
         for chunk in crate::chunk_message(content, 4096) {
-            last_id = self.send_with_markdown_fallback(chat_id, &chunk).await?;
+            last_id = self.send_with_markdown_fallback(target, &chunk).await?;
         }
         Ok(last_id)
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let target = chat_id.strip_prefix("telegram:").unwrap_or(chat_id).trim();
         let mid_val = message_id
             .trim()
             .parse::<i64>()
@@ -311,7 +319,7 @@ impl PlatformAdapter for TelegramAdapter {
         self.call(
             "setMessageReaction",
             json!({
-                "chat_id": chat_id,
+                "chat_id": target,
                 "message_id": mid_val,
                 "reaction": [{ "type": "emoji", "emoji": emoji }]
             }),

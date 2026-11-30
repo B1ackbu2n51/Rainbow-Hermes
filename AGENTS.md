@@ -92,7 +92,7 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 | `crates/hermes-platforms/` | `src/lib.rs` + 16 adapters (`telegram`, `discord`, `slack`, `matrix`, `signal`, `email`, `whatsapp*`, `teams`, `google_chat`, `irc`, `line`, `mattermost`, `ntfy`, `bluebubbles`, `simplex`) | Native messaging platform adapters, canonical anti-spoofing allowlists, webhook signature gates |
 | `crates/hermes-plugins/` | `src/lib.rs`, `manifest.rs`, `runtime.rs`, `providers.rs`, `bridge*.rs` | Plugin manifests, hook runtime, provider plugins, platform plugin selection |
 | `crates/hermes-skills/` | `src/lib.rs`, `store.rs`, `sources.rs`, `curator.rs` | Skill discovery, parsing, curator & Hub sync |
-| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/css/app.css`, `ui/js/*.js` (24 modules), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, 4 `.rail-btn` views, queue/subagent/capabilities UI, `SETTINGS_SECTIONS`, 51 JS unit/XSS checks |
+| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/css/app.css`, `ui/js/*.js` (24 modules), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, 4 `.rail-btn` views, queue/subagent/capabilities UI, `SETTINGS_SECTIONS`, 43 JS/XSS suites |
 | `crates/hermes-cli/`, `crates/hermes-tui/` | `hermes-cli/src/{main,*_cli}.rs`, `hermes-tui/src/*.rs` | CLI subcommands, REPL, doctor/ops, Ratatui terminal UI |
 | `crates/hermes-installer/` | `src/main.rs`, `payload/` | Self-contained Windows installer embedding `hermes-desktop.exe` + `hermes-cli.exe` |
 | `skills/` | `skills/<name>/SKILL.md` | Built-in skills (`hermes-rust-port`, `subagent-delegation`, ...) |

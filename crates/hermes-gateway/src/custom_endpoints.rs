@@ -117,10 +117,64 @@ fn custom_endpoint_key_env(identity: &str) -> String {
     }
 }
 
-/// `base_url` must carry scheme + host (upstream's urlparse check, without a URL dependency).
+pub(crate) fn is_blocked_probe_v4(v4: std::net::Ipv4Addr, allow_private: bool) -> bool {
+    let oct = v4.octets();
+    let always_blocked = v4.is_unspecified()
+        || oct[0] == 0
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || oct == [100, 100, 100, 200];
+    if always_blocked {
+        return true;
+    }
+    if !allow_private {
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+        if v4.is_loopback() || v4.is_private() || is_cgnat {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_blocked_probe_v6(v6: std::net::Ipv6Addr, allow_private: bool) -> bool {
+    if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+        return true;
+    }
+    if v6.is_loopback() {
+        return !allow_private;
+    }
+    let seg = v6.segments();
+    // AWS IPv6 IMDS (`fd00:ec2::254`) and ULA (`fc00::/7`)
+    let is_aws_imds = seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+    // NAT64 (`64:ff9b::/96` and RFC 8215 local-use `64:ff9b:1::/48`)
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001);
+    if is_aws_imds || is_ula || is_nat64 {
+        return true;
+    }
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_blocked_probe_v4(mapped, allow_private);
+    }
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, e.g. `::169.254.169.254`) — note `::` and `::1` were already handled above.
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_blocked_probe_ip(ip: std::net::IpAddr, allow_private: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_probe_v4(v4, allow_private),
+        std::net::IpAddr::V6(v6) => is_blocked_probe_v6(v6, allow_private),
+    }
+}
+
 /// `base_url` must carry an http/https scheme, non-empty host, and must not point to
-/// link-local cloud metadata or unspecified addresses (loopback/LAN hosts remain allowed for
-/// local inference servers).
+/// link-local cloud metadata, mDNS/subdomain-localhost, ULA, NAT64, IPv4-compat, or unspecified
+/// addresses (bare `localhost`/loopback/LAN hosts remain allowed when `allow_private` is enabled).
 pub(crate) fn validate_probe_url(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
@@ -137,36 +191,63 @@ pub(crate) fn validate_probe_url(raw: &str) -> Result<(), String> {
     let Some(host) = parsed.host_str() else {
         return Err("Endpunkt-URL ohne Hostname.".to_string());
     };
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if lower.is_empty()
         || matches!(
             lower.as_str(),
-            "metadata.google.internal" | "metadata" | "instance-data"
+            "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data" | "local"
         )
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
     {
         return Err("Zielhost der Endpunkt-URL ist blockiert.".to_string());
     }
-    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    mapped.is_unspecified()
-                        || mapped.is_link_local()
-                        || mapped.is_multicast()
-                        || mapped.is_broadcast()
-                } else {
-                    v6.is_unspecified()
-                        || v6.is_multicast()
-                        || v6.is_unicast_link_local()
-                }
-            }
-        };
-        if blocked {
-            return Err("Link-local/Metadata- oder ungebundene IP-Adressen sind für Endpunkt-URLs blockiert.".to_string());
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>()
+        && is_blocked_probe_ip(ip, true)
+    {
+        return Err("Link-local/Metadata-, ULA-, NAT64- oder ungebundene IP-Adressen sind für Endpunkt-URLs blockiert.".to_string());
+    }
+    Ok(())
+}
+
+/// Async DNS-validating SSRF check: runs `validate_probe_url`, then resolves domain hostnames and
+/// fails closed on lookup failure/timeout, metadata/link-local/ULA/NAT64 IPs, or private/loopback
+/// IPs when `!allow_private`.
+pub(crate) async fn validate_probe_url_dns(raw: &str, allow_private: bool) -> Result<(), String> {
+    validate_probe_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "Ungültige Endpunkt-URL.".to_string())?;
+    let host_clean = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if is_blocked_probe_ip(ip, allow_private) {
+            return Err("Ziel-IP der Endpunkt-URL ist durch SSRF-Regeln blockiert.".to_string());
         }
+        return Ok(());
+    }
+    if !allow_private && host_clean.eq_ignore_ascii_case("localhost") {
+        return Err("Lokale Hosts sind für diese Endpunkt-URL nicht erlaubt.".to_string());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host_clean, port)),
+    )
+    .await
+    .map_err(|_| "DNS-Auflösung der Endpunkt-URL ist abgelaufen (Fail-Closed).".to_string())?
+    .map_err(|_| "DNS-Auflösung der Endpunkt-URL fehlgeschlagen (Fail-Closed).".to_string())?;
+    let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err("DNS-Auflösung lieferte keine Adresse (Fail-Closed).".to_string());
+    }
+    if addrs.iter().any(|sa| is_blocked_probe_ip(sa.ip(), allow_private)) {
+        return Err("Aufgelöste Ziel-IP der Endpunkt-URL ist blockiert (DNS-Rebinding-/SSRF-Schutz).".to_string());
     }
     Ok(())
 }
@@ -820,12 +901,22 @@ pub async fn delete_handler(
 
 /// Probes `{base}/models` (OpenAI-compatible) and reports the model list (upstream
 /// `validate_custom_endpoint`). Unscoped — upstream takes no profile.
-pub async fn validate_handler(Json(body): Json<ValidateBody>) -> Response {
+pub async fn validate_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ValidateBody>,
+) -> Response {
     let base_url = body.base_url.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
         return Json(json!({ "ok": false, "reachable": true, "message": "Zuerst eine Endpunkt-URL eingeben.", "models": [] })).into_response();
     }
-    if let Err(msg) = validate_probe_url(&base_url) {
+    let allow_private = state
+        .db
+        .get_config("security.allow_private_urls")
+        .ok()
+        .flatten()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
+        .unwrap_or(true);
+    if let Err(msg) = validate_probe_url_dns(&base_url, allow_private).await {
         return Json(json!({ "ok": false, "reachable": false, "message": msg, "models": [] })).into_response();
     }
 
@@ -1057,5 +1148,46 @@ mod tests {
         assert_eq!(row["api_key_preview"], "${HERMES_CUSTOM_MY_LOCAL_API_KEY}");
         // The secret itself never appears in the response.
         assert!(!v.to_string().contains("sk-ep-secret"));
+    }
+
+    #[tokio::test]
+    async fn validate_probe_url_and_dns_block_metadata_trailing_dot_ula_nat64_and_ipv4_compat() {
+        for bad in [
+            "http://metadata.google.internal/computeMetadata/v1",
+            "http://metadata.google.internal./computeMetadata/v1",
+            "http://metadata.goog/computeMetadata/v1",
+            "http://METADATA.GOOG./computeMetadata/v1",
+            "http://evil.localhost:8080/v1",
+            "http://evil.localhost.:8080/v1",
+            "http://printer.local/v1",
+            "http://PRINTER.LOCAL./v1",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[fd12:3456:789a::1]:8080/v1",
+            "http://[fc00::1]:8080/v1",
+            "http://[::169.254.169.254]/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
+            "http://[64:ff9b::10.0.0.1]/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0:11434/v1",
+        ] {
+            assert!(
+                validate_probe_url(bad).is_err(),
+                "expected validate_probe_url to block {bad}"
+            );
+        }
+
+        // Loopback allowed when allow_private=true, rejected when allow_private=false
+        assert!(validate_probe_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_probe_url_dns("http://127.0.0.1:11434/v1", true).await.is_ok());
+        assert!(validate_probe_url_dns("http://127.0.0.1:11434/v1", false).await.is_err());
+        assert!(validate_probe_url_dns("http://10.1.2.3:8080/v1", false).await.is_err());
+        assert!(validate_probe_url_dns("http://localhost:11434/v1", false).await.is_err());
+        // Unresolvable domain must fail closed
+        assert!(
+            validate_probe_url_dns("http://nonexistent-ssrf-test.invalid/v1", false)
+                .await
+                .is_err()
+        );
     }
 }

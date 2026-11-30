@@ -16,12 +16,13 @@
     };
 
     function esc(s) {
-        if (typeof escapeHtml === 'function') return escapeHtml(String(s ?? ''));
         return String(s ?? '')
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/`/g, '&#96;');
     }
 
     function detectKind(lang, code) {
@@ -436,7 +437,7 @@
         const switcherHtml = state.registry.length > 1
             ? `<div style="display:flex; gap:4px; overflow-x:auto; padding-bottom:4px; border-bottom:1px solid rgba(148,163,184,0.18); flex-shrink:0;">${state.registry.slice(-6).map((item) => {
                 const isAct = item.id === entry.id;
-                return `<button type="button" class="btn-outline ${isAct ? 'active' : ''}" style="font-size:0.68rem; padding:2px 8px; white-space:nowrap; ${isAct ? 'border-color:var(--accent);color:var(--accent);' : ''}" onclick="window.HermesArtifacts.openArtifactInSidePreview('${esc(item.id)}')" title="${esc(item.title)}">${esc(item.title)}</button>`;
+                return `<button type="button" class="btn-outline ${isAct ? 'active' : ''}" style="font-size:0.68rem; padding:2px 8px; white-space:nowrap; ${isAct ? 'border-color:var(--accent);color:var(--accent);' : ''}" data-artifact-id="${esc(item.id)}" onclick="window.HermesArtifacts.openArtifactInSidePreview(this.dataset.artifactId)" title="${esc(item.title)}">${esc(item.title)}</button>`;
             }).join('')}</div>`
             : '';
 
@@ -765,7 +766,7 @@
             } else if (item.kind === 'images') {
                 const src = content.startsWith('data:') ? content : '';
                 previewHtml = src
-                    ? `<div style="text-align:center; padding:1rem;"><img src="${src}" style="max-width:100%; max-height:480px; border-radius:8px; border:1px solid var(--border); cursor:zoom-in;" alt="${esc(item.name)}" title="Klicken zum Vergrößern" onclick="window.HermesArtifacts.openImageLightbox(this.src, '${esc(item.name)}')"></div>`
+                    ? `<div style="text-align:center; padding:1rem;"><img src="${esc(src)}" style="max-width:100%; max-height:480px; border-radius:8px; border:1px solid var(--border); cursor:zoom-in;" alt="${esc(item.name)}" title="Klicken zum Vergrößern" data-item-name="${esc(item.name)}" onclick="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"></div>`
                     : `<div style="color:#f59e0b; font-size:0.82rem;">Bildinhalt konnte nicht als Base64 dekodiert werden.</div>`;
             } else if (item.kind === 'documents' && lowerName.endsWith('.pdf') && content.startsWith('data:application/pdf')) {
                 previewHtml = `<iframe src="${content}" style="width:100%; height:520px; border:1px solid var(--border); border-radius:8px; background:var(--bg-sidebar);"></iframe>`;

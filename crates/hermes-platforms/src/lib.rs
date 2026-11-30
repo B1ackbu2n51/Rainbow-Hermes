@@ -25,8 +25,9 @@ pub mod telegram;
 pub mod whatsapp;
 pub mod whatsapp_cloud;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -76,6 +77,103 @@ pub trait PlatformAdapter: Send + Sync {
     }
 }
 
+const PAIRING_NOTICE_COOLDOWN: Duration = Duration::from_secs(600);
+const MAX_PAIRING_COOLDOWN_ENTRIES: usize = 1024;
+
+/// Bounded FIFO deduplication cache for webhook event IDs and polling message IDs.
+pub(crate) struct BoundedDedupCache {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    capacity: usize,
+}
+
+impl BoundedDedupCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            order: VecDeque::with_capacity(cap.min(256)),
+            set: HashSet::with_capacity(cap.min(256)),
+            capacity: cap,
+        }
+    }
+
+    /// Returns `true` if `id` was not recently seen (and records it), or `false` if duplicate.
+    /// Empty IDs are not deduplicated and return `true`.
+    pub(crate) fn check_and_insert(&mut self, id: &str) -> bool {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if self.set.contains(trimmed) {
+            return false;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        let owned = trimmed.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back(owned);
+        true
+    }
+}
+
+struct PairingCooldownMap {
+    map: HashMap<(String, String), Instant>,
+    order: VecDeque<((String, String), Instant)>,
+}
+
+impl PairingCooldownMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn allow_notice(&mut self, platform: &str, user_id: &str, now: Instant) -> bool {
+        while let Some((front_key, front_ts)) = self.order.front() {
+            if now.saturating_duration_since(*front_ts) >= PAIRING_NOTICE_COOLDOWN {
+                let (k, ts) = self.order.pop_front().expect("front exists");
+                if self.map.get(&k) == Some(&ts) {
+                    self.map.remove(&k);
+                }
+            } else {
+                let _ = front_key;
+                break;
+            }
+        }
+        let key = (platform.trim().to_ascii_lowercase(), user_id.trim().to_string());
+        if let Some(&last) = self.map.get(&key)
+            && now.saturating_duration_since(last) < PAIRING_NOTICE_COOLDOWN
+        {
+            return false;
+        }
+        while self.map.len() >= MAX_PAIRING_COOLDOWN_ENTRIES {
+            let Some((k, ts)) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            if self.map.get(&k) == Some(&ts) {
+                self.map.remove(&k);
+            }
+        }
+        self.map.insert(key.clone(), now);
+        self.order.push_back((key, now));
+        true
+    }
+}
+
+fn is_ntfy_shared_topic_id(platform: &str, user_id: &str) -> bool {
+    if !platform.trim().eq_ignore_ascii_case("ntfy") {
+        return false;
+    }
+    let u = user_id.trim();
+    strip_ascii_prefix_ignore_case(u, "ntfy:").is_some()
+        || strip_ascii_prefix_ignore_case(u, "ntfy-anon:").is_some()
+}
+
 /// BotRunner: konsumiert eingehende Messages, führt Agent-Turns in der Chat-Session aus
 /// und relayt die Antwort zurück (Delivery-Ledger wird mitgeschrieben).
 pub struct BotRunner {
@@ -84,6 +182,7 @@ pub struct BotRunner {
     adapters: Mutex<HashMap<String, Arc<dyn PlatformAdapter>>>,
     inbound_tx: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
     inbound_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<PlatformMessage>>>,
+    pairing_cooldowns: Mutex<PairingCooldownMap>,
 }
 
 impl BotRunner {
@@ -95,6 +194,7 @@ impl BotRunner {
             adapters: Mutex::new(HashMap::new()),
             inbound_tx: tx,
             inbound_rx: Mutex::new(Some(rx)),
+            pairing_cooldowns: Mutex::new(PairingCooldownMap::new()),
         }
     }
 
@@ -154,7 +254,16 @@ impl BotRunner {
                 if trimmed.eq_ignore_ascii_case("/stop") || trimmed.eq_ignore_ascii_case("/abort") {
                     let stopped = hermes_agent::request_abort(&session_id);
                     if stopped {
-                        let _ = runner.send(&msg.platform, &msg.chat_id, "⏹️ Gestoppt.").await;
+                        let r = Arc::clone(&runner);
+                        let platform = msg.platform.clone();
+                        let chat_id = msg.chat_id.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                r.send(&platform, &chat_id, "⏹️ Gestoppt."),
+                            )
+                            .await;
+                        });
                     }
                     continue;
                 }
@@ -234,20 +343,24 @@ impl BotRunner {
 
     /// Prüft Allowlist, Open-Access oder DB-Pairing (Fail-Closed, Anti-Spoofing & Anti-Backscatter).
     async fn authorize_or_pair(&self, msg: &PlatformMessage) -> bool {
+        let uid = msg.user_id.trim();
+        if uid.is_empty() {
+            return false;
+        }
         let configs = self.db.get_all_configs().unwrap_or_default();
         let allowlist = configured_allowlist_entries(&configs, &msg.platform);
         if !allowlist.is_empty() {
             let allowed = is_platform_sender_authorized(
                 &self.db,
                 &msg.platform,
-                &msg.user_id,
+                uid,
                 msg.username.as_deref(),
             );
             if !allowed {
                 tracing::info!(
                     "platform message ignored (allowlist): {} from {}",
                     msg.platform,
-                    msg.user_id
+                    uid
                 );
             }
             return allowed;
@@ -256,15 +369,23 @@ impl BotRunner {
         if is_platform_sender_authorized(
             &self.db,
             &msg.platform,
-            &msg.user_id,
+            uid,
             msg.username.as_deref(),
         ) {
             return true;
         }
 
+        // Niemals einen geteilten Topic-Pairing-Code für anonyme/synthetische ntfy-Topics erzeugen.
+        if is_ntfy_shared_topic_id(&msg.platform, uid) {
+            tracing::warn!(
+                "ntfy anonymous/shared topic message rejected without pairing ({uid})"
+            );
+            return false;
+        }
+
         if let Ok(rec) = self.db.get_or_create_pairing_code(
             &msg.platform,
-            &msg.user_id,
+            uid,
             &msg.chat_id,
             msg.username.as_deref(),
         ) {
@@ -272,20 +393,42 @@ impl BotRunner {
                 "type": "platform_pairing_requested",
                 "session_id": msg.session_id(),
                 "platform": msg.platform,
-                "user_id": msg.user_id,
+                "user_id": uid,
                 "chat_id": msg.chat_id,
                 "code": rec.code,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             }));
             // Kein SMTP-Backscatter an beliebige fremde Absender auf `email`, außer explizit opt-in.
-            let should_send_pairing_reply = msg.platform != "email"
+            let should_send_pairing_reply = !msg.platform.eq_ignore_ascii_case("email")
                 || config_bool(&configs, "email.pairing_reply");
             if should_send_pairing_reply {
-                let notice = format!(
-                    "🔐 Pairing erforderlich (Fail-Closed).\nDein Pairing-Code lautet: `{}`\nBitte in der Rusty-Hermes UI oder via `POST /api/platforms/pairings/{}/approve` freigeben.",
-                    rec.code, rec.code
-                );
-                let _ = self.send(&msg.platform, &msg.chat_id, &notice).await;
+                let allow_notice = self
+                    .pairing_cooldowns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow_notice(&msg.platform, uid, Instant::now());
+                if allow_notice {
+                    let adapter_opt = self
+                        .adapters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(msg.platform.as_str())
+                        .cloned();
+                    if let Some(adapter) = adapter_opt {
+                        let chat_id = msg.chat_id.clone();
+                        let notice = format!(
+                            "🔐 Pairing erforderlich (Fail-Closed).\nDein Pairing-Code lautet: `{}`\nBitte in der Rusty-Hermes UI oder via `POST /api/platforms/pairings/{}/approve` freigeben.",
+                            rec.code, rec.code
+                        );
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                adapter.send(&chat_id, &notice),
+                            )
+                            .await;
+                        });
+                    }
+                }
             }
         }
         false
@@ -416,11 +559,29 @@ impl BotRunner {
     }
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn normalize_phone_identifier(s: &str) -> Option<String> {
     let stripped: String = s
         .trim()
-        .trim_start_matches("whatsapp:")
-        .trim_start_matches("tel:")
         .chars()
         .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
         .collect();
@@ -429,6 +590,72 @@ fn normalize_phone_identifier(s: &str) -> Option<String> {
         Some(format!("+{digits}"))
     } else {
         None
+    }
+}
+
+/// Kanonisiert Telefonnummern, JIDs (`@s.whatsapp.net`, `@c.us`, `:device`), iMessage-Handles
+/// (`iMessage;-;...`), Signal-UUIDs und Plattform-Präfixe einheitlich für Adapter & `BotRunner`.
+pub(crate) fn canonicalize_messaging_address(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let mut changed = false;
+        for prefix in [
+            "whatsapp_cloud:",
+            "whatsapp:",
+            "signal:",
+            "bluebubbles:",
+            "imessage:",
+            "tel:",
+        ] {
+            if let Some(rest) = strip_ascii_prefix_ignore_case(s, prefix) {
+                s = rest.trim();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if s.contains(';') {
+        s = s.rsplit(';').next().unwrap_or(s).trim();
+    }
+    if is_uuid_like(s) {
+        return s.to_ascii_lowercase();
+    }
+    if let Some((user_part, domain)) = s.split_once('@') {
+        let user_trimmed = user_part.trim();
+        let dom_trimmed = domain.trim();
+        if dom_trimmed.eq_ignore_ascii_case("s.whatsapp.net")
+            || dom_trimmed.eq_ignore_ascii_case("c.us")
+        {
+            let base = user_trimmed.split(':').next().unwrap_or(user_trimmed).trim();
+            if let Some(p) = normalize_phone_identifier(base) {
+                return p;
+            }
+            return base.to_ascii_lowercase();
+        }
+        if dom_trimmed.eq_ignore_ascii_case("lid") {
+            let base = user_trimmed.split(':').next().unwrap_or(user_trimmed).trim();
+            return format!("{}@lid", base.to_ascii_lowercase());
+        }
+        return format!(
+            "{}@{}",
+            user_trimmed.to_ascii_lowercase(),
+            dom_trimmed.to_ascii_lowercase()
+        );
+    }
+    let base = if let Some((before_colon, after_colon)) = s.split_once(':')
+        && !after_colon.is_empty()
+        && after_colon.bytes().all(|b| b.is_ascii_digit())
+    {
+        before_colon.trim()
+    } else {
+        s
+    };
+    if let Some(p) = normalize_phone_identifier(base) {
+        p
+    } else {
+        base.to_ascii_lowercase()
     }
 }
 
@@ -492,23 +719,120 @@ pub fn is_platform_sender_authorized(
     }
     let p = platform.trim().to_ascii_lowercase();
     let configs = db.get_all_configs().unwrap_or_default();
+
+    // Synthetische/anonyme ntfy-Topic-IDs niemals per Einzel-User-Allowlist oder Pairing öffnen.
+    if is_ntfy_shared_topic_id(&p, uid) {
+        return config_bool(&configs, "ntfy.allow_anonymous_topic")
+            && config_bool(&configs, "messaging.ntfy.open_access");
+    }
+
     let entries = configured_allowlist_entries(&configs, &p);
     if !entries.is_empty() {
         let uname = username.unwrap_or("").trim();
-        let uid_phone = normalize_phone_identifier(uid);
-        return entries.iter().any(|e| {
+        let canon_msg_uid = match p.as_str() {
+            "signal" | "whatsapp" | "whatsapp_cloud" | "bluebubbles" => {
+                Some(canonicalize_messaging_address(uid))
+            }
+            _ => None,
+        };
+        let canon_email_uid = if p == "email" {
+            Some(
+                email::extract_canonical_email_addr(uid)
+                    .unwrap_or_else(|_| uid.to_string()),
+            )
+        } else {
+            None
+        };
+        return entries.iter().any(|raw_entry| {
+            let e = raw_entry.trim();
+            if e.is_empty() {
+                return false;
+            }
             if e == uid {
                 return true;
             }
             match p.as_str() {
-                "email" | "matrix" | "irc" => e.eq_ignore_ascii_case(uid),
-                "signal" | "whatsapp" | "whatsapp_cloud" | "bluebubbles" => {
-                    if let (Some(a), Some(b)) = (normalize_phone_identifier(e), uid_phone.as_ref())
-                        && &a == b
-                    {
+                "email" => {
+                    let entry_addr = email::extract_canonical_email_addr(e)
+                        .unwrap_or_else(|_| e.to_string());
+                    canon_email_uid
+                        .as_deref()
+                        .is_some_and(|u| entry_addr.eq_ignore_ascii_case(u))
+                }
+                "matrix" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "matrix:")
+                        .unwrap_or(e)
+                        .trim();
+                    let u_clean = strip_ascii_prefix_ignore_case(uid, "matrix:")
+                        .unwrap_or(uid)
+                        .trim();
+                    e_clean.eq_ignore_ascii_case(u_clean)
+                }
+                "irc" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "irc:")
+                        .unwrap_or(e)
+                        .trim();
+                    if e_clean.contains('!') || e_clean.contains('@') {
+                        (!uname.is_empty()
+                            && (uname.contains('!') || uname.contains('@'))
+                            && e_clean.eq_ignore_ascii_case(uname))
+                            || e_clean.eq_ignore_ascii_case(uid)
+                    } else {
+                        let uid_nick = uid.split('!').next().unwrap_or(uid).trim();
+                        e_clean.eq_ignore_ascii_case(uid_nick)
+                    }
+                }
+                "google_chat" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "google_chat:")
+                        .unwrap_or(e)
+                        .trim();
+                    if e_clean.eq_ignore_ascii_case(uid) {
                         return true;
                     }
-                    e.eq_ignore_ascii_case(uid)
+                    if let Ok(entry_email) = email::extract_canonical_email_addr(e_clean) {
+                        if email::extract_canonical_email_addr(uid)
+                            .is_ok_and(|u| u.eq_ignore_ascii_case(&entry_email))
+                        {
+                            return true;
+                        }
+                        if !uname.is_empty()
+                            && email::extract_canonical_email_addr(uname)
+                                .is_ok_and(|u| u.eq_ignore_ascii_case(&entry_email))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                "teams" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "teams:")
+                        .unwrap_or(e)
+                        .trim();
+                    if e_clean.starts_with("29:") {
+                        e_clean == uid
+                            || (!uname.is_empty() && uname.starts_with("29:") && e_clean == uname)
+                    } else {
+                        e_clean.eq_ignore_ascii_case(uid)
+                    }
+                }
+                "simplex" => {
+                    fn strip_sx(s: &str) -> &str {
+                        let s = strip_ascii_prefix_ignore_case(s.trim(), "simplex:")
+                            .unwrap_or(s.trim())
+                            .trim();
+                        strip_ascii_prefix_ignore_case(s, "contact:")
+                            .unwrap_or(s)
+                            .trim()
+                    }
+                    let ne = strip_sx(e);
+                    let nu = strip_sx(uid);
+                    !ne.is_empty() && ne == nu
+                }
+                "signal" | "whatsapp" | "whatsapp_cloud" | "bluebubbles" => {
+                    let ce = canonicalize_messaging_address(e);
+                    canon_msg_uid
+                        .as_deref()
+                        .is_some_and(|cu| !cu.is_empty() && ce == cu)
                 }
                 "discord" => {
                     // Discord-Allowlists verlangen numerische User-ID oder explizites `@handle` (nie freier Display-Name).
@@ -516,10 +840,33 @@ pub fn is_platform_sender_authorized(
                         && e.starts_with('@')
                         && e.trim_start_matches('@').eq_ignore_ascii_case(uname)
                 }
-                "telegram" | "slack" => {
+                "telegram" => {
+                    !uname.is_empty()
+                        && (e.eq_ignore_ascii_case(uname)
+                            || e.trim_start_matches('@').eq_ignore_ascii_case(uname))
+                }
+                "slack" => {
                     !uname.is_empty() && (e == uname || e.trim_start_matches('@') == uname)
                 }
-                // Alle übrigen Adapter (Teams, Google Chat, LINE, Mattermost, ntfy, SimpleX, …):
+                "line" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "line:")
+                        .unwrap_or(e)
+                        .trim();
+                    let u_clean = strip_ascii_prefix_ignore_case(uid, "line:")
+                        .unwrap_or(uid)
+                        .trim();
+                    e_clean == u_clean
+                }
+                "mattermost" => {
+                    let e_clean = strip_ascii_prefix_ignore_case(e, "mattermost:")
+                        .unwrap_or(e)
+                        .trim();
+                    let u_clean = strip_ascii_prefix_ignore_case(uid, "mattermost:")
+                        .unwrap_or(uid)
+                        .trim();
+                    e_clean == u_clean
+                }
+                // Alle übrigen Adapter (ntfy, Bridge-Plattformen, …):
                 // Strikt kanonische `user_id`-Prüfung — Display-Namen werden niemals akzeptiert.
                 _ => false,
             }
@@ -565,12 +912,13 @@ pub fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
             .map(|pos| pos + 1)
             .unwrap_or(split_byte);
         let chunk = rest[..cut].trim_end_matches('\n');
-        chunks.push(if chunk.is_empty() {
-            rest[..split_byte].to_string()
+        if chunk.is_empty() {
+            chunks.push(rest[..split_byte].to_string());
+            rest = &rest[split_byte..];
         } else {
-            chunk.to_string()
-        });
-        rest = &rest[cut..];
+            chunks.push(chunk.to_string());
+            rest = &rest[cut..];
+        }
     }
     if chunks.is_empty() {
         chunks.push(String::new());
@@ -984,6 +1332,209 @@ mod tests {
         assert!(handle.interrupt_steer.load(std::sync::atomic::Ordering::SeqCst));
 
         hermes_agent::unregister_turn("telegram:chat-steer");
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    #[test]
+    fn test_chunk_message_newline_prefix_never_duplicates_chars() {
+        let chunks = chunk_message("\n\n\nABCDEF", 4);
+        assert_eq!(chunks, vec!["\n\n\nA", "BCDE", "F"]);
+    }
+
+    #[test]
+    fn test_is_platform_sender_authorized_all_16_platforms_parity_and_anti_spoof() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert!(!is_platform_sender_authorized(&db, "telegram", "   ", Some("alice")));
+
+        // 1. telegram
+        db.set_config("messaging.telegram.allowlist", "@Alice, 1001").unwrap();
+        assert!(is_platform_sender_authorized(&db, "telegram", "999", Some("alice")));
+        assert!(is_platform_sender_authorized(&db, "telegram", "1001", None));
+        assert!(!is_platform_sender_authorized(&db, "telegram", "999", Some("mallory")));
+
+        // 2. discord
+        db.set_config("messaging.discord.allowlist", "@Bob_Handle, 777").unwrap();
+        assert!(is_platform_sender_authorized(&db, "discord", "123", Some("bob_handle")));
+        assert!(!is_platform_sender_authorized(&db, "discord", "123", Some("other")));
+
+        // 3. slack
+        db.set_config("messaging.slack.allowlist", "U01ABC").unwrap();
+        assert!(is_platform_sender_authorized(&db, "slack", "U01ABC", None));
+        assert!(!is_platform_sender_authorized(&db, "slack", "U99EVIL", Some("Bob")));
+
+        // 4. email (`Name <addr@domain>` on both allowlist and uid)
+        db.set_config("email.allowed_senders", "Alice <Alice@Example.COM>").unwrap();
+        assert!(is_platform_sender_authorized(&db, "email", "alice@example.com", None));
+        assert!(is_platform_sender_authorized(&db, "email", "AliceS <alice@example.com>", None));
+        assert!(!is_platform_sender_authorized(&db, "email", "evil@attacker.tld", Some("alice@example.com")));
+
+        // 5. ntfy (authenticated sender allowed; shared `ntfy:<topic>` rejected!)
+        db.set_config("ntfy.allowed_senders", "u_alice").unwrap();
+        assert!(is_platform_sender_authorized(&db, "ntfy", "u_alice", None));
+        assert!(!is_platform_sender_authorized(&db, "ntfy", "ntfy:alerts", Some("u_alice")));
+
+        // 6. google_chat (`users/...` case-insensitive AND verified email in `username` / `uid`)
+        db.set_config("google_chat.allowed_senders", "Users/1001, carol@example.com").unwrap();
+        assert!(is_platform_sender_authorized(&db, "google_chat", "users/1001", None));
+        assert!(is_platform_sender_authorized(&db, "google_chat", "users/2002", Some("Carol@Example.com")));
+        assert!(!is_platform_sender_authorized(&db, "google_chat", "users/9999", Some("NotAnEmail")));
+
+        // 7. irc (`nick!user@host` hostmask AND nick-only)
+        db.set_config("irc.allowed_senders", "alice!u@trusted.org, bobnick").unwrap();
+        assert!(is_platform_sender_authorized(&db, "irc", "Alice", Some("Alice!u@trusted.org")));
+        assert!(!is_platform_sender_authorized(&db, "irc", "Alice", Some("Alice!u@evil.org")));
+        assert!(is_platform_sender_authorized(&db, "irc", "BobNick", Some("BobNick!b@any.org")));
+
+        // 8. bluebubbles (`iMessage;-;`, `bluebubbles:`, `imessage:`, Apple ID email)
+        db.set_config("bluebubbles.allowed_senders", "iMessage;-;+49 170 111222, imessage:Alice@iCloud.COM").unwrap();
+        assert!(is_platform_sender_authorized(&db, "bluebubbles", "+49170111222", None));
+        assert!(is_platform_sender_authorized(&db, "bluebubbles", "alice@icloud.com", None));
+        assert!(!is_platform_sender_authorized(&db, "bluebubbles", "+49170999888", Some("+49170111222")));
+
+        // 9. teams (`aadObjectId` case-insensitive AND `29:...` Bot Framework ID)
+        db.set_config("teams.allowed_senders", "AAD-1111-UUID, 29:bfUserId1").unwrap();
+        assert!(is_platform_sender_authorized(&db, "teams", "aad-1111-uuid", None));
+        assert!(is_platform_sender_authorized(&db, "teams", "aad-other", Some("29:bfUserId1")));
+        assert!(!is_platform_sender_authorized(&db, "teams", "aad-other", Some("AAD-1111-UUID")));
+
+        // 10. whatsapp (`@s.whatsapp.net`, `@c.us`, `:device`, `whatsapp:`)
+        db.set_config("whatsapp.allowed_senders", "491701234567:12@s.whatsapp.net").unwrap();
+        assert!(is_platform_sender_authorized(&db, "whatsapp", "+491701234567", None));
+        assert!(is_platform_sender_authorized(&db, "whatsapp", "491701234567@c.us", None));
+
+        // 11. whatsapp_cloud
+        db.set_config("whatsapp_cloud.allowed_senders", "whatsapp:+49 (170) 555-666").unwrap();
+        assert!(is_platform_sender_authorized(&db, "whatsapp_cloud", "49170555666@s.whatsapp.net", None));
+
+        // 12. line
+        db.set_config("line.allowed_senders", "line:Udeadbeef123").unwrap();
+        assert!(is_platform_sender_authorized(&db, "line", "Udeadbeef123", None));
+        assert!(!is_platform_sender_authorized(&db, "line", "Uother", Some("Udeadbeef123")));
+
+        // 13. matrix
+        db.set_config("matrix.allowed_users", "@Alice:Example.ORG").unwrap();
+        assert!(is_platform_sender_authorized(&db, "matrix", "@alice:example.org", None));
+
+        // 14. mattermost
+        db.set_config("mattermost.allowed_senders", "mm_user_id_1").unwrap();
+        assert!(is_platform_sender_authorized(&db, "mattermost", "mm_user_id_1", None));
+        assert!(!is_platform_sender_authorized(&db, "mattermost", "mm_evil", Some("mm_user_id_1")));
+
+        // 15. signal (`signal:`, phone, UUID)
+        db.set_config("signal.allowed_users", "signal:49151999888, A1B2C3D4-E5F6-7890-ABCD-1234567890AB").unwrap();
+        assert!(is_platform_sender_authorized(&db, "signal", "+49 151-999888", None));
+        assert!(is_platform_sender_authorized(&db, "signal", "a1b2c3d4-e5f6-7890-abcd-1234567890ab", None));
+
+        // 16. simplex (`contact:` prefix on either side)
+        db.set_config("simplex.allowed_senders", "contact:42").unwrap();
+        assert!(is_platform_sender_authorized(&db, "simplex", "42", None));
+        db.set_config("simplex.allowed_senders", "77").unwrap();
+        assert!(is_platform_sender_authorized(&db, "simplex", "contact:77", None));
+    }
+
+    #[tokio::test]
+    async fn test_bot_runner_empty_uid_cooldown_and_nonblocking_stalled_pairing_send() {
+        struct StalledSlackAdapter {
+            calls: Arc<Mutex<usize>>,
+        }
+        #[async_trait]
+        impl PlatformAdapter for StalledSlackAdapter {
+            fn name(&self) -> &'static str {
+                "slack"
+            }
+            async fn run(self: Arc<Self>, _: tokio::sync::mpsc::UnboundedSender<PlatformMessage>) {
+                std::future::pending::<()>().await;
+            }
+            async fn send(&self, _chat_id: &str, _content: &str) -> Result<String, String> {
+                *self.calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                // Simulate a completely hung platform endpoint!
+                std::future::pending::<Result<String, String>>().await
+            }
+        }
+
+        let port = start_mock_provider(
+            r#"{"choices":[{"message":{"role":"assistant","content":"Healthy platform works"}}]}"#,
+        )
+        .await;
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("model.provider", "lmstudio").unwrap();
+        db.set_config("LMSTUDIO_BASE_URL", &format!("http://127.0.0.1:{port}/v1")).unwrap();
+        db.set_config("model", "test-model").unwrap();
+        db.set_config("messaging.telegram.open_access", "true").unwrap();
+
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let runner = Arc::new(BotRunner::new(Arc::clone(&db), agent));
+        let slack_calls = Arc::new(Mutex::new(0usize));
+        let tg_sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        runner.add_adapter(Arc::new(StalledSlackAdapter {
+            calls: Arc::clone(&slack_calls),
+        }));
+        runner.add_adapter(Arc::new(RecordingAdapter {
+            sent: Arc::clone(&tg_sent),
+        }));
+        let handles = runner.start();
+
+        // 1. Empty `user_id` rejected immediately without creating pairing code or calling send
+        runner.push_message(PlatformMessage {
+            platform: "slack".into(),
+            chat_id: "C1".into(),
+            user_id: "   ".into(),
+            username: None,
+            text: "empty uid".into(),
+            reply_to_message_id: None,
+            timestamp: 1.0,
+        });
+
+        // 2. Flood of 5 unauthorized messages from same `(slack, U_FLOOD)` -> rate-limited to 1 send attempt
+        //    AND spawned asynchronously so `StalledSlackAdapter` CANNOT freeze `telegram`!
+        for i in 0..5 {
+            runner.push_message(PlatformMessage {
+                platform: "slack".into(),
+                chat_id: "C1".into(),
+                user_id: "U_FLOOD".into(),
+                username: None,
+                text: format!("spam {i}"),
+                reply_to_message_id: None,
+                timestamp: 2.0 + i as f64,
+            });
+        }
+
+        // 3. Push message on healthy `telegram` right behind the stalled `slack` pairing notice!
+        runner.push_message(PlatformMessage {
+            platform: "telegram".into(),
+            chat_id: "tg-ok".into(),
+            user_id: "u1".into(),
+            username: Some("alice".into()),
+            text: "Ping".into(),
+            reply_to_message_id: None,
+            timestamp: 10.0,
+        });
+
+        let mut tg_relayed = false;
+        for _ in 0..100 {
+            if tg_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(c, m)| c == "tg-ok" && m == "Healthy platform works")
+            {
+                tg_relayed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(tg_relayed, "stalled platform pairing notice must never block healthy platforms");
+        assert_eq!(
+            *slack_calls.lock().unwrap_or_else(|e| e.into_inner()),
+            1,
+            "pairing notice must be rate-limited to at most once per cooldown window"
+        );
+        let slack_pairings = db.list_pending_pairings(Some("slack")).unwrap();
+        assert_eq!(slack_pairings.len(), 1);
+        assert_eq!(slack_pairings[0].user_id, "U_FLOOD");
+
         for h in handles {
             h.abort();
         }

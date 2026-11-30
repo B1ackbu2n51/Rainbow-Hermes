@@ -44,12 +44,13 @@
         return typeof global.API_BASE === 'string' ? global.API_BASE : '';
     }
     function esc(s) {
-        if (typeof global.escapeHtml === 'function') return global.escapeHtml(String(s == null ? '' : s));
         return String(s == null ? '' : s)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/`/g, '&#96;');
     }
     function notice(msg) {
         if (typeof global.showButterbarNotice === 'function') global.showButterbarNotice(msg);
@@ -704,7 +705,7 @@
         const vramPct = vramTotGb ? Math.min(100, (vramUsedGb / vramTotGb) * 100) : 0;
 
         const winBtn = (id, lbl) =>
-            `<button type="button" class="cc-time-btn ${st.window === id ? 'active' : ''}" onclick="LmMonitorPanel.setWindow('${id}')">${lbl}</button>`;
+            `<button type="button" class="cc-time-btn ${st.window === id ? 'active' : ''}" data-win-id="${esc(id)}" onclick="LmMonitorPanel.setWindow(this.dataset.winId)">${lbl}</button>`;
 
         const backendOpts = (backends.length ? backends : [{ name: 'lmstudio', title: 'LM Studio', url: m.base_url || 'http://127.0.0.1:1234', online: !!m.server_online }])
             .map(b => `<option value="${esc(b.url)}" ${b.url === st.selectedBackendUrl ? 'selected' : ''}>${b.online ? '● ' : '○ '}${esc(b.title || b.name)}</option>`)
@@ -724,7 +725,7 @@
                 ? `<span style="color:#10b981; font-weight:700;">● Online (${b.latency_ms} ms)</span>`
                 : `<span style="color:var(--text-secondary);">○ Offline</span>`;
             const benchBtn = b.online
-                ? `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" ${(st.benchRowRunning || st.benchAllRunning) ? 'disabled' : ''} onclick="runLmBackendBenchmark('${esc(b.url)}', '${esc(b.active_model || '')}')">${(st.benchRowRunning || st.benchAllRunning) ? '⏳…' : '🚀 Bench 128 Tok'}</button>`
+                ? `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" ${(st.benchRowRunning || st.benchAllRunning) ? 'disabled' : ''} data-bench-url="${esc(b.url)}" data-bench-model="${esc(b.active_model || '')}" onclick="runLmBackendBenchmark(this.dataset.benchUrl, this.dataset.benchModel)">${(st.benchRowRunning || st.benchAllRunning) ? '⏳…' : '🚀 Bench 128 Tok'}</button>`
                 : '';
             return `<tr>
                 <td style="padding:0.35rem 0.5rem; font-weight:600;">${esc(b.title || b.name)} <span style="font-size:0.68rem; color:var(--text-secondary);">${esc(b.url)}</span></td>

@@ -421,7 +421,12 @@ impl GuardrailConfig {
             || norm.ends_with(".env.template");
         self.blocked_paths.iter().any(|entry| {
             let e_raw = entry.trim();
-            if is_env_template && DEFAULT_BLOCKED_PATHS.contains(&e_raw) {
+            if is_env_template
+                && matches!(
+                    e_raw,
+                    ".env" | r"*\.env" | "*.env" | ".env.*" | r"*\.env.*" | "*.env.*"
+                )
+            {
                 return false;
             }
             let e_slash_norm = e_raw.replace('/', "\\");
@@ -649,13 +654,46 @@ impl GuardrailConfig {
     }
 
     fn check_sandbox_containment(&self, path: &str, verb: &str) -> Result<(), String> {
-        if self.path_blocked(path) {
+        let trimmed = path.trim();
+        if trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && !trimmed[2..].starts_with(['/', '\\'])
+        {
             return Err(format!(
-                "Pfad ist gesperrt (permissions.blocked_paths): {}",
-                path
+                "{verb} auf laufwerksrelativen Pfad blockiert: {}",
+                trimmed
             ));
         }
-        let target_real = Self::canonical_or_normalized(path);
+        if self.path_blocked(trimmed) {
+            return Err(format!(
+                "Pfad ist gesperrt (permissions.blocked_paths): {}",
+                trimmed
+            ));
+        }
+        let effective_path = if !trimmed.is_empty()
+            && !std::path::Path::new(trimmed).is_absolute()
+            && !trimmed.starts_with('/')
+            && !trimmed.starts_with('\\')
+            && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        {
+            if let Some(base) = &self.project_dir {
+                let joined = std::path::Path::new(base).join(trimmed);
+                let joined_str = joined.to_string_lossy().into_owned();
+                if self.path_blocked(&joined_str) {
+                    return Err(format!(
+                        "Pfad ist gesperrt (permissions.blocked_paths): {}",
+                        trimmed
+                    ));
+                }
+                joined_str
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        let target_real = Self::canonical_or_normalized(&effective_path);
         let tmp_real = Self::canonical_or_normalized(&std::env::temp_dir().to_string_lossy());
         match self.sandbox_mode.as_str() {
             "project" => {
@@ -749,13 +787,13 @@ impl GuardrailConfig {
             }
             out = KEY_ASSIGN_RE
                 .replace_all(&out, |caps: &regex::Captures| {
-                    let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                    let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let (Some(m0), Some(m1)) = (caps.get(0), caps.get(1)) else {
+                        return String::new();
+                    };
+                    let full = m0.as_str();
+                    let k = m1.as_str();
                     let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
-                    let prefix_len = full.len().saturating_sub(
-                        k.len() + sep.len() + full.rsplit_once(sep).map(|(_, v)| v.len()).unwrap_or(0),
-                    );
-                    let prefix = &full[..prefix_len.min(full.len())];
+                    let prefix = &full[..(m1.start() - m0.start())];
                     format!("{prefix}{k}{sep}****REDACTED****")
                 })
                 .to_string();
@@ -766,13 +804,13 @@ impl GuardrailConfig {
                 .to_string();
             out = PASS_ASSIGN_RE
                 .replace_all(&out, |caps: &regex::Captures| {
-                    let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                    let k = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let (Some(m0), Some(m1)) = (caps.get(0), caps.get(1)) else {
+                        return String::new();
+                    };
+                    let full = m0.as_str();
+                    let k = m1.as_str();
                     let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
-                    let prefix_len = full.len().saturating_sub(
-                        k.len() + sep.len() + full.rsplit_once(sep).map(|(_, v)| v.len()).unwrap_or(0),
-                    );
-                    let prefix = &full[..prefix_len.min(full.len())];
+                    let prefix = &full[..(m1.start() - m0.start())];
                     format!("{prefix}{k}{sep}****REDACTED****")
                 })
                 .to_string();
@@ -798,6 +836,9 @@ impl GuardrailConfig {
     /// Klassifiziert eine IP-Adresse für SSRF-Schutz (Loopback, Unspecified `0.0.0.0`,
     /// Link-Local/Metadata `169.254.0.0/16`, RFC1918, CGNAT `100.64.0.0/10`, IPv6 ULA/Link-Local/Mapped).
     pub fn is_ssrf_blocked_ip(ip: std::net::IpAddr) -> bool {
+        if Self::is_cloud_metadata_ip(ip) {
+            return true;
+        }
         match ip {
             std::net::IpAddr::V4(v4) => {
                 let o = v4.octets();
@@ -814,20 +855,11 @@ impl GuardrailConfig {
                     || o[0] >= 240
             }
             std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
+                if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                     return Self::is_ssrf_blocked_ip(std::net::IpAddr::V4(mapped));
                 }
                 let seg = v6.segments();
-                // IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
-                if seg[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
-                    let v4 = std::net::Ipv4Addr::new(
-                        (seg[6] >> 8) as u8,
-                        (seg[6] & 0xff) as u8,
-                        (seg[7] >> 8) as u8,
-                        (seg[7] & 0xff) as u8,
-                    );
-                    return Self::is_ssrf_blocked_ip(std::net::IpAddr::V4(v4));
-                }
+                // NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
                 if seg[0] == 0x0064 && seg[1] == 0xff9b {
                     return true;
                 }
@@ -840,7 +872,7 @@ impl GuardrailConfig {
         }
     }
 
-    fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
         match ip {
             std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0,
             std::net::IpAddr::V6(v6) => {
@@ -848,6 +880,7 @@ impl GuardrailConfig {
                     || v6.is_unspecified()
                     || v6
                         .to_ipv4_mapped()
+                        .or_else(|| v6.to_ipv4())
                         .is_some_and(|m| m.is_loopback() || m.is_unspecified() || m.octets()[0] == 0)
             }
         }
@@ -856,10 +889,61 @@ impl GuardrailConfig {
     pub fn is_cloud_metadata_ip(ip: std::net::IpAddr) -> bool {
         match ip {
             std::net::IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .is_some_and(|m| m.octets() == [169, 254, 169, 254]),
+            std::net::IpAddr::V6(v6) => {
+                if v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|m| m.octets() == [169, 254, 169, 254])
+                {
+                    return true;
+                }
+                let seg = v6.segments();
+                // AWS IPv6 IMDS: fd00:ec2::254
+                if seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                    return true;
+                }
+                // NAT64: 64:ff9b::/96 und 64:ff9b:1::/48 mit eingebetteter 169.254.169.254
+                let is_nat64_prefix = (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && seg[2..6] == [0, 0, 0, 0])
+                    || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001);
+                if is_nat64_prefix {
+                    let embedded_v4 = [
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    ];
+                    if embedded_v4 == [169, 254, 169, 254] {
+                        return true;
+                    }
+                }
+                false
+            }
         }
+    }
+
+    pub(crate) fn normalize_url_host(raw_host: &str) -> String {
+        raw_host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    pub(crate) fn is_metadata_hostname(host: &str) -> bool {
+        matches!(
+            host,
+            "metadata" | "metadata.goog" | "metadata.google.internal" | "instance-data"
+        )
+    }
+
+    pub(crate) fn is_localhost_hostname(host: &str) -> bool {
+        host == "localhost" || host.ends_with(".localhost")
+    }
+
+    pub(crate) fn is_local_mdns_hostname(host: &str) -> bool {
+        host == "local" || host.ends_with(".local")
     }
 
     /// Strenger Redirect-Hop-Guard für `WEB_HTTP_CLIENT` (`web_extract`): blockiert JEDEN
@@ -873,17 +957,16 @@ impl GuardrailConfig {
             return Err("Redirect mit URL-Userinfo (@) aus SSRF-Gründen blockiert".to_string());
         }
         if let Some(host_str) = url.host_str() {
-            let h = host_str.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+            let h = Self::normalize_url_host(host_str);
             if h.is_empty()
-                || h == "localhost"
-                || h.ends_with(".localhost")
-                || h == "metadata.google.internal"
-                || h == "metadata"
+                || Self::is_metadata_hostname(&h)
+                || Self::is_localhost_hostname(&h)
+                || Self::is_local_mdns_hostname(&h)
             {
                 return Err(format!("SSRF-Redirect auf internen Host blockiert: {h}"));
             }
             if let Ok(ip) = h.parse::<std::net::IpAddr>()
-                && Self::is_ssrf_blocked_ip(ip)
+                && (Self::is_cloud_metadata_ip(ip) || Self::is_ssrf_blocked_ip(ip))
             {
                 return Err(format!("SSRF-Redirect auf private/lokale IP blockiert: {ip}"));
             }
@@ -938,21 +1021,32 @@ impl GuardrailConfig {
         let Some(host_raw) = parsed.host_str() else {
             return Err(format!("URL ohne Host abgelehnt: {}", raw_url));
         };
-        let host = host_raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let host = Self::normalize_url_host(host_raw);
         if host.is_empty() {
             return Err(format!("URL ohne Host abgelehnt: {}", raw_url));
         }
 
-        // Cloud-Metadata-Endpunkte sind immer blockiert
-        if host == "metadata.google.internal" || host == "metadata" {
+        // Cloud-Metadata-Endpunkte sind immer blockiert (auch bei allow_private_urls=true)
+        if Self::is_metadata_hostname(&host) {
             return Err(format!("Cloud-Metadata-Zugriff blockiert: {}", raw_url));
         }
 
         // Hostname `localhost` / `*.localhost`
-        if host == "localhost" || host.ends_with(".localhost") {
+        if Self::is_localhost_hostname(&host) {
             if !(self.allow_private_urls && self.allow_localhost) {
                 return Err(format!(
                     "Localhost-Zugriff blockiert (permissions.allow_localhost / security.allow_private_urls): {}",
+                    raw_url
+                ));
+            }
+            return Ok(());
+        }
+
+        // mDNS/Bonjour `*.local`
+        if Self::is_local_mdns_hostname(&host) {
+            if !(self.allow_private_urls && self.allow_lan) {
+                return Err(format!(
+                    "Lokaler mDNS-Host (.local) blockiert (permissions.allow_lan / security.allow_private_urls): {}",
                     raw_url
                 ));
             }
@@ -988,8 +1082,12 @@ impl GuardrailConfig {
         // Domain: Whitelist (leer = alle öffentlichen Domains erlaubt)
         if !self.url_domain_whitelist.is_empty() {
             let allowed = self.url_domain_whitelist.iter().any(|d| {
-                let d = d.trim().trim_end_matches('/').to_lowercase();
-                host == d || host.ends_with(&format!(".{}", d))
+                let d = d
+                    .trim()
+                    .trim_end_matches('/')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                !d.is_empty() && (host == d || host.ends_with(&format!(".{d}")))
             });
             if !allowed {
                 return Err(format!(
@@ -999,6 +1097,112 @@ impl GuardrailConfig {
             }
         }
         Ok(())
+    }
+
+    /// Lexikalische URL-Prüfung + asynchrone DNS-Auflösung (Fail-Closed bei DNS-Fehlern).
+    /// Prüft JEDE aufgelöste IP gegen `is_cloud_metadata_ip` (immer blockiert, selbst bei
+    /// `allow_private_urls=true`) sowie `is_loopback_ip` / `is_ssrf_blocked_ip`.
+    pub async fn check_url_with_dns(&self, url: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err("Leere URL abgelehnt".to_string());
+        }
+        self.check_url(trimmed)?;
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("Ungültige URL '{url}': {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "URL-Scheme '{}' ist nicht erlaubt (nur http/https): {}",
+                parsed.scheme(),
+                url
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!(
+                "URL mit eingebetteten Zugangsdaten (@-Authority) aus SSRF-Gründen blockiert: {}",
+                url
+            ));
+        }
+        let Some(host_raw) = parsed.host_str() else {
+            return Err(format!("URL ohne Host abgelehnt: {url}"));
+        };
+        let host = Self::normalize_url_host(host_raw);
+        if host.is_empty() {
+            return Err(format!("URL ohne Host abgelehnt: {url}"));
+        }
+        if Self::is_metadata_hostname(&host) {
+            return Err(format!("Cloud-Metadata-Zugriff blockiert: {url}"));
+        }
+        let port = parsed.port_or_known_default().unwrap_or(80);
+
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if Self::is_cloud_metadata_ip(ip) {
+                return Err(format!("Cloud-Metadata-IP blockiert: {url}"));
+            }
+            if Self::is_loopback_ip(ip) && !(self.allow_private_urls && self.allow_localhost) {
+                return Err(format!(
+                    "Localhost-Zugriff blockiert (permissions.allow_localhost / security.allow_private_urls): {url}"
+                ));
+            }
+            if !Self::is_loopback_ip(ip)
+                && Self::is_ssrf_blocked_ip(ip)
+                && !(self.allow_private_urls && self.allow_lan)
+            {
+                return Err(format!(
+                    "LAN-/Private-IP-Zugriff blockiert (permissions.allow_lan / security.allow_private_urls): {url}"
+                ));
+            }
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("DNS-Auflösung für '{host}' fehlgeschlagen (Fail-Closed): {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!(
+                "DNS-Auflösung für '{host}' lieferte keine Adressen (Fail-Closed)"
+            ));
+        }
+        for addr in &addrs {
+            let ip = addr.ip();
+            if Self::is_cloud_metadata_ip(ip) {
+                return Err(format!(
+                    "Cloud-Metadata-IP via DNS für '{host}' blockiert: {ip}"
+                ));
+            }
+            if Self::is_loopback_ip(ip) && !(self.allow_private_urls && self.allow_localhost) {
+                return Err(format!(
+                    "DNS-Rebinding/Loopback-IP für '{host}' blockiert: {ip}"
+                ));
+            }
+            if !Self::is_loopback_ip(ip)
+                && Self::is_ssrf_blocked_ip(ip)
+                && !(self.allow_private_urls && self.allow_lan)
+            {
+                return Err(format!(
+                    "DNS-Rebinding/Private-IP für '{host}' blockiert: {ip}"
+                ));
+            }
+        }
+        Ok(addrs)
+    }
+
+    /// Statischer Outbound-URL-Guard mit DNS-Auflösung: blockiert immer Cloud-Metadata-Hosts/-IPs
+    /// (auch bei `allow_private == true`), schlägt bei DNS-Fehlern geschlossen fehl und blockiert
+    /// Loopback/LAN/ULA/CGNAT, wenn `!allow_private`.
+    pub async fn validate_outbound_url_dns(
+        url: &str,
+        allow_private: bool,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        let cfg = GuardrailConfig {
+            allow_private_urls: allow_private,
+            allow_localhost: allow_private,
+            allow_lan: allow_private,
+            url_domain_whitelist: Vec::new(),
+            ..Self::default()
+        };
+        cfg.check_url_with_dns(url).await
     }
 
     /// Post-Processing für jeden Tool-Output: Secret-Maskierung + Zeichen-Limit.
@@ -1063,7 +1267,6 @@ impl GuardrailConfig {
             allow_private_urls: if has_any(&[
                 "security.allow_private_urls",
                 "browser.allow_private_urls",
-                "browser.auto_local_for_private_urls",
             ]) {
                 parsed.allow_private_urls
             } else {
@@ -1623,4 +1826,169 @@ mod tests {
         }
     }
 
+    #[test]
+    fn c1_redact_output_preserves_prefix_and_never_leaks_base64_or_utf8_secrets() {
+        let g = GuardrailConfig::default();
+        // Base64 / URL / multi-separator values containing '=' and ':' must NEVER leak any prefix
+        for (input, expected) in [
+            ("api_key=c2VjcmV0X2tleQ==", "api_key=****REDACTED****"),
+            ("pwd=SuperSecretPass==", "pwd=****REDACTED****"),
+            ("export my_token: a=b=c:d==\n", "export my_token: ****REDACTED****\n"),
+            ("secret=https://user:pass@x.test/cb?a=1&b=2==", "secret=****REDACTED****"),
+            // Multi-byte UTF-8 before and inside secret must never panic or corrupt UTF-8 boundaries
+            ("Passworthinweis_äöü pwd=abä===", "Passworthinweis_äöü pwd=****REDACTED****"),
+            ("🔐api_key: geheim_ß_ä===", "🔐api_key: ****REDACTED****"),
+            ("password: ::::====", "password: ****REDACTED****"),
+        ] {
+            let redacted = g.redact_output(input);
+            assert_eq!(redacted, expected, "input={input:?}");
+            assert!(!redacted.contains("c2VjcmV0"), "leaked base64 secret: {redacted}");
+            assert!(!redacted.contains("SuperSecret"), "leaked password: {redacted}");
+            assert!(!redacted.contains("abä"), "leaked utf8 password: {redacted}");
+            assert!(!redacted.contains("geheim"), "leaked utf8 api_key: {redacted}");
+        }
+    }
+
+    #[test]
+    fn h2_env_template_exemption_only_applies_to_dotenv_patterns() {
+        let mut cfg_map = HashMap::new();
+        cfg_map.insert("permissions.blocked_paths".into(), r"*\.hermes\*, /home/*/.hermes*".into());
+        let g = GuardrailConfig::from_configs(&cfg_map);
+
+        // Legitimate .env templates remain allowed
+        assert!(!g.path_blocked(".env.example"));
+        assert!(!g.path_blocked(".env.sample"));
+        assert!(!g.path_blocked(".env.template"));
+        assert!(!g.path_blocked("/workspace/app/.env.example"));
+        assert!(!g.path_blocked(r"C:\proj\staging.env.template"));
+
+        // Sensitive non-.env patterns must NEVER be bypassed by appending .env.example/.sample/.template
+        for blocked in [
+            "/home/u/.ssh/id_rsa.env.example",
+            r"C:\Users\u\.ssh\authorized_keys.env.sample",
+            "/home/u/.aws/credentials.env.template",
+            "/home/u/.gnupg/secring.env.example",
+            "/home/u/.hermes/vault/secret.env.example",
+            "/home/u/.hermes/foo.env.example",
+            r"C:\Users\u\.hermes\foo.env.example",
+            "hermes.db.env.example",
+            "id_ed25519.env.template",
+        ] {
+            assert!(
+                g.path_blocked(blocked),
+                ".env.example exemption must not unblock non-.env rule: {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h3_metadata_ipv6_ula_trailing_dot_and_dns_guards() {
+        // Cloud metadata variants: IPv4, IPv4-mapped, IPv4-compatible, NAT64, AWS IPv6 IMDS
+        for meta_ip in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::169.254.169.254",
+            "fd00:ec2::254",
+        ] {
+            let ip: std::net::IpAddr = meta_ip.parse().expect(meta_ip);
+            assert!(
+                GuardrailConfig::is_cloud_metadata_ip(ip),
+                "expected metadata IP: {meta_ip}"
+            );
+            assert!(
+                GuardrailConfig::is_ssrf_blocked_ip(ip),
+                "metadata IP must also be SSRF-blocked: {meta_ip}"
+            );
+            // Even with allow_private = true, metadata IPs must ALWAYS be rejected
+            let url = if ip.is_ipv6() {
+                format!("http://[{meta_ip}]/latest/meta-data/")
+            } else {
+                format!("http://{meta_ip}/latest/meta-data/")
+            };
+            assert!(
+                GuardrailConfig::validate_outbound_url_dns(&url, true)
+                    .await
+                    .is_err(),
+                "metadata IP must fail even with allow_private=true: {url}"
+            );
+        }
+
+        // ULA fc00::/7 blocked when !allow_private, allowed when allow_private && allow_lan
+        let ula: std::net::IpAddr = "fd12:3456:789a::1".parse().unwrap();
+        assert!(!GuardrailConfig::is_cloud_metadata_ip(ula));
+        assert!(GuardrailConfig::is_ssrf_blocked_ip(ula));
+        assert!(
+            GuardrailConfig::validate_outbound_url_dns("http://[fd12:3456:789a::1]:8080/", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            GuardrailConfig::validate_outbound_url_dns("http://[fd12:3456:789a::1]:8080/", true)
+                .await
+                .is_ok()
+        );
+
+        // Trailing dots, case-insensitive hostnames, @ userinfo, .local, *.localhost, metadata.goog, instance-data
+        let g = GuardrailConfig::default();
+        for bad in [
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://METADATA.GOOG./computeMetadata/v1/",
+            "http://Metadata.Google.Internal./computeMetadata/v1/",
+            "http://INSTANCE-DATA./latest/meta-data/",
+            "http://localhost./admin",
+            "http://API.LOCALHOST./v1",
+            "http://printer.local/ipp",
+            "http://NAS.LOCAL./api",
+            "https://trusted.example.com@127.0.0.1/",
+        ] {
+            assert!(g.check_url(bad).is_err(), "check_url must block: {bad}");
+            let parsed = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                GuardrailConfig::check_redirect_url(&parsed).is_err(),
+                "check_redirect_url must block: {bad}"
+            );
+        }
+
+        // Metadata hostnames remain blocked even when allow_private=true
+        assert!(
+            GuardrailConfig::validate_outbound_url_dns("http://metadata.goog./v1", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            GuardrailConfig::validate_outbound_url_dns("http://instance-data/latest", true)
+                .await
+                .is_err()
+        );
+
+        // Unresolvable hostname fails closed in check_url_with_dns
+        assert!(
+            g.check_url_with_dns("https://definitely-unresolvable-host-9f8e7d6c.invalid/img.png")
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_project_dir_in_sandbox_containment() {
+        let base = std::env::temp_dir().join(format!("hermes-rel-sbx-{}", uuid::Uuid::new_v4()));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::write(proj.join("sub").join("ok.txt"), "ok").unwrap();
+
+        let mut cfg_map = HashMap::new();
+        cfg_map.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg_map.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
+        let g = GuardrailConfig::from_configs(&cfg_map);
+
+        assert!(g.read_allowed("sub/ok.txt").is_ok());
+        assert!(g.read_allowed(".").is_ok());
+        assert!(g.write_allowed("new_file.txt").is_ok());
+        assert!(g.read_allowed("../../../../../../../../etc/passwd").is_err());
+        assert!(g.write_allowed("C:escape.txt").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

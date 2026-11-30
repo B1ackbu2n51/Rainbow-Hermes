@@ -1,5 +1,6 @@
 use super::*;
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
 
@@ -684,6 +685,7 @@ Schnittstelle: 100.82.81.123 --- 0x37
                 &InferenceOptions::default(),
                 false,
             )
+            .expect("request builder")
             .build()
             .expect("build request");
 

@@ -64,17 +64,7 @@ impl SignalAdapter {
     }
 
     pub fn normalize_signal_id(id: &str) -> String {
-        let trimmed = id.trim().strip_prefix("signal:").unwrap_or(id.trim()).trim();
-        let compact: String = trimmed
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '-' | '(' | ')'))
-            .collect();
-        let digits = compact.strip_prefix('+').unwrap_or(&compact);
-        if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
-            format!("+{digits}")
-        } else {
-            trimmed.to_ascii_lowercase()
-        }
+        crate::canonicalize_messaging_address(id)
     }
 
     pub fn normalize_envelope(item: &Value) -> Option<PlatformMessage> {
@@ -86,9 +76,10 @@ impl SignalAdapter {
         }
         let sender = env["sourceNumber"]
             .as_str()
-            .or_else(|| env["source"].as_str())
-            .or_else(|| env["sourceUuid"].as_str())?
-            .trim()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| env["source"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| env["sourceUuid"].as_str().map(str::trim).filter(|s| !s.is_empty()))?
             .to_string();
         if sender.is_empty() {
             return None;
@@ -137,12 +128,12 @@ impl SignalAdapter {
             .get(&url)
             .send()
             .await
-            .map_err(|e| format!("Signal receive fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Signal receive fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Signal JSON-Fehler ({status}): {e}"))?;
+            .map_err(|e| format!("Signal JSON-Fehler ({status}): {}", e.without_url()))?;
         if !status.is_success() {
             return Err(format!("Signal API HTTP {}: {}", status.as_u16(), body));
         }
@@ -223,7 +214,7 @@ impl PlatformAdapter for SignalAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Signal send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("Signal send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -235,6 +226,7 @@ impl PlatformAdapter for SignalAdapter {
     }
 
     async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<(), String> {
+        let target = chat_id.strip_prefix("signal:").unwrap_or(chat_id).trim();
         let url = format!(
             "{}/v1/reactions/{}",
             self.api_url,
@@ -245,14 +237,14 @@ impl PlatformAdapter for SignalAdapter {
             .client
             .post(&url)
             .json(&json!({
-                "recipient": chat_id,
+                "recipient": target,
                 "reaction": emoji,
-                "target_author": chat_id,
+                "target_author": target,
                 "timestamp": ts
             }))
             .send()
             .await
-            .map_err(|e| format!("Signal react fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Signal react fehlgeschlagen: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("Signal react HTTP {}", resp.status().as_u16()));
         }
@@ -535,5 +527,17 @@ mod tests {
         let raw_req = captured.lock().await;
         assert!(raw_req.contains("\"+491599\""));
         assert!(!raw_req.contains("signal:+491599"));
+
+        // Empty `sourceNumber: ""` MUST fall back to `sourceUuid`!
+        let empty_num_env = json!({
+            "envelope": {
+                "sourceNumber": "",
+                "source": "   ",
+                "sourceUuid": "a1b2c3d4-e5f6-7890-abcd-1234567890ab",
+                "dataMessage": { "timestamp": 1730000009000i64, "message": "Privacy mode ping" }
+            }
+        });
+        let pm_uuid = SignalAdapter::normalize_envelope(&empty_num_env).expect("must fallback to sourceUuid");
+        assert_eq!(pm_uuid.user_id, "a1b2c3d4-e5f6-7890-abcd-1234567890ab");
     }
 }

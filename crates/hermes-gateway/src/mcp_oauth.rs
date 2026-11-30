@@ -375,13 +375,20 @@ struct PrmMetadata {
 }
 
 fn url_origin(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?;
-    let authority = rest.1.split('/').next()?;
+    let rest = url.trim().split_once("://")?;
+    let authority = rest.1.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
     Some(format!("{}://{}", rest.0, authority))
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -401,6 +408,7 @@ fn validate_oauth_endpoint_url(target_url: &str, allow_loopback: bool) -> Result
         }
         return Err(format!("Refusing loopback OAuth redirect target from external server: {target_url}"));
     }
+    crate::custom_endpoints::validate_probe_url(target_url)?;
     let mut cfg = std::collections::HashMap::new();
     cfg.insert("security.allow_private_urls".to_string(), "false".to_string());
     hermes_tools::GuardrailConfig::from_configs(&cfg)
@@ -415,6 +423,7 @@ async fn discover_metadata(client: &reqwest::Client, url: &str) -> Result<AsMeta
         .ok()
         .and_then(|u| u.host_str().map(is_loopback_host))
         .unwrap_or(false);
+    validate_oauth_endpoint_url(&origin, source_is_loopback)?;
 
     // 1) Direct AS metadata at the server origin.
     if let Some(meta) = fetch_as_metadata(client, &origin).await {
@@ -573,6 +582,10 @@ pub async fn run_oauth_flow(
             .map(str::to_string)
             .unwrap_or_else(|| url.clone());
         let user_code = body.get("user_code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Err(e) = validate_oauth_endpoint_url(&verification_uri, source_is_loopback) {
+            mark_failed(&registry, &flow_id, e).await;
+            return;
+        }
         tracing::info!(server = %url, user_code = %user_code, verification_uri = %verification_uri, "MCP device flow started");
 
         // Publish the verification URL so the dashboard can show it.
@@ -1044,7 +1057,7 @@ mod tests {
                     axum::Json(serde_json::json!({
                         "device_code": "dc-1",
                         "user_code": "ABCD-EFGH",
-                        "verification_uri": format!("{addr}/verify"),
+                        "verification_uri": format!("http://{addr}/verify"),
                         "interval": 1,
                         "expires_in": 60
                     }))
@@ -1112,10 +1125,89 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
-        // Non-routable address → connection error quickly.
-        let err = discover_metadata(&client, "http://192.0.2.1:9/mcp")
+        // Unreachable loopback port → connection error quickly without hitting SSRF block.
+        let err = discover_metadata(&client, "http://127.0.0.1:1/mcp")
             .await
             .expect_err("must fail");
-        assert!(err.contains("not discoverable"));
+        assert!(err.contains("not discoverable"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn oauth_url_origin_discovery_and_device_verification_uri_block_xss_and_ssrf() {
+        assert_eq!(
+            url_origin("https://auth.example.com?foo=1#bar").as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(
+            url_origin("https://auth.example.com#frag").as_deref(),
+            Some("https://auth.example.com")
+        );
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for blocked_mcp in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5:8080/mcp",
+            "http://[fd00:ec2::254]/mcp",
+        ] {
+            let err = discover_metadata(&client, blocked_mcp)
+                .await
+                .expect_err("must block unsafe discovery origin");
+            assert!(!err.contains("not discoverable"), "should reject before network probe: {err}");
+        }
+
+        // Device flow returning `javascript:` verification_uri MUST fail before publishing authorization_url!
+        use axum::{Router, routing::{get, post}};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "device_authorization_endpoint": format!("http://{addr}/device"),
+                        "token_endpoint": format!("http://{addr}/token"),
+                    }))
+                }),
+            )
+            .route(
+                "/device",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "device_code": "dc-xss",
+                        "user_code": "XSS1",
+                        "verification_uri": "javascript:alert(document.domain)",
+                        "interval": 1,
+                        "expires_in": 30
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(tokio::sync::Mutex::new(McpOAuthRegistry::with_token_dir(token_dir.path())));
+        let flow_id = registry.lock().await.create_flow("xss-srv").unwrap();
+        run_oauth_flow(
+            client,
+            registry.clone(),
+            flow_id.clone(),
+            "xss-srv".to_string(),
+            format!("http://{addr}/mcp"),
+            format!("http://{addr}/callback/xss-srv"),
+        )
+        .await;
+
+        let snap = registry.lock().await.snapshot(&flow_id).unwrap();
+        assert_eq!(snap["status"], "error", "{snap}");
+        assert!(
+            snap["authorization_url"].is_null(),
+            "unsafe verification_uri must never be published: {snap}"
+        );
     }
 }

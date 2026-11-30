@@ -6,14 +6,16 @@
 //! Gateway-Ingress: `POST /api/platforms/bluebubbles/webhook` (Fail-Closed: verlangt
 //! `bluebubbles.webhook_secret` bzw. `bluebubbles.password` per Header oder Query).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{PlatformAdapter, PlatformMessage, constant_time_eq, percent_encode_segment};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, constant_time_eq, percent_encode_segment};
+
+const BLUEBUBBLES_DEDUP_CAPACITY: usize = 1024;
 
 pub struct BlueBubblesAdapter {
     client: reqwest::Client,
@@ -21,6 +23,7 @@ pub struct BlueBubblesAdapter {
     password: String,
     webhook_secret: String,
     allowed_senders: Vec<String>,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl BlueBubblesAdapter {
@@ -40,7 +43,27 @@ impl BlueBubblesAdapter {
             password: pw,
             webhook_secret: wh_sec,
             allowed_senders: Vec::new(),
+            seen_ids: Mutex::new(BoundedDedupCache::new(BLUEBUBBLES_DEDUP_CAPACITY)),
         }
+    }
+
+    fn redact_secrets(&self, raw: &str) -> String {
+        let mut out = raw.to_string();
+        let encoded_pw = percent_encode_segment(&self.password);
+        if !encoded_pw.is_empty() {
+            out = out.replace(&encoded_pw, "<REDACTED>");
+        }
+        if !self.password.is_empty() {
+            out = out.replace(&self.password, "<REDACTED>");
+        }
+        let encoded_wh = percent_encode_segment(&self.webhook_secret);
+        if !encoded_wh.is_empty() {
+            out = out.replace(&encoded_wh, "<REDACTED>");
+        }
+        if !self.webhook_secret.is_empty() {
+            out = out.replace(&self.webhook_secret, "<REDACTED>");
+        }
+        out
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
@@ -132,6 +155,20 @@ impl BlueBubblesAdapter {
         {
             return Ok(None);
         }
+        let msg_guid = data["guid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(guid) = msg_guid {
+            let is_fresh = self
+                .seen_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(guid);
+            if !is_fresh {
+                return Ok(None);
+            }
+        }
         let chat_guid = data["chats"][0]["guid"]
             .as_str()
             .or_else(|| data["chatGuid"].as_str())
@@ -146,7 +183,7 @@ impl BlueBubblesAdapter {
             user_id: canonical,
             username: data["handle"]["displayName"].as_str().map(str::to_string),
             text,
-            reply_to_message_id: data["guid"].as_str().map(str::to_string),
+            reply_to_message_id: msg_guid.map(str::to_string),
             timestamp: if ts_ms > 1e12 {
                 ts_ms / 1000.0
             } else {
@@ -211,11 +248,17 @@ impl PlatformAdapter for BlueBubblesAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("BlueBubbles send fehlgeschlagen: {e}"))?;
+                .map_err(|e| {
+                    let clean = self.redact_secrets(&e.without_url().to_string());
+                    format!("BlueBubbles send fehlgeschlagen: {clean}")
+                })?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
-                return Err(format!("BlueBubbles HTTP {}: {v}", status.as_u16()));
+                return Err(self.redact_secrets(&format!(
+                    "BlueBubbles HTTP {}: {v}",
+                    status.as_u16()
+                )));
             }
             last_id = v["data"]["guid"].as_str().unwrap_or("ok").to_string();
         }
@@ -239,9 +282,15 @@ impl PlatformAdapter for BlueBubblesAdapter {
             }))
             .send()
             .await
-            .map_err(|e| format!("BlueBubbles react fehlgeschlagen: {e}"))?;
+            .map_err(|e| {
+                let clean = self.redact_secrets(&e.without_url().to_string());
+                format!("BlueBubbles react fehlgeschlagen: {clean}")
+            })?;
         if !resp.status().is_success() {
-            return Err(format!("BlueBubbles react HTTP {}", resp.status().as_u16()));
+            return Err(self.redact_secrets(&format!(
+                "BlueBubbles react HTTP {}",
+                resp.status().as_u16()
+            )));
         }
         Ok(())
     }
@@ -411,5 +460,56 @@ mod tests {
         assert!(send_err.contains("500"));
         let react_err = adapter.react("iMessage;-;+49170111222", "m1", "👎").await.unwrap_err();
         assert!(react_err.contains("500"));
+    }
+
+    #[tokio::test]
+    async fn bluebubbles_redacts_password_on_network_error_and_deduplicates_webhook_replays() {
+        let secret_pw = "bb$uperSecret!2026";
+        let encoded_pw = percent_encode_segment(secret_pw);
+        // Closed local port -> immediate connection refused reqwest::Error
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let adapter = BlueBubblesAdapter::new(
+            &format!("http://127.0.0.1:{closed_port}"),
+            secret_pw,
+            Some("wh-tok"),
+        );
+        let send_err = adapter.send("+49170111222", "hi").await.unwrap_err();
+        assert!(!send_err.contains(secret_pw), "raw password leaked: {send_err}");
+        assert!(!send_err.contains(&encoded_pw), "encoded password leaked: {send_err}");
+        assert!(!send_err.contains("password="), "query password leaked: {send_err}");
+
+        let react_err = adapter
+            .react("iMessage;-;+49170111222", "g1", "👍")
+            .await
+            .unwrap_err();
+        assert!(!react_err.contains(secret_pw), "raw password leaked: {react_err}");
+        assert!(!react_err.contains(&encoded_pw), "encoded password leaked: {react_err}");
+
+        // Webhook replay protection on `data.guid`
+        let payload = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "guid-replay-99",
+                "isFromMe": false,
+                "handle": { "address": "+49170111222" },
+                "text": "Once"
+            }
+        });
+        assert!(
+            adapter
+                .handle_webhook(&payload, Some("Bearer wh-tok"), None, None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            adapter
+                .handle_webhook(&payload, Some("Bearer wh-tok"), None, None)
+                .unwrap()
+                .is_none(),
+            "replayed BlueBubbles guid must be ignored"
+        );
     }
 }

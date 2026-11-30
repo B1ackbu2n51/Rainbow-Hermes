@@ -767,5 +767,127 @@ mod tests {
         )
         .unwrap();
         assert!(v_unlocked.to_string().contains("ghp_supersecret_99"));
+
+        // Blocked config keys via WS RPC `config.set` (including `vault.locked`, `gateway.*`, `mcp.server.*`, `local_runtime.command`, `security.yolo_mode`)
+        for blocked_key in [
+            "gateway.token",
+            "gateway.session_secret",
+            "gateway.auth_mode",
+            "gateway.basic_password",
+            "local_runtime.command",
+            "mcp.server.allow_write",
+            "security.yolo_mode",
+            "vault.locked",
+            "plugins.roots",
+            "shell_hooks.pre_exec",
+        ] {
+            let before_val = state.db.get_config(blocked_key).unwrap();
+            let blocked_resp: Value = serde_json::from_str(
+                &dispatch_rpc(
+                    &state,
+                    220,
+                    &json!({
+                        "id": 220,
+                        "method": "config.set",
+                        "params": { "key": blocked_key, "value": "pwned" }
+                    }),
+                )
+                .await,
+            )
+            .unwrap();
+            assert!(
+                blocked_resp.get("error").is_some(),
+                "RPC config.set must block '{blocked_key}': {blocked_resp}"
+            );
+            assert_eq!(
+                state.db.get_config(blocked_key).unwrap(),
+                before_val,
+                "blocked key '{blocked_key}' must not be overwritten"
+            );
+            assert_ne!(
+                state.db.get_config(blocked_key).unwrap().as_deref(),
+                Some("pwned"),
+                "blocked key '{blocked_key}' must never accept 'pwned'"
+            );
+        }
+
+        // Vault unlock/lock must enforce gateway.token when configured, and vault.passphrase_hash when configured
+        state.db.set_config("vault.locked", "1").unwrap();
+        state.db.set_config("gateway.token", "rpc-vault-tok").unwrap();
+        let bad_unlock: Value = serde_json::from_str(
+            &dispatch_rpc(&state, 221, &json!({ "id": 221, "method": "vault.unlock", "params": {} })).await,
+        )
+        .unwrap();
+        assert!(bad_unlock.get("error").is_some(), "vault.unlock without token must fail: {bad_unlock}");
+        assert_eq!(state.db.get_config("vault.locked").unwrap().as_deref(), Some("1"));
+
+        let wrong_tok_unlock: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                222,
+                &json!({ "id": 222, "method": "vault.unlock", "params": { "token": "wrong" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(wrong_tok_unlock.get("error").is_some());
+
+        let ok_tok_unlock: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                223,
+                &json!({ "id": 223, "method": "vault.unlock", "params": { "token": "rpc-vault-tok" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ok_tok_unlock["result"]["ok"], true);
+        assert_eq!(state.db.get_config("vault.locked").unwrap().as_deref(), Some("0"));
+
+        // Configure SHA-256 passphrase hash for "correct-horse"
+        let pass_hash = {
+            use sha2::Digest as _;
+            let d = sha2::Sha256::digest(b"correct-horse");
+            let mut h = String::from("sha256:");
+            for b in d {
+                use std::fmt::Write as _;
+                let _ = write!(&mut h, "{b:02x}");
+            }
+            h
+        };
+        state.db.set_config("vault.passphrase_hash", &pass_hash).unwrap();
+
+        let bad_lock: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                224,
+                &json!({ "id": 224, "method": "vault.lock", "params": { "passphrase": "wrong" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(bad_lock.get("error").is_some(), "vault.lock with wrong passphrase must fail: {bad_lock}");
+
+        let ok_lock: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                225,
+                &json!({ "id": 225, "method": "vault.lock", "params": { "passphrase": "correct-horse" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ok_lock["result"]["locked"], true);
+
+        let ok_unlock_pw: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                226,
+                &json!({ "id": 226, "method": "vault.unlock", "params": { "passphrase": "correct-horse" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ok_unlock_pw["result"]["locked"], false);
     }
 }

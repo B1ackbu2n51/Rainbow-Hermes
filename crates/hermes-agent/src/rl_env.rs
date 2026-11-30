@@ -255,31 +255,57 @@ pub fn tasks_for_env(env_name: &str) -> Result<Vec<RlTask>> {
     }
 }
 
-fn extract_json_from_response(raw: &str) -> Option<Value> {
+fn extract_json_objects_from_response(raw: &str) -> Vec<serde_json::Map<String, Value>> {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-        && v.is_object()
-    {
-        return Some(v);
+    let mut objects = Vec::new();
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+        objects.push(obj);
+        return objects;
     }
-    if let Some(start) = trimmed.find('{')
-        && let Some(end) = trimmed.rfind('}')
-        && end > start
-        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
-        && v.is_object()
-    {
-        return Some(v);
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch == '{' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&trimmed[byte_idx..]).into_iter::<Value>();
+            if let Some(Ok(Value::Object(obj))) = stream.next() {
+                objects.push(obj);
+            }
+        }
     }
-    None
+    objects
+}
+
+fn extract_json_from_response(raw: &str) -> Option<Value> {
+    extract_json_objects_from_response(raw)
+        .into_iter()
+        .next()
+        .map(Value::Object)
+}
+
+fn extract_best_json_object(
+    raw: &str,
+    required_keys: &[String],
+) -> Option<serde_json::Map<String, Value>> {
+    let candidates = extract_json_objects_from_response(raw);
+    if candidates.is_empty() {
+        return None;
+    }
+    if required_keys.is_empty() {
+        return extract_json_from_response(raw).and_then(|v| v.as_object().cloned());
+    }
+    candidates.into_iter().max_by_key(|obj| {
+        required_keys
+            .iter()
+            .filter(|k| obj.contains_key(k.as_str()))
+            .count()
+    })
 }
 
 pub fn grade_rl_episode(
     env_name: &str,
     task: &RlTask,
     response: &str,
-    _tool_calls: &[ToolCallRecord],
+    tool_calls: &[ToolCallRecord],
 ) -> RlGrade {
-    let _ = env_name;
     let lower = response.to_ascii_lowercase();
     let mut total_checks = 0usize;
     let mut passed_checks = 0usize;
@@ -324,10 +350,10 @@ pub fn grade_rl_episode(
         }
     }
 
+    let best_json_obj = extract_best_json_object(response, &task.required_json_keys);
     if !task.required_json_keys.is_empty() {
         total_checks += 1;
-        if let Some(obj) = extract_json_from_response(response).and_then(|v| v.as_object().cloned())
-        {
+        if let Some(ref obj) = best_json_obj {
             let missing: Vec<&str> = task
                 .required_json_keys
                 .iter()
@@ -341,6 +367,36 @@ pub fn grade_rl_episode(
             }
         } else {
             notes.push("Kein gültiges JSON-Objekt in der Antwort".to_string());
+        }
+    }
+
+    let is_tool_use_env = env_name.trim().eq_ignore_ascii_case("tool-use")
+        || task.env_name.trim().eq_ignore_ascii_case("tool-use");
+    if is_tool_use_env && !tool_calls.is_empty() {
+        total_checks += 1;
+        let all_named = tool_calls.iter().all(|tc| !tc.name.trim().is_empty());
+        let any_succeeded = tool_calls
+            .iter()
+            .any(|tc| !crate::tool_dispatch::is_tool_error_output(&tc.output));
+        let matches_declared_tool = best_json_obj
+            .as_ref()
+            .and_then(|obj| obj.get("tool"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|declared| {
+                tool_calls
+                    .iter()
+                    .any(|tc| tc.name.trim().eq_ignore_ascii_case(declared))
+            });
+        if all_named && any_succeeded && matches_declared_tool {
+            passed_checks += 1;
+        } else if !all_named {
+            notes.push("Tool-Aufruf mit leerem Tool-Namen aufgezeichnet".to_string());
+        } else if !any_succeeded {
+            notes.push("Alle aufgezeichneten Tool-Aufrufe schlugen fehl".to_string());
+        } else {
+            notes.push("Aufgezeichnete Tool-Aufrufe stimmen nicht mit JSON-Feld 'tool' überein".to_string());
         }
     }
 
@@ -398,6 +454,47 @@ fn turn_is_tool_response(t: &ShareGptTurn) -> bool {
     t.from == "tool" || t.from == "observation" || t.value.contains("<tool_response>")
 }
 
+fn render_compressed_conversations(
+    conversations: &[ShareGptTurn],
+    head_end: usize,
+    tail_start: usize,
+    units: &[Vec<usize>],
+    keep_unit: &[bool],
+) -> Vec<ShareGptTurn> {
+    let n = conversations.len();
+    let mut out = Vec::new();
+    for turn in conversations.iter().take(head_end) {
+        out.push(turn.clone());
+    }
+    let mut skipped_turns = 0usize;
+    for (u_idx, indices) in units.iter().enumerate() {
+        if keep_unit[u_idx] {
+            if skipped_turns > 0 {
+                out.push(ShareGptTurn {
+                    from: "system".to_string(),
+                    value: format!("[compressed {skipped_turns} turns]"),
+                });
+                skipped_turns = 0;
+            }
+            for &idx in indices {
+                out.push(conversations[idx].clone());
+            }
+        } else {
+            skipped_turns += indices.len();
+        }
+    }
+    if skipped_turns > 0 {
+        out.push(ShareGptTurn {
+            from: "system".to_string(),
+            value: format!("[compressed {skipped_turns} turns]"),
+        });
+    }
+    for turn in conversations.iter().take(n).skip(tail_start) {
+        out.push(turn.clone());
+    }
+    out
+}
+
 /// Komprimiert eine ShareGPT-Trajektorie auf `max_chars`, ohne System-Prompt, Initial-User-Prompt,
 /// finale Assistant-Antwort oder zusammengehörige `<tool_call>` + `<tool_response>`-Paare zu zerreißen.
 pub fn compress_trajectory(sample: &TrajectorySample, max_chars: usize) -> TrajectorySample {
@@ -406,7 +503,7 @@ pub fn compress_trajectory(sample: &TrajectorySample, max_chars: usize) -> Traje
         .iter()
         .map(|t| t.value.chars().count())
         .sum();
-    if sample.conversations.len() <= 3 || total_chars <= max_chars {
+    if sample.conversations.is_empty() || total_chars <= max_chars {
         return sample.clone();
     }
 
@@ -419,81 +516,62 @@ pub fn compress_trajectory(sample: &TrajectorySample, max_chars: usize) -> Traje
         head_end += 1;
     }
 
-    // Finde letzte `gpt`-Antwort (falls danach keine abhängige tool_response nötig ist, bzw. letztes Element)
-    let tail_start = n - 1;
+    // Falls das Ende der Trajektorie ein zusammengehöriges (<tool_call>, <tool_response>)-Paar
+    // an (n - 2, n - 1) ist, halte beide als untrennbaren Tail-Anker zusammen (`tail_start = n - 2`).
+    let tail_start = if n >= 2
+        && turn_has_tool_call(&sample.conversations[n - 2])
+        && turn_is_tool_response(&sample.conversations[n - 1])
+    {
+        n - 2
+    } else {
+        n - 1
+    };
     if head_end >= tail_start {
         return sample.clone();
     }
 
     // Gruppiere den Mittelteil `head_end..tail_start` in atomare Blöcke (`Vec<ShareGptTurn>`),
     // wobei `<tool_call>` und direkt folgende `<tool_response>` untrennbar verbunden bleiben.
-    let mut units: Vec<(Vec<usize>, usize, bool)> = Vec::new();
+    let mut units: Vec<Vec<usize>> = Vec::new();
     let mut i = head_end;
     while i < tail_start {
         if turn_has_tool_call(&sample.conversations[i])
             && i + 1 < tail_start
             && turn_is_tool_response(&sample.conversations[i + 1])
         {
-            let chars = sample.conversations[i].value.chars().count()
-                + sample.conversations[i + 1].value.chars().count();
-            units.push((vec![i, i + 1], chars, true));
+            units.push(vec![i, i + 1]);
             i += 2;
         } else {
-            let chars = sample.conversations[i].value.chars().count();
-            let is_atomic_combined = turn_has_tool_call(&sample.conversations[i])
-                && turn_is_tool_response(&sample.conversations[i]);
-            units.push((vec![i], chars, is_atomic_combined));
+            units.push(vec![i]);
             i += 1;
         }
     }
 
-    let anchor_chars: usize = (0..head_end)
-        .chain(tail_start..n)
-        .map(|idx| sample.conversations[idx].value.chars().count())
-        .sum();
-    let mut remaining_budget = max_chars.saturating_sub(anchor_chars);
-
-    // Bevorzuge rückwärts die jüngsten Einheiten (und überspringe einzelne große Einheiten nur als Ganzes)
+    // Bevorzuge rückwärts die jüngsten Einheiten unter exakter Einberechnung aller
+    // `[compressed N turns]`-Marker-Zeichen in `max_chars`.
     let mut keep_unit = vec![false; units.len()];
-    for (u_idx, (_, chars, _)) in units.iter().enumerate().rev() {
-        if *chars <= remaining_budget {
-            keep_unit[u_idx] = true;
-            remaining_budget = remaining_budget.saturating_sub(*chars);
+    for u_idx in (0..units.len()).rev() {
+        keep_unit[u_idx] = true;
+        let candidate = render_compressed_conversations(
+            &sample.conversations,
+            head_end,
+            tail_start,
+            &units,
+            &keep_unit,
+        );
+        let candidate_chars: usize = candidate.iter().map(|t| t.value.chars().count()).sum();
+        if candidate_chars > max_chars {
+            keep_unit[u_idx] = false;
         }
     }
 
-    let mut out = Vec::new();
-    for idx in 0..head_end {
-        out.push(sample.conversations[idx].clone());
-    }
-
-    let mut skipped_turns = 0usize;
-    for (u_idx, (indices, _, _)) in units.iter().enumerate() {
-        if keep_unit[u_idx] {
-            if skipped_turns > 0 {
-                out.push(ShareGptTurn {
-                    from: "system".to_string(),
-                    value: format!("[compressed {skipped_turns} turns]"),
-                });
-                skipped_turns = 0;
-            }
-            for &idx in indices {
-                out.push(sample.conversations[idx].clone());
-            }
-        } else {
-            skipped_turns += indices.len();
-        }
-    }
-    if skipped_turns > 0 {
-        out.push(ShareGptTurn {
-            from: "system".to_string(),
-            value: format!("[compressed {skipped_turns} turns]"),
-        });
-    }
-
-    for idx in tail_start..n {
-        out.push(sample.conversations[idx].clone());
-    }
+    let out = render_compressed_conversations(
+        &sample.conversations,
+        head_end,
+        tail_start,
+        &units,
+        &keep_unit,
+    );
 
     let mut cloned = sample.clone();
     cloned.conversations = out;
@@ -1000,5 +1078,73 @@ mod tests {
         assert_eq!(sum.failed, 1);
         assert!(out_dir.join("failed.jsonl").is_file());
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn rl_compress_preserves_trailing_tool_pair_and_marker_budget_and_grades_tool_calls() {
+        // 1. Trailing (<tool_call>, <tool_response>) at (n-2, n-1) must NEVER be split
+        let trailing_pair = TrajectorySample {
+            id: "tp1".into(),
+            env_name: "tool-use".into(),
+            task_id: "tu-1".into(),
+            conversations: vec![
+                ShareGptTurn { from: "system".into(), value: "SYS".into() },
+                ShareGptTurn { from: "human".into(), value: "Q".into() },
+                ShareGptTurn { from: "gpt".into(), value: format!("<tool_call>old_{}</tool_call>", "X".repeat(160)) },
+                ShareGptTurn { from: "tool".into(), value: "<tool_response>old_r</tool_response>".into() },
+                ShareGptTurn { from: "gpt".into(), value: "<tool_call>tail_call</tool_call>".into() },
+                ShareGptTurn { from: "tool".into(), value: "<tool_response>tail_resp</tool_response>".into() },
+            ],
+            reward: 1.0,
+            passed: true,
+            metadata: json!({}),
+            timestamp: "2026-11-30T12:00:00Z".into(),
+        };
+        let comp = compress_trajectory(&trailing_pair, 120);
+        let len = comp.conversations.len();
+        assert!(comp.conversations[len - 2].value.contains("tail_call"));
+        assert!(comp.conversations[len - 1].value.contains("tail_resp"));
+        let total_comp_chars: usize = comp.conversations.iter().map(|t| t.value.chars().count()).sum();
+        assert!(total_comp_chars <= 120, "must stay within max_chars including marker ({total_comp_chars})");
+
+        // 2. Prose with invalid {braces} and multiple JSON blocks extracts matching JSON object
+        let tu = &tasks_for_env("tool-use").unwrap()[0];
+        let multi = "Hinweis: {not_valid_json} und Vorstufe {\"step\": 1}\nErgebnis:\n{\"tool\":\"search_files\",\"args\":{\"path\":\".\"},\"reason\":\"suche\"}";
+        let g_ok = grade_rl_episode(
+            "tool-use",
+            tu,
+            multi,
+            &[ToolCallRecord {
+                name: "search_files".into(),
+                input: "{\"path\":\".\"}".into(),
+                output: "1 Treffer in 1 Datei(en):\na.rs:1:fn main()".into(),
+            }],
+        );
+        assert!(g_ok.passed, "detail={}", g_ok.detail);
+
+        // 3. Mismatched or failed tool_calls in tool-use fail grading when tool_calls are provided
+        let g_mismatch = grade_rl_episode(
+            "tool-use",
+            tu,
+            multi,
+            &[ToolCallRecord {
+                name: "fs_write".into(),
+                input: "{}".into(),
+                output: "Datei geschrieben".into(),
+            }],
+        );
+        assert!(!g_mismatch.passed);
+
+        let g_err = grade_rl_episode(
+            "tool-use",
+            tu,
+            multi,
+            &[ToolCallRecord {
+                name: "search_files".into(),
+                input: "{}".into(),
+                output: "Fehler: Pfad existiert nicht".into(),
+            }],
+        );
+        assert!(!g_err.passed);
     }
 }

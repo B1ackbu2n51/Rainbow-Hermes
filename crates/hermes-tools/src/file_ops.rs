@@ -79,7 +79,27 @@ pub fn search_files_with_guardrails(
     opts: &SearchOptions,
     guard: &crate::guardrails::GuardrailConfig,
 ) -> Result<String> {
-    let base = Path::new(&opts.path);
+    let trimmed = opts.path.trim();
+    let target_for_guard = if trimmed.is_empty() { "." } else { trimmed };
+    guard
+        .read_allowed(target_for_guard)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let resolved_base: std::path::PathBuf = if !target_for_guard.is_empty()
+        && !Path::new(target_for_guard).is_absolute()
+        && !target_for_guard.starts_with('/')
+        && !target_for_guard.starts_with('\\')
+        && !(target_for_guard.len() >= 2 && target_for_guard.as_bytes()[1] == b':')
+    {
+        if let Some(ref proj) = guard.project_dir {
+            Path::new(proj).join(target_for_guard)
+        } else {
+            std::path::PathBuf::from(target_for_guard)
+        }
+    } else {
+        std::path::PathBuf::from(target_for_guard)
+    };
+    let base = resolved_base.as_path();
     if !base.exists() {
         return Err(anyhow!("Pfad existiert nicht: {}", opts.path));
     }
@@ -107,7 +127,7 @@ fn search_files_mode(
             continue;
         }
         let p = entry.path();
-        if guard.path_blocked(&p.to_string_lossy()) {
+        if guard.read_allowed(&p.to_string_lossy()).is_err() {
             continue;
         }
         // Junk-Verzeichnisse überspringen
@@ -171,7 +191,7 @@ fn search_content_mode(
             continue;
         }
         let p = entry.path();
-        if guard.path_blocked(&p.to_string_lossy()) {
+        if guard.read_allowed(&p.to_string_lossy()).is_err() {
             continue;
         }
         let rel = p.strip_prefix(base).unwrap_or(p);
@@ -529,5 +549,64 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("nicht gefunden"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_files_with_guardrails_enforces_read_allowed_and_relative_project_dir() {
+        let root = temp_dir();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::write(proj.join("sub").join("inside.txt"), "needle_ok\n").unwrap();
+
+        let mut cfg_map = std::collections::HashMap::new();
+        cfg_map.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg_map.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
+        let guard = crate::guardrails::GuardrailConfig::from_configs(&cfg_map);
+
+        // Relative path resolves against guard.project_dir
+        let ok = search_files_with_guardrails(
+            &SearchOptions {
+                pattern: "needle_ok".into(),
+                target: "content",
+                path: "sub".into(),
+                file_glob: None,
+                limit: 10,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(ok.contains("inside.txt:1"), "{ok}");
+
+        // Blocked path and outside-sandbox path fail closed before filesystem probing
+        let blocked_err = search_files_with_guardrails(
+            &SearchOptions {
+                pattern: "*".into(),
+                target: "files",
+                path: "/home/alice/.ssh".into(),
+                file_glob: None,
+                limit: 10,
+            },
+            &guard,
+        )
+        .unwrap_err();
+        assert!(blocked_err.to_string().contains("gesperrt"), "{blocked_err}");
+
+        let escape_err = search_files_with_guardrails(
+            &SearchOptions {
+                pattern: "*".into(),
+                target: "files",
+                path: if cfg!(windows) { r"C:\Windows\System32".into() } else { "/etc".into() },
+                file_glob: None,
+                limit: 10,
+            },
+            &guard,
+        )
+        .unwrap_err();
+        assert!(
+            escape_err.to_string().contains("blockiert") || escape_err.to_string().contains("gesperrt"),
+            "{escape_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

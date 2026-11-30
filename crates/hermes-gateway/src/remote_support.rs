@@ -140,13 +140,28 @@ impl RemoteSessionManager {
     }
 
     /// Generiert einen neuen kryptografisch zufälligen Einmal-Token im lesbaren Format.
-    /// H-06: 20 Zeichen aus einem 32er-Alphabet (Crockford) ≈ 79 Bit Entropie statt der
-    /// früheren 8 Hex-Zeichen (32 Bit, per LAN brute-forcebar).
+    /// H-06: 15 Zeichen aus einem 30er-Alphabet (ohne verwechselbare Zeichen I/L/O/U/0/1)
+    /// ≈ 73.6 Bit gleichverteilte CSPRNG-Entropie statt der früheren 8 Hex-Zeichen (32 Bit).
     pub async fn create_token(&self) -> RemoteSession {
+        use ring::rand::{SecureRandom, SystemRandom};
         const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789"; // 30 Zeichen (ohne I/L/O/U/0/1)
+        let rng = SystemRandom::new();
         let mut c: Vec<char> = Vec::with_capacity(15);
+        let mut buf = [0u8; 32];
         while c.len() < 15 {
-            for &b in uuid::Uuid::new_v4().as_bytes() {
+            if rng.fill(&mut buf).is_err() {
+                let u = uuid::Uuid::new_v4();
+                for (idx, &b) in u.as_bytes().iter().enumerate() {
+                    if idx != 6 && idx != 8 && b < 240 {
+                        c.push(ALPHABET[(b % 30) as usize] as char);
+                        if c.len() == 15 {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            for &b in &buf {
                 if b < 240 {
                     // 240 == 30 * 8 → exaktes Rejection-Sampling ohne Modulo-Bias.
                     c.push(ALPHABET[(b % 30) as usize] as char);

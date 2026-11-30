@@ -34,12 +34,30 @@ fn now_unix_secs() -> f64 {
 }
 
 fn generate_pairing_code() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
     const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // 31 chars
-    // Rejection sampling (< 248 = 31 * 8) eliminates modulo bias.
+    // Rejection sampling (< 248 = 31 * 8) over uniform CSPRNG bytes eliminates both modulo bias
+    // and UUIDv4 fixed-nibble bias at byte positions 6 and 8.
     const LIMIT: u8 = 248;
+    let rng = SystemRandom::new();
     let mut code = String::with_capacity(6);
+    let mut buf = [0u8; 32];
     while code.len() < 6 {
-        for &b in uuid::Uuid::new_v4().as_bytes() {
+        if rng.fill(&mut buf).is_err() {
+            // Emergency fallback: skip UUIDv4 version/variant bytes 6 and 8 so distribution stays uniform.
+            let u = uuid::Uuid::new_v4();
+            let ub = u.as_bytes();
+            for (idx, &b) in ub.iter().enumerate() {
+                if idx != 6 && idx != 8 && b < LIMIT {
+                    code.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                    if code.len() == 6 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        for &b in &buf {
             if b < LIMIT {
                 code.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
                 if code.len() == 6 {
@@ -200,23 +218,37 @@ impl StateDb {
     }
 
     pub fn approve_pairing_code(&self, code: &str) -> Result<Option<PairingRecord>> {
+        self.approve_pairing_code_for_platform(code, None)
+    }
+
+    pub fn approve_pairing_code_for_platform(
+        &self,
+        code: &str,
+        expected_platform: Option<&str>,
+    ) -> Result<Option<PairingRecord>> {
         let norm = code.trim().to_ascii_uppercase();
         if norm.is_empty() {
             return Ok(None);
         }
+        let exp_plat = expected_platform
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let cutoff = now_unix_secs() - PAIRING_CODE_TTL_SECS;
         let conn = self.conn.lock();
         let updated = conn.execute(
-            "UPDATE platform_pairing SET approved = 1 WHERE UPPER(code) = ?1 AND approved = 0 AND created_at >= ?2",
-            params![norm, cutoff],
+            "UPDATE platform_pairing SET approved = 1
+             WHERE UPPER(code) = ?1 AND approved = 0 AND created_at >= ?2
+               AND (?3 IS NULL OR LOWER(platform) = LOWER(?3))",
+            params![norm, cutoff, exp_plat],
         )?;
         if updated == 0 {
             return Ok(None);
         }
         conn.query_row(
             "SELECT code, platform, user_id, chat_id, username, approved, created_at
-             FROM platform_pairing WHERE UPPER(code) = ?1",
-            params![norm],
+             FROM platform_pairing
+             WHERE UPPER(code) = ?1 AND (?2 IS NULL OR LOWER(platform) = LOWER(?2))",
+            params![norm, exp_plat],
             |r| {
                 Ok(PairingRecord {
                     code: r.get(0)?,
@@ -295,11 +327,12 @@ impl StateDb {
         let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(p) = platform {
+            let p_trimmed = p.trim();
             let mut stmt = conn.prepare(
                 "SELECT code, platform, user_id, chat_id, username, approved, created_at
-                 FROM platform_pairing WHERE approved = 1 AND platform = ?1 ORDER BY created_at DESC",
+                 FROM platform_pairing WHERE approved = 1 AND LOWER(platform) = LOWER(?1) ORDER BY created_at DESC",
             )?;
-            let rows = stmt.query_map(params![p], |r| {
+            let rows = stmt.query_map(params![p_trimmed], |r| {
                 Ok(PairingRecord {
                     code: r.get(0)?,
                     platform: r.get(1)?,
@@ -423,6 +456,26 @@ mod tests {
         let approved_list = db.list_approved_pairings(Some("telegram")).unwrap();
         assert_eq!(approved_list.len(), 1);
         assert_eq!(approved_list[0].user_id, "u42");
+        // Case-insensitive platform lookup on list_approved_pairings
+        let approved_upper = db.list_approved_pairings(Some("TELEGRAM")).unwrap();
+        assert_eq!(approved_upper.len(), 1);
+
+        // Atomic approve_pairing_code_for_platform must leave wrong-platform pending row untouched
+        let p_other = db
+            .get_or_create_pairing_code("matrix", "u_mat", "c_mat", Some("carol"))
+            .unwrap();
+        assert!(
+            db.approve_pairing_code_for_platform(&p_other.code, Some("discord"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!db.is_platform_user_paired("matrix", "u_mat").unwrap());
+        assert!(
+            db.approve_pairing_code_for_platform(&p_other.code, Some("MATRIX"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(db.is_platform_user_paired("matrix", "u_mat").unwrap());
 
         // Revoke removes approval immediately
         assert!(db.revoke_platform_pairing("telegram", "u42").unwrap());

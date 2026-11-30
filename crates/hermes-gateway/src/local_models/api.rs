@@ -781,10 +781,15 @@ pub async fn status_handler(State(state): State<AppState>) -> Response {
         .map(|(t, _)| t.clone())
         .unwrap_or_else(|| configured_tag.clone());
 
-    // Resident models from the live router ({} when down): a failed read is never silent.
+    // Resident models from the live router ({} when down): validate probe URL against SSRF first.
     let server_base_url = runtime::endpoint_for_status(None, &configs);
+    let allow_private = config_flag(&configs, "security.allow_private_urls", true);
     let mut loaded: HashMap<String, String> = HashMap::new();
-    if let Some(base) = &server_base_url {
+    if let Some(base) = &server_base_url
+        && crate::custom_endpoints::validate_probe_url_dns(base, allow_private)
+            .await
+            .is_ok()
+    {
         static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
         let client = CLIENT.get_or_init(|| {
             reqwest::Client::builder()

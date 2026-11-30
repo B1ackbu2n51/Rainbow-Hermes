@@ -2902,18 +2902,27 @@ pub fn run_kanban_tool(name: &str, args: &Value) -> String {
                 ));
             }
             const MAX_KANBAN_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
-            if let Ok(meta) = std::fs::metadata(path)
-                && meta.len() > MAX_KANBAN_ATTACH_BYTES
-            {
-                return tool_error(&format!(
-                    "attachment too large ({} bytes, limit {} MiB)",
-                    meta.len(),
-                    MAX_KANBAN_ATTACH_BYTES / (1024 * 1024)
-                ));
-            }
-            let data = match std::fs::read(path) {
-                Ok(d) => d,
-                Err(e) => return tool_error(&format!("cannot read {path}: {e}")),
+            let data = {
+                use std::io::Read;
+                let file = match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) => return tool_error(&format!("cannot read {path}: {e}")),
+                };
+                let mut buf = Vec::new();
+                if let Err(e) = file
+                    .take(MAX_KANBAN_ATTACH_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf)
+                {
+                    return tool_error(&format!("cannot read {path}: {e}"));
+                }
+                if (buf.len() as u64) > MAX_KANBAN_ATTACH_BYTES {
+                    return tool_error(&format!(
+                        "attachment too large (> {} bytes, limit {} MiB)",
+                        MAX_KANBAN_ATTACH_BYTES,
+                        MAX_KANBAN_ATTACH_BYTES / (1024 * 1024)
+                    ));
+                }
+                buf
             };
             let filename = args
                 .get("filename")

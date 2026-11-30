@@ -56,13 +56,15 @@ pub fn save_mcp_tokens_in(
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or("tokens.json");
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{fname}.tmp-{}-{seq}", std::process::id()));
-    {
+    let tmp_path = path.with_file_name(format!(
+        "{fname}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res: crate::store::Result<()> = (|| {
         use std::io::Write as _;
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(not(windows))]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -71,13 +73,21 @@ pub fn save_mcp_tokens_in(
         let mut f = opts.open(&tmp_path)?;
         f.write_all(json.as_bytes())?;
         let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp_path, &path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(crate::store::AuthStoreError::Io(e));
+    }
     Ok(path)
 }
 
@@ -146,5 +156,25 @@ mod tests {
 
         // Unknown server → None (no error).
         assert!(load_mcp_tokens_from(&dir, "unknown-server").is_none());
+
+        // Concurrent saves to the same server use unique UUID temp files with create_new(true)
+        let mut threads = Vec::new();
+        for idx in 0..6 {
+            let d = dir.clone();
+            threads.push(std::thread::spawn(move || {
+                save_mcp_tokens_in(&d, "concurrent-srv", &serde_json::json!({"v": idx})).unwrap();
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(load_mcp_tokens_from(&dir, "concurrent-srv").is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .tmp-* files may remain: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

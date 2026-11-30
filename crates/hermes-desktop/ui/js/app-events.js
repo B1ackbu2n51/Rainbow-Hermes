@@ -874,23 +874,16 @@
                             registerDiscoveredModel(m, s.name, s.base_url, { contextInfo: sCtx[m] || null });
                         });
 
+                        const listJsonAttr = escapeHtml(JSON.stringify(modelsArr));
                         let modelsListHtml = '';
                         if (modelsArr.length > 0) {
                             modelsListHtml = '<div style="margin-top:0.5rem; display:flex; flex-wrap:wrap; gap:0.35rem;">';
                             modelsArr.forEach(m => {
-                                const mEnc = encodeURIComponent(String(m || ''));
-                                const uEnc = encodeURIComponent(String(s.base_url || ''));
-                                const nEnc = encodeURIComponent(String(s.name || ''));
-                                const listEnc = encodeURIComponent(JSON.stringify(modelsArr));
-                                modelsListHtml += `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" onclick="quickConnectDiscoveredServer(decodeURIComponent('${mEnc}'), decodeURIComponent('${uEnc}'), decodeURIComponent('${nEnc}'), decodeURIComponent('${listEnc}'))">Modell: ${escapeHtml(m)}</button>`;
+                                modelsListHtml += `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-model="${escapeHtml(String(m || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" onclick="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">Modell: ${escapeHtml(m)}</button>`;
                             });
                             modelsListHtml += '</div>';
                         }
 
-                        const defEnc = encodeURIComponent(String(s.default_model || ''));
-                        const urlEnc = encodeURIComponent(String(s.base_url || ''));
-                        const nameEnc = encodeURIComponent(String(s.name || ''));
-                        const listEncAll = encodeURIComponent(JSON.stringify(modelsArr));
                         const lanBadge = s.is_lan
                             ? `<span class="badge-status" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,189,248,0.18); color:#38bdf8; border-color:rgba(56,189,248,0.4);">LAN</span>`
                             : '';
@@ -914,7 +907,7 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <button type="button" class="btn-send" style="background:#10b981; color:#041019; font-weight:700;" onclick="quickConnectDiscoveredServer(decodeURIComponent('${defEnc}'), decodeURIComponent('${urlEnc}'), decodeURIComponent('${nameEnc}'), decodeURIComponent('${listEncAll}'))">
+                                    <button type="button" class="btn-send" style="background:#10b981; color:#041019; font-weight:700;" data-model="${escapeHtml(String(s.default_model || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" onclick="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">
                                         ⚡ Sofort verbinden &amp; aktivieren
                                     </button>
                                 </div>
@@ -1120,8 +1113,8 @@
                                     <div class="card-hint">${escapeHtml(ep.base_url || '')} • Modell: <strong>${escapeHtml(ep.model || '—')}</strong>${modelsCount ? ` • ${modelsCount} Modell(e)` : ''}</div>
                                 </div>
                                 <div style="display:flex; gap:0.4rem; align-items:center;">
-                                    ${active ? '<span class="badge-status">Aktiv</span>' : `<button type="button" class="btn-outline" onclick="activateCustomEndpoint('${eid}')">Aktivieren</button>`}
-                                    ${ep.source === 'direct-config' ? '' : `<button type="button" class="btn-outline" style="color:var(--danger); border-color:rgba(239,68,68,0.35);" onclick="deleteCustomEndpoint('${eid}')" title="Endpunkt löschen">🗑️</button>`}
+                                    ${active ? '<span class="badge-status">Aktiv</span>' : `<button type="button" class="btn-outline" data-endpoint-id="${eid}" onclick="activateCustomEndpoint(this.dataset.endpointId)">Aktivieren</button>`}
+                                    ${ep.source === 'direct-config' ? '' : `<button type="button" class="btn-outline" style="color:var(--danger); border-color:rgba(239,68,68,0.35);" data-endpoint-id="${eid}" onclick="deleteCustomEndpoint(this.dataset.endpointId)" title="Endpunkt löschen">🗑️</button>`}
                                 </div>
                             </div>
                         </div>
@@ -1334,7 +1327,7 @@
                                 <div style="display:flex; align-items:center; gap:0.4rem;">
                                     ${statusBadge}
                                     <label class="switch" style="transform:scale(0.8); margin:0;">
-                                        <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleSkillActive('${escapeHtml(s.name)}', this.checked)">
+                                        <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${escapeHtml(s.name)}" onchange="toggleSkillActive(this.dataset.skillName, this.checked)">
                                         <span class="slider"></span>
                                     </label>
                                 </div>
@@ -1345,7 +1338,7 @@
                         </div>
                         <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid rgba(255,255,255,0.05); padding-top:0.4rem; font-size:0.68rem; color:#64748b;">
                             <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;" title="${escapeHtml(s.path)}">${escapeHtml(s.path || 'skills/' + s.name)}</span>
-                            <span style="color:var(--accent); cursor:pointer; font-weight:600;" onclick="viewSkillDocDetails('${escapeHtml(s.name)}')">📄 Details</span>
+                            <span style="color:var(--accent); cursor:pointer; font-weight:600;" data-skill-name="${escapeHtml(s.name)}" onclick="viewSkillDocDetails(this.dataset.skillName)">📄 Details</span>
                         </div>
                     </div>
                 `;
@@ -1601,7 +1594,7 @@
                                     </div>
                                     <div style="display:flex; align-items:center; gap:0.6rem;">
                                         <button type="button" class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-plugin-id="${escapeHtml(p.id)}" onclick="window.HermesCapabilities && window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
-                                        <label class="switch"><input type="checkbox" ${isChecked} onchange="togglePlugin('${p.id}', this.checked)"><span class="slider"></span></label>
+                                        <label class="switch"><input type="checkbox" ${isChecked} data-plugin-id="${escapeHtml(p.id)}" onchange="togglePlugin(this.dataset.pluginId, this.checked)"><span class="slider"></span></label>
                                     </div>
                                 </div>
                             </div>
@@ -1639,7 +1632,7 @@
                     const isInstalled = p.is_installed || (currentPluginsData.installed && currentPluginsData.installed.some(i => i.id === p.id));
                     const actionBtn = isInstalled 
                         ? `<span class="badge-status" style="background:rgba(34, 197, 94, 0.15); color:#22c55e; border:1px solid rgba(34, 197, 94, 0.3);">✔ Installiert</span>`
-                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="installPlugin('${escapeHtml(p.id)}')">Installieren</button>`;
+                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-plugin-id="${escapeHtml(p.id)}" onclick="installPlugin(this.dataset.pluginId)">Installieren</button>`;
                     const mktPill = mktBadgeMap[p.status] || '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(56,189,248,0.15); color:#38bdf8;">📋 Katalog</span>';
 
                     html += `
@@ -1776,7 +1769,7 @@
                 : [{ name: 'default', is_default: true, active: true }];
             const profilePillsHtml = profiles.map(p => {
                 const label = p.is_default ? 'Standard' : p.name;
-                return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" onclick="switchProfile(decodeURIComponent('${encodeURIComponent(p.name)}'))">${escapeHtml(label)}</button>`;
+                return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" data-profile-name="${escapeHtml(p.name)}" onclick="switchProfile(this.dataset.profileName)">${escapeHtml(label)}</button>`;
             }).join('')
                 + `<button type="button" class="profile-pill-btn" onclick="createProfilePrompt()" title="Neues Profil anlegen">➕ Neu</button>`
                 + `<button type="button" class="profile-pill-btn" onclick="openProfilePersonaSettings()" title="Profile, SOUL.md &amp; AGENTS.md in Einstellungen verwalten">🧠 Persona…</button>`;
@@ -2081,16 +2074,16 @@
                 const badge = s.message_count ? `<span class="session-count-badge">${s.message_count}</span>` : '';
                 const pinTitle = s.pinned ? 'Lösen' : 'Anpinnen';
                 const pinIcon = s.pinned ? '📌' : '📍';
-                const jsId = escAttrJs(s.id);
+                const safeSid = escapeHtml(s.id);
                 return `
-                    <div class="session-item ${isActive ? 'active' : ''}" data-sid="${escHtmlAttr(s.id)}" onclick="selectSession('${jsId}', this)" title="${escHtmlAttr(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
+                    <div class="session-item ${isActive ? 'active' : ''}" data-sid="${safeSid}" onclick="selectSession(this.dataset.sid, this)" title="${escapeHtml(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
                         <div style="display:flex; align-items:center; width:100%; justify-content:space-between; gap:4px;">
-                            <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" ondblclick="event.stopPropagation(); startInlineRenameSession('${jsId}')">${escapeHtml(title)}</div>
+                            <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" data-sid="${safeSid}" ondblclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)">${escapeHtml(title)}</div>
                             <div class="session-item-actions" style="display:flex; align-items:center; gap:2px; flex-shrink:0;">
                                 ${badge}
-                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); startInlineRenameSession('${jsId}')" title="Umbenennen">✎</button>
-                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); togglePinSession('${jsId}', ${!s.pinned})" title="${pinTitle}">${pinIcon}</button>
-                                <button type="button" class="session-item-btn" onclick="event.stopPropagation(); openSessionContextMenuFromBtn(event, '${jsId}')" title="Weitere Aktionen">⋯</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" onclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)" title="Umbenennen">✎</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-next-pin="${!s.pinned ? '1' : '0'}" onclick="event.stopPropagation(); togglePinSession(this.dataset.sid, this.dataset.nextPin === '1')" title="${pinTitle}">${pinIcon}</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" onclick="event.stopPropagation(); openSessionContextMenuFromBtn(event, this.dataset.sid)" title="Weitere Aktionen">⋯</button>
                             </div>
                         </div>
                     </div>

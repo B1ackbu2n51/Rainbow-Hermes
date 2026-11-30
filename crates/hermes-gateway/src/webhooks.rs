@@ -61,17 +61,10 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Constant-time string comparison — upstream `_hmac_str_equal`.
+/// Constant-time string comparison without early length return — delegates to `hermes_platforms::constant_time_eq`
+/// (SHA-256 digest XOR over both inputs so neither content nor length leaks via timing).
 pub fn ct_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    hermes_platforms::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
 /// True, wenn der Integer-Timestamp *raw* im Replay-Fenster liegt; unparsebar → False.
@@ -785,6 +778,15 @@ mod tests {
     fn route_config_insecure_sentinel() {
         assert!(RouteConfig { secret: "INSECURE_NO_AUTH".into() }.insecure_no_auth());
         assert!(!RouteConfig { secret: "abc".into() }.insecure_no_auth());
+    }
+
+    #[test]
+    fn ct_eq_compares_digest_without_length_short_circuit() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("sha256=deadbeef", "sha256=deadbeef"));
+        assert!(!ct_eq("sha256=deadbeef", "sha256=deadbeee"));
+        assert!(!ct_eq("short", "much-longer-webhook-secret-value"));
+        assert!(!ct_eq("", "nonempty"));
     }
 
     // ── Outbound-Queue-Roundtrip gegen lokalen Mock-Server ──

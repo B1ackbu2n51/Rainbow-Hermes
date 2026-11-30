@@ -267,29 +267,6 @@ impl ThinkStreamSplitter {
     }
 }
 
-#[cfg(test)]
-mod think_splitter_tests {
-    use super::ThinkStreamSplitter;
-
-    #[test]
-    fn think_splitter_handles_case_insensitive_split_tags_and_utf8() {
-        let mut s = ThinkStreamSplitter::default();
-        let mut r = String::new();
-        let mut c = String::new();
-        for chunk in ["Vor ", "<TH", "INK>äöü🌡️", "</TH", "INK>Nach"] {
-            s.feed(chunk, &mut |is_r, slice| {
-                if is_r { r.push_str(slice); } else { c.push_str(slice); }
-            });
-        }
-        s.finish(&mut |is_r, slice| {
-            if is_r { r.push_str(slice); } else { c.push_str(slice); }
-        });
-        assert_eq!(r, "äöü🌡️");
-        assert_eq!(c, "Vor Nach");
-    }
-}
-
-
 /// Normalisiert OpenAI-Nachrichten für strikte Jinja-Templates (z. B. Qwen3.5/3.6 in LM Studio):
 /// höchstens eine `system`-Nachricht und ausschließlich an Index 0 (`System message must be at the beginning`).
 pub fn normalize_openai_messages(messages: &[Value]) -> Vec<Value> {
@@ -330,5 +307,27 @@ pub fn normalize_openai_messages(messages: &[Value]) -> Vec<Value> {
     }
     out.extend(rest);
     out
+}
+
+#[cfg(test)]
+mod think_splitter_tests {
+    use super::ThinkStreamSplitter;
+
+    #[test]
+    fn think_splitter_handles_case_insensitive_split_tags_and_utf8() {
+        let mut s = ThinkStreamSplitter::default();
+        let mut r = String::new();
+        let mut c = String::new();
+        for chunk in ["Vor ", "<TH", "INK>äöü🌡️", "</TH", "INK>Nach"] {
+            s.feed(chunk, &mut |is_r, slice| {
+                if is_r { r.push_str(slice); } else { c.push_str(slice); }
+            });
+        }
+        s.finish(&mut |is_r, slice| {
+            if is_r { r.push_str(slice); } else { c.push_str(slice); }
+        });
+        assert_eq!(r, "äöü🌡️");
+        assert_eq!(c, "Vor Nach");
+    }
 }
 

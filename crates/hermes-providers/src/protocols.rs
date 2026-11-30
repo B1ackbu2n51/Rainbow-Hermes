@@ -643,6 +643,13 @@ impl InferenceProvider {
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Auth,
+                    status: Some(401),
+                    message: "AWS Bedrock-Credentials dürfen nicht als OpenAI-Responses-Bearer-Token gesendet werden (URL/Protokoll prüfen).".to_string(),
+                });
+            }
             req = req.bearer_auth(key);
         }
 
@@ -868,13 +875,21 @@ impl InferenceProvider {
         opts: &InferenceOptions,
         callbacks: Option<StreamCallbacks>,
     ) -> std::result::Result<Value, ProviderCallError> {
+        let safe_model = validate_model_segment(model, "model")?;
         let stream = callbacks.is_some();
-        let url = vertex_url(&self.base_url, model, stream);
+        let url = vertex_url(&self.base_url, &safe_model, stream);
         let body = build_vertex_request_body(messages, tools, opts);
         let mut req = self.client.post(&url).json(&body);
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
+            if Self::is_packed_aws_key(key) {
+                return Err(ProviderCallError {
+                    kind: ProviderErrorKind::Auth,
+                    status: Some(401),
+                    message: "AWS Bedrock-Credentials dürfen nicht als VertexAI-Bearer-Token gesendet werden (URL/Protokoll prüfen).".to_string(),
+                });
+            }
             req = req.bearer_auth(key);
         }
         let Some(mut cb) = callbacks else {
@@ -1140,6 +1155,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ProviderErrorKind::Auth);
         assert!(err.message.contains("Bedrock-Credentials"));
+
+        // Packed AWS keys must ALSO be rejected across OpenAI Responses, Vertex AI, and Anthropic!
+        for proto_url in [
+            "https://api.openai.com/v1#responses",
+            "https://us-central1-aiplatform.googleapis.com/v1#vertex",
+            "https://api.anthropic.com/v1#anthropic",
+        ] {
+            let p_aws = InferenceProvider::new(
+                proto_url.to_string(),
+                Some("AKIA1234567890:SECRET999:us-east-1".to_string()),
+            );
+            let e = p_aws
+                .chat_completion_typed("claude-3-5-sonnet", &[json!({"role":"user","content":"hi"})], None, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ProviderErrorKind::Auth, "expected Auth block for {proto_url}: {e:?}");
+        }
+
+        // Vertex AI must validate `model` segment against path/query traversal (`..`, `?`, `#`, `@`)
+        let vtx_bad_model = InferenceProvider::new(
+            "https://us-central1-aiplatform.googleapis.com/v1#vertex".to_string(),
+            Some("ya29.valid".to_string()),
+        );
+        let bad_mod_err = vtx_bad_model
+            .chat_completion_typed("gemini-2.5?key=leak#x", &[json!({"role":"user","content":"hi"})], None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(bad_mod_err.kind, ProviderErrorKind::BadRequest);
 
         assert!(validate_model_segment("claude-3?evil=1", "model").is_err());
         assert!(validate_model_segment("a/../b", "model").is_err());

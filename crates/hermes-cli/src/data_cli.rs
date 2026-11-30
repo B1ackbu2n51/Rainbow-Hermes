@@ -239,8 +239,52 @@ pub fn cmd_backup(output: Option<String>, quick: bool, label: Option<String>, ke
     Ok(0)
 }
 
+const MAX_IMPORT_ENTRIES: usize = 50_000;
+const MAX_IMPORT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMPORT_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn ensure_no_symlinks_under_root(root: &Path, rel_path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "Import-Zielwurzel ist ein Symlink (blockiert): {}",
+            root.display()
+        );
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel_path.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "Import-Zielpfad enthält einen Symlink (blockiert): {}",
+                cur.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `hermes import <zipfile>` — stellt ein Fork-Backup wieder her (state/ + home/-Prefixe).
 pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
+    import_zip_with_limits(
+        zipfile,
+        force,
+        MAX_IMPORT_ENTRIES,
+        MAX_IMPORT_FILE_BYTES,
+        MAX_IMPORT_TOTAL_BYTES,
+    )
+}
+
+fn import_zip_with_limits(
+    zipfile: &Path,
+    force: bool,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<i32> {
     if !zipfile.is_file() {
         eprintln!("✗ Backup-Datei nicht gefunden: {}", zipfile.display());
         return Ok(1);
@@ -249,17 +293,28 @@ pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| "not a valid zip archive".to_string())?;
 
+    if archive.len() > max_entries {
+        anyhow::bail!(
+            "Import-Archiv enthält zu viele Einträge ({} > Limit {})",
+            archive.len(),
+            max_entries
+        );
+    }
+
     let state = state_root();
     let home = home_root();
     let same = state.to_string_lossy().eq_ignore_ascii_case(&home.to_string_lossy());
 
-    const MAX_IMPORT_FILE_BYTES: u64 = 512 * 1024 * 1024;
     let mut restored = 0usize;
     let mut skipped = 0usize;
+    let mut total_extracted_bytes: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        // Zip-Slip-Schutz: enclosed_name() blockt abs., `..`, Backslashes & Null-Bytes; ':' blockt Drive-Relative.
         let arcname = entry.name()?.to_string();
+        if entry.is_symlink() {
+            anyhow::bail!("Symlink-Eintrag im Backup-Archiv blockiert: {}", arcname);
+        }
+        // Zip-Slip-Schutz: enclosed_name() blockt abs., `..`, Backslashes & Null-Bytes; ':' blockt Drive-Relative.
         let Some(enclosed) = entry.enclosed_name() else {
             eprintln!("  {} unvertrauter Pfad übersprungen: {}", "⚠".yellow(), arcname);
             continue;
@@ -280,8 +335,9 @@ pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
             "home" if !same => &home,
             _ => continue, // unbekannte Sektion (fremdes Backup-Format) → überspringen
         };
+        ensure_no_symlinks_under_root(root, &rel_path)?;
         let dest = root.join(&rel_path);
-        if dest.exists() && !force {
+        if std::fs::symlink_metadata(&dest).is_ok() && !force {
             skipped += 1;
             continue;
         }
@@ -289,14 +345,25 @@ pub fn cmd_import(zipfile: &Path, force: bool) -> Result<i32> {
             std::fs::create_dir_all(parent)?;
         }
         use std::io::Read as _;
-        let mut limited = entry.take(MAX_IMPORT_FILE_BYTES + 1);
+        let remaining_total = max_total_bytes.saturating_sub(total_extracted_bytes);
+        let read_cap = max_file_bytes.min(remaining_total);
+        let mut limited = entry.take(read_cap.saturating_add(1));
         let mut out_file = std::fs::File::create(&dest)?;
         let copied = std::io::copy(&mut limited, &mut out_file)?;
-        if copied > MAX_IMPORT_FILE_BYTES {
+        if copied > max_file_bytes {
             drop(out_file);
             let _ = std::fs::remove_file(&dest);
             anyhow::bail!("Import-Eintrag '{}' überschreitet 512 MiB-Limit", arcname);
         }
+        if total_extracted_bytes.saturating_add(copied) > max_total_bytes {
+            drop(out_file);
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!(
+                "Import-Archiv überschreitet kumulatives Extraktionslimit ({} Bytes)",
+                max_total_bytes
+            );
+        }
+        total_extracted_bytes += copied;
         restored += 1;
     }
 
@@ -2706,5 +2773,43 @@ mod tests {
         }
         assert_eq!(cmd_import(&clean_zip, true).unwrap(), 0);
         assert!(tmp.path().join("SOUL.md").is_file());
+
+        // M-7a: Reject zip archives containing symlink entries
+        let symlink_zip = tmp.path().join("symlink.zip");
+        {
+            let f = std::fs::File::create(&symlink_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.add_symlink(
+                "state/evil_link",
+                "/etc/passwd",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let sym_err = cmd_import(&symlink_zip, true).unwrap_err();
+        assert!(sym_err.to_string().contains("Symlink"));
+
+        // M-7b: Enforce max entry count and cumulative extracted byte limit (zip-bomb defense)
+        let bomb_zip = tmp.path().join("bomb.zip");
+        {
+            let f = std::fs::File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            for idx in 0..3 {
+                zw.start_file(
+                    format!("state/f{idx}.txt"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zw.write_all(&[b'x'; 40]).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let entry_err = import_zip_with_limits(&bomb_zip, true, 2, 1024, 4096).unwrap_err();
+        assert!(entry_err.to_string().contains("zu viele Einträge"));
+
+        let byte_err = import_zip_with_limits(&bomb_zip, true, 100, 1024, 80).unwrap_err();
+        assert!(byte_err.to_string().contains("kumulatives Extraktionslimit"));
+        assert!(!tmp.path().join("f2.txt").exists());
     }
 }

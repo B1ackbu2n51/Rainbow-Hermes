@@ -424,11 +424,15 @@ pub async fn run_browser_exec_with_configs(
                 Ok(()) => {
                     BROWSER_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(session_id); // drop the (now un-launched) registry entry
                     drop(session);
-                    if let Some((provider, sid)) = cloud_info {
-                        let _ = crate::cloud_browser::close_cloud_browser_session(
+                    if let Some((provider, sid)) = cloud_info
+                        && let Err(e) = crate::cloud_browser::close_cloud_browser_session(
                             &provider, &sid, configs,
                         )
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            "browser_exec[close]: Cloud-Browser-Close fehlgeschlagen ({provider}/{sid}): {e}"
+                        );
                     }
                     json!({ "success": true, "session": session_id, "debug_port": port }).to_string()
                 }
@@ -608,29 +612,103 @@ fn credential_username(cred: &hermes_auth::PooledCredential) -> Option<String> {
     None
 }
 
+fn extract_normalized_vault_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return None;
+        }
+        let h = crate::guardrails::GuardrailConfig::normalize_url_host(parsed.host_str()?);
+        return (!h.is_empty()).then_some(h);
+    }
+    if trimmed.contains('@') || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let h = crate::guardrails::GuardrailConfig::normalize_url_host(host_part);
+    (!h.is_empty()).then_some(h)
+}
+
+/// Shared exact host/URL/label matcher across `browser_vault` `fill`, `inspect`, and `delete`.
+/// Prevents substring false-positives such as `evil-example.com` matching `host="example.com"`.
+pub(crate) fn vault_entry_matches_query_host(
+    provider: &str,
+    host_field: Option<&str>,
+    url_field: Option<&str>,
+    label_field: &str,
+    query_host: &str,
+) -> bool {
+    let q_trimmed = query_host.trim();
+    if q_trimmed.is_empty() {
+        return false;
+    }
+    if let Some(q_host) = extract_normalized_vault_host(q_trimmed) {
+        if extract_normalized_vault_host(provider).as_deref() == Some(q_host.as_str()) {
+            return true;
+        }
+        if host_field
+            .and_then(extract_normalized_vault_host)
+            .as_deref()
+            == Some(q_host.as_str())
+        {
+            return true;
+        }
+        if url_field
+            .and_then(|u| reqwest::Url::parse(u.trim()).ok())
+            .filter(|u| u.username().is_empty() && u.password().is_none())
+            .and_then(|u| u.host_str().map(crate::guardrails::GuardrailConfig::normalize_url_host))
+            .as_deref()
+            == Some(q_host.as_str())
+        {
+            return true;
+        }
+    }
+    let clean_label = label_field.trim().trim_end_matches('.');
+    let clean_query = q_trimmed.trim_end_matches('.');
+    !clean_label.is_empty() && clean_label.eq_ignore_ascii_case(clean_query)
+}
+
+fn vault_cred_matches_query_host(
+    provider: &str,
+    cred: &hermes_auth::PooledCredential,
+    query_host: &str,
+) -> bool {
+    vault_entry_matches_query_host(
+        provider,
+        cred.extra.get("host").and_then(Value::as_str),
+        cred.extra.get("url").and_then(Value::as_str),
+        &cred.label,
+        query_host,
+    )
+}
+
 /// Verifies whether the active browser page hostname matches a credential's stored host/URL/provider
 /// (strict suffix match on dot-boundary to prevent cross-origin credential exfiltration).
 pub(crate) fn vault_credential_matches_page_host(
     cred: &hermes_auth::PooledCredential,
     page_host: &str,
 ) -> bool {
-    let page = page_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let page = crate::guardrails::GuardrailConfig::normalize_url_host(page_host);
     if page.is_empty() {
         return false;
     }
     let host_matches = |expected_raw: &str| -> bool {
-        let mut exp = expected_raw.trim().to_ascii_lowercase();
-        if let Some((_, rest)) = exp.split_once("://") {
-            exp = rest.to_string();
-        }
-        let exp_host = exp
-            .split(['/', ':', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.');
-        if exp_host.is_empty() {
+        let Some(exp_host) = extract_normalized_vault_host(expected_raw) else {
             return false;
-        }
+        };
         page == exp_host || page.ends_with(&format!(".{exp_host}"))
     };
     if let Some(h) = cred.extra.get("host").and_then(Value::as_str)
@@ -647,22 +725,6 @@ pub(crate) fn vault_credential_matches_page_host(
         return true;
     }
     false
-}
-
-/// True when the credential's stored URL (extra["url"]) belongs to `host`.
-fn credential_url_host_matches(cred: &hermes_auth::PooledCredential, host: &str) -> bool {
-    let Some(url) = cred.extra.get("url").and_then(Value::as_str) else {
-        return false;
-    };
-    let authority = url.split("://").nth(1).unwrap_or("");
-    let url_host = authority
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    url_host.eq_ignore_ascii_case(host)
 }
 
 /// Runs one `browser_vault` action. Returns the result JSON string (never contains secrets).
@@ -706,11 +768,7 @@ pub async fn run_browser_vault(args: &Value) -> String {
             } else {
                 creds
                     .iter()
-                    .find(|(_, c)| {
-                        c.provider.eq_ignore_ascii_case(host)
-                            || c.label.to_lowercase().contains(&host.to_lowercase())
-                            || credential_url_host_matches(c, host)
-                    })
+                    .find(|(p, c)| vault_cred_matches_query_host(p, c, host))
                     .map(|(p, c)| (p.clone(), c.clone()))
             };
             let Some((provider, cred)) = selected else {
@@ -1053,11 +1111,9 @@ pub async fn run_browser_vault(args: &Value) -> String {
             let selected = if !handle.is_empty() {
                 creds.into_iter().find(|(_, c)| c.id == handle)
             } else {
-                creds.into_iter().find(|(_, c)| {
-                    c.provider.eq_ignore_ascii_case(host)
-                        || c.label.to_lowercase().contains(&host.to_lowercase())
-                        || credential_url_host_matches(c, host)
-                })
+                creds
+                    .into_iter()
+                    .find(|(p, c)| vault_cred_matches_query_host(p, c, host))
             };
             let Some((provider, cred)) = selected else {
                 return err_json(format!(
@@ -1112,18 +1168,11 @@ pub async fn run_browser_vault(args: &Value) -> String {
                     if !handle.is_empty() {
                         return !id_match;
                     }
-                    let row_host = row.get("host").and_then(Value::as_str).unwrap_or("");
-                    let row_url_host = row
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .and_then(|u| reqwest::Url::parse(u).ok())
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_default();
+                    let row_host = row.get("host").and_then(Value::as_str);
+                    let row_url = row.get("url").and_then(Value::as_str);
                     let row_label = row.get("label").and_then(Value::as_str).unwrap_or("");
-                    let host_match = provider.eq_ignore_ascii_case(host)
-                        || row_host.eq_ignore_ascii_case(host)
-                        || (!row_url_host.is_empty() && row_url_host.eq_ignore_ascii_case(host))
-                        || row_label.eq_ignore_ascii_case(host);
+                    let host_match =
+                        vault_entry_matches_query_host(provider, row_host, row_url, row_label, host);
                     if !host_match {
                         return true;
                     }
@@ -1917,6 +1966,16 @@ mod tests {
         let handle = creds[0]["handle"].as_str().unwrap();
         let insp = parse(&run_browser_vault(&json!({ "action": "inspect", "handle": handle })).await);
         assert_eq!(insp["host"], "evil-example.com", "{insp}");
+
+        // inspect and fill with host="example.com" must ALSO reject evil-example.com (shared exact matcher)
+        let insp_miss = parse(&run_browser_vault(&json!({ "action": "inspect", "host": "example.com" })).await);
+        assert_eq!(insp_miss["success"], false, "evil-example.com must not match inspect host=example.com: {insp_miss}");
+        let fill_miss = parse(&run_browser_vault(&json!({ "action": "fill", "host": "example.com" })).await);
+        assert_eq!(fill_miss["success"], false, "evil-example.com must not match fill host=example.com: {fill_miss}");
+
+        // Exact match with trailing dot or uppercase works
+        let insp_exact = parse(&run_browser_vault(&json!({ "action": "inspect", "host": "EVIL-EXAMPLE.COM." })).await);
+        assert_eq!(insp_exact["success"], true, "{insp_exact}");
 
         std::fs::remove_dir_all(&tmp).ok();
     }

@@ -120,7 +120,7 @@ pub fn http_get(url: &str) -> Result<String> {
     tcp.set_read_timeout(Some(Duration::from_secs(5)))
         .with_context(|| format!("HTTP GET {url}: set_read_timeout failed"))?;
 
-    use std::io::{Read, Write};
+    use std::io::Write;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         path, authority
@@ -129,16 +129,38 @@ pub fn http_get(url: &str) -> Result<String> {
         .context("HTTP GET write failed")?;
     tcp.flush().ok();
 
-    let mut stream = std::io::BufReader::new(tcp);
+    let stream = std::io::BufReader::new(tcp);
+    const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+    read_http_response_bounded(url, stream, MAX_HTTP_HEADER_BYTES, MAX_HTTP_BODY_BYTES)
+}
+
+pub(crate) fn read_http_response_bounded<R: std::io::Read>(
+    url: &str,
+    mut stream: R,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> Result<String> {
     // Read the response with proper HTTP framing. Chrome's DevTools server answers with a
     // Content-Length body but keeps the connection open (it ignores Connection: close), so
     // read_to_end would block forever waiting for an EOF that never comes.
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
-    // 1) Headers, up to \r\n\r\n.
-    loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+    // 1) Headers, up to \r\n\r\n, strictly bounded by max_header_bytes.
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = pos + 4;
+            if end > max_header_bytes {
+                return Err(anyhow!(
+                    "HTTP GET {url}: response headers exceed {max_header_bytes} byte limit"
+                ));
+            }
+            break end;
+        }
+        if buf.len() > max_header_bytes {
+            return Err(anyhow!(
+                "HTTP GET {url}: response headers exceed {max_header_bytes} byte limit"
+            ));
         }
         let mut tmp = [0u8; 16 * 1024];
         let n = stream
@@ -150,8 +172,7 @@ pub fn http_get(url: &str) -> Result<String> {
             ));
         }
         buf.extend_from_slice(&tmp[..n]);
-    }
-    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    };
     let head = String::from_utf8_lossy(&buf[..header_end]);
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 200") {
@@ -164,7 +185,18 @@ pub fn http_get(url: &str) -> Result<String> {
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = v.trim().parse().ok(),
+                "content-length" => {
+                    let parsed_cl: u64 = v
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("HTTP GET {url}: invalid Content-Length {v:?}"))?;
+                    if parsed_cl > max_body_bytes as u64 {
+                        return Err(anyhow!(
+                            "HTTP GET {url}: Content-Length {parsed_cl} exceeds {max_body_bytes} byte limit"
+                        ));
+                    }
+                    content_length = Some(parsed_cl as usize);
+                }
                 "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
                 _ => {}
             }
@@ -184,11 +216,15 @@ pub fn http_get(url: &str) -> Result<String> {
             if n == 0 {
                 return Err(anyhow!("HTTP GET {url}: connection closed mid-body"));
             }
+            if body.len().saturating_add(n) > max_body_bytes.saturating_add(16 * 1024) {
+                return Err(anyhow!(
+                    "HTTP GET {url}: Content-Length body exceeds {max_body_bytes} byte limit"
+                ));
+            }
             body.extend_from_slice(&tmp[..n]);
         }
         body.truncate(cl);
     } else if chunked {
-        const MAX_CHUNKED_BODY_BYTES: usize = 32 * 1024 * 1024;
         let mut decoded: Vec<u8> = Vec::new();
         loop {
             // Wait for a complete size line ending with `\n`.
@@ -206,7 +242,7 @@ pub fn http_get(url: &str) -> Result<String> {
                     ));
                 }
                 body.extend_from_slice(&tmp[..n]);
-                if body.len() > MAX_CHUNKED_BODY_BYTES {
+                if body.len() > max_body_bytes {
                     return Err(anyhow!("HTTP GET {url}: chunked response too large"));
                 }
             }
@@ -222,8 +258,8 @@ pub fn http_get(url: &str) -> Result<String> {
             if size == 0 {
                 break;
             }
-            if size > MAX_CHUNKED_BODY_BYTES
-                || decoded.len().saturating_add(size) > MAX_CHUNKED_BODY_BYTES
+            if size > max_body_bytes
+                || decoded.len().saturating_add(size) > max_body_bytes
             {
                 return Err(anyhow!("HTTP GET {url}: chunked body exceeds limit"));
             }
@@ -263,12 +299,24 @@ pub fn http_get(url: &str) -> Result<String> {
         }
         return Ok(String::from_utf8_lossy(&decoded).to_string());
     } else {
-        // Unframed (HTTP/1.0 style): read to EOF.
+        // Unframed (HTTP/1.0 style): read to EOF, strictly bounded by max_body_bytes.
+        if body.len() > max_body_bytes {
+            return Err(anyhow!(
+                "HTTP GET {url}: unframed response body exceeds {max_body_bytes} byte limit"
+            ));
+        }
         loop {
             let mut tmp = [0u8; 16 * 1024];
             match stream.read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if body.len().saturating_add(n) > max_body_bytes {
+                        return Err(anyhow!(
+                            "HTTP GET {url}: unframed response body exceeds {max_body_bytes} byte limit"
+                        ));
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) => return Err(anyhow!("HTTP GET {url}: read failed: {e}")),
             }
         }
@@ -626,8 +674,19 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// Attaches an existing [`BrowserSession`] to a remote CDP WebSocket URL (Cloud Browser / remote Chromium).
+    /// Attaches an existing [`BrowserSession`] to a remote CDP WebSocket URL (Cloud Browser / remote Chromium),
+    /// rejecting private/loopback/metadata targets by default (`allow_private = false`).
     pub async fn connect_remote_cdp(&mut self, ws_url: &str) -> Result<()> {
+        self.connect_remote_cdp_with_allow_private(ws_url, false)
+            .await
+    }
+
+    /// Attaches an existing [`BrowserSession`] to a remote CDP WebSocket URL with explicit `allow_private` policy.
+    pub async fn connect_remote_cdp_with_allow_private(
+        &mut self,
+        ws_url: &str,
+        allow_private: bool,
+    ) -> Result<()> {
         if self.state.is_some() {
             return Ok(());
         }
@@ -639,17 +698,66 @@ impl BrowserSession {
                 parsed.scheme()
             ));
         }
-        if let Some(host) = parsed.host_str() {
-            let clean = host.trim_start_matches('[').trim_end_matches(']');
-            if clean.eq_ignore_ascii_case("metadata.google.internal")
-                || clean.eq_ignore_ascii_case("metadata.goog")
-            {
-                return Err(anyhow!("Cloud-Metadata-Ziel '{host}' als Remote-CDP blockiert"));
-            }
-            if let Ok(ip) = clean.parse::<std::net::IpAddr>()
-                && crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip)
-            {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(anyhow!(
+                "Remote-CDP-URL mit eingebetteten Zugangsdaten (@) aus SSRF-Gründen blockiert"
+            ));
+        }
+        let host_raw = parsed
+            .host_str()
+            .ok_or_else(|| anyhow!("Remote-CDP-URL ohne Host: {ws_url}"))?;
+        let clean = crate::guardrails::GuardrailConfig::normalize_url_host(host_raw);
+        if clean.is_empty() {
+            return Err(anyhow!("Remote-CDP-URL ohne Host: {ws_url}"));
+        }
+        if crate::guardrails::GuardrailConfig::is_metadata_hostname(&clean) {
+            return Err(anyhow!("Cloud-Metadata-Ziel '{host_raw}' als Remote-CDP blockiert"));
+        }
+        if !allow_private
+            && (crate::guardrails::GuardrailConfig::is_localhost_hostname(&clean)
+                || crate::guardrails::GuardrailConfig::is_local_mdns_hostname(&clean))
+        {
+            return Err(anyhow!(
+                "Lokaler Host '{host_raw}' als Remote-CDP blockiert (SSRF-Schutz)"
+            ));
+        }
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "wss" { 443 } else { 80 });
+        if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+            if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
                 return Err(anyhow!("Cloud-Metadata-IP '{ip}' als Remote-CDP blockiert"));
+            }
+            if !allow_private && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
+                return Err(anyhow!(
+                    "Private/Loopback-IP '{ip}' als Remote-CDP blockiert (SSRF-Schutz)"
+                ));
+            }
+        } else {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((clean.as_str(), port))
+                    .await
+                    .with_context(|| {
+                        format!("DNS-Auflösung für Remote-CDP-Host '{clean}' fehlgeschlagen")
+                    })?
+                    .collect();
+            if addrs.is_empty() {
+                return Err(anyhow!(
+                    "DNS-Auflösung für Remote-CDP-Host '{clean}' lieferte keine Adressen"
+                ));
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
+                    return Err(anyhow!(
+                        "Cloud-Metadata-IP '{ip}' via DNS für Remote-CDP '{clean}' blockiert"
+                    ));
+                }
+                if !allow_private && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
+                    return Err(anyhow!(
+                        "Private/Loopback-IP '{ip}' via DNS für Remote-CDP '{clean}' blockiert"
+                    ));
+                }
             }
         }
         let mut client = tokio::time::timeout(CDP_CONNECT_TIMEOUT, CdpClient::connect(ws_url))
@@ -699,9 +807,21 @@ impl BrowserSession {
                         .filter(|s| !s.is_empty())
                 })
         };
+        let allow_private = [
+            "browser.allow_private_endpoints",
+            "browser.allow_private_urls",
+            "security.allow_private_urls",
+        ]
+        .iter()
+        .any(|k| {
+            configs
+                .get(*k)
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        });
 
         if let Some(remote_ws) = cfg_or_env("browser.remote_cdp_url", "BROWSER_REMOTE_CDP_URL") {
-            self.connect_remote_cdp(&remote_ws).await?;
+            self.connect_remote_cdp_with_allow_private(&remote_ws, allow_private)
+                .await?;
             self.cloud_provider = Some("remote_cdp".to_string());
             self.cloud_session_id = None;
             return Ok(());
@@ -721,7 +841,26 @@ impl BrowserSession {
                     crate::cloud_browser::create_cloud_browser_session(configs, provider_override)
                         .await
                         .map_err(|e| anyhow!(e))?;
-                self.connect_remote_cdp(&cloud_sess.cdp_ws_url).await?;
+                if let Err(cdp_err) = self
+                    .connect_remote_cdp_with_allow_private(&cloud_sess.cdp_ws_url, allow_private)
+                    .await
+                {
+                    if let Err(close_err) = crate::cloud_browser::close_cloud_browser_session(
+                        &cloud_sess.provider,
+                        &cloud_sess.session_id,
+                        configs,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "ensure_launched_with_configs: Rollback-Close für Cloud-Session ({}/{}) fehlgeschlagen: {}",
+                            cloud_sess.provider,
+                            cloud_sess.session_id,
+                            close_err
+                        );
+                    }
+                    return Err(cdp_err);
+                }
                 self.cloud_provider = Some(cloud_sess.provider);
                 self.cloud_session_id = Some(cloud_sess.session_id);
                 Ok(())
@@ -744,7 +883,29 @@ impl BrowserSession {
                                     "Lokaler Chrome fehlgeschlagen ({local_err}); Cloud-Browser-Fallback ebenfalls fehlgeschlagen: {cloud_err}"
                                 )
                             })?;
-                    self.connect_remote_cdp(&cloud_sess.cdp_ws_url).await?;
+                    if let Err(cdp_err) = self
+                        .connect_remote_cdp_with_allow_private(
+                            &cloud_sess.cdp_ws_url,
+                            allow_private,
+                        )
+                        .await
+                    {
+                        if let Err(close_err) = crate::cloud_browser::close_cloud_browser_session(
+                            &cloud_sess.provider,
+                            &cloud_sess.session_id,
+                            configs,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "ensure_launched_with_configs[auto]: Rollback-Close für Cloud-Session ({}/{}) fehlgeschlagen: {}",
+                                cloud_sess.provider,
+                                cloud_sess.session_id,
+                                close_err
+                            );
+                        }
+                        return Err(cdp_err);
+                    }
                     self.cloud_provider = Some(cloud_sess.provider);
                     self.cloud_session_id = Some(cloud_sess.session_id);
                     Ok(())
@@ -1020,6 +1181,7 @@ pub fn chrome_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn parse_devtools_active_port_valid() {
@@ -1149,7 +1311,7 @@ mod tests {
         });
 
         let mut sess = BrowserSession::new("remote-test");
-        sess.connect_remote_cdp(&format!("ws://127.0.0.1:{port}"))
+        sess.connect_remote_cdp_with_allow_private(&format!("ws://127.0.0.1:{port}"), true)
             .await
             .unwrap();
         // Attach a persistent dir on the Launched state to verify close() never deletes it.
@@ -1204,7 +1366,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             let (mut sock, _) = listener.accept().unwrap();
             let mut req_buf = [0u8; 1024];
             let _ = sock.read(&mut req_buf);
@@ -1222,5 +1384,87 @@ mod tests {
         let body = http_get(&format!("http://127.0.0.1:{port}/json")).unwrap();
         assert_eq!(body, "Hello World");
         handle.join().unwrap();
+
+        // Bounded header, Content-Length (> u32::MAX too!), and unframed EOF body caps
+        let huge_headers = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\nok", "A".repeat(2048));
+        assert!(
+            read_http_response_bounded("http://test/h", std::io::Cursor::new(huge_headers.into_bytes()), 512, 4096)
+                .is_err()
+        );
+        let huge_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5000000000\r\n\r\nhi";
+        assert!(
+            read_http_response_bounded("http://test/cl", std::io::Cursor::new(&huge_cl[..]), 512, 4096)
+                .is_err()
+        );
+        let mut huge_eof = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        huge_eof.extend_from_slice(&[b'Z'; 1024]);
+        assert!(
+            read_http_response_bounded("http://test/eof", std::io::Cursor::new(huge_eof), 512, 256)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_remote_cdp_blocks_private_by_default_and_rolls_back_leaked_cloud_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut sess = BrowserSession::new("remote-priv-check");
+        for bad in [
+            "ws://127.0.0.1:9222/devtools/browser/1",
+            "ws://localhost.:9222/devtools/browser/1",
+            "ws://SUB.LOCALHOST./devtools/browser/1",
+            "ws://box.LOCAL./devtools/browser/1",
+            "wss://metadata.goog./devtools/browser/1",
+            "ws://[fd00:ec2::254]/devtools/browser/1",
+            "wss://user:pass@example.com/cdp",
+        ] {
+            assert!(
+                sess.connect_remote_cdp(bad).await.is_err(),
+                "default connect_remote_cdp must reject: {bad}"
+            );
+        }
+
+        // When create_cloud_browser_session succeeds but connect_remote_cdp fails, close_cloud_browser_session must run
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let close_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_flag = std::sync::Arc::clone(&close_called);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = api_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("DELETE /v1/browser/session/fc_leak_1") {
+                        close_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        r#"{"success":true}"#
+                    } else {
+                        // Return a blocked metadata CDP URL so connect_remote_cdp fails immediately
+                        r#"{"id":"fc_leak_1","cdpUrl":"ws://169.254.169.254/devtools/browser/bad"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let mut cfgs = std::collections::HashMap::new();
+        cfgs.insert("browser.backend".into(), "firecrawl".into());
+        cfgs.insert("browser.allow_private_endpoints".into(), "true".into());
+        cfgs.insert("FIRECRAWL_API_KEY".into(), "fc-test-k".into());
+        cfgs.insert(
+            "browser.firecrawl_api_url".into(),
+            format!("http://127.0.0.1:{api_port}"),
+        );
+        let mut leak_sess = BrowserSession::new("cloud-rollback-test");
+        assert!(leak_sess.ensure_launched_with_configs(&cfgs).await.is_err());
+        assert!(
+            close_called.load(std::sync::atomic::Ordering::SeqCst),
+            "paid cloud browser session must be closed when connect_remote_cdp fails"
+        );
     }
 }

@@ -7,15 +7,59 @@
 //! Gateway-Ingress: `POST /api/platforms/teams/messages` (Fail-Closed: verlangt konfiguriertes
 //! `teams.webhook_secret` per Bearer- oder `X-Teams-Secret`-Header).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::{PlatformAdapter, PlatformMessage, constant_time_eq, percent_encode_segment};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, constant_time_eq, percent_encode_segment};
+
+const MAX_TEAMS_SERVICE_URLS: usize = 512;
+const TEAMS_DEDUP_CAPACITY: usize = 1024;
+
+struct BoundedServiceUrls {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedServiceUrls {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, conv_id: &str) -> Option<&String> {
+        self.map.get(conv_id)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, conv_id: &str) -> bool {
+        self.map.contains_key(conv_id)
+    }
+
+    fn insert(&mut self, conv_id: String, url: String, allow_overwrite: bool) {
+        if let Some(existing) = self.map.get_mut(&conv_id) {
+            if allow_overwrite {
+                *existing = url;
+            }
+            return;
+        }
+        while self.map.len() >= MAX_TEAMS_SERVICE_URLS {
+            let Some(oldest) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(conv_id.clone(), url);
+        self.order.push_back(conv_id);
+    }
+}
 
 struct CachedToken {
     access_token: String,
@@ -31,8 +75,9 @@ pub struct TeamsAdapter {
     default_service_url: Option<String>,
     allowed_senders: Vec<String>,
     allowed_channels: Vec<String>,
-    service_urls: RwLock<HashMap<String, String>>,
+    service_urls: RwLock<BoundedServiceUrls>,
     token_cache: RwLock<Option<CachedToken>>,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl TeamsAdapter {
@@ -60,15 +105,22 @@ impl TeamsAdapter {
                 .filter(|s| !s.is_empty()),
             allowed_senders: Vec::new(),
             allowed_channels: Vec::new(),
-            service_urls: RwLock::new(HashMap::new()),
+            service_urls: RwLock::new(BoundedServiceUrls::new()),
             token_cache: RwLock::new(None),
+            seen_ids: Mutex::new(BoundedDedupCache::new(TEAMS_DEDUP_CAPACITY)),
         }
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
         self.allowed_senders = senders
             .into_iter()
-            .map(|s| s.trim().to_string())
+            .map(|s| {
+                s.trim()
+                    .strip_prefix("teams:")
+                    .unwrap_or(s.trim())
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         self
@@ -118,10 +170,19 @@ impl TeamsAdapter {
     /// Prüft, ob eine aus dem Webhook gemeldete `serviceUrl` vertrauenswürdig ist
     /// (verhindert SSRF / OAuth-Bearer-Token-Abfluss über manipulierte `serviceUrl`).
     pub fn is_trusted_service_url(&self, raw: &str) -> bool {
-        let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        let trimmed = raw.trim();
+        if trimmed.contains('\\') || trimmed.contains("..") {
+            return false;
+        }
+        let Ok(url) = reqwest::Url::parse(trimmed) else {
             return false;
         };
-        if !url.username().is_empty() || url.password().is_some() {
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path().contains("..")
+        {
             return false;
         }
         let scheme = url.scheme();
@@ -190,10 +251,14 @@ impl TeamsAdapter {
             return Ok(None);
         }
         if !self.allowed_senders.is_empty()
-            && !self
-                .allowed_senders
-                .iter()
-                .any(|s| s == canonical_user || (!from_id.is_empty() && s == from_id))
+            && !self.allowed_senders.iter().any(|s| {
+                if s.starts_with("29:") {
+                    s == canonical_user || (!from_id.is_empty() && s == from_id)
+                } else {
+                    s.eq_ignore_ascii_case(canonical_user)
+                        || (!from_id.is_empty() && s.eq_ignore_ascii_case(from_id))
+                }
+            })
         {
             return Ok(None);
         }
@@ -210,29 +275,53 @@ impl TeamsAdapter {
             return Ok(None);
         }
 
-        if let Some(surl) = activity["serviceUrl"]
-            .as_str()
-            .map(|s| s.trim().trim_end_matches('/'))
-            .filter(|s| self.is_trusted_service_url(s))
-        {
-            self.service_urls
-                .write()
-                .await
-                .insert(conv_id.clone(), surl.to_string());
-        }
-
         let text = Self::strip_at_mentions(activity["text"].as_str().unwrap_or(""));
         if text.is_empty() {
             return Ok(None);
         }
 
+        let act_id = activity["id"].as_str().map(str::trim).unwrap_or("");
+        if !act_id.is_empty() {
+            let is_fresh = self
+                .seen_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(act_id);
+            if !is_fresh {
+                return Ok(None);
+            }
+        }
+
+        if let Some(surl) = activity["serviceUrl"]
+            .as_str()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| self.is_trusted_service_url(s))
+        {
+            let sender_allowlist_verified = !self.allowed_senders.is_empty();
+            self.service_urls.write().await.insert(
+                conv_id.clone(),
+                surl.to_string(),
+                sender_allowlist_verified,
+            );
+        }
+
+        let username = if from_id.starts_with("29:") {
+            Some(from_id.to_string())
+        } else {
+            activity["from"]["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && !n.starts_with("29:"))
+                .map(str::to_string)
+        };
+
         Ok(Some(PlatformMessage {
             platform: "teams".to_string(),
             chat_id: conv_id,
             user_id: canonical_user.to_string(),
-            username: activity["from"]["name"].as_str().map(str::to_string),
+            username,
             text,
-            reply_to_message_id: activity["id"].as_str().map(str::to_string),
+            reply_to_message_id: (!act_id.is_empty()).then(|| act_id.to_string()),
             timestamp: chrono::Utc::now().timestamp() as f64,
         }))
     }
@@ -257,7 +346,7 @@ impl TeamsAdapter {
             ])
             .send()
             .await
-            .map_err(|e| format!("Teams OAuth fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Teams OAuth fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let body: Value = resp
             .json()
@@ -316,7 +405,7 @@ impl PlatformAdapter for TeamsAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("Teams send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("Teams send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -459,10 +548,13 @@ mod tests {
         assert!(!adapter.is_trusted_service_url("http://127.0.0.1:8808/"));
         assert!(!adapter.is_trusted_service_url("https://user@smba.trafficmanager.net/emea/"));
 
-        for bad_url in ["https://evil.example.com/", "http://127.0.0.1:8808/"] {
+        for (idx, bad_url) in ["https://evil.example.com/", "http://127.0.0.1:8808/"]
+            .into_iter()
+            .enumerate()
+        {
             let act = json!({
                 "type": "message",
-                "id": "a1",
+                "id": format!("a-{idx}"),
                 "serviceUrl": bad_url,
                 "from": { "id": "29:u1", "aadObjectId": "aad-1" },
                 "conversation": { "id": "19:conv-sec" },
@@ -555,5 +647,73 @@ mod tests {
             Some(&base),
         );
         assert!(bad_oauth.send("teams:19:chan-a", "hi").await.unwrap_err().contains("401"));
+    }
+
+    #[tokio::test]
+    async fn teams_rejects_query_fragment_service_urls_deduplicates_and_protects_known_conv_url() {
+        let adapter = TeamsAdapter::new("bot-app-1", "pw", "sec", None, None);
+        assert!(!adapter.is_trusted_service_url("https://smba.trafficmanager.net/emea?redirect=evil"));
+        assert!(!adapter.is_trusted_service_url("https://smba.trafficmanager.net/emea#frag"));
+        assert!(!adapter.is_trusted_service_url("https://smba.trafficmanager.net/emea/../admin"));
+
+        // Unverified sender (no allowlist configured yet) seeds initial conv URL,
+        // CANNOT overwrite an already-known conv_id's serviceUrl, AND replays are deduplicated!
+        let act1 = json!({
+            "type": "message",
+            "id": "act-dedup-1",
+            "serviceUrl": "https://smba.trafficmanager.net/emea/",
+            "from": { "id": "29:alice", "aadObjectId": "AAD-ALICE-UUID" },
+            "conversation": { "id": "19:conv-lock" },
+            "text": "First"
+        });
+        let pm1 = adapter
+            .handle_activity(&act1, Some("Bearer sec"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            adapter
+                .handle_activity(&act1, Some("Bearer sec"), None)
+                .await
+                .unwrap()
+                .is_none(),
+            "replayed Teams activity.id must be ignored"
+        );
+        assert_eq!(
+            adapter.service_url_for("19:conv-lock").await.unwrap(),
+            "https://smba.trafficmanager.net/emea"
+        );
+
+        let hijack = json!({
+            "type": "message",
+            "id": "act-dedup-2",
+            "serviceUrl": "https://amer.botframework.com/",
+            "from": { "id": "29:stranger", "aadObjectId": "aad-stranger" },
+            "conversation": { "id": "19:conv-lock" },
+            "text": "Try overwrite"
+        });
+        let _ = adapter.handle_activity(&hijack, Some("Bearer sec"), None).await.unwrap();
+        assert_eq!(
+            adapter.service_url_for("19:conv-lock").await.unwrap(),
+            "https://smba.trafficmanager.net/emea",
+            "unverified sender must not overwrite existing conv_id serviceUrl"
+        );
+
+        // Parity with BotRunner `is_platform_sender_authorized` for both case-insensitive AAD UUID and `29:...` ID
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.set_config("teams.allowed_senders", "aad-alice-uuid").unwrap();
+        assert!(crate::is_platform_sender_authorized(
+            &db,
+            "teams",
+            &pm1.user_id,
+            pm1.username.as_deref()
+        ));
+        db.set_config("teams.allowed_senders", "29:alice").unwrap();
+        assert!(crate::is_platform_sender_authorized(
+            &db,
+            "teams",
+            &pm1.user_id,
+            pm1.username.as_deref()
+        ));
     }
 }

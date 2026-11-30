@@ -151,23 +151,46 @@ impl SimplexAdapter {
     }
 
     async fn run_ws_once(&self, inbound: &mpsc::UnboundedSender<PlatformMessage>) -> Result<(), String> {
-        let (ws, _) = connect_async(&self.ws_url)
-            .await
-            .map_err(|e| format!("SimpleX WS connect fehlgeschlagen: {e}"))?;
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async(&self.ws_url),
+        )
+        .await
+        .map_err(|_| "SimpleX WS connect Timeout".to_string())?
+        .map_err(|e| format!("SimpleX WS connect fehlgeschlagen: {e}"))?;
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         *self.outbound_tx.write().await = Some(tx);
+
+        let mut last_rx = tokio::time::Instant::now();
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+        ping_interval.tick().await;
 
         let res = loop {
             tokio::select! {
                 frame = stream.next() => {
                     match frame {
                         Some(Ok(Message::Text(txt))) => {
+                            last_rx = tokio::time::Instant::now();
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                 for pm in self.normalize_frame(&v) {
                                     let _ = inbound.send(pm);
                                 }
                             }
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            last_rx = tokio::time::Instant::now();
+                            if tokio::time::timeout(Duration::from_secs(10), sink.send(Message::Pong(p)))
+                                .await
+                                .map_err(|_| "Pong Timeout".to_string())
+                                .and_then(|r| r.map_err(|e| e.to_string()))
+                                .is_err()
+                            {
+                                break Err("SimpleX WS Pong fehlgeschlagen".to_string());
+                            }
+                        }
+                        Some(Ok(Message::Pong(_)) | Ok(Message::Binary(_))) => {
+                            last_rx = tokio::time::Instant::now();
                         }
                         Some(Ok(Message::Close(_))) | None => {
                             break Err("SimpleX WS geschlossen".to_string());
@@ -176,9 +199,32 @@ impl SimplexAdapter {
                         _ => {}
                     }
                 }
+                _ = ping_interval.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(90) {
+                        break Err("SimpleX WS Idle-Timeout".to_string());
+                    }
+                    if tokio::time::timeout(
+                        Duration::from_secs(10),
+                        sink.send(Message::Ping(Vec::<u8>::new().into())),
+                    )
+                    .await
+                    .map_err(|_| "Ping Timeout".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    .is_err()
+                    {
+                        break Err("SimpleX WS Ping fehlgeschlagen".to_string());
+                    }
+                }
                 Some(payload) = rx.recv() => {
-                    if let Err(e) = sink.send(Message::Text(payload.into())).await {
-                        break Err(format!("SimpleX WS send fehlgeschlagen: {e}"));
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        sink.send(Message::Text(payload.into())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => break Err(format!("SimpleX WS send fehlgeschlagen: {e}")),
+                        Err(_) => break Err("SimpleX WS send Timeout".to_string()),
                     }
                 }
             }

@@ -185,11 +185,35 @@ fn parse_requirements_pins(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn strip_unquoted_inline_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '#' && !in_single && !in_double {
+            return &s[..idx];
+        }
+    }
+    s
+}
+
 /// Pins aus pyproject.toml Dependencies-Listen (leichtgewichtiger Scan ohne TOML-Crate).
 fn parse_pyproject_pins(text: &str) -> Vec<(String, String)> {
     let mut pins = Vec::new();
     for line in text.lines() {
-        let t = line.trim();
+        let t = strip_unquoted_inline_comment(line).trim();
         if t.starts_with('#') || !(t.starts_with('"') || t.starts_with('\'')) {
             continue;
         }
@@ -710,8 +734,18 @@ fn derive_prefix(normalized: &str) -> Option<String> {
     if has_shell_operator(normalized) || tokens.is_empty() {
         return None;
     }
-    let first = tokens[0].to_ascii_lowercase();
-    if UNSAFE_ROOT_BINARIES.contains(&first.as_str()) || first.starts_with("mkfs") {
+    let raw_bin = tokens[0].trim_matches(|c| c == '"' || c == '\'');
+    let base_raw = raw_bin.rsplit(['/', '\\']).next().unwrap_or(raw_bin);
+    let base_lower = base_raw.to_ascii_lowercase();
+    let stem = ["exe", "cmd", "bat", "ps1"]
+        .iter()
+        .find_map(|ext| base_lower.strip_suffix(&format!(".{ext}")))
+        .unwrap_or(base_lower.as_str());
+    if stem.is_empty()
+        || UNSAFE_ROOT_BINARIES.contains(&base_lower.as_str())
+        || UNSAFE_ROOT_BINARIES.contains(&stem)
+        || stem.starts_with("mkfs")
+    {
         return None;
     }
     match tokens.len() {
@@ -2197,10 +2231,16 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
         .parse::<std::net::IpAddr>()
         .map(|ip| !ip.is_loopback())
         .unwrap_or_else(|_| !host.eq_ignore_ascii_case("localhost"));
-    if non_loopback && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty()) {
+    if non_loopback
+        && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty())
+        && db
+            .get_config("gateway.token")
+            .ok()
+            .flatten()
+            .is_none_or(|t| t.trim().is_empty())
+    {
         let generated = uuid::Uuid::new_v4().simple().to_string();
-        unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
-        let _ = db.set_config("gateway.token", &generated);
+        db.set_config("gateway.token", &generated)?;
         println!(
             "{} Gateway bindet an ALLE Schnittstellen — LAN-Zugriff nur mit API-Token: {}",
             "🔑".yellow(),
@@ -2270,14 +2310,40 @@ numpy==2.1.0
         let pyproj = r#"
 [project]
 dependencies = [
-    "httpx==0.27.2",
+    "httpx==0.27.2", # inline pin comment
+    'uvicorn==0.30.6',  # single-quoted with comment
     "pydantic>=2.0",
 ]
 "#;
         assert_eq!(
             parse_pyproject_pins(pyproj),
-            vec![("httpx".to_string(), "0.27.2".to_string())]
+            vec![
+                ("httpx".to_string(), "0.27.2".to_string()),
+                ("uvicorn".to_string(), "0.30.6".to_string()),
+            ]
         );
+    }
+
+    #[test]
+    fn derive_prefix_blocks_full_path_and_windows_ext_unsafe_binaries() {
+        for unsafe_cmd in [
+            "/bin/bash -c id",
+            "/usr/bin/python3 script.py",
+            r"C:\Windows\System32\powershell.exe -Command calc",
+            r"C:\Windows\System32\cmd.exe /c whoami",
+            "/sbin/mkfs.ext4 /dev/sda1",
+            "bash.exe -i",
+            "rm.exe -rf build",
+            "pwsh.cmd -File a.ps1",
+        ] {
+            assert_eq!(
+                derive_prefix(unsafe_cmd),
+                None,
+                "unsafe binary must be blocked: {unsafe_cmd}"
+            );
+        }
+        assert_eq!(derive_prefix("git status"), Some("git status".to_string()));
+        assert_eq!(derive_prefix("cargo --version"), Some("cargo".to_string()));
     }
 
     #[test]

@@ -29,6 +29,15 @@ fn preferred_bind_host(db: &StateDb) -> String {
     "127.0.0.1".to_string()
 }
 
+fn is_non_loopback_bind_host(bind_host: &str) -> bool {
+    let trimmed = bind_host.trim();
+    !trimmed
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        && !trimmed.eq_ignore_ascii_case("localhost")
+}
+
 /// WP-0.1: gateway.port aus den Einstellungen (Default 8808) — ungültige oder ≤0 Werte fallen auf den Default zurück.
 fn preferred_gateway_port(db: &StateDb) -> u16 {
     db.get_config("gateway.port")
@@ -124,6 +133,7 @@ async fn main() -> Result<()> {
         }
     };
     hermes_gateway::audio_api::install_builtin_audio_providers();
+    hermes_tools::computer_use::install_native_os_computer_use_if_unset();
     hermes_state::runtime_log::init_log_file(
         StateDb::state_root_dir().join("logs").join("hermes.log"),
         5 * 1024 * 1024,
@@ -197,7 +207,7 @@ async fn main() -> Result<()> {
     // F-01: Bei nicht-lokalem Bind (0.0.0.0 / ::) wird ohne gesetztes HERMES_GATEWAY_TOKEN ein
     // zufälliges Session-Token generiert (Loopback bleibt offen, s. token_gate), damit LAN-Geräte
     // die API nicht unauthentifiziert nutzen können. Token wird angezeigt + in der State-DB persistiert.
-    let non_loopback = bind_host == "0.0.0.0" || bind_host == "::";
+    let non_loopback = is_non_loopback_bind_host(&bind_host);
     let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
         || db
@@ -205,13 +215,21 @@ async fn main() -> Result<()> {
             .ok()
             .flatten()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-    if (non_loopback || require_loopback_token)
-        && std::env::var("HERMES_GATEWAY_TOKEN").map_or(true, |t| t.trim().is_empty())
-    {
+    let env_token = std::env::var("HERMES_GATEWAY_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let db_token = db
+        .get_config("gateway.token")
+        .ok()
+        .flatten()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let mut active_token = env_token.or(db_token);
+    if (non_loopback || require_loopback_token) && active_token.is_none() {
         let generated = uuid::Uuid::new_v4().simple().to_string();
-        // Edition 2024: set_var ist unsafe — hier sicher (Single-Threaded Startup, vor AppState::new).
-        unsafe { std::env::set_var("HERMES_GATEWAY_TOKEN", &generated) };
-        let _ = db.set_config("gateway.token", &generated);
+        // Persistiert in StateDb (`AppState` liest `gateway.token` aus StateDb — kein UB `env::set_var` im Tokio-Runtime).
+        db.set_config("gateway.token", &generated)?;
         println!("🔑 Gateway-Token: {}", generated);
         if non_loopback {
             println!(
@@ -220,6 +238,7 @@ async fn main() -> Result<()> {
         } else {
             println!("   Loopback-Token-Pflicht aktiv: ?token=<Token> oder Bearer-Header erforderlich.");
         }
+        active_token = Some(generated);
     }
     let state = AppState::new(agent, db, remote_manager, port);
     let _ledger_guard = hermes_state::ledger::LedgerGuard::register(port, &bind_host, "desktop", false);
@@ -254,10 +273,8 @@ async fn main() -> Result<()> {
     let app = GatewayServer::create_router(state);
 
     let url = if require_loopback_token {
-        if let Ok(tok) = std::env::var("HERMES_GATEWAY_TOKEN")
-            && !tok.trim().is_empty()
-        {
-            format!("http://127.0.0.1:{}/api/auth/bootstrap?token={}", port, tok.trim())
+        if let Some(tok) = active_token.as_deref() {
+            format!("http://127.0.0.1:{}/api/auth/bootstrap?token={}", port, tok)
         } else {
             format!("http://127.0.0.1:{}", port)
         }
@@ -380,5 +397,21 @@ mod wp71b_tests {
 
         db.set_config("gateway.host", "192.168.1.50").unwrap();
         assert_eq!(preferred_bind_host(&db), "192.168.1.50");
+    }
+
+    #[test]
+    fn non_loopback_bind_host_detects_lan_ips_and_allows_loopback() {
+        for loopback in ["127.0.0.1", "127.0.1.5", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(
+                !is_non_loopback_bind_host(loopback),
+                "expected loopback host: {loopback}"
+            );
+        }
+        for exposed in ["0.0.0.0", "::", "[::]", "192.168.1.50", "10.0.0.5", "my-host.local"] {
+            assert!(
+                is_non_loopback_bind_host(exposed),
+                "expected non-loopback host: {exposed}"
+            );
+        }
     }
 }

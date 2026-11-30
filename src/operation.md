@@ -4,9 +4,9 @@
 
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
-cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings erwartet
+cargo clippy --workspace -- -D warnings        # 0 Warnings erwartet
 cargo test --workspace                         # vollständige Rust-Testsuite (alle 17 Crates)
-node crates/hermes-desktop/tests/ui_controllers_test.mjs  # 51 Frontend-/UI- & XSS-Regressionstests
+node crates/hermes-desktop/tests/ui_controllers_test.mjs  # 43 Frontend-/UI- & statische 24-Modul-XSS-Suiten
 cargo run -p hermes-dev-tools -- audit .       # Codebase-Hygiene (Line-Endings, Pfade, unwraps)
 powershell -File .\build.ps1 -Variant Standard       # Windows Standard-Build → .\bin\ + %LOCALAPPDATA%\rusty-hermes\bin\
 powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.deb + Installer via Docker) → .\bin\linux\
@@ -16,7 +16,7 @@ powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.de
 
 | Dienst | Standard | Anmerkung |
 |---|---|---|
-| Desktop-Host / Gateway-API | `0.0.0.0:8808` | dynamischer Port-Fallback, wenn belegt |
+| Desktop-Host / Gateway-API | `127.0.0.1:8808` | LAN nur Opt-in (`gateway.allow_lan=true` / `HERMES_BIND_HOST`); dynamischer Port-Fallback |
 | CLI-Gateway (`hermes gateway`) | `127.0.0.1:8808` | LAN nur explizit via `--host 0.0.0.0`; gleicher Fallback |
 | LM Studio (Inferenz) | `http://127.0.0.1:1234/v1` | via Config `custom.endpoint.url` oder Discovery |
 | Ollama (Inferenz) | `http://127.0.0.1:11434/v1` | via Discovery oder `OLLAMA_BASE_URL` |

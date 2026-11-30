@@ -145,6 +145,52 @@ pub fn active_image_gen_provider() -> Arc<dyn ImageGenProvider> {
         .clone()
 }
 
+pub(crate) async fn check_media_api_url(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(String, Option<(String, Vec<std::net::SocketAddr>)>), (String, String)> {
+    let trimmed = raw.trim();
+    let mut parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| (format!("Ungültige Media-API-URL: {e}"), "invalid_url".to_string()))?;
+    let addrs = crate::guardrails::GuardrailConfig::validate_outbound_url_dns(trimmed, allow_private)
+        .await
+        .map_err(|e| (e, "ssrf_blocked".to_string()))?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| ("Media-API-URL ohne Host".to_string(), "invalid_url".to_string()))?
+        .to_string();
+    let host_clean = crate::guardrails::GuardrailConfig::normalize_url_host(&host_raw);
+    let pinned = if host_clean.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+        if host_raw.ends_with('.') {
+            let _ = parsed.set_host(Some(&host_clean));
+        }
+        Some((host_clean, addrs))
+    } else {
+        None
+    };
+    let clean_base = parsed.as_str().trim_end_matches('/').to_string();
+    Ok((clean_base, pinned))
+}
+
+pub(crate) fn build_pinned_media_client(
+    timeout_secs: u64,
+    pinned: Option<&(String, Vec<std::net::SocketAddr>)>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = pinned
+        && !addrs.is_empty()
+    {
+        builder = if addrs.len() == 1 {
+            builder.resolve(host, addrs[0])
+        } else {
+            builder.resolve_to_addrs(host, addrs)
+        };
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 pub(crate) fn run_sync_http<F, T>(fut: F) -> Result<T, (String, String)>
 where
     F: std::future::Future<Output = Result<T, (String, String)>> + Send + 'static,
@@ -260,8 +306,14 @@ impl MultiProviderImageGen {
                 ),
                 "meta_ai" | "meta" => (
                     "https://api.meta.ai",
-                    self.resolve_key(&["META_AI_API_KEY", "CUSTOM_API_KEY", "image_generation.meta_ai_api_key"], "META_AI_API_KEY")
-                        .or_else(|| self.resolve_key(&["CUSTOM_API_KEY"], "CUSTOM_API_KEY")),
+                    self.resolve_key(
+                        &[
+                            "META_AI_API_KEY",
+                            "image_generation.meta_ai_api_key",
+                            "image_gen.meta_ai_api_key",
+                        ],
+                        "META_AI_API_KEY",
+                    ),
                 ),
                 _ => continue,
             };
@@ -312,28 +364,14 @@ impl ImageGenProvider for MultiProviderImageGen {
         let refs = reference_image_urls;
         let allow_priv = self.allow_private_endpoints;
         run_sync_http(async move {
-            let parsed = reqwest::Url::parse(&base)
-                .map_err(|e| (format!("Ungültige Image-API-URL: {e}"), "invalid_url".to_string()))?;
-            if let Some(h) = parsed.host_str()
-                && let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
-            {
-                if crate::guardrails::GuardrailConfig::is_cloud_metadata_ip(ip) {
-                    return Err(("Cloud-Metadata-IP blockiert".to_string(), "ssrf_blocked".to_string()));
-                }
-                if !allow_priv && crate::guardrails::GuardrailConfig::is_ssrf_blocked_ip(ip) {
-                    return Err(("Private/Loopback-IP für Image-API blockiert".to_string(), "ssrf_blocked".to_string()));
-                }
-            }
+            let (base, pinned) = check_media_api_url(&base, allow_priv).await?;
             let size = match ar.as_str() {
                 "square" => "1024x1024",
                 "portrait" => "1024x1536",
                 _ => "1536x1024",
             };
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(90))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| (e.to_string(), "client_error".to_string()))?;
+            let client = build_pinned_media_client(90, pinned.as_ref())
+                .map_err(|e| (e, "client_error".to_string()))?;
 
             let (url, auth_header, payload) = match pid.as_str() {
                 "fal" => (
@@ -928,5 +966,35 @@ mod tests {
         let out = run_image_generate_with_configs(&json!({"prompt": "test"}), &err_cfg);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["success"], false);
+
+        // Meta AI must NOT fall back to CUSTOM_API_KEY
+        let mut meta_cfg = std::collections::HashMap::new();
+        meta_cfg.insert("image_gen.provider".into(), "meta_ai".into());
+        meta_cfg.insert("CUSTOM_API_KEY".into(), "should-not-be-used".into());
+        let meta_prov = MultiProviderImageGen::from_configs(&meta_cfg);
+        if std::env::var("META_AI_API_KEY").ok().filter(|s| !s.trim().is_empty()).is_none() {
+            assert!(!meta_prov.is_available(), "meta_ai must ignore CUSTOM_API_KEY");
+        }
+        meta_cfg.insert("image_generation.meta_ai_api_key".into(), "meta-real-key".into());
+        assert!(MultiProviderImageGen::from_configs(&meta_cfg).is_available());
+
+        // SSRF hardening: localhost, *.localhost, *.local, metadata.goog, trailing dots, @ userinfo
+        for bad_url in [
+            "http://localhost:8080",
+            "http://api.localhost.:8080",
+            "http://box.local",
+            "http://BOX.LOCAL.",
+            "http://metadata.goog",
+            "http://METADATA.GOOGLE.INTERNAL.",
+            "https://user:pass@api.openai.com",
+        ] {
+            let mut c = std::collections::HashMap::new();
+            c.insert("image_gen.provider".into(), "openai".into());
+            c.insert("image_gen.openai_api_key".into(), "k".into());
+            c.insert("image_gen.base_url".into(), bad_url.into());
+            let r: Value = serde_json::from_str(&run_image_generate_with_configs(&json!({"prompt": "x"}), &c)).unwrap();
+            assert_eq!(r["success"], false, "{bad_url}");
+            assert_eq!(r["error_type"], "ssrf_blocked", "{bad_url}: {r}");
+        }
     }
 }

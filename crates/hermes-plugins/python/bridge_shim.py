@@ -72,6 +72,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import traceback
 import types
@@ -529,32 +530,100 @@ def _exec_module_from_spec(spec, module_name: str) -> types.ModuleType:
     return module
 
 
+_DEFAULT_TEMP_DIR = tempfile.gettempdir()
+
+
+def _is_unsafe_sys_path_ancestor(path: str) -> bool:
+    """Refuse adding filesystem roots, temp roots, or user/system home roots to sys.path."""
+    if not path:
+        return True
+
+    real = os.path.realpath(path)
+    if os.path.dirname(real) == real:
+        return True  # filesystem / drive / UNC root (`/`, `C:\`, etc.)
+    norm = os.path.normcase(os.path.normpath(real)).rstrip("\\/")
+    if not norm:
+        return True
+    # Windows drive root after rstrip (e.g. `c:`)
+    if len(norm) == 2 and norm[1] == ":":
+        return True
+
+    unsafe_candidates = [
+        _DEFAULT_TEMP_DIR,
+        os.path.expanduser("~"),
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        "/private/tmp",
+        "/private/var",
+        "/home",
+        "/Users",
+        "/root",
+        "/etc",
+        "/usr",
+    ]
+    for env_name in ("TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR", "USERPROFILE"):
+        val = os.environ.get(env_name)
+        if val:
+            unsafe_candidates.append(val)
+            parent_val = os.path.dirname(os.path.normpath(val))
+            if parent_val:
+                unsafe_candidates.append(parent_val)
+
+    for cand in unsafe_candidates:
+        if not cand:
+            continue
+        cand_norm = os.path.normcase(os.path.normpath(os.path.realpath(cand))).rstrip("\\/")
+        if cand_norm and norm == cand_norm:
+            return True
+    return False
+
+
 def _prepare_sys_path(plugin_dir: str, extra_sys_path: list[str], adapter: bool) -> None:
-    """Append (never prepend) so sibling dirs can't shadow stdlib or earlier entries."""
+    """Append (never prepend) so sibling dirs can't shadow stdlib or earlier entries.
+
+    Ancestor walk is strictly bounded to the plugin root / immediate parent of ``plugins``
+    and NEVER climbs to `/`, `/tmp`, user home, or drive roots (`C:\\`).
+    """
     for entry in extra_sys_path:
         if entry and os.path.isdir(entry) and entry not in sys.path:
             sys.path.append(entry)
+    plugin_abs = os.path.abspath(plugin_dir)
     if adapter:
-        if plugin_dir not in sys.path:
-            sys.path.append(plugin_dir)
-        # Walk parents to expose package roots (e.g. parent of `plugins/`), but skip
-        # `plugins/platforms` itself so adapter dir names (`discord/`, `slack/`) cannot
-        # shadow third-party PyPI packages (`import discord`).
-        current = os.path.dirname(plugin_dir)
-        while True:
-            if (
-                os.path.basename(current) != "platforms"
-                and current not in sys.path
-            ):
+        if plugin_abs not in sys.path:
+            sys.path.append(plugin_abs)
+        # Walk at most up to the immediate parent of `plugins` (max 3 hops, e.g.
+        # `<root>/plugins/platforms/<name>` -> `<root>/plugins` -> `<root>`), skipping
+        # `platforms` itself so adapter dir names (`discord/`, `slack/`) cannot shadow PyPI
+        # packages, and stopping immediately before any filesystem/temp/home root.
+        current = os.path.dirname(plugin_abs)
+        hops = 0
+        while hops < 3 and current and not _is_unsafe_sys_path_ancestor(current):
+            base = os.path.basename(current)
+            if base != "platforms" and current not in sys.path:
                 sys.path.append(current)
+            if base.lower() == "plugins":
+                pkg_root = os.path.dirname(current)
+                if (
+                    pkg_root
+                    and pkg_root != current
+                    and not _is_unsafe_sys_path_ancestor(pkg_root)
+                    and pkg_root not in sys.path
+                ):
+                    sys.path.append(pkg_root)
+                break
+            # Without a `plugins/` marker in the hierarchy, only expose the immediate parent.
             parent = os.path.dirname(current)
-            if parent == current:
+            if parent == current or os.path.basename(current) != "platforms":
                 break
             current = parent
+            hops += 1
     else:
-        for extra in (os.path.dirname(plugin_dir), plugin_dir):
-            if extra and extra not in sys.path:
-                sys.path.append(extra)
+        parent_dir = os.path.dirname(plugin_abs)
+        if parent_dir and not _is_unsafe_sys_path_ancestor(parent_dir) and parent_dir not in sys.path:
+            sys.path.append(parent_dir)
+        if plugin_abs not in sys.path:
+            sys.path.append(plugin_abs)
 
 
 def _import_package(plugin_dir: str, name: str) -> types.ModuleType:

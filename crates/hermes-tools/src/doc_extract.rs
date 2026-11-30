@@ -222,16 +222,24 @@ fn notebook_output_text(output: &Value) -> String {
 const MAX_ZIP_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NOTEBOOK_BYTES: u64 = 64 * 1024 * 1024;
 
-fn extract_notebook(path: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Not a valid notebook: {}", e))?;
-    if meta.len() > MAX_NOTEBOOK_BYTES {
+fn read_notebook_bounded(path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("Not a valid notebook: {}", e))?;
+    let mut raw = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Not a valid notebook: {}", e))?;
+    if (raw.len() as u64) > limit {
         return Err(format!(
-            "Notebook too large ({} bytes, limit {} bytes)",
-            meta.len(),
-            MAX_NOTEBOOK_BYTES
+            "Notebook too large (> {} bytes, limit {} bytes)",
+            limit, limit
         ));
     }
-    let raw = std::fs::read(path).map_err(|e| format!("Not a valid notebook: {}", e))?;
+    Ok(raw)
+}
+
+fn extract_notebook(path: &str) -> Result<String, String> {
+    let raw = read_notebook_bounded(path, MAX_NOTEBOOK_BYTES)?;
     // utf-8-sig + errors=replace wie im Original
     let text = String::from_utf8_lossy(&raw);
     let nb: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
@@ -876,6 +884,12 @@ mod tests {
         assert!(extract_document_text(bad_xlsx.to_str().unwrap()).is_err());
         assert!(extract_document_text(bad_nb.to_str().unwrap()).is_err());
         assert!(extract_document_text(dir.join("missing.db").to_str().unwrap()).is_err());
+
+        let over = dir.join("oversized.ipynb");
+        std::fs::write(&over, vec![b'x'; 300]).unwrap();
+        let err = read_notebook_bounded(over.to_str().unwrap(), 200).unwrap_err();
+        assert!(err.contains("Notebook too large"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

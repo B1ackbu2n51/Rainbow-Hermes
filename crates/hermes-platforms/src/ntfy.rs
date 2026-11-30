@@ -3,15 +3,19 @@
 //! Config-Keys: `ntfy.enabled`, `ntfy.server_url` (Default `https://ntfy.sh`),
 //! `ntfy.topic`, `ntfy.token`, `ntfy.allowed_users` / `ntfy.allowed_senders`.
 
-use std::sync::{Arc, atomic::{AtomicI64, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::{PlatformAdapter, PlatformMessage, percent_encode_segment};
+use crate::{BoundedDedupCache, PlatformAdapter, PlatformMessage, percent_encode_segment};
 
 const SELF_ECHO_TAG: &str = "hermes-bot";
+const NTFY_DEDUP_CAPACITY: usize = 512;
 
 pub struct NtfyAdapter {
     client: reqwest::Client,
@@ -19,11 +23,14 @@ pub struct NtfyAdapter {
     topic: String,
     token: Option<String>,
     allowed_senders: Vec<String>,
+    allow_anonymous_topic: bool,
     last_ts: AtomicI64,
+    seen_ids: Mutex<BoundedDedupCache>,
 }
 
 impl NtfyAdapter {
     pub fn new(server_url: &str, topic: &str, token: Option<&str>) -> Self {
+        let initial_since = chrono::Utc::now().timestamp().max(1);
         Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -36,8 +43,31 @@ impl NtfyAdapter {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             allowed_senders: Vec::new(),
-            last_ts: AtomicI64::new(0),
+            allow_anonymous_topic: false,
+            last_ts: AtomicI64::new(initial_since),
+            seen_ids: Mutex::new(BoundedDedupCache::new(NTFY_DEDUP_CAPACITY)),
         }
+    }
+
+    pub fn from_configs(configs: &std::collections::HashMap<String, String>) -> Option<Self> {
+        let topic = configs
+            .get("ntfy.topic")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let server_url = configs
+            .get("ntfy.server_url")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://ntfy.sh");
+        let allowed = crate::configured_allowlist_entries(configs, "ntfy");
+        let allow_anon = crate::config_bool(configs, "ntfy.allow_anonymous_topic");
+        Some(
+            Self::new(server_url, topic, configs.get("ntfy.token").map(String::as_str))
+                .with_allowed_senders(allowed)
+                .with_allow_anonymous_topic(allow_anon),
+        )
     }
 
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
@@ -46,6 +76,16 @@ impl NtfyAdapter {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        self
+    }
+
+    pub fn with_allow_anonymous_topic(mut self, allow: bool) -> Self {
+        self.allow_anonymous_topic = allow;
+        self
+    }
+
+    pub fn with_since(self, since_ts: i64) -> Self {
+        self.last_ts.store(since_ts.max(0), Ordering::Relaxed);
         self
     }
 
@@ -85,6 +125,7 @@ impl NtfyAdapter {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.topic)
             .to_string();
+        Self::validate_topic(&topic).ok()?;
         let sender = v["sender"]
             .as_str()
             .or_else(|| v["user"].as_str())
@@ -97,9 +138,11 @@ impl NtfyAdapter {
                 return None;
             }
         }
-        let user_id = sender
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("ntfy:{topic}"));
+        let user_id = match sender {
+            Some(uid) => uid.to_string(),
+            None if self.allow_anonymous_topic => format!("ntfy-anon:{topic}"),
+            None => return None,
+        };
         let ts = v["time"]
             .as_i64()
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
@@ -111,7 +154,11 @@ impl NtfyAdapter {
                 user_id,
                 username: v["title"].as_str().map(str::to_string),
                 text,
-                reply_to_message_id: v["id"].as_str().map(str::to_string),
+                reply_to_message_id: v["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 timestamp: ts as f64,
             },
         ))
@@ -120,13 +167,8 @@ impl NtfyAdapter {
     pub async fn poll_once(&self) -> Result<Vec<PlatformMessage>, String> {
         let topic = Self::validate_topic(&self.topic)?;
         let since = self.last_ts.load(Ordering::Relaxed);
-        let since_param = if since > 0 {
-            since.to_string()
-        } else {
-            "all".to_string()
-        };
         let url = format!(
-            "{}/{}/json?poll=1&since={since_param}",
+            "{}/{}/json?poll=1&since={since}",
             self.server_url,
             percent_encode_segment(topic)
         );
@@ -137,7 +179,7 @@ impl NtfyAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("ntfy poll fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("ntfy poll fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -150,16 +192,31 @@ impl NtfyAdapter {
                 continue;
             }
             if let Some((ts, pm)) = self.normalize_ndjson_line(line) {
+                if ts < since {
+                    continue;
+                }
+                let dedup_key = pm
+                    .reply_to_message_id
+                    .clone()
+                    .unwrap_or_else(|| format!("ntfy:{ts}:{}:{}", pm.user_id, pm.text));
+                let is_fresh = self
+                    .seen_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_and_insert(&dedup_key);
+                if !is_fresh {
+                    continue;
+                }
                 if ts > max_ts {
                     max_ts = ts;
                 }
-                if since == 0 || ts >= since {
-                    out.push(pm);
-                }
+                out.push(pm);
             }
         }
         if max_ts > since {
-            self.last_ts.store(max_ts + 1, Ordering::Relaxed);
+            // Bewusst `max_ts` (nicht `max_ts + 1`), damit weitere Events derselben Sekunde
+            // nicht verloren gehen; Wiederholungen filtert `seen_ids` zuverlässig heraus.
+            self.last_ts.store(max_ts, Ordering::Relaxed);
         }
         Ok(out)
     }
@@ -208,7 +265,7 @@ impl PlatformAdapter for NtfyAdapter {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("ntfy send fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("ntfy send fehlgeschlagen: {}", e.without_url()))?;
             let status = resp.status();
             let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if !status.is_success() {
@@ -265,6 +322,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let cap_srv = Arc::clone(&captured);
+        let now_ts = chrono::Utc::now().timestamp() + 1;
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -280,7 +338,7 @@ mod tests {
                         format!(
                             "{}\n{}\n",
                             json!({ "id": "e1", "event": "keepalive" }),
-                            json!({ "id": "m1", "event": "message", "topic": "t1", "sender": "alice", "time": 1730000020, "message": "Hi ntfy" }),
+                            json!({ "id": "m1", "event": "message", "topic": "t1", "sender": "alice", "time": now_ts, "message": "Hi ntfy" }),
                         )
                     } else {
                         json!({ "id": "ntfy-out-1" }).to_string()
@@ -317,6 +375,20 @@ mod tests {
         assert!(adapter.normalize_ndjson_line(r#"{"event":"open"}"#).is_none());
         assert!(adapter.normalize_ndjson_line(r#"{"event":"message","message":"   "}"#).is_none());
 
+        // Anonymous message without `sender` / `user` MUST be dropped by default (C-3: no `ntfy:<topic>` shared user_id!)
+        assert!(
+            adapter
+                .normalize_ndjson_line(&json!({
+                    "id": "m_anon",
+                    "event": "message",
+                    "topic": "fallback-topic",
+                    "time": 1730000099,
+                    "message": "Anonymous ping"
+                }).to_string())
+                .is_none(),
+            "anonymous ntfy messages without sender/user must be rejected by default"
+        );
+
         let (ts, pm) = adapter
             .normalize_ndjson_line(&json!({
                 "id": "m_user",
@@ -336,19 +408,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ntfy_incremental_since_and_http_error_propagation() {
+    async fn ntfy_incremental_since_same_second_dedup_and_http_error_propagation() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let urls = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let poll_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let urls_srv = Arc::clone(&urls);
+        let step_srv = Arc::clone(&poll_step);
         let fail_srv = Arc::clone(&fail);
+        let base_ts = chrono::Utc::now().timestamp() + 5;
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let u_srv = Arc::clone(&urls_srv);
+                let s_srv = Arc::clone(&step_srv);
                 let f_srv = Arc::clone(&fail_srv);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -358,11 +434,22 @@ mod tests {
                     let resp = if f_srv.load(std::sync::atomic::Ordering::Relaxed) {
                         "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown".to_string()
                     } else {
-                        let body = format!(
-                            "{}\n{}\n",
-                            json!({ "id": "p1", "event": "message", "topic": "top", "time": 100, "message": "old" }),
-                            json!({ "id": "p2", "event": "message", "topic": "top", "time": 105, "message": "new" }),
-                        );
+                        let step = s_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = if step == 0 {
+                            // Includes an old historical message (< startup cursor) + 1 live message at `base_ts`
+                            format!(
+                                "{}\n{}\n",
+                                json!({ "id": "p_old", "event": "message", "topic": "top", "sender": "alice", "time": 100, "message": "historical" }),
+                                json!({ "id": "p1", "event": "message", "topic": "top", "sender": "alice", "time": base_ts, "message": "first-in-sec" }),
+                            )
+                        } else {
+                            // Second poll in the SAME second `base_ts`: server replays `p1` (inclusive since) + delivers `p2` at `base_ts`!
+                            format!(
+                                "{}\n{}\n",
+                                json!({ "id": "p1", "event": "message", "topic": "top", "sender": "alice", "time": base_ts, "message": "first-in-sec" }),
+                                json!({ "id": "p2", "event": "message", "topic": "top", "sender": "bob", "time": base_ts, "message": "second-same-sec" }),
+                            )
+                        };
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -376,19 +463,86 @@ mod tests {
         let adapter = NtfyAdapter::new(&format!("http://127.0.0.1:{port}"), "top", None);
         assert_eq!(adapter.name(), "ntfy");
         let first = adapter.poll_once().await.unwrap();
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), 1, "historical p_old (< startup ts) must be skipped");
+        assert_eq!(first[0].text, "first-in-sec");
+
         let second = adapter.poll_once().await.unwrap();
-        assert!(second.is_empty(), "since=106 filters older timestamps <= 105");
+        assert_eq!(
+            second.len(),
+            1,
+            "p1 must be deduplicated (no replay) while p2 in the same second must NOT be dropped!"
+        );
+        assert_eq!(second[0].text, "second-same-sec");
+
+        let third = adapter.poll_once().await.unwrap();
+        assert!(third.is_empty(), "both p1 and p2 are now seen -> zero replay");
 
         {
             let seen = urls.lock().await;
-            assert!(seen[0].contains("since=all"));
-            assert!(seen[1].contains("since=106"));
+            assert!(!seen[0].contains("since=all"), "startup poll must never request since=all");
+            assert!(seen[1].contains(&format!("since={base_ts}")));
         }
 
         fail.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(adapter.poll_once().await.unwrap_err().contains("503"));
         assert!(adapter.send("ntfy:../bad", "x").await.is_err());
         assert!(adapter.send("ntfy:", "hi").await.unwrap_err().contains("503"));
+    }
+
+    #[tokio::test]
+    async fn ntfy_blocks_shared_topic_pairing_bypass_in_bot_runner() {
+        let mut cfg = std::collections::HashMap::new();
+        cfg.insert("ntfy.topic".into(), "public-alerts".into());
+        let strict = NtfyAdapter::from_configs(&cfg).unwrap();
+        assert!(
+            strict
+                .normalize_ndjson_line(&json!({
+                    "id": "a1", "event": "message", "topic": "public-alerts", "message": "anon"
+                }).to_string())
+                .is_none()
+        );
+
+        cfg.insert("ntfy.allow_anonymous_topic".into(), "true".into());
+        let opt_in = NtfyAdapter::from_configs(&cfg).unwrap();
+        let (_, pm) = opt_in
+            .normalize_ndjson_line(&json!({
+                "id": "a2", "event": "message", "topic": "public-alerts", "message": "anon"
+            }).to_string())
+            .unwrap();
+        assert_eq!(pm.user_id, "ntfy-anon:public-alerts");
+
+        // Even if a message with `ntfy:public-alerts` or `ntfy-anon:public-alerts` reaches BotRunner,
+        // it MUST NEVER create a single-code pairing entry that would open a shared topic!
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = Arc::new(hermes_agent::AgentLoop::new(Arc::clone(&db)));
+        let runner = Arc::new(crate::BotRunner::new(Arc::clone(&db), agent));
+        let handles = runner.start();
+
+        for synthetic_uid in ["ntfy:public-alerts", "ntfy-anon:public-alerts"] {
+            runner.push_message(PlatformMessage {
+                platform: "ntfy".into(),
+                chat_id: "public-alerts".into(),
+                user_id: synthetic_uid.into(),
+                username: None,
+                text: "try pairing".into(),
+                reply_to_message_id: None,
+                timestamp: 1.0,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            db.list_pending_pairings(Some("ntfy")).unwrap().is_empty(),
+            "shared ntfy topic IDs must never create pairing codes"
+        );
+        assert!(!crate::is_platform_sender_authorized(
+            &db,
+            "ntfy",
+            "ntfy:public-alerts",
+            None
+        ));
+
+        for h in handles {
+            h.abort();
+        }
     }
 }

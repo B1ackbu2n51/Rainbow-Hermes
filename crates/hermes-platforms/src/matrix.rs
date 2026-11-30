@@ -61,7 +61,13 @@ impl MatrixAdapter {
     pub fn with_allowed_senders(mut self, senders: Vec<String>) -> Self {
         self.allowed_senders = senders
             .into_iter()
-            .map(|s| s.trim().to_string())
+            .map(|s| {
+                s.trim()
+                    .strip_prefix("matrix:")
+                    .unwrap_or(s.trim())
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         self
@@ -100,7 +106,7 @@ impl MatrixAdapter {
             return None;
         }
         let sender = ev["sender"].as_str()?.trim();
-        if sender.is_empty() || self_user_id.is_some_and(|me| me == sender) {
+        if sender.is_empty() || self_user_id.is_some_and(|me| me.eq_ignore_ascii_case(sender)) {
             return None;
         }
         let content = ev.get("content")?;
@@ -130,8 +136,13 @@ impl MatrixAdapter {
         &self,
         since: Option<&str>,
     ) -> Result<(Option<String>, Vec<PlatformMessage>), String> {
-        let mut url = format!("{}/_matrix/client/v3/sync?timeout=30000", self.homeserver_url);
-        if let Some(tok) = since.filter(|s| !s.is_empty()) {
+        let since_clean = since.map(str::trim).filter(|s| !s.is_empty());
+        let timeout_ms = if since_clean.is_some() { 30000 } else { 0 };
+        let mut url = format!(
+            "{}/_matrix/client/v3/sync?timeout={timeout_ms}",
+            self.homeserver_url
+        );
+        if let Some(tok) = since_clean {
             url.push_str(&format!("&since={}", encode_matrix_segment(tok)));
         }
         let resp = self
@@ -140,12 +151,12 @@ impl MatrixAdapter {
             .bearer_auth(&self.access_token)
             .send()
             .await
-            .map_err(|e| format!("Matrix /sync fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Matrix /sync fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Matrix /sync JSON-Fehler ({status}): {e}"))?;
+            .map_err(|e| format!("Matrix /sync JSON-Fehler ({status}): {}", e.without_url()))?;
         if !status.is_success() {
             return Err(format!(
                 "Matrix /sync HTTP {}: {}",
@@ -153,8 +164,15 @@ impl MatrixAdapter {
                 body["error"].as_str().unwrap_or("unbekannt")
             ));
         }
+        // Verweigere Dispatch potenzieller Selbst-Echos, solange eigene `user_id` unbekannt ist!
+        let me = match self.user_id.read().await.clone() {
+            Some(uid) => uid,
+            None => self.resolve_user_id().await.ok_or_else(|| {
+                "Matrix eigene user_id unbekannt (/whoami fehlgeschlagen) — verweigere Dispatch"
+                    .to_string()
+            })?,
+        };
         let next_batch = body["next_batch"].as_str().map(str::to_string);
-        let me = self.user_id.read().await.clone();
         let mut out = Vec::new();
         if let Some(joined) = body["rooms"]["join"].as_object() {
             for (room_id, room_val) in joined {
@@ -163,7 +181,7 @@ impl MatrixAdapter {
                 }
                 if let Some(events) = room_val["timeline"]["events"].as_array() {
                     for ev in events {
-                        if let Some(pm) = Self::normalize_room_event(room_id, ev, me.as_deref()) {
+                        if let Some(pm) = Self::normalize_room_event(room_id, ev, Some(&me)) {
                             if !self.allowed_senders.is_empty()
                                 && !self
                                     .allowed_senders
@@ -187,11 +205,12 @@ impl MatrixAdapter {
         event_type: &str,
         payload: Value,
     ) -> Result<String, String> {
+        let clean_room = room_id.strip_prefix("matrix:").unwrap_or(room_id).trim();
         let txn_id = format!("m{}", uuid::Uuid::new_v4().simple());
         let url = format!(
             "{}/_matrix/client/v3/rooms/{}/send/{}/{}",
             self.homeserver_url,
-            encode_matrix_segment(room_id),
+            encode_matrix_segment(clean_room),
             encode_matrix_segment(event_type),
             txn_id
         );
@@ -202,12 +221,12 @@ impl MatrixAdapter {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Matrix send fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("Matrix send fehlgeschlagen: {}", e.without_url()))?;
         let status = resp.status();
         let v: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Matrix send JSON-Fehler ({status}): {e}"))?;
+            .map_err(|e| format!("Matrix send JSON-Fehler ({status}): {}", e.without_url()))?;
         if !status.is_success() {
             return Err(format!(
                 "Matrix API-Fehler HTTP {}: {}",
@@ -226,13 +245,24 @@ impl PlatformAdapter for MatrixAdapter {
     }
 
     async fn run(self: Arc<Self>, inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>) {
-        let _ = self.resolve_user_id().await;
+        while self.resolve_user_id().await.is_none() {
+            tracing::warn!("matrix: warte auf erfolgreiche /whoami-Auflösung vor Sync-Start");
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
         let mut since: Option<String> = None;
         loop {
+            let is_initial = since.is_none();
             match self.sync_once(since.as_deref()).await {
                 Ok((next, msgs)) => {
-                    if let Some(tok) = next {
-                        since = Some(tok);
+                    let Some(tok) = next.filter(|s| !s.trim().is_empty()) else {
+                        tracing::warn!("matrix sync ohne next_batch — warte vor erneutem Versuch");
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        continue;
+                    };
+                    since = Some(tok);
+                    // Initialen historischen Timeline-Batch beim Start überspringen (`since.is_none()`).
+                    if is_initial {
+                        continue;
                     }
                     for pm in msgs {
                         let _ = inbound.send(pm);
@@ -565,5 +595,96 @@ mod tests {
     fn matrix_encodes_room_and_event_segments_in_paths() {
         assert_eq!(crate::percent_encode_segment("!room:example.org"), "%21room%3Aexample.org");
         assert_eq!(crate::percent_encode_segment("$ev+1/2"), "%24ev%2B1%2F2");
+    }
+
+    #[tokio::test]
+    async fn matrix_refuses_dispatch_without_whoami_and_skips_initial_sync_history_in_run() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let whoami_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sync_step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w_srv = Arc::clone(&whoami_ok);
+        let s_srv = Arc::clone(&sync_step);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let w = Arc::clone(&w_srv);
+                let s = Arc::clone(&s_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status, body) = if req.contains("/account/whoami") {
+                        if w.load(std::sync::atomic::Ordering::SeqCst) {
+                            ("200 OK", json!({ "user_id": "@bot:ex" }).to_string())
+                        } else {
+                            ("503 Service Unavailable", json!({ "error": "busy" }).to_string())
+                        }
+                    } else {
+                        let idx = s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx == 0 {
+                            (
+                                "200 OK",
+                                json!({
+                                    "next_batch": "b1",
+                                    "rooms": { "join": { "!r:ex": { "timeline": { "events": [{
+                                        "type": "m.room.message", "event_id": "$hist",
+                                        "sender": "@alice:ex",
+                                        "content": { "msgtype": "m.text", "body": "Old scrollback" }
+                                    }]}}}}
+                                })
+                                .to_string(),
+                            )
+                        } else if idx == 1 {
+                            (
+                                "200 OK",
+                                json!({
+                                    "next_batch": "b2",
+                                    "rooms": { "join": { "!r:ex": { "timeline": { "events": [{
+                                        "type": "m.room.message", "event_id": "$live",
+                                        "sender": "@alice:ex",
+                                        "content": { "msgtype": "m.text", "body": "Live message" }
+                                    }]}}}}
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            ("200 OK", json!({ "next_batch": "b2" }).to_string())
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let adapter = Arc::new(MatrixAdapter::new(
+            &format!("http://127.0.0.1:{port}"),
+            "tok",
+            None,
+            vec!["!r:ex".into()],
+        ));
+        // 1. While `/whoami` fails (`own_id` unknown), `sync_once` refuses to dispatch!
+        let err = adapter.sync_once(None).await.unwrap_err();
+        assert!(err.contains("user_id"), "{err}");
+
+        // 2. Enable `/whoami` and reset sync counter: `run()` skips initial `b1` history and delivers only `b2` live message!
+        whoami_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        sync_step.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner_a = Arc::clone(&adapter);
+        let h = tokio::spawn(async move { runner_a.run(tx).await });
+        let first_dispatched = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        h.abort();
+        assert_eq!(first_dispatched.text, "Live message");
     }
 }

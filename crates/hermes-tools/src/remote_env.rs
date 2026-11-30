@@ -68,6 +68,13 @@ impl RemoteExecConfig {
             backend: configs
                 .get("terminal.backend")
                 .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("TERMINAL_ENV")
+                        .ok()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or_else(|| "local".to_string()),
             modal_endpoint: get_cfg("terminal.modal_endpoint", "MODAL_SANDBOX_ENDPOINT"),
             modal_token_id: get_cfg("terminal.modal_token_id", "MODAL_TOKEN_ID"),
@@ -130,55 +137,68 @@ async fn validate_remote_url(
     raw: &str,
     allow_private: bool,
     label: &str,
-) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim())
+) -> Result<(reqwest::Url, Option<(String, Vec<std::net::SocketAddr>)>), String> {
+    let trimmed = raw.trim();
+    let mut url = reqwest::Url::parse(trimmed)
         .map_err(|e| format!("Ungültige URL für {label}: {e}"))?;
     match url.scheme() {
         "https" | "http" => {}
         other => return Err(format!("Ungültiges URL-Schema '{other}' für {label} (nur http/https)")),
     }
-    let Some(host) = url.host_str() else {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "URL mit eingebetteten Zugangsdaten (@) für {label} blockiert (SSRF-Schutz)"
+        ));
+    }
+    let Some(host_raw_ref) = url.host_str() else {
         return Err(format!("Fehlender Host in URL für {label}"));
     };
-    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-    if host_clean.eq_ignore_ascii_case("metadata.google.internal")
-        || host_clean.eq_ignore_ascii_case("metadata.goog")
+    let host_raw = host_raw_ref.to_string();
+    let host_clean = GuardrailConfig::normalize_url_host(&host_raw);
+    if host_clean.is_empty() {
+        return Err(format!("Fehlender Host in URL für {label}"));
+    }
+    if GuardrailConfig::is_metadata_hostname(&host_clean) {
+        return Err(format!("Cloud-Metadata-Ziel '{host_raw}' für {label} blockiert"));
+    }
+    if !allow_private
+        && (GuardrailConfig::is_localhost_hostname(&host_clean)
+            || GuardrailConfig::is_local_mdns_hostname(&host_clean))
     {
-        return Err(format!("Cloud-Metadata-Ziel '{host}' für {label} blockiert"));
+        return Err(format!("Lokaler Host '{host_raw}' für {label} blockiert (SSRF-Schutz)"));
     }
-    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
-        if GuardrailConfig::is_cloud_metadata_ip(ip) {
-            return Err(format!("Cloud-Metadata-IP '{ip}' für {label} blockiert"));
+
+    let addrs = GuardrailConfig::validate_outbound_url_dns(trimmed, allow_private)
+        .await
+        .map_err(|e| format!("{label}: {e}"))?;
+    let pinned = if host_clean.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+        if host_raw.ends_with('.') {
+            let _ = url.set_host(Some(&host_clean));
         }
-        if !allow_private && GuardrailConfig::is_ssrf_blocked_ip(ip) {
-            return Err(format!(
-                "Private/Loopback-IP '{ip}' für {label} blockiert (SSRF-Schutz; terminal.allow_private_endpoints=true für Self-Hosted)"
-            ));
-        }
-    } else if !allow_private {
-        if host_clean.eq_ignore_ascii_case("localhost") || host_clean.ends_with(".local") {
-            return Err(format!("Lokaler Host '{host}' für {label} blockiert (SSRF-Schutz)"));
-        }
-        if let Ok(addrs) = tokio::net::lookup_host((host_clean, url.port_or_known_default().unwrap_or(443))).await {
-            for addr in addrs {
-                if GuardrailConfig::is_cloud_metadata_ip(addr.ip())
-                    || GuardrailConfig::is_ssrf_blocked_ip(addr.ip())
-                {
-                    return Err(format!(
-                        "DNS-Auflösung für {label} zeigt auf blockierte IP {}",
-                        addr.ip()
-                    ));
-                }
-            }
-        }
-    }
-    Ok(url)
+        Some((host_clean, addrs))
+    } else {
+        None
+    };
+    Ok((url, pinned))
 }
 
-fn build_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn build_client(
+    timeout_secs: u64,
+    pinned_dns: Option<&(String, Vec<std::net::SocketAddr>)>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = pinned_dns
+        && !addrs.is_empty()
+    {
+        builder = if addrs.len() == 1 {
+            builder.resolve(host, addrs[0])
+        } else {
+            builder.resolve_to_addrs(host, addrs)
+        };
+    }
+    builder
         .build()
         .map_err(|e| format!("HTTP-Client-Fehler: {e}"))
 }
@@ -224,7 +244,6 @@ pub async fn exec_modal(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecR
     let endpoint = non_empty(&cfg.modal_endpoint, "MODAL_SANDBOX_ENDPOINT").ok_or_else(|| {
         "terminal.backend=modal erfordert 'terminal.modal_endpoint' oder MODAL_SANDBOX_ENDPOINT (kein stiller lokaler Fallback).".to_string()
     })?;
-    let url = validate_remote_url(&endpoint, cfg.allow_private_endpoints, "Modal-Endpoint").await?;
     let token_id = non_empty(&cfg.modal_token_id, "MODAL_TOKEN_ID");
     let token_secret = non_empty(&cfg.modal_token_secret, "MODAL_TOKEN_SECRET");
     if token_id.is_none() && token_secret.is_none() {
@@ -233,8 +252,10 @@ pub async fn exec_modal(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecR
                 .to_string(),
         );
     }
+    let (url, pinned) =
+        validate_remote_url(&endpoint, cfg.allow_private_endpoints, "Modal-Endpoint").await?;
 
-    let client = build_client(cfg.timeout_secs)?;
+    let client = build_client(cfg.timeout_secs, pinned.as_ref())?;
     let mut req = client.post(url).json(&json!({
         "command": cmd,
         "cwd": cfg.cwd,
@@ -263,9 +284,6 @@ pub async fn exec_modal(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecR
 }
 
 pub async fn exec_daytona(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
-    let api_url = non_empty(&cfg.daytona_api_url, "DAYTONA_API_URL")
-        .unwrap_or_else(|| "https://app.daytona.io/api".to_string());
-    let base = validate_remote_url(&api_url, cfg.allow_private_endpoints, "Daytona-API").await?;
     let sandbox_id = non_empty(&cfg.daytona_sandbox_id, "DAYTONA_SANDBOX_ID").ok_or_else(|| {
         "terminal.backend=daytona erfordert 'terminal.daytona_sandbox_id' oder DAYTONA_SANDBOX_ID (kein stiller lokaler Fallback).".to_string()
     })?;
@@ -274,13 +292,17 @@ pub async fn exec_daytona(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExe
         "terminal.backend=daytona erfordert 'terminal.daytona_api_key' oder DAYTONA_API_KEY."
             .to_string()
     })?;
+    let api_url = non_empty(&cfg.daytona_api_url, "DAYTONA_API_URL")
+        .unwrap_or_else(|| "https://app.daytona.io/api".to_string());
+    let (base, pinned) =
+        validate_remote_url(&api_url, cfg.allow_private_endpoints, "Daytona-API").await?;
 
     let target = format!(
         "{}/toolbox/{}/toolbox/process/execute",
         base.as_str().trim_end_matches('/'),
         sandbox_id
     );
-    let client = build_client(cfg.timeout_secs)?;
+    let client = build_client(cfg.timeout_secs, pinned.as_ref())?;
     let resp = client
         .post(target)
         .bearer_auth(&api_key)
@@ -303,9 +325,6 @@ pub async fn exec_daytona(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExe
 }
 
 pub async fn exec_vercel(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
-    let api_url = non_empty(&cfg.vercel_api_url, "VERCEL_API_URL")
-        .unwrap_or_else(|| "https://api.vercel.com".to_string());
-    let base = validate_remote_url(&api_url, cfg.allow_private_endpoints, "Vercel-API").await?;
     let sandbox_id = non_empty(&cfg.vercel_sandbox_id, "VERCEL_SANDBOX_ID").ok_or_else(|| {
         "terminal.backend=vercel erfordert 'terminal.vercel_sandbox_id' oder VERCEL_SANDBOX_ID (kein stiller lokaler Fallback).".to_string()
     })?;
@@ -314,13 +333,17 @@ pub async fn exec_vercel(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExec
         "terminal.backend=vercel erfordert 'terminal.vercel_token' oder VERCEL_TOKEN."
             .to_string()
     })?;
+    let api_url = non_empty(&cfg.vercel_api_url, "VERCEL_API_URL")
+        .unwrap_or_else(|| "https://api.vercel.com".to_string());
+    let (base, pinned) =
+        validate_remote_url(&api_url, cfg.allow_private_endpoints, "Vercel-API").await?;
 
     let target = format!(
         "{}/v1/sandboxes/{}/cmd",
         base.as_str().trim_end_matches('/'),
         sandbox_id
     );
-    let client = build_client(cfg.timeout_secs)?;
+    let client = build_client(cfg.timeout_secs, pinned.as_ref())?;
     let resp = client
         .post(target)
         .bearer_auth(&token)
@@ -585,12 +608,12 @@ mod tests {
 
     #[tokio::test]
     async fn exec_remote_routes_all_three_backends_uniformly() {
-        let (url, _) = spawn_mock_http("200 OK", r#"{"stdout":"routed","stderr":"","exit_code":0}"#).await;
-        let out = exec_remote(
-            "echo ok",
+        let (m_url, _) = spawn_mock_http("200 OK", r#"{"stdout":"modal-routed","stderr":"","exit_code":0}"#).await;
+        let out_m = exec_remote(
+            "echo m",
             &RemoteExecConfig {
                 backend: "MODAL".into(),
-                modal_endpoint: Some(url),
+                modal_endpoint: Some(m_url),
                 modal_token_id: Some("id".into()),
                 modal_token_secret: Some("sec".into()),
                 allow_private_endpoints: true,
@@ -599,8 +622,93 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out.backend, "modal");
-        assert_eq!(out.stdout, "routed");
+        assert_eq!(out_m.backend, "modal");
+        assert_eq!(out_m.stdout, "modal-routed");
+
+        let (d_url, _) = spawn_mock_http("200 OK", r#"{"result":"daytona-routed","exitCode":0}"#).await;
+        let out_d = exec_remote(
+            "echo d",
+            &RemoteExecConfig {
+                backend: "Daytona".into(),
+                daytona_api_url: Some(d_url),
+                daytona_api_key: Some("dk".into()),
+                daytona_sandbox_id: Some("sb_d1".into()),
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_d.backend, "daytona");
+        assert_eq!(out_d.stdout, "daytona-routed");
+
+        let (v_url, _) = spawn_mock_http("200 OK", r#"{"command":{"stdout":"vercel-routed","stderr":"","exitCode":0}}"#).await;
+        let out_v = exec_remote(
+            "echo v",
+            &RemoteExecConfig {
+                backend: "VERCEL".into(),
+                vercel_api_url: Some(v_url),
+                vercel_token: Some("vt".into()),
+                vercel_sandbox_id: Some("sb_v1".into()),
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_v.backend, "vercel");
+        assert_eq!(out_v.stdout, "vercel-routed");
+    }
+
+    #[tokio::test]
+    async fn terminal_env_fallback_and_remote_url_hardening() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        {
+            let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("TERMINAL_ENV");
+            unsafe { std::env::set_var("TERMINAL_ENV", "  DaYtOnA ") };
+            let cfg = RemoteExecConfig::from_configs(&HashMap::new(), None, 30);
+            assert_eq!(cfg.backend, "daytona");
+            let mut explicit = HashMap::new();
+            explicit.insert("terminal.backend".into(), "vercel".into());
+            assert_eq!(
+                RemoteExecConfig::from_configs(&explicit, None, 30).backend,
+                "vercel"
+            );
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var("TERMINAL_ENV", v),
+                    None => std::env::remove_var("TERMINAL_ENV"),
+                }
+            }
+        }
+
+        // Trailing dots, case-insensitive .LOCAL / *.localhost, @ userinfo, metadata.goog, unresolvable DNS fail closed
+        for bad in [
+            "http://localhost./exec",
+            "http://SUB.LOCALHOST./exec",
+            "http://printer.LOCAL./exec",
+            "http://metadata.goog./v1",
+            "https://user:pass@example.com/exec",
+            "https://unresolvable-remote-sandbox-host-001122.invalid/exec",
+        ] {
+            assert!(
+                validate_remote_url(bad, false, "test").await.is_err(),
+                "must reject: {bad}"
+            );
+        }
+        // Even with allow_private = true, metadata IPv6/NAT64 and unresolvable DNS must fail closed
+        assert!(validate_remote_url("http://[fd00:ec2::254]/latest", true, "test").await.is_err());
+        assert!(validate_remote_url("http://[::169.254.169.254]/latest", true, "test").await.is_err());
+        assert!(
+            validate_remote_url(
+                "https://unresolvable-remote-sandbox-host-001122.invalid/exec",
+                true,
+                "test"
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

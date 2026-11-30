@@ -132,14 +132,23 @@ pub fn enabled_plugins_ordered(
 
 fn is_safe_plugin_segment(name: &str) -> bool {
     let t = name.trim();
-    !t.is_empty()
-        && t != "."
-        && t != ".."
-        && !t.contains("..")
-        && !t.contains('/')
-        && !t.contains('\\')
-        && !t.contains('\0')
-        && !Path::new(t).is_absolute()
+    if t.is_empty()
+        || t == "."
+        || t == ".."
+        || t.contains("..")
+        || t.contains('/')
+        || t.contains('\\')
+        || t.contains(':')
+        || t.contains('\0')
+        || Path::new(t).is_absolute()
+    {
+        return false;
+    }
+    let mut comps = Path::new(t).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// Write a plugin home's config (enabled/disabled lists), creating the file.
@@ -232,7 +241,13 @@ mod tests {
         fs::create_dir_all(home.join("valid")).unwrap();
         write_home_selection(
             &home,
-            &["../evil".to_string(), "sub\\bad".to_string(), "valid".to_string()],
+            &[
+                "../evil".to_string(),
+                "sub\\bad".to_string(),
+                "C:drive_rel".to_string(),
+                "/root_abs".to_string(),
+                "valid".to_string(),
+            ],
             &[],
         )
         .unwrap();

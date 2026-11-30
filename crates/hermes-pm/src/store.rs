@@ -191,21 +191,123 @@ fn safe_member_path(dest: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
-fn ensure_no_symlink_ancestors(target: &Path, root: &Path) -> std::io::Result<()> {
-    let mut cur = target.parent();
-    while let Some(dir) = cur {
-        if dir == root {
-            break;
+/// Checks every component from `root` down to `target` (inclusive) with `fs::symlink_metadata`
+/// (`lstat`) and refuses if any ancestor OR `target` itself is already a symlink (including a
+/// dangling symlink, which `fs::File::create` would otherwise follow outside `root`).
+fn ensure_no_symlink_in_path(target: &Path, root: &Path) -> std::io::Result<()> {
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path escapes archive root: {}", target.display()),
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => cur.push(seg),
+            std::path::Component::CurDir => continue,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid relative component in: {}", target.display()),
+                ));
+            }
         }
-        if let Ok(meta) = fs::symlink_metadata(dir)
+        if let Ok(meta) = fs::symlink_metadata(&cur)
             && meta.file_type().is_symlink()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("symlink directory escape blocked: {}", dir.display()),
+                format!("symlink escape blocked at: {}", cur.display()),
             ));
         }
-        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Validates a relative symlink target `link_target` placed at `link_path` inside `dest`:
+/// 1. Rejects absolute/colon/prefix components and any `..` escaping `dest`.
+/// 2. Rejects chained symlinks: every intermediate or final component resolved from `dest`
+///    is checked against both `fs::symlink_metadata` on disk and `planned_symlinks` (all
+///    symlinks declared anywhere in the archive, regardless of archive order).
+fn validate_symlink_target_on_disk(
+    dest: &Path,
+    link_path: &Path,
+    link_target: &str,
+    planned_symlinks: &std::collections::HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    if link_target.is_empty() || link_target.contains(':') || link_target.contains('\0') || Path::new(link_target).is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid or absolute symlink target: {link_target}"),
+        ));
+    }
+    let rel_parent = link_path
+        .parent()
+        .unwrap_or(dest)
+        .strip_prefix(dest)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink outside dest"))?;
+
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel_parent.components() {
+        match comp {
+            std::path::Component::Normal(s) => stack.push(s.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsafe symlink parent component",
+                ));
+            }
+        }
+    }
+
+    let check_stack = |st: &[std::ffi::OsString]| -> std::io::Result<()> {
+        let mut disk_cur = dest.to_path_buf();
+        for part in st {
+            disk_cur.push(part);
+            if planned_symlinks.contains(&disk_cur) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("chained symlink in archive refused: {}", disk_cur.display()),
+                ));
+            }
+            if let Ok(meta) = fs::symlink_metadata(&disk_cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("symlink along target path refused: {}", disk_cur.display()),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    check_stack(&stack)?;
+    for comp in Path::new(link_target).components() {
+        match comp {
+            std::path::Component::Normal(s) => {
+                stack.push(s.to_os_string());
+                check_stack(&stack)?;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("escaping relative symlink in archive: {} -> {link_target}", link_path.display()),
+                    ));
+                }
+                check_stack(&stack)?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsafe prefix/root in symlink target: {link_target}"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -276,6 +378,8 @@ const MAX_ARCHIVE_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
     let mut archive = tar::Archive::new(stream);
     let mut total_bytes: u64 = 0;
+    let mut deferred_symlinks: Vec<(String, PathBuf, String)> = Vec::new();
+
     for entry in archive.entries()? {
         let entry = entry?;
         let name = entry.path()?.to_string_lossy().to_string();
@@ -285,7 +389,7 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                 format!("unsafe archive member: {name}"),
             ));
         };
-        ensure_no_symlink_ancestors(&target, dest)?;
+        ensure_no_symlink_in_path(&target, dest)?;
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else if entry.header().entry_type().is_hard_link() {
@@ -304,27 +408,23 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                     format!("absolute symlink in archive: {name}"),
                 ));
             }
-            let rel_parent = target.parent().unwrap_or(dest).strip_prefix(dest).unwrap_or(Path::new(""));
+            let rel_parent = target
+                .parent()
+                .unwrap_or(dest)
+                .strip_prefix(dest)
+                .unwrap_or(Path::new(""));
             if normalize_relative_join(rel_parent, &link_target).is_none() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("escaping relative symlink in archive: {name} -> {link_target}"),
                 ));
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&link_target, &target)?;
-            #[cfg(not(unix))]
-            {
-                // Windows: symlinks need privileges; write the target text as a stub.
-                fs::write(&target, &link_target)?;
-            }
+            deferred_symlinks.push((name, target, link_target));
         } else {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_no_symlink_in_path(&target, dest)?;
             let mut out = fs::File::create(&target)?;
             let remaining = MAX_ARCHIVE_EXTRACT_BYTES.saturating_sub(total_bytes);
             let mut limited = entry.take(remaining.saturating_add(1));
@@ -335,6 +435,48 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> std::io::Result<()> {
                     std::io::ErrorKind::InvalidData,
                     "archive exceeds extraction size limit",
                 ));
+            }
+        }
+    }
+
+    if !deferred_symlinks.is_empty() {
+        let planned_set: std::collections::HashSet<PathBuf> = deferred_symlinks
+            .iter()
+            .map(|(_, p, _)| p.clone())
+            .collect();
+        let real_dest = dest.canonicalize()?;
+        for (name, target, link_target) in deferred_symlinks {
+            ensure_no_symlink_in_path(&target, dest)?;
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("archive symlink collides with existing member: {name}"),
+                ));
+            }
+            validate_symlink_target_on_disk(dest, &target, &link_target, &planned_set)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+                ensure_no_symlink_in_path(&target, dest)?;
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &target)?;
+                if target.exists() {
+                    let resolved = target.canonicalize()?;
+                    if !resolved.starts_with(&real_dest) {
+                        let _ = fs::remove_file(&target);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("resolved symlink escapes destination: {name}"),
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = &real_dest;
+                // Windows: symlinks need privileges; write the target text as a stub.
+                fs::write(&target, &link_target)?;
             }
         }
     }
@@ -354,19 +496,26 @@ fn extract_zip(archive: &Path, dest: &Path) -> std::io::Result<()> {
             .name()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
             .into_owned();
+        if entry.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("symlink entry in zip archive refused: {name}"),
+            ));
+        }
         let Some(target) = safe_member_path(dest, &name) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unsafe archive member: {name}"),
             ));
         };
-        ensure_no_symlink_ancestors(&target, dest)?;
+        ensure_no_symlink_in_path(&target, dest)?;
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
         } else {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_no_symlink_in_path(&target, dest)?;
             let mut out = fs::File::create(&target)?;
             let remaining = MAX_ARCHIVE_EXTRACT_BYTES.saturating_sub(total_bytes);
             let mut limited = entry.take(remaining.saturating_add(1));
@@ -823,5 +972,130 @@ mod tests {
         }
         let err = extract(&tar_path, &dir.path().join("out_bad")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn chained_symlink_escape_and_symlink_collision_are_blocked_cross_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_victim = dir.path().join("outside_victim.txt");
+        fs::write(&outside_victim, b"untouched").unwrap();
+
+        // 1) Chained symlink escape: `d/b -> ..` + `d/a -> b/../outside_victim.txt` + regular file `d/a`
+        let chained_tar = dir.path().join("chained.tar");
+        {
+            let f = fs::File::create(&chained_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h_dir = tar::Header::new_gnu();
+            h_dir.set_size(0);
+            h_dir.set_entry_type(tar::EntryType::Directory);
+            h_dir.set_mode(0o755);
+            h_dir.set_cksum();
+            b.append_data(&mut h_dir, "d/", &[][..]).unwrap();
+
+            let mut h_s1 = tar::Header::new_gnu();
+            h_s1.set_size(0);
+            h_s1.set_entry_type(tar::EntryType::Symlink);
+            h_s1.set_link_name("..").unwrap();
+            h_s1.set_mode(0o777);
+            h_s1.set_cksum();
+            b.append_data(&mut h_s1, "d/b", &[][..]).unwrap();
+
+            let mut h_s2 = tar::Header::new_gnu();
+            h_s2.set_size(0);
+            h_s2.set_entry_type(tar::EntryType::Symlink);
+            h_s2.set_link_name("b/../outside_victim.txt").unwrap();
+            h_s2.set_mode(0o777);
+            h_s2.set_cksum();
+            b.append_data(&mut h_s2, "d/a", &[][..]).unwrap();
+
+            b.finish().unwrap();
+        }
+        let err = extract(&chained_tar, &dir.path().join("extract_chained")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "untouched");
+
+        // 2) Reverse-order chained symlinks (`d/a -> b/file` BEFORE `d/b -> ..`) must ALSO be rejected!
+        let rev_tar = dir.path().join("rev_chained.tar");
+        {
+            let f = fs::File::create(&rev_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h_s1 = tar::Header::new_gnu();
+            h_s1.set_size(0);
+            h_s1.set_entry_type(tar::EntryType::Symlink);
+            h_s1.set_link_name("b/something").unwrap();
+            h_s1.set_mode(0o777);
+            h_s1.set_cksum();
+            b.append_data(&mut h_s1, "d/a", &[][..]).unwrap();
+
+            let mut h_s2 = tar::Header::new_gnu();
+            h_s2.set_size(0);
+            h_s2.set_entry_type(tar::EntryType::Symlink);
+            h_s2.set_link_name("..").unwrap();
+            h_s2.set_mode(0o777);
+            h_s2.set_cksum();
+            b.append_data(&mut h_s2, "d/b", &[][..]).unwrap();
+
+            b.finish().unwrap();
+        }
+        let rev_err = extract(&rev_tar, &dir.path().join("extract_rev")).unwrap_err();
+        assert_eq!(rev_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 3) Symlink colliding with regular file in the same archive (dangling symlink overwrite attempt)
+        let collide_tar = dir.path().join("collide.tar");
+        {
+            let f = fs::File::create(&collide_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h_sym = tar::Header::new_gnu();
+            h_sym.set_size(0);
+            h_sym.set_entry_type(tar::EntryType::Symlink);
+            h_sym.set_link_name("sub/target").unwrap();
+            h_sym.set_mode(0o777);
+            h_sym.set_cksum();
+            b.append_data(&mut h_sym, "bin_link", &[][..]).unwrap();
+
+            let mut h_file = tar::Header::new_gnu();
+            let payload = b"overwritten";
+            h_file.set_size(payload.len() as u64);
+            h_file.set_entry_type(tar::EntryType::Regular);
+            h_file.set_mode(0o644);
+            h_file.set_cksum();
+            b.append_data(&mut h_file, "bin_link", &payload[..]).unwrap();
+
+            b.finish().unwrap();
+        }
+        let col_err = extract(&collide_tar, &dir.path().join("extract_collide")).unwrap_err();
+        assert_eq!(col_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 4) Benign intra-archive single-hop symlink to regular file still succeeds!
+        let ok_tar = dir.path().join("ok_sym.tar");
+        {
+            let f = fs::File::create(&ok_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h_file = tar::Header::new_gnu();
+            let payload = b"real-binary";
+            h_file.set_size(payload.len() as u64);
+            h_file.set_entry_type(tar::EntryType::Regular);
+            h_file.set_mode(0o755);
+            h_file.set_cksum();
+            b.append_data(&mut h_file, "bin/tool-real", &payload[..]).unwrap();
+
+            let mut h_sym = tar::Header::new_gnu();
+            h_sym.set_size(0);
+            h_sym.set_entry_type(tar::EntryType::Symlink);
+            h_sym.set_link_name("tool-real").unwrap();
+            h_sym.set_mode(0o777);
+            h_sym.set_cksum();
+            b.append_data(&mut h_sym, "bin/tool", &[][..]).unwrap();
+
+            b.finish().unwrap();
+        }
+        let ok_dest = dir.path().join("extract_ok");
+        extract(&ok_tar, &ok_dest).unwrap();
+        assert!(ok_dest.join("bin/tool-real").exists());
+        assert!(ok_dest.join("bin/tool").exists());
     }
 }

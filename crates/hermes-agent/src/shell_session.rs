@@ -174,9 +174,16 @@ fn is_blocked_session_env_key(key: &str) -> bool {
         "PATH"
             | "PATHEXT"
             | "COMSPEC"
+            | "PSMODULEPATH"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "SYSTEMROOT"
+            | "WINDIR"
             | "IFS"
             | "ENV"
             | "BASH_ENV"
+            | "ZDOTDIR"
+            | "PROMPT_COMMAND"
             | "CDPATH"
             | "GLOBIGNORE"
             | "HOME"
@@ -185,24 +192,30 @@ fn is_blocked_session_env_key(key: &str) -> bool {
             | "TEMP"
             | "TMP"
             | "SSLKEYLOGFILE"
+            | "OPENSSL_CONF"
+            | "OPENSSL_ENGINES"
             | "NODE_OPTIONS"
             | "RUBYOPT"
             | "PERL5OPT"
             | "PERL5LIB"
-            | "HERMES_HOME"
-            | "HERMES_GATEWAY_TOKEN"
-            | "HERMES_MASTER_KEY"
-            | "HERMES_SIGNING_KEY"
-            | "HERMES_KEYSTORE_PATH"
-            | "HERMES_REQUIRE_TOKEN_ON_LOOPBACK"
-            | "HERMES_ALLOW_INSECURE_HTTP"
-            | "HERMES_AGENT_ROOT"
-            | "RUSTY_HERMES_HOME"
-            | "RUSTY_HERMES_PYTHON"
-            | "RUSTY_HERMES_UPSTREAM"
-    ) || up.starts_with("LD_")
+            | "PERL5DB"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_PROXY_COMMAND"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "SSH_AUTH_SOCK"
+            | "HERMES"
+            | "RUSTY_HERMES"
+    ) || up.starts_with("HERMES_")
+        || up.starts_with("RUSTY_HERMES_")
+        || up.starts_with("LD_")
         || up.starts_with("DYLD_")
         || up.starts_with("PYTHON")
+        || up.starts_with("BASH_FUNC_")
 }
 
 pub(crate) fn persist_session_shell_updates_guarded(
@@ -513,6 +526,7 @@ pub(crate) fn build_isolated_terminal_command(
     }
 }
 
+#[allow(dead_code)]
 fn validate_scp_target_and_flags(
     cfg: &TerminalBackendConfig,
 ) -> std::result::Result<(Vec<String>, String), String> {
@@ -548,7 +562,12 @@ fn validate_scp_target_and_flags(
     } else {
         host.to_string()
     };
-    let mut argv = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+    // `-s` erzwingt das moderne SFTP-Protokoll (OpenSSH >= 9.0) ohne Remote-Shell-Expansion.
+    let mut argv = vec![
+        "-s".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+    ];
     argv.extend(resolve_ssh_host_key_opts(cfg)?);
     if let Some(port) = cfg.ssh_port.filter(|p| *p > 0) {
         argv.push("-P".to_string());
@@ -570,15 +589,79 @@ fn validate_scp_target_and_flags(
     Ok((argv, target))
 }
 
+/// Prüft lokale SCP-Pfade gegen Flag-Injection (`-`), Steuerzeichen und `host:path`-Spoofing (`:`).
+/// Erlaubt `:` ausschließlich als Windows-Laufwerkspräfix `^[A-Za-z]:[/\\]`.
+#[allow(dead_code)]
+fn validate_scp_local_syntax(local_path: &str) -> std::result::Result<&str, String> {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
+    }
+    let has_windows_drive = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'/' | b'\\');
+    let rest_after_drive = if has_windows_drive {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if rest_after_drive.contains(':') {
+        return Err(format!(
+            "Lokaler SCP-Pfad enthält unzulässigen ':' (verhindert Remote-Host-Spoofing): '{local_path}'"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Präfixiert relative lokale SCP-Pfade ohne führenden Trenner mit `./`, damit `scp` sie
+/// unter keinen Umständen als `host:path` oder Option interpretiert.
+#[allow(dead_code)]
+fn disambiguate_scp_local_arg(validated_trimmed: &str) -> String {
+    let is_abs_or_explicit = validated_trimmed.starts_with('/')
+        || validated_trimmed.starts_with('\\')
+        || validated_trimmed.starts_with("./")
+        || validated_trimmed.starts_with(r".\")
+        || (validated_trimmed.len() >= 3
+            && validated_trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && validated_trimmed.as_bytes()[1] == b':');
+    if is_abs_or_explicit {
+        validated_trimmed.to_string()
+    } else {
+        format!("./{validated_trimmed}")
+    }
+}
+
+/// Prüft Remote-SCP-Zielpfade strikt gegen führendes `-`, Traversal (`..`), Whitespace,
+/// Steuerzeichen und jegliche Shell-Metazeichen.
+#[allow(dead_code)]
+fn validate_scp_remote_syntax(remote_path: &str) -> std::result::Result<&str, String> {
+    let trimmed = remote_path.trim();
+    const SHELL_META: &[char] = &[
+        ';', '&', '|', '`', '$', '(', ')', '<', '>', '\\', '"', '\'', '*', '?', '{', '}', '[',
+        ']', '!', '~', '#',
+    ];
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains(SHELL_META)
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
+    }
+    Ok(trimmed)
+}
+
+/// Validiert einen lokalen SCP-Pfad gegen Syntax-Injektion und `GuardrailConfig::path_blocked`.
 #[allow(dead_code)]
 pub(crate) fn validate_scp_local_path_guarded(
     local_path: &str,
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> std::result::Result<(), String> {
-    let trimmed = local_path.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(['\0', '\r', '\n']) {
-        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
-    }
+    let trimmed = validate_scp_local_syntax(local_path)?;
     if guardrails.path_blocked(trimmed) {
         return Err(format!(
             "Lokaler SCP-Pfad ist gesperrt (permissions.blocked_paths): '{local_path}'"
@@ -587,42 +670,37 @@ pub(crate) fn validate_scp_local_path_guarded(
     Ok(())
 }
 
+/// Baut sichere `scp`-Upload-Argumente (`-s` SFTP-Modus, `--`-Trenner, strikte Pfadvalidierung).
 #[allow(dead_code)]
 pub(crate) fn build_scp_upload_args(
     local_path: &str,
     remote_path: &str,
     cfg: &TerminalBackendConfig,
 ) -> std::result::Result<Vec<String>, String> {
-    if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
-        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
-    }
-    if remote_path.starts_with('-') || remote_path.contains(['\0', '\r', '\n']) {
-        return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
-    }
+    let local_ok = validate_scp_local_syntax(local_path)?;
+    let remote_ok = validate_scp_remote_syntax(remote_path)?;
     let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
-    argv.push(local_path.to_string());
-    argv.push(format!("{target}:{remote_path}"));
+    argv.push(disambiguate_scp_local_arg(local_ok));
+    argv.push(format!("{target}:{remote_ok}"));
     Ok(argv)
 }
 
+/// Baut sichere `scp`-Download-Argumente (`-s` SFTP-Modus, `--`-Trenner, strikte Pfadvalidierung).
 #[allow(dead_code)]
 pub(crate) fn build_scp_download_args(
     remote_path: &str,
     local_path: &str,
     cfg: &TerminalBackendConfig,
 ) -> std::result::Result<Vec<String>, String> {
-    if local_path.starts_with('-') || local_path.contains(['\0', '\r', '\n']) {
-        return Err(format!("Ungültiger lokaler SCP-Pfad '{local_path}'"));
-    }
-    if remote_path.starts_with('-') || remote_path.contains(['\0', '\r', '\n']) {
-        return Err(format!("Ungültiger Remote-SCP-Pfad '{remote_path}'"));
-    }
+    let local_ok = validate_scp_local_syntax(local_path)?;
+    let remote_ok = validate_scp_remote_syntax(remote_path)?;
     let (mut argv, target) = validate_scp_target_and_flags(cfg)?;
-    argv.push(format!("{target}:{remote_path}"));
-    argv.push(local_path.to_string());
+    argv.push(format!("{target}:{remote_ok}"));
+    argv.push(disambiguate_scp_local_arg(local_ok));
     Ok(argv)
 }
 
+/// Guardrail-geprüfter `scp`-Upload-Argument-Builder (`read_allowed` + Syntax-/Metazeichenschutz).
 #[allow(dead_code)]
 pub(crate) fn build_scp_upload_args_guarded(
     local_path: &str,
@@ -635,6 +713,7 @@ pub(crate) fn build_scp_upload_args_guarded(
     build_scp_upload_args(local_path, remote_path, cfg)
 }
 
+/// Guardrail-geprüfter `scp`-Download-Argument-Builder (`write_allowed` + Syntax-/Metazeichenschutz).
 #[allow(dead_code)]
 pub(crate) fn build_scp_download_args_guarded(
     remote_path: &str,
@@ -660,15 +739,71 @@ mod tests {
             "PYTHONHOME",
             "PYTHONPATH",
             "COMSPEC",
+            "PSMODULEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SYSTEMROOT",
+            "WINDIR",
             "HERMES_GATEWAY_TOKEN",
             "HERMES_MASTER_KEY",
+            "HERMES_PERSIST_OK",
+            "HERMES_ANYTHING",
             "RUSTY_HERMES_HOME",
+            "RUSTY_HERMES_CUSTOM",
             "NODE_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
+            "PROMPT_COMMAND",
+            "ZDOTDIR",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "OPENSSL_CONF",
+            "PERL5DB",
+            "SSH_AUTH_SOCK",
         ] {
             assert!(is_blocked_session_env_key(bad), "should block {bad}");
         }
-        assert!(!is_blocked_session_env_key("HERMES_PERSIST_OK"));
         assert!(!is_blocked_session_env_key("MY_APP_MODE"));
+    }
+
+    #[test]
+    fn scp_helpers_use_sftp_flag_and_reject_colon_and_remote_metacharacters() {
+        let cfg = TerminalBackendConfig {
+            backend: "ssh".into(),
+            ssh_host: Some("10.0.0.8".into()),
+            ssh_user: Some("deploy".into()),
+            ..Default::default()
+        };
+        let g = hermes_tools::GuardrailConfig::default();
+
+        let up = build_scp_upload_args("artifact.tar.gz", "/srv/app/artifact.tar.gz", &cfg).unwrap();
+        assert_eq!(up[0], "-s");
+        assert!(up.contains(&"./artifact.tar.gz".to_string()), "{up:?}");
+        assert_eq!(up.last().unwrap(), "deploy@10.0.0.8:/srv/app/artifact.tar.gz");
+
+        let dl = build_scp_download_args("/srv/app/out.log", r"C:\temp\out.log", &cfg).unwrap();
+        assert_eq!(dl[0], "-s");
+        assert_eq!(dl.last().unwrap(), r"C:\temp\out.log");
+
+        // Local colon spoofing (host:path / drive-relative C:foo / ADS file.txt:stream) rejected
+        for bad_local in ["evilhost:/tmp/pwn", "C:rel.txt", "file.txt:ads", "-oProxyCommand=x"] {
+            assert!(validate_scp_local_path_guarded(bad_local, &g).is_err(), "{bad_local}");
+            assert!(build_scp_upload_args(bad_local, "/tmp/a", &cfg).is_err(), "{bad_local}");
+        }
+
+        // Remote shell metacharacters, whitespace, leading '-', and '..' rejected
+        for bad_remote in [
+            "-rf",
+            "/tmp/a;id",
+            "/tmp/$(whoami)",
+            "/tmp/`id`",
+            "/tmp/a b",
+            "/srv/../etc/passwd",
+            "~/secret",
+        ] {
+            assert!(build_scp_upload_args("ok.txt", bad_remote, &cfg).is_err(), "{bad_remote}");
+            assert!(build_scp_download_args(bad_remote, "ok.txt", &cfg).is_err(), "{bad_remote}");
+        }
     }
 
     #[test]
