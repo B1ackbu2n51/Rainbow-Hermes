@@ -18,7 +18,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 authors = ["B1ackbu2n51", "Qwen 3.8 27B", "Google Gemini", "Nous Research", "Hermes Rust Contributors"]
 license = "MIT"
@@ -41,6 +41,10 @@ tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
 hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
+candle-core = { version = "0.9", default-features = false }
+candle-nn = { version = "0.9", default-features = false }
+candle-transformers = { version = "0.9", default-features = false }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 
 [profile.release]
 lto = "thin"

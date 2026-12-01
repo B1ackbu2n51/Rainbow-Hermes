@@ -19,6 +19,7 @@ pub enum LoopKind {
     RepeatedTargetFailure,
     ErrorStreak,
     RedundantReadOnlyProbe,
+    DegenerateOutputRepetition,
 }
 
 impl LoopKind {
@@ -31,6 +32,7 @@ impl LoopKind {
             Self::RepeatedTargetFailure => "repeated_target_failure",
             Self::ErrorStreak => "consecutive_error_streak",
             Self::RedundantReadOnlyProbe => "redundant_readonly_probe",
+            Self::DegenerateOutputRepetition => "degenerate_output_repetition",
         }
     }
 
@@ -42,6 +44,7 @@ impl LoopKind {
             Self::RepeatedTargetFailure => "wiederholter Fehlschlag auf demselben Zielpfad".to_string(),
             Self::ErrorStreak => "anhaltende Serie aufeinanderfolgender Werkzeugfehler".to_string(),
             Self::RedundantReadOnlyProbe => "redundante wiederholte Lese-Abfrage ohne Änderung".to_string(),
+            Self::DegenerateOutputRepetition => "degenerierte Text-/Token-Wiederholungsschleife".to_string(),
         }
     }
 }
@@ -247,6 +250,148 @@ impl LoopGuard {
         self.identical_call_repeats = 0;
         self.recent_call_sigs.clear();
     }
+
+    /// Records a severe intra-step degenerate repetition (e.g. QLoRA babble loop or intra-batch
+    /// duplicate read-only tool burst) and returns an escalating `Steer` or `HardStop`.
+    pub fn record_degenerate_output(&mut self, repeats: usize, signature: String) -> LoopAction {
+        if !self.enabled {
+            return LoopAction::Continue;
+        }
+        let kind = LoopKind::DegenerateOutputRepetition;
+        if self.recovery_attempts < self.max_recovery_attempts {
+            self.recovery_attempts += 1;
+            let attempt = self.recovery_attempts;
+            let max_attempts = self.max_recovery_attempts;
+            self.reset_window();
+            let message = build_steer_message(kind, attempt, max_attempts, repeats);
+            LoopAction::Steer {
+                kind,
+                attempt,
+                max_attempts,
+                repeats,
+                signature,
+                message,
+            }
+        } else {
+            let max_attempts = self.max_recovery_attempts;
+            let attempts_exhausted = self.recovery_attempts;
+            let system_message = format!(
+                "[SYSTEM: Loop-Schutz aktiv (permissions.stagnation_detection) — {} erkannt und alle {max_attempts} automatischen Umlenk-Versuche erschöpft. Liefere nun eine kurze, prägnante Abschlussantwort ohne Wiederholungen.]",
+                kind.label_de()
+            );
+            let fallback_response = format!(
+                "⛔ Loop-Schutz: {} nach {} automatischen Umlenk-Versuchen gestoppt.",
+                kind.label_de(),
+                attempts_exhausted
+            );
+            LoopAction::HardStop {
+                kind,
+                attempts_exhausted,
+                max_attempts,
+                repeats,
+                signature,
+                system_message,
+                fallback_response,
+            }
+        }
+    }
+}
+
+/// Detects severe intra-step degenerate text/phrase repetition (classic QLoRA collapse) in
+/// assistant text or `<think>` traces.
+///
+/// Triggers on:
+/// - `>= 6` consecutive identical non-empty trimmed lines (`len >= 8`), OR
+/// - `>= 8` consecutive back-to-back repetitions of a `20..=160`-char substring.
+///
+/// Returns `Some((cleaned_prefix, repeats, signature))` so the turn loop can strip the looping
+/// tail before persisting into `api_messages` (preventing KV-cache/context poisoning).
+pub fn detect_and_trim_degenerate_repetition(text: &str) -> Option<(String, usize, String)> {
+    if text.len() < 80 {
+        return None;
+    }
+
+    // 1. Consecutive identical non-empty lines (`>= 6`).
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() >= 6 {
+        let mut run_start = 0usize;
+        let mut run_count = 0usize;
+        let mut prev_norm = "";
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 8 && trimmed == prev_norm {
+                run_count += 1;
+                if run_count >= 6 {
+                    // Keep up to 2 occurrences for context, strip the looping tail.
+                    let keep_end = (run_start + 2).min(i);
+                    let cleaned = lines[..keep_end].join("\n").trim_end().to_string();
+                    let sig = format!("line_repeat:{}", trimmed.chars().take(60).collect::<String>());
+                    return Some((cleaned, run_count, sig));
+                }
+            } else if trimmed.len() >= 8 {
+                prev_norm = trimmed;
+                run_start = i;
+                run_count = 1;
+            } else {
+                prev_norm = "";
+                run_count = 0;
+            }
+        }
+    }
+
+    // 2. Consecutive identical inline phrase repetitions (`>= 8` repeats of `20..=160` chars).
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n >= 160 {
+        // Scan from the tail backward for periodic repetition of length `p` in `20..=160`.
+        let max_p = 160.min(n / 8);
+        for p in 20..=max_p {
+            let tail_start = n - p;
+            let pattern = &chars[tail_start..n];
+            if pattern.iter().all(|c| c.is_whitespace()) {
+                continue;
+            }
+            let mut reps = 1usize;
+            let mut pos = tail_start;
+            while pos >= p && &chars[pos - p..pos] == pattern {
+                reps += 1;
+                pos -= p;
+            }
+            if reps >= 8 {
+                let keep_end = (pos + p).min(n);
+                let cleaned: String = chars[..keep_end].iter().collect();
+                let sig_pat: String = pattern.iter().take(60).collect();
+                return Some((cleaned.trim_end().to_string(), reps, format!("phrase_repeat:{sig_pat}")));
+            }
+        }
+    }
+
+    None
+}
+
+/// Deduplicates identical read-only tool calls emitted multiple times within a *single*
+/// assistant turn (common in looping QLoRA models). Returns `(kept_indices, dropped_count)`.
+pub fn dedup_identical_readonly_batch_indices(
+    calls: &[(String, String)],
+    is_readonly: impl Fn(&str) -> bool,
+) -> (Vec<usize>, usize) {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(calls.len());
+    let mut dropped = 0usize;
+    for (idx, (name, args)) in calls.iter().enumerate() {
+        if is_readonly(name) {
+            let norm_args: String = args.split_whitespace().collect::<Vec<_>>().join(" ");
+            let key = (name.trim().to_ascii_lowercase(), norm_args);
+            if seen.insert(key) {
+                kept.push(idx);
+            } else {
+                dropped += 1;
+            }
+        } else {
+            kept.push(idx);
+        }
+    }
+    (kept, dropped)
 }
 
 /// Extracts a normalized target path/filename key from a tool batch signature or error
@@ -375,6 +520,7 @@ fn build_steer_message(kind: LoopKind, attempt: usize, max_attempts: usize, repe
         LoopKind::RepeatedTargetFailure => format!("Du hast gerade {repeats}x hintereinander Fehler auf demselben Zielpfad erhalten — dieser Pfad existiert wahrscheinlich nicht oder ist nicht direkt zugreifbar."),
         LoopKind::ErrorStreak => format!("Du hast gerade {repeats} fehlgeschlagene Werkzeug-Schritte in Folge ausgeführt."),
         LoopKind::RedundantReadOnlyProbe => format!("Du hast gerade {repeats}x dieselbe unveränderte Lese-Abfrage ohne zwischenzeitliche Änderung wiederholt."),
+        LoopKind::DegenerateOutputRepetition => format!("Deine Ausgabe enthielt eine degenerierte Wiederholungsschleife ({repeats}x identische Zeilen/Phrasen oder doppelte Tool-Calls)."),
     };
     let directive = if attempt >= max_attempts {
         "LETZTER RETTUNGSVERSUCH vor automatischem Tool-Stopp: Wiederhole KEINEN der bisherigen Aufrufe. Entweder du löst das Problem jetzt mit einem völlig neuen Schritt, oder du fragst per `clarify` nach / gibst dem Nutzer direkt eine ehrliche Diagnose."
@@ -581,5 +727,73 @@ mod tests {
         );
         assert_eq!(a.as_deref(), Some("missing_report.txt"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn degenerate_line_repetition_trims_babble_tail() {
+        let mut lines = vec!["Initial useful diagnosis line."];
+        lines.extend(std::iter::repeat_n(
+            "Let me double check the exact same thing again.",
+            8,
+        ));
+        let raw = lines.join("\n");
+        let (cleaned, reps, sig) =
+            detect_and_trim_degenerate_repetition(&raw).expect("expected line loop detection");
+        assert!(reps >= 6);
+        assert!(sig.starts_with("line_repeat:"));
+        assert!(cleaned.contains("Initial useful diagnosis line."));
+        assert!(cleaned.len() < raw.len());
+    }
+
+    #[test]
+    fn degenerate_inline_phrase_repetition_trims_qlora_collapse() {
+        let prefix = "Summary of findings: ";
+        let phrase = "checking the exact file path now. ";
+        let raw = format!("{prefix}{}", phrase.repeat(12));
+        let (cleaned, reps, sig) =
+            detect_and_trim_degenerate_repetition(&raw).expect("expected phrase loop detection");
+        assert!(reps >= 8);
+        assert!(sig.starts_with("phrase_repeat:"));
+        assert!(cleaned.starts_with(prefix));
+        assert!(cleaned.len() < raw.len() / 2);
+    }
+
+    #[test]
+    fn degenerate_repetition_ignores_normal_structured_output() {
+        let normal = "Step 1: Read Cargo.toml\nStep 2: Patch lib.rs\nStep 3: Run cargo test\nStep 4: Verify all 12 assertions pass cleanly.";
+        assert!(detect_and_trim_degenerate_repetition(normal).is_none());
+    }
+
+    #[test]
+    fn record_degenerate_output_escalates_from_steer_to_hard_stop() {
+        let mut guard = LoopGuard::new(true, 1);
+        match guard.record_degenerate_output(9, "phrase_repeat:loop".to_string()) {
+            LoopAction::Steer { kind, attempt, .. } => {
+                assert_eq!(kind, LoopKind::DegenerateOutputRepetition);
+                assert_eq!(attempt, 1);
+            }
+            other => panic!("expected Steer #1, got {other:?}"),
+        }
+        match guard.record_degenerate_output(9, "phrase_repeat:loop".to_string()) {
+            LoopAction::HardStop { kind, attempts_exhausted, .. } => {
+                assert_eq!(kind, LoopKind::DegenerateOutputRepetition);
+                assert_eq!(attempts_exhausted, 1);
+            }
+            other => panic!("expected HardStop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dedup_identical_readonly_batch_collapses_duplicates_and_keeps_mutating() {
+        let calls = vec![
+            ("fs_read".to_string(), r#"{"path": "a.txt"}"#.to_string()),
+            ("fs_read".to_string(), r#"{"path":   "a.txt"}"#.to_string()),
+            ("fs_read".to_string(), r#"{"path": "b.txt"}"#.to_string()),
+            ("fs_write".to_string(), r#"{"path": "a.txt"}"#.to_string()),
+            ("fs_write".to_string(), r#"{"path": "a.txt"}"#.to_string()),
+        ];
+        let (kept, dropped) = dedup_identical_readonly_batch_indices(&calls, |n| n == "fs_read");
+        assert_eq!(dropped, 1);
+        assert_eq!(kept, vec![0, 2, 3, 4]);
     }
 }

@@ -159,6 +159,53 @@ pub enum SecurityAction {
     },
     /// Bekannte Security-Advisories anzeigen (Katalog + Installations-Check)
     Advisories,
+    /// Native Llama Prompt Guard 2 (86M / 22M) für externe Web-/Browser-/Datei-Rückgaben verwalten & testen
+    PromptGuard {
+        #[command(subcommand)]
+        action: PromptGuardAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PromptGuardAction {
+    /// Installations- & Konfigurationsstatus von Llama Prompt Guard 2 (86M / 22M) anzeigen
+    Status {
+        /// Maschinell lesbares JSON-Ergebnis
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Modellgewichte (Safetensors + Tokenizer) für 22m, 86m oder both lokal herunterladen
+    Download {
+        /// Modellvariante (`22m`, `86m` oder `both`)
+        #[arg(long, default_value = "86m")]
+        variant: String,
+        /// Optionales Zielverzeichnis (nur bei einzelner Variante)
+        #[arg(long)]
+        dir: Option<String>,
+        /// Maschinell lesbares JSON-Ergebnis
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Externen Text oder Datei gegen Llama Prompt Guard 2 scannen (512-Token-Chunking + Quarantäne)
+    Scan {
+        /// Zu prüfender Text oder Dateipfad
+        input: String,
+        /// Modellvariante (`auto`, `22m`, `86m`)
+        #[arg(long, default_value = "auto")]
+        variant: String,
+        /// Optionales explizites Modellverzeichnis
+        #[arg(long)]
+        model_dir: Option<String>,
+        /// Schwellenwert für MALICIOUS (0.50..0.999)
+        #[arg(long)]
+        threshold: Option<f32>,
+        /// Aktion bei Treffer (`quarantine`, `block`, `warn`)
+        #[arg(long, default_value = "quarantine")]
+        action: String,
+        /// Maschinell lesbares JSON-Ergebnis
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
 }
 
 /// OSV.dev Endpunkte (Upstream: security_audit.py).
@@ -561,6 +608,141 @@ pub async fn cmd_security(db: &StateDb, action: SecurityAction) -> Result<i32> {
             Ok(if failing { 1 } else { 0 })
         }
         SecurityAction::Advisories => cmd_security_advisories(db).await,
+        SecurityAction::PromptGuard { action } => cmd_security_prompt_guard(db, action).await,
+    }
+}
+
+async fn cmd_security_prompt_guard(db: &StateDb, action: PromptGuardAction) -> Result<i32> {
+    let configs = db.get_all_configs().unwrap_or_default();
+    match action {
+        PromptGuardAction::Status { json_flag } => {
+            let status = hermes_agent::prompt_guard::prompt_guard_status(&configs);
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("{}", "Llama Prompt Guard 2 (86M / 22M) Status".cyan().bold());
+                println!(
+                    "  Modus: {} | Aktiv: {} | Variante: {} | Schwelle: {:.2} | Aktion: {}",
+                    status.enabled_mode,
+                    if status.active { "JA".green().to_string() } else { "NEIN".yellow().to_string() },
+                    status.active_variant.as_deref().unwrap_or("-"),
+                    status.threshold,
+                    status.action
+                );
+                for m in &status.models {
+                    let mb = (m.weights_bytes as f64) / (1024.0 * 1024.0);
+                    println!(
+                        "  - {} ({}): {} ({:.1} MB) [{}]",
+                        m.display_name,
+                        m.variant,
+                        if m.installed { "installiert".green().to_string() } else { "nicht installiert".dimmed().to_string() },
+                        mb,
+                        m.path
+                    );
+                }
+            }
+            Ok(0)
+        }
+        PromptGuardAction::Download {
+            variant,
+            dir,
+            json_flag,
+        } => {
+            let variants: Vec<hermes_agent::PromptGuardVariant> = match variant.trim().to_ascii_lowercase().as_str() {
+                "both" | "all" => vec![
+                    hermes_agent::PromptGuardVariant::V22M,
+                    hermes_agent::PromptGuardVariant::V86M,
+                ],
+                other => {
+                    let Some(v) = hermes_agent::PromptGuardVariant::parse(other) else {
+                        bail!("Unbekannte Prompt-Guard-2-Variante '{variant}' (erlaubt: 22m, 86m, both)");
+                    };
+                    vec![v]
+                }
+            };
+            if variants.len() > 1 && dir.is_some() {
+                bail!("--dir darf nur für eine einzelne Variante (`22m` oder `86m`) gesetzt werden.");
+            }
+            let dir_path = dir.as_deref().map(PathBuf::from);
+            let mut results = Vec::new();
+            for v in variants {
+                if !json_flag {
+                    println!("Lade {} herunter...", v.display_name().cyan());
+                }
+                let res = hermes_agent::download_prompt_guard_model(v, dir_path.as_deref(), None).await?;
+                if !json_flag {
+                    println!(
+                        "✔ {} bereit in {} ({:.1} MB, Repo: {}) | Selbsttest: benign_mal={:.4}, attack_mal={:.4}",
+                        v.display_name(),
+                        res.model_dir,
+                        (res.weights_bytes as f64) / (1024.0 * 1024.0),
+                        res.repo_used,
+                        res.self_test_benign_score,
+                        res.self_test_malicious_score
+                    );
+                }
+                results.push(res);
+            }
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            }
+            Ok(0)
+        }
+        PromptGuardAction::Scan {
+            input,
+            variant,
+            model_dir,
+            threshold,
+            action,
+            json_flag,
+        } => {
+            let mut cfg_map = configs;
+            cfg_map.insert("security.prompt_guard.enabled".to_string(), "true".to_string());
+            if variant != "auto" {
+                cfg_map.insert("security.prompt_guard.variant".to_string(), variant);
+            }
+            if let Some(md) = model_dir {
+                cfg_map.insert("security.prompt_guard.model_dir".to_string(), md);
+            }
+            if let Some(th) = threshold {
+                cfg_map.insert("security.prompt_guard.threshold".to_string(), format!("{th}"));
+            }
+            cfg_map.insert("security.prompt_guard.action".to_string(), action);
+
+            let (source_label, text) = if Path::new(&input).is_file() {
+                (input.clone(), std::fs::read_to_string(&input)?)
+            } else {
+                ("cli_input".to_string(), input)
+            };
+
+            let cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&cfg_map);
+            let report = tokio::task::spawn_blocking(move || {
+                hermes_agent::scan_untrusted_tool_output(&cfg, &source_label, &text)
+            })
+            .await??;
+
+            let Some(report) = report else {
+                bail!("Kein Llama-Prompt-Guard-2-Modell installiert. Bitte zuerst `hermes security prompt-guard download --variant 22m` oder `86m` ausführen.");
+            };
+
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Prompt Guard 2 ({}) | flagged={} | max_malicious={:.4} (threshold={:.2}) | chunks={} | latency={}ms",
+                    report.model_variant,
+                    report.flagged,
+                    report.max_malicious_score,
+                    report.threshold,
+                    report.chunks_evaluated,
+                    report.latency_ms
+                );
+                if report.flagged {
+                    println!("--- Quarantänisierte Ausgabe ---\n{}", report.sanitized_text);
+                }
+            }
+            Ok(if report.flagged { 1 } else { 0 })
+        }
     }
 }
 

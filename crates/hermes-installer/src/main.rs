@@ -18,13 +18,15 @@ mod gui;
 pub(crate) use hermes_installer::{
     APP_VERSION, InstallerArgs, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
     canonicalize_install_dir, cli_bin_name, desktop_bin_name, ensure_no_symlink_components,
-    escape_ps_single_quoted, extract_exe_from_command_line, graphify_venv_bin,
+    extract_exe_from_command_line, graphify_venv_bin,
     install_binaries_atomic, install_timestamp_tag, is_valid_existing_install_dir,
     make_reinstall_backup_dir, parse_args, parse_node_version_output,
     should_overwrite_on_reinstall, should_skip_bundled_artifact, state_dest,
-    strip_windows_verbatim_prefix, validate_remote_server_url, validate_remote_token,
+    validate_remote_server_url, validate_remote_token,
     voice_venv_dir, voice_venv_python,
 };
+#[cfg(any(windows, test))]
+pub(crate) use hermes_installer::{escape_ps_single_quoted, strip_windows_verbatim_prefix};
 #[cfg_attr(windows, allow(unused_imports))]
 pub(crate) use hermes_installer::{render_linux_desktop_entry, upsert_shell_path_block};
 
@@ -1431,6 +1433,7 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
     }
 }
 
+#[cfg(windows)]
 fn resolve_win_system_tool(program: &std::ffi::OsStr) -> PathBuf {
     let raw = program.to_string_lossy();
     let lower = raw.to_ascii_lowercase();

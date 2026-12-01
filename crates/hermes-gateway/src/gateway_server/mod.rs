@@ -136,6 +136,18 @@ impl GatewayServer {
             .route("/api/system/install-python", post(Self::system_install_python_handler))
             .route("/api/system/logs", get(Self::system_logs_handler))
             .route(
+                "/api/security/prompt-guard/status",
+                get(Self::prompt_guard_status_handler),
+            )
+            .route(
+                "/api/security/prompt-guard/scan",
+                post(Self::prompt_guard_scan_handler),
+            )
+            .route(
+                "/api/security/prompt-guard/download",
+                post(Self::prompt_guard_download_handler),
+            )
+            .route(
                 "/api/sessions",
                 get(Self::sessions_list_handler).post(Self::sessions_create_handler),
             )

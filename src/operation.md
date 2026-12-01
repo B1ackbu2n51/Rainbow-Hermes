@@ -5,7 +5,7 @@
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
 cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
-cargo test --workspace                         # 5.546 literale #[test]-Attribute (0 Makros, 0 Assertion-freie Tests)
+cargo test --workspace                         # 5.578 literale #[test]-Attribute (0 Makros, 0 Assertion-freie Tests)
 cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit (+ --live)
 cargo run -p hermes-dev-tools -- soak --max-turns 24            # Langzeit-Endurance- & Soak-Harness
 node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, i18n- & statische 24-Modul-XSS-Suiten

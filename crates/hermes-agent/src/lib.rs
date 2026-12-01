@@ -46,6 +46,8 @@ pub use delegation::{
 pub mod loop_guard;
 /// Stage-2 untrusted-data & prompt-injection shield (surgical quarantine + canary + output taint gate).
 pub mod untrusted_shield;
+/// Native Rust Llama Prompt Guard 2 (86M / 22M) neural classifier for external/untrusted tool returns.
+pub mod prompt_guard;
 
 mod attachments;
 mod delegation_matrix;
@@ -85,6 +87,12 @@ pub use tool_schemas::infer_session_platform;
 pub use untrusted_shield::{
     STAGE2_OUTPUT_REDACTED, STAGE2_QUARANTINE_PLACEHOLDER, TurnTaintTracker, UntrustedScanResult,
     inspect_untrusted_text, is_untrusted_data_tool, scrub_session_inbox_envelopes_in_prompt,
+};
+pub use prompt_guard::{
+    DEFAULT_PROMPT_GUARD_THRESHOLD, PromptGuardAction, PromptGuardDownloadResult, PromptGuardEngine,
+    PromptGuardMode, PromptGuardRuntimeConfig, PromptGuardScanReport, PromptGuardStatusReport,
+    PromptGuardVariant, UntrustedSourceKind, download_prompt_guard_model, prompt_guard_status,
+    scan_untrusted_tool_output, should_scan_tool_return,
 };
 pub use turn_loop::{
     build_parallel_task_failure, sanitize_final_response_text, sanitize_oob_envelope_text,

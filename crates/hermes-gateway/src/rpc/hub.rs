@@ -60,6 +60,8 @@ pub(super) const STAGE_METHODS: &[&str] = &[
     "dashboard.overview",
     "test_controller.run",
     "test_controller.trends",
+    "security.prompt_guard.status",
+    "security.prompt_guard.scan",
     "profiles.create",
     "machine.facts",
     "project.facts",

@@ -1565,6 +1565,53 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }
         }
 
+        "security.prompt_guard.status" => {
+            let configs = state.db.get_all_configs().unwrap_or_default();
+            let status = hermes_agent::prompt_guard::prompt_guard_status(&configs);
+            rpc_result(id, json!({ "ok": true, "status": status }))
+        }
+        "security.prompt_guard.scan" => {
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if text.trim().is_empty() {
+                return rpc_error(id, -32602, "params.text darf nicht leer sein");
+            }
+            let source = params
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rpc_scan")
+                .to_string();
+            let mut configs = state.db.get_all_configs().unwrap_or_default();
+            configs.insert("security.prompt_guard.enabled".to_string(), "true".to_string());
+            if let Some(v) = params.get("variant").and_then(|v| v.as_str()) {
+                configs.insert("security.prompt_guard.variant".to_string(), v.to_string());
+            }
+            if let Some(a) = params.get("action").and_then(|v| v.as_str()) {
+                configs.insert("security.prompt_guard.action".to_string(), a.to_string());
+            }
+            if let Some(th) = params.get("threshold").and_then(|v| v.as_f64()) {
+                configs.insert("security.prompt_guard.threshold".to_string(), format!("{th}"));
+            }
+            let cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
+            match tokio::task::spawn_blocking(move || {
+                hermes_agent::scan_untrusted_tool_output(&cfg, &source, &text)
+            })
+            .await
+            {
+                Ok(Ok(Some(report))) => rpc_result(id, json!({ "ok": true, "report": report })),
+                Ok(Ok(None)) => rpc_error(
+                    id,
+                    -32000,
+                    "Kein Llama-Prompt-Guard-2-Modell installiert (`hermes security prompt-guard download`).",
+                ),
+                Ok(Err(e)) => rpc_error(id, -32603, &format!("Prompt-Guard-Scan fehlgeschlagen: {e}")),
+                Err(e) => rpc_error(id, -32603, &format!("Prompt-Guard-Worker abgebrochen: {e}")),
+            }
+        }
+
         _ => {
             if let Some(resp) = crate::rpc_contract::dispatch_contract_rpc(state, conn_id, &id, method.as_str(), &params).await {
                 resp

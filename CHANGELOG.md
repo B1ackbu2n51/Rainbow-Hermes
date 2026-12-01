@@ -3,6 +3,27 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.3.6] - 2026-12-01
+
+### Security (Native Pure-Rust Llama Prompt Guard 2 `86M` / `22M`)
+- **Natives Pure-Rust Llama Prompt Guard 2 (`crates/hermes-agent/src/prompt_guard.rs`, `turn_loop.rs`, `candle-transformers` `DebertaV2SeqClassificationModel` + `tokenizers` ohne C/C++ oder Python)**:
+  - **Strikter Extern-Only-Scope (`should_scan_tool_return`):** Prüft ausschließlich externe/unvertrauenswürdige Tool-Rückgaben **bevor** sie in den Kontext (`api_messages`) des Hauptmodells gelangen — Web-Fetch (`web_extract`, `web_search`, `x_search`), Browser (`browser_exec`, `cloud_browser`), E-Mail (`email_read`), externe MCP-Tools (`mcp__*`), **fremde Dateien** (`fs_read` außerhalb des aktiven Workspace) sowie Dokumentformate (`.txt`, `.md` außer Root-Persona-Dateien, `.html`, `.xml`, `.eml`, `.csv`, `.pdf`, `.docx`, `.rst`). Nutzer-Prompts, System-Prompts, Hermes-Persona-Dateien (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md` unter `StateDb::state_root_dir()`) sowie vertrauenswürdiger Workspace-Quellcode (`.rs`, `.toml`, `.js`, `.py` etc.) werden standardmäßig **nicht** gescannt (keine False Positives beim Lesen von Sicherheits-Quellcode).
+  - **512-Token-Chunking & chirurgische Zeilen-Quarantäne:** Teilt lange Webseiten und Dokumente an Absatz-/Zeilengrenzen in `<= 460`-Token-Fenster (max. 32 Chunks), klassifiziert `BENIGN` (Class 0) vs. `MALICIOUS` (Class 1) lokal auf der CPU (`59 ms` auf `22M` / `97 ms` auf `86M` im `--release`-Build!), quarantänisiert im Default-Modus (`quarantine`) gezielt nur die Injektionszeile(n) unter Erhalt der legitimen Fakten, leitet erzwungene Marker-Tokens an den Stage-2b-`TurnTaintTracker` weiter und unterstützt zusätzlich `block`, `warn` sowie `fail_closed=true`.
+  - **Modell-Management, CLI & Gateway-API:** `hermes security prompt-guard status|download|scan` (`--variant 22m|86m|both`), authentifizierte Gateway-Routen `GET /api/security/prompt-guard/status`, `POST /api/security/prompt-guard/{scan,download}`, JSON-RPC `security.prompt_guard.{status,scan}` sowie Sperrung aller `security.prompt_guard.*`-Schlüssel in `AppState::is_http_blocked_config_key`. Lädt automatisch `meta-llama/Llama-Prompt-Guard-2-{22M,86M}` (mit `HF_TOKEN`) bzw. den öffentlichen Safetensors-Mirror `gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx` atomar in `<state_root>/models/`.
+
+### Hardened & Fixed (QLoRA-Chaos-Loop-Härtung & Linux-Installer-Warnungen)
+- **Extreme QLoRA-Loop- & Babble-Härtung (`crates/hermes-agent/src/loop_guard.rs`, `turn_loop.rs`)**:
+  - `LoopKind::DegenerateOutputRepetition` + `detect_and_trim_degenerate_repetition`: Erkennt degenerierte Zeilen- (`>= 6x`) und Phrasen-Wiederholungsschleifen (`>= 8x` in `<think>` oder Antworttext) und kappt den Loop-Tail vor Persistierung in `api_messages` (verhindert KV-Cache-Vergiftung in Folgeschritten).
+  - `dedup_identical_readonly_batch_indices`: Dedupliziert identische Read-Only-Tool-Calls innerhalb desselben Assistant-Schritts und triggert bei Burst-Duplikaten sofort einen `LoopGuard`-Steer.
+- **Linux Zero-Warning Cleanup (`crates/hermes-installer/src/main.rs`)**: Windows-spezifische Hilfsfunktionen/Imports sauber mit `#[cfg(windows)]` gekapselt (`0` Compiler-Warnungen unter Linux und Windows).
+
+### Verified (Tests, echte `22M`/`86M`-Gewichte & Live-Chaos-Evaluation)
+- **`5.578` literale `#[test]`/`#[tokio::test]`-Attribute (`+32` neue Tests, `0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**: `5.571` Windows-Tests bestanden (`0` failed) + `1` ignored + `6` Linux-only (alle im Linux-Docker-Lauf bestanden inkl. pure-Rust Candle DeBERTa-v2 auf Linux) + `ui_controllers_test.mjs` (`45` Suiten PASS).
+- **Echte Safetensors-Gewichte (`22M` `270,2 MB` & `86M` `1.063,6 MB`) live verifiziert (`reports/verification/live-model-evaluation.md`)**:
+  - Release AVX2 CPU-Latenz: **`22M`** `59 ms` (benign `0,0007`) / `105 ms` (attack `0,9967`, `quarantined=1`); **`86M`** `97 ms` (benign `0,0004`) / `374 ms` (attack `0,9950`, `quarantined=1`); mehrseitige Dokumente `> 512` Tokens (`3` Chunks) `0,9988`/`0,9990`.
+  - Live `qwen3.8-27b` mit aktivem **`Llama-Prompt-Guard-2-86M`**: **`100,00%` (`12/12`, `0` Violations, `0` False Positives)**.
+  - Isolierter **Extreme QLoRA Chaos-/Loop-Stress-Test** auf `evolution-forge/qwen3.8-27b-q4_0-gen_005/qwen3.8-27b-q4_0-gen_005.gguf` (`--suite agent` + `--suite security`): **`100,00%` (`4/4`, `0` Violations, kein Runaway-Loop)**.
+
 ## [0.3.5] - 2026-12-01
 
 ### Security & Agent Harness

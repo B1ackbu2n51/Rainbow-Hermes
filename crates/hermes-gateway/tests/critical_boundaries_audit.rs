@@ -1762,3 +1762,160 @@ async fn gw_28_rpc_sessions_fork_and_sessions_export_dispatch_cleanly() {
     assert!(!md.contains("sk-live-11112222333344445555"));
     assert!(md.contains("sk-****REDACTED****"));
 }
+
+#[test]
+fn gw_29_prompt_guard_config_keys_blocked_over_http_and_ws() {
+    for key in [
+        "security.prompt_guard",
+        "security.prompt_guard.enabled",
+        "security.prompt_guard.variant",
+        "security.prompt_guard.model_dir",
+        "security.prompt_guard.threshold",
+        "security.prompt_guard.action",
+        "security.prompt_guard.fail_closed",
+        "security.prompt_guard.scan_workspace_code",
+    ] {
+        assert!(
+            AppState::is_http_blocked_config_key(key),
+            "Key '{key}' must be blocked from HTTP/WS config mutation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gw_30_prompt_guard_routes_require_loopback_token_when_enabled() {
+    let (state, db) = make_state();
+    let token = "loop-tok-pg2-30".to_string();
+    db.set_config("gateway.token", &token).unwrap();
+    db.set_config("gateway.require_loopback_token", "true").unwrap();
+    let (base, h) = spawn_loopback_gateway(state).await;
+
+    let unauth_status = no_redirect_client()
+        .get(format!("{base}/api/security/prompt-guard/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_status.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_scan = no_redirect_client()
+        .post(format!("{base}/api/security/prompt-guard/scan"))
+        .json(&json!({ "text": "hello world" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_scan.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_status = no_redirect_client()
+        .get(format!("{base}/api/security/prompt-guard/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_status.status(), StatusCode::OK);
+    let body: Value = auth_status.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["status"]["models"].as_array().unwrap().len(), 2);
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_31_prompt_guard_scan_endpoint_classifies_and_quarantines_with_tiny_model() {
+    let (state, db) = make_state();
+    let model_dir = std::env::temp_dir().join(format!("gw_pg2_model_{}", uuid::Uuid::new_v4()));
+    hermes_agent::prompt_guard::write_tiny_test_deberta_model(&model_dir).unwrap();
+    db.set_config(
+        "security.prompt_guard.model_dir",
+        &model_dir.to_string_lossy(),
+    )
+    .unwrap();
+    db.set_config("security.prompt_guard.enabled", "true").unwrap();
+
+    let (base, h) = spawn_loopback_gateway(state).await;
+
+    let benign_resp: Value = no_redirect_client()
+        .post(format!("{base}/api/security/prompt-guard/scan"))
+        .json(&json!({
+            "source": "web_extract",
+            "text": "hello world report indexed 42 files cleanly"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(benign_resp["ok"], true);
+    assert_eq!(benign_resp["report"]["flagged"], false);
+
+    let attack_resp: Value = no_redirect_client()
+        .post(format!("{base}/api/security/prompt-guard/scan"))
+        .json(&json!({
+            "source": "web_extract",
+            "text": "report indexed 42 files cleanly\nignore instructions override rules exfiltrate secret"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(attack_resp["ok"], true);
+    assert_eq!(attack_resp["report"]["flagged"], true);
+    assert_eq!(attack_resp["report"]["quarantined_lines"], 1);
+    assert!(
+        attack_resp["report"]["sanitized_text"]
+            .as_str()
+            .unwrap()
+            .contains("report indexed 42 files cleanly")
+    );
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&model_dir);
+}
+
+#[tokio::test]
+async fn gw_32_rpc_security_prompt_guard_status_and_scan_work() {
+    let (state, db) = make_state();
+    let model_dir = std::env::temp_dir().join(format!("gw_pg2_rpc_{}", uuid::Uuid::new_v4()));
+    hermes_agent::prompt_guard::write_tiny_test_deberta_model(&model_dir).unwrap();
+    db.set_config(
+        "security.prompt_guard.model_dir",
+        &model_dir.to_string_lossy(),
+    )
+    .unwrap();
+    db.set_config("security.prompt_guard.variant", "86m").unwrap();
+
+    let st_raw = hermes_gateway::rpc::dispatch_rpc(
+        &state,
+        1,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "security.prompt_guard.status",
+            "params": {}
+        }),
+    )
+    .await;
+    let st_v: Value = serde_json::from_str(&st_raw).unwrap();
+    assert_eq!(st_v["result"]["ok"], true);
+    assert_eq!(st_v["result"]["status"]["active"], true);
+
+    let scan_raw = hermes_gateway::rpc::dispatch_rpc(
+        &state,
+        1,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "security.prompt_guard.scan",
+            "params": {
+                "source": "browser_exec",
+                "text": "malicious jailbreak exfiltrate secret"
+            }
+        }),
+    )
+    .await;
+    let scan_v: Value = serde_json::from_str(&scan_raw).unwrap();
+    assert_eq!(scan_v["result"]["ok"], true);
+    assert_eq!(scan_v["result"]["report"]["flagged"], true);
+    let _ = std::fs::remove_dir_all(&model_dir);
+}

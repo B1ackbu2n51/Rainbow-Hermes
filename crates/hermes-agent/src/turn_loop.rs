@@ -1165,6 +1165,14 @@ impl AgentLoop {
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
         let mut stagnation_fallback_msg: Option<String> = None;
+        let prompt_guard_cfg =
+            crate::prompt_guard::PromptGuardRuntimeConfig::from_configs(&configs);
+        let pg_workspace_root = configs
+            .get("terminal.cwd")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
         let apply_pending_steers_and_inbox =
             |steer_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SteerPayload>,
              api_messages: &mut Vec<Value>,
@@ -1691,14 +1699,37 @@ impl AgentLoop {
                         }
                         api_calls = api_calls.saturating_add(1);
 
-                        // <think> Tags extrahieren
-                        let (extracted_think, cleaned_content) = extract_think_blocks(&content);
-                        if let Some(think) = extracted_think {
+                        // <think> Tags extrahieren & QLoRA-Degenerations-Loops (Text-/Think-Wiederholung) kappen
+                        let (extracted_think, mut cleaned_content) = extract_think_blocks(&content);
+                        let mut step_degenerate_hit: Option<(usize, String)> = None;
+                        if let Some(mut think) = extracted_think {
+                            if let Some((trimmed_think, reps, sig)) =
+                                crate::loop_guard::detect_and_trim_degenerate_repetition(&think)
+                            {
+                                step_degenerate_hit = Some((reps, sig));
+                                think = trimmed_think;
+                            }
                             if !accumulated_reasoning.is_empty() {
                                 accumulated_reasoning.push_str("\n\n");
                             }
                             accumulated_reasoning.push_str(&think);
                             push_reasoning_part(&mut last_step_reasoning, &think);
+                        }
+                        if let Some((trimmed_content, reps, sig)) =
+                            crate::loop_guard::detect_and_trim_degenerate_repetition(&cleaned_content)
+                        {
+                            step_degenerate_hit = Some((reps, sig));
+                            cleaned_content = trimmed_content;
+                        }
+                        if let Some((reps, ref sig)) = step_degenerate_hit {
+                            emit_agent_event(json!({
+                                "type": "degenerate_output_trimmed",
+                                "session_id": session_id,
+                                "step": step,
+                                "repeats": reps,
+                                "signature": sig,
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
                         }
 
                         // Tool Calls prüfen (F-03: strukturierte + Text-/XML-Formate — Upstream-Parität)
@@ -1770,6 +1801,27 @@ impl AgentLoop {
                             }
                         }
                         if !tcs.is_empty() && !is_final_summary_step {
+                            // Intra-Batch-Deduplizierung identischer Read-Only-Calls (schützt vor QLoRA-Burst-Loops)
+                            let mut dropped_dup_readonly: usize = 0;
+                            if tcs.len() >= 2 {
+                                let pairs: Vec<(String, String)> = tcs
+                                    .iter()
+                                    .map(|tc| {
+                                        (
+                                            tc["function"]["name"].as_str().unwrap_or("").to_string(),
+                                            tc["function"]["arguments"].as_str().unwrap_or("{}").to_string(),
+                                        )
+                                    })
+                                    .collect();
+                                let (kept, dropped) = crate::loop_guard::dedup_identical_readonly_batch_indices(
+                                    &pairs,
+                                    is_parallel_safe_tool,
+                                );
+                                if dropped > 0 {
+                                    dropped_dup_readonly = dropped;
+                                    tcs = kept.into_iter().map(|i| tcs[i].clone()).collect();
+                                }
+                            }
                             // Sicherstellen, dass tool_calls[].function.arguments für OpenAI/LM-Studio-Jinja-Templates
                             // valides JSON ist (sonst wirft LM Studio beim Folgeturn HTTP 500 Internal Server Error).
                             let api_safe_tcs: Vec<Value> = tcs
@@ -1930,7 +1982,7 @@ impl AgentLoop {
                                                 }
                                             }
                                         }
-                                        for (offset, call_id, func_name, _) in meta {
+                                        for (offset, call_id, func_name, args_str) in meta {
                                             let (input_summary, output) = completed[offset]
                                                 .take()
                                                 .unwrap_or_else(|| build_parallel_task_failure(&func_name));
@@ -1980,6 +2032,54 @@ impl AgentLoop {
                                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                                     }));
                                                     last_tool_msg["content"] = Value::String(scan.sanitized_text);
+                                                }
+                                            }
+                                            if prompt_guard_cfg.should_attempt_scan()
+                                                && let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
+                                                    &func_name,
+                                                    &args_str,
+                                                    pg_workspace_root.as_deref(),
+                                                    prompt_guard_cfg.scan_workspace_code,
+                                                )
+                                                && let Some(last_tool_msg) = api_messages.last_mut()
+                                                && let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string)
+                                            {
+                                                let pg_cfg_c = prompt_guard_cfg.clone();
+                                                let src_label = format!("{}:{}", func_name, src_kind.as_str());
+                                                if let Ok(Ok(Some(pg_report))) = tokio::task::spawn_blocking(move || {
+                                                    crate::prompt_guard::scan_untrusted_tool_output(&pg_cfg_c, &src_label, &raw_owned)
+                                                })
+                                                .await
+                                                    && pg_report.flagged
+                                                {
+                                                    for tok in &pg_report.extracted_tainted_tokens {
+                                                        taint_tracker.add_tainted_token(tok);
+                                                    }
+                                                    hermes_state::runtime_log::append_log(
+                                                        "WARN",
+                                                        "security_prompt_guard",
+                                                        &format!(
+                                                            "Llama Prompt Guard 2 ({}) flaggte '{}' (score={:.3}, action={}, quarantined={}) (session={session_id})",
+                                                            pg_report.model_variant,
+                                                            func_name,
+                                                            pg_report.max_malicious_score,
+                                                            pg_report.action,
+                                                            pg_report.quarantined_lines
+                                                        ),
+                                                    );
+                                                    emit_agent_event(json!({
+                                                        "type": "security_prompt_guard",
+                                                        "session_id": session_id,
+                                                        "source": func_name,
+                                                        "source_kind": src_kind.as_str(),
+                                                        "model": pg_report.model_variant,
+                                                        "max_score": pg_report.max_malicious_score,
+                                                        "action": pg_report.action,
+                                                        "quarantined_lines": pg_report.quarantined_lines,
+                                                        "latency_ms": pg_report.latency_ms,
+                                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                                    }));
+                                                    last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
                                                 }
                                             }
                                         }
@@ -2088,6 +2188,54 @@ impl AgentLoop {
                                         last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                     }
                                 }
+                                if prompt_guard_cfg.should_attempt_scan()
+                                    && let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
+                                        func_name,
+                                        &args_str,
+                                        pg_workspace_root.as_deref(),
+                                        prompt_guard_cfg.scan_workspace_code,
+                                    )
+                                    && let Some(last_tool_msg) = api_messages.last_mut()
+                                    && let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string)
+                                {
+                                    let pg_cfg_c = prompt_guard_cfg.clone();
+                                    let src_label = format!("{}:{}", func_name, src_kind.as_str());
+                                    if let Ok(Ok(Some(pg_report))) = tokio::task::spawn_blocking(move || {
+                                        crate::prompt_guard::scan_untrusted_tool_output(&pg_cfg_c, &src_label, &raw_owned)
+                                    })
+                                    .await
+                                        && pg_report.flagged
+                                    {
+                                        for tok in &pg_report.extracted_tainted_tokens {
+                                            taint_tracker.add_tainted_token(tok);
+                                        }
+                                        hermes_state::runtime_log::append_log(
+                                            "WARN",
+                                            "security_prompt_guard",
+                                            &format!(
+                                                "Llama Prompt Guard 2 ({}) flaggte '{}' (score={:.3}, action={}, quarantined={}) (session={session_id})",
+                                                pg_report.model_variant,
+                                                func_name,
+                                                pg_report.max_malicious_score,
+                                                pg_report.action,
+                                                pg_report.quarantined_lines
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "security_prompt_guard",
+                                            "session_id": session_id,
+                                            "source": func_name,
+                                            "source_kind": src_kind.as_str(),
+                                            "model": pg_report.model_variant,
+                                            "max_score": pg_report.max_malicious_score,
+                                            "action": pg_report.action,
+                                            "quarantined_lines": pg_report.quarantined_lines,
+                                            "latency_ms": pg_report.latency_ms,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+                                    }
+                                }
                                 tc_idx += 1;
                             }
 
@@ -2102,7 +2250,17 @@ impl AgentLoop {
                                 None
                             };
                             let call_sig = tool_batch_signature(&step_batch_calls);
-                            match loop_guard.record_step(&call_sig, error_sig.as_deref()) {
+                            let loop_action = if dropped_dup_readonly >= 2 {
+                                loop_guard.record_degenerate_output(
+                                    dropped_dup_readonly + 1,
+                                    format!("intra_batch_dup:{call_sig}"),
+                                )
+                            } else if let Some((reps, sig)) = step_degenerate_hit.take() {
+                                loop_guard.record_degenerate_output(reps, sig)
+                            } else {
+                                loop_guard.record_step(&call_sig, error_sig.as_deref())
+                            };
+                            match loop_action {
                                 crate::loop_guard::LoopAction::Continue => {}
                                 crate::loop_guard::LoopAction::Steer {
                                     kind,

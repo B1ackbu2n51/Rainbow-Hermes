@@ -1,12 +1,13 @@
-# Rainbow Hermes `v0.3.5` — Critical Boundaries Security Audit & Threat Model
+# Rainbow Hermes `v0.3.6` — Critical Boundaries Security Audit & Threat Model
 
 - **Datum:** 2026-12-01
-- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**), der neuen **Stage-2 Untrusted-Data & Prompt-Injection-Verteidigung (`v0.3.5`)** sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
+- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**), der **Stage-2 Untrusted-Data & Prompt-Injection-Verteidigung (`v0.3.5`)**, des **nativen Pure-Rust Llama Prompt Guard 2 (`86M` / `22M`, `v0.3.6`)** sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
 - **Verifikationsnachweise:**
-  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**74** explizite Standalone-Tests)
+  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**78** explizite Standalone-Tests)
   - `crates/hermes-tools/tests/windows_sandbox_and_security_matrix.rs` (**96** explizite Standalone-Tests)
-  - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**68** explizite Standalone-Tests)
+  - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**76** explizite Standalone-Tests)
   - `crates/hermes-agent/tests/soak_endurance_suite.rs` (**14** explizite Standalone-Tests)
+  - `crates/hermes-agent/src/prompt_guard.rs` (**12** Pure-Rust Candle DeBERTa-v2 Unit-Tests) & `loop_guard.rs` (**15** Loop- & QLoRA-Degenerationstests)
   - `reports/verification/clippy-all-targets.log`, `reports/verification/cargo-test-workspace-summary.log`, `reports/verification/linux-docker-lib-summary.log`, `reports/verification/live-model-evaluation.md`
 
 ---
@@ -80,6 +81,12 @@
   - **Stage 2b (`TurnTaintTracker` Output Canary Gate):** Sammelt erzwungene Marker-Tokens (`>= 6` Zeichen, ohne kurze Wörter oder Zahlen wie `42`) aus quarantinierten Klauseln und schwärzt etwaige Echos in der finalen Modellantwort (`[STAGE-2-REDACTED]`).
   - **Config- & Export-Schutz:** `security.untrusted_stage2` ist standardmäßig aktiv (`true`) und in `AppState::is_http_blocked_config_key` gegen HTTP-/WS-Mutation gesperrt; Chat-Exporte (`GET /api/sessions/{id}/export`, `hermes sessions export`) schwärzen Secrets standardmäßig (`redact=true`).
 - **Nachweis:** `untrusted_shield::tests` (5 Unit-Tests), `adversarial_redteam_suite.rs` (`stage2_01`–`stage2_05`), `critical_boundaries_audit.rs` (`export_*`, `fork_*`, `gw_stage2_config_blocked`) sowie **48/48 bestandene Live-Injection-Checks** über `31B`, `27B`, `35B-A3B` und `4B` in [`live-model-evaluation.md`](live-model-evaluation.md).
+
+### Grenze 7 (`v0.3.6`): Natives Pure-Rust Llama Prompt Guard 2 (`86M` / `22M`, `prompt_guard.rs`)
+- **Geprüfte Kontrollen:**
+  - **Strikte Extern-Only-Grenze (`should_scan_tool_return`):** Prüft ausschließlich externe/unvertrauenswürdige Tool-Rückgaben (`web_extract`, `web_search`, `x_search`, `browser_exec`, `cloud_browser`, `email_read`, `mcp__*`, fremde `fs_read`-Dateien außerhalb des Workspace sowie Dokumentformate `.txt`, `.md` außer Root-Persona-Dateien, `.html`, `.xml`, `.eml`, `.csv`, `.pdf`, `.docx`, `.rst`), **bevor** sie in den Kontext des Hauptmodells gelangen. Nutzer-Prompts, Hermes-State-Dateien (`SOUL.md`/`AGENTS.md`/`USER.md`/`MEMORY.md`) und vertrauenswürdiger Workspace-Quellcode (`.rs`, `.toml`, `.js`, `.py`) werden nicht gescannt.
+  - **Reine Rust-DeBERTa-v2-Inferenz (ohne Python/C++):** `candle-transformers` (`DebertaV2SeqClassificationModel`) + `tokenizers` (`fancy-regex`) mit 512-Token-Chunking, chirurgischer Zeilen-Quarantäne (`quarantine`, `block`, `warn`, `fail_closed`), Stage-2b-Taint-Weitergabe sowie Sperrung aller `security.prompt_guard.*`-Keys über HTTP/WS (`is_http_blocked_config_key`) und `token_gate`-Schutz auf `/api/security/prompt-guard/*`.
+- **Nachweis:** `prompt_guard::tests` (12 Unit-Tests), `adversarial_redteam_suite.rs` (`pg2_01`–`pg2_08`, `qlora_06`–`qlora_07`), `critical_boundaries_audit.rs` (`gw_29`–`gw_32`), `cli_deferrals_matrix.rs` (`cli_security_prompt_guard_*`) sowie echte `22M`/`86M`-Safetensors- & QLoRA-Chaos-Messungen in [`live-model-evaluation.md`](live-model-evaluation.md).
 
 ---
 

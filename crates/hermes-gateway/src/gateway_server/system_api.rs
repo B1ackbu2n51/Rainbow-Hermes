@@ -20,6 +20,7 @@ impl AppState {
             || lower.starts_with("stt.providers.")
             || lower.starts_with("shell_hooks")
             || lower.starts_with("security.untrusted_stage2.")
+            || lower.starts_with("security.prompt_guard.")
             || matches!(
                 lower.as_str(),
                 "local_runtime.command"
@@ -41,6 +42,7 @@ impl AppState {
                     | "security.allow_auto_computer_use"
                     | "security.allow_auto_remote_exec"
                     | "security.untrusted_stage2"
+                    | "security.prompt_guard"
                     | "vault.locked"
                     | "vault.passphrase_hash"
                     | "plugins.roots"
@@ -825,6 +827,108 @@ impl GatewayServer {
             "interfaces": interfaces,
             "port": port
         }))
+    }
+
+    /// `GET /api/security/prompt-guard/status` — Status von Llama Prompt Guard 2 (86M / 22M).
+    pub(super) async fn prompt_guard_status_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let status = hermes_agent::prompt_guard::prompt_guard_status(&configs);
+        Json(json!({ "ok": true, "status": status }))
+    }
+
+    /// `POST /api/security/prompt-guard/scan` — Klassifiziert externen/unvertrauenswürdigen Text.
+    pub(super) async fn prompt_guard_scan_handler(
+        State(state): State<AppState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let text = body
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if text.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "text darf nicht leer sein" })),
+            )
+                .into_response();
+        }
+        let source = body
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("api_scan")
+            .to_string();
+        let mut configs = state.db.get_all_configs().unwrap_or_default();
+        configs.insert("security.prompt_guard.enabled".to_string(), "true".to_string());
+        if let Some(v) = body.get("variant").and_then(|v| v.as_str()) {
+            configs.insert("security.prompt_guard.variant".to_string(), v.to_string());
+        }
+        if let Some(a) = body.get("action").and_then(|v| v.as_str()) {
+            configs.insert("security.prompt_guard.action".to_string(), a.to_string());
+        }
+        if let Some(th) = body.get("threshold").and_then(|v| v.as_f64()) {
+            configs.insert("security.prompt_guard.threshold".to_string(), format!("{th}"));
+        }
+        let cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
+        match tokio::task::spawn_blocking(move || {
+            hermes_agent::scan_untrusted_tool_output(&cfg, &source, &text)
+        })
+        .await
+        {
+            Ok(Ok(Some(report))) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))).into_response(),
+            Ok(Ok(None)) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": "Kein Llama-Prompt-Guard-2-Modell installiert (nutze POST /api/security/prompt-guard/download oder `hermes security prompt-guard download`)."
+                })),
+            )
+                .into_response(),
+            Ok(Err(e)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Prompt-Guard-Scan fehlgeschlagen: {e}") })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Prompt-Guard-Worker abgebrochen: {e}") })),
+            )
+                .into_response(),
+        }
+    }
+
+    /// `POST /api/security/prompt-guard/download` — Lädt Llama Prompt Guard 2 (`22m` oder `86m`).
+    pub(super) async fn prompt_guard_download_handler(
+        State(_state): State<AppState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let raw_variant = body
+            .get("variant")
+            .and_then(|v| v.as_str())
+            .unwrap_or("86m");
+        let Some(variant) = hermes_agent::PromptGuardVariant::parse(raw_variant) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Ungültige Variante (erlaubt: 22m, 86m)" })),
+            )
+                .into_response();
+        };
+        match hermes_agent::download_prompt_guard_model(variant, None, None).await {
+            Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "download": res }))).into_response(),
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("Download fehlgeschlagen: {e}") })),
+            )
+                .into_response(),
+        }
     }
 
 }
