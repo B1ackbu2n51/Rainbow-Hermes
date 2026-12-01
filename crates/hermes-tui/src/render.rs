@@ -60,29 +60,58 @@ fn render_transcript(state: &TuiState, frame: &mut Frame, area: Rect) {
     let lines: Vec<Line> = state
         .transcript
         .iter()
-        .flat_map(|item| match item {
-            TranscriptItem::User(t) => vec![Line::from(format!("Du > {t}"))],
-            TranscriptItem::Assistant(t) => render_markdown_lines(t),
-            TranscriptItem::ToolCall { name, args, output } => {
-                let mut out = vec![Line::from(vec![
-                    ratatui::text::Span::styled("⚙ ", Style::default().fg(Color::Magenta)),
-                    ratatui::text::Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                    ratatui::text::Span::styled(format!("  {args}"), Style::default().fg(Color::DarkGray)),
-                ])];
-                if let Some(o) = output {
-                    out.push(Line::from(ratatui::text::Span::styled(
-                        format!("   ↳ {}", o.chars().take(200).collect::<String>()),
-                        Style::default().fg(Color::Green),
-                    )));
-                } else {
-                    out.push(Line::from(ratatui::text::Span::styled(
-                        "   … läuft",
-                        Style::default().fg(Color::DarkGray),
-                    )));
+        .enumerate()
+        .flat_map(|(idx, item)| {
+            let ts_span = state.timestamp_for(idx).map(|ts| {
+                ratatui::text::Span::styled(
+                    format!("[{ts}] "),
+                    Style::default().fg(Color::DarkGray),
+                )
+            });
+            match item {
+                TranscriptItem::User(t) => match ts_span {
+                    Some(sp) => vec![Line::from(vec![
+                        sp,
+                        ratatui::text::Span::raw(format!("Du > {t}")),
+                    ])],
+                    None => vec![Line::from(format!("Du > {t}"))],
+                },
+                TranscriptItem::Assistant(t) => {
+                    let mut md_lines = render_markdown_lines(t);
+                    if let Some(sp) = ts_span
+                        && let Some(first) = md_lines.first_mut()
+                    {
+                        first.spans.insert(0, sp);
+                    }
+                    md_lines
                 }
-                out
+                TranscriptItem::ToolCall { name, args, output } => {
+                    let mut out = vec![Line::from(vec![
+                        ratatui::text::Span::styled("⚙ ", Style::default().fg(Color::Magenta)),
+                        ratatui::text::Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                        ratatui::text::Span::styled(format!("  {args}"), Style::default().fg(Color::DarkGray)),
+                    ])];
+                    if let Some(o) = output {
+                        out.push(Line::from(ratatui::text::Span::styled(
+                            format!("   ↳ {}", o.chars().take(200).collect::<String>()),
+                            Style::default().fg(Color::Green),
+                        )));
+                    } else {
+                        out.push(Line::from(ratatui::text::Span::styled(
+                            "   … läuft",
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    out
+                }
+                TranscriptItem::System(t) => match ts_span {
+                    Some(sp) => vec![Line::from(vec![
+                        sp,
+                        ratatui::text::Span::raw(format!("· {t}")),
+                    ])],
+                    None => vec![Line::from(format!("· {t}"))],
+                },
             }
-            TranscriptItem::System(t) => vec![Line::from(format!("· {t}"))],
         })
         .collect();
 
@@ -409,6 +438,45 @@ mod tests {
         assert!(lines[1].spans.iter().any(|s| s.content == "fett" && s.style.add_modifier.contains(Modifier::BOLD)));
         assert!(lines[1].spans.iter().any(|s| s.content == "code" && s.style.fg == Some(Color::Yellow)));
         assert_eq!(lines[3].spans[0].style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn render_transcript_prefixes_user_assistant_and_system_lines_with_dark_gray_hhmm() {
+        use crate::state::TranscriptItem;
+
+        let mut s = TuiState::default();
+        s.push_transcript_with_ts(TranscriptItem::System("Init".into()), "09:15");
+        s.push_transcript_with_ts(TranscriptItem::User("Hallo".into()), "09:16");
+        s.push_transcript_with_ts(TranscriptItem::Assistant("Antwort".into()), "09:17");
+
+        let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        term.draw(|f| render(&s, f)).unwrap();
+
+        let buf = term.backend().buffer();
+        let mut rows_text = Vec::new();
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            for x in 0..buf.area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            rows_text.push(row);
+        }
+        let full = rows_text.join("\n");
+        assert!(full.contains("[09:15] · Init"), "missing system timestamp:\n{full}");
+        assert!(full.contains("[09:16] Du > Hallo"), "missing user timestamp:\n{full}");
+        assert!(full.contains("[09:17] Antwort"), "missing assistant timestamp:\n{full}");
+
+        // Verify the `[09:15]` prefix cells are styled with Color::DarkGray.
+        let mut found_dark_gray_ts = false;
+        for (y, row) in rows_text.iter().enumerate() {
+            if let Some(byte_idx) = row.find("[09:15]") {
+                let col = row[..byte_idx].chars().count();
+                assert_eq!(buf[(col as u16, y as u16)].fg, Color::DarkGray);
+                assert_eq!(buf[((col + 6) as u16, y as u16)].fg, Color::DarkGray);
+                found_dark_gray_ts = true;
+            }
+        }
+        assert!(found_dark_gray_ts, "expected DarkGray [09:15] cells in buffer");
     }
 
     #[test]

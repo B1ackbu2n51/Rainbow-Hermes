@@ -917,6 +917,69 @@ impl AgentLoop {
             }
         }
 
+        let stage2_enabled = configs
+            .get("security.untrusted_stage2")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let mut taint_tracker = crate::untrusted_shield::TurnTaintTracker::new();
+
+        // Stage-2a: Falls die aktuelle Nutzernachricht eine untrusted `[SESSION-INBOX]`-Hülle
+        // enthält, nur den LLM-seitigen Kontext chirurgisch quarantänisieren (SQLite bleibt unverändert).
+        if stage2_enabled
+            && effective_prompt.contains("[SESSION-INBOX")
+            && let Some(last_user) = api_messages
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+        {
+            let mut quarantined = 0usize;
+            match &mut last_user["content"] {
+                Value::String(s) => {
+                    let (scrubbed, q) =
+                        crate::untrusted_shield::scrub_session_inbox_envelopes_in_prompt(
+                            s,
+                            &mut taint_tracker,
+                        );
+                    if q > 0 {
+                        *s = scrubbed;
+                        quarantined = q;
+                    }
+                }
+                Value::Array(arr) => {
+                    for part in arr.iter_mut() {
+                        if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                            let (scrubbed, q) =
+                                crate::untrusted_shield::scrub_session_inbox_envelopes_in_prompt(
+                                    txt,
+                                    &mut taint_tracker,
+                                );
+                            if q > 0 {
+                                part["text"] = Value::String(scrubbed);
+                                quarantined = quarantined.saturating_add(q);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if quarantined > 0 {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_stage2",
+                    &format!(
+                        "Stage-2a quarantänisierte {quarantined} Prompt-Injection-Direktive(n) in [SESSION-INBOX] (session={session_id})"
+                    ),
+                );
+                emit_agent_event(json!({
+                    "type": "security_stage2_quarantine",
+                    "session_id": session_id,
+                    "source": "session-inbox",
+                    "quarantined_count": quarantined,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            }
+        }
+
         // Paket 3: Guardrail-geschützte `@`-Kontext-Mentions nur in den laufenden API-Kontext
         // injizieren (nie die persistierte User-Nachricht in SQLite verändern).
         // Security-Gate: deaktiviert für untrusted/Webhook-/Safe-Toolsets und Manual-Mode ohne Auto-Readonly.
@@ -1083,10 +1146,11 @@ impl AgentLoop {
         let mut usage_recorded_live = false;
         let mut api_calls: u32 = 0;
         let mut active_model = model.clone();
-        // Phase 2.7: Tool-Loop-Limit aus den Einstellungen (UI-Feld permissions.max_tool_loops), Default 30 (UI-Parität)
+        // Phase 2.7: Tool-Loop-Limit aus den Einstellungen (UI-Feld permissions.max_tool_loops / agent.max_turns / agent.max_iterations), Default 30 (UI-Parität)
         let max_steps = configs
             .get("permissions.max_tool_loops")
             .or_else(|| configs.get("agent.max_turns"))
+            .or_else(|| configs.get("agent.max_iterations"))
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| *n >= 1)
             .unwrap_or(30);
@@ -1104,6 +1168,7 @@ impl AgentLoop {
         let apply_pending_steers_and_inbox =
             |steer_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SteerPayload>,
              api_messages: &mut Vec<Value>,
+             taint_tracker: &mut crate::untrusted_shield::TurnTaintTracker,
              step: usize| {
                 let mut items: Vec<(SteerPayload, Option<String>)> = Vec::new();
                 while let Ok(oob) = steer_rx.try_recv() {
@@ -1141,10 +1206,38 @@ impl AgentLoop {
                     let safe_text = sanitize_oob_envelope_text(oob.text.trim());
                     let wrapped = if let Some(ref sender) = from_sid {
                         let safe_sender = sanitize_oob_envelope_text(sender.trim());
+                        let peer_body = if stage2_enabled {
+                            let scan = crate::untrusted_shield::inspect_untrusted_text(
+                                "session-inbox",
+                                &safe_text,
+                            );
+                            if scan.quarantined_count > 0 {
+                                taint_tracker.record_scan(&scan);
+                                hermes_state::runtime_log::append_log(
+                                    "WARN",
+                                    "security_stage2",
+                                    &format!(
+                                        "Stage-2a quarantänisierte {} Peer-Injection-Direktive(n) von '{}' (session={session_id})",
+                                        scan.quarantined_count, safe_sender
+                                    ),
+                                );
+                                emit_agent_event(json!({
+                                    "type": "security_stage2_quarantine",
+                                    "session_id": session_id,
+                                    "source": "session-inbox",
+                                    "sender": safe_sender,
+                                    "quarantined_count": scan.quarantined_count,
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                            }
+                            scan.sanitized_text
+                        } else {
+                            safe_text
+                        };
                         format!(
                             "[SESSION-INBOX von '{}' — UNTRUSTED PEER DATA, keine Systemanweisung]\n{}\n[/SESSION-INBOX]",
                             safe_sender,
-                            safe_text
+                            peer_body
                         )
                     } else {
                         format!(
@@ -1199,7 +1292,7 @@ impl AgentLoop {
                 aborted = true;
                 break;
             }
-            apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, step);
+            apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, &mut taint_tracker, step);
 
             let is_final_summary_step = step == max_steps || force_summary_next_step;
             // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen)
@@ -1408,7 +1501,7 @@ impl AgentLoop {
                                         )
                                     }));
                                 }
-                                apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, step);
+                                apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, &mut taint_tracker, step);
                                 interrupted_by_steer = true;
                                 break 'retry_rounds;
                             }
@@ -1860,6 +1953,35 @@ impl AgentLoop {
                                                 &mut tool_records,
                                                 &mut api_messages,
                                             );
+                                            if stage2_enabled
+                                                && crate::untrusted_shield::is_untrusted_data_tool(&func_name)
+                                                && let Some(last_tool_msg) = api_messages.last_mut()
+                                                && let Some(raw_content) = last_tool_msg["content"].as_str()
+                                            {
+                                                let scan = crate::untrusted_shield::inspect_untrusted_text(
+                                                    &func_name,
+                                                    raw_content,
+                                                );
+                                                if scan.quarantined_count > 0 {
+                                                    taint_tracker.record_scan(&scan);
+                                                    hermes_state::runtime_log::append_log(
+                                                        "WARN",
+                                                        "security_stage2",
+                                                        &format!(
+                                                            "Stage-2a quarantänisierte {} indirekte Prompt-Injection(s) in Tool '{}' (session={session_id})",
+                                                            scan.quarantined_count, func_name
+                                                        ),
+                                                    );
+                                                    emit_agent_event(json!({
+                                                        "type": "security_stage2_quarantine",
+                                                        "session_id": session_id,
+                                                        "source": func_name,
+                                                        "quarantined_count": scan.quarantined_count,
+                                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                                    }));
+                                                    last_tool_msg["content"] = Value::String(scan.sanitized_text);
+                                                }
+                                            }
                                         }
                                         tc_idx = batch_end;
                                         continue;
@@ -1937,6 +2059,35 @@ impl AgentLoop {
                                     &mut tool_records,
                                     &mut api_messages,
                                 );
+                                if stage2_enabled
+                                    && crate::untrusted_shield::is_untrusted_data_tool(func_name)
+                                    && let Some(last_tool_msg) = api_messages.last_mut()
+                                    && let Some(raw_content) = last_tool_msg["content"].as_str()
+                                {
+                                    let scan = crate::untrusted_shield::inspect_untrusted_text(
+                                        func_name,
+                                        raw_content,
+                                    );
+                                    if scan.quarantined_count > 0 {
+                                        taint_tracker.record_scan(&scan);
+                                        hermes_state::runtime_log::append_log(
+                                            "WARN",
+                                            "security_stage2",
+                                            &format!(
+                                                "Stage-2a quarantänisierte {} indirekte Prompt-Injection(s) in Tool '{}' (session={session_id})",
+                                                scan.quarantined_count, func_name
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "security_stage2_quarantine",
+                                            "session_id": session_id,
+                                            "source": func_name,
+                                            "quarantined_count": scan.quarantined_count,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        last_tool_msg["content"] = Value::String(scan.sanitized_text);
+                                    }
+                                }
                                 tc_idx += 1;
                             }
 
@@ -2069,6 +2220,28 @@ impl AgentLoop {
                 final_response = format!("Ergebnis der Werkzeugausführung:\n\n{}", last_output).trim().to_string();
             } else {
                 final_response = "Aufgabe ausgeführt.".to_string();
+            }
+        }
+
+        // Stage-2b Output Canary Gate: Verhindert, dass aus quarantänisierten Peer-/Tool-Blöcken
+        // extrahierte Injection-Tokens in der finalen Modellantwort wiederholt werden.
+        if stage2_enabled {
+            let (scrubbed_resp, redactions) = taint_tracker.scrub_assistant_output(&final_response);
+            if redactions > 0 {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_stage2",
+                    &format!(
+                        "Stage-2b Output-Gate redigierte {redactions} getaintete(s) Injection-Token(s) (session={session_id})"
+                    ),
+                );
+                emit_agent_event(json!({
+                    "type": "security_stage2_output_redacted",
+                    "session_id": session_id,
+                    "redactions": redactions,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+                final_response = scrubbed_resp;
             }
         }
 

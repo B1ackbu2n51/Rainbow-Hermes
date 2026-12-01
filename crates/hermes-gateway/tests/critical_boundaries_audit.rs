@@ -1416,3 +1416,349 @@ fn snd_11_validate_remote_command_payload_allows_benign_command() {
     assert!(validate_remote_command_payload("cargo test --lib", &g).is_ok());
     assert!(validate_remote_command_payload("ls -la src/", &g).is_ok());
 }
+
+// ============================================================================
+// 6. STEP 4 — UNTRUSTED STAGE2 CONFIG GUARD, SESSION EXPORT & FORK (6 tests)
+// ============================================================================
+
+#[tokio::test]
+async fn gw_23_security_untrusted_stage2_blocked_via_http_config_post() {
+    assert!(
+        AppState::is_http_blocked_config_key("security.untrusted_stage2"),
+        "security.untrusted_stage2 MUST be in is_http_blocked_config_key"
+    );
+    assert!(
+        AppState::is_http_blocked_config_key("security.untrusted_stage2.enabled"),
+        "security.untrusted_stage2 subkeys MUST also be blocked"
+    );
+
+    let (state, db) = make_state();
+    let (base, h) = spawn_loopback_gateway(state).await;
+
+    let body: Value = no_redirect_client()
+        .post(format!("{base}/api/config"))
+        .json(&json!({ "key": "security.untrusted_stage2", "value": "false" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], false, "POST /api/config must reject security.untrusted_stage2: {body}");
+    assert!(
+        db.get_config("security.untrusted_stage2").unwrap().is_none(),
+        "blocked key must not be persisted into StateDb"
+    );
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_24_session_export_html_escapes_xss_and_redacts_secrets_by_default() {
+    let (state, db) = make_state();
+    db.create_session("exp_html_1", "chat", Some("qwen3")).unwrap();
+    db.update_session_title("exp_html_1", "<script>alert('title')</script>")
+        .unwrap();
+    db.append_message(
+        "exp_html_1",
+        &hermes_types::Message {
+            id: "eh_u1".into(),
+            role: hermes_types::Role::User,
+            content: Some(
+                "Check <img src=x onerror=alert(1)> key sk-live-1234567890abcdef1234".into(),
+            ),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    db.append_message(
+        "exp_html_1",
+        &hermes_types::Message {
+            id: "eh_a1".into(),
+            role: hermes_types::Role::Assistant,
+            content: Some("Done".into()),
+            reasoning: Some("Think <script>xss()</script> sk-live-9876543210fedcba9876".into()),
+            tool_calls: Some(vec![hermes_types::ToolCall {
+                id: "call_x".into(),
+                call_type: "function".into(),
+                function: hermes_types::FunctionCall {
+                    name: "terminal_exec".into(),
+                    arguments: r#"{"cmd":"echo sk-live-aaaa1111bbbb2222cccc"}"#.into(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    db.append_message(
+        "exp_html_1",
+        &hermes_types::Message {
+            id: "eh_t1".into(),
+            role: hermes_types::Role::Tool,
+            content: Some("<script>steal()</script> sk-live-dddd3333eeee4444ffff".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: Some("call_x".into()),
+            name: Some("terminal_exec".into()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+
+    let (base, h) = spawn_loopback_gateway(state).await;
+    let body: Value = no_redirect_client()
+        .get(format!("{base}/api/sessions/exp_html_1/export?format=html"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["format"], "html");
+    assert!(body["filename"].as_str().unwrap().ends_with(".html"));
+    let html = body["content"].as_str().unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("prefers-color-scheme: dark"));
+    assert!(!html.contains("<script>"), "raw <script> must never appear in HTML export");
+    assert!(!html.contains("<img src=x"), "raw HTML injection must be escaped");
+    assert!(html.contains("&lt;script&gt;alert(&#39;title&#39;)&lt;/script&gt;"));
+    assert!(!html.contains("sk-live-"), "secrets must be redacted by default (redact=true)");
+    assert!(html.contains("sk-****REDACTED****"));
+    assert!(!html.contains("http://") && !html.contains("https://"), "zero external CDN links allowed");
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_25_session_export_json_filters_tools_and_reasoning_and_includes_parent() {
+    let (state, db) = make_state();
+    db.create_session("exp_parent", "chat", Some("qwen3")).unwrap();
+    db.append_message(
+        "exp_parent",
+        &hermes_types::Message {
+            id: "ep_u1".into(),
+            role: hermes_types::Role::User,
+            content: Some("Start".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    db.append_message(
+        "exp_parent",
+        &hermes_types::Message {
+            id: "ep_a1".into(),
+            role: hermes_types::Role::Assistant,
+            content: Some("Antwort".into()),
+            reasoning: Some("Geheimer Gedankengang".into()),
+            tool_calls: Some(vec![hermes_types::ToolCall {
+                id: "tc_9".into(),
+                call_type: "function".into(),
+                function: hermes_types::FunctionCall {
+                    name: "fs_read".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    db.append_message(
+        "exp_parent",
+        &hermes_types::Message {
+            id: "ep_t1".into(),
+            role: hermes_types::Role::Tool,
+            content: Some("file contents".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: Some("tc_9".into()),
+            name: Some("fs_read".into()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    db.fork_session_with_options("exp_parent", "exp_child", None, Some("Child Session"), None)
+        .unwrap();
+
+    let (base, h) = spawn_loopback_gateway(state).await;
+    let body: Value = no_redirect_client()
+        .get(format!(
+            "{base}/api/sessions/exp_child/export?format=json&include_tools=false&include_reasoning=false"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["format"], "json");
+    let parsed: Value = serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["parent_session_id"], "exp_parent");
+    let msgs = parsed["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "tool message must be excluded when include_tools=false");
+    assert!(msgs.iter().all(|m| m["role"] != "tool"));
+    let asst = &msgs[1];
+    assert!(asst["reasoning"].is_null(), "reasoning must be omitted when include_reasoning=false");
+    assert!(asst["tool_calls"].is_null(), "tool_calls must be omitted when include_tools=false");
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_26_session_fork_empty_body_creates_full_fork_with_human_title() {
+    let (state, db) = make_state();
+    db.create_session("fork_src_empty", "chat", Some("qwen3")).unwrap();
+    db.update_session_title("fork_src_empty", "Release Plan").unwrap();
+    for (id, txt) in [("f1", "Eins"), ("f2", "Zwei")] {
+        db.append_message(
+            "fork_src_empty",
+            &hermes_types::Message {
+                id: id.into(),
+                role: hermes_types::Role::User,
+                content: Some(txt.into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    }
+
+    let (base, h) = spawn_loopback_gateway(state).await;
+    let resp = no_redirect_client()
+        .post(format!("{base}/api/sessions/fork_src_empty/fork"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["parent_session_id"], "fork_src_empty");
+    assert_eq!(body["title"], "Release Plan (Fork)");
+    assert_eq!(body["messages_copied"], 2);
+    let new_id = body["session_id"].as_str().unwrap();
+    assert_eq!(db.get_messages(new_id).unwrap().len(), 2);
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_27_session_fork_json_body_supports_up_to_message_id_title_and_model() {
+    let (state, db) = make_state();
+    db.create_session("fork_src_opts", "chat", Some("qwen3")).unwrap();
+    let mk = |id: &str, text: &str| hermes_types::Message {
+        id: id.into(),
+        role: hermes_types::Role::User,
+        content: Some(text.into()),
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        attachments: None,
+        timestamp: chrono::Utc::now(),
+    };
+    let _r1 = db.append_message("fork_src_opts", &mk("m1", "Alpha")).unwrap();
+    let r2 = db.append_message("fork_src_opts", &mk("m2", "Beta")).unwrap();
+    let _r3 = db.append_message("fork_src_opts", &mk("m3", "Gamma")).unwrap();
+
+    let (base, h) = spawn_loopback_gateway(state).await;
+    let resp = no_redirect_client()
+        .post(format!("{base}/api/sessions/fork_src_opts/fork"))
+        .json(&json!({
+            "up_to_message_id": r2,
+            "title": "Focused Branch",
+            "model": "claude-opus-4"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["parent_session_id"], "fork_src_opts");
+    assert_eq!(body["title"], "Focused Branch");
+    assert_eq!(body["messages_copied"], 2);
+    let new_id = body["session_id"].as_str().unwrap();
+    let summary = db.get_session_summary(new_id).unwrap().unwrap();
+    assert_eq!(summary.model.as_deref(), Some("claude-opus-4"));
+    assert_eq!(summary.parent_session_id.as_deref(), Some("fork_src_opts"));
+    assert_eq!(summary.message_count, 2);
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_28_rpc_sessions_fork_and_sessions_export_dispatch_cleanly() {
+    let (state, db) = make_state();
+    db.create_session("rpc_src_1", "rpc", Some("qwen3")).unwrap();
+    db.update_session_title("rpc_src_1", "RPC Session").unwrap();
+    db.append_message(
+        "rpc_src_1",
+        &hermes_types::Message {
+            id: "rpc_m1".into(),
+            role: hermes_types::Role::User,
+            content: Some("Token sk-live-11112222333344445555 bitte merken".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+
+    let fork_raw = hermes_gateway::rpc::dispatch_rpc(
+        &state,
+        1,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "sessions.fork",
+            "params": { "session_id": "rpc_src_1", "title": "RPC Forked" }
+        }),
+    )
+    .await;
+    let fork_v: Value = serde_json::from_str(&fork_raw).unwrap();
+    assert_eq!(fork_v["result"]["ok"], true);
+    assert_eq!(fork_v["result"]["parent_session_id"], "rpc_src_1");
+    assert_eq!(fork_v["result"]["title"], "RPC Forked");
+    assert_eq!(fork_v["result"]["messages_copied"], 1);
+    let forked_id = fork_v["result"]["session_id"].as_str().unwrap().to_string();
+
+    let exp_raw = hermes_gateway::rpc::dispatch_rpc(
+        &state,
+        1,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "sessions.export",
+            "params": { "session_id": forked_id, "format": "md", "redact": true }
+        }),
+    )
+    .await;
+    let exp_v: Value = serde_json::from_str(&exp_raw).unwrap();
+    assert_eq!(exp_v["result"]["ok"], true);
+    assert_eq!(exp_v["result"]["format"], "md");
+    let md = exp_v["result"]["content"].as_str().unwrap();
+    assert!(md.contains("**Parent-Session:** `rpc_src_1`"));
+    assert!(!md.contains("sk-live-11112222333344445555"));
+    assert!(md.contains("sk-****REDACTED****"));
+}

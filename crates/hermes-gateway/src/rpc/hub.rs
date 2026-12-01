@@ -26,6 +26,8 @@ pub(super) const STAGE_METHODS: &[&str] = &[
     "session.close",
     "session.interrupt",
     "session.branch_stored",
+    "sessions.export",
+    "sessions.fork",
     "session.compress",
     "session.events.since",
     "prompt.submit",

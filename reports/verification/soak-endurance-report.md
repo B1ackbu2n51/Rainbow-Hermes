@@ -2,7 +2,7 @@
 
 - **Overall Verdict:** `PASS`
 - **Seed:** `0x5241494e424f5731` (`5927099185065056049`)
-- **Duration:** `1345 ms`
+- **Duration:** `1527 ms`
 
 | Metric | Value |
 | :--- | --: |

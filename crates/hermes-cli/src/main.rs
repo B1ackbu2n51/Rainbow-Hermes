@@ -139,7 +139,7 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Session-Verwaltung (list/show/create/delete/search)
+    /// Session-Verwaltung (list/show/create/delete/search/export/fork)
     Sessions {
         #[command(subcommand)]
         action: SessionsAction,
@@ -880,6 +880,31 @@ pub(crate) enum SessionsAction {
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
     },
+    /// Session als Markdown, HTML oder JSON exportieren (funktioniert auch offline)
+    Export {
+        /// Session-ID
+        id: String,
+        /// Zielformat: md | markdown | html | json
+        #[arg(long, default_value = "md")]
+        format: String,
+        /// Optionale Zieldatei (ohne Angabe: Ausgabe auf stdout)
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+        /// Secret-Redaction deaktivieren (Standard: aktiv)
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// Session forken oder bis zu einer Message-RowID abzweigen (funktioniert auch offline)
+    Fork {
+        /// Quell-Session-ID
+        id: String,
+        /// Optionale maximale Message-RowID (inklusive) für Branch
+        #[arg(long)]
+        up_to: Option<i64>,
+        /// Optionaler benutzerdefinierter Titel
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1371,6 +1396,55 @@ pub(crate) fn cmd_sessions(db: &StateDb, action: SessionsAction) -> Result<()> {
                     h.snippet.dimmed()
                 );
             }
+        }
+        SessionsAction::Export {
+            id,
+            format,
+            output,
+            no_redact,
+        } => {
+            if db.get_session_summary(&id)?.is_none() {
+                anyhow::bail!("Session nicht gefunden: {}", id);
+            }
+            let opts = hermes_gateway::phase45_api::SessionExportOptions {
+                format,
+                include_tools: true,
+                include_reasoning: true,
+                redact: !no_redact,
+            };
+            let exported = hermes_gateway::phase45_api::build_session_export(db, &id, &opts)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let content = exported["content"].as_str().unwrap_or("");
+            if let Some(out_path) = output {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, content)?;
+                println!(
+                    "{} Session '{}' exportiert ({}) → {}",
+                    "✔".green(),
+                    id.bold(),
+                    exported["format"].as_str().unwrap_or("md"),
+                    out_path.display()
+                );
+            } else {
+                println!("{content}");
+            }
+        }
+        SessionsAction::Fork { id, up_to, title } => {
+            let new_id = format!("fork_{}", uuid::Uuid::new_v4());
+            let (copied, derived_title) =
+                db.fork_session_with_options(&id, &new_id, up_to, title.as_deref(), None)?;
+            println!(
+                "{} Session '{}' geforkt → {} (Titel: {}, {} Messages kopiert)",
+                "✔".green(),
+                id.bold(),
+                new_id.bold(),
+                derived_title,
+                copied
+            );
         }
     }
     Ok(())

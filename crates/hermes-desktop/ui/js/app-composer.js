@@ -67,7 +67,8 @@
             { cmd: '/rewind', label: 'Zurückspulen (/rewind 2 · /rewind cp <id>)', icon: '⏪' },
             { cmd: '/checkpoints', label: 'Checkpoint-Liste der Session anzeigen', icon: '📍' },
             { cmd: '/compact', label: 'Session-Kontext komprimieren (Summary)', icon: '🗜️' },
-            { cmd: '/export', label: 'Chat exportieren (/export · /export json)', icon: '📥' },
+            { cmd: '/fork', label: 'Aktiven Chat forken (/fork [Titel])', icon: '⑂' },
+            { cmd: '/export', label: 'Chat exportieren (/export · /export md · /export html · /export json)', icon: '📥' },
             { cmd: '/clear', label: 'Chat-Verlauf dieser Session leeren', icon: '🧹' },
             { cmd: '/abort', label: 'Aktuellen Turn abbrechen', icon: '⏹️' },
             { cmd: '/steer', label: 'Laufenden Turn sanft umlenken (/steer <hinweis>)', icon: '🧭' },
@@ -726,8 +727,17 @@
                 } else if (command === '/new') {
                     createNewChatTab();
                     return;
+                } else if (command === '/fork') {
+                    const customTitle = parts.slice(1).join(' ').trim();
+                    if (typeof forkActiveSession === 'function') {
+                        await forkActiveSession(customTitle || undefined);
+                    }
+                    return;
                 } else if (command === '/export') {
-                    const fmt = (parts[1] || 'md').toLowerCase() === 'json' ? 'json' : 'md';
+                    const rawFmt = (parts[1] || 'md').trim().toLowerCase();
+                    const fmt = (rawFmt === 'json' || rawFmt === 'html' || rawFmt === 'md')
+                        ? rawFmt
+                        : (rawFmt === 'markdown' ? 'md' : 'md');
                     await exportActiveSession(fmt);
                     return;
                 } else if (command === '/abort') {
@@ -2012,7 +2022,10 @@
             { id: 'layout-quad', title: 'Layout: Quad Split', desc: 'Chat + Terminal + Explorer + Review', icon: '🪟', action: () => applyPreset('quad') },
             { id: 'act-scan', title: 'Lokale Inferenz-Server scannen', desc: 'Erkennt LM Studio (:1234) & Ollama (:11434)', icon: '⚡', action: () => triggerDiscovery() },
             { id: 'act-new-sess', title: 'Neue Chat-Session erstellen', desc: 'Startet eine frische Konversation', icon: '➕', action: () => createNewSession() },
-            { id: 'act-export-md', title: 'Aktiven Chat exportieren (Markdown)', desc: 'Speichert Verlauf inkl. Reasoning & Token-Metadaten', icon: '📥', action: () => exportActiveSession('md') },
+            { id: 'act-fork-session', title: 'Aktiven Chat forken (verzweigen)', desc: 'Erstellt eine eigenständige Kopie der laufenden Session (/fork)', icon: '⑂', action: () => forkActiveSession() },
+            { id: 'act-export-md', title: 'Aktiven Chat exportieren (Markdown)', desc: 'Speichert Verlauf inkl. Reasoning & Token-Metadaten (/export md)', icon: '📥', action: () => exportActiveSession('md') },
+            { id: 'act-export-html', title: 'Aktiven Chat exportieren (HTML)', desc: 'Speichert Verlauf als eigenständige HTML-Datei (/export html)', icon: '🌐', action: () => exportActiveSession('html') },
+            { id: 'act-export-json', title: 'Aktiven Chat exportieren (JSON)', desc: 'Speichert strukturierte Nachrichten & Metadaten (/export json)', icon: '🧾', action: () => exportActiveSession('json') },
             { id: 'act-compact', title: 'Session-Kontext komprimieren', desc: 'Verdichtet ältere Nachrichten (/compact)', icon: '🗜️', action: () => triggerQuickCompact() },
             { id: 'act-sec-audit', title: 'Sicherheits-Audit & Freigaben öffnen', desc: 'Persistente Patterns, DPAPI-Status & Guardrail-Logs', icon: '🛡️', action: () => { switchNav('capabilities'); switchCapTab('toolsets'); } },
             { id: 'act-db-backup', title: 'SQLite-Backup erstellen', desc: 'Konsistenter Online-Snapshot via VACUUM INTO', icon: '💾', action: () => runMaintenanceBackup() },

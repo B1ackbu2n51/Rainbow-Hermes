@@ -311,7 +311,13 @@
             let html = '';
             tab.messages.forEach(m => {
                 const isUser = m.role === 'user';
-                const roleLabel = isUser ? '🧑 Du' : (m.role === 'system' ? '⚙️ System' : '☤ Hermes');
+                const roleIcon = isUser ? '🧑' : (m.role === 'system' ? '⚙️' : '☤');
+                const roleName = formatMessageRoleLabel(m.role);
+                const roleLabel = `${roleIcon} ${escapeHtml(roleName)}`;
+                const splitTs = formatChatTimestamp(m.timestamp, { fallbackNow: true });
+                const tsPill = splitTs
+                    ? `<span class="msg-timestamp" title="${escapeHtml(splitTs.full)}">🕒 ${escapeHtml(splitTs.label)}</span>`
+                    : '';
                 const rawText = String(m.text ?? m.content ?? '');
                 const bodyHtml = (!isUser && typeof renderMarkdown === 'function')
                     ? `<div class="md-content">${renderMarkdown(rawText)}</div>`
@@ -320,7 +326,7 @@
                 const toolBadge = tcCount > 0 ? `<span class="split-msg-badge">⚙️ ${tcCount} Tool${tcCount > 1 ? 's' : ''}</span>` : '';
                 const streamBadge = m.streaming ? `<span class="split-msg-badge">⏳ schreibt…</span>` : '';
                 html += `<div class="split-msg-card ${isUser ? 'is-user' : 'is-assistant'}">
-                    <div class="split-msg-role"><span>${roleLabel}</span>${toolBadge}${streamBadge}</div>
+                    <div class="split-msg-role"><span>${roleLabel}</span>${tsPill}${toolBadge}${streamBadge}</div>
                     <div class="split-msg-body">${bodyHtml}</div>
                 </div>`;
             });
@@ -547,7 +553,7 @@
             renderSplitView();
         }
         function closeAllHeaderMenus(exceptId) {
-            ['profile-dropdown', 'popover-params', 'layout-presets-dropdown', 'notification-panel', 'composer-reasoning-menu', 'header-more-dropdown'].forEach(id => {
+            ['profile-dropdown', 'popover-params', 'layout-presets-dropdown', 'notification-panel', 'composer-reasoning-menu', 'header-more-dropdown', 'chat-export-menu'].forEach(id => {
                 if (id !== exceptId) {
                     const el = document.getElementById(id);
                     if (el) el.classList.remove("open");
@@ -1378,27 +1384,84 @@
             }
         }
 
-        function formatChatTimestamp(iso) {
-            if (!iso) return null;
-            const d = new Date(iso);
-            if (!Number.isFinite(d.getTime())) return null;
+        function formatMessageRoleLabel(role) {
+            const tr = (key, fallback) => {
+                if (typeof t === 'function') return t(key);
+                if (typeof window !== 'undefined' && typeof window.hermesTranslate === 'function') {
+                    const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('hermes_lang')) || 'de';
+                    return window.hermesTranslate(lang, key, fallback);
+                }
+                return fallback;
+            };
+            if (role === 'user') return tr('msg_role_user', 'Du');
+            if (role === 'system') return tr('msg_role_system', 'System');
+            return tr('msg_role_assistant', 'Hermes');
+        }
+
+        function formatChatTimestamp(iso, opts) {
+            const fallbackNow = !!(opts && opts.fallbackNow);
+            let d = null;
+            if (iso !== undefined && iso !== null && iso !== '') {
+                if (typeof iso === 'number' && Number.isFinite(iso)) {
+                    d = new Date(iso < 1e12 ? iso * 1000 : iso);
+                } else if (typeof iso === 'string' && /^\d+(?:\.\d+)?$/.test(iso.trim())) {
+                    const num = Number(iso.trim());
+                    d = new Date(num < 1e12 ? num * 1000 : num);
+                } else {
+                    d = new Date(iso);
+                }
+            }
+            if (!d || !Number.isFinite(d.getTime())) {
+                if (!fallbackNow) return null;
+                d = new Date();
+            }
             const now = new Date();
             const sameDay =
                 d.getFullYear() === now.getFullYear() &&
                 d.getMonth() === now.getMonth() &&
                 d.getDate() === now.getDate();
-            const hhmm = d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
-            const full = d.toLocaleString('de-DE', {
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit',
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit'
-            });
-            if (sameDay) return { label: hhmm, full };
-            const ddm = d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
-            return { label: `${ddm} ${hhmm}`, full };
+            const pad2 = (n) => String(n).padStart(2, '0');
+            const hhmmss = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+            const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+            const ddmm = `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.`;
+            const full = `${ddmm}${d.getFullYear()} ${hhmmss}`;
+            if (sameDay) return { label: hhmmss, full };
+            return { label: `${ddmm} ${hhmm}`, full };
+        }
+
+        function openParentSessionFromBadge(btn) {
+            if (!btn || !btn.dataset) return;
+            const parentSid = String(btn.dataset.parentSid || '').trim();
+            if (!parentSid) return;
+            if (typeof switchNav === 'function') switchNav('chat');
+            if (typeof selectSession === 'function') selectSession(parentSid);
+        }
+
+        function updateForkProvenanceBanner(sessionIdOverride) {
+            const el = document.getElementById('chat-fork-provenance');
+            if (!el) return;
+            const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number' && activeChatTabIndex >= 0)
+                ? chatTabs[activeChatTabIndex]
+                : null;
+            const sid = sessionIdOverride || (curTab && curTab.sessionId) || '';
+            const sessionsList = (typeof allDbSessions !== 'undefined' && Array.isArray(allDbSessions)) ? allDbSessions : [];
+            const entry = sid ? sessionsList.find(s => s && s.id === sid) : null;
+            const parentSid = entry && entry.parent_session_id ? String(entry.parent_session_id).trim() : '';
+            if (!parentSid) {
+                el.style.display = 'none';
+                el.innerHTML = '';
+                return;
+            }
+            const parentTitle = (typeof getSessionDisplayTitle === 'function')
+                ? getSessionDisplayTitle(parentSid)
+                : parentSid;
+            const prefix = (typeof t === 'function') ? t('fork_provenance_prefix') : 'Verzweigt aus';
+            const openTitle = (typeof t === 'function') ? t('fork_open_parent') : 'Ursprungs-Chat öffnen';
+            el.innerHTML = `
+                <span class="chat-fork-provenance-label">⑂ ${escapeHtml(prefix)}:</span>
+                <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(parentSid)}" title="${escapeHtml(openTitle)}" onclick="openParentSessionFromBadge(this)">${escapeHtml(parentTitle)} ↗</button>
+            `;
+            el.style.display = 'flex';
         }
 
         function formatCompactTok(n) {
@@ -1939,12 +2002,20 @@
             }
 
             const msgIdxAttr = (ctx && Number.isInteger(ctx.msgIndex) && ctx.msgIndex >= 0) ? String(ctx.msgIndex) : '';
+            const msgTs = formatChatTimestamp(m.timestamp, { fallbackNow: true });
+            const roleLabelText = formatMessageRoleLabel(m.role);
+            const msgHeaderHtml = `<div class="msg-header"><span class="msg-role-label">${escapeHtml(roleLabelText)}</span>${msgTs ? `<span class="msg-timestamp" title="${escapeHtml(msgTs.full)}">🕒 ${escapeHtml(msgTs.label)}</span>` : ''}</div>`;
+            const forkBtnHtml = m.rowId
+                ? `<button type="button" class="msg-action-btn msg-fork-btn" title="Chat ab dieser Nachricht forken (verzweigen)" onclick="event.stopPropagation(); forkFromMessageBtn(this)">⑂</button>`
+                : '';
             return `
                 <div class="msg-bubble ${m.role}" data-row-id="${m.rowId || ''}" data-msg-idx="${msgIdxAttr}">
-                    <div class="msg-avatar">${m.role === 'user' ? '👤' : '☤'}</div>
+                    <div class="msg-avatar">${m.role === 'user' ? '👤' : (m.role === 'system' ? '⚙️' : '☤')}</div>
                     <div class="msg-body">
                         <button type="button" class="msg-action-btn" title="Nachrichten-Aktionen (Copy / Edit & Resend / Delete / Rewind)" onclick="event.stopPropagation(); openMsgContextMenuFromBtn(this)">⋯</button>
                         ${m.role === 'assistant' ? `<button type="button" class="msg-action-btn tts-always" title="Als Sprache abspielen (TTS)" onclick="event.stopPropagation(); speakAssistantMessage(this)">🔊</button>` : ''}
+                        ${forkBtnHtml}
+                        ${msgHeaderHtml}
                         ${attachHtml}
                         ${skillBadgesHtml}
                         ${providerWaitHtml}
@@ -1978,6 +2049,7 @@
             const o = opts || {};
             const container = document.getElementById("chat-messages");
             const curTab = chatTabs[activeChatTabIndex];
+            updateForkProvenanceBanner(curTab ? curTab.sessionId : null);
             if (!curTab || curTab.messages.length === 0) {
                 if (window.HermesTimeline) window.HermesTimeline.updateTimelineRail([]);
                 if (window.HermesStatusMetrics) window.HermesStatusMetrics.refreshContextMeter(null, [], curTab ? curTab.sessionId : null, document);

@@ -579,11 +579,36 @@ pub async fn session_delete_handler(
     }
 }
 
-/// POST /api/sessions/{id}/fork — vollständige Kopie der Session (upstream `_handle_fork_session`).
+#[derive(Deserialize, Default)]
+pub struct SessionForkRequest {
+    #[serde(default)]
+    pub up_to_message_id: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// POST /api/sessions/{id}/fork — vollständige Kopie oder Branch der Session (upstream `_handle_fork_session`).
+/// Akzeptiert sowohl leeren Body als auch optionales JSON `{ up_to_message_id?, title?, model? }`.
 pub async fn session_fork_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let req: SessionForkRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SessionForkRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid JSON body: {e}") })),
+                );
+            }
+        }
+    };
     if state
         .db
         .get_session_summary(&id)
@@ -596,11 +621,33 @@ pub async fn session_fork_handler(
         );
     }
     let new_id = format!("fork_{}", uuid::Uuid::new_v4());
-    match state.db.branch_session(&id, &new_id, i64::MAX) {
-        Ok(copied) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "session_id": new_id, "messages_copied": copied })),
-        ),
+    match state.db.fork_session_with_options(
+        &id,
+        &new_id,
+        req.up_to_message_id,
+        req.title.as_deref(),
+        req.model.as_deref(),
+    ) {
+        Ok((copied, title)) => {
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "sessions_changed",
+                    "session_id": new_id,
+                    "parent_session_id": id,
+                })
+                .to_string(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session_id": new_id,
+                    "parent_session_id": id,
+                    "title": title,
+                    "messages_copied": copied,
+                })),
+            )
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),

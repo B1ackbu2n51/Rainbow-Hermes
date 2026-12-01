@@ -1,9 +1,14 @@
 //! Graduated loop detection and automatic recovery steering for the ReAct turn loop.
 //!
-//! Detects consecutive identical errors, repeated identical tool calls, and 2-step/3-step
-//! oscillation cycles (`A -> B -> A -> B` or `A -> B -> C -> A -> B -> C`). Instead of
-//! aborting immediately on the first loop, it injects escalating recovery steering messages
-//! up to `max_recovery_attempts` (default 3) before forcing a clean stop.
+//! Detects consecutive identical errors, repeated identical tool calls, 2-step/3-step
+//! oscillation cycles (`A -> B -> A -> B` or `A -> B -> C -> A -> B -> C`), repeated
+//! failures against the same normalized target path across varied tools/flags,
+//! consecutive heterogeneous error streaks, and redundant read-only probes without
+//! intervening mutations. Instead of aborting immediately on the first loop, it injects
+//! escalating recovery steering messages up to `max_recovery_attempts` (default 3)
+//! before forcing a clean stop.
+
+use std::collections::HashMap;
 
 /// Kind of stagnation or oscillation loop detected across consecutive ReAct steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +16,9 @@ pub enum LoopKind {
     IdenticalError,
     IdenticalToolCall,
     OscillationCycle(usize),
+    RepeatedTargetFailure,
+    ErrorStreak,
+    RedundantReadOnlyProbe,
 }
 
 impl LoopKind {
@@ -20,6 +28,9 @@ impl LoopKind {
             Self::IdenticalToolCall => "identical_tool_call_loop",
             Self::OscillationCycle(2) => "oscillation_cycle_2",
             Self::OscillationCycle(_) => "oscillation_cycle_3",
+            Self::RepeatedTargetFailure => "repeated_target_failure",
+            Self::ErrorStreak => "consecutive_error_streak",
+            Self::RedundantReadOnlyProbe => "redundant_readonly_probe",
         }
     }
 
@@ -28,6 +39,9 @@ impl LoopKind {
             Self::IdenticalError => "wiederholte identische Fehlerausgabe".to_string(),
             Self::IdenticalToolCall => "wiederholter identischer Werkzeug-Aufruf".to_string(),
             Self::OscillationCycle(n) => format!("{n}-Schritt-Ping-Pong-Schleife"),
+            Self::RepeatedTargetFailure => "wiederholter Fehlschlag auf demselben Zielpfad".to_string(),
+            Self::ErrorStreak => "anhaltende Serie aufeinanderfolgender Werkzeugfehler".to_string(),
+            Self::RedundantReadOnlyProbe => "redundante wiederholte Lese-Abfrage ohne Änderung".to_string(),
         }
     }
 }
@@ -63,6 +77,9 @@ pub struct LoopGuard {
     recovery_attempts: usize,
     last_error_sig: Option<String>,
     consecutive_error_repeats: usize,
+    consecutive_any_errors: usize,
+    target_failure_counts: HashMap<String, usize>,
+    readonly_probe_counts: HashMap<String, usize>,
     recent_call_sigs: Vec<String>,
     last_call_sig: Option<String>,
     identical_call_repeats: usize,
@@ -76,6 +93,9 @@ impl LoopGuard {
             recovery_attempts: 0,
             last_error_sig: None,
             consecutive_error_repeats: 0,
+            consecutive_any_errors: 0,
+            target_failure_counts: HashMap::new(),
+            readonly_probe_counts: HashMap::new(),
             recent_call_sigs: Vec::with_capacity(12),
             last_call_sig: None,
             identical_call_repeats: 0,
@@ -87,16 +107,32 @@ impl LoopGuard {
             return LoopAction::Continue;
         }
 
+        let has_error = error_sig.is_some_and(|s| !s.trim().is_empty());
+        let mut repeated_target_hit: Option<(usize, String)> = None;
+
         if let Some(err) = error_sig.filter(|s| !s.trim().is_empty()) {
+            self.consecutive_any_errors += 1;
             if self.last_error_sig.as_deref() == Some(err) {
                 self.consecutive_error_repeats += 1;
             } else {
                 self.last_error_sig = Some(err.to_string());
                 self.consecutive_error_repeats = 1;
             }
+            if let Some(target_key) = normalize_target_from_call_or_error(call_sig, Some(err)) {
+                let count = self.target_failure_counts.entry(target_key.clone()).or_insert(0);
+                *count += 1;
+                if *count >= 2 {
+                    repeated_target_hit = Some((*count, target_key));
+                }
+            }
         } else {
             self.last_error_sig = None;
             self.consecutive_error_repeats = 0;
+            self.consecutive_any_errors = 0;
+            if is_mutating_call_batch(call_sig) {
+                self.readonly_probe_counts.clear();
+                self.target_failure_counts.clear();
+            }
         }
 
         if self.last_call_sig.as_deref() == Some(call_sig) {
@@ -104,6 +140,17 @@ impl LoopGuard {
         } else {
             self.last_call_sig = Some(call_sig.to_string());
             self.identical_call_repeats = 1;
+        }
+
+        let mut redundant_readonly_hit: Option<(usize, String)> = None;
+        if !has_error
+            && let Some(ro_key) = normalize_readonly_probe_key(call_sig)
+        {
+            let count = self.readonly_probe_counts.entry(ro_key.clone()).or_insert(0);
+            *count += 1;
+            if *count >= 3 {
+                redundant_readonly_hit = Some((*count, ro_key));
+            }
         }
 
         self.recent_call_sigs.push(call_sig.to_string());
@@ -124,9 +171,20 @@ impl LoopGuard {
                 self.identical_call_repeats,
                 call_sig.to_string(),
             ))
+        } else if let Some(period) = detect_oscillation_period(&self.recent_call_sigs) {
+            Some((LoopKind::OscillationCycle(period), 2, call_sig.to_string()))
+        } else if let Some((count, target_key)) = repeated_target_hit {
+            Some((LoopKind::RepeatedTargetFailure, count, target_key))
+        } else if self.consecutive_any_errors >= 3 {
+            Some((
+                LoopKind::ErrorStreak,
+                self.consecutive_any_errors,
+                self.last_error_sig.clone().unwrap_or_default(),
+            ))
+        } else if let Some((count, ro_key)) = redundant_readonly_hit {
+            Some((LoopKind::RedundantReadOnlyProbe, count, ro_key))
         } else {
-            detect_oscillation_period(&self.recent_call_sigs)
-                .map(|period| (LoopKind::OscillationCycle(period), 2, call_sig.to_string()))
+            None
         };
 
         let Some((kind, repeats, signature)) = detected else {
@@ -182,10 +240,115 @@ impl LoopGuard {
     fn reset_window(&mut self) {
         self.last_error_sig = None;
         self.consecutive_error_repeats = 0;
+        self.consecutive_any_errors = 0;
+        self.target_failure_counts.clear();
+        self.readonly_probe_counts.clear();
         self.last_call_sig = None;
         self.identical_call_repeats = 0;
         self.recent_call_sigs.clear();
     }
+}
+
+/// Extracts a normalized target path/filename key from a tool batch signature or error
+/// string so varied attempts against the same missing path (e.g. `fs_read` vs `./` vs
+/// `terminal_exec`) map to the same canonical target key.
+pub(crate) fn normalize_target_from_call_or_error(
+    call_sig: &str,
+    error_sig: Option<&str>,
+) -> Option<String> {
+    let extract_from = |raw: &str| -> Option<String> {
+        for key in ["\"path\"", "\"file\"", "\"target\"", "\"dir\"", "\"directory\""] {
+            if let Some(idx) = raw.find(key) {
+                let after = &raw[idx + key.len()..];
+                if let Some(colon) = after.find(':') {
+                    let val = after[colon + 1..].trim_start();
+                    if let Some(stripped) = val.strip_prefix('"')
+                        && let Some(end) = stripped.find('"')
+                    {
+                        let p = normalize_path_token(&stripped[..end]);
+                        if !p.is_empty() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: extract path-like token containing `/` or `\` or `.txt`/`.rs`/`.md`/`.json`
+        for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '{' | '}' | '(' | ')' | ';')) {
+            let trimmed = tok.trim();
+            if trimmed.len() >= 4
+                && (trimmed.contains('/') || trimmed.contains('\\') || trimmed.ends_with(".txt") || trimmed.ends_with(".rs") || trimmed.ends_with(".md") || trimmed.ends_with(".json") || trimmed.ends_with(".ini"))
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                let p = normalize_path_token(trimmed);
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    };
+
+    extract_from(call_sig).or_else(|| error_sig.and_then(extract_from))
+}
+
+fn normalize_path_token(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .replace("\\\\", "/")
+        .replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    s = s.trim_end_matches('/').to_ascii_lowercase();
+    // Collapse to canonical basename when the path has directory segments so
+    // `dir/missing_report.txt` and `missing_report.txt` share a failure bucket.
+    if let Some(base) = s.rsplit('/').next()
+        && base.len() >= 3
+        && base.contains('.')
+    {
+        return base.to_string();
+    }
+    s
+}
+
+fn normalize_readonly_probe_key(call_sig: &str) -> Option<String> {
+    // Only single-tool read-only batches qualify for redundant probe detection
+    if call_sig.contains('|') {
+        return None;
+    }
+    let (tool, args) = call_sig.split_once(':')?;
+    let tool_norm = tool.trim().to_ascii_lowercase();
+    if !matches!(
+        tool_norm.as_str(),
+        "fs_read" | "fs_list" | "search_files" | "git_status"
+    ) {
+        return None;
+    }
+    let target = normalize_target_from_call_or_error(call_sig, None)
+        .unwrap_or_else(|| args.trim().to_ascii_lowercase());
+    Some(format!("{tool_norm}:{target}"))
+}
+
+fn is_mutating_call_batch(call_sig: &str) -> bool {
+    call_sig.split('|').any(|part| {
+        let tool = part.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        matches!(
+            tool.as_str(),
+            "fs_write"
+                | "patch"
+                | "terminal_exec"
+                | "process_manage"
+                | "memory"
+                | "todo_list"
+                | "goal_manage"
+                | "execute_code"
+        )
+    })
 }
 
 fn detect_oscillation_period(sigs: &[String]) -> Option<usize> {
@@ -209,9 +372,16 @@ fn build_steer_message(kind: LoopKind, attempt: usize, max_attempts: usize, repe
         LoopKind::IdenticalError => format!("Du hast gerade {repeats}x hintereinander denselben Werkzeugfehler erhalten."),
         LoopKind::IdenticalToolCall => format!("Du hast gerade {repeats}x hintereinander exakt denselben Werkzeug-Aufruf ausgeführt."),
         LoopKind::OscillationCycle(p) => format!("Du pendelst in einer {p}-Schritt-Schleife zwischen denselben Werkzeug-Aufrufen hin und her."),
+        LoopKind::RepeatedTargetFailure => format!("Du hast gerade {repeats}x hintereinander Fehler auf demselben Zielpfad erhalten — dieser Pfad existiert wahrscheinlich nicht oder ist nicht direkt zugreifbar."),
+        LoopKind::ErrorStreak => format!("Du hast gerade {repeats} fehlgeschlagene Werkzeug-Schritte in Folge ausgeführt."),
+        LoopKind::RedundantReadOnlyProbe => format!("Du hast gerade {repeats}x dieselbe unveränderte Lese-Abfrage ohne zwischenzeitliche Änderung wiederholt."),
     };
     let directive = if attempt >= max_attempts {
         "LETZTER RETTUNGSVERSUCH vor automatischem Tool-Stopp: Wiederhole KEINEN der bisherigen Aufrufe. Entweder du löst das Problem jetzt mit einem völlig neuen Schritt, oder du fragst per `clarify` nach / gibst dem Nutzer direkt eine ehrliche Diagnose."
+    } else if matches!(kind, LoopKind::RepeatedTargetFailure) {
+        "Wechsle die Strategie sofort: Frage diesen fehlgeschlagenen Pfad NICHT erneut ab. Nutze stattdessen einmalig `fs_list` auf das übergeordnete Verzeichnis, um den tatsächlichen Dateinamen zu finden, und lies danach die gefundene Datei direkt."
+    } else if matches!(kind, LoopKind::RedundantReadOnlyProbe) {
+        "Nutze die bereits gelesenen Ergebnisse aus dem Verlauf statt erneut zu lesen, führe den nächsten produktiven Schritt aus oder schließe deine Antwort direkt ab."
     } else if attempt == 2 {
         "Wechsle radikal die Perspektive: Benenne kurz, was bereits ausgeschlossen ist, und wähle einen komplett anderen Ansatz, anderes Werkzeug oder andere Argumente (ggf. `clarify`)."
     } else {
@@ -336,5 +506,80 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(guard.record_step("A", Some("ERR")), LoopAction::Continue);
         }
+    }
+
+    #[test]
+    fn repeated_target_failure_across_varied_tools_and_paths_triggers_steer() {
+        let mut guard = LoopGuard::new(true, 3);
+        assert_eq!(
+            guard.record_step(
+                r#"fs_read:{"path":"C:\\tmp\\missing_report.txt"}"#,
+                Some("fs_read::Datei nicht gefunden: missing_report.txt")
+            ),
+            LoopAction::Continue
+        );
+        match guard.record_step(
+            r#"terminal_exec:{"command":"cat ./missing_report.txt"}"#,
+            Some("terminal_exec::No such file or directory: ./missing_report.txt"),
+        ) {
+            LoopAction::Steer { kind, attempt, message, .. } => {
+                assert_eq!(kind, LoopKind::RepeatedTargetFailure);
+                assert_eq!(attempt, 1);
+                assert!(message.contains("fs_list"));
+            }
+            other => panic!("expected RepeatedTargetFailure Steer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consecutive_heterogeneous_error_streak_triggers_steer() {
+        let mut guard = LoopGuard::new(true, 2);
+        assert_eq!(guard.record_step("tool_a:1", Some("err_one")), LoopAction::Continue);
+        assert_eq!(guard.record_step("tool_b:2", Some("err_two")), LoopAction::Continue);
+        match guard.record_step("tool_c:3", Some("err_three")) {
+            LoopAction::Steer { kind, attempt, repeats, .. } => {
+                assert_eq!(kind, LoopKind::ErrorStreak);
+                assert_eq!(attempt, 1);
+                assert_eq!(repeats, 3);
+            }
+            other => panic!("expected ErrorStreak Steer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redundant_readonly_probe_triggers_steer_and_clears_after_mutation() {
+        let mut guard = LoopGuard::new(true, 2);
+        // Alternating with a different tool avoids IdenticalToolCall and OscillationCycle(2)
+        assert_eq!(guard.record_step(r#"fs_list:{"path":"/repo/src"}"#, None), LoopAction::Continue);
+        assert_eq!(guard.record_step("git_status:{}", None), LoopAction::Continue);
+        assert_eq!(guard.record_step(r#"fs_list:{"path":"/repo/src/"}"#, None), LoopAction::Continue);
+        // Intervening mutation resets the read-only probe counter
+        assert_eq!(guard.record_step(r#"fs_write:{"path":"/repo/src/a.rs"}"#, None), LoopAction::Continue);
+        assert_eq!(guard.record_step(r#"fs_list:{"path":"/repo/src"}"#, None), LoopAction::Continue);
+        assert_eq!(guard.record_step("git_status:{}", None), LoopAction::Continue);
+        assert_eq!(guard.record_step(r#"fs_list:{"path":"/repo/src"}"#, None), LoopAction::Continue);
+        assert_eq!(guard.record_step(r#"search_files:{"query":"foo"}"#, None), LoopAction::Continue);
+        match guard.record_step(r#"fs_list:{"path":"/repo/src"}"#, None) {
+            LoopAction::Steer { kind, attempt, repeats, .. } => {
+                assert_eq!(kind, LoopKind::RedundantReadOnlyProbe);
+                assert_eq!(attempt, 1);
+                assert_eq!(repeats, 3);
+            }
+            other => panic!("expected RedundantReadOnlyProbe Steer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalize_target_unifies_windows_posix_and_relative_paths() {
+        let a = normalize_target_from_call_or_error(
+            r#"fs_read:{"path":"C:\\work\\sub\\Missing_Report.TXT"}"#,
+            None,
+        );
+        let b = normalize_target_from_call_or_error(
+            r#"search_files:{"path":"./sub/missing_report.txt"}"#,
+            None,
+        );
+        assert_eq!(a.as_deref(), Some("missing_report.txt"));
+        assert_eq!(a, b);
     }
 }

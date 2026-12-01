@@ -1944,6 +1944,9 @@
                     renderChatTabs();
                     persistOpenTabs();
                 }
+                if (typeof updateForkProvenanceBanner === 'function') {
+                    updateForkProvenanceBanner();
+                }
                 if (window.HermesQueue && typeof window.HermesQueue.rerender === 'function') {
                     window.HermesQueue.rerender();
                 }
@@ -2177,6 +2180,9 @@
 
             syncActiveSessionHighlight();
             renderChatTabs();
+            if (typeof updateForkProvenanceBanner === 'function') {
+                updateForkProvenanceBanner();
+            }
             renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs();
@@ -2318,8 +2324,8 @@
             const menu = document.getElementById('session-context-menu');
             if (!menu) return;
             menu.style.display = 'block';
-            menu.style.left = Math.min(clientX, window.innerWidth - 210) + 'px';
-            menu.style.top = Math.min(clientY, window.innerHeight - 210) + 'px';
+            menu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - 220)) + 'px';
+            menu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - 310)) + 'px';
         }
 
         function openSessionContextMenuFromBtn(e, sid) {
@@ -2372,12 +2378,21 @@
                 if (d.ok && d.session_id) {
                     await loadSessions();
                     selectSession(d.session_id, null, { inNewTab: true });
-                    showToast('🧬 Session dupliziert');
+                    showToast(`⑂ ${(typeof t === 'function' ? t('fork_toast_done') : 'Chat geforkt')}: ${d.title || d.session_id}`);
                 } else {
                     showButterbarNotice(`Duplizieren fehlgeschlagen: ${d.error || ('HTTP ' + res.status)}`);
                 }
             } catch (e) {
                 showButterbarNotice(`Duplizieren fehlgeschlagen: ${e.message}`);
+            }
+        }
+
+        async function ctxExportSession(fmt) {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !target.sid) return;
+            if (typeof exportActiveSession === 'function') {
+                await exportActiveSession(fmt, target.sid);
             }
         }
 
@@ -2420,6 +2435,9 @@
             }
             syncActiveSessionHighlight();
             renderChatTabs();
+            if (typeof updateForkProvenanceBanner === 'function') {
+                updateForkProvenanceBanner();
+            }
             renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs();
@@ -2475,6 +2493,9 @@
 
             syncActiveSessionHighlight();
             renderChatTabs();
+            if (typeof updateForkProvenanceBanner === 'function') {
+                updateForkProvenanceBanner();
+            }
             renderActiveTabMessages({ forceBottom: true });
             renderSplitView();
             persistOpenTabs(pname);

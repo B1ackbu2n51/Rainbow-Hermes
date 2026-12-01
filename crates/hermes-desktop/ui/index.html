@@ -263,26 +263,38 @@
                 <!-- 1.2 Mittlere Pane: Chat Tabs, Nachrichten & Eingabe (Screenshot 2 Parität) -->
                 <div class="dock-pane" id="pane-chat-center">
 
-                    <!-- Chat Multi-Tabs Bar mit Hermes Glyphe ☤, + NEW SESSION, REVIEW, TERMINAL, + -->
-                    <div class="chat-tabs-bar" id="chat-tabs-bar">
-                        <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" onclick="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
-                        <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
-                        <div class="chat-tab active" onclick="switchChatTab(0)" id="chattab-0">
-                            <span>💬</span>
-                            <span class="tab-title">+ NEW SESSION</span>
+                    <!-- Chat Multi-Tabs Bar mit Hermes Glyphe ☤, + NEW SESSION, REVIEW, TERMINAL, + sowie Fork & Export -->
+                    <div class="chat-header-shell" id="chat-header-shell">
+                        <div class="chat-tabs-bar" id="chat-tabs-bar">
+                            <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" onclick="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
+                            <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
+                            <div class="chat-tab active" onclick="switchChatTab(0)" id="chattab-0">
+                                <span>💬</span>
+                                <span class="tab-title">+ NEW SESSION</span>
+                            </div>
+                            <div class="chat-tab" onclick="switchSideToolTab('review')" title="Git Diff / Code Review">
+                                <span>🔍</span>
+                                <span class="tab-title">REVIEW</span>
+                            </div>
+                            <div class="chat-tab" onclick="applyPreset('terminal-deck')" title="Terminal (PTY)">
+                                <span>💻</span>
+                                <span class="tab-title">TERMINAL</span>
+                            </div>
+                            <button class="chat-tab-add" onclick="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>
                         </div>
-                        <div class="chat-tab" onclick="switchSideToolTab('review')" title="Git Diff / Code Review">
-                            <span>🔍</span>
-                            <span class="tab-title">REVIEW</span>
+                        <!-- Phase 4 / Step 4: Chat-Suche, Fork & Export (MD / HTML / JSON) -->
+                        <div class="chat-header-actions" id="chat-header-actions">
+                            <button type="button" class="chat-tab-add" id="btn-chat-search" onclick="toggleChatSearchBar(true)" title="Im Chat oder über alle Sessions suchen (Ctrl+F)">🔎</button>
+                            <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-fork-btn" onclick="forkActiveSession()" title="Aktiven Chat forken (verzweigen)"><span>⑂</span><span class="chat-hdr-action-label">Fork</span></button>
+                            <div class="chat-export-wrap" id="btn-chat-export">
+                                <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-export-btn" onclick="toggleChatExportMenu(event)" title="Aktiven Chat exportieren (Markdown, HTML, JSON)"><span>📥</span><span class="chat-hdr-action-label">Export</span><span style="font-size:0.58rem; opacity:0.8;">▼</span></button>
+                                <div class="dropdown-menu chat-export-menu" id="chat-export-menu">
+                                    <div class="dropdown-item" onclick="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
+                                    <div class="dropdown-item" onclick="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
+                                    <div class="dropdown-item" onclick="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
+                                </div>
+                            </div>
                         </div>
-                        <div class="chat-tab" onclick="applyPreset('terminal-deck')" title="Terminal (PTY)">
-                            <span>💻</span>
-                            <span class="tab-title">TERMINAL</span>
-                        </div>
-                        <button class="chat-tab-add" onclick="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>
-                        <!-- Phase 4: Chat-Suche (Find-Bar + FTS5) & Export -->
-                        <button class="chat-tab-add" onclick="toggleChatSearchBar(true)" title="Im Chat oder über alle Sessions suchen (Ctrl+F)">🔎</button>
-                        <button class="chat-tab-add" id="btn-chat-export" onclick="exportActiveSession(event && event.shiftKey ? 'json' : 'md')" title="Aktiven Chat exportieren (Klick: Markdown, Shift+Klick: JSON)">📥</button>
                     </div>
 
                     <!-- Phase 4: Chat Search Find-Bar -->
@@ -300,6 +312,9 @@
                         <button type="button" class="btn-sidebar-toggle" onclick="toggleChatSearchBar(false)" title="Schließen">✕</button>
                         <div id="chat-search-results" style="display:none; position:absolute; top:100%; left:0.75rem; right:0.75rem; z-index:200; max-height:300px; overflow-y:auto;"></div>
                     </div>
+
+                    <!-- Step 4: Fork Provenance Banner (nur sichtbar bei geforkten Sessions mit parent_session_id) -->
+                    <div id="chat-fork-provenance" class="chat-fork-provenance" style="display:none;"></div>
 
                     <!-- Chat Nachrichtenliste (Single-Mode) bzw. Split-Grid Container (Mehrfenster-Modus) -->
                     <div id="chat-split-container" style="flex:1; min-height:0; display:flex; flex-direction:column;">
@@ -1272,11 +1287,15 @@
     </div>
 
     <!-- Phase 4: Context Menu für Chat-Messages -->
-    <div id="session-context-menu" style="display:none; position:fixed; z-index:1005; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:195px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
+    <div id="session-context-menu" style="display:none; position:fixed; z-index:1005; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:210px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
         <button type="button" class="session-ctx-item" id="sctx-rename" onclick="ctxRenameSession()">✎ Umbenennen <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span></button>
         <button type="button" class="session-ctx-item" id="sctx-pin" onclick="ctxTogglePinSession()">📌 Anpinnen</button>
         <button type="button" class="session-ctx-item" id="sctx-new-tab" onclick="ctxOpenSessionInNewTab()">📑 In neuem Tab öffnen</button>
-        <button type="button" class="session-ctx-item" id="sctx-duplicate" onclick="ctxDuplicateSession()">🧬 Duplizieren</button>
+        <button type="button" class="session-ctx-item" id="sctx-fork" onclick="ctxDuplicateSession()">⑂ Chat forken (Duplizieren)</button>
+        <div class="session-ctx-sep"></div>
+        <button type="button" class="session-ctx-item" id="sctx-export-md" onclick="ctxExportSession('md')">📥 Exportieren (Markdown)</button>
+        <button type="button" class="session-ctx-item" id="sctx-export-html" onclick="ctxExportSession('html')">🌐 Exportieren (HTML)</button>
+        <button type="button" class="session-ctx-item" id="sctx-export-json" onclick="ctxExportSession('json')">🧾 Exportieren (JSON)</button>
         <div class="session-ctx-sep"></div>
         <button type="button" class="session-ctx-item danger" id="sctx-delete" onclick="ctxDeleteSession()">🗑 Löschen</button>
     </div>

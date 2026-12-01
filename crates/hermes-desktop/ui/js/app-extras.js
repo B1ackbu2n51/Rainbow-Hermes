@@ -26,6 +26,29 @@ function applyLanguage() {
     map.forEach(([sel, key]) => { const el = document.querySelector(sel); if (el) el.textContent = t(key); });
     const ci = document.getElementById('chat-input'); if (ci) ci.placeholder = t('composer_placeholder');
     const sb = document.getElementById('btn-stop-turn'); if (sb) sb.title = t('stop_btn');
+    const fb = document.getElementById('chat-fork-btn');
+    if (fb) {
+        fb.title = t('chat_fork_tooltip');
+        const lbl = fb.querySelector('.chat-hdr-action-label');
+        if (lbl) lbl.textContent = t('chat_fork_btn');
+    }
+    const eb = document.getElementById('chat-export-btn');
+    if (eb) {
+        eb.title = t('chat_export_tooltip');
+        const lbl = eb.querySelector('.chat-hdr-action-label');
+        if (lbl) lbl.textContent = t('chat_export_btn');
+    }
+    const sctxMap = [
+        ['sctx-fork', '⑂ ', 'fork_session_action'],
+        ['sctx-export-md', '📥 ', 'export_markdown'],
+        ['sctx-export-html', '🌐 ', 'export_html'],
+        ['sctx-export-json', '🧾 ', 'export_json'],
+    ];
+    sctxMap.forEach(([id, icon, key]) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = icon + t(key);
+    });
+    if (typeof updateForkProvenanceBanner === 'function') updateForkProvenanceBanner();
 }
 function cycleLang() {
     const next = getLang() === 'de' ? 'en' : 'de';
@@ -367,21 +390,41 @@ let _inChatSearchMatches = [];
 let _inChatSearchCursor = -1;
 let _activeInChatHitRowId = null;
 
-async function exportActiveSession(format) {
-    const curTab = chatTabs[activeChatTabIndex];
-    if (!curTab || !curTab.sessionId) {
-        if (typeof showButterbarNotice === 'function') showButterbarNotice('Kein aktiver Chat für den Export vorhanden.');
+function toggleChatExportMenu(e) {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    if (typeof closeAllHeaderMenus === 'function') closeAllHeaderMenus('chat-export-menu');
+    const menu = document.getElementById('chat-export-menu');
+    if (menu) menu.classList.toggle('open');
+}
+
+function closeChatExportMenu() {
+    const menu = document.getElementById('chat-export-menu');
+    if (menu) menu.classList.remove('open');
+}
+
+async function exportActiveSession(format, sessionIdOverride) {
+    const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number')
+        ? chatTabs[activeChatTabIndex]
+        : null;
+    const sid = (sessionIdOverride && String(sessionIdOverride).trim()) || (curTab && curTab.sessionId);
+    if (!sid) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(t('export_no_session'));
         return;
     }
-    const fmt = (String(format || 'md').toLowerCase() === 'json') ? 'json' : 'md';
+    const rawFmt = String(format || 'md').trim().toLowerCase();
+    const fmt = (rawFmt === 'json' || rawFmt === 'html' || rawFmt === 'md')
+        ? rawFmt
+        : (rawFmt === 'markdown' ? 'md' : 'md');
     try {
-        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/export?format=${fmt}`);
+        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}`);
         const d = await r.json();
         if (!d.ok) {
             if (typeof showButterbarNotice === 'function') showButterbarNotice('Export fehlgeschlagen: ' + (d.error || '?'));
             return;
         }
-        const mime = fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
+        const mime = fmt === 'html'
+            ? 'text/html;charset=utf-8'
+            : (fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8');
         const blob = new Blob([String(d.content || '')], { type: mime });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -391,9 +434,78 @@ async function exportActiveSession(format) {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1500);
-        if (typeof showButterbarNotice === 'function') showButterbarNotice(`📥 Export gespeichert: ${a.download}`);
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(`📥 ${t('export_saved')}: ${a.download}`);
     } catch (e) {
         if (typeof showButterbarNotice === 'function') showButterbarNotice('Export-Fehler: ' + (e.message || e));
+    }
+}
+
+async function forkActiveSession(customTitle) {
+    const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number')
+        ? chatTabs[activeChatTabIndex]
+        : null;
+    if (!curTab || !curTab.sessionId) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(t('fork_no_session'));
+        return null;
+    }
+    const bodyObj = {};
+    if (typeof customTitle === 'string' && customTitle.trim()) {
+        bodyObj.title = customTitle.trim();
+    }
+    try {
+        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/fork`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyObj)
+        });
+        const d = await res.json().catch(() => ({}));
+        if (d && d.ok && d.session_id) {
+            if (typeof loadSessions === 'function') await loadSessions();
+            if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
+            const title = d.title || bodyObj.title || d.session_id;
+            showToast(`⑂ ${t('fork_toast_done')}: ${title}`);
+            return d;
+        }
+        if (typeof showButterbarNotice === 'function') {
+            showButterbarNotice('Fork fehlgeschlagen: ' + ((d && d.error) || ('HTTP ' + res.status)));
+        }
+        return null;
+    } catch (e) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice('Fork-Fehler: ' + (e.message || e));
+        return null;
+    }
+}
+
+async function forkFromMessageBtn(btn) {
+    const bubble = btn && typeof btn.closest === 'function' ? btn.closest('.msg-bubble') : null;
+    const rowId = bubble && bubble.dataset ? Number(bubble.dataset.rowId) : NaN;
+    const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number')
+        ? chatTabs[activeChatTabIndex]
+        : null;
+    if (!curTab || !curTab.sessionId || !Number.isFinite(rowId) || rowId <= 0) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(t('fork_no_session'));
+        return null;
+    }
+    try {
+        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/fork`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ up_to_message_id: rowId })
+        });
+        const d = await res.json().catch(() => ({}));
+        if (d && d.ok && d.session_id) {
+            if (typeof loadSessions === 'function') await loadSessions();
+            if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
+            showToast(`⑂ ${t('fork_from_msg_toast')}`);
+            return d;
+        }
+        if (typeof showButterbarNotice === 'function') {
+            showButterbarNotice('Fork fehlgeschlagen: ' + ((d && d.error) || ('HTTP ' + res.status)));
+        }
+        return null;
+    } catch (e) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice('Fork-Fehler: ' + (e.message || e));
+        return null;
     }
 }
 
@@ -591,6 +703,7 @@ document.addEventListener('click', () => {
     if (m && m.style.display === 'block') m.style.display = 'none';
     const sm = document.getElementById('session-context-menu');
     if (sm && sm.style.display === 'block') sm.style.display = 'none';
+    closeChatExportMenu();
 });
 async function ctxMenuAction(action) {
     const menu = document.getElementById('msg-context-menu'); if (menu) menu.style.display = 'none';
@@ -629,7 +742,12 @@ async function ctxMenuAction(action) {
         if (action === 'branch') {
             const res = await fetch(API_BASE + '/api/sessions/' + encodeURIComponent(sessionId) + '/branch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message_id: rowId }) });
             const d = await res.json();
-            if (d.ok) { showToast('🌿 Branch erstellt: ' + d.session_id); switchNav('chat'); selectSession(d.session_id); }
+            if (d.ok && d.session_id) {
+                if (typeof loadSessions === 'function') await loadSessions();
+                if (typeof switchNav === 'function') switchNav('chat');
+                if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
+                showToast('🌿 Branch erstellt: ' + (d.title || d.session_id));
+            }
             else showButterbarNotice('Branch fehlgeschlagen: ' + (d.error || '?'));
             return;
         }
@@ -1208,11 +1326,21 @@ async function loadHudTranscript() {
         if (!d.ok || !Array.isArray(d.messages)) { band.innerHTML = '<span style="color:var(--text-secondary);">Keine Nachrichten.</span>'; return; }
         const msgs = d.messages.filter(m => m.role === 'user' || m.role === 'assistant').slice(-3);
         if (!msgs.length) { band.innerHTML = '<span style="color:var(--text-secondary);">Noch keine Nachrichten.</span>'; return; }
-        band.innerHTML = msgs.map(m => `
-            <div style="display:flex; gap:0.4rem; padding:2px 0;">
+        band.innerHTML = msgs.map(m => {
+            const hudTs = (typeof formatChatTimestamp === 'function')
+                ? formatChatTimestamp(m.timestamp, { fallbackNow: true })
+                : null;
+            const hudTsHtml = hudTs
+                ? `<span class="msg-timestamp hud-msg-timestamp" title="${escapeHtml(hudTs.full)}">🕒 ${escapeHtml(hudTs.label)}</span>`
+                : '';
+            const rawContent = String(m.text ?? m.content ?? '');
+            return `
+            <div style="display:flex; align-items:center; gap:0.4rem; padding:2px 0;">
                 <span>${m.role === 'user' ? '🧑' : '🤖'}</span>
-                <span style="color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(String(m.text ?? m.content ?? ''))}">${escapeHtml(String(m.text ?? m.content ?? '').slice(0, 120))}</span>
-            </div>`).join('');
+                ${hudTsHtml}
+                <span style="color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;" title="${escapeHtml(rawContent)}">${escapeHtml(rawContent.slice(0, 120))}</span>
+            </div>`;
+        }).join('');
     } catch { band.innerHTML = '<span style="color:var(--danger);">Transcript laden fehlgeschlagen</span>'; }
 }
 // WP-8.3a: Drag & Drop der HUD-Surface (Pointer-Events, Position in localStorage).

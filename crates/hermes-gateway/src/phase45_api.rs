@@ -926,18 +926,45 @@ pub async fn sessions_search_handler(
 
 #[derive(Deserialize)]
 pub struct BranchReq {
-    message_id: i64,
+    pub message_id: i64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
-/// POST /api/sessions/{id}/branch {message_id} — neue Session als Zweig bis zur Message.
+/// POST /api/sessions/{id}/branch {message_id, title?, model?} — neue Session als Zweig bis zur Message.
 pub async fn sessions_branch_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<BranchReq>,
 ) -> Json<Value> {
     let new_id = format!("{}-b{}", id, chrono::Utc::now().timestamp_millis());
-    match state.db.branch_session(&id, &new_id, req.message_id) {
-        Ok(copied) => Json(json!({ "ok": true, "session_id": new_id, "copied_messages": copied })),
+    match state.db.fork_session_with_options(
+        &id,
+        &new_id,
+        Some(req.message_id),
+        req.title.as_deref(),
+        req.model.as_deref(),
+    ) {
+        Ok((copied, title)) => {
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "sessions_changed",
+                    "session_id": new_id,
+                    "parent_session_id": id,
+                })
+                .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "session_id": new_id,
+                "parent_session_id": id,
+                "title": title,
+                "messages_copied": copied,
+                "copied_messages": copied,
+            }))
+        }
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -958,9 +985,48 @@ pub struct ImportReq {
     path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct SessionExportQuery {
     pub format: Option<String>,
+    pub include_tools: Option<bool>,
+    pub include_reasoning: Option<bool>,
+    pub redact: Option<bool>,
+}
+
+/// Optionen für den gemeinsamen Session-Export (REST, JSON-RPC und Offline-CLI).
+#[derive(Debug, Clone)]
+pub struct SessionExportOptions {
+    pub format: String,
+    pub include_tools: bool,
+    pub include_reasoning: bool,
+    pub redact: bool,
+}
+
+impl Default for SessionExportOptions {
+    fn default() -> Self {
+        Self {
+            format: "md".to_string(),
+            include_tools: true,
+            include_reasoning: true,
+            redact: true,
+        }
+    }
+}
+
+/// Strenges HTML-Escaping für den selbsttragenden HTML5-Session-Export (Zero-XSS).
+pub fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn sanitize_export_slug(raw: &str) -> String {
@@ -987,51 +1053,90 @@ fn sanitize_export_slug(raw: &str) -> String {
     }
 }
 
-/// GET /api/sessions/{id}/export?format=md|json — Session als Markdown oder JSON exportieren.
-pub async fn sessions_export_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Query(q): Query<SessionExportQuery>,
-) -> Json<Value> {
-    let format = q
-        .format
-        .as_deref()
-        .unwrap_or("md")
-        .trim()
-        .to_ascii_lowercase();
-    let messages = match state.db.get_messages_with_ids(&id) {
-        Ok(m) => m,
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+/// Gemeinsamer Session-Export (`md` | `markdown` | `json` | `html`) mit optionaler
+/// Tool-/Reasoning-Filterung und Secret-Redaction (`GuardrailConfig::default().redact_output`).
+pub fn build_session_export(
+    db: &StateDb,
+    id: &str,
+    opts: &SessionExportOptions,
+) -> Result<Value, String> {
+    let raw_fmt = opts.format.trim().to_ascii_lowercase();
+    let format = match raw_fmt.as_str() {
+        "" | "md" | "markdown" => "md",
+        "json" => "json",
+        "html" => "html",
+        other => {
+            return Err(format!(
+                "Nicht unterstütztes Export-Format '{}' (erlaubt: md, markdown, json, html)",
+                other
+            ));
+        }
     };
-    let metas = state.db.get_session_message_metas(&id).unwrap_or_default();
-    let session_summary = state
-        .db
-        .list_sessions()
-        .ok()
-        .and_then(|list| list.into_iter().find(|s| s.id == id));
+
+    let messages = db.get_messages_with_ids(id).map_err(|e| e.to_string())?;
+    let metas = db.get_session_message_metas(id).unwrap_or_default();
+    let session_summary = db.get_session_summary(id).ok().flatten();
     let title = session_summary
         .as_ref()
         .and_then(|s| s.title.clone())
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| format!("Session {}", id));
-    let (in_tok, out_tok, last_pt, api_calls) =
-        state.db.get_session_token_details(&id).unwrap_or((0, 0, 0, 0));
+    let parent_session_id = session_summary
+        .as_ref()
+        .and_then(|s| s.parent_session_id.clone())
+        .filter(|p| !p.trim().is_empty());
+    let (in_tok, out_tok, last_pt, api_calls) = db
+        .get_session_token_details(id)
+        .unwrap_or((0, 0, 0, 0));
     let slug = sanitize_export_slug(&title);
+    let exported_at = chrono::Utc::now();
+
+    let guard = hermes_tools::GuardrailConfig::default();
+    let maybe_redact = |raw: &str| -> String {
+        if opts.redact {
+            guard.redact_output(raw)
+        } else {
+            raw.to_string()
+        }
+    };
 
     if format == "json" {
         let export_msgs: Vec<Value> = messages
             .iter()
+            .filter(|(_, m)| opts.include_tools || m.role != hermes_types::Role::Tool)
             .map(|(row_id, m)| {
                 let meta = metas.get(row_id);
+                let content = m.content.as_deref().map(maybe_redact);
+                let reasoning = if opts.include_reasoning {
+                    m.reasoning.as_deref().map(maybe_redact)
+                } else {
+                    None
+                };
+                let tool_calls = if opts.include_tools {
+                    m.tool_calls.as_ref().map(|tcs| {
+                        tcs.iter()
+                            .map(|tc| hermes_types::ToolCall {
+                                id: tc.id.clone(),
+                                call_type: tc.call_type.clone(),
+                                function: hermes_types::FunctionCall {
+                                    name: tc.function.name.clone(),
+                                    arguments: maybe_redact(&tc.function.arguments),
+                                },
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    None
+                };
                 json!({
                     "row_id": row_id,
                     "id": m.id,
                     "role": m.role,
-                    "content": m.content,
-                    "reasoning": m.reasoning,
-                    "tool_calls": m.tool_calls,
-                    "tool_call_id": m.tool_call_id,
-                    "tool_name": m.name,
+                    "content": content,
+                    "reasoning": reasoning,
+                    "tool_calls": tool_calls,
+                    "tool_call_id": if opts.include_tools { m.tool_call_id.clone() } else { None },
+                    "tool_name": if opts.include_tools { m.name.clone() } else { None },
                     "timestamp": m.timestamp.to_rfc3339(),
                     "model": meta.and_then(|mt| mt.model.clone()),
                     "prompt_tokens": meta.and_then(|mt| mt.prompt_tokens),
@@ -1040,10 +1145,10 @@ pub async fn sessions_export_handler(
                 })
             })
             .collect();
-        let payload = json!({
+        let mut payload = json!({
             "session_id": id,
             "title": title,
-            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "exported_at": exported_at.to_rfc3339(),
             "usage": {
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
@@ -1053,8 +1158,14 @@ pub async fn sessions_export_handler(
             },
             "messages": export_msgs,
         });
-        let content = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-        return Json(json!({
+        if let Some(ref pid) = parent_session_id
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("parent_session_id".to_string(), Value::String(pid.clone()));
+        }
+        let content =
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        return Ok(json!({
             "ok": true,
             "format": "json",
             "session_id": id,
@@ -1063,12 +1174,168 @@ pub async fn sessions_export_handler(
         }));
     }
 
+    if format == "html" {
+        let mut html = String::with_capacity(4096);
+        let safe_title = escape_html(&title);
+        let safe_sid = escape_html(id);
+        let exported_str = escape_html(&exported_at.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+        html.push_str("<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n<meta charset=\"utf-8\">\n");
+        html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+        html.push_str(&format!("<title>{safe_title} — Hermes Export</title>\n"));
+        html.push_str(
+            "<style>\n\
+:root { color-scheme: light dark; --bg: #f8fafc; --fg: #0f172a; --card: #ffffff; --border: #e2e8f0; --muted: #475569; --accent: #2563eb; --code-bg: #f1f5f9; --badge-user: #dbeafe; --badge-user-fg: #1d4ed8; --badge-asst: #ede9fe; --badge-asst-fg: #6d28d9; --badge-tool: #dcfce7; --badge-tool-fg: #15803d; }\n\
+@media (prefers-color-scheme: dark) { :root { --bg: #0b1120; --fg: #e2e8f0; --card: #111827; --border: #1f2937; --muted: #94a3b8; --accent: #60a5fa; --code-bg: #1e293b; --badge-user: #1e3a8a; --badge-user-fg: #bfdbfe; --badge-asst: #3b0764; --badge-asst-fg: #ddd6fe; --badge-tool: #14532d; --badge-tool-fg: #bbf7d0; } }\n\
+* { box-sizing: border-box; }\n\
+body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.55; }\n\
+.wrap { max-width: 920px; margin: 0 auto; }\n\
+header { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 20px; }\n\
+header h1 { margin: 0 0 10px 0; font-size: 1.35rem; }\n\
+.meta-grid { display: flex; flex-wrap: wrap; gap: 12px 20px; font-size: 0.88rem; color: var(--muted); }\n\
+.meta-grid code { background: var(--code-bg); padding: 1px 6px; border-radius: 4px; color: var(--fg); }\n\
+.msg { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; margin-bottom: 14px; }\n\
+.msg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }\n\
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }\n\
+.badge-user { background: var(--badge-user); color: var(--badge-user-fg); }\n\
+.badge-assistant { background: var(--badge-asst); color: var(--badge-asst-fg); }\n\
+.badge-tool { background: var(--badge-tool); color: var(--badge-tool-fg); }\n\
+.badge-system { background: var(--code-bg); color: var(--muted); }\n\
+.ts { font-size: 0.8rem; color: var(--muted); }\n\
+.content { white-space: pre-wrap; word-break: break-word; }\n\
+details { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; background: var(--code-bg); }\n\
+details summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }\n\
+pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.85rem; }\n\
+.msg-foot { margin-top: 10px; font-size: 0.8rem; color: var(--muted); }\n\
+</style>\n</head>\n<body>\n<div class=\"wrap\">\n<header>\n",
+        );
+        html.push_str(&format!("<h1>{safe_title}</h1>\n<div class=\"meta-grid\">\n"));
+        html.push_str(&format!("<span>Session-ID: <code>{safe_sid}</code></span>\n"));
+        if let Some(ref pid) = parent_session_id {
+            html.push_str(&format!(
+                "<span>Parent-Session: <code>{}</code></span>\n",
+                escape_html(pid)
+            ));
+        }
+        html.push_str(&format!("<span>Exportiert: {exported_str}</span>\n"));
+        html.push_str(&format!(
+            "<span>Nutzung: {} in / {} out ({} tok &middot; {} API-Calls)</span>\n",
+            in_tok,
+            out_tok,
+            in_tok.saturating_add(out_tok),
+            api_calls
+        ));
+        html.push_str("</div>\n</header>\n<main>\n");
+
+        for (row_id, m) in &messages {
+            if !opts.include_tools && m.role == hermes_types::Role::Tool {
+                continue;
+            }
+            if m.role == hermes_types::Role::System {
+                continue;
+            }
+            let ts = escape_html(&m.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+            let meta = metas.get(row_id);
+            let (badge_cls, role_label) = match m.role {
+                hermes_types::Role::User => ("badge-user", "Nutzer"),
+                hermes_types::Role::Assistant => ("badge-assistant", "Hermes"),
+                hermes_types::Role::Tool => ("badge-tool", "Tool"),
+                hermes_types::Role::System => ("badge-system", "System"),
+            };
+            html.push_str("<article class=\"msg\">\n");
+            html.push_str(&format!(
+                "<div class=\"msg-head\"><span class=\"badge {badge_cls}\">{role_label}</span><span class=\"ts\">{ts}</span></div>\n"
+            ));
+            match m.role {
+                hermes_types::Role::User => {
+                    if let Some(c) = m.content.as_deref() {
+                        let safe = escape_html(&maybe_redact(c.trim()));
+                        html.push_str(&format!("<div class=\"content\">{safe}</div>\n"));
+                    }
+                }
+                hermes_types::Role::Assistant => {
+                    if opts.include_reasoning
+                        && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        let safe_r = escape_html(&maybe_redact(r.trim()));
+                        html.push_str(&format!(
+                            "<details><summary>Denkprozess / CoT</summary><pre>{safe_r}</pre></details>\n"
+                        ));
+                    }
+                    if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let safe_c = escape_html(&maybe_redact(c.trim()));
+                        html.push_str(&format!("<div class=\"content\">{safe_c}</div>\n"));
+                    }
+                    if opts.include_tools
+                        && let Some(tcs) = &m.tool_calls
+                        && !tcs.is_empty()
+                    {
+                        let names: Vec<String> = tcs
+                            .iter()
+                            .map(|tc| escape_html(&tc.function.name))
+                            .collect();
+                        html.push_str(&format!(
+                            "<details><summary>Werkzeug-Aufrufe ({}): {}</summary>",
+                            tcs.len(),
+                            names.join(", ")
+                        ));
+                        for tc in tcs {
+                            let safe_name = escape_html(&tc.function.name);
+                            let safe_args = escape_html(&maybe_redact(&tc.function.arguments));
+                            html.push_str(&format!("<pre>{safe_name}({safe_args})</pre>"));
+                        }
+                        html.push_str("</details>\n");
+                    }
+                    if let Some(mt) = meta {
+                        let mut parts = Vec::new();
+                        if let Some(pt) = mt.prompt_tokens {
+                            let ct = mt.completion_tokens.unwrap_or(0);
+                            parts.push(format!("{} in / {} out tok", pt, ct));
+                        }
+                        if let Some(tps_val) = mt.tps {
+                            parts.push(format!("{:.1} tok/s", tps_val));
+                        }
+                        if let Some(ref model_name) = mt.model {
+                            parts.push(escape_html(model_name));
+                        }
+                        if !parts.is_empty() {
+                            html.push_str(&format!(
+                                "<div class=\"msg-foot\">{}</div>\n",
+                                parts.join(" &middot; ")
+                            ));
+                        }
+                    }
+                }
+                hermes_types::Role::Tool => {
+                    let tname = escape_html(m.name.as_deref().unwrap_or("tool"));
+                    let safe_out =
+                        escape_html(&maybe_redact(m.content.as_deref().unwrap_or("").trim()));
+                    html.push_str(&format!(
+                        "<details><summary>Tool-Ergebnis: {tname}</summary><pre>{safe_out}</pre></details>\n"
+                    ));
+                }
+                hermes_types::Role::System => {}
+            }
+            html.push_str("</article>\n");
+        }
+        html.push_str("</main>\n</div>\n</body>\n</html>\n");
+        return Ok(json!({
+            "ok": true,
+            "format": "html",
+            "session_id": id,
+            "filename": format!("hermes-{}.html", slug),
+            "content": html,
+        }));
+    }
+
     let mut md = String::new();
     md.push_str(&format!("# {}\n\n", title));
+    md.push_str(&format!("- **Session-ID:** `{}`\n", id));
+    if let Some(ref pid) = parent_session_id {
+        md.push_str(&format!("- **Parent-Session:** `{}`\n", pid));
+    }
     md.push_str(&format!(
-        "- **Session-ID:** `{}`\n- **Exportiert:** {}\n- **Nutzung gesamt:** {} in / {} out ({} tok · {} API-Calls)\n\n---\n\n",
-        id,
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+        "- **Exportiert:** {}\n- **Nutzung gesamt:** {} in / {} out ({} tok · {} API-Calls)\n\n---\n\n",
+        exported_at.format("%Y-%m-%d %H:%M:%S UTC"),
         in_tok,
         out_tok,
         in_tok.saturating_add(out_tok),
@@ -1081,22 +1348,25 @@ pub async fn sessions_export_handler(
             hermes_types::Role::User => {
                 md.push_str(&format!("## 👤 Nutzer · *{}*\n\n", ts));
                 if let Some(c) = &m.content {
-                    md.push_str(c.trim());
+                    md.push_str(&maybe_redact(c.trim()));
                     md.push_str("\n\n");
                 }
             }
             hermes_types::Role::Assistant => {
                 md.push_str(&format!("## ☤ Hermes · *{}*\n\n", ts));
-                if let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty()) {
+                if opts.include_reasoning
+                    && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
+                {
                     md.push_str("<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n");
-                    md.push_str(r.trim());
+                    md.push_str(&maybe_redact(r.trim()));
                     md.push_str("\n\n</details>\n\n");
                 }
                 if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                    md.push_str(c.trim());
+                    md.push_str(&maybe_redact(c.trim()));
                     md.push_str("\n\n");
                 }
-                if let Some(tcs) = &m.tool_calls
+                if opts.include_tools
+                    && let Some(tcs) = &m.tool_calls
                     && !tcs.is_empty()
                 {
                     md.push_str("**Aufgerufene Werkzeuge:** ");
@@ -1122,23 +1392,45 @@ pub async fn sessions_export_handler(
                 }
             }
             hermes_types::Role::Tool => {
+                if !opts.include_tools {
+                    continue;
+                }
                 let tname = m.name.as_deref().unwrap_or("tool");
+                let redacted_out = maybe_redact(m.content.as_deref().unwrap_or("").trim());
                 md.push_str(&format!(
                     "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n```text\n{}\n```\n\n</details>\n\n",
-                    tname,
-                    m.content.as_deref().unwrap_or("").trim()
+                    tname, redacted_out
                 ));
             }
             hermes_types::Role::System => {}
         }
     }
-    Json(json!({
+    Ok(json!({
         "ok": true,
         "format": "md",
         "session_id": id,
         "filename": format!("hermes-{}.md", slug),
         "content": md,
     }))
+}
+
+/// GET /api/sessions/{id}/export?format=md|markdown|json|html&include_tools=true&include_reasoning=true&redact=true
+pub async fn sessions_export_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<SessionExportQuery>,
+) -> Json<Value> {
+    let opts = SessionExportOptions {
+        format: q.format.unwrap_or_else(|| "md".to_string()),
+        include_tools: q.include_tools.unwrap_or(true),
+        include_reasoning: q.include_reasoning.unwrap_or(true),
+        redact: q.redact.unwrap_or(true),
+    };
+    let db = state.db.current();
+    match build_session_export(&db, &id, &opts) {
+        Ok(val) => Json(val),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 /// POST /api/sessions/import {path} — Sessions aus einer anderen state.db importieren.
@@ -1648,7 +1940,10 @@ mod tests {
         let Json(md_res) = sessions_export_handler(
             State(state.clone()),
             Path("exp_s1".into()),
-            Query(SessionExportQuery { format: Some("md".into()) }),
+            Query(SessionExportQuery {
+                format: Some("md".into()),
+                ..Default::default()
+            }),
         )
         .await;
         assert_eq!(md_res["ok"], true);
@@ -1662,7 +1957,10 @@ mod tests {
         let Json(json_res) = sessions_export_handler(
             State(state),
             Path("exp_s1".into()),
-            Query(SessionExportQuery { format: Some("json".into()) }),
+            Query(SessionExportQuery {
+                format: Some("json".into()),
+                ..Default::default()
+            }),
         )
         .await;
         assert_eq!(json_res["ok"], true);

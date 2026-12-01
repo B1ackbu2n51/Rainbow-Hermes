@@ -95,10 +95,45 @@ pub struct StatusInfo {
     pub session_id: String,
 }
 
+/// Liefert die aktuelle UTC-Uhrzeit als `HH:MM` (ohne zusätzliche Crate-Abhängigkeit).
+pub fn current_hhmm() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hour = (secs / 3600) % 24;
+    let min = (secs / 60) % 60;
+    format!("{hour:02}:{min:02}")
+}
+
+/// Extrahiert `HH:MM` aus einem ISO-8601/RFC-3339-Timestamp (z. B. `2026-12-01T14:35:12Z`).
+pub fn format_hhmm_from_iso(raw: &str) -> Option<String> {
+    let sep_idx = raw.find('T').or_else(|| raw.find(' '))?;
+    let time_part = raw.get(sep_idx + 1..)?;
+    let hhmm = time_part.get(..5)?;
+    let b = hhmm.as_bytes();
+    if b.len() == 5
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+    {
+        let h: u8 = hhmm[..2].parse().ok()?;
+        let m: u8 = hhmm[3..5].parse().ok()?;
+        if h < 24 && m < 60 {
+            return Some(hhmm.to_string());
+        }
+    }
+    None
+}
+
 /// Der komplette TUI-Zustand.
 #[derive(Debug, Default)]
 pub struct TuiState {
     pub transcript: Vec<TranscriptItem>,
+    /// Parallele `[HH:MM]`-Timestamps je Transkript-Eintrag (kompatibel zu direktem `transcript.push`).
+    pub transcript_timestamps: Vec<String>,
     pub input: String,
     pub mode: Mode,
     pub sessions: Vec<SessionInfo>,
@@ -117,10 +152,33 @@ pub struct TuiState {
 impl TuiState {
     pub fn new() -> Self {
         let mut s = Self::default();
-        s.transcript.push(TranscriptItem::System(
-            "Hermes TUI — Enter senden · Esc abbrechen · s Sessions · q beenden".into(),
+        s.push_transcript(TranscriptItem::System(
+            "Hermes TUI — Enter senden · Esc abbrechen · s Sessions · /fork · /export · q beenden"
+                .into(),
         ));
         s
+    }
+
+    /// Hängt einen Eintrag mit aktuellem `HH:MM`-Timestamp ans Transkript an.
+    pub fn push_transcript(&mut self, item: TranscriptItem) {
+        self.push_transcript_with_ts(item, current_hhmm());
+    }
+
+    /// Hängt einen Eintrag mit explizitem `HH:MM`-Timestamp ans Transkript an.
+    pub fn push_transcript_with_ts(&mut self, item: TranscriptItem, hhmm: impl Into<String>) {
+        while self.transcript_timestamps.len() < self.transcript.len() {
+            self.transcript_timestamps.push(String::new());
+        }
+        self.transcript.push(item);
+        self.transcript_timestamps.push(hhmm.into());
+    }
+
+    /// Liefert den nicht-leeren `HH:MM`-Timestamp für Transkript-Index `idx`, falls vorhanden.
+    pub fn timestamp_for(&self, idx: usize) -> Option<&str> {
+        self.transcript_timestamps
+            .get(idx)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     /// Sendet einen Prompt und schaltet auf Turn-Aktiv.
@@ -129,7 +187,7 @@ impl TuiState {
         if prompt.is_empty() {
             return None;
         }
-        self.transcript.push(TranscriptItem::User(prompt.to_string()));
+        self.push_transcript(TranscriptItem::User(prompt.to_string()));
         self.input.clear();
         self.status.turn_active = true;
         self.got_deltas_this_turn = false;
@@ -237,7 +295,7 @@ impl TuiState {
                     self.got_deltas_this_turn = true;
                     match self.transcript.last_mut() {
                         Some(TranscriptItem::Assistant(buf)) => buf.push_str(delta),
-                        _ => self.transcript.push(TranscriptItem::Assistant(delta.to_string())),
+                        _ => self.push_transcript(TranscriptItem::Assistant(delta.to_string())),
                     }
                 }
                 vec![]
@@ -250,7 +308,7 @@ impl TuiState {
                     .or_else(|| payload["preview"].as_str())
                     .unwrap_or("")
                     .to_string();
-                self.transcript.push(TranscriptItem::ToolCall { name, args, output: None });
+                self.push_transcript(TranscriptItem::ToolCall { name, args, output: None });
                 vec![]
             }
             "tool_result" | "tool.complete" => {
@@ -277,7 +335,7 @@ impl TuiState {
                         payload["response"].as_str().or_else(|| payload["text"].as_str())
                         && !resp.trim().is_empty()
                     {
-                        self.transcript.push(TranscriptItem::Assistant(resp.to_string()));
+                        self.push_transcript(TranscriptItem::Assistant(resp.to_string()));
                     }
                 vec![]
             }
@@ -286,7 +344,7 @@ impl TuiState {
                 if let Some(err) =
                     payload["error"].as_str().or_else(|| payload["message"].as_str())
                 {
-                    self.transcript.push(TranscriptItem::System(format!("Fehler: {err}")));
+                    self.push_transcript(TranscriptItem::System(format!("Fehler: {err}")));
                 }
                 vec![]
             }
@@ -324,7 +382,7 @@ impl TuiState {
                     .or_else(|| payload["summary"].as_str())
                     .unwrap_or("")
                     .to_string();
-                self.transcript.push(TranscriptItem::System(format!(
+                self.push_transcript(TranscriptItem::System(format!(
                     "Approval nötig: {tool} — {summary}"
                 )));
                 if !id.is_empty() {
@@ -347,7 +405,7 @@ impl TuiState {
                     .to_string();
                 let questions = payload["questions"].as_array().cloned().unwrap_or_default();
                 if !id.is_empty() && !questions.is_empty() {
-                    self.transcript.push(TranscriptItem::System(format!(
+                    self.push_transcript(TranscriptItem::System(format!(
                         "Clarify nötig: {} {}",
                         questions.len(),
                         if questions.len() == 1 { "Frage" } else { "Fragen" }
@@ -372,10 +430,14 @@ impl TuiState {
         for m in msgs {
             let role = m["role"].as_str().unwrap_or("");
             let content = m["content"].as_str().unwrap_or("").to_string();
+            let ts = m["timestamp"]
+                .as_str()
+                .and_then(format_hhmm_from_iso)
+                .unwrap_or_else(current_hhmm);
             match role {
-                "user" => self.transcript.push(TranscriptItem::User(content)),
+                "user" => self.push_transcript_with_ts(TranscriptItem::User(content), ts),
                 "assistant" if !content.is_empty() => {
-                    self.transcript.push(TranscriptItem::Assistant(content))
+                    self.push_transcript_with_ts(TranscriptItem::Assistant(content), ts)
                 }
                 _ => {} // system/tool-Messages im Snapshot überspringen (Konsistenz)
             }
@@ -414,7 +476,8 @@ impl TuiState {
                 }
                 Key::Enter => {
                     let text = std::mem::take(&mut self.input);
-                    match text.trim() {
+                    let trimmed = text.trim();
+                    match trimmed {
                         "/model" => {
                             self.mode = Mode::ModelPicker { options: vec![], cursor: 0, filter: String::new() };
                             return (vec![Outgoing::new("model.options", json!({}))], false);
@@ -433,6 +496,62 @@ impl TuiState {
                             return (vec![Outgoing::new("session.list", json!({}))], false);
                         }
                         _ => {}
+                    }
+                    if trimmed == "/fork" || trimmed.starts_with("/fork ") {
+                        let sid = self.status.session_id.trim().to_string();
+                        if sid.is_empty() {
+                            self.push_transcript(TranscriptItem::System(
+                                "Kein aktiver Chat zum Forken vorhanden.".into(),
+                            ));
+                            return (vec![], false);
+                        }
+                        let custom_title = trimmed
+                            .strip_prefix("/fork")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        return (
+                            vec![Outgoing::new(
+                                "sessions.fork",
+                                json!({ "session_id": sid, "title": custom_title }),
+                            )],
+                            false,
+                        );
+                    }
+                    if trimmed == "/export" || trimmed.starts_with("/export ") {
+                        let sid = self.status.session_id.trim().to_string();
+                        if sid.is_empty() {
+                            self.push_transcript(TranscriptItem::System(
+                                "Kein aktiver Chat zum Exportieren vorhanden.".into(),
+                            ));
+                            return (vec![], false);
+                        }
+                        let raw_fmt = trimmed
+                            .strip_prefix("/export")
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let fmt = if raw_fmt.is_empty() {
+                            "md".to_string()
+                        } else if matches!(raw_fmt.as_str(), "md" | "markdown" | "html" | "json") {
+                            if raw_fmt == "markdown" {
+                                "md".to_string()
+                            } else {
+                                raw_fmt
+                            }
+                        } else {
+                            self.push_transcript(TranscriptItem::System(format!(
+                                "Unbekanntes Export-Format '{raw_fmt}' (erlaubt: md, html, json)."
+                            )));
+                            return (vec![], false);
+                        };
+                        return (
+                            vec![Outgoing::new(
+                                "sessions.export",
+                                json!({ "session_id": sid, "format": fmt }),
+                            )],
+                            false,
+                        );
                     }
                     match self.submit_prompt(&text) {
                         Some(req) => (vec![req], false),

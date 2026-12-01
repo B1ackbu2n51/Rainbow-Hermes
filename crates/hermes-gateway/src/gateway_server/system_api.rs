@@ -19,6 +19,7 @@ impl AppState {
             || lower.starts_with("tts.providers.")
             || lower.starts_with("stt.providers.")
             || lower.starts_with("shell_hooks")
+            || lower.starts_with("security.untrusted_stage2.")
             || matches!(
                 lower.as_str(),
                 "local_runtime.command"
@@ -39,6 +40,7 @@ impl AppState {
                     | "security.allow_private_urls"
                     | "security.allow_auto_computer_use"
                     | "security.allow_auto_remote_exec"
+                    | "security.untrusted_stage2"
                     | "vault.locked"
                     | "vault.passphrase_hash"
                     | "plugins.roots"

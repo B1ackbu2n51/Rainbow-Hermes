@@ -1186,6 +1186,180 @@ use hermes_types::{Message, Role, ToolCall};
     }
 
     #[test]
+    fn fork_session_preserves_attachments_tool_counts_and_generates_fresh_uids() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_att_src", "chat", Some("qwen3"))?;
+        let att = hermes_types::Attachment {
+            name: Some("diagram.png".to_string()),
+            mime: Some("image/png".to_string()),
+            data_url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            text_content: None,
+            size: Some(128),
+            local_path: None,
+        };
+        let u_msg = Message {
+            id: "orig-uid-user".to_string(),
+            role: Role::User,
+            content: Some("Analysiere dieses Bild".to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: Some(vec![att.clone()]),
+            timestamp: chrono::Utc::now(),
+        };
+        let a_msg = Message {
+            id: "orig-uid-asst".to_string(),
+            role: Role::Assistant,
+            content: Some("Prüfe Datei".to_string()),
+            reasoning: Some("Schritt 1".to_string()),
+            tool_calls: Some(vec![ToolCall {
+                id: "tc_1".to_string(),
+                call_type: "function".to_string(),
+                function: hermes_types::FunctionCall {
+                    name: "fs_read".to_string(),
+                    arguments: r#"{"path":"README.md"}"#.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("s_att_src", &u_msg)?;
+        db.append_message("s_att_src", &a_msg)?;
+
+        let (copied, title) =
+            db.fork_session_with_options("s_att_src", "s_att_fork", None, None, None)?;
+        assert_eq!(copied, 2);
+        assert_eq!(title, "s_att_src (Fork)");
+
+        let forked_msgs = db.get_messages("s_att_fork")?;
+        assert_eq!(forked_msgs.len(), 2);
+        assert_ne!(forked_msgs[0].id, "orig-uid-user");
+        assert_ne!(forked_msgs[1].id, "orig-uid-asst");
+        assert_ne!(forked_msgs[0].id, forked_msgs[1].id);
+        let got_atts = forked_msgs[0]
+            .attachments
+            .as_ref()
+            .expect("attachments must be preserved on fork");
+        assert_eq!(got_atts.len(), 1);
+        assert_eq!(got_atts[0], att);
+
+        let conn = db.conn.lock();
+        let (msg_cnt, tc_cnt): (i64, i64) = conn.query_row(
+            "SELECT message_count, tool_call_count FROM sessions WHERE id = 's_att_fork'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(msg_cnt, 2);
+        assert_eq!(tc_cnt, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_excludes_deactivated_messages() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_act_src", "chat", Some("qwen3"))?;
+        let r1 = db.append_message("s_act_src", &msg("m1", Role::User, "keep-1"))?;
+        let r2 = db.append_message("s_act_src", &msg("m2", Role::Assistant, "soft-deleted"))?;
+        let _r3 = db.append_message("s_act_src", &msg("m3", Role::User, "keep-2"))?;
+        assert!(r1 < r2);
+        db.deactivate_messages("s_act_src", &[r2])?;
+
+        let (copied, _title) =
+            db.fork_session_with_options("s_act_src", "s_act_fork", None, None, None)?;
+        assert_eq!(copied, 2);
+        let msgs = db.get_messages("s_act_fork")?;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content.as_deref(), Some("keep-1"));
+        assert_eq!(msgs[1].content.as_deref(), Some("keep-2"));
+        let summary = db.get_session_summary("s_act_fork")?.unwrap();
+        assert_eq!(summary.message_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_copies_message_meta_to_new_row_ids() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_meta_src", "chat", Some("qwen3"))?;
+        let old_row_id =
+            db.append_message("s_meta_src", &msg("mm1", Role::Assistant, "Antwort mit Meta"))?;
+        db.set_message_meta(
+            old_row_id,
+            &MessageMeta {
+                model: Some("qwen3.5-27b".to_string()),
+                prompt_tokens: Some(800),
+                completion_tokens: Some(200),
+                tps: Some(42.5),
+            },
+        )?;
+
+        let (copied, _) =
+            db.fork_session_with_options("s_meta_src", "s_meta_fork", None, None, None)?;
+        assert_eq!(copied, 1);
+
+        let forked_with_ids = db.get_messages_with_ids("s_meta_fork")?;
+        assert_eq!(forked_with_ids.len(), 1);
+        let new_row_id = forked_with_ids[0].0;
+        assert_ne!(new_row_id, old_row_id);
+
+        let metas = db.get_session_message_metas("s_meta_fork")?;
+        let got = metas
+            .get(&new_row_id)
+            .expect("copied message_meta must exist under new_row_id");
+        assert_eq!(got.model.as_deref(), Some("qwen3.5-27b"));
+        assert_eq!(got.prompt_tokens, Some(800));
+        assert_eq!(got.completion_tokens, Some(200));
+        assert_eq!(got.tps, Some(42.5));
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_derives_human_title_custom_title_and_model_override() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_title_src", "chat", Some("qwen3-base"))?;
+        db.update_session_title("s_title_src", "Architektur-Review")?;
+        let r1 = db.append_message("s_title_src", &msg("t1", Role::User, "eins"))?;
+        let _r2 = db.append_message("s_title_src", &msg("t2", Role::Assistant, "zwei"))?;
+
+        // Default Fork title & inherited model
+        let (c_fork, t_fork) =
+            db.fork_session_with_options("s_title_src", "s_fork_1", None, None, None)?;
+        assert_eq!(c_fork, 2);
+        assert_eq!(t_fork, "Architektur-Review (Fork)");
+        let s_fork = db.get_session_summary("s_fork_1")?.unwrap();
+        assert_eq!(s_fork.source, "fork");
+        assert_eq!(s_fork.model.as_deref(), Some("qwen3-base"));
+        assert_eq!(s_fork.title.as_deref(), Some("Architektur-Review (Fork)"));
+        assert_eq!(s_fork.parent_session_id.as_deref(), Some("s_title_src"));
+
+        // Default Branch title when up_to_message_id is Some
+        let (c_branch, t_branch) =
+            db.fork_session_with_options("s_title_src", "s_branch_1", Some(r1), None, None)?;
+        assert_eq!(c_branch, 1);
+        assert_eq!(t_branch, "Architektur-Review (Branch)");
+        let s_branch = db.get_session_summary("s_branch_1")?.unwrap();
+        assert_eq!(s_branch.source, "branch");
+        assert_eq!(s_branch.title.as_deref(), Some("Architektur-Review (Branch)"));
+
+        // Custom title (trimmed) + model_override
+        let (c_custom, t_custom) = db.fork_session_with_options(
+            "s_title_src",
+            "s_custom_1",
+            Some(r1),
+            Some("  Experiment Alpha  "),
+            Some("gpt-5-turbo"),
+        )?;
+        assert_eq!(c_custom, 1);
+        assert_eq!(t_custom, "Experiment Alpha");
+        let s_custom = db.get_session_summary("s_custom_1")?.unwrap();
+        assert_eq!(s_custom.title.as_deref(), Some("Experiment Alpha"));
+        assert_eq!(s_custom.model.as_deref(), Some("gpt-5-turbo"));
+        Ok(())
+    }
+
+    #[test]
     fn delivery_ledger_roundtrip_and_failure_status() -> Result<()> {
         let db = StateDb::open_in_memory()?;
         let d_fail = db.record_platform_delivery("telegram", "chat-1", Some("u-1"), "msg1")?;

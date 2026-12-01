@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,510` literal tests, `0` macros), `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`/`--live`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,546` literal tests, `0` macros), `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`/`--live`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -41,7 +41,7 @@ Hermes_rust/
 ├── Cargo.toml, Cargo.lock     # Workspace deps & lockfile
 ├── build.ps1                  # MinGW release build, installer payload sync & .\bin\ deploy
 ├── crates/
-│   ├── hermes-agent/          # AgentLoop, turn_loop, tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, soak_harness, command_registry, native_plugins, eval_batch, rl_env
+│   ├── hermes-agent/          # AgentLoop, turn_loop, untrusted_shield (Stage-2), tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, soak_harness, command_registry, native_plugins, eval_batch, rl_env
 │   ├── hermes-gateway/        # Axum gateway_server/* (loopback auth), desktop_bridge, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
 │   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), runtime_log, swapped, ledger
 │   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban

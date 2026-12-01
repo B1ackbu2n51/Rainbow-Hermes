@@ -549,6 +549,39 @@ fn i18n_domain_error_messages_complete() {
 }
 
 #[test]
+fn i18n_domain_timestamps_export_and_fork_complete() {
+    let cat = parse_i18n_catalog();
+    assert_keys_present_and_non_empty(
+        &cat,
+        &[
+            "msg_role_user",
+            "msg_role_assistant",
+            "msg_role_system",
+            "chat_fork_btn",
+            "chat_fork_tooltip",
+            "chat_export_btn",
+            "chat_export_tooltip",
+            "export_markdown",
+            "export_html",
+            "export_json",
+            "export_saved",
+            "export_no_session",
+            "fork_session_action",
+            "fork_from_msg_tooltip",
+            "fork_toast_done",
+            "fork_from_msg_toast",
+            "fork_no_session",
+            "fork_provenance_prefix",
+            "fork_open_parent",
+        ],
+    );
+    assert_eq!(cat.de["msg_role_user"], "Du");
+    assert_eq!(cat.en["msg_role_user"], "You");
+    assert_eq!(cat.de["fork_provenance_prefix"], "Verzweigt aus");
+    assert_eq!(cat.en["fork_provenance_prefix"], "Forked from");
+}
+
+#[test]
 fn i18n_de_and_en_actually_diverge_for_localized_terms() {
     let cat = parse_i18n_catalog();
     let mut localized_count = 0usize;

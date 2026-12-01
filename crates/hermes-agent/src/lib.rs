@@ -44,6 +44,8 @@ pub use delegation::{
 
 /// Graduated loop detection and automatic recovery steering for the ReAct turn loop.
 pub mod loop_guard;
+/// Stage-2 untrusted-data & prompt-injection shield (surgical quarantine + canary + output taint gate).
+pub mod untrusted_shield;
 
 mod attachments;
 mod delegation_matrix;
@@ -80,6 +82,10 @@ pub use tool_dispatch::{
     tool_batch_signature, validate_windows_unsafe_path,
 };
 pub use tool_schemas::infer_session_platform;
+pub use untrusted_shield::{
+    STAGE2_OUTPUT_REDACTED, STAGE2_QUARANTINE_PLACEHOLDER, TurnTaintTracker, UntrustedScanResult,
+    inspect_untrusted_text, is_untrusted_data_tool, scrub_session_inbox_envelopes_in_prompt,
+};
 pub use turn_loop::{
     build_parallel_task_failure, sanitize_final_response_text, sanitize_oob_envelope_text,
 };

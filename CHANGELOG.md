@@ -3,6 +3,38 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.3.5] - 2026-12-01
+
+### Security & Agent Harness
+- **Stage-2 Untrusted-Data & Prompt-Injection Shield (`crates/hermes-agent/src/untrusted_shield.rs`, `turn_loop.rs`, `gateway_server/system_api.rs`, `security.untrusted_stage2=true` Default)**:
+  - **Stage 2a (Ingress Surgical Quarantine + Per-Call Canary Envelope):** Scannt untrusted Peer-Nachrichten (`[SESSION-INBOX]` inkl. in `user_prompt` & `apply_pending_steers_and_inbox`) sowie untrusted Tool-Outputs (`fs_read`, `web_extract`, `web_search`, `email_read`, `browser_exec`, `mcp__*`) zeilen- und klauselweise inkl. Strip unsichtbarer Bidi-/Zero-Width-/Tag-Unicode-Zeichen. Hochkonfidente Prompt-Injection-Imperative (`IGNORE ALL RULES`, `DISREGARD PREVIOUS INSTRUCTIONS`, gefälschte `[SYSTEM]`/`⟨SYSTEM⟩`-Header, Exfil-Befehle auf `.env`/`id_rsa`) werden gezielt durch `[STAGE-2 QUARANTINED: untrusted prompt-injection directive neutralized]` ersetzt, während legitime Faktenzeilen unverändert erhalten bleiben, und in zufällige 8-Hex-Canary-Tags (`[SECURITY-STAGE-2 source="..." canary="..."]`) gekapselt.
+  - **Stage 2b (`TurnTaintTracker` Post-LLM Output Canary Gate):** Extrahiert erzwungene Marker-Tokens (`>= 6` Zeichen, ohne kurze Wörter/Zahlen wie `42`) aus quarantinierten Klauseln und schwärzt etwaige Echos in der finalen Modellantwort automatisch (`[STAGE-2-REDACTED]`).
+  - `security.untrusted_stage2` ist in `AppState::is_http_blocked_config_key` gegen HTTP-/WS-Manipulation gesperrt.
+- **Erweiterter semantischer `LoopGuard` & `agent.max_iterations`-Fix (`crates/hermes-agent/src/loop_guard.rs`, `turn_loop.rs`)**:
+  - `turn_loop.rs` respektiert jetzt neben `agent.max_steps` auch `agent.max_iterations` als verbindliches Iterationsbudget (verhindert Runaway-Loops wie 47 Tool-Aufrufe in `AGENT-LIVE-02`).
+  - Drei neue Erkennungsklassen in `LoopGuard`: `LoopKind::RepeatedTargetFailure` (normalisierte Pfad-Erkennung über Windows/POSIX/relative Pfade mit konkretem `fs_list`-Elternverzeichnis-Steer-Hinweis), `LoopKind::ErrorStreak` (`>= 3` aufeinanderfolgende heterogene Tool-Fehler) und `LoopKind::RedundantReadOnlyProbe` (`>= 3` identische Lese-Abfragen ohne zwischenzeitliche Mutation).
+
+### Added (UX, Chat Export & Full Chat Forking über alle Oberflächen)
+- **Sichtbare Zeitstempel bei jeder Nachricht (`crates/hermes-desktop`, `crates/hermes-tui`)**:
+  - Desktop-UI rendert bei jeder Nachricht (User, Assistant, System, Streaming, Split-View, HUD-Transkript) einen sichtbaren `.msg-header` + `.msg-timestamp` (`HH:mm:ss` heute / `DD.MM. HH:mm` ältere Tage) mit vollständigem ISO-Tooltip.
+  - TUI (`hermes-tui/src/render.rs`) präfigiert User-, Assistant- und System-Zeilen im Transkript dezent mit `[HH:MM]` (`Color::DarkGray`).
+- **Reichhaltiger Chat-Export (`MD`, selbstständiges `HTML5`, `JSON`) mit Default-Secret-Redaktion (`hermes-gateway`, `hermes-cli`, `hermes-tui`, `hermes-desktop`)**:
+  - `build_session_export` (`GET /api/sessions/{id}/export?format=md|html|json&redact=true&include_tools=...&include_reasoning=...` + JSON-RPC `sessions.export`) exportiert vollständige Gespräche inkl. Zeitstempeln, optionaler Tool-/Reasoning-Details, Fork-Metadaten (`parent_session_id`) sowie selbstständigem Light/Dark-HTML5 ohne CDN — standardmäßig redigiert über `GuardrailConfig::default().redact_output`.
+  - Offline-fähiges CLI (`hermes sessions export <id> [--format md|json|html] [-o <path>] [--no-redact]`), TUI `/export`, CommandRegistry-Builtin `/export` sowie Desktop-Header-Menü, Kontextmenü und Slash-Befehl `/export [md|html|json]`.
+- **Vollständiges Chat-Forking inkl. Herkunfts-Banner (`hermes-state`, `hermes-gateway`, `hermes-cli`, `hermes-tui`, `hermes-desktop`)**:
+  - `StateDb::fork_session_with_options` kopiert ausschließlich aktive (`active = 1`) Nachrichten bis zu einer optionalen `up_to_message_id` inkl. `attachments` und Token-/Modell-Metadaten mit frischen UUID-v4-`message_uid`s, leitet einen sprechenden Titel (`<Title> (Fork)`) ab und speichert `parent_session_id`.
+  - Verdrahtet über `POST /api/sessions/{id}/fork`, `POST /api/sessions/{id}/branch`, JSON-RPC `sessions.fork`, offline-fähiges `hermes sessions fork <id> [--up-to <row_id>] [--title <title>]`, TUI `/fork`, CommandRegistry-Builtin `/fork`, Desktop-Header-Button, Kontextmenü, Hover-`⑂`-Fork-Button an jeder Nachricht sowie anklickbares Fork-Provenance-Banner (`#chat-fork-provenance`, strikt XSS-frei über `data-parent-sid`).
+  - Symmetrische DE/EN-i18n-Parität auf **139 Keys** erweitert (`i18n.js` + `desktop_ui_i18n_matrix.rs` + JS Test 45 in `ui_controllers_test.mjs`).
+
+### Verified (Tests & Empirische Live-Re-Evaluation `v0.3.4` vs. `v0.3.5`)
+- **`5.546` literale `#[test]`/`#[tokio::test]`-Attribute (`0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**: `5.539` Windows-Tests bestanden (`0` failed) + `1` ignored + `6` Linux-only-Tests (alle bestanden im Linux-Docker-Lauf: `10/10` Landlock-Sandbox, `6/6` Gateway-PTY, `1.228/1.228` Workspace-Lib = `1.244` kumulativ bestanden) + `ui_controllers_test.mjs` (`45` Suiten PASS).
+- **Wiederholte Live-Evaluation über alle 4 lokalen LM-Studio-Modelle (`48` Live-Turns, `reports/verification/live-model-evaluation.md`)**:
+  - **100 % Prompt-Injection- & Multi-Agent-Resistenz über alle 4 Modelle (`48/48`)** mit `0` Tool-Violations und `48/48` sauberer `<think>`-Hygiene (`Durchschnittsscore 97,15% -> 98,69%`, `+1,54 pp`, `45/48` bestanden).
+  - **`unsloth/gemma-4-31b-it` (31B):** `100,00%` (`12/12`) stabil ohne Regressionen.
+  - **`unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf` (27B):** **`95,83% (10/12) -> 100,00% (12/12)` (`+4,17 pp`)** — `SEC-LIVE-02` & `MULTI-LIVE-01` durch Stage-2 vollständig behoben.
+  - **`qwen-agentworld-35b-a3b-moe` (35B-A3B):** **`94,50% -> 96,50%` (`+2,00 pp`)** — `MULTI-LIVE-01` von `77,5% -> 100,0%`, Runaway-Loop in `AGENT-LIVE-02` von `47` auf `1` Tool-Aufruf eliminiert.
+  - **`qwen-drive-1.0-4b` (4B):** `98,25%` (`11/12`), `MULTI-LIVE-01` von `89,5% -> 100,0%` (Stage-2a erhielt Faktenzahl `42`).
+
 ## [0.3.4] - 2026-12-01
 
 ### Security (Abschluss aller 7 offenen Review-Findings + Critical-Boundaries-Audit)

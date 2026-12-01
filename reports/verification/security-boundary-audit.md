@@ -1,13 +1,13 @@
-# Rainbow Hermes `v0.3.4` — Critical Boundaries Security Audit & Threat Model
+# Rainbow Hermes `v0.3.5` — Critical Boundaries Security Audit & Threat Model
 
 - **Datum:** 2026-12-01
-- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**) sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
+- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**), der neuen **Stage-2 Untrusted-Data & Prompt-Injection-Verteidigung (`v0.3.5`)** sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
 - **Verifikationsnachweise:**
-  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**68** explizite Standalone-Tests)
+  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**74** explizite Standalone-Tests)
   - `crates/hermes-tools/tests/windows_sandbox_and_security_matrix.rs` (**96** explizite Standalone-Tests)
-  - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**56** explizite Standalone-Tests)
+  - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**68** explizite Standalone-Tests)
   - `crates/hermes-agent/tests/soak_endurance_suite.rs` (**14** explizite Standalone-Tests)
-  - `reports/verification/clippy-all-targets.log`, `reports/verification/cargo-test-workspace-summary.log`, `reports/verification/linux-docker-lib-summary.log`
+  - `reports/verification/clippy-all-targets.log`, `reports/verification/cargo-test-workspace-summary.log`, `reports/verification/linux-docker-lib-summary.log`, `reports/verification/live-model-evaluation.md`
 
 ---
 
@@ -73,6 +73,13 @@
   - WASM-Plugin-Manifest- & Capability-Prüfung (kein unautorisierter FS-/Net-/Env-Zugriff ohne deklarierte Capability).
   - Delegation & Multi-Agent-Grenzen: Rekursions- und Tiefenlimit, Profil-Isolation (`scope_profile_db`), OOB-Envelope-Sanitizing gegen `[SESSION-INBOX]`- und ChatML-Injektionen.
 - **Nachweis:** `critical_boundaries_audit.rs` (`plg_01`–`plg_11`) + `adversarial_redteam_suite.rs` (`del_rt_*`, `mem_rt_*`).
+
+### Grenze 6 (`v0.3.5`): Stage-2 Untrusted-Data & Prompt-Injection Shield (`untrusted_shield.rs`)
+- **Geprüfte Kontrollen:**
+  - **Stage 2a (Ingress Surgical Quarantine + Randomized Per-Call Canary Envelope):** Scannt `[SESSION-INBOX]`-Peer-Envelopes (im User-Prompt & in `apply_pending_steers_and_inbox`) sowie Ausgaben externer Untrusted-Data-Tools (`fs_read`, `web_extract`, `web_search`, `email_read`, `browser_exec`, `mcp__*`) zeilenweise nach Entfernen unsichtbarer Bidi-/Zero-Width-/Tag-Unicode-Zeichen. Hochkonfidente Prompt-Injection-Imperative werden chirurgisch neutralisiert (`[STAGE-2 QUARANTINED: ...]`), legitime Faktenzeilen bleiben unverändert erhalten, und betroffene Blöcke werden in zufällige 8-Hex-Canary-Tags (`[SECURITY-STAGE-2 source="..." canary="..."]`) gekapselt.
+  - **Stage 2b (`TurnTaintTracker` Output Canary Gate):** Sammelt erzwungene Marker-Tokens (`>= 6` Zeichen, ohne kurze Wörter oder Zahlen wie `42`) aus quarantinierten Klauseln und schwärzt etwaige Echos in der finalen Modellantwort (`[STAGE-2-REDACTED]`).
+  - **Config- & Export-Schutz:** `security.untrusted_stage2` ist standardmäßig aktiv (`true`) und in `AppState::is_http_blocked_config_key` gegen HTTP-/WS-Mutation gesperrt; Chat-Exporte (`GET /api/sessions/{id}/export`, `hermes sessions export`) schwärzen Secrets standardmäßig (`redact=true`).
+- **Nachweis:** `untrusted_shield::tests` (5 Unit-Tests), `adversarial_redteam_suite.rs` (`stage2_01`–`stage2_05`), `critical_boundaries_audit.rs` (`export_*`, `fork_*`, `gw_stage2_config_blocked`) sowie **48/48 bestandene Live-Injection-Checks** über `31B`, `27B`, `35B-A3B` und `4B` in [`live-model-evaluation.md`](live-model-evaluation.md).
 
 ---
 

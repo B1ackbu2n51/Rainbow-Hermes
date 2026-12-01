@@ -206,6 +206,104 @@ async fn dispatch_tools_status(state: &AppState, id: Value) -> String {
     rpc_result(id, json!({ "ok": true, "toolsets": toolsets }))
 }
 
+fn dispatch_sessions_export(state: &AppState, id: Value, params: &Value) -> String {
+    let mut sid = param_str(params, "session_id");
+    if sid.is_empty() {
+        sid = param_str(params, "id");
+    }
+    if sid.trim().is_empty() {
+        return rpc_error(id, -32602, "sessions.export: session_id erforderlich");
+    }
+    let opts = crate::phase45_api::SessionExportOptions {
+        format: params
+            .get("format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("md")
+            .to_string(),
+        include_tools: params
+            .get("include_tools")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        include_reasoning: params
+            .get("include_reasoning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        redact: params
+            .get("redact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    };
+    let db = state.db.current();
+    match crate::phase45_api::build_session_export(&db, sid.trim(), &opts) {
+        Ok(val) => rpc_result(id, val),
+        Err(e) => rpc_error(id, -32602, &format!("sessions.export: {e}")),
+    }
+}
+
+fn dispatch_sessions_fork(state: &AppState, id: Value, params: &Value) -> String {
+    let mut sid = param_str(params, "session_id");
+    if sid.is_empty() {
+        sid = param_str(params, "source_session_id");
+    }
+    if sid.is_empty() {
+        sid = param_str(params, "id");
+    }
+    let sid = sid.trim().to_string();
+    if sid.is_empty() {
+        return rpc_error(id, -32602, "sessions.fork: session_id erforderlich");
+    }
+    match state.db.get_session_summary(&sid) {
+        Ok(Some(_)) => {}
+        Ok(None) => return rpc_error(id, 4064, &format!("Session nicht gefunden: {sid}")),
+        Err(e) => return rpc_error(id, -32603, &format!("sessions.fork: {e}")),
+    }
+    let new_id = params
+        .get("new_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("fork_{}", uuid::Uuid::new_v4()));
+    let up_to_message_id = params.get("up_to_message_id").and_then(|v| v.as_i64());
+    let title = params
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let model = params
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    match state.db.fork_session_with_options(
+        &sid,
+        &new_id,
+        up_to_message_id,
+        title.as_deref(),
+        model.as_deref(),
+    ) {
+        Ok((copied, derived_title)) => {
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "sessions_changed",
+                    "session_id": new_id,
+                    "parent_session_id": sid,
+                })
+                .to_string(),
+            );
+            rpc_result(
+                id,
+                json!({
+                    "ok": true,
+                    "session_id": new_id,
+                    "parent_session_id": sid,
+                    "title": derived_title,
+                    "messages_copied": copied,
+                }),
+            )
+        }
+        Err(e) => rpc_error(id, -32603, &format!("sessions.fork: {e}")),
+    }
+}
+
 /// Stage B: String-Parameter aus JSON-Params lesen (leer wenn nicht vorhanden).
 pub(crate) fn param_str(params: &Value, key: &str) -> String {
     params
@@ -722,6 +820,8 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 Err(e) => rpc_error(id, -32603, &format!("session.branch_stored: {e}")),
             }
         }
+        "sessions.export" | "session.export" => dispatch_sessions_export(state, id, &params),
+        "sessions.fork" | "session.fork" => dispatch_sessions_fork(state, id, &params),
 
         // ── Model-Management (config-backed) ────────────────────────────────
         "model.options" => {

@@ -5480,4 +5480,160 @@ body.theme-light .subagent-matrix-row {
     border-color: rgba(15, 23, 42, 0.12);
 }
 
+/* Step 4: Per-Message Visible Timestamps, Chat Header Fork/Export Bar & Fork Provenance Banner */
+.chat-header-shell {
+    display: flex;
+    align-items: center;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    position: relative;
+    z-index: 15;
+}
+.chat-header-shell .chat-tabs-bar {
+    flex: 1;
+    min-width: 0;
+    border-bottom: none;
+    background: transparent;
+}
+.chat-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0 0.55rem 0 0.35rem;
+    border-left: 1px solid var(--border);
+    flex-shrink: 0;
+    overflow: visible;
+}
+.chat-hdr-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+    padding: 0.24rem 0.52rem;
+    font-size: 0.72rem;
+    white-space: nowrap;
+}
+.chat-export-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+.chat-export-menu {
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 175px;
+    z-index: 300;
+}
+.chat-fork-provenance {
+    display: none;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.3rem 0.85rem;
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+    background: rgba(56, 189, 248, 0.08);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.24);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+}
+.chat-fork-provenance-label {
+    font-weight: 600;
+    color: var(--accent);
+}
+.chat-fork-parent-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--text-primary);
+    font-size: 0.72rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.12s ease;
+}
+.chat-fork-parent-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(56, 189, 248, 0.2);
+}
+
+.msg-header {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.35rem;
+    padding-right: 4.75rem;
+    font-size: 0.72rem;
+    line-height: 1.25;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+}
+.msg-bubble.user .msg-header {
+    padding-right: 3.1rem;
+}
+.msg-role-label {
+    font-weight: 700;
+    font-size: 0.72rem;
+    letter-spacing: 0.01em;
+    color: var(--text-primary);
+    opacity: 0.92;
+}
+.msg-bubble.user .msg-role-label {
+    color: var(--accent);
+}
+.msg-timestamp {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.05rem 0.4rem;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.11);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    font-size: 0.67rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.hud-msg-timestamp {
+    font-size: 0.63rem;
+    padding: 0.02rem 0.32rem;
+    flex-shrink: 0;
+}
+.msg-bubble.assistant .msg-action-btn.tts-always {
+    right: 36px;
+}
+.msg-action-btn.msg-fork-btn {
+    right: 36px;
+}
+.msg-bubble.assistant .msg-action-btn.msg-fork-btn {
+    right: 64px;
+}
+
+body.theme-light .chat-header-shell {
+    background: #f1f5f9;
+    border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+body.theme-light .msg-timestamp {
+    background: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.14);
+    color: #475569;
+}
+body.theme-light .chat-fork-provenance {
+    background: rgba(14, 165, 233, 0.08);
+    border-bottom-color: rgba(14, 165, 233, 0.22);
+}
+body.theme-light .chat-fork-parent-btn {
+    background: rgba(14, 165, 233, 0.12);
+    color: #0f172a;
+}
+
+@media (max-width: 720px) {
+    .chat-hdr-action-label {
+        display: none;
+    }
+}
+
 

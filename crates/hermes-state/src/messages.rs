@@ -647,9 +647,194 @@ impl StateDb {
         Ok(())
     }
 
-    // ── Phase 4: Branching (Context-Menü „Branch from here“) ────────────────────────────
+    // ── Phase 4 / Step 4: Forking & Branching ──────────────────────────────────────────
 
-    /// Erstellt eine neue Session als Zweig von `source_id` und kopiert alle Messages bis
+    /// Erstellt eine neue Session als Fork oder Branch von `source_id` mit voller Fidelity:
+    /// - Kopiert ausschließlich aktive (`active = 1`) Messages in chronologischer Reihenfolge (`ORDER BY id ASC`)
+    ///   inklusive `attachments` und pro-Nachricht-Metadaten (`model`, `prompt_tokens`, `completion_tokens`, `tps`, `token_count`).
+    /// - Vergibt pro kopierter Message eine frische, eindeutige `message_uid` (UUID v4).
+    /// - Leitet einen menschenlesbaren Titel ab (`custom_title`, sonst `<source_title|source_id> (Branch|Fork)`).
+    /// - Aktualisiert `message_count` und `tool_call_count` akkurat auf der neuen Session.
+    ///
+    /// Liefert `(kopierte_messages, abgeleiteter_titel)` zurück.
+    pub fn fork_session_with_options(
+        &self,
+        source_id: &str,
+        new_id: &str,
+        up_to_message_id: Option<i64>,
+        custom_title: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Result<(usize, String)> {
+        struct ForkMessageRow {
+            role: String,
+            content: Option<String>,
+            reasoning: Option<String>,
+            tool_call_id: Option<String>,
+            tool_calls: Option<String>,
+            tool_name: Option<String>,
+            attachments: Option<String>,
+            timestamp: f64,
+            token_count: Option<i64>,
+            model: Option<String>,
+            prompt_tokens: Option<i64>,
+            completion_tokens: Option<i64>,
+            tps: Option<f64>,
+        }
+
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+
+        let (source_title, source_model): (Option<String>, Option<String>) = match tx.query_row(
+            "SELECT title, model FROM sessions WHERE id = ?1",
+            params![source_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(pair) => pair,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(anyhow::anyhow!(
+                    "Quell-Session existiert nicht: {}",
+                    source_id
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let derived_title = custom_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let base = source_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(source_id);
+                let suffix = if up_to_message_id.is_some() {
+                    " (Branch)"
+                } else {
+                    " (Fork)"
+                };
+                format!("{base}{suffix}")
+            });
+
+        let session_source = if up_to_message_id.is_some() {
+            "branch"
+        } else {
+            "fork"
+        };
+        let effective_model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(source_model);
+
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        tx.execute(
+            r#"INSERT INTO sessions (id, source, model, started_at, last_activity_at, parent_session_id, title)
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+            params![
+                new_id,
+                session_source,
+                effective_model,
+                now,
+                source_id,
+                derived_title
+            ],
+        )?;
+
+        let rows: Vec<ForkMessageRow> = {
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ForkMessageRow> {
+                Ok(ForkMessageRow {
+                    role: r.get(0)?,
+                    content: r.get(1)?,
+                    reasoning: r.get(2)?,
+                    tool_call_id: r.get(3)?,
+                    tool_calls: r.get(4)?,
+                    tool_name: r.get(5)?,
+                    attachments: r.get(6)?,
+                    timestamp: r.get(7)?,
+                    token_count: r.get(8)?,
+                    model: r.get(9)?,
+                    prompt_tokens: r.get(10)?,
+                    completion_tokens: r.get(11)?,
+                    tps: r.get(12)?,
+                })
+            };
+            let mut collected = Vec::new();
+            if let Some(max_id) = up_to_message_id {
+                let mut stmt = tx.prepare(
+                    r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
+                              token_count, model, prompt_tokens, completion_tokens, tps
+                       FROM messages
+                       WHERE session_id = ?1 AND active = 1 AND id <= ?2
+                       ORDER BY id ASC"#,
+                )?;
+                let iter = stmt.query_map(params![source_id, max_id], map_row)?;
+                for item in iter {
+                    collected.push(item?);
+                }
+            } else {
+                let mut stmt = tx.prepare(
+                    r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
+                              token_count, model, prompt_tokens, completion_tokens, tps
+                       FROM messages
+                       WHERE session_id = ?1 AND active = 1
+                       ORDER BY id ASC"#,
+                )?;
+                let iter = stmt.query_map(params![source_id], map_row)?;
+                for item in iter {
+                    collected.push(item?);
+                }
+            }
+            collected
+        };
+
+        let mut total_tool_calls: i64 = 0;
+        {
+            let mut insert_stmt = tx.prepare(
+                r#"INSERT INTO messages (
+                       session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name,
+                       attachments, timestamp, message_uid, token_count, model, prompt_tokens,
+                       completion_tokens, tps
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"#,
+            )?;
+            for row in &rows {
+                let fresh_uid = uuid::Uuid::new_v4().to_string();
+                if let Some(ref tc_raw) = row.tool_calls
+                    && let Ok(parsed) = serde_json::from_str::<Vec<ToolCall>>(tc_raw)
+                {
+                    total_tool_calls += parsed.len() as i64;
+                }
+                insert_stmt.execute(params![
+                    new_id,
+                    row.role,
+                    row.content,
+                    row.reasoning,
+                    row.tool_call_id,
+                    row.tool_calls,
+                    row.tool_name,
+                    row.attachments,
+                    row.timestamp,
+                    fresh_uid,
+                    row.token_count,
+                    row.model,
+                    row.prompt_tokens,
+                    row.completion_tokens,
+                    row.tps
+                ])?;
+            }
+        }
+
+        let count = rows.len();
+        tx.execute(
+            "UPDATE sessions SET message_count = ?2, tool_call_count = ?3 WHERE id = ?1",
+            params![new_id, count as i64, total_tool_calls],
+        )?;
+        tx.commit()?;
+        Ok((count, derived_title))
+    }
+
+    /// Erstellt eine neue Session als Zweig von `source_id` und kopiert alle aktiven Messages bis
     /// einschließlich `up_to_message_id`. Setzt parent_session_id (für die Starmap).
     /// Liefert die Anzahl der kopierten Messages zurück.
     pub fn branch_session(
@@ -658,41 +843,13 @@ impl StateDb {
         new_id: &str,
         up_to_message_id: i64,
     ) -> Result<usize> {
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction()?;
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
-            params![source_id],
-            |row| row.get(0),
+        let (count, _title) = self.fork_session_with_options(
+            source_id,
+            new_id,
+            (up_to_message_id < i64::MAX).then_some(up_to_message_id),
+            None,
+            None,
         )?;
-        if exists == 0 {
-            return Err(anyhow::anyhow!(
-                "Quell-Session existiert nicht: {}",
-                source_id
-            ));
-        }
-        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-        tx.execute(
-            r#"INSERT INTO sessions (id, source, model, started_at, last_activity_at, parent_session_id, title)
-               VALUES (?1, 'branch', NULL, ?2, ?2, ?3, ?4)"#,
-            params![new_id, now, source_id, format!("Branch of {}", source_id)],
-        )?;
-        tx.execute(
-            r#"INSERT INTO messages (session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp, message_uid)
-               SELECT ?1, role, content, reasoning, tool_call_id, tool_calls, tool_name, timestamp, message_uid
-               FROM messages WHERE session_id = ?2 AND id <= ?3"#,
-            params![new_id, source_id, up_to_message_id],
-        )?;
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
-            params![new_id],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "UPDATE sessions SET message_count = ?2 WHERE id = ?1",
-            params![new_id, count],
-        )?;
-        tx.commit()?;
-        Ok(count as usize)
+        Ok(count)
     }
 }

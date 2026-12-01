@@ -3096,4 +3096,235 @@ function loadController(ctx, filename) {
     assert.deepEqual({ ...invoked.at(-1).args }, { kind: 'wake-indicator' });
 }
 
+// ── Test 45: Step 4 Desktop UI Upgrades (Per-Message Timestamps, MD/HTML/JSON Export, Full & Per-Message Forking + Provenance) ──
+{
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../ui/index.html'), 'utf8');
+    const appCss = fs.readFileSync(path.resolve(__dirname, '../ui/css/app.css'), 'utf8');
+    const coreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const evSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const compSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+
+    // 45a. Static DOM, CSS & slash command wiring checks
+    assert.match(indexHtml, /id="chat-fork-btn"[^>]*onclick="forkActiveSession\(\)"/);
+    assert.match(indexHtml, /id="chat-export-btn"[^>]*onclick="toggleChatExportMenu\(event\)"/);
+    assert.match(indexHtml, /id="chat-export-menu"/);
+    assert.match(indexHtml, /exportActiveSession\('md'\)/);
+    assert.match(indexHtml, /exportActiveSession\('html'\)/);
+    assert.match(indexHtml, /exportActiveSession\('json'\)/);
+    assert.match(indexHtml, /id="chat-fork-provenance"/);
+    assert.match(indexHtml, /id="sctx-fork"[^>]*onclick="ctxDuplicateSession\(\)"/);
+    assert.match(indexHtml, /id="sctx-export-md"[^>]*onclick="ctxExportSession\('md'\)"/);
+    assert.match(indexHtml, /id="sctx-export-html"[^>]*onclick="ctxExportSession\('html'\)"/);
+    assert.match(indexHtml, /id="sctx-export-json"[^>]*onclick="ctxExportSession\('json'\)"/);
+    assert.match(evSrc, /async function ctxExportSession\(fmt\)/);
+    assert.match(compSrc, /cmd:\s*'\/fork'/);
+    assert.match(compSrc, /command === '\/fork'/);
+    assert.match(compSrc, /id:\s*'act-fork-session'/);
+    assert.match(compSrc, /id:\s*'act-export-html'/);
+    assert.match(compSrc, /id:\s*'act-export-json'/);
+    assert.match(appCss, /\.msg-header\s*\{/);
+    assert.match(appCss, /\.msg-timestamp\s*\{/);
+    assert.match(appCss, /\.msg-action-btn\.msg-fork-btn\s*\{/);
+    assert.match(appCss, /\.chat-fork-provenance\s*\{/);
+    assert.match(appCss, /\.chat-export-menu\s*\{/);
+
+    // 45b. Behavioral tests for formatChatTimestamp, buildMessageHtml, Split-View paneMessagesHtml & Fork Provenance
+    const escFnMatch = evSrc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n\s*\}/);
+    const escAttrMatch = coreSrc.match(/function escHtmlAttr\(s\)\s*\{[\s\S]*?\n\s*\}/);
+    const paneFnStart = coreSrc.indexOf('function paneMessagesHtml(tab)');
+    const paneFnEnd = coreSrc.indexOf('function refreshSplitPaneMessages(', paneFnStart);
+    const fmtStart = coreSrc.indexOf('function formatMessageRoleLabel(role)');
+    const fmtEnd = coreSrc.indexOf('function formatCompactTok(', fmtStart);
+    const metaStart = coreSrc.indexOf('function buildMessageMetaFooterHtml(m, ctx)');
+    const buildEnd = coreSrc.indexOf('const CHAT_RENDER_WINDOW_SIZE =', metaStart);
+    assert.ok(escFnMatch && escAttrMatch && paneFnStart !== -1 && paneFnEnd > paneFnStart && fmtStart !== -1 && fmtEnd > fmtStart && metaStart !== -1 && buildEnd > metaStart);
+
+    const coreCtx = createSandbox();
+    const provEl = createFakeElement('chat-fork-provenance', { style: { display: 'none' } });
+    coreCtx.elements.set('chat-fork-provenance', provEl);
+    loadController(coreCtx, 'i18n.js');
+    const selectedSessions = [];
+    coreCtx.sandbox.renderMarkdown = (s) => `<p>${String(s || '')}</p>`;
+    coreCtx.sandbox.formatCompactTok = (n) => String(n);
+    coreCtx.sandbox.switchNav = () => {};
+    coreCtx.sandbox.selectSession = (sid, el, opts) => selectedSessions.push({ sid, opts });
+    coreCtx.sandbox.getSessionDisplayTitle = (sid) => (sid === 'parent-1' ? 'Ursprungs-Analyse' : sid);
+    coreCtx.sandbox.allDbSessions = [
+        { id: 'parent-1', title: 'Ursprungs-Analyse' },
+        { id: 'fork-1', title: 'Fork Analyse', parent_session_id: 'parent-1' },
+        { id: 'fork-xss', title: 'XSS Fork', parent_session_id: `p'" onclick="alert(1)` },
+        { id: 'plain-1', title: 'Normaler Chat' },
+    ];
+    coreCtx.sandbox.chatTabs = [{ sessionId: 'fork-1', title: 'Fork Analyse', messages: [] }];
+    coreCtx.sandbox.activeChatTabIndex = 0;
+
+    vm.runInContext(
+        `${escFnMatch[0]}\n${escAttrMatch[0]}\n${coreSrc.slice(paneFnStart, paneFnEnd)}\n${coreSrc.slice(fmtStart, fmtEnd)}\n${coreSrc.slice(metaStart, buildEnd)}`,
+        coreCtx.sandbox,
+        { filename: 'app-core-step4.js' }
+    );
+
+    // Today's timestamp -> HH:mm:ss; older timestamp -> DD.MM. HH:mm
+    const nowIso = new Date().toISOString();
+    const todayTs = coreCtx.sandbox.formatChatTimestamp(nowIso);
+    assert.match(todayTs.label, /^\d{2}:\d{2}:\d{2}$/, `expected HH:mm:ss for today, got: ${todayTs.label}`);
+    const oldTs = coreCtx.sandbox.formatChatTimestamp(new Date(2025, 2, 14, 9, 5, 3).toISOString());
+    assert.equal(oldTs.label, '14.03. 09:05');
+
+    // buildMessageHtml renders .msg-header & .msg-timestamp for user, assistant (incl. streaming!) & system
+    const userHtml = coreCtx.sandbox.buildMessageHtml({ role: 'user', text: 'Hallo', rowId: 11, timestamp: nowIso }, { msgIndex: 0 });
+    assert.match(userHtml, /class="msg-header"/);
+    assert.match(userHtml, /class="msg-role-label">Du<\/span>/);
+    assert.match(userHtml, /class="msg-timestamp"/);
+    assert.ok(userHtml.includes('class="msg-action-btn msg-fork-btn"'));
+    assert.ok(userHtml.includes('onclick="event.stopPropagation(); forkFromMessageBtn(this)"'));
+
+    const streamingHtml = coreCtx.sandbox.buildMessageHtml({ role: 'assistant', text: 'Tippe…', streaming: true }, { msgIndex: 1 });
+    assert.match(streamingHtml, /class="msg-header"/);
+    assert.match(streamingHtml, /class="msg-role-label">Hermes<\/span>/);
+    assert.match(streamingHtml, /class="msg-timestamp"[^>]*>🕒 \d{2}:\d{2}:\d{2}<\/span>/);
+    assert.ok(!streamingHtml.includes('msg-fork-btn'), 'unsaved streaming message without rowId must omit fork button');
+
+    const sysHtml = coreCtx.sandbox.buildMessageHtml({ role: 'system', text: 'Systemhinweis' }, { msgIndex: 2 });
+    assert.match(sysHtml, /class="msg-header"/);
+    assert.match(sysHtml, /class="msg-role-label">System<\/span>/);
+    assert.match(sysHtml, /class="msg-timestamp"/);
+
+    // EN localization switches Du -> You
+    coreCtx.sandbox.localStorage.setItem('hermes_lang', 'en');
+    const enUserHtml = coreCtx.sandbox.buildMessageHtml({ role: 'user', text: 'Hello' }, { msgIndex: 0 });
+    assert.match(enUserHtml, /class="msg-role-label">You<\/span>/);
+    coreCtx.sandbox.localStorage.setItem('hermes_lang', 'de');
+
+    // Split-View paneMessagesHtml includes timestamp pill in .split-msg-role
+    const splitHtml = coreCtx.sandbox.paneMessagesHtml({
+        sessionId: 's1',
+        messages: [
+            { role: 'user', text: 'Frage', timestamp: nowIso },
+            { role: 'assistant', text: 'Antwort', streaming: true },
+        ],
+    });
+    assert.equal((splitHtml.match(/class="msg-timestamp"/g) || []).length, 2, 'split-view must render timestamp pill on every message');
+
+    // Fork provenance banner hidden for normal session, shown for forked session, escapes XSS & navigates to parent
+    coreCtx.sandbox.updateForkProvenanceBanner('plain-1');
+    assert.equal(provEl.style.display, 'none');
+    coreCtx.sandbox.updateForkProvenanceBanner('fork-1');
+    assert.equal(provEl.style.display, 'flex');
+    assert.ok(provEl.innerHTML.includes('data-parent-sid="parent-1"'));
+    assert.ok(provEl.innerHTML.includes('Ursprungs-Analyse'));
+    assert.ok(provEl.innerHTML.includes('onclick="openParentSessionFromBadge(this)"'));
+    coreCtx.sandbox.openParentSessionFromBadge({ dataset: { parentSid: 'parent-1' } });
+    assert.equal(selectedSessions.at(-1).sid, 'parent-1');
+
+    coreCtx.sandbox.updateForkProvenanceBanner('fork-xss');
+    assert.ok(provEl.innerHTML.includes('data-parent-sid="p&#39;&quot; onclick=&quot;alert(1)"'));
+    assert.ok(!/"\s+onclick\s*=\s*"alert/i.test(provEl.innerHTML));
+
+    // 45c. Behavioral tests for exportActiveSession (md/html/json + override), forkActiveSession, forkFromMessageBtn, HUD transcript timestamps & ctxMenuAction('branch')
+    const fetchLog = [];
+    const createdBlobs = [];
+    const downloadedFiles = [];
+    const openedTabs = [];
+    let loadSessionsCalls = 0;
+
+    const extrasCtx = createSandbox({
+        fetchImpl: async (url, init = {}) => {
+            const u = String(url);
+            fetchLog.push({ url: u, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+            if (u.includes('/export?format=')) {
+                const fmt = u.split('format=')[1];
+                return { ok: true, json: async () => ({ ok: true, content: `exported-${fmt}`, filename: `chat.${fmt}` }) };
+            }
+            if (u.endsWith('/fork')) {
+                const body = init.body ? JSON.parse(init.body) : {};
+                return { ok: true, json: async () => ({ ok: true, session_id: 'forked-99', title: body.title || 'Fork 99' }) };
+            }
+            if (u.endsWith('/branch')) {
+                return { ok: true, json: async () => ({ ok: true, session_id: 'branched-88', title: 'Branch 88' }) };
+            }
+            if (u.includes('/messages')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        messages: [
+                            { role: 'user', content: 'HUD Frage', timestamp: nowIso },
+                            { role: 'assistant', content: 'HUD Antwort' },
+                        ],
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    extrasCtx.sandbox.__HERMES_AUX_WIN = true;
+    extrasCtx.sandbox.activeSessionId = 'sess-active';
+    extrasCtx.sandbox.chatTabs = [{ sessionId: 'sess-active', title: 'Aktiv', messages: [] }];
+    extrasCtx.sandbox.activeChatTabIndex = 0;
+    extrasCtx.sandbox.loadSessions = async () => { loadSessionsCalls += 1; };
+    extrasCtx.sandbox.switchNav = () => {};
+    extrasCtx.sandbox.selectSession = (sid, el, opts) => openedTabs.push({ sid, opts });
+    extrasCtx.sandbox.Blob = class FakeBlob {
+        constructor(parts, opts) {
+            this.parts = parts;
+            this.type = opts && opts.type;
+            createdBlobs.push({ content: parts.join(''), type: this.type });
+        }
+    };
+    extrasCtx.sandbox.URL = {
+        createObjectURL: () => 'blob:mock-url',
+        revokeObjectURL: () => {},
+    };
+    const origCreateEl = extrasCtx.sandbox.document.createElement;
+    extrasCtx.sandbox.document.createElement = (tag) => {
+        const el = origCreateEl(tag);
+        el.appendChild = (c) => { el.children.push(c); return c; };
+        el.remove = () => {};
+        el.click = () => { if (tag === 'a') downloadedFiles.push({ href: el.href, download: el.download }); };
+        return el;
+    };
+    extrasCtx.sandbox.document.body = { appendChild: (c) => c };
+    const hudBand = createFakeElement('hud-transcript-band');
+    extrasCtx.elements.set('hud-transcript-band', hudBand);
+    const toastHost = createFakeElement('toast-container');
+    toastHost.appendChild = (c) => { toastHost.children.push(c); return c; };
+    extrasCtx.elements.set('toast-container', toastHost);
+
+    loadController(extrasCtx, 'i18n.js');
+    vm.runInContext(`${escFnMatch[0]}\n${coreSrc.slice(fmtStart, fmtEnd)}`, extrasCtx.sandbox, { filename: 'step4-ts-helpers.js' });
+    loadController(extrasCtx, 'app-extras.js');
+
+    await extrasCtx.sandbox.exportActiveSession('md');
+    await extrasCtx.sandbox.exportActiveSession('html');
+    await extrasCtx.sandbox.exportActiveSession('json');
+    await extrasCtx.sandbox.exportActiveSession('html', 'sess-sidebar-7');
+    assert.deepEqual(createdBlobs.map((b) => b.type), [
+        'text/markdown;charset=utf-8',
+        'text/html;charset=utf-8',
+        'application/json;charset=utf-8',
+        'text/html;charset=utf-8',
+    ]);
+    assert.ok(fetchLog.some((f) => f.url === '/api/sessions/sess-sidebar-7/export?format=html'));
+    assert.deepEqual(downloadedFiles.map((d) => d.download), ['chat.md', 'chat.html', 'chat.json', 'chat.html']);
+
+    await extrasCtx.sandbox.forkActiveSession('Experiment A');
+    const forkCall = fetchLog.find((f) => f.url === '/api/sessions/sess-active/fork' && f.body && f.body.title === 'Experiment A');
+    assert.ok(forkCall && forkCall.method === 'POST', 'forkActiveSession must POST custom title to /fork');
+    assert.equal(openedTabs.at(-1).sid, 'forked-99');
+    assert.equal(openedTabs.at(-1).opts?.inNewTab, true);
+    assert.equal(loadSessionsCalls, 1);
+
+    const fakeForkBtn = { closest: () => ({ dataset: { rowId: '77' } }) };
+    await extrasCtx.sandbox.forkFromMessageBtn(fakeForkBtn);
+    const msgForkCall = fetchLog.find((f) => f.url === '/api/sessions/sess-active/fork' && f.body && f.body.up_to_message_id === 77);
+    assert.ok(msgForkCall && msgForkCall.method === 'POST', 'forkFromMessageBtn must POST up_to_message_id to /fork');
+    assert.equal(openedTabs.at(-1).sid, 'forked-99');
+    assert.equal(openedTabs.at(-1).opts?.inNewTab, true);
+    assert.equal(loadSessionsCalls, 2);
+
+    await extrasCtx.sandbox.loadHudTranscript();
+    assert.equal((hudBand.innerHTML.match(/hud-msg-timestamp/g) || []).length, 2, 'HUD transcript band must render timestamp pills');
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

@@ -2373,3 +2373,153 @@ fn w2c_dashboard_and_webapp_attach_bearer_auth_from_config_and_env() {
 
     handle.abort();
 }
+
+// ============================================================================
+// Step 4: Offline `hermes sessions export` & `hermes sessions fork` (3 tests)
+// ============================================================================
+
+#[test]
+fn sessions_export_help_lists_format_output_and_no_redact() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(&["sessions", "export", "--help"], &[]);
+    assert_ok(&out, "sessions export --help");
+    let s = stdout_str(&out);
+    assert!(s.contains("--format"), "missing --format in:\n{s}");
+    assert!(s.contains("--output"), "missing --output in:\n{s}");
+    assert!(s.contains("--no-redact"), "missing --no-redact in:\n{s}");
+}
+
+#[test]
+fn sessions_fork_help_lists_up_to_and_title() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(&["sessions", "fork", "--help"], &[]);
+    assert_ok(&out, "sessions fork --help");
+    let s = stdout_str(&out);
+    assert!(s.contains("--up-to"), "missing --up-to in:\n{s}");
+    assert!(s.contains("--title"), "missing --title in:\n{s}");
+}
+
+#[test]
+fn sessions_offline_export_and_fork_execute_against_isolated_state_root() {
+    let tmp = tempfile::tempdir().expect("temp state root");
+    let db_path = tmp.path().join("hermes.db");
+    let first_row_id: i64;
+    {
+        let db = hermes_state::StateDb::open(&db_path).expect("open temp StateDb");
+        db.create_session("cli_offline_src", "cli", Some("qwen3"))
+            .expect("create session");
+        db.update_session_title("cli_offline_src", "Offline Audit")
+            .expect("set title");
+        first_row_id = db
+            .append_message(
+                "cli_offline_src",
+                &hermes_types::Message {
+                    id: "cli_m1".into(),
+                    role: hermes_types::Role::User,
+                    content: Some(
+                        "Secret sk-live-1234567890abcdef1234 und <script>alert(1)</script>".into(),
+                    ),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            )
+            .expect("append m1");
+        db.append_message(
+            "cli_offline_src",
+            &hermes_types::Message {
+                id: "cli_m2".into(),
+                role: hermes_types::Role::Assistant,
+                content: Some("Zweite Antwort".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .expect("append m2");
+    }
+
+    let run_offline = |args: &[&str]| -> Output {
+        Command::new(bin_path())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("RUSTY_HERMES_HOME", tmp.path())
+            .env("RUSTY_HERMES_STATE_ROOT", tmp.path())
+            .env_remove("RUSTY_HERMES_PROFILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run hermes-cli offline")
+    };
+
+    // 1. Offline HTML export to file with default secret redaction + XSS escaping
+    let html_out_path = tmp.path().join("exports").join("audit.html");
+    let exp_html = run_offline(&[
+        "sessions",
+        "export",
+        "cli_offline_src",
+        "--format",
+        "html",
+        "--output",
+        html_out_path.to_str().unwrap(),
+    ]);
+    assert_ok(&exp_html, "sessions export --format html --output");
+    let html = std::fs::read_to_string(&html_out_path).expect("read exported html");
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("sk-live-1234567890abcdef1234"));
+    assert!(html.contains("sk-****REDACTED****"));
+
+    // 2. Offline JSON export to stdout with --no-redact preserves raw secret
+    let exp_json = run_offline(&[
+        "sessions",
+        "export",
+        "cli_offline_src",
+        "--format",
+        "json",
+        "--no-redact",
+    ]);
+    assert_ok(&exp_json, "sessions export --format json --no-redact");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_str(&exp_json)).expect("valid json on stdout");
+    assert_eq!(parsed["session_id"], "cli_offline_src");
+    assert!(
+        parsed["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("sk-live-1234567890abcdef1234")
+    );
+
+    // 3. Offline fork with --up-to and --title
+    let up_to_str = first_row_id.to_string();
+    let fork_out = run_offline(&[
+        "sessions",
+        "fork",
+        "cli_offline_src",
+        "--up-to",
+        &up_to_str,
+        "--title",
+        "CLI Branch",
+    ]);
+    assert_ok(&fork_out, "sessions fork --up-to --title");
+    let fork_stdout = stdout_str(&fork_out);
+    assert!(fork_stdout.contains("CLI Branch"), "{fork_stdout}");
+    assert!(fork_stdout.contains("1 Messages kopiert"), "{fork_stdout}");
+
+    let db = hermes_state::StateDb::open(&db_path).expect("reopen temp StateDb");
+    let sessions = db.list_sessions().expect("list sessions");
+    let forked = sessions
+        .iter()
+        .find(|s| s.title.as_deref() == Some("CLI Branch"))
+        .expect("forked session must be persisted in StateDb");
+    assert_eq!(forked.parent_session_id.as_deref(), Some("cli_offline_src"));
+    assert_eq!(forked.message_count, 1);
+}
