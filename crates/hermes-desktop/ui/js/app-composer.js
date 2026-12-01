@@ -51,7 +51,7 @@
                         ${thumbHtml}
                         <span>${escapeHtml(att.name || 'Anhang')}</span>
                         ${sizeHint}
-                        <span style="cursor:pointer; color:var(--text-secondary);" data-att-idx="${Number(idx)}" onclick="removeAttachment(Number(this.dataset.attIdx))">✕</span>
+                        <span style="cursor:pointer; color:var(--text-secondary);" data-att-idx="${Number(idx)}" data-on-click="removeAttachment(Number(this.dataset.attIdx))">✕</span>
                     </div>
                 `;
             });
@@ -322,7 +322,7 @@
             activeSlashSuggestions.forEach((s, idx) => {
                 const isSel = idx === slashSuggestionsIndex;
                 html += `
-                    <div class="slash-item ${isSel ? 'selected' : ''}" data-suggest-cmd="${escapeHtml(String(s.cmd || ''))}" data-insert-only="${s.insertOnly ? '1' : '0'}" onclick="selectSlashCommand(this.dataset.suggestCmd, this.dataset.insertOnly === '1')">
+                    <div class="slash-item ${isSel ? 'selected' : ''}" data-suggest-cmd="${escapeHtml(String(s.cmd || ''))}" data-insert-only="${s.insertOnly ? '1' : '0'}" data-on-click="selectSlashCommand(this.dataset.suggestCmd, this.dataset.insertOnly === '1')">
                         <div class="slash-item-left">
                             <span>${s.icon}</span>
                             <span class="slash-cmd-badge">${escapeHtml(String(s.cmd || ''))}</span>
@@ -2060,7 +2060,7 @@
                 `;
                 COMMANDS.slice(0, 8).forEach((c, idx) => {
                     html += `
-                        <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" onclick="executeCommand(this.dataset.cmdId)">
+                        <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" data-on-click="executeCommand(this.dataset.cmdId)">
                             <div style="display:flex; align-items:center; gap:0.75rem;">
                                 <span>${c.icon}</span>
                                 <div>
@@ -2080,7 +2080,7 @@
             let html = "";
             matched.forEach((c, idx) => {
                 html += `
-                    <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" onclick="executeCommand(this.dataset.cmdId)">
+                    <div class="palette-item ${idx===0 ? 'selected' : ''}" data-cmd-id="${escComposerAttr(c.id)}" data-on-click="executeCommand(this.dataset.cmdId)">
                         <div style="display:flex; align-items:center; gap:0.75rem;">
                             <span>${c.icon}</span>
                             <div>
@@ -2113,7 +2113,7 @@
                 `;
                 settingsMatches.slice(0, 5).forEach(sm => {
                     html += `
-                        <div class="palette-item" data-sec-id="${escComposerAttr(sm.secId)}" data-sub-id="${escComposerAttr(sm.subId)}" onclick="closeCommandPalette(); switchNav('settings'); jumpToSetting(this.dataset.secId, this.dataset.subId);">
+                        <div class="palette-item" data-sec-id="${escComposerAttr(sm.secId)}" data-sub-id="${escComposerAttr(sm.subId)}" data-on-click="closeCommandPalette(); switchNav('settings'); jumpToSetting(this.dataset.secId, this.dataset.subId);">
                             <div style="display:flex; align-items:center; gap:0.75rem;">
                                 <span>${sm.secIcon}</span>
                                 <div>
@@ -2499,13 +2499,13 @@
             let html = `
                 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.6rem 1rem; border-bottom:1px solid var(--border); font-size:0.78rem; color:var(--text-secondary);">
                     <label style="display:flex; align-items:center; gap:0.45rem; cursor:pointer;">
-                        <input type="checkbox" id="model-picker-only-loaded" ${onlyLoaded ? 'checked' : ''} onchange="filterModelPicker(modelPickerQuery)">
+                        <input type="checkbox" id="model-picker-only-loaded" ${onlyLoaded ? 'checked' : ''} data-on-change="filterModelPicker(modelPickerQuery)">
                         Nur verfügbare (aktuell geladene)
                     </label>
                     <div style="display:flex; gap:0.35rem;">
-                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'all' ? 'active' : ''}" onclick="setModelPickerFilterMode('all')">Alle</button>
-                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'fav' ? 'active' : ''}" onclick="setModelPickerFilterMode('fav')">⭐ Favoriten (${favSet.size})</button>
-                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'blocked' ? 'active' : ''}" onclick="setModelPickerFilterMode('blocked')">🔒 Gesperrt (${blockedSet.size})</button>
+                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'all' ? 'active' : ''}" data-on-click="setModelPickerFilterMode('all')">Alle</button>
+                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'fav' ? 'active' : ''}" data-on-click="setModelPickerFilterMode('fav')">⭐ Favoriten (${favSet.size})</button>
+                        <button type="button" class="model-sugg-tab ${modelPickerFilterMode === 'blocked' ? 'active' : ''}" data-on-click="setModelPickerFilterMode('blocked')">🔒 Gesperrt (${blockedSet.size})</button>
                     </div>
                 </div>
             `;
@@ -2524,7 +2524,7 @@
                 const safeModelId = escComposerAttr(m.id);
                 const safeModelName = escComposerAttr(m.name);
                 html += `
-                    <div class="palette-item ${isActive ? 'selected' : ''}" data-model-id="${safeModelId}" data-model-name="${safeModelName}" onclick="selectModel(this.dataset.modelId, this.dataset.modelName)">
+                    <div class="palette-item ${isActive ? 'selected' : ''}" data-model-id="${safeModelId}" data-model-name="${safeModelName}" data-on-click="selectModel(this.dataset.modelId, this.dataset.modelName)">
                         <div style="display:flex; align-items:center; gap:0.75rem;">
                             <span>${m.icon}</span>
                             <div>
@@ -2538,8 +2538,8 @@
                             </div>
                         </div>
                         <div style="display:flex; align-items:center; gap:0.35rem;">
-                            <button type="button" class="model-picker-act-btn ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeModelId}" onclick="event.stopPropagation(); toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
-                            <button type="button" class="model-picker-act-btn ${isBlocked ? 'lock-on' : ''}" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren'}" data-model-id="${safeModelId}" onclick="event.stopPropagation(); toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
+                            <button type="button" class="model-picker-act-btn ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeModelId}" data-on-click="event.stopPropagation(); toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
+                            <button type="button" class="model-picker-act-btn ${isBlocked ? 'lock-on' : ''}" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren'}" data-model-id="${safeModelId}" data-on-click="event.stopPropagation(); toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
                             <span class="badge-status" style="font-size:0.7rem; ${isActive ? 'background:#10b981; color:#041019; font-weight:700;' : ''}">
                                 ${isActive ? '✓ Aktiv' : 'Wählen'}
                             </span>
@@ -3299,11 +3299,11 @@
                         : `Modell ${m.id} übernehmen`;
                     return `
                         <span class="${cls}">
-                            <button type="button" class="model-chip-btn" title="${escapeHtml(titleAction)}" data-field-key="${safeFk}" data-model-val="${safeVal}" onclick="toggleModelFieldSuggestion(this.dataset.fieldKey, this.dataset.modelVal)">
+                            <button type="button" class="model-chip-btn" title="${escapeHtml(titleAction)}" data-field-key="${safeFk}" data-model-val="${safeVal}" data-on-click="toggleModelFieldSuggestion(this.dataset.fieldKey, this.dataset.modelVal)">
                                 ${isSelected ? '✓ ' : ''}Modell: ${escapeHtml(m.id)}
                             </button>
-                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeId}" onclick="toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
-                            <button type="button" class="model-chip-act" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren (aus Vorschlägen ausblenden)'}" data-model-id="${safeId}" onclick="toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
+                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeId}" data-on-click="toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
+                            <button type="button" class="model-chip-act" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren (aus Vorschlägen ausblenden)'}" data-model-id="${safeId}" data-on-click="toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
                         </span>
                     `;
                 }).join('');
@@ -3311,10 +3311,10 @@
             return `
                 <div class="model-sugg-box" id="model-sugg-box-${domKey}">
                     <div class="model-sugg-toolbar">
-                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'all')">Alle (${activeModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'fav')">⭐ Favoriten (${favModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" data-field-key="${safeFk}" onclick="setModelSuggTab(this.dataset.fieldKey, 'blocked')">🔒 Gesperrt (${blockedModels.length})</button>
-                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="Modelle filtern..." value="${escapeHtml(state.q || '')}" data-field-key="${safeFk}" oninput="setModelSuggSearch(this.dataset.fieldKey, this.value)">` : ''}
+                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'all')">Alle (${activeModels.length})</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'fav')">⭐ Favoriten (${favModels.length})</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'blocked')">🔒 Gesperrt (${blockedModels.length})</button>
+                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="Modelle filtern..." value="${escapeHtml(state.q || '')}" data-field-key="${safeFk}" data-on-input="setModelSuggSearch(this.dataset.fieldKey, this.value)">` : ''}
                     </div>
                     <div class="field-quick-chips">${chipsHtml}</div>
                 </div>
@@ -3350,17 +3350,17 @@
                 <div class="settings-search-header">
                     <div class="settings-search-input-wrap">
                         <span style="font-size:0.8rem; color:var(--text-secondary);">🔍</span>
-                        <input type="text" id="settings-search-input" class="settings-search-input" placeholder="Einstellungen filtern & durchsuchen..." value="${escapeHtml(settingsSearchQuery)}" oninput="handleSettingsSearch(this.value)">
-                        ${settingsSearchQuery ? `<button class="settings-search-clear" onclick="clearSettingsSearch()" title="Suche leeren">✕</button>` : ''}
+                        <input type="text" id="settings-search-input" class="settings-search-input" placeholder="Einstellungen filtern & durchsuchen..." value="${escapeHtml(settingsSearchQuery)}" data-on-input="handleSettingsSearch(this.value)">
+                        ${settingsSearchQuery ? `<button class="settings-search-clear" data-on-click="clearSettingsSearch()" title="Suche leeren">✕</button>` : ''}
                     </div>
                     <div class="settings-quick-suggestions">
-                        <div class="sugg-tag" onclick="filterSettingsTag('Persona')">🧠 Profile &amp; Soul</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Inferenz')">⚡ Inferenz</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Themes')">🎨 Themes</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Vault')">🔑 Vault</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Terminal')">💻 Terminal</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Freigabe')">🛡️ Freigabe</div>
-                        <div class="sugg-tag" onclick="filterSettingsTag('Updates')">ℹ️ Updates</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Persona')">🧠 Profile &amp; Soul</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Inferenz')">⚡ Inferenz</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Themes')">🎨 Themes</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Vault')">🔑 Vault</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Terminal')">💻 Terminal</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Freigabe')">🛡️ Freigabe</div>
+                        <div class="sugg-tag" data-on-click="filterSettingsTag('Updates')">ℹ️ Updates</div>
                     </div>
                 </div>
             `;
@@ -3400,7 +3400,7 @@
                     const subSlice = matchedSubpages.slice(0, 4);
                     subSlice.forEach(m => {
                         html += `
-                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" onclick="jumpToSetting(this.dataset.secId, this.dataset.subId)">
+                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" data-on-click="jumpToSetting(this.dataset.secId, this.dataset.subId)">
                                 <div class="settings-sugg-title">
                                     <span>${m.secIcon}</span>
                                     <span>${escapeHtml(m.subTitle)}</span>
@@ -3411,7 +3411,7 @@
                     });
                     matchedFields.slice(0, Math.max(0, 8 - subSlice.length)).forEach(m => {
                         html += `
-                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" data-field-key="${escComposerAttr(m.field.key)}" onclick="jumpToSetting(this.dataset.secId, this.dataset.subId, this.dataset.fieldKey)">
+                            <div class="settings-sugg-item" data-sec-id="${escComposerAttr(m.secId)}" data-sub-id="${escComposerAttr(m.subId)}" data-field-key="${escComposerAttr(m.field.key)}" data-on-click="jumpToSetting(this.dataset.secId, this.dataset.subId, this.dataset.fieldKey)">
                                 <div class="settings-sugg-title">
                                     <span>${m.secIcon}</span>
                                     <span>${escapeHtml(m.field.label)}</span>
@@ -3433,7 +3433,7 @@
 
                 const isSecActive = sec.id === activeSettingsSection;
                 html += `
-                    <div class="nav-item ${isSecActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" onclick="selectSettingsSection(this.dataset.secId)">
+                    <div class="nav-item ${isSecActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-on-click="selectSettingsSection(this.dataset.secId)">
                         <span>${sec.icon}</span>
                         <span>${sec.title}</span>
                     </div>
@@ -3445,7 +3445,7 @@
                             ? `Design & ${Object.keys(THEMES).length} Theme-Presets`
                             : sub.title;
                         html += `
-                            <div class="subpage-item ${isSubActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-sub-id="${escComposerAttr(sub.id)}" onclick="selectSettingsSubpage(this.dataset.secId, this.dataset.subId)">
+                            <div class="subpage-item ${isSubActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-sub-id="${escComposerAttr(sub.id)}" data-on-click="selectSettingsSubpage(this.dataset.secId, this.dataset.subId)">
                                 • ${subTitle}
                             </div>
                         `;
@@ -3499,7 +3499,7 @@
                     } else if (f.key === 'sessions.default_path') {
                         chips = `
                             <div class="field-quick-chips">
-                                <span class="field-chip" data-config-key="${escComposerAttr(f.key)}" onclick="applyFieldSuggestion(this.dataset.configKey, '.')">💡 Aktuelles Verzeichnis (.)</span>
+                                <span class="field-chip" data-config-key="${escComposerAttr(f.key)}" data-on-click="applyFieldSuggestion(this.dataset.configKey, '.')">💡 Aktuelles Verzeichnis (.)</span>
                             </div>
                         `;
                     }
@@ -3513,40 +3513,49 @@
                         || f.key === 'LMSTUDIO_BASE_URL'
                     );
                     const testBtnHtml = isTestableProviderField
-                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" data-config-key="${safeFieldKey}" data-field-id="${safeFieldId}" onclick="testProviderApiKey(this.dataset.configKey, this.dataset.fieldId)">⚡ Testen</button>`
+                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" data-config-key="${safeFieldKey}" data-field-id="${safeFieldId}" data-on-click="testProviderApiKey(this.dataset.configKey, this.dataset.fieldId)">⚡ Testen</button>`
                         : '';
                     const testStatusHtml = isTestableProviderField
                         ? `<div id="provider-test-status-${safeFieldId}" style="font-size:0.74rem; margin-top:0.35rem; min-height:1em;"></div>`
                         : '';
-                    if (f.type === 'boolean') {
-                        control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} onchange="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
+                    if (f.cliOnly) {
+                        const displayVal = f.type === 'boolean' ? (f.def ? 'aktiv (true)' : 'inaktiv (false)') : String(f.def ?? '');
+                        const cliCmd = `hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
+                        control = `
+                            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                                <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">🔒 CLI-geschützt (${escapeHtml(displayVal)})</span>
+                                <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+                            </div>
+                        `;
+                    } else if (f.type === 'boolean') {
+                        control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} data-on-change="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
                     } else if (f.type === 'select') {
                         let opts = f.options.map(opt => `<option value="${escComposerAttr(opt)}" ${String(opt).toLowerCase() === String(f.def).toLowerCase() ? 'selected' : ''}>${escapeHtml(opt)}</option>`).join('');
-                        control = `<select class="input-select" id="${safeFieldId}" data-config-key="${safeFieldKey}" onchange="saveConfigField(this.dataset.configKey, this.value)">${opts}</select>`;
+                        control = `<select class="input-select" id="${safeFieldId}" data-config-key="${safeFieldKey}" data-on-change="saveConfigField(this.dataset.configKey, this.value)">${opts}</select>`;
                     } else if (f.type === 'number') {
                         const numAttrs = [
                             `step="${f.step !== undefined ? f.step : 'any'}"`,
                             f.min !== undefined ? `min="${f.min}"` : '',
                             f.max !== undefined ? `max="${f.max}"` : ''
                         ].filter(Boolean).join(' ');
-                        control = `<input type="number" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escComposerAttr(f.def)}" ${numAttrs} onchange="saveConfigField(this.dataset.configKey, this.value)">`;
+                        control = `<input type="number" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escComposerAttr(f.def)}" ${numAttrs} data-on-change="saveConfigField(this.dataset.configKey, this.value)">`;
                     } else if (f.type === 'password') {
                         control = `
                             <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
-                                <input type="password" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def || ''))}" placeholder="●●●●●●●●" onchange="saveConfigField(this.dataset.configKey, this.value)">
-                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" data-field-id="${safeFieldId}" onclick="togglePasswordVisibility(this.dataset.fieldId, this)" title="Klartext anzeigen / verbergen">👁</button>
+                                <input type="password" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def || ''))}" placeholder="●●●●●●●●" data-on-change="saveConfigField(this.dataset.configKey, this.value)">
+                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" data-field-id="${safeFieldId}" data-on-click="togglePasswordVisibility(this.dataset.fieldId, this)" title="Klartext anzeigen / verbergen">👁</button>
                                 ${testBtnHtml}
                             </div>
                         `;
                     } else if (f.type === 'range') {
                         control = `
                             <div style="display:flex; align-items:center; gap:0.75rem;">
-                                <input type="range" class="input-range" id="${safeFieldId}" data-config-key="${safeFieldKey}" data-label-id="lbl-${safeFieldId}" min="${f.min}" max="${f.max}" step="${f.step}" value="${escComposerAttr(f.def)}" oninput="const l = document.getElementById(this.dataset.labelId); if(l) l.innerText = this.value + 'x';" onchange="saveConfigField(this.dataset.configKey, this.value)">
+                                <input type="range" class="input-range" id="${safeFieldId}" data-config-key="${safeFieldKey}" data-label-id="lbl-${safeFieldId}" min="${f.min}" max="${f.max}" step="${f.step}" value="${escComposerAttr(f.def)}" data-on-input="const l = document.getElementById(this.dataset.labelId); if(l) l.innerText = this.value + 'x';" data-on-change="saveConfigField(this.dataset.configKey, this.value)">
                                 <span id="lbl-${safeFieldId}" style="font-size:0.78rem; font-weight:600; min-width:36px; color:var(--accent);">${f.def}x</span>
                             </div>
                         `;
                     } else {
-                        const textInput = `<input type="text" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def))}" onchange="saveConfigField(this.dataset.configKey, this.value)">`;
+                        const textInput = `<input type="text" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def))}" data-on-change="saveConfigField(this.dataset.configKey, this.value)">`;
                         control = testBtnHtml
                             ? `<div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">${textInput}${testBtnHtml}</div>`
                             : textInput;
@@ -3583,8 +3592,8 @@
                                 <div class="card-hint">Ziehe den Begleiter per Maus/Touch frei im Fenster oder löse ihn in ein eigenes schwebendes Fenster. <span id="pet-position-readout" style="color:var(--accent); font-weight:600;">${posText}</span></div>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" onclick="window.HermesPetDrag && window.HermesPetDrag.reset()">📍 Position zurücksetzen</button>
-                                <button type="button" class="btn-outline" onclick="window.HermesNative && window.HermesNative.openAuxWindow('pet-overlay')">↗ Eigenes Fenster</button>
+                                <button type="button" class="btn-outline" data-on-click="window.HermesPetDrag && window.HermesPetDrag.reset()">📍 Position zurücksetzen</button>
+                                <button type="button" class="btn-outline" data-on-click="window.HermesNative && window.HermesNative.openAuxWindow('pet-overlay')">↗ Eigenes Fenster</button>
                             </div>
                         </div>
                     </div>
@@ -3598,7 +3607,7 @@
                             <h1 class="page-title">${sec.icon} ${escapeHtml(sec.title)} → ${escapeHtml(subTitle)}</h1>
                             <p class="page-desc">Verwalte isolierte Profile (Datenbank + eigene Markdown-Dateien), die Assistenten-Persönlichkeit sowie <code>SOUL.md</code>, <code>AGENTS.md</code>, <code>USER.md</code> und <code>MEMORY.md</code> zentral an einem Ort.</p>
                         </div>
-                        <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" onclick="saveAllSettingsInCurrentView()">
+                        <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
                             <span>💾</span> Einstellungen speichern
                         </button>
                     </div>
@@ -3613,8 +3622,8 @@
                                 <div class="card-hint">Wechseln, anlegen, umbenennen oder löschen. Grüne Badges zeigen profil-eigene <code>SOUL.md</code>-, <code>AGENTS.md</code>-, <code>USER.md</code>- und <code>MEMORY.md</code>-Dateien an.</div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" onclick="loadProfiles()">🔄 Aktualisieren</button>
-                                <button type="button" class="btn-send" style="padding:0.38rem 0.85rem; font-size:0.78rem;" onclick="createProfilePrompt()">➕ Neues Profil…</button>
+                                <button type="button" class="btn-outline" data-on-click="loadProfiles()">🔄 Aktualisieren</button>
+                                <button type="button" class="btn-send" style="padding:0.38rem 0.85rem; font-size:0.78rem;" data-on-click="createProfilePrompt()">➕ Neues Profil…</button>
                             </div>
                         </div>
                         <div id="settings-profile-manager-list" class="settings-profile-grid">
@@ -3633,14 +3642,14 @@
                                 <div class="card-hint">Passe den Stil-Prompt der gewählten Persona an oder lege eigene Personas für das Dropdown oben an. (<code>Hermes</code> nutzt pur deine <code>SOUL.md</code>.)</div>
                             </div>
                             <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" id="btn-persona-preset-delete" onclick="deleteCurrentPersonalityPreset()">🗑️ Löschen</button>
-                                <button type="button" class="btn-send" id="btn-persona-preset-save" style="padding:0.35rem 0.8rem; font-size:0.78rem;" onclick="saveCurrentPersonalityPreset()">💾 Persona speichern</button>
+                                <button type="button" class="btn-outline" id="btn-persona-preset-delete" data-on-click="deleteCurrentPersonalityPreset()">🗑️ Löschen</button>
+                                <button type="button" class="btn-send" id="btn-persona-preset-save" style="padding:0.35rem 0.8rem; font-size:0.78rem;" data-on-click="saveCurrentPersonalityPreset()">💾 Persona speichern</button>
                             </div>
                         </div>
-                        <textarea id="persona-preset-prompt-input" class="persona-doc-editor" style="min-height:92px; height:105px; margin-bottom:0.6rem;" placeholder="Optionaler Stil-/Verhaltens-Prompt für diese Persona..." oninput="onPersonalityPresetPromptInput()"></textarea>
+                        <textarea id="persona-preset-prompt-input" class="persona-doc-editor" style="min-height:92px; height:105px; margin-bottom:0.6rem;" placeholder="Optionaler Stil-/Verhaltens-Prompt für diese Persona..." data-on-input="onPersonalityPresetPromptInput()"></textarea>
                         <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
-                            <input type="text" class="input-text" id="persona-preset-new-name" placeholder="Neue Persona anlegen (z. B. Architekt, Reviewer)..." style="flex:1; min-width:200px;" onkeydown="if(event.key==='Enter'){event.preventDefault();addCustomPersonalityPreset();}">
-                            <button type="button" class="btn-outline" onclick="addCustomPersonalityPreset()">➕ Neue Persona</button>
+                            <input type="text" class="input-text" id="persona-preset-new-name" placeholder="Neue Persona anlegen (z. B. Architekt, Reviewer)..." style="flex:1; min-width:200px;" data-on-keydown="if(event.key==='Enter'){event.preventDefault();addCustomPersonalityPreset();}">
+                            <button type="button" class="btn-outline" data-on-click="addCustomPersonalityPreset()">➕ Neue Persona</button>
                         </div>
                     </div>
 
@@ -3649,13 +3658,13 @@
                     </div>
                     <div class="card" id="settings-persona-files-card">
                         <div class="persona-editor-tabs">
-                            <button type="button" class="btn-outline" id="btn-set-doc-soul" onclick="loadSettingsPersonaFile('SOUL.md')">🧠 SOUL.md</button>
-                            <button type="button" class="btn-outline" id="btn-set-doc-agents" onclick="loadSettingsPersonaFile('AGENTS.md')">🤖 AGENTS.md</button>
-                            <button type="button" class="btn-outline" id="btn-set-doc-user" onclick="loadSettingsPersonaFile('USER.md')">👤 USER.md</button>
-                            <button type="button" class="btn-outline" id="btn-set-doc-memory" onclick="loadSettingsPersonaFile('MEMORY.md')">📚 MEMORY.md</button>
+                            <button type="button" class="btn-outline" id="btn-set-doc-soul" data-on-click="loadSettingsPersonaFile('SOUL.md')">🧠 SOUL.md</button>
+                            <button type="button" class="btn-outline" id="btn-set-doc-agents" data-on-click="loadSettingsPersonaFile('AGENTS.md')">🤖 AGENTS.md</button>
+                            <button type="button" class="btn-outline" id="btn-set-doc-user" data-on-click="loadSettingsPersonaFile('USER.md')">👤 USER.md</button>
+                            <button type="button" class="btn-outline" id="btn-set-doc-memory" data-on-click="loadSettingsPersonaFile('MEMORY.md')">📚 MEMORY.md</button>
                             <div style="margin-left:auto; display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" id="btn-set-doc-reload" onclick="reloadSettingsPersonaFileFromDisk()" title="Lokalen Entwurf verwerfen und Datei von Festplatte neu laden">🔄 Neu laden</button>
-                                <button type="button" class="btn-send" id="btn-set-doc-save" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="saveSettingsPersonaFile()">💾 Datei speichern</button>
+                                <button type="button" class="btn-outline" id="btn-set-doc-reload" data-on-click="reloadSettingsPersonaFileFromDisk()" title="Lokalen Entwurf verwerfen und Datei von Festplatte neu laden">🔄 Neu laden</button>
+                                <button type="button" class="btn-send" id="btn-set-doc-save" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-on-click="saveSettingsPersonaFile()">💾 Datei speichern</button>
                             </div>
                         </div>
                         <div class="persona-meta-bar">
@@ -3665,7 +3674,7 @@
                             <code id="settings-persona-path" style="font-size:0.72rem; word-break:break-all;">…</code>
                             <span id="settings-persona-charcount" style="margin-left:auto; font-size:0.72rem;">0 Zeichen</span>
                         </div>
-                        <textarea id="settings-persona-textarea" class="persona-doc-editor" placeholder="Lade Markdown-Inhalt..." oninput="onSettingsPersonaInput(this.value)" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveSettingsPersonaFile();}"></textarea>
+                        <textarea id="settings-persona-textarea" class="persona-doc-editor" placeholder="Lade Markdown-Inhalt..." data-on-input="onSettingsPersonaInput(this.value)" data-on-keydown="if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveSettingsPersonaFile();}"></textarea>
                     </div>
                 `;
                 renderSettingsProfileManager();
@@ -3685,7 +3694,7 @@
                         <h1 class="page-title">${sec.icon} ${sec.title} → ${subTitle}</h1>
                         <p class="page-desc">Konfiguration für ${sec.title} (${subTitle}). Alle Änderungen werden nativ in der SQLite-Datenbank persistiert.</p>
                     </div>
-                    <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" onclick="saveAllSettingsInCurrentView()">
+                    <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
                         <span>💾</span> Einstellungen speichern
                     </button>
                 </div>
@@ -3876,8 +3885,8 @@
                     docBadge(p.has_user, 'USER', 'USER.md') +
                     docBadge(p.has_memory, 'MEMORY', 'MEMORY.md');
                 const renameDeleteHtml = p.is_default ? '' : (
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" onclick="renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Profil umbenennen"'}>✏️</button>` +
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" onclick="deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Profil löschen"'}>🗑️</button>`
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Profil umbenennen"'}>✏️</button>` +
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Profil löschen"'}>🗑️</button>`
                 );
                 return `
                     <div class="settings-profile-item ${p.active ? 'is-active' : ''}">
@@ -3889,7 +3898,7 @@
                         </div>
                         <div class="profile-doc-badges">${badgesHtml}</div>
                         <div style="display:flex; align-items:center; gap:0.35rem; margin-top:auto; flex-wrap:wrap;">
-                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" data-profile-name="${safeProfileName}" onclick="switchProfile(this.dataset.profileName)" ${p.active ? 'disabled' : ''}>${p.active ? '✓ Aktiv' : 'Aktivieren'}</button>
+                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" data-profile-name="${safeProfileName}" data-on-click="switchProfile(this.dataset.profileName)" ${p.active ? 'disabled' : ''}>${p.active ? '✓ Aktiv' : 'Aktivieren'}</button>
                             ${renameDeleteHtml}
                         </div>
                     </div>

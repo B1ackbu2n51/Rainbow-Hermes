@@ -17,6 +17,7 @@
     <!-- WP-8.3b: Deep-link capture stub — catches hermes:// deliveries that arrive before the main
          script has parsed; the full hook (section "NAVIGATION & TABS") replays it on load. -->
     <script src="/js/bootstrap-early.js"></script>
+    <script src="/js/csp-events.js"></script>
     <link rel="stylesheet" href="/css/app.css">
     <script src="/js/i18n.js"></script>
     <script src="/js/diff-card.js"></script>
@@ -45,7 +46,7 @@
         <div class="top-header" id="top-header-bar">
             <div class="header-left">
                 <!-- Dropdown Model Picker Trigger -->
-                <div class="model-picker-trigger" onclick="openModelPickerModal()" title="Aktives Modell wechseln">
+                <div class="model-picker-trigger" data-on-click="openModelPickerModal()" title="Aktives Modell wechseln">
                     <span>🤖</span>
                     <strong id="active-model-name">Lade Modell…</strong>
                     <span style="font-size:0.7rem; color:var(--text-secondary);" id="active-model-provider"></span>
@@ -54,7 +55,7 @@
 
                 <!-- Profile Switcher Chip (Screenshot 1 Parität) -->
                 <div class="header-dd-wrap">
-                    <div class="profile-picker-trigger" onclick="toggleProfileDropdown(event)" title="Profil wechseln">
+                    <div class="profile-picker-trigger" data-on-click="toggleProfileDropdown(event)" title="Profil wechseln">
                         <span>👤</span>
                         <span id="active-profile-name">Standard</span>
                         <span style="font-size:0.7rem; flex-shrink:0;">▼</span>
@@ -63,14 +64,14 @@
                         <!-- Phase 4: Dynamische Profil-Verwaltung (Create/Rename/Delete/Switch) -->
                         <div id="profile-list-items"></div>
                         <div style="border-top:1px solid var(--border); margin-top:0.25rem;"></div>
-                        <div class="dropdown-item" onclick="createProfilePrompt()">➕ Neues Profil…</div>
-                        <div class="dropdown-item" id="profile-dd-manage-settings" onclick="openProfilePersonaSettings()">⚙️ Profile, SOUL &amp; Agents verwalten…</div>
+                        <div class="dropdown-item" data-on-click="createProfilePrompt()">➕ Neues Profil…</div>
+                        <div class="dropdown-item" id="profile-dd-manage-settings" data-on-click="openProfilePersonaSettings()">⚙️ Profile, SOUL &amp; Agents verwalten…</div>
                     </div>
                 </div>
 
                 <!-- Model Parameters Trigger & Popover -->
                 <div class="header-dd-wrap">
-                    <button class="btn-outline" id="btn-params-trigger" onclick="toggleParamsPopover(event)" title="Inferenz-Parameter &amp; Modell-Kontext anpassen">
+                    <button class="btn-outline" id="btn-params-trigger" data-on-click="toggleParamsPopover(event)" title="Inferenz-Parameter &amp; Modell-Kontext anpassen">
                         <span>🎛️</span>
                         <span class="hdr-label-opt">Parameter</span>
                     </button>
@@ -80,13 +81,13 @@
                             <div style="display:flex; justify-content:space-between; font-size:0.75rem; margin-bottom:0.2rem;">
                                 <span>Temperature:</span><span id="lbl-temp">0.20</span>
                             </div>
-                            <input type="range" id="param-input-temp" class="input-range" min="0" max="2" step="0.05" value="0.20" oninput="updateParam('temp', this.value)" style="width:100%;">
+                            <input type="range" id="param-input-temp" class="input-range" min="0" max="2" step="0.05" value="0.20" data-on-input="updateParam('temp', this.value)" style="width:100%;">
                         </div>
                         <div style="margin-bottom:0.6rem;">
                             <div style="display:flex; justify-content:space-between; font-size:0.75rem; margin-bottom:0.2rem;">
                                 <span>Top-P:</span><span id="lbl-topp">0.95</span>
                             </div>
-                            <input type="range" id="param-input-topp" class="input-range" min="0.05" max="1" step="0.05" value="0.95" oninput="updateParam('topp', this.value)" style="width:100%;">
+                            <input type="range" id="param-input-topp" class="input-range" min="0.05" max="1" step="0.05" value="0.95" data-on-input="updateParam('topp', this.value)" style="width:100%;">
                         </div>
                         <div style="margin-bottom:0.65rem;">
                             <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.75rem; margin-bottom:0.25rem; gap:0.4rem;">
@@ -97,15 +98,15 @@
                                 </span>
                             </div>
                             <div style="display:flex; gap:0.35rem; align-items:center; margin-bottom:0.35rem;">
-                                <input type="range" id="param-input-ctx" class="input-range" min="4096" max="262144" step="4096" value="32768" oninput="updateParam('ctx', this.value)" style="flex:1; min-width:0;">
-                                <input type="number" id="param-number-ctx" min="1024" max="2097152" step="1024" value="32768" onchange="updateParam('ctx', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Exaktes Context Window in Tokens">
+                                <input type="range" id="param-input-ctx" class="input-range" min="4096" max="262144" step="4096" value="32768" data-on-input="updateParam('ctx', this.value)" style="flex:1; min-width:0;">
+                                <input type="number" id="param-number-ctx" min="1024" max="2097152" step="1024" value="32768" data-on-change="updateParam('ctx', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Exaktes Context Window in Tokens">
                             </div>
                             <div id="param-ctx-presets" style="display:flex; flex-wrap:wrap; gap:0.25rem;">
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" onclick="updateParam('ctx', 32768)">32k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" onclick="updateParam('ctx', 65536)">64k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" onclick="updateParam('ctx', 131072)">128k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" onclick="updateParam('ctx', 262144)">256k</button>
-                                <button type="button" class="btn-outline" id="btn-ctx-model-max" style="padding:1px 6px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" onclick="applyActiveModelMaxContext()" title="Maximales Context Window des aktuellen Modells übernehmen">⚡ Modell-Max</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 32768)">32k</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 65536)">64k</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 131072)">128k</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 262144)">256k</button>
+                                <button type="button" class="btn-outline" id="btn-ctx-model-max" style="padding:1px 6px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyActiveModelMaxContext()" title="Maximales Context Window des aktuellen Modells übernehmen">⚡ Modell-Max</button>
                             </div>
                         </div>
                         <div style="margin-bottom:0.65rem;">
@@ -114,19 +115,19 @@
                                 <span style="display:flex; align-items:center; gap:0.45rem;">
                                     <strong id="lbl-max-tokens">32k</strong>
                                     <label style="display:inline-flex; align-items:center; gap:3px; font-size:0.68rem; color:var(--accent); cursor:pointer;" title="Standardmäßig automatisch mit der Kontextlänge abgleichen (max_tokens = Kontextlänge)">
-                                        <input type="checkbox" id="param-sync-max-tokens" checked onchange="toggleMaxTokensContextSync(this.checked)">
+                                        <input type="checkbox" id="param-sync-max-tokens" checked data-on-change="toggleMaxTokensContextSync(this.checked)">
                                         <span>= Kontext</span>
                                     </label>
                                 </span>
                             </div>
                             <div style="display:flex; gap:0.35rem; align-items:center;">
-                                <input type="range" id="param-input-max-tokens" class="input-range" min="1024" max="262144" step="1024" value="32768" oninput="updateParam('max_tokens', this.value)" style="flex:1; min-width:0;">
-                                <input type="number" id="param-number-max-tokens" min="256" max="2097152" step="512" value="32768" onchange="updateParam('max_tokens', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Maximale Ausgabe-Tokens pro Turn (agent.max_tokens)">
+                                <input type="range" id="param-input-max-tokens" class="input-range" min="1024" max="262144" step="1024" value="32768" data-on-input="updateParam('max_tokens', this.value)" style="flex:1; min-width:0;">
+                                <input type="number" id="param-number-max-tokens" min="256" max="2097152" step="512" value="32768" data-on-change="updateParam('max_tokens', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Maximale Ausgabe-Tokens pro Turn (agent.max_tokens)">
                             </div>
                         </div>
                         <div>
                             <div style="font-size:0.75rem; margin-bottom:0.2rem;">Reasoning Effort:</div>
-                            <select id="param-select-reasoning" class="input-select" style="width:100%; font-size:0.75rem; padding:0.25rem 0.5rem;" onchange="updateParam('reasoning', this.value)">
+                            <select id="param-select-reasoning" class="input-select" style="width:100%; font-size:0.75rem; padding:0.25rem 0.5rem;" data-on-change="updateParam('reasoning', this.value)">
                                 <option value="none">Aus (Ohne CoT)</option>
                                 <option value="low">Niedrig (Schnell)</option>
                                 <option value="medium" selected>Mittel (Ausgewogen)</option>
@@ -135,13 +136,13 @@
                         </div>
                         <label style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; font-size:0.75rem; cursor:pointer; padding-top:0.25rem; border-top:1px dashed var(--border);">
                             <span>Toolcalls als Bereich gruppieren</span>
-                            <input type="checkbox" id="param-toggle-tool-group" checked onchange="updateParam('group_tool_calls', this.checked)">
+                            <input type="checkbox" id="param-toggle-tool-group" checked data-on-change="updateParam('group_tool_calls', this.checked)">
                         </label>
                     </div>
                 </div>
 
                 <!-- Global Command Palette Searchbar Trigger -->
-                <div class="cmd-palette-trigger" onclick="openCommandPalette()" title="Sessions, Befehle und Menüs durchsuchen (Ctrl+K)">
+                <div class="cmd-palette-trigger" data-on-click="openCommandPalette()" title="Sessions, Befehle und Menüs durchsuchen (Ctrl+K)">
                     <span>🔍</span>
                     <span class="cmd-palette-label">Sessions &amp; Befehle…</span>
                     <span class="kbd-badge">Ctrl+K</span>
@@ -151,50 +152,50 @@
             <div class="header-actions" id="header-actions-bar">
                 <!-- Phase 4: Notification Center -->
                 <div class="header-dd-wrap">
-                    <button class="btn-outline" id="btn-notif-trigger" onclick="toggleNotificationPanel(event)" title="Benachrichtigungen (Phase 4)">
+                    <button class="btn-outline" id="btn-notif-trigger" data-on-click="toggleNotificationPanel(event)" title="Benachrichtigungen (Phase 4)">
                         <span>🔔</span>
                         <span id="notif-badge" style="display:none; background:#ef4444; color:white; border-radius:8px; font-size:0.6rem; padding:0.05rem 0.3rem; vertical-align:middle;">0</span>
                     </button>
                     <div class="dropdown-menu" id="notification-panel" style="top:38px; right:0; width:340px; max-height:420px; overflow-y:auto;"></div>
                 </div>
                 <!-- Phase 4: Tips / Onboarding -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="5" data-hdr-label="💡 Tipps &amp; Einführung" id="btn-header-tips" onclick="showOnboarding()" title="Tipps &amp; Einführung (Phase 4)">💡</button>
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="5" data-hdr-label="💡 Tipps &amp; Einführung" id="btn-header-tips" data-on-click="showOnboarding()" title="Tipps &amp; Einführung (Phase 4)">💡</button>
                 <!-- Phase 4: i18n DE/EN -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="6" data-hdr-label="🌐 Sprache wechseln (DE/EN)" onclick="cycleLang()" id="lang-toggle-btn" title="Sprache wechseln (DE/EN)">🌐</button>
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="6" data-hdr-label="🌐 Sprache wechseln (DE/EN)" data-on-click="cycleLang()" id="lang-toggle-btn" title="Sprache wechseln (DE/EN)">🌐</button>
                 <!-- Remote Connect / Einmal-Token Support Button -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="4" data-hdr-label="🤝 Remote Agent" id="btn-header-remote" onclick="openRemoteConnectModal()" title="Einmal-Token &amp; Remote-Unterstützung für anderen Rechner generieren" style="border-color:#10b981; color:#10b981;">
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="4" data-hdr-label="🤝 Remote Agent" id="btn-header-remote" data-on-click="openRemoteConnectModal()" title="Einmal-Token &amp; Remote-Unterstützung für anderen Rechner generieren" style="border-color:#10b981; color:#10b981;">
                     <span>🤝</span>
                     <span class="hdr-label-opt">Remote</span>
                 </button>
                 <!-- SSH Tunnel Button -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="3" data-hdr-label="🔒 SSH Tunnel" id="btn-header-ssh" onclick="openSshTunnelModal()" title="One-Time SSH Tunnel zu Remote Gateway">
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="3" data-hdr-label="🔒 SSH Tunnel" id="btn-header-ssh" data-on-click="openSshTunnelModal()" title="One-Time SSH Tunnel zu Remote Gateway">
                     <span>🔒</span>
                     <span class="hdr-label-opt">SSH</span>
                 </button>
                 <!-- Layout Preset Picker Dropdown -->
                 <div class="header-dd-wrap hdr-collapse-cand" data-hdr-prio="7" data-hdr-label="📐 Layout wechseln" id="header-layout-wrap">
-                    <button class="btn-outline" id="btn-layout-trigger" onclick="toggleLayoutMenu(event)" title="Layout-Preset wählen">
+                    <button class="btn-outline" id="btn-layout-trigger" data-on-click="toggleLayoutMenu(event)" title="Layout-Preset wählen">
                         <span>📐</span>
                         <span id="active-layout-name">Default</span>
                         <span style="font-size:0.68rem;">▼</span>
                     </button>
                     <div class="dropdown-menu" id="layout-presets-dropdown" style="top:36px; right:0;">
                         <div style="padding:0.3rem 0.5rem; font-size:0.7rem; font-weight:bold; color:var(--text-secondary); text-transform:uppercase;">Preset Layouts</div>
-                        <div class="dropdown-item" onclick="applyPreset('default')">🔲 Default (Sessions + Chat)</div>
-                        <div class="dropdown-item" onclick="applyPreset('terminal-deck')">💻 Terminal Deck (Sessions + Chat + Terminal)</div>
-                        <div class="dropdown-item" onclick="applyPreset('quad')">🪟 Quad (Chat + Terminal + Files + Review)</div>
-                        <div class="dropdown-item" onclick="applyPreset('focus')">🎯 Focus (Nur Chat &amp; Werkzeuge)</div>
+                        <div class="dropdown-item" data-on-click="applyPreset('default')">🔲 Default (Sessions + Chat)</div>
+                        <div class="dropdown-item" data-on-click="applyPreset('terminal-deck')">💻 Terminal Deck (Sessions + Chat + Terminal)</div>
+                        <div class="dropdown-item" data-on-click="applyPreset('quad')">🪟 Quad (Chat + Terminal + Files + Review)</div>
+                        <div class="dropdown-item" data-on-click="applyPreset('focus')">🎯 Focus (Nur Chat &amp; Werkzeuge)</div>
                     </div>
                 </div>
 
-                <div class="badge-status hdr-collapse-cand" data-hdr-prio="1" data-hdr-label="🦀 Systemstatus &amp; Diagnose" id="header-status" onclick="openRecoveryModal()" style="cursor:pointer;" title="Klicken für Systemstatus & Diagnose">🦀 Rust Engine</div>
-                <div class="badge-status hdr-collapse-cand" data-hdr-prio="8" data-hdr-label="⚡ Nutzungs-Center / Speed" id="header-tokens-badge" onclick="switchNav('center')" style="cursor:pointer; background:rgba(56,189,248,0.15); color:#38bdf8;" title="LM Studio Monitor öffnen">⚡ – tok/s</div>
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="2" data-hdr-label="⚡ Inferenz scannen (:1234/:11434)" id="btn-header-scan" onclick="triggerDiscovery()" title="Lokale Inferenz-Server scannen (:1234 / :11434)">
+                <div class="badge-status hdr-collapse-cand" data-hdr-prio="1" data-hdr-label="🦀 Systemstatus &amp; Diagnose" id="header-status" data-on-click="openRecoveryModal()" style="cursor:pointer;" title="Klicken für Systemstatus & Diagnose">🦀 Rust Engine</div>
+                <div class="badge-status hdr-collapse-cand" data-hdr-prio="8" data-hdr-label="⚡ Nutzungs-Center / Speed" id="header-tokens-badge" data-on-click="switchNav('center')" style="cursor:pointer; background:rgba(56,189,248,0.15); color:#38bdf8;" title="LM Studio Monitor öffnen">⚡ – tok/s</div>
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="2" data-hdr-label="⚡ Inferenz scannen (:1234/:11434)" id="btn-header-scan" data-on-click="triggerDiscovery()" title="Lokale Inferenz-Server scannen (:1234 / :11434)">
                     <span>⚡</span>
                     <span class="hdr-label-opt">Scan</span>
                 </button>
                 <div class="header-dd-wrap" id="header-more-wrap" style="display:none;">
-                    <button class="btn-outline" id="btn-header-more" onclick="toggleHeaderMoreMenu(event)" title="Weitere Header-Aktionen anzeigen">⋯</button>
+                    <button class="btn-outline" id="btn-header-more" data-on-click="toggleHeaderMoreMenu(event)" title="Weitere Header-Aktionen anzeigen">⋯</button>
                     <div class="dropdown-menu" id="header-more-dropdown" style="top:38px; right:0; min-width:230px;"></div>
                 </div>
             </div>
@@ -207,8 +208,8 @@
                 <span id="butterbar-text">Rainbow Hermes ☤ Backend bereit • 100% Native Rust Core</span>
             </div>
             <div style="display:flex; align-items:center; gap:0.5rem;">
-                <span style="font-size:0.7rem; opacity:0.8; cursor:pointer;" onclick="switchNav('about')">Details</span>
-                <span class="butterbar-close" onclick="dismissButterbar()" title="Hinweis schließen">✕</span>
+                <span style="font-size:0.7rem; opacity:0.8; cursor:pointer;" data-on-click="switchNav('about')">Details</span>
+                <span class="butterbar-close" data-on-click="dismissButterbar()" title="Hinweis schließen">✕</span>
             </div>
         </div>
 
@@ -216,22 +217,22 @@
         <div class="view-content active" id="view-chat">
             <div class="dock-container" id="dock-root">
                 <!-- Drawer Backdrop für schmale Fenster / Mobile -->
-                <div id="sidebar-drawer-backdrop" onclick="toggleSessionsSidebar(false)"></div>
+                <div id="sidebar-drawer-backdrop" data-on-click="toggleSessionsSidebar(false)"></div>
 
                 <!-- 1.1 Linke Pane: Sessions Sidebar (Screenshot 2 Parität) -->
                 <div class="dock-pane" id="pane-sessions">
                     <!-- Top Toggle: SESSIONS | BOTS -->
                     <div class="sidebar-top-toggle">
-                        <button class="sidebar-toggle-btn active" id="btn-toggle-sessions" onclick="switchSidebarTab('sessions')">SESSIONS</button>
-                        <button class="sidebar-toggle-btn" id="btn-toggle-bots" onclick="switchSidebarTab('bots')">🤖 BOTS</button>
+                        <button class="sidebar-toggle-btn active" id="btn-toggle-sessions" data-on-click="switchSidebarTab('sessions')">SESSIONS</button>
+                        <button class="sidebar-toggle-btn" id="btn-toggle-bots" data-on-click="switchSidebarTab('bots')">🤖 BOTS</button>
                         <!-- WP-8.3a: Floating Session-Picker/-Switcher (Strg+K) -->
-                        <button class="sidebar-toggle-btn" id="btn-session-picker" onclick="openSessionPicker()" title="Floating Session-Picker / Switcher (Strg+K)">🔎</button>
-                        <button class="sidebar-close-btn" onclick="toggleSessionsSidebar(false)" title="Schließen">✕</button>
+                        <button class="sidebar-toggle-btn" id="btn-session-picker" data-on-click="openSessionPicker()" title="Floating Session-Picker / Switcher (Strg+K)">🔎</button>
+                        <button class="sidebar-close-btn" data-on-click="toggleSessionsSidebar(false)" title="Schließen">✕</button>
                     </div>
 
                     <!-- Action Button: + Neue Session [Ctrl N] -->
                     <div style="padding:0.45rem 0.65rem;">
-                        <button class="btn-new-session-full" onclick="createNewChatTab()">
+                        <button class="btn-new-session-full" data-on-click="createNewChatTab()">
                             <span>➕ Neue Session</span>
                             <span class="kbd-badge" style="background:rgba(0,0,0,0.25); color:#fff; border-color:transparent;">Ctrl N</span>
                         </button>
@@ -239,7 +240,7 @@
 
                     <!-- Search Box -->
                     <div class="session-search-box">
-                        <input type="text" class="session-search-input" id="session-search-input" placeholder="🔍 Sessions durchsuchen..." oninput="handleSessionSearch(this.value)">
+                        <input type="text" class="session-search-input" id="session-search-input" placeholder="🔍 Sessions durchsuchen..." data-on-input="handleSessionSearch(this.value)">
                     </div>
 
                     <!-- Grouped Sessions Container (ANGEPINNT, SESSIONS: HEUTE, GESTERN, etc.) -->
@@ -250,15 +251,15 @@
                     <!-- Sidebar Footer Status -->
                     <div class="sidebar-footer">
                         <div style="display:flex; align-items:center; gap:0.35rem;">
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="createNewChatTab()" title="Neue Session">➕</button>
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="switchNav('settings')" title="Einstellungen">⚙️</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="createNewChatTab()" title="Neue Session">➕</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="switchNav('settings')" title="Einstellungen">⚙️</button>
                         </div>
                         <span class="sidebar-status-tag" id="sidebar-status-tag">● Verbinde…</span>
                     </div>
                 </div>
 
                 <!-- Resizer zwischen Sessions und Center -->
-                <div class="resizer-h" id="resizer-sessions" onmousedown="initResize(event, 'sessions')"></div>
+                <div class="resizer-h" id="resizer-sessions" data-on-mousedown="initResize(event, 'sessions')"></div>
 
                 <!-- 1.2 Mittlere Pane: Chat Tabs, Nachrichten & Eingabe (Screenshot 2 Parität) -->
                 <div class="dock-pane" id="pane-chat-center">
@@ -266,32 +267,32 @@
                     <!-- Chat Multi-Tabs Bar mit Hermes Glyphe ☤, + NEW SESSION, REVIEW, TERMINAL, + sowie Fork & Export -->
                     <div class="chat-header-shell" id="chat-header-shell">
                         <div class="chat-tabs-bar" id="chat-tabs-bar">
-                            <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" onclick="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
+                            <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" data-on-click="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
                             <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
-                            <div class="chat-tab active" onclick="switchChatTab(0)" id="chattab-0">
+                            <div class="chat-tab active" data-on-click="switchChatTab(0)" id="chattab-0">
                                 <span>💬</span>
                                 <span class="tab-title">+ NEW SESSION</span>
                             </div>
-                            <div class="chat-tab" onclick="switchSideToolTab('review')" title="Git Diff / Code Review">
+                            <div class="chat-tab" data-on-click="switchSideToolTab('review')" title="Git Diff / Code Review">
                                 <span>🔍</span>
                                 <span class="tab-title">REVIEW</span>
                             </div>
-                            <div class="chat-tab" onclick="applyPreset('terminal-deck')" title="Terminal (PTY)">
+                            <div class="chat-tab" data-on-click="applyPreset('terminal-deck')" title="Terminal (PTY)">
                                 <span>💻</span>
                                 <span class="tab-title">TERMINAL</span>
                             </div>
-                            <button class="chat-tab-add" onclick="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>
+                            <button class="chat-tab-add" data-on-click="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>
                         </div>
                         <!-- Phase 4 / Step 4: Chat-Suche, Fork & Export (MD / HTML / JSON) -->
                         <div class="chat-header-actions" id="chat-header-actions">
-                            <button type="button" class="chat-tab-add" id="btn-chat-search" onclick="toggleChatSearchBar(true)" title="Im Chat oder über alle Sessions suchen (Ctrl+F)">🔎</button>
-                            <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-fork-btn" onclick="forkActiveSession()" title="Aktiven Chat forken (verzweigen)"><span>⑂</span><span class="chat-hdr-action-label">Fork</span></button>
+                            <button type="button" class="chat-tab-add" id="btn-chat-search" data-on-click="toggleChatSearchBar(true)" title="Im Chat oder über alle Sessions suchen (Ctrl+F)">🔎</button>
+                            <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-fork-btn" data-on-click="forkActiveSession()" title="Aktiven Chat forken (verzweigen)"><span>⑂</span><span class="chat-hdr-action-label">Fork</span></button>
                             <div class="chat-export-wrap" id="btn-chat-export">
-                                <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-export-btn" onclick="toggleChatExportMenu(event)" title="Aktiven Chat exportieren (Markdown, HTML, JSON)"><span>📥</span><span class="chat-hdr-action-label">Export</span><span style="font-size:0.58rem; opacity:0.8;">▼</span></button>
+                                <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-export-btn" data-on-click="toggleChatExportMenu(event)" title="Aktiven Chat exportieren (Markdown, HTML, JSON)"><span>📥</span><span class="chat-hdr-action-label">Export</span><span style="font-size:0.58rem; opacity:0.8;">▼</span></button>
                                 <div class="dropdown-menu chat-export-menu" id="chat-export-menu">
-                                    <div class="dropdown-item" onclick="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
-                                    <div class="dropdown-item" onclick="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
-                                    <div class="dropdown-item" onclick="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
+                                    <div class="dropdown-item" data-on-click="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
+                                    <div class="dropdown-item" data-on-click="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
+                                    <div class="dropdown-item" data-on-click="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
                                 </div>
                             </div>
                         </div>
@@ -300,16 +301,16 @@
                     <!-- Phase 4: Chat Search Find-Bar -->
                     <div id="chat-search-bar" style="display:none; position:relative; padding:0.4rem 0.75rem; border-bottom:1px solid var(--border); gap:0.45rem; align-items:center;">
                         <span>🔎</span>
-                        <select id="chat-search-scope" class="input-select" style="font-size:0.74rem; padding:0.2rem 0.4rem;" onchange="if((document.getElementById('chat-search-input')?.value||'').trim()) runChatSearch()">
+                        <select id="chat-search-scope" class="input-select" style="font-size:0.74rem; padding:0.2rem 0.4rem;" data-on-change="if((document.getElementById('chat-search-input')?.value||'').trim()) runChatSearch()">
                             <option value="current">Aktueller Chat</option>
                             <option value="all">Alle Sessions (FTS5)</option>
                         </select>
-                        <input type="text" id="chat-search-input" class="input-text" placeholder="Suchen… (Enter = nächster Treffer)" oninput="if((document.getElementById('chat-search-scope')?.value||'current')==='current') runChatSearch()" onkeydown="if(event.key==='Enter'){ event.preventDefault(); if((document.getElementById('chat-search-scope')?.value||'current')==='current' && _inChatSearchMatches.length>0){ stepInChatSearch(event.shiftKey ? -1 : 1); } else { runChatSearch(); } } if(event.key==='Escape') toggleChatSearchBar(false);" style="flex:1;">
-                        <button type="button" class="btn-outline" style="padding:0.2rem 0.5rem;" onclick="stepInChatSearch(-1)" title="Vorheriger Treffer">↑</button>
-                        <button type="button" class="btn-outline" style="padding:0.2rem 0.5rem;" onclick="stepInChatSearch(1)" title="Nächster Treffer">↓</button>
-                        <button type="button" class="btn-outline" onclick="runChatSearch()">Suchen</button>
+                        <input type="text" id="chat-search-input" class="input-text" placeholder="Suchen… (Enter = nächster Treffer)" data-on-input="if((document.getElementById('chat-search-scope')?.value||'current')==='current') runChatSearch()" data-on-keydown="if(event.key==='Enter'){ event.preventDefault(); if((document.getElementById('chat-search-scope')?.value||'current')==='current' && _inChatSearchMatches.length>0){ stepInChatSearch(event.shiftKey ? -1 : 1); } else { runChatSearch(); } } if(event.key==='Escape') toggleChatSearchBar(false);" style="flex:1;">
+                        <button type="button" class="btn-outline" style="padding:0.2rem 0.5rem;" data-on-click="stepInChatSearch(-1)" title="Vorheriger Treffer">↑</button>
+                        <button type="button" class="btn-outline" style="padding:0.2rem 0.5rem;" data-on-click="stepInChatSearch(1)" title="Nächster Treffer">↓</button>
+                        <button type="button" class="btn-outline" data-on-click="runChatSearch()">Suchen</button>
                         <span id="chat-search-count" style="font-size:0.72rem; color:var(--text-secondary); min-width:58px; text-align:right;"></span>
-                        <button type="button" class="btn-sidebar-toggle" onclick="toggleChatSearchBar(false)" title="Schließen">✕</button>
+                        <button type="button" class="btn-sidebar-toggle" data-on-click="toggleChatSearchBar(false)" title="Schließen">✕</button>
                         <div id="chat-search-results" style="display:none; position:absolute; top:100%; left:0.75rem; right:0.75rem; z-index:200; max-height:300px; overflow-y:auto;"></div>
                     </div>
 
@@ -331,7 +332,7 @@
                         <div class="composer-notice-banner" id="composer-notice-banner" style="display:none;">
                             <span style="display:flex; align-items:center; gap:0.55rem; width:100%; justify-content:space-between;">
                                 <span id="composer-connectivity-pill" style="font-weight:600; color:var(--text-secondary); font-size:0.7rem;">⏳ Verbinde mit Gateway…</span>
-                                <button type="button" id="composer-reconnect-btn" class="btn-reconnect-inline" style="display:none;" onclick="window.HermesConnectivity && window.HermesConnectivity.reconnectNow()" title="Erneut mit Gateway verbinden">↻ Neu verbinden</button>
+                                <button type="button" id="composer-reconnect-btn" class="btn-reconnect-inline" style="display:none;" data-on-click="window.HermesConnectivity && window.HermesConnectivity.reconnectNow()" title="Erneut mit Gateway verbinden">↻ Neu verbinden</button>
                             </span>
                         </div>
 
@@ -346,13 +347,13 @@
 
                         <div class="composer-box" id="composer-box">
                             <div id="composer-resize-handle" class="composer-resize-handle" title="Ziehen zum Vergrößern/Verkleinern (Doppelklick = Standard)"></div>
-                            <button class="btn-outline" style="border:none; padding:0.35rem; font-size:1rem;" onclick="triggerAttachClick()" title="Datei/Bild anhängen">➕</button>
-                            <input type="file" id="file-attachment-input" style="display:none;" multiple onchange="handleFileAttachment(event)">
+                            <button class="btn-outline" style="border:none; padding:0.35rem; font-size:1rem;" data-on-click="triggerAttachClick()" title="Datei/Bild anhängen">➕</button>
+                            <input type="file" id="file-attachment-input" style="display:none;" multiple data-on-change="handleFileAttachment(event)">
                             
-                            <textarea class="composer-textarea" id="chat-input" placeholder="+ Sichern Sie Hermes eine Aufgabe (/ für Befehle &amp; Vorschläge)" oninput="handleChatInput(this.value)" onkeydown="handleChatKeydown(event)"></textarea>
+                            <textarea class="composer-textarea" id="chat-input" placeholder="+ Sichern Sie Hermes eine Aufgabe (/ für Befehle &amp; Vorschläge)" data-on-input="handleChatInput(this.value)" data-on-keydown="handleChatKeydown(event)"></textarea>
                             
                             <div class="composer-bottom-pills">
-                                <div class="composer-pill-btn" onclick="openModelPickerModal()" title="Modell für diese Session wechseln">
+                                <div class="composer-pill-btn" data-on-click="openModelPickerModal()" title="Modell für diese Session wechseln">
                                     <span style="color:var(--accent);">🤖</span>
                                     <span id="composer-model-pill-name" style="max-width:180px; overflow:hidden; text-overflow:ellipsis;">Kein Modell gewählt</span>
                                     <span style="font-size:0.65rem;">▼</span>
@@ -360,33 +361,33 @@
                                 <div class="composer-reasoning-wrap">
                                     <div class="dropdown-menu composer-reasoning-menu" id="composer-reasoning-menu">
                                         <div style="padding:0.25rem 0.55rem; font-size:0.68rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase;">Denkstufe (Reasoning Effort)</div>
-                                        <div class="dropdown-item reasoning-opt-item" data-effort="none" onclick="selectReasoningEffort('none')"><span>Aus (Ohne CoT)</span><span class="reasoning-opt-check"></span></div>
-                                        <div class="dropdown-item reasoning-opt-item" data-effort="low" onclick="selectReasoningEffort('low')"><span>Niedrig (Schnell)</span><span class="reasoning-opt-check"></span></div>
-                                        <div class="dropdown-item reasoning-opt-item" data-effort="medium" onclick="selectReasoningEffort('medium')"><span>Mittel (Ausgewogen)</span><span class="reasoning-opt-check"></span></div>
-                                        <div class="dropdown-item reasoning-opt-item" data-effort="high" onclick="selectReasoningEffort('high')"><span>Hoch (Tiefgründig)</span><span class="reasoning-opt-check"></span></div>
+                                        <div class="dropdown-item reasoning-opt-item" data-effort="none" data-on-click="selectReasoningEffort('none')"><span>Aus (Ohne CoT)</span><span class="reasoning-opt-check"></span></div>
+                                        <div class="dropdown-item reasoning-opt-item" data-effort="low" data-on-click="selectReasoningEffort('low')"><span>Niedrig (Schnell)</span><span class="reasoning-opt-check"></span></div>
+                                        <div class="dropdown-item reasoning-opt-item" data-effort="medium" data-on-click="selectReasoningEffort('medium')"><span>Mittel (Ausgewogen)</span><span class="reasoning-opt-check"></span></div>
+                                        <div class="dropdown-item reasoning-opt-item" data-effort="high" data-on-click="selectReasoningEffort('high')"><span>Hoch (Tiefgründig)</span><span class="reasoning-opt-check"></span></div>
                                     </div>
-                                    <div class="composer-pill-btn" id="composer-reasoning-btn" onclick="toggleReasoningMenu(event)" title="Denkstufe / Reasoning Effort anpassen">
+                                    <div class="composer-pill-btn" id="composer-reasoning-btn" data-on-click="toggleReasoningMenu(event)" title="Denkstufe / Reasoning Effort anpassen">
                                         <span>🧠</span>
                                         <span id="composer-reasoning-pill-name">Mittel</span>
                                         <span style="font-size:0.65rem;">▼</span>
                                     </div>
                                 </div>
-                                <button class="btn-send" id="btn-steer-turn" style="display:none; background:#0284c7;" onclick="sendLiveSteer(false)" title="Nachricht als Live-Kurskorrektur in den laufenden Turn einspeisen (/steer)">
+                                <button class="btn-send" id="btn-steer-turn" style="display:none; background:#0284c7;" data-on-click="sendLiveSteer(false)" title="Nachricht als Live-Kurskorrektur in den laufenden Turn einspeisen (/steer)">
                                     <span>🧭</span>
                                 </button>
-                                <button class="btn-send" id="btn-interrupt-steer" style="display:none; background:#f59e0b;" onclick="sendLiveSteer(true)" title="Laufendes Streaming sofort unterbrechen und umlenken (/steer!)">
+                                <button class="btn-send" id="btn-interrupt-steer" style="display:none; background:#f59e0b;" data-on-click="sendLiveSteer(true)" title="Laufendes Streaming sofort unterbrechen und umlenken (/steer!)">
                                     <span>⚡</span>
                                 </button>
-                                <button class="btn-send" id="btn-stop-turn" style="display:none; background:#ef4444;" onclick="stopCurrentTurn()" title="Generierung stoppen (Stop)">
+                                <button class="btn-send" id="btn-stop-turn" style="display:none; background:#ef4444;" data-on-click="stopCurrentTurn()" title="Generierung stoppen (Stop)">
                                     <span>⏹</span>
                                 </button>
-                                <button class="btn-send" id="btn-rewind-turn" style="background:#6366f1;" onclick="performRewindFromButton()" title="Zurück zum vorherigen User-Turn (Rewind)">
+                                <button class="btn-send" id="btn-rewind-turn" style="background:#6366f1;" data-on-click="performRewindFromButton()" title="Zurück zum vorherigen User-Turn (Rewind)">
                                     <span>⏪</span>
                                 </button>
-                                <button class="btn-send" id="btn-mic" style="background:#10b981;" onclick="toggleAudioRecording()" title="Sprachaufnahme (Mikrofon)">
+                                <button class="btn-send" id="btn-mic" style="background:#10b981;" data-on-click="toggleAudioRecording()" title="Sprachaufnahme (Mikrofon)">
                                     <span>🎙️</span>
                                 </button>
-                                <button class="btn-send" onclick="sendChatMessage()" title="Nachricht senden (Enter)">
+                                <button class="btn-send" data-on-click="sendChatMessage()" title="Nachricht senden (Enter)">
                                     <span>➔</span>
                                 </button>
                             </div>
@@ -394,13 +395,13 @@
                     </div>
 
                     <!-- Resizer für Terminal-Höhe (Terminal Deck / Quad) -->
-                    <div class="resizer-v" id="resizer-terminal" style="display:none;" onmousedown="initResize(event, 'terminal')"></div>
+                    <div class="resizer-v" id="resizer-terminal" style="display:none;" data-on-mousedown="initResize(event, 'terminal')"></div>
 
                     <!-- Terminal Pane (im Terminal Deck & Quad Preset aktiv) -->
                     <div class="dock-pane" id="pane-terminal" style="display:none;">
                         <div class="dock-tabstrip" id="term-tabstrip">
-                            <div class="dock-tab active" id="tab-term-local" onclick="switchTermMode('local')">💻 Lokal (PTY)</div>
-                            <div class="dock-tab" id="tab-term-remote" style="display:none;" onclick="switchTermMode('remote')">🌐 Remote Terminal</div>
+                            <div class="dock-tab active" id="tab-term-local" data-on-click="switchTermMode('local')">💻 Lokal (PTY)</div>
+                            <div class="dock-tab" id="tab-term-remote" style="display:none;" data-on-click="switchTermMode('remote')">🌐 Remote Terminal</div>
                             <!-- WP-8.2b: PTY-Session-Tabs + Profil-Wahl -->
                             <span id="pty-session-tabs" style="display:flex; gap:0.35rem; align-items:center;"></span>
                             <select id="pty-profile-select" class="input-select" style="padding:1px 6px; font-size:0.7rem; margin-left:0.25rem;" title="Shell-Profil für neue PTY-Sessions">
@@ -408,13 +409,13 @@
                                 <option value="cmd">CMD</option>
                                 <option value="pwsh">PowerShell 7</option>
                             </select>
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="ptyNewSession()" title="Neue PTY-Session über WebSocket">＋ Session</button>
-                            <button class="btn-outline" style="padding:2px 7px; font-size:0.7rem; border-color:var(--accent); color:var(--accent);" onclick="window.HermesCapabilities && window.HermesCapabilities.installPythonForConsole()" title="Python 3.12 für diese Konsole installieren & im PATH registrieren">🐍 Python installieren</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="ptyNewSession()" title="Neue PTY-Session über WebSocket">＋ Session</button>
+                            <button class="btn-outline" style="padding:2px 7px; font-size:0.7rem; border-color:var(--accent); color:var(--accent);" data-on-click="window.HermesCapabilities && window.HermesCapabilities.installPythonForConsole()" title="Python 3.12 für diese Konsole installieren & im PATH registrieren">🐍 Python installieren</button>
                             <div style="margin-left:auto; display:flex; gap:0.35rem; align-items:center;">
                                 <span id="remote-term-indicator" style="display:none; font-size:0.72rem; color:#10b981; font-weight:600; padding:2px 8px; background:rgba(16,185,129,0.12); border-radius:4px; border:1px solid #10b981;">🟢 Remote Verbunden</span>
-                                <button id="remote-term-disconnect-btn" class="btn-outline" style="display:none; padding:2px 6px; font-size:0.7rem; color:#ef4444; border-color:#ef4444;" onclick="abortRemoteSessionImmediate()" title="Fernsteuerung sofort abbrechen (Not-Aus)">🛑 Trennen</button>
-                                <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="clearTerminal()">Löschen</button>
-                                <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="closeTerminalPane()">✕</button>
+                                <button id="remote-term-disconnect-btn" class="btn-outline" style="display:none; padding:2px 6px; font-size:0.7rem; color:#ef4444; border-color:#ef4444;" data-on-click="abortRemoteSessionImmediate()" title="Fernsteuerung sofort abbrechen (Not-Aus)">🛑 Trennen</button>
+                                <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="clearTerminal()">Löschen</button>
+                                <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="closeTerminalPane()">✕</button>
                             </div>
                         </div>
                         <!-- WP-8.2b: xterm.js PTY-Pane (Lokal-Modus) — echte ConPTY-Sessions via WS -->
@@ -426,23 +427,23 @@
                         </div>
                         <div class="terminal-prompt-row" style="display:none;">
                             <span id="term-prompt-label" style="color:var(--accent); font-family:monospace; font-size:0.75rem; white-space:nowrap;">PS &gt;</span>
-                            <input type="text" class="terminal-input" id="term-input" placeholder="Befehl ausführen (z. B. git status, cargo test)..." onkeydown="handleTermKeydown(event)">
+                            <input type="text" class="terminal-input" id="term-input" placeholder="Befehl ausführen (z. B. git status, cargo test)..." data-on-keydown="handleTermKeydown(event)">
                         </div>
                     </div>
 
                 </div>
 
                 <!-- Resizer zwischen Center und Side-Tools (Quad Preset) -->
-                <div class="resizer-h" id="resizer-side-tools" style="display:none;" onmousedown="initResize(event, 'side-tools')"></div>
+                <div class="resizer-h" id="resizer-side-tools" style="display:none;" data-on-mousedown="initResize(event, 'side-tools')"></div>
 
                 <!-- 1.3 Rechte Side-Tools Pane (im Quad Preset aktiv: Explorer, Review, HTML Sandbox) -->
                 <div class="dock-pane" id="pane-side-tools" style="display:none;">
                     <div class="dock-tabstrip">
-                        <div class="dock-tab active" id="tab-files" onclick="switchSideToolTab('files')">📁 Explorer</div>
-                        <div class="dock-tab" id="tab-review" onclick="switchSideToolTab('review')">🔍 Git Diff</div>
-                        <div class="dock-tab" id="tab-preview-app" onclick="switchSideToolTab('preview')">🌐 Live Vorschau</div>
+                        <div class="dock-tab active" id="tab-files" data-on-click="switchSideToolTab('files')">📁 Explorer</div>
+                        <div class="dock-tab" id="tab-review" data-on-click="switchSideToolTab('review')">🔍 Git Diff</div>
+                        <div class="dock-tab" id="tab-preview-app" data-on-click="switchSideToolTab('preview')">🌐 Live Vorschau</div>
                         <div style="margin-left:auto;">
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" onclick="closeSideToolsPane()">✕</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="closeSideToolsPane()">✕</button>
                         </div>
                     </div>
                     <div class="side-tools-content" id="side-tools-content">
@@ -535,13 +536,13 @@
                             </select>
                             <input id="update-github-repo" class="input-field" type="text" placeholder="B1ackbu2n51/Rainbow-Hermes" style="font-size:0.74rem; padding:0.35rem 0.5rem;">
                             <input id="update-repo-path" class="input-field" type="text" placeholder="Optional: lokaler Git-Pfad" style="font-size:0.74rem; padding:0.35rem 0.5rem;">
-                            <button class="btn-outline" id="update-btn-save" onclick="saveUpdateSettings()">💾 Speichern</button>
+                            <button class="btn-outline" id="update-btn-save" data-on-click="saveUpdateSettings()">💾 Speichern</button>
                         </div>
                         <div id="update-status" style="font-size:0.78rem; color:var(--text-secondary); margin-bottom:0.6rem;">Status: noch keine Prüfung durchgeführt.</div>
                         <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                            <button class="btn-outline" id="update-btn-dryrun" onclick="runUpdateCheck(true)">🔍 Nur prüfen (Dryrun)</button>
-                            <button class="btn-send" id="update-btn-run" onclick="runUpdateCheck(false)">⬆ Herunterladen &amp; prüfen</button>
-                            <button class="btn-send" id="update-btn-launch" style="display:none; background:#059669;" onclick="launchStagedUpdate()">🚀 Geprüften Installer starten</button>
+                            <button class="btn-outline" id="update-btn-dryrun" data-on-click="runUpdateCheck(true)">🔍 Nur prüfen (Dryrun)</button>
+                            <button class="btn-send" id="update-btn-run" data-on-click="runUpdateCheck(false)">⬆ Herunterladen &amp; prüfen</button>
+                            <button class="btn-send" id="update-btn-launch" style="display:none; background:#059669;" data-on-click="launchStagedUpdate()">🚀 Geprüften Installer starten</button>
                         </div>
                         <pre id="update-result" style="display:none; margin:0.6rem 0 0; padding:0.5rem; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; font-size:0.72rem; color:var(--text-primary); white-space:pre-wrap;"></pre>
                     </div>
@@ -552,11 +553,11 @@
                                 <div style="font-size:0.72rem; color:var(--text-secondary);">Live-Metriken zu SQLite, At-Rest-Verschlüsselung (DPAPI / AEAD), lokalen CLI-Tools und Circuit-Breaker-Cooldowns.</div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button class="btn-outline" onclick="loadSystemDiagnostics()">🔄 Diagnose laden</button>
-                                <button class="btn-outline" onclick="runMaintenanceBackup()">💾 SQLite-Backup</button>
-                                <button class="btn-outline" onclick="runMaintenanceOptimize()">🧹 DB optimieren (VACUUM &amp; FTS)</button>
-                                <button class="btn-outline" onclick="resetProviderHealth()">⚡ Cooldowns zurücksetzen</button>
-                                <button class="btn-outline" onclick="toggleShortcutsHelpModal()">⌨️ Tastaturkürzel</button>
+                                <button class="btn-outline" data-on-click="loadSystemDiagnostics()">🔄 Diagnose laden</button>
+                                <button class="btn-outline" data-on-click="runMaintenanceBackup()">💾 SQLite-Backup</button>
+                                <button class="btn-outline" data-on-click="runMaintenanceOptimize()">🧹 DB optimieren (VACUUM &amp; FTS)</button>
+                                <button class="btn-outline" data-on-click="resetProviderHealth()">⚡ Cooldowns zurücksetzen</button>
+                                <button class="btn-outline" data-on-click="toggleShortcutsHelpModal()">⌨️ Tastaturkürzel</button>
                             </div>
                         </div>
                         <div id="about-diagnostics-grid" class="diag-grid" style="margin-top:0.65rem;">
@@ -573,15 +574,16 @@
             <div class="command-center-container">
                 <div class="cc-sidebar">
                     <div style="font-size:0.7rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase; margin-bottom:0.5rem; padding-left:0.5rem;">Command Center</div>
-                    <div class="cc-nav-item active" id="cc-nav-usage" onclick="switchCommandCenterTab('usage')">📊 <span class="cc-nav-label">Nutzung</span></div>
-                    <div class="cc-nav-item" id="cc-nav-lm-monitor" onclick="switchCommandCenterTab('monitor')">⚡ <span class="cc-nav-label">LM Monitor</span></div>
-                    <div class="cc-nav-item" id="cc-nav-maintenance" onclick="openRecoveryModal()">🛠️ <span class="cc-nav-label">Wartung</span></div>
+                    <div class="cc-nav-item active" id="cc-nav-usage" data-on-click="switchCommandCenterTab('usage')">📊 <span class="cc-nav-label">Nutzung</span></div>
+                    <div class="cc-nav-item" id="cc-nav-lm-monitor" data-on-click="switchCommandCenterTab('monitor')">⚡ <span class="cc-nav-label">LM Monitor</span></div>
+                    <div class="cc-nav-item" id="cc-nav-maintenance" data-on-click="openRecoveryModal()">🛠️ <span class="cc-nav-label">Wartung</span></div>
                     <div class="cc-nav-divider"></div>
-                    <div class="cc-nav-item" id="cc-nav-capabilities" onclick="switchCommandCenterTab('capabilities')">🧩 <span class="cc-nav-label">Fähigkeiten</span></div>
-                    <div class="cc-nav-item" id="cc-nav-messaging" onclick="switchCommandCenterTab('messaging')">📱 <span class="cc-nav-label">Messaging</span></div>
-                    <div class="cc-nav-item" id="cc-nav-artifacts" onclick="switchCommandCenterTab('artifacts')">📦 <span class="cc-nav-label">Artefakte</span></div>
-                    <div class="cc-nav-item" id="cc-nav-cron" onclick="switchCommandCenterTab('cron')">⏱️ <span class="cc-nav-label">Cron</span></div>
-                    <div class="cc-nav-item" id="cc-nav-agents" onclick="switchCommandCenterTab('agents')">🤖 <span class="cc-nav-label">Agents</span></div>
+                    <div class="cc-nav-item" id="cc-nav-capabilities" data-on-click="switchCommandCenterTab('capabilities')">🧩 <span class="cc-nav-label">Fähigkeiten</span></div>
+                    <div class="cc-nav-item" id="cc-nav-messaging" data-on-click="switchCommandCenterTab('messaging')">📱 <span class="cc-nav-label">Messaging</span></div>
+                    <div class="cc-nav-item" id="cc-nav-artifacts" data-on-click="switchCommandCenterTab('artifacts')">📦 <span class="cc-nav-label">Artefakte</span></div>
+                    <div class="cc-nav-item" id="cc-nav-cron" data-on-click="switchCommandCenterTab('cron')">⏱️ <span class="cc-nav-label">Cron</span></div>
+                    <div class="cc-nav-item" id="cc-nav-agents" data-on-click="switchCommandCenterTab('agents')">🤖 <span class="cc-nav-label">Agents</span></div>
+                    <div class="cc-nav-item" id="cc-nav-quality" data-on-click="switchCommandCenterTab('quality')">🧪 <span class="cc-nav-label">Qualität &amp; System</span></div>
                 </div>
                 <div class="cc-content" id="cc-content-pane">
                     <!-- Populated dynamically by renderCommandCenter() -->
@@ -592,12 +594,12 @@
                     <div class="split-layout">
                         <div class="split-nav">
                             <div class="nav-section-title">Fähigkeiten</div>
-                            <div class="nav-item active" onclick="switchCapTab('skills')" id="captab-skills">📚 Skills-Katalog</div>
-                            <div class="nav-item" onclick="switchCapTab('memory')" id="captab-memory">🧠 Gedächtnis &amp; Persona</div>
-                            <div class="nav-item" onclick="switchCapTab('mcp')" id="captab-mcp">🔌 MCP-Server</div>
-                            <div class="nav-item" onclick="switchCapTab('toolsets')" id="captab-toolsets">🛠️ Toolsets</div>
-                            <div class="nav-item" onclick="switchCapTab('plugins')" id="captab-plugins">📦 Desktop-Plugins</div>
-                            <div class="nav-item" onclick="switchCapTab('connectors')" id="captab-connectors">🌐 Connectors &amp; Accounts</div>
+                            <div class="nav-item active" data-on-click="switchCapTab('skills')" id="captab-skills">📚 Skills-Katalog</div>
+                            <div class="nav-item" data-on-click="switchCapTab('memory')" id="captab-memory">🧠 Gedächtnis &amp; Persona</div>
+                            <div class="nav-item" data-on-click="switchCapTab('mcp')" id="captab-mcp">🔌 MCP-Server</div>
+                            <div class="nav-item" data-on-click="switchCapTab('toolsets')" id="captab-toolsets">🛠️ Toolsets</div>
+                            <div class="nav-item" data-on-click="switchCapTab('plugins')" id="captab-plugins">📦 Desktop-Plugins</div>
+                            <div class="nav-item" data-on-click="switchCapTab('connectors')" id="captab-connectors">🌐 Connectors &amp; Accounts</div>
                         </div>
                         <div class="split-body" id="capabilities-body"></div>
                     </div>
@@ -608,10 +610,10 @@
                     <div class="split-layout">
                         <div class="split-nav">
                             <div class="nav-section-title">Messaging-Plattformen</div>
-                            <div class="nav-item active" onclick="switchMsgTab('telegram')" id="msgtab-telegram">✈️ Telegram Bot</div>
-                            <div class="nav-item" onclick="switchMsgTab('discord')" id="msgtab-discord">🎮 Discord Bot</div>
-                            <div class="nav-item" onclick="switchMsgTab('slack')" id="msgtab-slack">💼 Slack App</div>
-                            <div class="nav-item" onclick="switchMsgTab('webhooks')" id="msgtab-webhooks">🔗 Webhooks &amp; REST</div>
+                            <div class="nav-item active" data-on-click="switchMsgTab('telegram')" id="msgtab-telegram">✈️ Telegram Bot</div>
+                            <div class="nav-item" data-on-click="switchMsgTab('discord')" id="msgtab-discord">🎮 Discord Bot</div>
+                            <div class="nav-item" data-on-click="switchMsgTab('slack')" id="msgtab-slack">💼 Slack App</div>
+                            <div class="nav-item" data-on-click="switchMsgTab('webhooks')" id="msgtab-webhooks">🔗 Webhooks &amp; REST</div>
                         </div>
                         <div class="split-body" id="messaging-body"></div>
                     </div>
@@ -622,12 +624,12 @@
                     <div class="split-layout">
                         <div class="split-nav">
                             <div class="nav-section-title">Artefakt-Kategorien</div>
-                            <div class="nav-item active" onclick="switchArtTab('all')" id="arttab-all">📦 Alle Artefakte</div>
-                            <div class="nav-item" onclick="switchArtTab('markdown')" id="arttab-markdown">📝 Berichte &amp; Pläne</div>
-                            <div class="nav-item" onclick="switchArtTab('code')" id="arttab-code">💻 Generierter Code</div>
-                            <div class="nav-item" onclick="switchArtTab('images')" id="arttab-images">🖼️ Bilder &amp; Grafiken</div>
-                            <div class="nav-item" onclick="switchArtTab('documents')" id="arttab-documents">📄 Dokumente (PDF)</div>
-                            <div class="nav-item" onclick="switchArtTab('links')" id="arttab-links">🔗 Links &amp; URLs</div>
+                            <div class="nav-item active" data-on-click="switchArtTab('all')" id="arttab-all">📦 Alle Artefakte</div>
+                            <div class="nav-item" data-on-click="switchArtTab('markdown')" id="arttab-markdown">📝 Berichte &amp; Pläne</div>
+                            <div class="nav-item" data-on-click="switchArtTab('code')" id="arttab-code">💻 Generierter Code</div>
+                            <div class="nav-item" data-on-click="switchArtTab('images')" id="arttab-images">🖼️ Bilder &amp; Grafiken</div>
+                            <div class="nav-item" data-on-click="switchArtTab('documents')" id="arttab-documents">📄 Dokumente (PDF)</div>
+                            <div class="nav-item" data-on-click="switchArtTab('links')" id="arttab-links">🔗 Links &amp; URLs</div>
                         </div>
                         <div class="split-body" id="artifacts-body"></div>
                     </div>
@@ -638,8 +640,8 @@
                     <div class="split-layout">
                         <div class="split-nav">
                             <div class="nav-section-title">Geplante Aufgaben</div>
-                            <div class="nav-item active" onclick="switchCronTab('scheduled')" id="crontab-scheduled">⏱️ Aktive Zeitpläne</div>
-                            <div class="nav-item" onclick="switchCronTab('history')" id="crontab-history">📜 Ausführungsverlauf</div>
+                            <div class="nav-item active" data-on-click="switchCronTab('scheduled')" id="crontab-scheduled">⏱️ Aktive Zeitpläne</div>
+                            <div class="nav-item" data-on-click="switchCronTab('history')" id="crontab-history">📜 Ausführungsverlauf</div>
                         </div>
                         <div class="split-body" id="cron-body"></div>
                     </div>
@@ -651,8 +653,8 @@
                         <h2 style="margin-bottom:0.25rem;">🤖 Agents</h2>
                         <p style="color:var(--text-secondary); font-size:0.8rem; margin-bottom:1rem;">Subagenten (Delegation) pro Session — Live-Status via WebSocket. Klick auf einen Agent öffnet die zugehörige Session.</p>
                         <div style="display:flex; gap:0.5rem; margin-bottom:1rem; align-items:center;">
-                            <select id="agents-session-select" class="input-select" onchange="renderAgentsPanel()" style="min-width:260px;"></select>
-                            <button class="btn-outline" onclick="renderAgentsPanel()">🔄 Aktualisieren</button>
+                            <select id="agents-session-select" class="input-select" data-on-change="renderAgentsPanel()" style="min-width:260px;"></select>
+                            <button class="btn-outline" data-on-click="renderAgentsPanel()">🔄 Aktualisieren</button>
                         </div>
                         <div id="agents-subagent-matrix-mount" style="margin-bottom:1rem;"></div>
                         <div id="agents-tree" style="display:flex; flex-direction:column; gap:0.5rem;">Lade Delegationen...</div>
@@ -660,24 +662,39 @@
                         <div id="agents-inbox-mount" style="margin-top:1.25rem;"></div>
                     </div>
                 </div>
+
+                <!-- Command Center Subview: Qualität, Runs & System-Tools -->
+                <div class="cc-subview" id="view-quality">
+                    <div class="split-layout">
+                        <div class="split-nav">
+                            <div class="nav-section-title">Qualität &amp; System</div>
+                            <div class="nav-item active" data-on-click="switchQualityTab('tc')" id="qualtab-tc">🧪 Test Controller &amp; Dashboard</div>
+                            <div class="nav-item" data-on-click="switchQualityTab('runs')" id="qualtab-runs">🚀 Background Runs &amp; Jobs</div>
+                            <div class="nav-item" data-on-click="switchQualityTab('native-plugins')" id="qualtab-native-plugins">⚙️ Native Plugins &amp; Commands</div>
+                            <div class="nav-item" data-on-click="switchQualityTab('platforms-ops')" id="qualtab-platforms-ops">📡 Plattform-Ops &amp; Toolsets</div>
+                            <div class="nav-item" data-on-click="switchQualityTab('cli-engines')" id="qualtab-cli-engines">🎙️ Voice &amp; CLI-Engines</div>
+                        </div>
+                        <div class="split-body" id="quality-body"></div>
+                    </div>
+                </div>
             </div>
         </div>
 
         <!-- Kompakte horizontale Hauptnavigation (direkt über Statusbar) -->
         <div id="nav-rail" aria-label="Hauptnavigation">
-            <button class="rail-btn active" onclick="switchNav('chat')" id="rail-chat" title="Chat &amp; Assistent">
+            <button class="rail-btn active" data-on-click="switchNav('chat')" id="rail-chat" title="Chat &amp; Assistent">
                 💬
                 <span class="label">Chat</span>
             </button>
-            <button class="rail-btn" onclick="switchNav('command-center')" id="rail-command-center" title="Command Center (Nutzung, Monitor, Module)">
+            <button class="rail-btn" data-on-click="switchNav('command-center')" id="rail-command-center" title="Command Center (Nutzung, Monitor, Module)">
                 📊
                 <span class="label">Command Center</span>
             </button>
-            <button class="rail-btn" onclick="switchNav('settings')" id="rail-settings" title="Einstellungen (100% Schema-Parität)">
+            <button class="rail-btn" data-on-click="switchNav('settings')" id="rail-settings" title="Einstellungen (100% Schema-Parität)">
                 ⚙️
                 <span class="label">Einstellungen</span>
             </button>
-            <button class="rail-btn" onclick="switchNav('about')" id="rail-about" title="Über &amp; Version">
+            <button class="rail-btn" data-on-click="switchNav('about')" id="rail-about" title="Über &amp; Version">
                 ℹ️
                 <span class="label">Über</span>
             </button>
@@ -686,19 +703,19 @@
         <!-- Statusbar Footer (1:1 Parität zu Hermes Shell) -->
         <footer class="statusbar" id="statusbar">
             <div class="statusbar-left">
-                <div class="statusbar-item" onclick="openRecoveryModal()" title="Gateway Health & Status">
+                <div class="statusbar-item" data-on-click="openRecoveryModal()" title="Gateway Health & Status">
                     <span id="sb-gateway-dot" style="color:var(--warning);">●</span>
                     <span id="sb-gateway">Verbinde…</span>
                 </div>
-                <div class="statusbar-item" onclick="openDirectoryPickerModal()" title="Arbeitsverzeichnis festlegen" style="cursor:pointer;">
+                <div class="statusbar-item" data-on-click="openDirectoryPickerModal()" title="Arbeitsverzeichnis festlegen" style="cursor:pointer;">
                     <span>📁</span>
                     <span id="sb-cwd">—</span>
                 </div>
-                <div class="statusbar-item" onclick="applyPreset('quad'); switchSideToolTab('review');" title="Git Branch & Status">
+                <div class="statusbar-item" data-on-click="handleStatusbarGitClick()" title="Git Branch & Status (Klick öffnet Git-Review oder Ordner-Auswahl)" style="cursor:pointer;">
                     <span>🌿</span>
                     <span id="sb-git">—</span>
                 </div>
-                <div class="statusbar-item" onclick="cycleApprovalMode()" title="Freigabemodus wechseln">
+                <div class="statusbar-item" data-on-click="cycleApprovalMode()" title="Freigabemodus wechseln">
                     <span class="statusbar-pill" id="sb-approval">🛡️ Smart Approval</span>
                 </div>
             </div>
@@ -709,7 +726,7 @@
                     <div class="statusbar-progress">
                         <div class="statusbar-progress-fill" id="sb-ctx-bar"></div>
                     </div>
-                    <button id="sb-compact-btn" class="sb-compact-pill" style="display:none;" onclick="event.stopPropagation(); triggerQuickCompact()" title="Kontext jetzt komprimieren (/compact)">🗜️ Compact</button>
+                    <button id="sb-compact-btn" class="sb-compact-pill" style="display:none;" data-on-click="event.stopPropagation(); triggerQuickCompact()" title="Kontext jetzt komprimieren (/compact)">🗜️ Compact</button>
                 </div>
                 <div class="statusbar-item" title="Generierungsgeschwindigkeit">
                     <span>⚡</span>
@@ -719,15 +736,15 @@
                     <span>💻</span>
                     <span id="sb-sys">CPU — | RAM —</span>
                 </div>
-                <div class="statusbar-item" onclick="toggleDesktopPet()" title="Begleiter (Pet) anzeigen/ausblenden" id="sb-pet-btn" style="cursor:pointer;">
+                <div class="statusbar-item" data-on-click="toggleDesktopPet()" title="Begleiter (Pet) anzeigen/ausblenden" id="sb-pet-btn" style="cursor:pointer;">
                     <span>🐾</span>
                     <span id="sb-pet-status">Pet</span>
                 </div>
-                <div class="statusbar-item" onclick="toggleTerminalDeck()" title="Terminal ein-/ausblenden (Ctrl+`)">
+                <div class="statusbar-item" data-on-click="toggleTerminalDeck()" title="Terminal ein-/ausblenden (Ctrl+`)">
                     <span>⌨️</span>
                     <span>Terminal</span>
                 </div>
-                <div class="statusbar-item" onclick="switchNav('about')" title="Version">
+                <div class="statusbar-item" data-on-click="switchNav('about')" title="Version">
                     <span id="sb-version" style="opacity:0.8;">v—</span>
                 </div>
             </div>
@@ -738,25 +755,25 @@
     <!-- 5. Modals & Overlays -->
 
     <!-- 5.0a Non-blocking Profile Dialog Modal (Create / Rename / Delete) -->
-    <div class="modal-backdrop" id="modal-profile-dialog" onclick="if(event.target===this) closeProfileModal()">
+    <div class="modal-backdrop" id="modal-profile-dialog" data-on-click="if(event.target===this) closeProfileModal()">
         <div class="palette-window" style="width: 440px; max-width:95vw; padding: 1.35rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.85rem;">
                 <div id="profile-modal-title" style="font-size:1.05rem; font-weight:700; color:var(--text-primary);">Profil</div>
-                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.1rem;" onclick="closeProfileModal()">✕</span>
+                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.1rem;" data-on-click="closeProfileModal()">✕</span>
             </div>
             <div id="profile-modal-desc" style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.85rem;"></div>
             <div id="profile-modal-input-wrap" style="margin-bottom:1rem;">
-                <input type="text" id="profile-modal-input" class="input-text" style="width:100%;" placeholder="Profilname..." onkeydown="if(event.key==='Enter') submitProfileModal();">
+                <input type="text" id="profile-modal-input" class="input-text" style="width:100%;" placeholder="Profilname..." data-on-keydown="if(event.key==='Enter') submitProfileModal();">
             </div>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                <button class="btn-outline" onclick="closeProfileModal()">Abbrechen</button>
-                <button class="btn-send" id="profile-modal-confirm-btn" style="background:#38bdf8; color:#041019; font-weight:700;" onclick="submitProfileModal()">Bestätigen</button>
+                <button class="btn-outline" data-on-click="closeProfileModal()">Abbrechen</button>
+                <button class="btn-send" id="profile-modal-confirm-btn" style="background:#38bdf8; color:#041019; font-weight:700;" data-on-click="submitProfileModal()">Bestätigen</button>
             </div>
         </div>
     </div>
 
     <!-- 5.0 Working Directory (CWD) Modal -->
-    <div class="modal-backdrop" id="modal-cwd-picker" onclick="if(event.target===this) closeDirectoryPickerModal()">
+    <div class="modal-backdrop" id="modal-cwd-picker" data-on-click="if(event.target===this) closeDirectoryPickerModal()">
         <div class="palette-window" style="width: 580px; max-width:95vw; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; justify-content:space-between; margin-bottom: 1rem;">
                 <div style="display:flex; align-items:center; gap:0.6rem;">
@@ -766,27 +783,27 @@
                         <div style="font-size: 0.78rem; color:var(--text-secondary);">Gilt für Terminalbefehle, Agenten-Werkzeuge und den Workspace-Dateibaum.</div>
                     </div>
                 </div>
-                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.2rem;" onclick="closeDirectoryPickerModal()">✕</span>
+                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.2rem;" data-on-click="closeDirectoryPickerModal()">✕</span>
             </div>
 
             <div style="margin-bottom:1rem;">
                 <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.35rem;">Absoluter Verzeichnispfad:</label>
-                <input type="text" id="cwd-input-field" class="input-text" style="width:100%; font-family:monospace; font-size:0.85rem;" placeholder="z. B. C:\Projekte\mein-projekt oder ~/projects" onkeydown="if(event.key==='Enter') applyCustomDirectory();">
+                <input type="text" id="cwd-input-field" class="input-text" style="width:100%; font-family:monospace; font-size:0.85rem;" placeholder="z. B. C:\Projekte\mein-projekt oder ~/projects" data-on-keydown="if(event.key==='Enter') applyCustomDirectory();">
             </div>
 
             <div style="margin-bottom:1.25rem;">
                 <div style="font-size:0.75rem; color:#64748b; margin-bottom:0.4rem;">Schnellvorschläge:</div>
                 <div style="display:flex; flex-wrap:wrap; gap:0.4rem;" id="cwd-quick-suggestions">
-                    <span class="field-chip" onclick="setDirectoryField('.')">💡 Aktuelles Verzeichnis (.)</span>
-                    <span class="field-chip" onclick="setDirectoryField('D:\\TL\\tl')">💡 D:\TL\tl</span>
-                    <span class="field-chip" onclick="setDirectoryField('C:\\AI')">💡 C:\AI</span>
-                    <span class="field-chip" onclick="setDirectoryField('C:\\')">💡 C:\</span>
+                    <span class="field-chip" data-on-click="setDirectoryField('.')">💡 Aktuelles Verzeichnis (.)</span>
+                    <span class="field-chip" data-on-click="setDirectoryField('D:\\TL\\tl')">💡 D:\TL\tl</span>
+                    <span class="field-chip" data-on-click="setDirectoryField('C:\\AI')">💡 C:\AI</span>
+                    <span class="field-chip" data-on-click="setDirectoryField('C:\\')">💡 C:\</span>
                 </div>
             </div>
 
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                <button class="btn-outline" onclick="closeDirectoryPickerModal()">Abbrechen</button>
-                <button class="btn-send" style="background:#38bdf8; color:#041019; font-weight:700;" onclick="applyCustomDirectory()">
+                <button class="btn-outline" data-on-click="closeDirectoryPickerModal()">Abbrechen</button>
+                <button class="btn-send" style="background:#38bdf8; color:#041019; font-weight:700;" data-on-click="applyCustomDirectory()">
                     ✔ Verzeichnis übernehmen
                 </button>
             </div>
@@ -794,11 +811,11 @@
     </div>
 
     <!-- 5.1 Command Palette Modal (Ctrl+K) -->
-    <div class="modal-backdrop" id="modal-cmd-palette" onclick="if(event.target===this) closeCommandPalette()">
+    <div class="modal-backdrop" id="modal-cmd-palette" data-on-click="if(event.target===this) closeCommandPalette()">
         <div class="palette-window">
             <div class="palette-input-wrap">
                 <span style="font-size: 1.1rem; color: var(--accent);">🔍</span>
-                <input type="text" class="palette-search" id="cmd-palette-search" placeholder="Befehl, Menü, Ansicht oder Einstellung suchen..." oninput="filterPalette(this.value)" onkeydown="handlePaletteKeydown(event)">
+                <input type="text" class="palette-search" id="cmd-palette-search" placeholder="Befehl, Menü, Ansicht oder Einstellung suchen..." data-on-input="filterPalette(this.value)" data-on-keydown="handlePaletteKeydown(event)">
                 <span class="kbd-badge">ESC</span>
             </div>
             <div class="palette-list" id="cmd-palette-results"></div>
@@ -806,12 +823,12 @@
     </div>
 
     <!-- 5.2 Model Picker Modal -->
-    <div class="modal-backdrop" id="modal-model-picker" onclick="if(event.target===this) closeModelPickerModal()">
+    <div class="modal-backdrop" id="modal-model-picker" data-on-click="if(event.target===this) closeModelPickerModal()">
         <div class="palette-window">
             <div class="palette-input-wrap">
                 <span style="font-size: 1.1rem; color: var(--accent);">🤖</span>
-                <input type="text" class="palette-search" id="model-picker-search" placeholder="Modell oder Provider filtern..." oninput="filterModelPicker(this.value)">
-                <button type="button" class="topbar-btn" id="btn-refresh-models-picker" onclick="refreshAllModels({ notify: true })" title="Alle lokalen &amp; Cloud-Modelle neu laden" style="padding:0.2rem 0.55rem; font-size:0.74rem; white-space:nowrap;">↻ Aktualisieren</button>
+                <input type="text" class="palette-search" id="model-picker-search" placeholder="Modell oder Provider filtern..." data-on-input="filterModelPicker(this.value)">
+                <button type="button" class="topbar-btn" id="btn-refresh-models-picker" data-on-click="refreshAllModels({ notify: true })" title="Alle lokalen &amp; Cloud-Modelle neu laden" style="padding:0.2rem 0.55rem; font-size:0.74rem; white-space:nowrap;">↻ Aktualisieren</button>
                 <span class="kbd-badge">ESC</span>
             </div>
             <div class="palette-list" id="model-picker-results"></div>
@@ -819,11 +836,11 @@
     </div>
 
     <!-- 5.2b Shortcuts & Befehle Hilfe-Modal (Ctrl+/) -->
-    <div class="modal-backdrop" id="modal-shortcuts-help" onclick="if(event.target===this) toggleShortcutsHelpModal(false)">
+    <div class="modal-backdrop" id="modal-shortcuts-help" data-on-click="if(event.target===this) toggleShortcutsHelpModal(false)">
         <div class="palette-window" style="max-width:620px; padding:1rem 1.2rem;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
                 <div style="font-weight:700; font-size:0.95rem;">⌨️ Tastaturkürzel, Slash-Befehle &amp; @-Mentions</div>
-                <button class="btn-outline" style="padding:0.2rem 0.55rem;" onclick="toggleShortcutsHelpModal(false)">ESC</button>
+                <button class="btn-outline" style="padding:0.2rem 0.55rem;" data-on-click="toggleShortcutsHelpModal(false)">ESC</button>
             </div>
             <table class="shortcuts-table">
                 <thead>
@@ -845,7 +862,7 @@
     </div>
 
     <!-- 5.3 Diagnostic & Recovery Overlay -->
-    <div class="modal-backdrop" id="modal-recovery" onclick="if(event.target===this) closeRecoveryModal()">
+    <div class="modal-backdrop" id="modal-recovery" data-on-click="if(event.target===this) closeRecoveryModal()">
         <div class="palette-window" style="width: 580px; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; gap: 1rem; margin-bottom: 1rem;">
                 <div style="width: 36px; height: 36px; border-radius: 50%; background: rgba(16, 185, 129, 0.15); border: 2px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; color: #10b981; flex-shrink: 0;" id="recovery-icon-circle">
@@ -855,7 +872,7 @@
                     <div style="font-size: 1.15rem; font-weight: 700; color:var(--text-primary); margin-bottom: 0.35rem;" id="recovery-title-text">Hermes Hintergrunddienst Status</div>
                     <div style="font-size: 0.85rem; color:var(--text-secondary); line-height: 1.45;" id="recovery-sub-text">Der native Rust-Hintergrunddienst verwaltet Inferenz, Werkzeuge und Sessions. Chats und Einstellungen werden sicher in SQLite persistiert.</div>
                 </div>
-                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" onclick="closeRecoveryModal()">✕</span>
+                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" data-on-click="closeRecoveryModal()">✕</span>
             </div>
 
             <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; padding: 0.85rem 1rem; color: #34d399; font-size: 0.85rem; margin-bottom: 1.25rem; display: flex; align-items: center; gap: 0.5rem;" id="recovery-status-box">
@@ -864,16 +881,16 @@
             </div>
 
             <div style="display: flex; gap: 0.65rem; margin-bottom: 1rem; flex-wrap: wrap;">
-                <button class="btn-send" style="background: #3b82f6; color: #fff; padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" onclick="recoveryActionRetry()">
+                <button class="btn-send" style="background: #3b82f6; color: #fff; padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" data-on-click="recoveryActionRetry()">
                     <span>🔄</span> Wiederholen
                 </button>
-                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" onclick="recoveryActionRepair()">
+                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" data-on-click="recoveryActionRepair()">
                     <span>🔧</span> Reparaturinstallation
                 </button>
-                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" onclick="recoveryActionGateway()">
+                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" data-on-click="recoveryActionGateway()">
                     <span>⚙️</span> Gateway-Einstellungen
                 </button>
-                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" onclick="recoveryActionLogs()">
+                <button class="btn-outline" style="padding: 0.5rem 1rem; font-size: 0.85rem; display: flex; align-items: center; gap: 0.4rem;" data-on-click="recoveryActionLogs()">
                     <span>📄</span> Protokolle öffnen
                 </button>
             </div>
@@ -885,7 +902,7 @@
     </div>
 
     <!-- 5.3.9 Skill Details, Inspection & SKILL.md Live-Editor Modal -->
-    <div class="modal-backdrop" id="modal-skill-details" onclick="if(event.target===this) closeSkillDetailsModal()">
+    <div class="modal-backdrop" id="modal-skill-details" data-on-click="if(event.target===this) closeSkillDetailsModal()">
         <div class="palette-window" style="width: 780px; max-width:95vw; max-height:88vh; display:flex; flex-direction:column; padding: 1.4rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; justify-content:space-between; gap:0.75rem; margin-bottom: 0.75rem;">
                 <div style="min-width:0; flex:1;">
@@ -895,7 +912,7 @@
                     </div>
                     <div id="modal-skill-details-path" style="font-family:monospace; font-size: 0.75rem; color:var(--accent); margin-top: 0.25rem; word-break:break-all;"></div>
                 </div>
-                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.2rem;" onclick="closeSkillDetailsModal()">✕</span>
+                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.2rem;" data-on-click="closeSkillDetailsModal()">✕</span>
             </div>
             <div id="modal-skill-new-name-wrap" style="display:none; margin-bottom:0.75rem;">
                 <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Skill-Name (Ordnername unter %LOCALAPPDATA%\rusty-hermes\skills\)</label>
@@ -908,20 +925,20 @@
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                 <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                    <button id="btn-skill-archive" class="btn-outline" style="display:none; color:#fbbf24; border-color:rgba(245,158,11,0.4);" onclick="window.HermesCapabilities && window.HermesCapabilities.archiveOrDeleteCurrentSkill(true)">📦 Archivieren</button>
-                    <button id="btn-skill-delete" class="btn-outline" style="display:none; color:#f87171; border-color:rgba(248,113,113,0.4);" onclick="window.HermesCapabilities && window.HermesCapabilities.archiveOrDeleteCurrentSkill(false)">🗑️ Löschen</button>
+                    <button id="btn-skill-archive" class="btn-outline" style="display:none; color:#fbbf24; border-color:rgba(245,158,11,0.4);" data-on-click="window.HermesCapabilities && window.HermesCapabilities.archiveOrDeleteCurrentSkill(true)">📦 Archivieren</button>
+                    <button id="btn-skill-delete" class="btn-outline" style="display:none; color:#f87171; border-color:rgba(248,113,113,0.4);" data-on-click="window.HermesCapabilities && window.HermesCapabilities.archiveOrDeleteCurrentSkill(false)">🗑️ Löschen</button>
                 </div>
                 <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                    <button id="btn-skill-toggle-edit" class="btn-outline" style="display:none; border-color:var(--accent); color:var(--accent);" onclick="window.HermesCapabilities && window.HermesCapabilities.toggleSkillEditMode()">✏️ SKILL.md bearbeiten</button>
-                    <button id="btn-skill-save" class="btn-send" style="display:none; padding:0.45rem 0.95rem;" onclick="window.HermesCapabilities && window.HermesCapabilities.saveSkillModal()">💾 Speichern</button>
-                    <button class="btn-outline" onclick="closeSkillDetailsModal()">Schließen</button>
+                    <button id="btn-skill-toggle-edit" class="btn-outline" style="display:none; border-color:var(--accent); color:var(--accent);" data-on-click="window.HermesCapabilities && window.HermesCapabilities.toggleSkillEditMode()">✏️ SKILL.md bearbeiten</button>
+                    <button id="btn-skill-save" class="btn-send" style="display:none; padding:0.45rem 0.95rem;" data-on-click="window.HermesCapabilities && window.HermesCapabilities.saveSkillModal()">💾 Speichern</button>
+                    <button class="btn-outline" data-on-click="closeSkillDetailsModal()">Schließen</button>
                 </div>
             </div>
         </div>
     </div>
 
     <!-- 5.4 One-Time SSH Tunnel Modal -->
-    <div class="modal-backdrop" id="modal-ssh-tunnel" onclick="if(event.target===this) closeSshTunnelModal()">
+    <div class="modal-backdrop" id="modal-ssh-tunnel" data-on-click="if(event.target===this) closeSshTunnelModal()">
         <div class="palette-window" style="width: 540px; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; gap: 1rem; margin-bottom: 1rem;">
                 <div style="width: 36px; height: 36px; border-radius: 50%; background: rgba(56, 189, 248, 0.15); border: 2px solid #38bdf8; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; color:var(--accent); flex-shrink: 0;">
@@ -931,7 +948,7 @@
                     <div style="font-size: 1.15rem; font-weight: 700; color:var(--text-primary); margin-bottom: 0.35rem;">SSH Tunnel zu Remote Gateway</div>
                     <div style="font-size: 0.82rem; color:var(--text-secondary); line-height: 1.45;">Verbinde diese Desktop-App sicher mit einem entfernten Hermes Gateway (z.B. auf einem GPU-Server oder VPS) über einen verschlüsselten SSH-Tunnel.</div>
                 </div>
-                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" onclick="closeSshTunnelModal()">✕</span>
+                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" data-on-click="closeSshTunnelModal()">✕</span>
             </div>
 
             <div style="display:flex; flex-direction:column; gap:0.75rem; margin-bottom:1.25rem;">
@@ -961,14 +978,14 @@
             </div>
 
             <div style="display:flex; justify-content:flex-end; gap:0.65rem;">
-                <button class="btn-outline" onclick="closeSshTunnelModal()">Abbrechen</button>
-                <button class="btn-send" style="background:#38bdf8; color:#041019;" onclick="startSshTunnelAction()">Tunnel starten &amp; Verbinden</button>
+                <button class="btn-outline" data-on-click="closeSshTunnelModal()">Abbrechen</button>
+                <button class="btn-send" style="background:#38bdf8; color:#041019;" data-on-click="startSshTunnelAction()">Tunnel starten &amp; Verbinden</button>
             </div>
         </div>
     </div>
 
     <!-- 5.4.1 Remote Support / Einmal-Token Modal -->
-    <div class="modal-backdrop" id="modal-remote-connect" onclick="if(event.target===this) closeRemoteConnectModal()">
+    <div class="modal-backdrop" id="modal-remote-connect" data-on-click="if(event.target===this) closeRemoteConnectModal()">
         <div class="palette-window" style="width: 660px; max-width:95vw; padding: 1.5rem; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; gap: 1rem; margin-bottom: 1rem;">
                 <div style="width: 42px; height: 42px; border-radius: 50%; background: rgba(16, 185, 129, 0.15); border: 2px solid #10b981; display: flex; align-items: center; justify-content: center; font-size: 1.4rem; color: #10b981; flex-shrink: 0;">
@@ -978,13 +995,13 @@
                     <div style="font-size: 1.2rem; font-weight: 700; color: var(--text-primary); margin-bottom: 0.25rem;">Fernunterstützung mit Einmal-Token &amp; Minimal-Installer</div>
                     <div style="font-size: 0.82rem; color: var(--text-secondary); line-height: 1.45;">Erstelle ein 1-Klick Installer-Paket für den Fremd-PC. Nach Start verbindet sich das System sofort für eine sichere Remote Terminal Session mit grossem Not-Aus Stop-Knopf.</div>
                 </div>
-                <span style="cursor: pointer; color: var(--text-secondary); font-size: 1.2rem;" onclick="closeRemoteConnectModal()">✕</span>
+                <span style="cursor: pointer; color: var(--text-secondary); font-size: 1.2rem;" data-on-click="closeRemoteConnectModal()">✕</span>
             </div>
 
             <!-- Server IP Selector für Zielrechner -->
             <div style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.85rem; background:var(--bg-sidebar); padding:0.5rem 0.75rem; border-radius:6px; border:1px solid var(--border);">
                 <label style="font-size:0.75rem; color:var(--text-secondary); white-space:nowrap; font-weight:600;">📡 Host-Adresse für Fremd-PC:</label>
-                <select id="remote-server-select" class="input-text" style="flex:1; padding:0.25rem 0.5rem; font-size:0.75rem; height:30px;" onchange="updateRemoteTargetUrls()">
+                <select id="remote-server-select" class="input-text" style="flex:1; padding:0.25rem 0.5rem; font-size:0.75rem; height:30px;" data-on-change="updateRemoteTargetUrls()">
                     <option value="auto">Erkenne Netzwerk-IPs...</option>
                 </select>
             </div>
@@ -993,22 +1010,22 @@
             <div style="background:var(--bg-sidebar); border:1px solid var(--border); border-radius:8px; padding:1rem; margin-bottom:1rem;">
                 <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.75rem;">
                     <span style="font-size:0.85rem; font-weight:600; color:var(--text-primary);">Aktueller Einmal-Token:</span>
-                    <button class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.4rem 0.85rem;" onclick="generateNewRemoteToken()">
+                    <button class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.4rem 0.85rem;" data-on-click="generateNewRemoteToken()">
                         🔄 Neuen Einmal-Token generieren
                     </button>
                 </div>
 
                 <div id="remote-token-display" style="display:flex; align-items:center; justify-content:space-between; background:var(--bg-input); padding:0.75rem 1rem; border-radius:6px; border:1px dashed var(--border); margin-bottom:0.75rem;">
                     <span id="remote-token-value" style="font-family:monospace; font-size:1.3rem; font-weight:bold; letter-spacing:2px; color:var(--accent);">NOCH KEIN TOKEN GENERIERT</span>
-                    <button class="btn-outline" id="copy-token-btn" style="display:none;" onclick="copyRemoteToken()">📋 Kopieren</button>
+                    <button class="btn-outline" id="copy-token-btn" style="display:none;" data-on-click="copyRemoteToken()">📋 Kopieren</button>
                 </div>
 
                 <!-- Minimal Installer & Terminal Session Buttons -->
                 <div id="remote-installer-row" style="display:none; margin-bottom:0.75rem; gap:0.5rem; flex-wrap:wrap;">
-                    <button class="btn-send" style="background:#0284c7; color:#ffffff; font-weight:700; padding:0.45rem 0.9rem; font-size:0.82rem;" onclick="downloadRemoteInstaller()" title="Ein-Klick Minimal-Installer für den Zielrechner herunterladen">
+                    <button class="btn-send" style="background:#0284c7; color:#ffffff; font-weight:700; padding:0.45rem 0.9rem; font-size:0.82rem;" data-on-click="downloadRemoteInstaller()" title="Ein-Klick Minimal-Installer für den Zielrechner herunterladen">
                         📥 Minimal-Installer herunterladen (.cmd)
                     </button>
-                    <button id="remote-open-terminal-btn" class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.45rem 0.9rem; font-size:0.82rem; display:none;" onclick="openRemoteTerminalSession()" title="Interaktives Remote Terminal zum Fremd-PC öffnen">
+                    <button id="remote-open-terminal-btn" class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.45rem 0.9rem; font-size:0.82rem; display:none;" data-on-click="openRemoteTerminalSession()" title="Interaktives Remote Terminal zum Fremd-PC öffnen">
                         💻 Remote Terminal Session öffnen
                     </button>
                 </div>
@@ -1017,7 +1034,7 @@
                     <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.35rem;">Alternativ: PowerShell-Einzeiler für den Zielrechner:</label>
                     <div style="position:relative;">
                         <textarea id="remote-quick-command" readonly class="input-text" style="width:100%; height:48px; font-family:monospace; font-size:0.73rem; resize:none; padding-right:70px; background:var(--bg-input); border-color:var(--border); color:var(--text-primary);"></textarea>
-                        <button class="btn-outline" style="position:absolute; right:8px; top:8px; padding:4px 8px; font-size:0.75rem;" onclick="copyRemoteCommand()">Kopieren</button>
+                        <button class="btn-outline" style="position:absolute; right:8px; top:8px; padding:4px 8px; font-size:0.75rem;" data-on-click="copyRemoteCommand()">Kopieren</button>
                     </div>
                 </div>
             </div>
@@ -1050,15 +1067,15 @@
                 </div>
                 <div style="display:flex; gap:0.65rem; align-items:center;">
                     <div id="remote-consent-actions" style="display:none; gap:0.4rem; align-items:center;">
-                        <button class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.4rem 0.75rem;" onclick="grantRemoteConsent(true)" title="Verbindung autorisieren">
+                        <button class="btn-send" style="background:#10b981; color:#041019; font-weight:700; padding:0.4rem 0.75rem;" data-on-click="grantRemoteConsent(true)" title="Verbindung autorisieren">
                             ✔ Freigeben
                         </button>
-                        <button class="btn-outline" style="color:#ef4444; border-color:#ef4444; padding:0.4rem 0.75rem;" onclick="grantRemoteConsent(false)" title="Verbindung verweigern">
+                        <button class="btn-outline" style="color:#ef4444; border-color:#ef4444; padding:0.4rem 0.75rem;" data-on-click="grantRemoteConsent(false)" title="Verbindung verweigern">
                             ✕ Ablehnen
                         </button>
                     </div>
-                    <button class="btn-outline" onclick="closeRemoteConnectModal()">Schließen</button>
-                    <button id="remote-abort-btn" class="btn-send" style="background:#ef4444; color:#ffffff; font-weight:700; display:none;" onclick="abortRemoteSessionImmediate()">
+                    <button class="btn-outline" data-on-click="closeRemoteConnectModal()">Schließen</button>
+                    <button id="remote-abort-btn" class="btn-send" style="background:#ef4444; color:#ffffff; font-weight:700; display:none;" data-on-click="abortRemoteSessionImmediate()">
                         🔴 Verbindung sofort trennen (Not-Aus)
                     </button>
                 </div>
@@ -1067,7 +1084,7 @@
     </div>
 
     <!-- 5.5 Add Credential Modal (Vault) -->
-    <div class="modal-backdrop" id="modal-add-credential" onclick="if(event.target===this) closeAddCredentialModal()">
+    <div class="modal-backdrop" id="modal-add-credential" data-on-click="if(event.target===this) closeAddCredentialModal()">
         <div class="palette-window" style="width: 520px; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display: flex; align-items: flex-start; gap: 0.75rem; margin-bottom: 1rem;">
                 <div style="font-size: 1.5rem;">🔑</div>
@@ -1075,13 +1092,13 @@
                     <div style="font-size: 1.15rem; font-weight: 700; color:var(--text-primary);">Neuen Zugangsdaten-Eintrag hinzufügen</div>
                     <div style="font-size: 0.8rem; color:var(--text-secondary);">Wird sicher verschlüsselt im lokalen Secret-Speicher (Windows DPAPI / Linux AEAD + OS-Keyring) hinterlegt.</div>
                 </div>
-                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" onclick="closeAddCredentialModal()">✕</span>
+                <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.1rem;" data-on-click="closeAddCredentialModal()">✕</span>
             </div>
 
             <div style="display:flex; flex-direction:column; gap:0.75rem; margin-bottom:1.25rem;">
                 <div>
                     <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Kategorie (Kind):</label>
-                    <select class="input-select" id="cred-kind" style="width:100%;" onchange="updateCredKindFields(this.value)">
+                    <select class="input-select" id="cred-kind" style="width:100%;" data-on-change="updateCredKindFields(this.value)">
                         <option value="login" selected>Login (Benutzername &amp; Passwort)</option>
                         <option value="payment">Zahlungsdaten (Kreditkarte)</option>
                         <option value="address">Adresse &amp; Standort</option>
@@ -1106,18 +1123,18 @@
             </div>
 
             <div style="display:flex; justify-content:flex-end; gap:0.65rem;">
-                <button class="btn-outline" onclick="closeAddCredentialModal()">Abbrechen</button>
-                <button class="btn-send" onclick="saveNewCredential()">Eintrag speichern</button>
+                <button class="btn-outline" data-on-click="closeAddCredentialModal()">Abbrechen</button>
+                <button class="btn-send" data-on-click="saveNewCredential()">Eintrag speichern</button>
             </div>
         </div>
     </div>
 
     <!-- 5.6 MCP Server Add Modal -->
-    <div class="modal-backdrop" id="modal-mcp-add" onclick="if(event.target===this) closeMcpAddModal()">
+    <div class="modal-backdrop" id="modal-mcp-add" data-on-click="if(event.target===this) closeMcpAddModal()">
         <div class="palette-window" style="width: 520px; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem;">
                 <div style="font-size:1.15rem; font-weight:700; color:var(--text-primary);">➕ Neuen MCP-Server registrieren</div>
-                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" onclick="closeMcpAddModal()">✕</span>
+                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" data-on-click="closeMcpAddModal()">✕</span>
             </div>
             <div style="display:flex; flex-direction:column; gap:0.75rem; margin-bottom:1.25rem;">
                 <div>
@@ -1146,39 +1163,39 @@
                 </div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                <button class="btn-outline" onclick="closeMcpAddModal()">Abbrechen</button>
-                <button class="btn-send" onclick="submitMcpAdd()">Server registrieren</button>
+                <button class="btn-outline" data-on-click="closeMcpAddModal()">Abbrechen</button>
+                <button class="btn-send" data-on-click="submitMcpAdd()">Server registrieren</button>
             </div>
         </div>
     </div>
 
     <!-- 5.7 MCP Config Raw JSON Modal -->
-    <div class="modal-backdrop" id="modal-mcp-editor" onclick="if(event.target===this) closeMcpEditorModal()">
+    <div class="modal-backdrop" id="modal-mcp-editor" data-on-click="if(event.target===this) closeMcpEditorModal()">
         <div class="palette-window" style="width: 650px; max-width:95vw; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
                 <div>
                     <div style="font-size:1.15rem; font-weight:700; color:var(--text-primary);">📝 mcp.json Direkt-Editor</div>
                     <div style="font-size:0.75rem; color:var(--accent); font-family:monospace;">%LOCALAPPDATA%\rusty-hermes\mcp.json</div>
                 </div>
-                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" onclick="closeMcpEditorModal()">✕</span>
+                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" data-on-click="closeMcpEditorModal()">✕</span>
             </div>
             <textarea id="mcp-editor-textarea" style="width:100%; height:340px; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; padding:0.75rem; color:var(--text-primary); font-family:'JetBrains Mono', Consolas, monospace; font-size:0.82rem; resize:vertical; outline:none; margin-bottom:1rem;"></textarea>
             <div style="display:flex; justify-content:space-between; align-items:center;">
-                <button class="btn-outline" onclick="formatMcpJson()">✨ Formatieren</button>
+                <button class="btn-outline" data-on-click="formatMcpJson()">✨ Formatieren</button>
                 <div style="display:flex; gap:0.5rem;">
-                    <button class="btn-outline" onclick="closeMcpEditorModal()">Abbrechen</button>
-                    <button class="btn-send" onclick="saveMcpJson()">💾 Speichern & Anwenden</button>
+                    <button class="btn-outline" data-on-click="closeMcpEditorModal()">Abbrechen</button>
+                    <button class="btn-send" data-on-click="saveMcpJson()">💾 Speichern & Anwenden</button>
                 </div>
             </div>
         </div>
     </div>
 
     <!-- 5.8 Cron Job Create Modal -->
-    <div class="modal-backdrop" id="modal-cron-create" onclick="if(event.target===this) closeCronCreateModal()">
+    <div class="modal-backdrop" id="modal-cron-create" data-on-click="if(event.target===this) closeCronCreateModal()">
         <div class="palette-window" style="width: 580px; max-width:95vw; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem;">
                 <div id="cron-modal-title" style="font-size:1.15rem; font-weight:700; color:var(--text-primary);">➕ Neuen Cron-Job anlegen</div>
-                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" onclick="closeCronCreateModal()">✕</span>
+                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" data-on-click="closeCronCreateModal()">✕</span>
             </div>
             <div style="display:flex; flex-direction:column; gap:0.75rem; margin-bottom:1.25rem;">
                 <div>
@@ -1189,10 +1206,10 @@
                     <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Cron-Zeitplan-Ausdruck *</label>
                     <input type="text" id="cron-schedule-input" class="input-text" placeholder="0 0 * * * (Standard-Cron)" value="0 0 * * *" style="width:100%; font-family:monospace; margin-bottom:0.4rem;">
                     <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
-                        <button class="profile-pill-btn" type="button" onclick="setCronSchedulePreset('*/15 * * * *')">Alle 15 Min</button>
-                        <button class="profile-pill-btn" type="button" onclick="setCronSchedulePreset('0 * * * *')">Stündlich</button>
-                        <button class="profile-pill-btn" type="button" onclick="setCronSchedulePreset('0 0 * * *')">Täglich 00:00</button>
-                        <button class="profile-pill-btn" type="button" onclick="setCronSchedulePreset('0 9 * * 1-5')">Mo-Fr 09:00</button>
+                        <button class="profile-pill-btn" type="button" data-on-click="setCronSchedulePreset('*/15 * * * *')">Alle 15 Min</button>
+                        <button class="profile-pill-btn" type="button" data-on-click="setCronSchedulePreset('0 * * * *')">Stündlich</button>
+                        <button class="profile-pill-btn" type="button" data-on-click="setCronSchedulePreset('0 0 * * *')">Täglich 00:00</button>
+                        <button class="profile-pill-btn" type="button" data-on-click="setCronSchedulePreset('0 9 * * 1-5')">Mo-Fr 09:00</button>
                     </div>
                 </div>
                 <div>
@@ -1219,18 +1236,18 @@
                 </div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                <button class="btn-outline" onclick="closeCronCreateModal()">Abbrechen</button>
-                <button class="btn-send" id="cron-modal-submit-btn" onclick="submitCronCreate()">Cron-Job aktivieren</button>
+                <button class="btn-outline" data-on-click="closeCronCreateModal()">Abbrechen</button>
+                <button class="btn-send" id="cron-modal-submit-btn" data-on-click="submitCronCreate()">Cron-Job aktivieren</button>
             </div>
         </div>
     </div>
 
     <!-- 5.9 Connector Edit Modal -->
-    <div class="modal-backdrop" id="modal-connector-edit" onclick="if(event.target===this) closeConnectorEditModal()">
+    <div class="modal-backdrop" id="modal-connector-edit" data-on-click="if(event.target===this) closeConnectorEditModal()">
         <div class="palette-window" style="width: 520px; padding: 1.5rem; background:var(--bg-card); border:1px solid var(--border); border-radius: 12px; box-shadow: 0 25px 50px rgba(0, 0, 0, 0.35);">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem;">
                 <div style="font-size:1.15rem; font-weight:700; color:var(--text-primary);" id="connector-modal-title">🔑 Connector konfigurieren</div>
-                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" onclick="closeConnectorEditModal()">✕</span>
+                <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" data-on-click="closeConnectorEditModal()">✕</span>
             </div>
             <input type="hidden" id="connector-target-id">
             <div style="display:flex; flex-direction:column; gap:0.75rem; margin-bottom:1.25rem;">
@@ -1244,20 +1261,20 @@
                 </div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                <button class="btn-outline" onclick="closeConnectorEditModal()">Abbrechen</button>
-                <button class="btn-send" onclick="submitConnectorSave()">Speichern</button>
+                <button class="btn-outline" data-on-click="closeConnectorEditModal()">Abbrechen</button>
+                <button class="btn-send" data-on-click="submitConnectorSave()">Speichern</button>
             </div>
         </div>
     </div>
 
     <!-- 6. Interactive Desktop Pet (Begleiter / Mascot) -->
     <div id="desktop-pet-container" style="display:none; position:fixed; right:24px; bottom:36px; z-index:60; pointer-events:auto; user-select:none;">
-        <button type="button" id="pet-close-btn" class="pet-close-btn" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation(); closeDesktopPet()" title="Begleiter schließen / ausblenden">✕</button>
+        <button type="button" id="pet-close-btn" class="pet-close-btn" onpointerdown="event.stopPropagation()" data-on-click="event.stopPropagation(); closeDesktopPet()" title="Begleiter schließen / ausblenden">✕</button>
         <div id="pet-speech-bubble" style="display:none; position:absolute; bottom:calc(100% + 8px); right:0; min-width:150px; max-width:260px; background:var(--bg-card, #1e293b); color:var(--text-primary, #f8fafc); border:1px solid var(--accent, #38bdf8); border-radius:10px; padding:0.55rem 0.85rem; font-size:0.75rem; box-shadow:0 12px 30px rgba(0,0,0,0.55); margin-bottom:2px; line-height:1.4; transition:opacity 0.25s ease; pointer-events:none; white-space:normal;">
             <div id="pet-speech-text">Bereit für Aufgaben! 🚀</div>
             <div id="pet-speech-tail" style="position:absolute; bottom:-6px; right:22px; width:0; height:0; border-left:6px solid transparent; border-right:6px solid transparent; border-top:6px solid var(--accent);"></div>
         </div>
-        <div id="pet-avatar-wrap" onclick="interactWithPet()" title="Ziehen zum Verschieben • Klicken zum Streicheln ❤️" style="cursor:inherit; display:flex; flex-direction:column; align-items:center; filter:drop-shadow(0 8px 16px rgba(0,0,0,0.42));">
+        <div id="pet-avatar-wrap" data-on-click="interactWithPet()" title="Ziehen zum Verschieben • Klicken zum Streicheln ❤️" style="cursor:inherit; display:flex; flex-direction:column; align-items:center; filter:drop-shadow(0 8px 16px rgba(0,0,0,0.42));">
             <div class="pet-stage">
                 <div class="pet-status-ring" id="pet-status-ring"></div>
                 <div id="pet-fx-badge" class="pet-fx-badge"></div>
@@ -1288,23 +1305,23 @@
 
     <!-- Phase 4: Context Menu für Chat-Messages -->
     <div id="session-context-menu" style="display:none; position:fixed; z-index:1005; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:210px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
-        <button type="button" class="session-ctx-item" id="sctx-rename" onclick="ctxRenameSession()">✎ Umbenennen <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span></button>
-        <button type="button" class="session-ctx-item" id="sctx-pin" onclick="ctxTogglePinSession()">📌 Anpinnen</button>
-        <button type="button" class="session-ctx-item" id="sctx-new-tab" onclick="ctxOpenSessionInNewTab()">📑 In neuem Tab öffnen</button>
-        <button type="button" class="session-ctx-item" id="sctx-fork" onclick="ctxDuplicateSession()">⑂ Chat forken (Duplizieren)</button>
+        <button type="button" class="session-ctx-item" id="sctx-rename" data-on-click="ctxRenameSession()">✎ Umbenennen <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span></button>
+        <button type="button" class="session-ctx-item" id="sctx-pin" data-on-click="ctxTogglePinSession()">📌 Anpinnen</button>
+        <button type="button" class="session-ctx-item" id="sctx-new-tab" data-on-click="ctxOpenSessionInNewTab()">📑 In neuem Tab öffnen</button>
+        <button type="button" class="session-ctx-item" id="sctx-fork" data-on-click="ctxDuplicateSession()">⑂ Chat forken (Duplizieren)</button>
         <div class="session-ctx-sep"></div>
-        <button type="button" class="session-ctx-item" id="sctx-export-md" onclick="ctxExportSession('md')">📥 Exportieren (Markdown)</button>
-        <button type="button" class="session-ctx-item" id="sctx-export-html" onclick="ctxExportSession('html')">🌐 Exportieren (HTML)</button>
-        <button type="button" class="session-ctx-item" id="sctx-export-json" onclick="ctxExportSession('json')">🧾 Exportieren (JSON)</button>
+        <button type="button" class="session-ctx-item" id="sctx-export-md" data-on-click="ctxExportSession('md')">📥 Exportieren (Markdown)</button>
+        <button type="button" class="session-ctx-item" id="sctx-export-html" data-on-click="ctxExportSession('html')">🌐 Exportieren (HTML)</button>
+        <button type="button" class="session-ctx-item" id="sctx-export-json" data-on-click="ctxExportSession('json')">🧾 Exportieren (JSON)</button>
         <div class="session-ctx-sep"></div>
-        <button type="button" class="session-ctx-item danger" id="sctx-delete" onclick="ctxDeleteSession()">🗑 Löschen</button>
+        <button type="button" class="session-ctx-item danger" id="sctx-delete" data-on-click="ctxDeleteSession()">🗑 Löschen</button>
     </div>
     <div id="msg-context-menu" style="display:none; position:fixed; z-index:1000; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:190px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
-        <div class="dropdown-item" onclick="ctxMenuAction('copy')">📋 Copy</div>
-        <div class="dropdown-item" data-ctx-action="edit" onclick="ctxMenuAction('edit')">✏️ Edit &amp; Resend</div>
-        <div class="dropdown-item" data-ctx-action="rewind" onclick="ctxMenuAction('rewind')">⏪ Rewind to here</div>
-        <div class="dropdown-item" data-ctx-action="branch" onclick="ctxMenuAction('branch')">🌿 Branch from here</div>
-        <div class="dropdown-item" style="color:#ef4444;" onclick="ctxMenuAction('delete')">🗑️ Delete message</div>
+        <div class="dropdown-item" data-on-click="ctxMenuAction('copy')">📋 Copy</div>
+        <div class="dropdown-item" data-ctx-action="edit" data-on-click="ctxMenuAction('edit')">✏️ Edit &amp; Resend</div>
+        <div class="dropdown-item" data-ctx-action="rewind" data-on-click="ctxMenuAction('rewind')">⏪ Rewind to here</div>
+        <div class="dropdown-item" data-ctx-action="branch" data-on-click="ctxMenuAction('branch')">🌿 Branch from here</div>
+        <div class="dropdown-item" style="color:#ef4444;" data-on-click="ctxMenuAction('delete')">🗑️ Delete message</div>
     </div>
 
     <!-- Phase 4: Onboarding / Tips Overlay -->
@@ -1313,8 +1330,8 @@
             <h3 id="onboarding-title" style="margin-bottom:0.75rem;"></h3>
             <p id="onboarding-text" style="color:var(--text-secondary); font-size:0.85rem; line-height:1.5; margin-bottom:1.25rem;"></p>
             <div style="display:flex; justify-content:space-between;">
-                <button class="btn-outline" onclick="closeOnboarding()">Überspringen</button>
-                <button class="btn-primary" id="onboarding-next-btn" onclick="nextOnboardingStep()">Weiter →</button>
+                <button class="btn-outline" data-on-click="closeOnboarding()">Überspringen</button>
+                <button class="btn-primary" id="onboarding-next-btn" data-on-click="nextOnboardingStep()">Weiter →</button>
             </div>
         </div>
     </div>
@@ -1325,8 +1342,8 @@
         <div id="hud-drag-handle" style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; margin-bottom:0.35rem; cursor:grab; user-select:none;" title="Ziehen zum Verschieben">
             <span style="font-size:0.7rem; color:var(--text-secondary);">⚡ Floating HUD — Enter sendet, Esc schließt</span>
             <div style="display:flex; align-items:center; gap:0.3rem;">
-                <button type="button" id="hud-target-toggle" class="btn-outline" onclick="toggleHudTarget()" style="font-size:0.68rem; padding:1px 7px;" title="Sendeziel umschalten">→ Aktive Session</button>
-                <button type="button" id="hud-close-btn" class="btn-outline" onclick="closeHudQuickEntry()" style="font-size:0.68rem; padding:1px 7px;" title="Quick Entry schließen (Esc)">✕</button>
+                <button type="button" id="hud-target-toggle" class="btn-outline" data-on-click="toggleHudTarget()" style="font-size:0.68rem; padding:1px 7px;" title="Sendeziel umschalten">→ Aktive Session</button>
+                <button type="button" id="hud-close-btn" class="btn-outline" data-on-click="closeHudQuickEntry()" style="font-size:0.68rem; padding:1px 7px;" title="Quick Entry schließen (Esc)">✕</button>
             </div>
         </div>
         <!-- WP-8.3a: Transcript-Band (letzte 3 Nachrichten der aktiven Session) -->
@@ -1335,19 +1352,20 @@
     </div>
 
     <!-- WP-8.3a: Wake-Indicator (turn_started → in-Fenster-Badge, ehrliche Seam statt OS-Overlay) -->
-    <div id="wake-badge" onclick="wakeBadgeClick()" style="display:none; position:fixed; top:14px; right:16px; z-index:999; background:var(--bg-card, #0f172a); border:1px solid var(--accent); color:var(--text); font-size:0.75rem; padding:6px 12px; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,0.5); cursor:pointer;"></div>
+    <div id="wake-badge" data-on-click="wakeBadgeClick()" style="display:none; position:fixed; top:14px; right:16px; z-index:999; background:var(--bg-card, #0f172a); border:1px solid var(--accent); color:var(--text); font-size:0.75rem; padding:6px 12px; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,0.5); cursor:pointer;"></div>
 
     <!-- WP-8.3a: Floating Session-Picker + Switcher (ein Overlay mit Live-Filter; upstream trennt
          Picker und Switcher — hier bewusst vereint, Datenquelle GET /api/sessions, Schalten über selectSession) -->
-    <div id="session-picker-overlay" style="display:none; position:fixed; inset:0; z-index:997; background:rgba(2,6,17,0.55);" onclick="if(event.target===this) closeSessionPicker()">
+    <div id="session-picker-overlay" style="display:none; position:fixed; inset:0; z-index:997; background:rgba(2,6,17,0.55);" data-on-click="if(event.target===this) closeSessionPicker()">
         <div style="position:absolute; top:14vh; left:50%; transform:translateX(-50%); width:min(520px, 86vw); background:var(--bg-card, #0f172a); border:1px solid var(--border); border-radius:12px; box-shadow:0 16px 48px rgba(0,0,0,0.6); padding:0.6rem;">
-            <input type="text" id="session-picker-search" class="input-text" placeholder="Session suchen (Name oder ID)…" style="width:100%; margin-bottom:0.5rem;" oninput="renderPickerList(this.value)" onkeydown="pickerKeyNav(event)">
+            <input type="text" id="session-picker-search" class="input-text" placeholder="Session suchen (Name oder ID)…" style="width:100%; margin-bottom:0.5rem;" data-on-input="renderPickerList(this.value)" data-on-keydown="pickerKeyNav(event)">
             <div id="session-picker-list" style="max-height:46vh; overflow-y:auto;"></div>
             <div style="margin-top:0.5rem; font-size:0.68rem; color:var(--text-secondary);">↑↓ wählen · Enter öffnen · Esc schließen</div>
         </div>
     </div>
 
     <script src="/js/app-extras.js"></script>
+    <script src="/js/backend-hub.js"></script>
 
 </body>
 </html>

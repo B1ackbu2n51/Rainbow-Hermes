@@ -485,7 +485,7 @@
                         const chEsc = escapeHtml(chStr);
                         const isSel = selected.includes(chStr);
                         const mark = isMulti ? (isSel ? "[x]" : "[ ]") : (isSel ? "(•)" : "( )");
-                        return `<button type="button" class="btn-choice${isSel ? " is-selected" : ""}" aria-pressed="${isSel ? "true" : "false"}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" data-clarify-choice="${chEsc}" data-clarify-multi="${isMulti ? "1" : "0"}" onclick="toggleClarifyChoice(this)"><span class="clarify-choice-mark">${mark}</span><span>${chEsc}</span></button>`;
+                        return `<button type="button" class="btn-choice${isSel ? " is-selected" : ""}" aria-pressed="${isSel ? "true" : "false"}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" data-clarify-choice="${chEsc}" data-clarify-multi="${isMulti ? "1" : "0"}" data-on-click="toggleClarifyChoice(this)"><span class="clarify-choice-mark">${mark}</span><span>${chEsc}</span></button>`;
                     }).join("") + `</div>`;
                 }
 
@@ -499,7 +499,7 @@
                         ${multiBadge}
                     </div>
                     ${choicesHtml}
-                    <input type="text" class="pending-text-input" value="${escapeHtml(customText)}" placeholder="${placeholder}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" oninput="updateClarifyText(this)" onkeydown="handleClarifyInputKeydown(event, this)">
+                    <input type="text" class="pending-text-input" value="${escapeHtml(customText)}" placeholder="${placeholder}" data-clarify-id="${cidEsc}" data-clarify-qid="${qidEsc}" data-on-input="updateClarifyText(this)" data-on-keydown="handleClarifyInputKeydown(event, this)">
                 </div>`;
             });
 
@@ -512,8 +512,8 @@
                 <div class="inline-clarify-footer">
                     <span class="clarify-progress-hint" data-clarify-progress="${cidEsc}">${payload.answeredCount} / ${payload.totalCount} beantwortet</span>
                     <div class="pending-actions">
-                        <button type="button" class="btn-secondary" data-clarify-skip="${cidEsc}" data-clarify-id="${cidEsc}" ${isBusy ? "disabled" : ""} onclick="skipClarify(this.dataset.clarifyId)">Überspringen</button>
-                        <button type="button" class="btn-clarify-confirm" data-clarify-confirm="${cidEsc}" data-clarify-id="${cidEsc}" ${(isBusy || payload.answeredCount === 0) ? "disabled" : ""} onclick="submitClarifyAnswers(this.dataset.clarifyId)">${isBusy ? "⏳ Sende..." : "✔ Bestätigen"}</button>
+                        <button type="button" class="btn-secondary" data-clarify-skip="${cidEsc}" data-clarify-id="${cidEsc}" ${isBusy ? "disabled" : ""} data-on-click="skipClarify(this.dataset.clarifyId)">Überspringen</button>
+                        <button type="button" class="btn-clarify-confirm" data-clarify-confirm="${cidEsc}" data-clarify-id="${cidEsc}" ${(isBusy || payload.answeredCount === 0) ? "disabled" : ""} data-on-click="submitClarifyAnswers(this.dataset.clarifyId)">${isBusy ? "⏳ Sende..." : "✔ Bestätigen"}</button>
                     </div>
                 </div>
             </div>`;
@@ -685,9 +685,9 @@
                             <div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
                             ${renderApprovalDiffHtml(a.details)}
                             <div class="pending-actions">
-                                <button class="btn-approve" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
-                                <button class="btn-secondary" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
-                                <button class="btn-danger" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                                <button class="btn-approve" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
+                                <button class="btn-secondary" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
+                                <button class="btn-danger" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
                             </div>
                         </div>`;
                     }).join("");
@@ -723,9 +723,9 @@
                         <div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
                         ${renderApprovalDiffHtml(a.details)}
                         <div class="pending-actions">
-                            <button class="btn-approve" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
-                            <button class="btn-secondary" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
-                            <button class="btn-danger" data-approval-id="${aid}" onclick="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                            <button class="btn-approve" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
+                            <button class="btn-secondary" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
+                            <button class="btn-danger" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
                         </div></div>`;
                 }
                 list.innerHTML = html;
@@ -807,17 +807,31 @@
                 const res = await fetch(`${API_BASE}/api/git/status?path=${encodeURIComponent(pathParam)}`);
                 if (!res.ok) {
                     el.innerText = "kein Git-Repo";
+                    el.dataset.hasRepo = "0";
                     return;
                 }
                 const data = await res.json();
                 if (!data) {
                     el.innerText = "kein Git-Repo";
+                    el.dataset.hasRepo = "0";
                     return;
                 }
                 const branch = data.detached ? "detached" : (data.branch || "HEAD");
                 const changed = Number(data.changed || 0);
                 el.innerText = changed === 0 ? `${branch} [clean]` : `${branch} [${changed} modified]`;
+                el.dataset.hasRepo = "1";
             } catch {}
+        }
+        function handleStatusbarGitClick() {
+            const el = document.getElementById("sb-git");
+            if (el && el.dataset.hasRepo === "0") {
+                if (typeof openDirectoryPickerModal === "function") {
+                    openDirectoryPickerModal();
+                    return;
+                }
+            }
+            if (typeof applyPreset === "function") applyPreset('quad');
+            if (typeof switchSideToolTab === "function") switchSideToolTab('review');
         }
         setTimeout(refreshGitStatusBar, 350);
         setInterval(() => { if (!document.hidden) refreshGitStatusBar(); }, 5000);
@@ -879,7 +893,7 @@
                         if (modelsArr.length > 0) {
                             modelsListHtml = '<div style="margin-top:0.5rem; display:flex; flex-wrap:wrap; gap:0.35rem;">';
                             modelsArr.forEach(m => {
-                                modelsListHtml += `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-model="${escapeHtml(String(m || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" onclick="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">Modell: ${escapeHtml(m)}</button>`;
+                                modelsListHtml += `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-model="${escapeHtml(String(m || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" data-on-click="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">Modell: ${escapeHtml(m)}</button>`;
                             });
                             modelsListHtml += '</div>';
                         }
@@ -907,7 +921,7 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <button type="button" class="btn-send" style="background:#10b981; color:#041019; font-weight:700;" data-model="${escapeHtml(String(s.default_model || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" onclick="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">
+                                    <button type="button" class="btn-send" style="background:#10b981; color:#041019; font-weight:700;" data-model="${escapeHtml(String(s.default_model || ''))}" data-url="${escapeHtml(String(s.base_url || ''))}" data-server-name="${escapeHtml(String(s.name || ''))}" data-models-json="${listJsonAttr}" data-on-click="quickConnectDiscoveredServer(this.dataset.model, this.dataset.url, this.dataset.serverName, this.dataset.modelsJson)">
                                         ⚡ Sofort verbinden &amp; aktivieren
                                     </button>
                                 </div>
@@ -1113,8 +1127,8 @@
                                     <div class="card-hint">${escapeHtml(ep.base_url || '')} • Modell: <strong>${escapeHtml(ep.model || '—')}</strong>${modelsCount ? ` • ${modelsCount} Modell(e)` : ''}</div>
                                 </div>
                                 <div style="display:flex; gap:0.4rem; align-items:center;">
-                                    ${active ? '<span class="badge-status">Aktiv</span>' : `<button type="button" class="btn-outline" data-endpoint-id="${eid}" onclick="activateCustomEndpoint(this.dataset.endpointId)">Aktivieren</button>`}
-                                    ${ep.source === 'direct-config' ? '' : `<button type="button" class="btn-outline" style="color:var(--danger); border-color:rgba(239,68,68,0.35);" data-endpoint-id="${eid}" onclick="deleteCustomEndpoint(this.dataset.endpointId)" title="Endpunkt löschen">🗑️</button>`}
+                                    ${active ? '<span class="badge-status">Aktiv</span>' : `<button type="button" class="btn-outline" data-endpoint-id="${eid}" data-on-click="activateCustomEndpoint(this.dataset.endpointId)">Aktivieren</button>`}
+                                    ${ep.source === 'direct-config' ? '' : `<button type="button" class="btn-outline" style="color:var(--danger); border-color:rgba(239,68,68,0.35);" data-endpoint-id="${eid}" data-on-click="deleteCustomEndpoint(this.dataset.endpointId)" title="Endpunkt löschen">🗑️</button>`}
                                 </div>
                             </div>
                         </div>
@@ -1327,7 +1341,7 @@
                                 <div style="display:flex; align-items:center; gap:0.4rem;">
                                     ${statusBadge}
                                     <label class="switch" style="transform:scale(0.8); margin:0;">
-                                        <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${escapeHtml(s.name)}" onchange="toggleSkillActive(this.dataset.skillName, this.checked)">
+                                        <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${escapeHtml(s.name)}" data-on-change="toggleSkillActive(this.dataset.skillName, this.checked)">
                                         <span class="slider"></span>
                                     </label>
                                 </div>
@@ -1338,7 +1352,7 @@
                         </div>
                         <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid rgba(255,255,255,0.05); padding-top:0.4rem; font-size:0.68rem; color:#64748b;">
                             <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;" title="${escapeHtml(s.path)}">${escapeHtml(s.path || 'skills/' + s.name)}</span>
-                            <span style="color:var(--accent); cursor:pointer; font-weight:600;" data-skill-name="${escapeHtml(s.name)}" onclick="viewSkillDocDetails(this.dataset.skillName)">📄 Details</span>
+                            <span style="color:var(--accent); cursor:pointer; font-weight:600;" data-skill-name="${escapeHtml(s.name)}" data-on-click="viewSkillDocDetails(this.dataset.skillName)">📄 Details</span>
                         </div>
                     </div>
                 `;
@@ -1500,8 +1514,8 @@
                             <p class="page-desc">Erweitere Rainbow Hermes mit Plugins, Entwickler-Modulen und Community-Erweiterungen.</p>
                         </div>
                         <div style="display:flex; gap:0.5rem;">
-                            <button class="profile-pill-btn ${activePluginsSubTab === 'installed' ? 'active' : ''}" id="btn-plugins-installed" onclick="switchPluginsSubTab('installed')">📦 Installiert (<span id="installed-count-pill">...</span>)</button>
-                            <button class="profile-pill-btn ${activePluginsSubTab === 'marketplace' ? 'active' : ''}" id="btn-plugins-marketplace" onclick="switchPluginsSubTab('marketplace')">🌐 Marktplatz &amp; Store</button>
+                            <button class="profile-pill-btn ${activePluginsSubTab === 'installed' ? 'active' : ''}" id="btn-plugins-installed" data-on-click="switchPluginsSubTab('installed')">📦 Installiert (<span id="installed-count-pill">...</span>)</button>
+                            <button class="profile-pill-btn ${activePluginsSubTab === 'marketplace' ? 'active' : ''}" id="btn-plugins-marketplace" data-on-click="switchPluginsSubTab('marketplace')">🌐 Marktplatz &amp; Store</button>
                         </div>
                     </div>
                 </div>
@@ -1551,13 +1565,13 @@
                         </div>
                         <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
                             <input type="text" id="dev-plugin-path" class="input-text" placeholder="Pfad zur plugin.json (z. B. .\plugins\mein-plugin\plugin.json)" style="flex:1; min-width:280px;">
-                            <button class="btn-send" style="padding:0.4rem 1rem;" onclick="loadDeveloperPlugin()">Laden</button>
+                            <button class="btn-send" style="padding:0.4rem 1rem;" data-on-click="loadDeveloperPlugin()">Laden</button>
                         </div>
                     </div>
 
                     <div style="margin-bottom:0.75rem; display:flex; justify-content:space-between; align-items:center;">
                         <div style="font-size:0.8rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.04em;">Aktive &amp; Installierte Plugins</div>
-                        <input type="text" class="input-text" placeholder="Plugins filtern..." oninput="filterInstalledPlugins(this.value)" style="width:220px; font-size:0.78rem;">
+                        <input type="text" class="input-text" placeholder="Plugins filtern..." data-on-input="filterInstalledPlugins(this.value)" style="width:220px; font-size:0.78rem;">
                     </div>
                     <div id="installed-plugins-list">
                 `;
@@ -1593,8 +1607,8 @@
                                         <div style="font-size:0.7rem; color:#64748b; margin-top:0.35rem;">Kategorie: ${escapeHtml(p.category)} • Autor: ${escapeHtml(p.author)}</div>
                                     </div>
                                     <div style="display:flex; align-items:center; gap:0.6rem;">
-                                        <button type="button" class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-plugin-id="${escapeHtml(p.id)}" onclick="window.HermesCapabilities && window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
-                                        <label class="switch"><input type="checkbox" ${isChecked} data-plugin-id="${escapeHtml(p.id)}" onchange="togglePlugin(this.dataset.pluginId, this.checked)"><span class="slider"></span></label>
+                                        <button type="button" class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-plugin-id="${escapeHtml(p.id)}" data-on-click="window.HermesCapabilities && window.HermesCapabilities.openPluginSettingsModal(this.dataset.pluginId)">⚙️ Einstellungen</button>
+                                        <label class="switch"><input type="checkbox" ${isChecked} data-plugin-id="${escapeHtml(p.id)}" data-on-change="togglePlugin(this.dataset.pluginId, this.checked)"><span class="slider"></span></label>
                                     </div>
                                 </div>
                             </div>
@@ -1606,8 +1620,8 @@
             } else {
                 let html = `
                     <div style="margin-bottom:1rem; display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
-                        <input type="text" class="input-text" placeholder="Marktplatz durchsuchen (z. B. SQLite, GitHub, Mermaid)..." oninput="filterMarketplacePlugins(this.value)" style="flex:1; min-width:240px;">
-                        <select class="input-select" onchange="filterMarketplaceCategory(this.value)" style="width:160px;">
+                        <input type="text" class="input-text" placeholder="Marktplatz durchsuchen (z. B. SQLite, GitHub, Mermaid)..." data-on-input="filterMarketplacePlugins(this.value)" style="flex:1; min-width:240px;">
+                        <select class="input-select" data-on-change="filterMarketplaceCategory(this.value)" style="width:160px;">
                             <option value="all">Alle Kategorien</option>
                             <option value="Database">Database</option>
                             <option value="Code Quality">Code Quality</option>
@@ -1632,7 +1646,7 @@
                     const isInstalled = p.is_installed || (currentPluginsData.installed && currentPluginsData.installed.some(i => i.id === p.id));
                     const actionBtn = isInstalled 
                         ? `<span class="badge-status" style="background:rgba(34, 197, 94, 0.15); color:#22c55e; border:1px solid rgba(34, 197, 94, 0.3);">✔ Installiert</span>`
-                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-plugin-id="${escapeHtml(p.id)}" onclick="installPlugin(this.dataset.pluginId)">Installieren</button>`;
+                        : `<button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-plugin-id="${escapeHtml(p.id)}" data-on-click="installPlugin(this.dataset.pluginId)">Installieren</button>`;
                     const mktPill = mktBadgeMap[p.status] || '<span class="badge-status" style="font-size:0.62rem; padding:1px 6px; background:rgba(56,189,248,0.15); color:#38bdf8;">📋 Katalog</span>';
 
                     html += `
@@ -1769,10 +1783,10 @@
                 : [{ name: 'default', is_default: true, active: true }];
             const profilePillsHtml = profiles.map(p => {
                 const label = p.is_default ? 'Standard' : p.name;
-                return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" data-profile-name="${escapeHtml(p.name)}" onclick="switchProfile(this.dataset.profileName)">${escapeHtml(label)}</button>`;
+                return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" data-profile-name="${escapeHtml(p.name)}" data-on-click="switchProfile(this.dataset.profileName)">${escapeHtml(label)}</button>`;
             }).join('')
-                + `<button type="button" class="profile-pill-btn" onclick="createProfilePrompt()" title="Neues Profil anlegen">➕ Neu</button>`
-                + `<button type="button" class="profile-pill-btn" onclick="openProfilePersonaSettings()" title="Profile, SOUL.md &amp; AGENTS.md in Einstellungen verwalten">🧠 Persona…</button>`;
+                + `<button type="button" class="profile-pill-btn" data-on-click="createProfilePrompt()" title="Neues Profil anlegen">➕ Neu</button>`
+                + `<button type="button" class="profile-pill-btn" data-on-click="openProfilePersonaSettings()" title="Profile, SOUL.md &amp; AGENTS.md in Einstellungen verwalten">🧠 Persona…</button>`;
 
             const providers = [
                 ['lmstudio', 'LM Studio (Lokal :1234)'],
@@ -1823,7 +1837,7 @@
                             Gilt für neue Sessions. Verwenden Sie die Modellauswahl im Composer, um im aktiven Chat schnell zu wechseln.
                         </p>
                     </div>
-                    <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" onclick="saveAllSettingsInCurrentView()">
+                    <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
                         <span>💾</span> Einstellungen speichern
                     </button>
                 </div>
@@ -1834,7 +1848,7 @@
                             <div class="card-label">Anbieter</div>
                             <div class="card-hint">Inferenz-Backend für das primäre Sprachmodell.</div>
                         </div>
-                        <select class="input-select" id="setting-input-model-provider" data-config-key="model.provider" onchange="saveConfigField('model.provider', this.value)" style="min-width:240px;">
+                        <select class="input-select" id="setting-input-model-provider" data-config-key="model.provider" data-on-change="saveConfigField('model.provider', this.value)" style="min-width:240px;">
                             ${providerOptsHtml}
                         </select>
                     </div>
@@ -1847,10 +1861,10 @@
                             <div class="card-hint">Das Hauptmodell, das standardmäßig für Agenten-Entwicklungsaufgaben ausgeführt wird.</div>
                         </div>
                         <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
-                            <select class="input-select" id="setting-input-model" data-config-key="model" onchange="changeMainModel(this.value)" style="min-width:300px; font-family:monospace; font-size:0.78rem;">
+                            <select class="input-select" id="setting-input-model" data-config-key="model" data-on-change="changeMainModel(this.value)" style="min-width:300px; font-family:monospace; font-size:0.78rem;">
                                 ${modelOptionsHtml}
                             </select>
-                            <button type="button" class="btn-outline" id="btn-refresh-models-settings" onclick="refreshAllModels({ notify: true })" style="white-space:nowrap;">↻ Aktualisieren</button>
+                            <button type="button" class="btn-outline" id="btn-refresh-models-settings" data-on-click="refreshAllModels({ notify: true })" style="white-space:nowrap;">↻ Aktualisieren</button>
                         </div>
                     </div>
                     <div style="margin-top:0.55rem; padding-top:0.55rem; border-top:1px solid var(--border);">
@@ -1865,7 +1879,7 @@
                             <div class="card-label">Voreinstellungen</div>
                             <div class="card-hint">System-Prompt Preset oder Verhaltensrichtlinien.</div>
                         </div>
-                        <input type="text" class="input-text" id="setting-input-model-preset" data-config-key="model.preset" value="${escapeHtml(savedPreset)}" onchange="saveConfigField('model.preset', this.value)" style="min-width:240px;">
+                        <input type="text" class="input-text" id="setting-input-model-preset" data-config-key="model.preset" value="${escapeHtml(savedPreset)}" data-on-change="saveConfigField('model.preset', this.value)" style="min-width:240px;">
                     </div>
                 </div>
 
@@ -1875,7 +1889,7 @@
                             <div class="card-label">Denken</div>
                             <div class="card-hint">Denkaufwand und CoT-Reflexion für unterstützte Modelle.</div>
                         </div>
-                        <select class="input-select" id="setting-input-agent-reasoning-effort" data-config-key="agent.reasoning_effort" onchange="saveConfigField('agent.reasoning_effort', this.value)" style="min-width:180px;">
+                        <select class="input-select" id="setting-input-agent-reasoning-effort" data-config-key="agent.reasoning_effort" data-on-change="saveConfigField('agent.reasoning_effort', this.value)" style="min-width:180px;">
                             ${effortOptsHtml}
                         </select>
                     </div>
@@ -1888,7 +1902,7 @@
                             <div class="card-hint">Aktivieren, um das erkannte Kontextfenster des gewählten Modells zu verwenden.</div>
                         </div>
                         <label class="switch">
-                            <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} onchange="saveConfigField('model.auto_context_window', this.checked)">
+                            <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} data-on-change="saveConfigField('model.auto_context_window', this.checked)">
                             <span class="slider"></span>
                         </label>
                     </div>
@@ -2009,15 +2023,15 @@
             if (!container) return;
             container.innerHTML = `
                 <div class="session-group-header"><span>▼</span> BOT-INTEGRATIONEN</div>
-                <div class="session-item active" onclick="switchNav('messaging')">
+                <div class="session-item active" data-on-click="switchNav('messaging')">
                     <div class="session-item-title">✈️ Telegram Relay Bot</div>
                     <span class="session-count-badge">Bereit</span>
                 </div>
-                <div class="session-item" onclick="switchNav('messaging')">
+                <div class="session-item" data-on-click="switchNav('messaging')">
                     <div class="session-item-title">🎮 Discord Gateway Bot</div>
                     <span class="session-count-badge">Bereit</span>
                 </div>
-                <div class="session-item" onclick="switchNav('messaging')">
+                <div class="session-item" data-on-click="switchNav('messaging')">
                     <div class="session-item-title">💼 Slack App Bot</div>
                     <span class="session-count-badge">Bereit</span>
                 </div>
@@ -2079,14 +2093,14 @@
                 const pinIcon = s.pinned ? '📌' : '📍';
                 const safeSid = escapeHtml(s.id);
                 return `
-                    <div class="session-item ${isActive ? 'active' : ''}" data-sid="${safeSid}" onclick="selectSession(this.dataset.sid, this)" title="${escapeHtml(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
+                    <div class="session-item ${isActive ? 'active' : ''}" data-sid="${safeSid}" data-on-click="selectSession(this.dataset.sid, this)" title="${escapeHtml(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
                         <div style="display:flex; align-items:center; width:100%; justify-content:space-between; gap:4px;">
-                            <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" data-sid="${safeSid}" ondblclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)">${escapeHtml(title)}</div>
+                            <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" data-sid="${safeSid}" data-on-dblclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)">${escapeHtml(title)}</div>
                             <div class="session-item-actions" style="display:flex; align-items:center; gap:2px; flex-shrink:0;">
                                 ${badge}
-                                <button type="button" class="session-item-btn" data-sid="${safeSid}" onclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)" title="Umbenennen">✎</button>
-                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-next-pin="${!s.pinned ? '1' : '0'}" onclick="event.stopPropagation(); togglePinSession(this.dataset.sid, this.dataset.nextPin === '1')" title="${pinTitle}">${pinIcon}</button>
-                                <button type="button" class="session-item-btn" data-sid="${safeSid}" onclick="event.stopPropagation(); openSessionContextMenuFromBtn(event, this.dataset.sid)" title="Weitere Aktionen">⋯</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-on-click="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)" title="Umbenennen">✎</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-next-pin="${!s.pinned ? '1' : '0'}" data-on-click="event.stopPropagation(); togglePinSession(this.dataset.sid, this.dataset.nextPin === '1')" title="${pinTitle}">${pinIcon}</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-on-click="event.stopPropagation(); openSessionContextMenuFromBtn(event, this.dataset.sid)" title="Weitere Aktionen">⋯</button>
                             </div>
                         </div>
                     </div>
@@ -2134,7 +2148,7 @@
                 </div>
                 <div>
                     ${telegramList.length > 0 ? telegramList.map(renderItem).join('') : `
-                        <div class="session-item" onclick="switchNav('messaging')" style="opacity:0.72;" title="Messaging-Gateways konfigurieren">
+                        <div class="session-item" data-on-click="switchNav('messaging')" style="opacity:0.72;" title="Messaging-Gateways konfigurieren">
                             <div class="session-item-title" style="font-size:0.75rem; color:var(--text-secondary);">Keine Bot-Sessions — Einrichten →</div>
                         </div>
                     `}
@@ -2592,9 +2606,9 @@
                     <div class="cc-header-row">
                         <div class="cc-breadcrumb">Command Center &gt; <strong>Nutzung</strong></div>
                         <div class="cc-time-pills">
-                            <button class="cc-time-btn ${activeCcDays === 7 ? 'active' : ''}" onclick="renderCommandCenter(7)">7 T</button>
-                            <button class="cc-time-btn ${activeCcDays === 14 ? 'active' : ''}" onclick="renderCommandCenter(14)">14 T</button>
-                            <button class="cc-time-btn ${activeCcDays === 30 ? 'active' : ''}" onclick="renderCommandCenter(30)">30 T</button>
+                            <button class="cc-time-btn ${activeCcDays === 7 ? 'active' : ''}" data-on-click="renderCommandCenter(7)">7 T</button>
+                            <button class="cc-time-btn ${activeCcDays === 14 ? 'active' : ''}" data-on-click="renderCommandCenter(14)">14 T</button>
+                            <button class="cc-time-btn ${activeCcDays === 30 ? 'active' : ''}" data-on-click="renderCommandCenter(30)">30 T</button>
                         </div>
                     </div>
 

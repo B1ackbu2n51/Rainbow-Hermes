@@ -103,15 +103,15 @@
             ext.innerHTML = `
                 <div style="border-top:1px solid var(--border); margin:0.35rem 0;"></div>
                 <div style="padding:0.25rem 0.5rem; font-size:0.7rem; font-weight:bold; color:var(--text-secondary); text-transform:uppercase;">Pane-Shell</div>
-                <div class="dropdown-item" onclick="if(typeof toggleSplitMode==='function') toggleSplitMode(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">◧ Multi-Tab Split ein/aus</div>
-                <div class="dropdown-item" onclick="HermesPaneShell.toggleFlip(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">⇄ Seitenleisten tauschen (Flip)</div>
-                <div class="dropdown-item" onclick="HermesPaneShell.cycleSplitOrientation()">⬌ Split-Richtung: <strong id="pane-orient-label">Auto</strong></div>
-                <div class="dropdown-item" onclick="HermesPaneShell.reset(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">↺ Layout zurücksetzen</div>
+                <div class="dropdown-item" data-on-click="if(typeof toggleSplitMode==='function') toggleSplitMode(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">◧ Multi-Tab Split ein/aus</div>
+                <div class="dropdown-item" data-on-click="HermesPaneShell.toggleFlip(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">⇄ Seitenleisten tauschen (Flip)</div>
+                <div class="dropdown-item" data-on-click="HermesPaneShell.cycleSplitOrientation()">⬌ Split-Richtung: <strong id="pane-orient-label">Auto</strong></div>
+                <div class="dropdown-item" data-on-click="HermesPaneShell.reset(); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">↺ Layout zurücksetzen</div>
                 <div style="border-top:1px solid var(--border); margin:0.35rem 0;"></div>
                 <div style="padding:0.25rem 0.5rem; font-size:0.7rem; font-weight:bold; color:var(--text-secondary); text-transform:uppercase;">Auxiliary Windows</div>
-                <div class="dropdown-item" onclick="HermesNative?.openAuxWindow('quick-entry'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">⚡ Quick-Entry Fenster</div>
-                <div class="dropdown-item" onclick="HermesNative?.openAuxWindow('pet-overlay'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">🐾 Pet-Overlay Fenster</div>
-                <div class="dropdown-item" onclick="HermesNative?.openAuxWindow('wake-indicator'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">🟢 Wake-Indicator</div>
+                <div class="dropdown-item" data-on-click="HermesNative?.openAuxWindow('quick-entry'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">⚡ Quick-Entry Fenster</div>
+                <div class="dropdown-item" data-on-click="HermesNative?.openAuxWindow('pet-overlay'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">🐾 Pet-Overlay Fenster</div>
+                <div class="dropdown-item" data-on-click="HermesNative?.openAuxWindow('wake-indicator'); document.getElementById('layout-presets-dropdown')?.classList.remove('open');">🟢 Wake-Indicator</div>
             `;
             menu.appendChild(ext);
         }

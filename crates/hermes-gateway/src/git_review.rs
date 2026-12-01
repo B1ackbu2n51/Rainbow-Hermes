@@ -1391,6 +1391,14 @@ fn git_path(raw: &str, db: &hermes_state::StateDb) -> Result<PathBuf, String> {
         return Err("Invalid path".to_string());
     }
     let mut s = raw.to_string();
+    if s == "."
+        && let Ok(Some(configured_cwd)) = db.get_config("terminal.cwd")
+    {
+        let trimmed_cwd = configured_cwd.trim();
+        if !trimmed_cwd.is_empty() && Path::new(trimmed_cwd).is_dir() {
+            s = trimmed_cwd.to_string();
+        }
+    }
     if let Some(rest) = s.strip_prefix("file:") {
         let rest = rest.trim_start_matches('/');
         if cfg!(windows) && rest.len() >= 2 && rest.as_bytes()[1] == b':' {
@@ -2133,6 +2141,16 @@ mod tests {
             let p = git_path("/c/Users/example/proj", &db).unwrap();
             assert!(p.to_string_lossy().starts_with("C:"), "{p:?}");
         }
+    }
+
+    #[test]
+    fn git_path_dot_uses_configured_terminal_cwd() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        let dir = tmp_dir("dot_cwd");
+        db.set_config("terminal.cwd", &dir.to_string_lossy()).unwrap();
+        let resolved = git_path(".", &db).unwrap();
+        assert_eq!(resolved, dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

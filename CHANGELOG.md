@@ -3,6 +3,32 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.3.7] - 2026-12-01
+
+### Fixed (Desktop UI Clickability under Strict CSP & Workspace CWD / Git Statusbar)
+- **Strict-CSP-kompatible UI-Event-Delegation (`crates/hermes-desktop/ui/js/csp-events.js`, `index.html`, alle UI-JS-Module)**:
+  - **Root Cause behoben:** Das Entfernen von `'unsafe-inline'` aus `script-src` in `v0.3.4` blockierte in WebView2/Chromium sämtliche `619+` verbliebenen inline `on*=`-HTML-Attribute (`onclick`, `onchange`, `oninput`, `onkeydown`, …), sodass Buttons, Tabs, Menüs und Einstellungen im Desktop-UI nicht mehr reagierten.
+  - **Saubere Lösung ohne CSP-Aufweichung (`script-src 'self'` bleibt 100 % strikt, kein `'unsafe-inline'`, kein `'unsafe-eval'`):** Neues `eval`-/`Function`-freies Delegationsmodul `csp-events.js` (Tokenizer + rekursiver AST-Auswerter + Bubble-/Capture-Delegation + `MutationObserver`-Fallback) migriert alle inline `on*=`-Handler vollständig auf `data-on-*=`. Statischer Regressions-Gate in `ui_controllers_test.mjs` erzwingt dauerhaft **`0` inline `on*=`-Attribute** im gesamten UI und prüft 100 % aller `612` eindeutigen `data-on-*`-Ausdrücke per Parser.
+- **Workspace-CWD, `🌿 kein Git-Repo` & `saveConfigField`-Persistenz (`hermes-desktop/src/main.rs`, `hermes-gateway/src/git_review.rs`, `hermes-installer/src/main.rs`, `app-panels.js`, `app-events.js`)**:
+  - Desktop-Shortcut setzt `WorkingDirectory` jetzt auf das Benutzer-/Workspace-Verzeichnis statt auf `%LOCALAPPDATA%\rusty-hermes\bin`.
+  - `hermes-desktop` initialisiert das Arbeitsverzeichnis beim Start aus `StateDb["terminal.cwd"]` / `sessions.default_path` bzw. wechselt aus `bin\`/`System32` automatisch in `<state_root>/workspace`.
+  - `git_review::git_path(".", &db)` löst `.` gegen das konfigurierte `terminal.cwd` auf; `loadInitialCwd()` aktualisiert `#sb-git` sofort; ein Klick auf `🌿 kein Git-Repo` öffnet direkt die Ordner-Auswahl (`handleStatusbarGitClick`).
+  - `saveConfigField('terminal.cwd', ...)` routet sauber über `POST /api/system/cwd` statt still an `is_http_blocked_config_key` zu scheitern, und `saveConfigField` prüft jetzt JSON `{ ok: false, error }` auf allen `POST /api/config`-Aufrufen.
+
+### Added (Vollständige Frontend-Anbindung aller Backend-Features & Prompt Guard 2 im Installer)
+- **Backend Feature Hub (`crates/hermes-desktop/ui/js/backend-hub.js`, `settings-panel.js`, `app-composer.js`, `app-core.js`, `app-panels.js`, `index.html`)**:
+  - **🛡️ Prompt Guard 2 (`86M` / `22M`) & Stage-2 Shield (`Einstellungen → Sicherheit`)**: Live-Status beider Varianten inkl. MB-Größe, Ein-Klick-Download (`22M` / `86M` via `/api/security/prompt-guard/download`) und interaktiver **Live-Test-Scanner** (`/api/security/prompt-guard/scan`).
+  - **🤗 Lokale GGUF-Modelle & Hardware-Budget (`Einstellungen → Modell`)**: Vollständige Anbindung aller 18 `/api/local-models/*`-Routen (GPU/VRAM-Budget, kuratierter Katalog, HuggingFace-Suche + Dateibrowser, lokales `.gguf`-Sideload, Aktivieren/Entladen/Löschen, Server-Steuerung & Download-Jobs).
+  - **🔐 OAuth-Logins & Nous Portal (`Einstellungen → Anbieter`)**: Live-Nous-Portal-Status (`/api/portal`) sowie Device-Code- und Auth-Code+PKCE-Flows (`/api/providers/oauth/*`) inkl. Start, Code-Eingabe, Poll und Trennen.
+  - **🌿 Vollständige 21-Routen Git-Review-, Branch-, Commit-, PR- & Worktree-Suite**: Ersetzt den alten kaputten `/api/git/diff`-Aufruf im Side-Tool-Tab durch Branch-Switcher, Stage/Unstage/Revert pro Datei, Unified-Diff-Viewer, Commit/Push/Create-PR und Worktree-Verwaltung.
+  - **🧪 Command Center → `Qualität & System` (`#view-quality`, 5 Sub-Tabs)**: (1) **Test Controller (Det + Live) & `/dashboard`**, (2) **Async Peer Runs (`/api/runs`) & Scheduled API Jobs (`/api/jobs`)**, (3) **Native Rust Plugins (`disk-cleanup`, `security-guidance` inkl. Code-Scanner) & dynamische `CommandRegistry`**, (4) **Plattform-Laufzeit, Adapter-Hot-Reload, Zustellungen & Per-Platform-Toolset-Matrix (`platform.<name>.toolsets`)**, (5) **Voice-Runtime-Diagnose (`/api/audio/*`) & CLI-Engine-Launcher** (Soak, Alignment, OpenClaw, Batch/Eval/RL, Pets, Debug Share).
+  - **Settings-Vollständigkeit & Zero-Trust-Ehrlichkeit:** `wsl_bwrap` zu `permissions.sandbox_backend` und `agent.max_iterations` zu `Erweitert → Agent-Limits` ergänzt; HTTP-gesperrte Sicherheitskeys (`cliOnly: true`) zeigen transparent ein `🔒 CLI-geschützt`-Badge mit kopierbarem `hermes config set`-Befehl.
+- **Llama Prompt Guard 2 (`86M` / `22M`) in `hermes-installer` (`crates/hermes-installer/src/{lib.rs, main.rs, gui.rs}`)**:
+  - Neue CLI-Flags `--with-prompt-guard` und `--prompt-guard-variant <22m|86m|both>`, automatische Bestands-Erkennung (`detect_prompt_guard_models`), interaktive Abfrage im CLI-Installer (Windows & Linux) sowie neue Checkbox `ID_CHK_PROMPT_GUARD` im nativen Win32-GUI-Wizard (fail-soft im Offline-Betrieb).
+
+### Verified
+- **`5.585` literale `#[test]`/`#[tokio::test]`-Attribute (`0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**: `5.574` Windows-Tests bestanden (`0` failed) + `1` ignored + `6` Linux-only + `ui_controllers_test.mjs` (`29`/alle Suiten PASS inkl. `0` inline `on*=`-Gate & Live-HTTP/Headless-Edge-CSP-Check).
+
 ## [0.3.6] - 2026-12-01
 
 ### Security (Native Pure-Rust Llama Prompt Guard 2 `86M` / `22M`)

@@ -61,6 +61,61 @@ fn preferred_gateway_port(db: &StateDb) -> u16 {
         .unwrap_or(8808)
 }
 
+/// Resolves the initial workspace directory for `hermes-desktop`:
+/// 1. Explicit `terminal.cwd` or `sessions.default_path` from `StateDb` (if existing dir and not guardrail-blocked).
+/// 2. If the OS process CWD is the binary install folder (`exe_dir`, e.g. `%LOCALAPPDATA%\rusty-hermes\bin`)
+///    or `System32`, redirect to `<state_root>/workspace` so the user never starts inside `bin\`.
+fn resolve_startup_workspace_cwd(
+    db: &StateDb,
+    current_cwd: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+    state_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+    for key in ["terminal.cwd", "sessions.default_path"] {
+        if let Some(raw) = configs.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_dir() && !guardrails.path_blocked(raw) {
+                return Some(p);
+            }
+        }
+    }
+    let norm = |p: &std::path::Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .replace(r"\\?\", "")
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let cur_norm = norm(current_cwd);
+    let in_exe_dir = exe_dir.is_some_and(|ed| cur_norm == norm(ed));
+    let in_system32 = cur_norm.ends_with(r"\windows\system32") || cur_norm.ends_with("/windows/system32");
+    if in_exe_dir || in_system32 {
+        let ws = state_root.join("workspace");
+        let _ = std::fs::create_dir_all(&ws);
+        if ws.is_dir() {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+fn apply_initial_workspace_cwd(db: &StateDb) -> Option<std::path::PathBuf> {
+    let cur = std::env::current_dir().ok()?;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let state_root = StateDb::state_root_dir();
+    let target = resolve_startup_workspace_cwd(db, &cur, exe_dir.as_deref(), &state_root)?;
+    if std::env::set_current_dir(&target).is_ok() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 /// WP-8.1: Wie wird die UI bei diesem Start präsentiert?
 #[derive(PartialEq, Eq, Debug)]
 enum UiMode {
@@ -152,6 +207,13 @@ async fn main() -> Result<()> {
         5 * 1024 * 1024,
     );
     let preferred_port = preferred_gateway_port(&db);
+    if let Some(workspace_cwd) = apply_initial_workspace_cwd(&db) {
+        hermes_state::runtime_log::append_log(
+            "INFO",
+            "desktop",
+            &format!("Arbeitsverzeichnis initialisiert: {}", workspace_cwd.display()),
+        );
+    }
     hermes_state::runtime_log::append_log(
         "INFO",
         "desktop",
@@ -478,5 +540,32 @@ mod wp71b_tests {
             build_webview_bootstrap_url("http://127.0.0.1:8808", Some("   ")),
             "http://127.0.0.1:8808"
         );
+    }
+
+    #[test]
+    fn resolve_startup_workspace_cwd_prefers_configured_and_avoids_exe_bin_dir() {
+        let db = StateDb::open_in_memory().expect("in-memory DB");
+        let base = std::env::temp_dir().join(format!("hermes_desktop_cwd_test_{}", std::process::id()));
+        let bin_dir = base.join("bin");
+        let state_root = base.join("state");
+        let repo_dir = base.join("my_repo");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let _ = std::fs::create_dir_all(&state_root);
+        let _ = std::fs::create_dir_all(&repo_dir);
+
+        // Starting inside exe_dir redirects to <state_root>/workspace
+        let fallback = resolve_startup_workspace_cwd(&db, &bin_dir, Some(&bin_dir), &state_root);
+        assert_eq!(fallback, Some(state_root.join("workspace")));
+
+        // Starting in a real user directory without config keeps it untouched
+        let keep = resolve_startup_workspace_cwd(&db, &repo_dir, Some(&bin_dir), &state_root);
+        assert_eq!(keep, None);
+
+        // Explicit terminal.cwd always wins
+        db.set_config("terminal.cwd", &repo_dir.to_string_lossy()).unwrap();
+        let configured = resolve_startup_workspace_cwd(&db, &bin_dir, Some(&bin_dir), &state_root);
+        assert_eq!(configured, Some(repo_dir.clone()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

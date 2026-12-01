@@ -69,7 +69,7 @@
         /* ==========================================================================
            1. NAVIGATION & TABS
            ========================================================================== */
-        const CC_MODULE_TABS = ['capabilities', 'messaging', 'artifacts', 'cron', 'agents'];
+        const CC_MODULE_TABS = ['capabilities', 'messaging', 'artifacts', 'cron', 'agents', 'quality'];
         window.__ccActiveTab = 'usage';
         function switchCommandCenterTab(tab) {
             const normalized = (tab === 'monitor' || CC_MODULE_TABS.includes(tab)) ? tab : 'usage';
@@ -81,7 +81,8 @@
                 messaging: 'cc-nav-messaging',
                 artifacts: 'cc-nav-artifacts',
                 cron: 'cc-nav-cron',
-                agents: 'cc-nav-agents'
+                agents: 'cc-nav-agents',
+                quality: 'cc-nav-quality'
             };
             Object.entries(navMap).forEach(([k, id]) => {
                 const el = document.getElementById(id);
@@ -111,6 +112,8 @@
                     switchCronTab(window.__activeCronTab || 'scheduled');
                 } else if (normalized === 'agents' && typeof renderAgentsPanel === 'function') {
                     renderAgentsPanel();
+                } else if (normalized === 'quality' && window.HermesBackendHub) {
+                    window.HermesBackendHub.switchQualityTab('tc');
                 }
             }
         }
@@ -586,10 +589,10 @@
                 if (id === 'header-layout-wrap') {
                     const cur = document.getElementById('active-layout-name')?.innerText || 'Default';
                     html += `<div style="padding:0.35rem 0.65rem 0.15rem; font-size:0.68rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase;">📐 Layout (${escapeHtml(cur)})</div>`;
-                    html += `<div class="dropdown-item" onclick="applyPreset('default'); closeAllHeaderMenus();">🔲 Default</div>`;
-                    html += `<div class="dropdown-item" onclick="applyPreset('terminal-deck'); closeAllHeaderMenus();">💻 Terminal Deck</div>`;
-                    html += `<div class="dropdown-item" onclick="applyPreset('quad'); closeAllHeaderMenus();">🪟 Quad</div>`;
-                    html += `<div class="dropdown-item" onclick="applyPreset('focus'); closeAllHeaderMenus();">🎯 Focus</div>`;
+                    html += `<div class="dropdown-item" data-on-click="applyPreset('default'); closeAllHeaderMenus();">🔲 Default</div>`;
+                    html += `<div class="dropdown-item" data-on-click="applyPreset('terminal-deck'); closeAllHeaderMenus();">💻 Terminal Deck</div>`;
+                    html += `<div class="dropdown-item" data-on-click="applyPreset('quad'); closeAllHeaderMenus();">🪟 Quad</div>`;
+                    html += `<div class="dropdown-item" data-on-click="applyPreset('focus'); closeAllHeaderMenus();">🎯 Focus</div>`;
                     if (idx < hiddenEls.length - 1) html += `<div class="header-more-sep"></div>`;
                 } else {
                     const liveText = id === 'header-tokens-badge'
@@ -778,7 +781,7 @@
                 content.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
                         <div style="color:var(--text-secondary); font-weight:600; font-size:0.8rem;">WORKSPACE FILES</div>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="switchDirectory('.')">Root ⌂</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="switchDirectory('.')">Root ⌂</button>
                     </div>
                     <div id="file-tree-list" style="display:flex; flex-direction:column; gap:0.25rem; font-family:monospace; font-size:0.8rem;">Lade Dateien...</div>
                 `;
@@ -788,7 +791,7 @@
                 content.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
                         <div style="color:var(--text-secondary); font-weight:600; font-size:0.8rem;">GIT STATUS &amp; DIFFS</div>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="loadGitReviewView()">🔄 Aktualisieren</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="loadGitReviewView()">🔄 Aktualisieren</button>
                     </div>
                     <div id="git-review-container" style="display:flex; flex-direction:column; gap:0.5rem; height:calc(100% - 32px);">
                         <div style="color:var(--text-secondary); font-size:0.75rem;">Prüfe Git-Repository...</div>
@@ -804,7 +807,7 @@
                 content.innerHTML = `
                     <div style="color:var(--text-secondary); margin-bottom:0.5rem; font-weight:600;">HTML ARTIFAKT SANDBOX (Issue #85)</div>
                     <div style="margin-bottom:0.5rem; display:flex; gap:0.5rem;">
-                        <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" onclick="reloadSandbox()">Neu laden</button>
+                        <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-on-click="reloadSandbox()">Neu laden</button>
                     </div>
                     <iframe id="artifact-sandbox-iframe" sandbox="allow-scripts allow-modals" style="width:100%; height:320px; border:1px solid var(--border); border-radius:6px; background:#ffffff;"></iframe>
                 `;
@@ -819,7 +822,7 @@
             }
             const ifr = document.getElementById("artifact-sandbox-iframe");
             if (ifr) {
-                ifr.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert gerendertes Artefakt.</p><button onclick="alert('JavaScript in Sandbox aktiv!')">Interaktion testen</button></body></html>`;
+                ifr.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert gerendertes Artefakt.</p><button data-on-click="alert('JavaScript in Sandbox aktiv!')">Interaktion testen</button></body></html>`;
             }
         }
 
@@ -828,78 +831,12 @@
         }
 
         async function loadGitReviewView() {
+            if (window.HermesBackendHub && typeof window.HermesBackendHub.renderGitReviewPane === "function") {
+                return window.HermesBackendHub.renderGitReviewPane();
+            }
             const box = document.getElementById("git-review-container");
             if (!box) return;
-
-            box.innerHTML = `<div style="color:var(--text-secondary); font-size:0.75rem;">Prüfe Git-Diffs...</div>`;
-
-            try {
-                const res = await fetch(`${API_BASE}/api/git/diff`);
-                const data = await res.json();
-                const statusText = (data.status || "").trim();
-                const diffText = (data.diff || "").trim();
-
-                let html = '';
-
-                if (!statusText && !diffText) {
-                    html = `
-                        <div style="background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.3); border-radius:6px; padding:0.75rem; color:#34d399; font-size:0.8rem; display:flex; align-items:center; gap:0.5rem;">
-                            <span>✔</span>
-                            <span>Working Tree sauber (Keine ungespeicherten Änderungen).</span>
-                        </div>
-                    `;
-                } else {
-                    const statusLines = statusText.split('\n').filter(Boolean);
-                    let filesBadges = statusLines.map(l => {
-                        const flag = l.slice(0, 2).trim();
-                        const fname = l.slice(3).trim();
-                        let badgeColor = "#facc15";
-                        if (flag === '??') badgeColor = "#4ade80";
-                        if (flag === 'D') badgeColor = "#f87171";
-                        return `<div style="display:flex; align-items:center; gap:6px; padding:2px 4px;"><span style="font-size:0.65rem; padding:1px 4px; border-radius:3px; background:${badgeColor}; color:#041019; font-weight:700;">${escapeHtml(flag || 'M')}</span><span style="font-family:monospace; font-size:0.75rem; color:#f8fafc;">${escapeHtml(fname)}</span></div>`;
-                    }).join('');
-
-                    let diffLinesHtml = '';
-                    if (diffText) {
-                        const lines = diffText.split('\n');
-                        diffLinesHtml = lines.map(line => {
-                            let lineStyle = "color:#94a3b8;";
-                            let bg = "transparent";
-                            if (line.startsWith('+') && !line.startsWith('+++')) {
-                                lineStyle = "color:#4ade80; font-weight:600;";
-                                bg = "rgba(74, 222, 128, 0.08);";
-                            } else if (line.startsWith('-') && !line.startsWith('---')) {
-                                lineStyle = "color:#f87171; font-weight:600;";
-                                bg = "rgba(248, 113, 113, 0.08);";
-                            } else if (line.startsWith('@@')) {
-                                lineStyle = "color:#38bdf8; font-weight:700;";
-                                bg = "rgba(56, 189, 248, 0.06);";
-                            } else if (line.startsWith('diff --git')) {
-                                lineStyle = "color:#facc15; font-weight:700;";
-                            }
-                            return `<div style="${lineStyle} background:${bg} white-space:pre-wrap; word-break:break-all; padding:1px 4px;">${escapeHtml(line)}</div>`;
-                        }).join('');
-                    }
-
-                    html = `
-                        <div style="background:#0b1120; border:1px solid #1e293b; border-radius:6px; padding:0.5rem; margin-bottom:0.4rem;">
-                            <div style="font-weight:700; font-size:0.75rem; color:#cbd5e1; margin-bottom:0.35rem;">Geänderte Dateien (${statusLines.length}):</div>
-                            ${filesBadges}
-                        </div>
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
-                            <span style="font-size:0.75rem; color:#94a3b8; font-weight:600;">UNIFIED DIFF:</span>
-                            <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-copy-id="${registerCopyBuffer(diffText)}" onclick="copyStoredText(this.dataset.copyId)">📋 Diff kopieren</button>
-                        </div>
-                        <div style="flex:1; overflow-y:auto; background:#060911; border:1px solid #1e293b; border-radius:6px; padding:0.5rem; font-family:monospace; font-size:0.72rem;">
-                            ${diffLinesHtml || '<div style="color:#64748b; font-style:italic;">Kein Diff-Inhalt vorhanden (nur ungetrackte Dateien).</div>'}
-                        </div>
-                    `;
-                }
-
-                box.innerHTML = html;
-            } catch (e) {
-                box.innerHTML = `<div style="color:#ef4444; font-size:0.75rem;">Fehler beim Laden von Git: ${escapeHtml(e.message)}</div>`;
-            }
+            box.innerHTML = `<div style="color:var(--text-secondary); font-size:0.75rem;">Git-Review-Modul nicht geladen.</div>`;
         }
 
         const __hermesCopyBuffer = new Map();
@@ -944,7 +881,7 @@
                     html += `
                         <div style="cursor:pointer; padding:3px 6px; border-radius:4px; color:#38bdf8; font-weight:600; display:flex; align-items:center; gap:6px; background:rgba(56,189,248,0.06); margin-bottom:4px;" 
                              data-dir-path="${escHtmlAttr(parentDir)}"
-                             onclick="switchDirectory(this.dataset.dirPath)">
+                             data-on-click="switchDirectory(this.dataset.dirPath)">
                             <span>📁</span> .. (Übergeordnetes Verzeichnis)
                         </div>
                     `;
@@ -962,14 +899,14 @@
                             ? ent.name
                             : `${currentWorkspacePath.replace(/\\/g, '/')}/${ent.name}`;
                         const clickAttr = ent.is_dir
-                            ? 'onclick="switchDirectory(this.dataset.targetPath)"'
-                            : 'onclick="previewFile(this.dataset.targetPath)"';
+                            ? 'data-on-click="switchDirectory(this.dataset.targetPath)"'
+                            : 'data-on-click="previewFile(this.dataset.targetPath)"';
                         const sizeStr = ent.is_dir ? '' : `<span style="font-size:0.65rem; color:#64748b; margin-left:auto;">${ent.size > 1024 ? Math.round(ent.size/1024) + ' KB' : ent.size + ' B'}</span>`;
 
                         html += `
                             <div style="cursor:pointer; padding:3px 6px; border-radius:4px; display:flex; align-items:center; gap:6px;" 
-                                 onmouseover="this.style.background='rgba(56,189,248,0.1)'" 
-                                 onmouseout="this.style.background='transparent'" 
+                                 data-on-mouseover="this.style.background='rgba(56,189,248,0.1)'" 
+                                 data-on-mouseout="this.style.background='transparent'" 
                                  data-target-path="${escHtmlAttr(targetPath)}"
                                  ${clickAttr}>
                                 <span>${icon}</span>
@@ -985,7 +922,7 @@
             } catch (e) {
                 treeEl.innerHTML = `
                     <div style="color:#f87171; font-size:0.75rem; padding:4px;">Fehler beim Laden von ${escapeHtml(currentWorkspacePath)}</div>
-                    <div onclick="switchDirectory('.')" style="cursor:pointer; color:#38bdf8; font-size:0.75rem; padding:4px;">Zurück zum Root-Verzeichnis</div>
+                    <div data-on-click="switchDirectory('.')" style="cursor:pointer; color:#38bdf8; font-size:0.75rem; padding:4px;">Zurück zum Root-Verzeichnis</div>
                 `;
             }
         }
@@ -1025,8 +962,8 @@
                                 <span style="font-size:0.68rem; color:#64748b; margin-left:4px;">(${lineCount} Z., ${sizeStr})</span>
                             </div>
                             <div style="display:flex; gap:4px;">
-                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-copy-id="${registerCopyBuffer(fileContent)}" onclick="copyStoredText(this.dataset.copyId)" title="Inhalt kopieren">📋</button>
-                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="switchSideToolTab('files')" title="Zurück zur Dateiliste">✕ Zurück</button>
+                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-copy-id="${registerCopyBuffer(fileContent)}" data-on-click="copyStoredText(this.dataset.copyId)" title="Inhalt kopieren">📋</button>
+                                <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="switchSideToolTab('files')" title="Zurück zur Dateiliste">✕ Zurück</button>
                             </div>
                         </div>
                         <div style="flex:1; overflow-y:auto; overflow-x:hidden; background:#060911; border:1px solid #1e293b; border-radius:6px; padding:0.5rem; font-family:monospace; font-size:0.75rem; color:#e2e8f0;">
@@ -1037,7 +974,7 @@
             } catch (e) {
                 content.innerHTML = `
                     <div style="color:#ef4444; font-size:0.8rem; padding:0.5rem 0;">Konnte '${escapeHtml(path)}' nicht lesen: ${escapeHtml(e.message)}</div>
-                    <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" onclick="switchSideToolTab('files')">Zurück zur Dateiliste</button>
+                    <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" data-on-click="switchSideToolTab('files')">Zurück zur Dateiliste</button>
                 `;
             }
         }
@@ -1258,7 +1195,7 @@
             const bar = document.getElementById("chat-tabs-bar");
             if (!bar) return;
             let html = `
-                <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" onclick="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
+                <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" data-on-click="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
                 <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
             `;
             chatTabs.forEach((tab, idx) => {
@@ -1266,15 +1203,15 @@
                 const isBusy = typeof isSessionTurnRunning === 'function' && isSessionTurnRunning(tab.sessionId);
                 const displayTitle = getSessionDisplayTitle(tab.sessionId, tab.title);
                 html += `
-                    <div class="chat-tab ${isActive ? 'active' : ''}" data-tab-idx="${idx}" data-sid="${escHtmlAttr(tab.sessionId)}" onclick="switchChatTab(Number(this.dataset.tabIdx))" draggable="true" ondragstart="tabDragStart(event, Number(this.dataset.tabIdx))" ondragover="event.preventDefault()" ondrop="tabDrop(event, Number(this.dataset.tabIdx))" title="Klicken: fokussieren • Doppelklick: umbenennen • Rechtsklick: Menü • Ziehen: neu anordnen">
+                    <div class="chat-tab ${isActive ? 'active' : ''}" data-tab-idx="${idx}" data-sid="${escHtmlAttr(tab.sessionId)}" data-on-click="switchChatTab(Number(this.dataset.tabIdx))" draggable="true" data-on-dragstart="tabDragStart(event, Number(this.dataset.tabIdx))" data-on-dragover="event.preventDefault()" data-on-drop="tabDrop(event, Number(this.dataset.tabIdx))" title="Klicken: fokussieren • Doppelklick: umbenennen • Rechtsklick: Menü • Ziehen: neu anordnen">
                         ${isBusy ? '<span class="tab-busy-dot" title="Antwort wird generiert..."></span>' : '<span>💬</span>'}
-                        <span class="tab-title" data-tab-idx="${idx}" ondblclick="event.stopPropagation(); startInlineRenameTab(Number(this.dataset.tabIdx))">${escapeHtml(displayTitle)}</span>
-                        ${chatTabs.length > 1 ? `<span class="chat-tab-close" data-tab-idx="${idx}" onclick="closeChatTab(Number(this.dataset.tabIdx), event)">✕</span>` : ''}
+                        <span class="tab-title" data-tab-idx="${idx}" data-on-dblclick="event.stopPropagation(); startInlineRenameTab(Number(this.dataset.tabIdx))">${escapeHtml(displayTitle)}</span>
+                        ${chatTabs.length > 1 ? `<span class="chat-tab-close" data-tab-idx="${idx}" data-on-click="closeChatTab(Number(this.dataset.tabIdx), event)">✕</span>` : ''}
                     </div>
                 `;
             });
-            html += `<button class="chat-tab-add" onclick="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>`;
-            html += `<button class="chat-tab-add ${splitMode ? 'active' : ''}" id="btn-split-mode" onclick="toggleSplitMode()" title="Mehrfenster-Modus: mehrere Sessions nebeneinander, Größen per Griff anpassbar">⧉</button>`;
+            html += `<button class="chat-tab-add" data-on-click="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>`;
+            html += `<button class="chat-tab-add ${splitMode ? 'active' : ''}" id="btn-split-mode" data-on-click="toggleSplitMode()" title="Mehrfenster-Modus: mehrere Sessions nebeneinander, Größen per Griff anpassbar">⧉</button>`;
             bar.innerHTML = html;
         }
 
@@ -1459,7 +1396,7 @@
             const openTitle = (typeof t === 'function') ? t('fork_open_parent') : 'Ursprungs-Chat öffnen';
             el.innerHTML = `
                 <span class="chat-fork-provenance-label">⑂ ${escapeHtml(prefix)}:</span>
-                <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(parentSid)}" title="${escapeHtml(openTitle)}" onclick="openParentSessionFromBadge(this)">${escapeHtml(parentTitle)} ↗</button>
+                <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(parentSid)}" title="${escapeHtml(openTitle)}" data-on-click="openParentSessionFromBadge(this)">${escapeHtml(parentTitle)} ↗</button>
             `;
             el.style.display = 'flex';
         }
@@ -1781,7 +1718,7 @@
                         ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${failedInBatch} fehlgeschlagen · ${tcTotal} gesamt</span>`
                         : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`);
                 const toggleAllBtn = tcTotal > 1
-                    ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" onclick="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
+                    ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" data-on-click="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
                     : '';
                 return `
                     <details class="tool-calls-group" data-tg-idx="${tgIdx}"${toolOpenAttr}>
@@ -1959,7 +1896,7 @@
                                 ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${tcFailedCount} fehlgeschlagen · ${tcTotal} gesamt</span>`
                                 : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`);
                         const toggleAllBtn = tcTotal > 1
-                            ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" onclick="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
+                            ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" data-on-click="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
                             : '';
                         toolSectionHtml = `
                             <details class="tool-calls-group" data-tg-idx="0"${toolOpenAttr}>
@@ -2006,14 +1943,14 @@
             const roleLabelText = formatMessageRoleLabel(m.role);
             const msgHeaderHtml = `<div class="msg-header"><span class="msg-role-label">${escapeHtml(roleLabelText)}</span>${msgTs ? `<span class="msg-timestamp" title="${escapeHtml(msgTs.full)}">🕒 ${escapeHtml(msgTs.label)}</span>` : ''}</div>`;
             const forkBtnHtml = m.rowId
-                ? `<button type="button" class="msg-action-btn msg-fork-btn" title="Chat ab dieser Nachricht forken (verzweigen)" onclick="event.stopPropagation(); forkFromMessageBtn(this)">⑂</button>`
+                ? `<button type="button" class="msg-action-btn msg-fork-btn" title="Chat ab dieser Nachricht forken (verzweigen)" data-on-click="event.stopPropagation(); forkFromMessageBtn(this)">⑂</button>`
                 : '';
             return `
                 <div class="msg-bubble ${m.role}" data-row-id="${m.rowId || ''}" data-msg-idx="${msgIdxAttr}">
                     <div class="msg-avatar">${m.role === 'user' ? '👤' : (m.role === 'system' ? '⚙️' : '☤')}</div>
                     <div class="msg-body">
-                        <button type="button" class="msg-action-btn" title="Nachrichten-Aktionen (Copy / Edit & Resend / Delete / Rewind)" onclick="event.stopPropagation(); openMsgContextMenuFromBtn(this)">⋯</button>
-                        ${m.role === 'assistant' ? `<button type="button" class="msg-action-btn tts-always" title="Als Sprache abspielen (TTS)" onclick="event.stopPropagation(); speakAssistantMessage(this)">🔊</button>` : ''}
+                        <button type="button" class="msg-action-btn" title="Nachrichten-Aktionen (Copy / Edit & Resend / Delete / Rewind)" data-on-click="event.stopPropagation(); openMsgContextMenuFromBtn(this)">⋯</button>
+                        ${m.role === 'assistant' ? `<button type="button" class="msg-action-btn tts-always" title="Als Sprache abspielen (TTS)" data-on-click="event.stopPropagation(); speakAssistantMessage(this)">🔊</button>` : ''}
                         ${forkBtnHtml}
                         ${msgHeaderHtml}
                         ${attachHtml}
@@ -2081,8 +2018,8 @@
                     <div class="chat-load-older-bar">
                         <span>⬆️ ${startIdx} ältere Nachricht(en) ausgeblendet (${curTab.messages.length - startIdx} von ${curTab.messages.length} sichtbar)</span>
                         <span style="display:flex; gap:0.4rem;">
-                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-batch-size="${CHAT_RENDER_WINDOW_SIZE}" onclick="loadOlderChatMessages(Number(this.dataset.batchSize))">+ Weitere ${nextBatch}</button>
-                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" onclick="loadOlderChatMessages(Infinity)">Alle anzeigen</button>
+                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-batch-size="${CHAT_RENDER_WINDOW_SIZE}" data-on-click="loadOlderChatMessages(Number(this.dataset.batchSize))">+ Weitere ${nextBatch}</button>
+                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-on-click="loadOlderChatMessages(Infinity)">Alle anzeigen</button>
                         </span>
                     </div>
                 `;

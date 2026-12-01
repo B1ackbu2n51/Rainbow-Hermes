@@ -377,7 +377,7 @@
                         Generierte HTML-, SVG-, Diagramm- oder Code-Artefakte aus dem Chat sowie Dateien aus dem Artefakte-Tab oder URLs vom Agenten erscheinen hier automatisch isoliert.
                     </div>
                     <div style="display:flex; gap:0.4rem; justify-content:center; flex-wrap:wrap;">
-                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 10px;" onclick="window.HermesArtifacts.loadSampleSandbox()">🧪 Sandbox testen</button>
+                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 10px;" data-on-click="window.HermesArtifacts.loadSampleSandbox()">🧪 Sandbox testen</button>
                     </div>
                 </div>
             `;
@@ -392,8 +392,8 @@
                 <div style="display:flex; flex-direction:column; height:100%; gap:0.5rem;">
                     <div style="display:flex; gap:0.35rem; align-items:center;">
                         <input type="text" id="preview-url-input" class="input-text" value="${esc(remoteUrl)}" style="flex:1; font-family:monospace; font-size:0.75rem; padding:4px 8px;">
-                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" onclick="window.HermesArtifacts.navigateUrl(document.getElementById('preview-url-input').value)">↻</button>
-                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" onclick="window.HermesArtifacts.clearPreview()">✕</button>
+                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-on-click="window.HermesArtifacts.navigateUrl(document.getElementById('preview-url-input').value)">↻</button>
+                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-on-click="window.HermesArtifacts.clearPreview()">✕</button>
                     </div>
                     ${isLocal
                         ? `<div style="font-size:0.75rem; color:${state.localError ? '#f87171' : '#94a3b8'}; padding:0.5rem; border:1px dashed var(--border); border-radius:6px;">${state.localError ? esc(state.localError) : `⏳ Lade lokale Datei: <code>${esc(remoteUrl)}</code>`}</div>`
@@ -437,7 +437,7 @@
         const switcherHtml = state.registry.length > 1
             ? `<div style="display:flex; gap:4px; overflow-x:auto; padding-bottom:4px; border-bottom:1px solid rgba(148,163,184,0.18); flex-shrink:0;">${state.registry.slice(-6).map((item) => {
                 const isAct = item.id === entry.id;
-                return `<button type="button" class="btn-outline ${isAct ? 'active' : ''}" style="font-size:0.68rem; padding:2px 8px; white-space:nowrap; ${isAct ? 'border-color:var(--accent);color:var(--accent);' : ''}" data-artifact-id="${esc(item.id)}" onclick="window.HermesArtifacts.openArtifactInSidePreview(this.dataset.artifactId)" title="${esc(item.title)}">${esc(item.title)}</button>`;
+                return `<button type="button" class="btn-outline ${isAct ? 'active' : ''}" style="font-size:0.68rem; padding:2px 8px; white-space:nowrap; ${isAct ? 'border-color:var(--accent);color:var(--accent);' : ''}" data-artifact-id="${esc(item.id)}" data-on-click="window.HermesArtifacts.openArtifactInSidePreview(this.dataset.artifactId)" title="${esc(item.title)}">${esc(item.title)}</button>`;
             }).join('')}</div>`
             : '';
 
@@ -449,20 +449,20 @@
                         <strong style="font-size:0.8rem; color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(entry.title)}">${esc(entry.title)}</strong>
                         ${versions.length > 1 ? `
                             <span style="display:inline-flex; align-items:center; gap:2px; font-size:0.68rem; color:var(--text-secondary); background:var(--bg-card); padding:1px 5px; border-radius:4px; border:1px solid var(--border);">
-                                <button class="btn-outline" style="padding:0 4px; border:none; ${hasPrev ? '' : 'opacity:0.35;pointer-events:none;'}" onclick="window.HermesArtifacts.stepVersion(-1)">‹</button>
+                                <button class="btn-outline" style="padding:0 4px; border:none; ${hasPrev ? '' : 'opacity:0.35;pointer-events:none;'}" data-on-click="window.HermesArtifacts.stepVersion(-1)">‹</button>
                                 <span>v${vIdx + 1}/${versions.length}</span>
-                                <button class="btn-outline" style="padding:0 4px; border:none; ${hasNext ? '' : 'opacity:0.35;pointer-events:none;'}" onclick="window.HermesArtifacts.stepVersion(1)">›</button>
+                                <button class="btn-outline" style="padding:0 4px; border:none; ${hasNext ? '' : 'opacity:0.35;pointer-events:none;'}" data-on-click="window.HermesArtifacts.stepVersion(1)">›</button>
                             </span>
                         ` : ''}
                     </div>
                     <div style="display:flex; gap:0.25rem; flex-wrap:wrap;">
-                        <button class="btn-outline ${state.viewMode === 'rendered' ? 'active' : ''}" style="font-size:0.68rem; padding:2px 7px;" onclick="window.HermesArtifacts.setViewMode('rendered')">Vorschau</button>
-                        <button class="btn-outline ${state.viewMode === 'source' ? 'active' : ''}" style="font-size:0.68rem; padding:2px 7px;" onclick="window.HermesArtifacts.setViewMode('source')">Code</button>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.copyActive()" title="Kopieren">📋</button>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.downloadActive()" title="Herunterladen">⬇️</button>
-                        ${entry.kind === 'html' ? `<button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.openActiveInBrowser()" title="Im Browser öffnen">🌐</button>` : ''}
-                        ${entry.sourceUrl ? `<button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.reloadActive()" title="Neu laden">↻</button>` : ''}
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.clearPreview()" title="Schließen">✕</button>
+                        <button class="btn-outline ${state.viewMode === 'rendered' ? 'active' : ''}" style="font-size:0.68rem; padding:2px 7px;" data-on-click="window.HermesArtifacts.setViewMode('rendered')">Vorschau</button>
+                        <button class="btn-outline ${state.viewMode === 'source' ? 'active' : ''}" style="font-size:0.68rem; padding:2px 7px;" data-on-click="window.HermesArtifacts.setViewMode('source')">Code</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.copyActive()" title="Kopieren">📋</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.downloadActive()" title="Herunterladen">⬇️</button>
+                        ${entry.kind === 'html' ? `<button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.openActiveInBrowser()" title="Im Browser öffnen">🌐</button>` : ''}
+                        ${entry.sourceUrl ? `<button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.reloadActive()" title="Neu laden">↻</button>` : ''}
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.clearPreview()" title="Schließen">✕</button>
                     </div>
                 </div>
                 ${bodyHtml}
@@ -501,7 +501,7 @@
             title: 'Live HTML Sandbox',
             kind: 'html',
             lang: 'html',
-            code: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert im Iframe (ohne Same-Origin-Zugriff).</p><button onclick="document.getElementById('out').innerText='Sandbox-JS aktiv!'">Interaktion testen</button><div id="out" style="margin-top:10px;color:#22c55e;"></div></body></html>`,
+            code: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert im Iframe (ohne Same-Origin-Zugriff).</p><button data-on-click="document.getElementById('out').innerText='Sandbox-JS aktiv!'">Interaktion testen</button><div id="out" style="margin-top:10px;color:#22c55e;"></div></body></html>`,
         });
     }
 
@@ -593,9 +593,9 @@
                         <span style="font-size:0.68rem; color:#64748b; margin-left:4px;">(${lines.length} Z., ${sizeStr})</span>
                     </div>
                     <div style="display:flex; gap:4px; flex-shrink:0;">
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" id="ws-edit-toggle-btn" onclick="window.HermesArtifacts.toggleWorkspaceEdit()">✏️ Bearbeiten</button>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="window.HermesArtifacts.copyWorkspaceFile()" title="Inhalt kopieren">📋</button>
-                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" onclick="switchSideToolTab('files')" title="Zurück">✕</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" id="ws-edit-toggle-btn" data-on-click="window.HermesArtifacts.toggleWorkspaceEdit()">✏️ Bearbeiten</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="window.HermesArtifacts.copyWorkspaceFile()" title="Inhalt kopieren">📋</button>
+                        <button class="btn-outline" style="font-size:0.68rem; padding:2px 6px;" data-on-click="switchSideToolTab('files')" title="Zurück">✕</button>
                     </div>
                 </div>
                 <div id="ws-file-view-body" style="flex:1; overflow-y:auto; overflow-x:hidden; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.5rem; font-family:monospace; font-size:0.75rem; color:var(--text-primary);">
@@ -604,8 +604,8 @@
                 <div id="ws-file-edit-wrap" style="display:none; flex:1; flex-direction:column; gap:0.4rem;">
                     <textarea id="ws-file-editor-ta" style="flex:1; width:100%; min-height:240px; background:var(--bg-input); border:1px solid #38bdf8; border-radius:6px; padding:0.6rem; color:var(--text-primary); font-family:'JetBrains Mono', Consolas, monospace; font-size:0.78rem; resize:none; outline:none;"></textarea>
                     <div style="display:flex; justify-content:flex-end; gap:0.4rem;">
-                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" onclick="window.HermesArtifacts.toggleWorkspaceEdit(false)">Abbrechen</button>
-                        <button class="btn-send" style="font-size:0.72rem; padding:3px 10px;" onclick="window.HermesArtifacts.saveWorkspaceFile()">💾 Speichern</button>
+                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-on-click="window.HermesArtifacts.toggleWorkspaceEdit(false)">Abbrechen</button>
+                        <button class="btn-send" style="font-size:0.72rem; padding:3px 10px;" data-on-click="window.HermesArtifacts.saveWorkspaceFile()">💾 Speichern</button>
                     </div>
                 </div>
             </div>
@@ -695,7 +695,7 @@
             ov.innerHTML = `
                 <div style="display:flex;justify-content:space-between;align-items:center;width:100%;max-width:1100px;margin-bottom:0.75rem;color:#f8fafc;">
                     <strong id="hermes-lb-title"></strong>
-                    <button class="btn-outline" onclick="document.getElementById('hermes-img-lightbox').style.display='none'">✕ Schließen</button>
+                    <button class="btn-outline" data-on-click="document.getElementById('hermes-img-lightbox').style.display='none'">✕ Schließen</button>
                 </div>
                 <img id="hermes-lb-img" style="max-width:92vw;max-height:82vh;border-radius:8px;border:1px solid #334155;box-shadow:0 20px 50px rgba(0,0,0,0.8);" alt="Zoom">
             `;
@@ -766,7 +766,7 @@
             } else if (item.kind === 'images') {
                 const src = content.startsWith('data:') ? content : '';
                 previewHtml = src
-                    ? `<div style="text-align:center; padding:1rem;"><img src="${esc(src)}" style="max-width:100%; max-height:480px; border-radius:8px; border:1px solid var(--border); cursor:zoom-in;" alt="${esc(item.name)}" title="Klicken zum Vergrößern" data-item-name="${esc(item.name)}" onclick="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"></div>`
+                    ? `<div style="text-align:center; padding:1rem;"><img src="${esc(src)}" style="max-width:100%; max-height:480px; border-radius:8px; border:1px solid var(--border); cursor:zoom-in;" alt="${esc(item.name)}" title="Klicken zum Vergrößern" data-item-name="${esc(item.name)}" data-on-click="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"></div>`
                     : `<div style="color:#f59e0b; font-size:0.82rem;">Bildinhalt konnte nicht als Base64 dekodiert werden.</div>`;
             } else if (item.kind === 'documents' && lowerName.endsWith('.pdf') && content.startsWith('data:application/pdf')) {
                 previewHtml = `<iframe src="${content}" style="width:100%; height:520px; border:1px solid var(--border); border-radius:8px; background:var(--bg-sidebar);"></iframe>`;

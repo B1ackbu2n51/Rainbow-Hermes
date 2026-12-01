@@ -33,7 +33,8 @@
                         { key: 'delegation.max_iterations', label: 'Subagent Turn Limit', hint: 'Maximale Schritte eines Unteragenten.', type: 'number', def: '25' },
                         { key: 'delegation.max_concurrent_children', label: 'Parallel Subagents', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
                         { key: 'delegation.child_timeout_seconds', label: 'Subagent Timeout', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
-                    ]}
+                    ]},
+                    { id: 'local-gguf', title: 'Lokale GGUF-Modelle & Hardware', customRenderer: 'localModelsManagerPanel' }
                 ]
             },
             {
@@ -109,10 +110,11 @@
                     ]},
                     { id: 'privacy', title: 'Datenschutz & Privatsphäre', fields: [
                         { key: 'security.redact_secrets', label: 'Redact Secrets', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
-                        { key: 'security.allow_private_urls', label: 'Allow Private URLs', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten.', type: 'boolean', def: true },
-                        { key: 'security.encrypt_secrets', label: 'At-Rest Schlüssel-Verschlüsselung (DPAPI / AEAD + OS-Keyring)', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal (Windows DPAPI bzw. Linux/macOS ChaCha20-Poly1305 AEAD mit OS-Keyring).', type: 'boolean', def: true },
+                        { key: 'security.allow_private_urls', label: 'Allow Private URLs', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
+                        { key: 'security.encrypt_secrets', label: 'At-Rest Schlüssel-Verschlüsselung (DPAPI / AEAD + OS-Keyring)', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
                         { key: 'security.enforce_fresh_deps', label: 'Aktuelle Versionen & CVE-Hinweise aktivieren', hint: 'Weist das Modell im System-Prompt an, aktuelle stabile/LTS-Versionen zu prüfen, auf CVEs hinzuweisen, Konsequenzen abzuwägen und vor Updates immer nachzufragen (kein Auto-Patching).', type: 'boolean', def: true }
                     ]},
+                    { id: 'prompt-guard', title: 'Prompt Guard 2 & Stage-2 Shield', customRenderer: 'promptGuardPanel' },
                     { id: 'checkpoints', title: 'Dateisystem-Checkpoints', fields: [
                         { key: 'checkpoints.enabled', label: 'File Checkpoints', hint: 'Automatische Rollback-Snapshots vor Dateiänderungen anlegen.', type: 'boolean', def: true }
                     ]}
@@ -139,8 +141,8 @@
                     ]},
                     { id: 'sandbox', title: 'Dateisystem & Sandboxing', fields: [
                         { key: 'permissions.sandbox_mode', label: 'Dateisystem-Sandbox', hint: 'Einschränkung der Schreibrechte auf das aktive Projektverzeichnis.', type: 'select', options: ['Projektordner & Unterverzeichnisse (Sicher)', 'Benutzerprofil (~)', 'Uneingeschränkt (Lokaler Admin)'], def: 'Projektordner & Unterverzeichnisse (Sicher)' },
-                        { key: 'permissions.sandbox_backend', label: 'Sandbox-Backend (OS / Container)', hint: 'Ausführungs-Isolation für Shell-Befehle (os = JobObject / Landlock LSM; bwrap/docker/podman = Container-Isolation mit --network=none).', type: 'select', options: ['os', 'bwrap', 'docker', 'podman'], def: 'os' },
-                        { key: 'permissions.sandbox_image', label: 'Sandbox Container-Image (docker/podman)', hint: 'Container-Image für das docker-/podman-Sandbox-Backend (z. B. alpine:3.20 oder python:3.12-slim).', type: 'text', def: 'alpine:3.20' },
+                        { key: 'permissions.sandbox_backend', label: 'Sandbox-Backend (OS / WSL2 / Container)', hint: 'Ausführungs-Isolation für Shell-Befehle (os = JobObject / Landlock LSM; wsl_bwrap = Windows WSL2 Bubblewrap; bwrap/docker/podman = Namespace/Container-Isolation mit --network=none).', type: 'select', options: ['os', 'bwrap', 'wsl_bwrap', 'docker', 'podman'], def: 'os' },
+                        { key: 'permissions.sandbox_image', label: 'Sandbox Container-Image (docker/podman)', hint: 'Container-Image für das docker-/podman-Sandbox-Backend (Zero-Trust: Änderung nur per CLI).', type: 'text', def: 'alpine:3.20', cliOnly: true },
                         { key: 'permissions.sandbox_max_memory_mb', label: 'Max. Speicher pro Prozess (MB)', hint: 'Speicherlimit für Kindprozesse (0 = deaktiviert).', type: 'number', def: '2048' },
                         { key: 'permissions.sandbox_max_processes', label: 'Max. Kindprozesse (PIDs-Limit)', hint: 'Maximale gleichzeitige Prozesse pro Befehl (Fork-Bomb-Schutz).', type: 'number', def: '64' },
                         { key: 'permissions.blocked_paths', label: 'Gesperrte Pfade', hint: 'Verzeichnisse, auf die der Agent unter keinen Umständen zugreifen darf.', type: 'text', def: 'C:\\Windows, C:\\Program Files, C:\\Users\\*\\.ssh' },
@@ -213,7 +215,8 @@
                         { key: 'updates.non_interactive_local_changes', label: 'In-App Update Local Changes', hint: 'Verhalten bei Updates (stash oder discard).', type: 'select', options: ['stash', 'discard'], def: 'stash' }
                     ]},
                     { id: 'runtime', title: 'Agent-Limits & Retries', fields: [
-                        { key: 'agent.max_turns', label: 'Max Agent Steps', hint: 'Maximale Werkzeug-Aufrufschritte pro Prompt.', type: 'number', def: '40' },
+                        { key: 'agent.max_iterations', label: 'Max Agent Iterations (kanonisch)', hint: 'Kanonische Obergrenze der Werkzeug-Iterationen pro Turn.', type: 'number', def: '40' },
+                        { key: 'agent.max_turns', label: 'Max Agent Steps (Legacy-Alias)', hint: 'Maximale Werkzeug-Aufrufschritte pro Prompt.', type: 'number', def: '40' },
                         { key: 'agent.api_max_retries', label: 'API Retries', hint: 'Wiederholungsversuche bei Verbindungsfehlern.', type: 'number', def: '3' }
                     ]},
                     { id: 'tools', title: 'Tool-Zugriff & Enforcement', fields: [
@@ -235,7 +238,8 @@
             {
                 id: 'providers', title: 'Anbieter (Providers)', icon: '⚡',
                 subpages: [
-                    { id: 'accounts', title: 'Konten & Portal', fields: [
+                    { id: 'oauth-portal', title: 'OAuth-Logins & Nous Portal', customRenderer: 'providerOauthPortalPanel' },
+                    { id: 'accounts', title: 'Konten & Portal-Profil', fields: [
                         { key: 'providers.active_account', label: 'Aktiver Account', hint: 'Angemeldeter lokaler oder Community-Account.', type: 'text', def: 'Gast (Lokal)' }
                     ]},
                     { id: 'keys', title: 'API-Schlüssel', fields: [
@@ -260,14 +264,14 @@
                 id: 'gateway', title: 'Gateways', icon: '🌐',
                 subpages: [
                     { id: 'connection', title: 'Dieses Fenster', fields: [
-                        { key: 'gateway.port', label: 'Gateway Port', hint: 'Lokaler Axum-Port für Desktop-Kommunikation.', type: 'number', def: '8808' },
-                        { key: 'gateway.ws_status', label: 'WebSocket Status', hint: 'Status des internen Nachrichtenbusses.', type: 'text', def: 'Verbunden (127.0.0.1)' }
+                        { key: 'gateway.port', label: 'Gateway Port', hint: 'Lokaler Axum-Port für Desktop-Kommunikation (Zero-Trust: Änderung nur per CLI).', type: 'number', def: '8808', cliOnly: true },
+                        { key: 'gateway.ws_status', label: 'WebSocket Status', hint: 'Status des internen Nachrichtenbusses.', type: 'text', def: 'Verbunden (127.0.0.1)', cliOnly: true }
                     ]},
                     { id: 'devices', title: 'Gespeicherte Verbindungen', fields: [
-                        { key: 'gateway.remote_sync', label: 'Remote Gateway Sync', hint: 'Erlaubt Zugriff von anderen Geräten im LAN.', type: 'boolean', def: false }
+                        { key: 'gateway.remote_sync', label: 'Remote Gateway Sync', hint: 'Erlaubt Zugriff von anderen Geräten im LAN (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
                     ]},
                     { id: 'managed-updates', title: 'Remote-Updates', fields: [
-                        { key: 'gateway.auto_restart', label: 'Auto-Restart bei Update (Deaktiviert)', hint: 'Startet den Dienst nach Updates automatisch neu (Deaktiviert).', type: 'boolean', def: false }
+                        { key: 'gateway.auto_restart', label: 'Auto-Restart bei Update (Deaktiviert)', hint: 'Startet den Dienst nach Updates automatisch neu (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
                     ]}
                 ]
             },

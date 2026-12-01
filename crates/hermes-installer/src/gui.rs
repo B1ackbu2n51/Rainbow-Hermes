@@ -14,6 +14,7 @@ use crate::{
     detect_ghidra_dir, detect_graphify, detect_node, detect_python, detect_tshark,
     detect_voice_venv, perform_install, InstallConfig, InstallSummary,
 };
+use hermes_installer::detect_prompt_guard_models;
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -110,6 +111,7 @@ const ID_CHK_PYTHON: i32 = 111;
 const ID_CHK_NODE: i32 = 112;
 const ID_CHK_VOICE: i32 = 113;
 const ID_CHK_GRAPHIFY: i32 = 114;
+const ID_CHK_PROMPT_GUARD: i32 = 115;
 
 #[repr(C)]
 struct WndClassExW {
@@ -300,6 +302,7 @@ struct GuiState {
     node_found: Option<(PathBuf, String)>,
     voice_found: Option<PathBuf>,
     graphify_found: Option<PathBuf>,
+    prompt_guard_found: (bool, bool),
     tshark_found: Option<PathBuf>,
     ghidra_found: Option<PathBuf>,
     font_ui: Hfont,
@@ -349,6 +352,7 @@ impl GuiState {
             ID_CHK_NODE,
             ID_CHK_VOICE,
             ID_CHK_GRAPHIFY,
+            ID_CHK_PROMPT_GUARD,
             ID_CHK_WIRESHARK,
             ID_CHK_GHIDRA,
             ID_BTN_INSTALL,
@@ -464,6 +468,8 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
         with_node: is_checked(ID_CHK_NODE),
         with_voice: is_checked(ID_CHK_VOICE),
         with_graphify: is_checked(ID_CHK_GRAPHIFY),
+        with_prompt_guard: is_checked(ID_CHK_PROMPT_GUARD),
+        prompt_guard_variant: "86m".to_string(),
         with_wireshark: is_checked(ID_CHK_WIRESHARK),
         with_ghidra: is_checked(ID_CHK_GHIDRA),
         no_extras: false,
@@ -723,6 +729,32 @@ unsafe extern "system" fn wnd_proc(
                     SendMessageW(chk_gh, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
+                let (pg22, pg86) = state.prompt_guard_found;
+                let pg_label = if pg86 && pg22 {
+                    "Llama Prompt Guard 2 (86M + 22M Web-/Dokument-Schutz) — bereits installiert".to_string()
+                } else if pg86 {
+                    "Llama Prompt Guard 2 (86M Web-/Dokument-Schutz) — bereits installiert".to_string()
+                } else if pg22 {
+                    "Llama Prompt Guard 2 (86M nachladen; 22M bereits installiert)".to_string()
+                } else {
+                    "Llama Prompt Guard 2 (86M Safetensors, ~1,06 GB) für Web-/Dokument-Schutz laden".to_string()
+                };
+                let chk_pg = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    &pg_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if pg86 { WS_DISABLED } else { 0 },
+                    0,
+                    22,
+                    342,
+                    558,
+                    22,
+                    ID_CHK_PROMPT_GUARD,
+                    state.font_ui,
+                );
+                SendMessageW(chk_pg, BM_SETCHECK, BST_CHECKED, 0);
+
                 // Fortschrittsbalken + Status-Log
                 let prog = create_control(
                     hwnd,
@@ -732,7 +764,7 @@ unsafe extern "system" fn wnd_proc(
                     PBS_SMOOTH,
                     0,
                     20,
-                    348,
+                    372,
                     560,
                     20,
                     ID_PROGRESS,
@@ -757,7 +789,7 @@ unsafe extern "system" fn wnd_proc(
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
-                    374,
+                    398,
                     560,
                     122,
                     ID_EDIT_LOG,
@@ -773,7 +805,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     20,
-                    508,
+                    532,
                     170,
                     32,
                     ID_BTN_LAUNCH,
@@ -789,7 +821,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_DEFPUSHBUTTON | WS_TABSTOP,
                     0,
                     336,
-                    508,
+                    532,
                     126,
                     32,
                     ID_BTN_INSTALL,
@@ -803,7 +835,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    508,
+                    532,
                     110,
                     32,
                     ID_BTN_CLOSE,
@@ -1061,6 +1093,7 @@ pub(crate) fn run_gui_installer(
         node_found: detect_node(state_root),
         voice_found: detect_voice_venv(state_root),
         graphify_found: detect_graphify(state_root),
+        prompt_guard_found: detect_prompt_guard_models(state_root),
         tshark_found: detect_tshark(),
         ghidra_found: detect_ghidra_dir(state_root),
         font_ui: unsafe { CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, segoe.as_ptr()) },
@@ -1075,7 +1108,7 @@ pub(crate) fn run_gui_installer(
     let raw_state = Box::into_raw(state);
 
     let win_w = 616;
-    let win_h = 596;
+    let win_h = 620;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((scr_w - win_w) / 2).max(40);

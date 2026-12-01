@@ -705,7 +705,7 @@
         const vramPct = vramTotGb ? Math.min(100, (vramUsedGb / vramTotGb) * 100) : 0;
 
         const winBtn = (id, lbl) =>
-            `<button type="button" class="cc-time-btn ${st.window === id ? 'active' : ''}" data-win-id="${esc(id)}" onclick="LmMonitorPanel.setWindow(this.dataset.winId)">${lbl}</button>`;
+            `<button type="button" class="cc-time-btn ${st.window === id ? 'active' : ''}" data-win-id="${esc(id)}" data-on-click="LmMonitorPanel.setWindow(this.dataset.winId)">${lbl}</button>`;
 
         const backendOpts = (backends.length ? backends : [{ name: 'lmstudio', title: 'LM Studio', url: m.base_url || 'http://127.0.0.1:1234', online: !!m.server_online }])
             .map(b => `<option value="${esc(b.url)}" ${b.url === st.selectedBackendUrl ? 'selected' : ''}>${b.online ? '● ' : '○ '}${esc(b.title || b.name)}</option>`)
@@ -725,7 +725,7 @@
                 ? `<span style="color:#10b981; font-weight:700;">● Online (${b.latency_ms} ms)</span>`
                 : `<span style="color:var(--text-secondary);">○ Offline</span>`;
             const benchBtn = b.online
-                ? `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" ${(st.benchRowRunning || st.benchAllRunning) ? 'disabled' : ''} data-bench-url="${esc(b.url)}" data-bench-model="${esc(b.active_model || '')}" onclick="runLmBackendBenchmark(this.dataset.benchUrl, this.dataset.benchModel)">${(st.benchRowRunning || st.benchAllRunning) ? '⏳…' : '🚀 Bench 128 Tok'}</button>`
+                ? `<button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" ${(st.benchRowRunning || st.benchAllRunning) ? 'disabled' : ''} data-bench-url="${esc(b.url)}" data-bench-model="${esc(b.active_model || '')}" data-on-click="runLmBackendBenchmark(this.dataset.benchUrl, this.dataset.benchModel)">${(st.benchRowRunning || st.benchAllRunning) ? '⏳…' : '🚀 Bench 128 Tok'}</button>`
                 : '';
             return `<tr>
                 <td style="padding:0.35rem 0.5rem; font-weight:600;">${esc(b.title || b.name)} <span style="font-size:0.68rem; color:var(--text-secondary);">${esc(b.url)}</span></td>
@@ -819,9 +819,9 @@
                     </span>
                 </div>
                 <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
-                    <button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" onclick="exportLmMonitorCsv()">📥 CSV</button>
-                    <button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" onclick="clearLmMonitorHistory()">🗑️ Verlauf leeren</button>
-                    ${global.__lmStandaloneWindow ? '' : '<button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" onclick="HermesNative.openAuxWindow(\'lm-monitor\')" title="LM Studio Monitor als separates Fenster öffnen">🪟 Eigenes Fenster</button>'}
+                    <button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" data-on-click="exportLmMonitorCsv()">📥 CSV</button>
+                    <button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" data-on-click="clearLmMonitorHistory()">🗑️ Verlauf leeren</button>
+                    ${global.__lmStandaloneWindow ? '' : '<button type="button" class="btn-outline" style="padding:3px 9px; font-size:0.72rem;" data-on-click="HermesNative.openAuxWindow(\'lm-monitor\')" title="LM Studio Monitor als separates Fenster öffnen">🪟 Eigenes Fenster</button>'}
                 </div>
             </div>
 
@@ -830,11 +830,11 @@
                 <div style="display:flex; flex-wrap:wrap; gap:0.65rem; align-items:flex-end;">
                     <div style="display:flex; flex-direction:column; gap:3px;">
                         <label style="font-size:0.65rem; text-transform:uppercase; color:var(--text-secondary);">Inferenz</label>
-                        <select id="lmm-backend" class="input-select" style="font-size:0.76rem; padding:4px 8px; min-width:165px;" onchange="LmMonitorPanel.onControlChange('backend')">${backendOpts}</select>
+                        <select id="lmm-backend" class="input-select" style="font-size:0.76rem; padding:4px 8px; min-width:165px;" data-on-change="LmMonitorPanel.onControlChange('backend')">${backendOpts}</select>
                     </div>
                     <div style="display:flex; flex-direction:column; gap:3px; flex:1; min-width:200px;">
                         <label style="font-size:0.65rem; text-transform:uppercase; color:var(--text-secondary);">Modell</label>
-                        <select id="lmm-modell" class="input-select" style="font-size:0.76rem; padding:4px 8px;" onchange="LmMonitorPanel.onControlChange('model')">${modelOpts}</select>
+                        <select id="lmm-modell" class="input-select" style="font-size:0.76rem; padding:4px 8px;" data-on-change="LmMonitorPanel.onControlChange('model')">${modelOpts}</select>
                     </div>
                     <div style="display:flex; flex-direction:column; gap:3px;">
                         <label style="font-size:0.65rem; text-transform:uppercase; color:var(--text-secondary);">max_tokens</label>
@@ -846,7 +846,7 @@
                     </div>
                     <div style="display:flex; flex-direction:column; gap:3px;">
                         <label style="font-size:0.65rem; text-transform:uppercase; color:var(--text-secondary);">Prompt</label>
-                        <select id="lmm-preset" class="input-select" style="font-size:0.76rem; padding:4px 8px;" onchange="LmMonitorPanel.onControlChange('preset')">
+                        <select id="lmm-preset" class="input-select" style="font-size:0.76rem; padding:4px 8px;" data-on-change="LmMonitorPanel.onControlChange('preset')">
                             <option value="kurz" ${st.preset === 'kurz' ? 'selected' : ''}>kurz – ein Satz</option>
                             <option value="mittel" ${st.preset === 'mittel' ? 'selected' : ''}>mittel – Erklärung</option>
                             <option value="lang" ${st.preset === 'lang' ? 'selected' : ''}>lang – Aufsatz</option>
@@ -854,11 +854,11 @@
                             <option value="eigen" ${st.preset === 'eigen' ? 'selected' : ''}>eigener Prompt…</option>
                         </select>
                     </div>
-                    <button type="button" class="btn-send" style="padding:5px 12px; font-size:0.78rem; font-weight:700;" ${st.running ? 'disabled' : ''} onclick="LmMonitorPanel.startLive()">${st.running ? '⏳ Misst…' : '▶ Messung starten'}</button>
-                    <button type="button" class="btn-outline" style="padding:5px 10px; font-size:0.78rem; ${st.running ? 'border-color:#ef4444; color:#f87171;' : ''}" ${st.running ? '' : 'disabled'} onclick="LmMonitorPanel.stopLive()">⏹ Stop</button>
+                    <button type="button" class="btn-send" style="padding:5px 12px; font-size:0.78rem; font-weight:700;" ${st.running ? 'disabled' : ''} data-on-click="LmMonitorPanel.startLive()">${st.running ? '⏳ Misst…' : '▶ Messung starten'}</button>
+                    <button type="button" class="btn-outline" style="padding:5px 10px; font-size:0.78rem; ${st.running ? 'border-color:#ef4444; color:#f87171;' : ''}" ${st.running ? '' : 'disabled'} data-on-click="LmMonitorPanel.stopLive()">⏹ Stop</button>
                     <div style="display:flex; flex-direction:column; gap:3px;">
                         <label style="font-size:0.65rem; text-transform:uppercase; color:var(--text-secondary);">Dauerlauf</label>
-                        <select id="lmm-loop" class="input-select" style="font-size:0.76rem; padding:4px 8px;" onchange="LmMonitorPanel.setLoop(this.value)">
+                        <select id="lmm-loop" class="input-select" style="font-size:0.76rem; padding:4px 8px;" data-on-change="LmMonitorPanel.setLoop(this.value)">
                             <option value="0" ${st.loopSec === 0 ? 'selected' : ''}>aus</option>
                             <option value="10" ${st.loopSec === 10 ? 'selected' : ''}>alle 10 s</option>
                             <option value="30" ${st.loopSec === 30 ? 'selected' : ''}>alle 30 s</option>
@@ -1029,7 +1029,7 @@
             <div class="cc-chart-card" style="margin-bottom:0.9rem;">
                 <div class="cc-chart-header">
                     <span class="cc-chart-title">🔌 BENCHMARK – BACKENDS GEGENEINANDER</span>
-                    <button type="button" class="btn-outline" style="padding:3px 10px; font-size:0.72rem;" ${st.benchAllRunning ? 'disabled' : ''} onclick="LmMonitorPanel.benchAll()">${st.benchAllRunning ? '⏳ Läuft…' : '🚀 Bench alle Online-Backends (128 Tok)'}</button>
+                    <button type="button" class="btn-outline" style="padding:3px 10px; font-size:0.72rem;" ${st.benchAllRunning ? 'disabled' : ''} data-on-click="LmMonitorPanel.benchAll()">${st.benchAllRunning ? '⏳ Läuft…' : '🚀 Bench alle Online-Backends (128 Tok)'}</button>
                 </div>
                 <div style="overflow-x:auto;">
                     <table style="width:100%; border-collapse:collapse; font-size:0.74rem;">

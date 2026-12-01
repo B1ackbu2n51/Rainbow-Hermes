@@ -93,7 +93,7 @@
                                 <div class="card-label">Use My Real Browser Profile</div>
                                 <div class="card-hint">Browser-Sessions starten mit deinen echten Logins &amp; Cookies (Snapshot-Sandbox bevorzugt, sonst Live-Profil). Neue Sessions greifen ab sofort zu.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" ${d.enabled ? 'checked' : ''} onchange="toggleBrowserRealProfile(this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" ${d.enabled ? 'checked' : ''} data-on-change="toggleBrowserRealProfile(this.checked)"><span class="slider"></span></label>
                         </div>
                     </div>
                     <div class="card">
@@ -115,8 +115,8 @@
                                     </div>` : `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.25rem;">Kein Snapshot vorhanden — „Snapshot erstellen“ kopiert das Profil (ohne Caches) in eine Sandbox.</div>`}
                             </div>
                             <div style="display:flex; gap:0.5rem;">
-                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="browserSnapshotAction('create')">📸 Snapshot erstellen</button>
-                                <button class="btn-outline" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="browserSnapshotAction('reset')">♻️ Zurücksetzen</button>
+                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('create')">📸 Snapshot erstellen</button>
+                                <button class="btn-outline" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('reset')">♻️ Zurücksetzen</button>
                             </div>
                         </div>
                     </div>
@@ -161,6 +161,18 @@
         }
 
         function renderCustomSettingsPage(type, sec, sub, container) {
+            if (type === 'promptGuardPanel' && window.HermesBackendHub) {
+                window.HermesBackendHub.renderPromptGuardPanel(container);
+                return;
+            }
+            if (type === 'localModelsManagerPanel' && window.HermesBackendHub) {
+                window.HermesBackendHub.renderLocalModelsManagerPanel(container);
+                return;
+            }
+            if (type === 'providerOauthPortalPanel' && window.HermesBackendHub) {
+                window.HermesBackendHub.renderProviderOauthPortalPanel(container);
+                return;
+            }
             // WP-8.2b: Browser Real-Profile-Panel (Status + Snapshot Create/Reset gegen /api/browser/profile).
             if (type === 'browserProfilePanel') {
                 container.innerHTML = `
@@ -188,7 +200,7 @@
                     const isActive = k === activePreset;
                     const safeKey = escPanelsAttr(k);
                     return `
-                        <div class="theme-card ${isActive ? 'active' : ''}" data-theme-preset="${safeKey}" onclick="applyTheme(this.dataset.themePreset);">
+                        <div class="theme-card ${isActive ? 'active' : ''}" data-theme-preset="${safeKey}" data-on-click="applyTheme(this.dataset.themePreset);">
                             <div class="theme-preview-bars">
                                 <div class="theme-bar" style="background:${t.vars['--bg-sidebar']};"></div>
                                 <div class="theme-bar" style="background:${t.vars['--bg-card']};"></div>
@@ -209,9 +221,9 @@
                             <div style="margin-top:1rem;">
                                 <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.4rem; font-weight:600;">Theme-Modus:</div>
                                 <div class="profile-pills-row" style="margin:0;">
-                                    <button class="profile-pill-btn ${currentThemeMode === 'Dark' ? 'active' : ''}" data-theme-mode-btn="Dark" onclick="applyThemeMode('Dark');">🌙 Dark</button>
-                                    <button class="profile-pill-btn ${currentThemeMode === 'Light' ? 'active' : ''}" data-theme-mode-btn="Light" onclick="applyThemeMode('Light');">☀️ Light</button>
-                                    <button class="profile-pill-btn ${currentThemeMode === 'System' ? 'active' : ''}" data-theme-mode-btn="System" onclick="applyThemeMode('System');">💻 System</button>
+                                    <button class="profile-pill-btn ${currentThemeMode === 'Dark' ? 'active' : ''}" data-theme-mode-btn="Dark" data-on-click="applyThemeMode('Dark');">🌙 Dark</button>
+                                    <button class="profile-pill-btn ${currentThemeMode === 'Light' ? 'active' : ''}" data-theme-mode-btn="Light" data-on-click="applyThemeMode('Light');">☀️ Light</button>
+                                    <button class="profile-pill-btn ${currentThemeMode === 'System' ? 'active' : ''}" data-theme-mode-btn="System" data-on-click="applyThemeMode('System');">💻 System</button>
                                 </div>
                             </div>
                         </div>
@@ -252,21 +264,21 @@
                                 <h1 class="page-title">🔑 Gespeicherte Zugangsdaten</h1>
                                 <p class="page-desc">Env-Vars &amp; Secrets aus dem lokalen .env-Tresor (At-Rest-Verschlüsselung: Windows DPAPI / Linux AEAD + OS-Keyring). Werte werden maskiert gelistet und erst beim Kopieren aufgelöst.</p>
                             </div>
-                            <button class="btn-send" onclick="vaultToggleAddForm()">➕ Neuer Eintrag</button>
+                            <button class="btn-send" data-on-click="vaultToggleAddForm()">➕ Neuer Eintrag</button>
                         </div>
                     </div>
                     <div id="vault-add-form" style="display:none;" class="card">
                         <div style="margin-bottom:0.6rem;">
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Key (A–Z, 0–9, _)</label>
-                            <input type="text" id="vault-new-key" class="input-text" placeholder="z. B. MY_API_KEY" style="width:100%; font-family:monospace;" onkeydown="if(event.key==='Enter') vaultSaveEntry()">
+                            <input type="text" id="vault-new-key" class="input-text" placeholder="z. B. MY_API_KEY" style="width:100%; font-family:monospace;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
                         </div>
                         <div style="margin-bottom:0.6rem;">
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Wert (leer = löschen)</label>
-                            <input type="password" id="vault-new-value" class="input-text" placeholder="Secret-Wert" style="width:100%;" onkeydown="if(event.key==='Enter') vaultSaveEntry()">
+                            <input type="password" id="vault-new-value" class="input-text" placeholder="Secret-Wert" style="width:100%;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
                         </div>
                         <div style="display:flex; gap:0.5rem;">
-                            <button class="btn-send" onclick="vaultSaveEntry()">💾 Speichern</button>
-                            <button class="btn-outline" onclick="document.getElementById('vault-add-form').style.display='none'">Abbrechen</button>
+                            <button class="btn-send" data-on-click="vaultSaveEntry()">💾 Speichern</button>
+                            <button class="btn-outline" data-on-click="document.getElementById('vault-add-form').style.display='none'">Abbrechen</button>
                         </div>
                     </div>
                     <div id="vault-list-container" style="display:flex; flex-direction:column; gap:0.5rem;">
@@ -304,7 +316,7 @@
                                 <div class="card-label">Auto-Reload aktivieren</div>
                                 <div class="card-hint">Lädt automatisch $10 auf, wenn das Guthaben unter $2 fällt.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" id="billing-auto-reload" data-config-key="billing.auto_reload" onchange="saveConfigField('billing.auto_reload', this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" id="billing-auto-reload" data-config-key="billing.auto_reload" data-on-change="saveConfigField('billing.auto_reload', this.checked)"><span class="slider"></span></label>
                         </div>
                     </div>
                 `;
@@ -345,7 +357,7 @@
                                 • Unbegrenzte gleichzeitige Swarm-Agenten<br>
                                 • Dedicated Gateway Cluster
                             </div>
-                            <button class="btn-outline" style="margin-top:auto;" onclick="showButterbarNotice('ℹ️ Team-Cluster sind in der Offline-Edition direkt über das Remote-Gateway konfigurierbar.')">Team Anfragen</button>
+                            <button class="btn-outline" style="margin-top:auto;" data-on-click="showButterbarNotice('ℹ️ Team-Cluster sind in der Offline-Edition direkt über das Remote-Gateway konfigurierbar.')">Team Anfragen</button>
                         </div>
                     </div>
                 `;
@@ -371,7 +383,7 @@
                             <div class="card-info">
                                 <div class="card-label" style="color:var(--accent); font-size:0.95rem;">Automatische Hintergrund-Updates deaktiviert</div>
                                 <div class="card-hint" style="line-height:1.6; margin-top:0.35rem;">
-                                    Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Git-Channel-Updates können in der Ansicht <a href="#" onclick="event.preventDefault(); switchNav('about');" style="color:var(--accent);">About</a> gestartet werden.<br>
+                                    Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Git-Channel-Updates können in der Ansicht <a href="#" data-on-click="event.preventDefault(); switchNav('about');" style="color:var(--accent);">About</a> gestartet werden.<br>
                                     Rainbow Hermes operiert als 100% autarke, lokale Rust-Binärdatei ohne externe Update-Server-Kommunikation.
                                 </div>
                             </div>
@@ -422,7 +434,7 @@
                                 <div class="card-label">💬 Gesamten Chatverlauf löschen</div>
                                 <div class="card-hint">Löscht alle gespeicherten Sessions, Nachrichten, Token-Statistiken und den FTS5-Suchindex im aktiven Profil. Einstellungen, Modelle, Skills und Plugins bleiben erhalten.</div>
                             </div>
-                            <button class="btn-send" id="btn-clear-chat-history" style="background:#ef4444; color:#ffffff;" onclick="recoveryActionClearChatHistory()">🗑️ Chatverlauf löschen</button>
+                            <button class="btn-send" id="btn-clear-chat-history" style="background:#ef4444; color:#ffffff;" data-on-click="recoveryActionClearChatHistory()">🗑️ Chatverlauf löschen</button>
                         </div>
                     </div>
                     <div class="card">
@@ -431,7 +443,7 @@
                                 <div class="card-label">📦 Generierte Artefakte &amp; Vorschauen löschen</div>
                                 <div class="card-hint">Entfernt alle gespeicherten HTML-Vorschauen, generierten Dateien im Artefakt-Ordner und ausgeblendeten Session-Verweise.</div>
                             </div>
-                            <button class="btn-outline" style="border-color:#ef4444; color:#f87171;" onclick="clearAllArtifacts()">🗑️ Artefakte löschen</button>
+                            <button class="btn-outline" style="border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()">🗑️ Artefakte löschen</button>
                         </div>
                     </div>
                     <div class="card">
@@ -440,7 +452,7 @@
                                 <div class="card-label">SQLite-Datenbank reparieren &amp; re-indizieren</div>
                                 <div class="card-hint">Führt PRAGMA integrity_check und VACUUM auf %LOCALAPPDATA%\\rusty-hermes\\hermes.db aus.</div>
                             </div>
-                            <button class="btn-send" style="background:#3b82f6;" onclick="recoveryActionRepair()">Jetzt reparieren</button>
+                            <button class="btn-send" style="background:#3b82f6;" data-on-click="recoveryActionRepair()">Jetzt reparieren</button>
                         </div>
                     </div>
                     <div class="card">
@@ -462,13 +474,13 @@
                                 <p class="page-desc">Automatische Erkennung und Verwaltung lokaler LLM-Server (LM Studio, Ollama, vLLM, LocalAI) mit VRAM-Preload.</p>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button class="btn-send" data-scan-type="${escPanelsAttr(type)}" onclick="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
-                                <button class="btn-outline" data-scan-type="${escPanelsAttr(type)}" onclick="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
+                                <button class="btn-send" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
+                                <button class="btn-outline" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
                             </div>
                         </div>
                         <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.75rem;">
-                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(type)}" onkeydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
-                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(type)}" onclick="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
+                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(type)}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
+                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
                         </div>
                     </div>
 
@@ -512,8 +524,8 @@
                                 </div>
                             </div>
                             <div style="display:flex; gap:0.65rem; margin-top:1rem;">
-                                <button class="btn-outline" onclick="testCustomEndpoint()">⚡ Verbindung testen</button>
-                                <button class="btn-send" onclick="saveCustomEndpointForm()">💾 Speichern &amp; Als Standard setzen</button>
+                                <button class="btn-outline" data-on-click="testCustomEndpoint()">⚡ Verbindung testen</button>
+                                <button class="btn-send" data-on-click="saveCustomEndpointForm()">💾 Speichern &amp; Als Standard setzen</button>
                             </div>
                         </div>
                     </div>
@@ -754,13 +766,41 @@
 
             window.__configCache = window.__configCache || {};
             window.__configCache[key] = String(val);
-            // 3. Persistieren in SQLite
+            // 3. Persistieren in SQLite (terminal.cwd über dedizierten /api/system/cwd Endpoint)
             try {
-                await fetch(`${API_BASE}/api/config`, {
+                if (key === 'terminal.cwd') {
+                    const cwdRes = await fetch(`${API_BASE}/api/system/cwd`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ cwd: String(val).trim() })
+                    });
+                    const cwdData = await cwdRes.json().catch(() => null);
+                    if (cwdData && cwdData.ok) {
+                        const sbCwd = document.getElementById("sb-cwd");
+                        if (sbCwd) sbCwd.innerText = cwdData.cwd;
+                        const input = document.getElementById("cwd-input-field");
+                        if (input) input.value = cwdData.cwd;
+                        window.__configCache[key] = cwdData.cwd;
+                        if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
+                        if (typeof loadGitReviewView === 'function') loadGitReviewView();
+                        if (!(opts && opts.silent)) showButterbarNotice(`✔ Arbeitsverzeichnis gesetzt: ${cwdData.cwd}`);
+                    } else if (!(opts && opts.silent)) {
+                        showButterbarNotice(`⚠ ${(cwdData && cwdData.error) || 'Verzeichnis konnte nicht gewechselt werden.'}`);
+                    }
+                    return;
+                }
+                const res = await fetch(`${API_BASE}/api/config`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ key: key, value: String(val) })
                 });
+                const respData = await res.json().catch(() => null);
+                if (respData && respData.ok === false) {
+                    if (!(opts && opts.silent)) {
+                        showButterbarNotice(`⚠ ${respData.error || `Schlüssel '${key}' ist über HTTP gesperrt.`}`);
+                    }
+                    return;
+                }
                 if (!(opts && opts.silent)) showButterbarNotice(`✔ Gespeichert: ${key}`);
             } catch {
                 if (!(opts && opts.silent)) showButterbarNotice(`Gespeichert (Lokal): ${key}`);
@@ -942,7 +982,7 @@
                                 <p class="page-desc">Modulare Wissens- und Toolpakete aus %LOCALAPPDATA%\\rusty-hermes\\skills.</p>
                             </div>
                             <div style="display:flex; gap:0.5rem; align-items:center;">
-                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.8rem; display:flex; align-items:center; gap:0.4rem;" onclick="toggleSkillImportPanel()">
+                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.8rem; display:flex; align-items:center; gap:0.4rem;" data-on-click="toggleSkillImportPanel()">
                                     <span>📥</span>
                                     <span>Fremden Skill importieren</span>
                                 </button>
@@ -954,7 +994,7 @@
                     <div id="skill-import-panel" style="display:none; background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:1.25rem; margin-bottom:1.25rem; box-shadow:0 10px 25px -5px rgba(0, 0, 0, 0.5);">
                         <div style="font-weight:700; font-size:0.95rem; margin-bottom:0.5rem; color:var(--text-primary); display:flex; align-items:center; justify-content:space-between;">
                             <span>📥 Fremden Skill in Rainbow Hermes übernehmen</span>
-                            <button class="btn-outline" style="padding:2px 8px; font-size:0.75rem;" onclick="toggleSkillImportPanel()">✕ Schließen</button>
+                            <button class="btn-outline" style="padding:2px 8px; font-size:0.75rem;" data-on-click="toggleSkillImportPanel()">✕ Schließen</button>
                         </div>
                         <p style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:1rem; line-height:1.4;">
                             Importiere einen externen Skill aus einer Markdown-Datei (z. B. <code>D:\\TL\\tl\\Frameworkcustomisation.md</code>), einem Skill-Verzeichnis oder füge den Markdown-Inhalt direkt ein. Er wird sofort in <code>%LOCALAPPDATA%\rusty-hermes\skills\</code> registriert.
@@ -974,17 +1014,17 @@
                             <textarea id="import-skill-content" class="input-text" style="width:100%; height:110px; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.78rem; resize:vertical;" placeholder="# Skill-Name&#10;description: Beschreibe die Fähigkeiten und Workflows..."></textarea>
                         </div>
                         <div style="display:flex; justify-content:flex-end; gap:0.5rem;">
-                            <button class="btn-outline" onclick="toggleSkillImportPanel()">Abbrechen</button>
-                            <button class="btn-send" style="padding:0.4rem 1rem;" onclick="executeSkillImport()">📥 Skill jetzt importieren & aktivieren</button>
+                            <button class="btn-outline" data-on-click="toggleSkillImportPanel()">Abbrechen</button>
+                            <button class="btn-send" style="padding:0.4rem 1rem;" data-on-click="executeSkillImport()">📥 Skill jetzt importieren & aktivieren</button>
                         </div>
                     </div>
                     <div id="skills-panel-mount">
                         <div style="margin-bottom:1rem; display:flex; gap:0.5rem; align-items:center;">
-                            <input type="text" class="input-text" id="skills-search-input" placeholder="Skills durchsuchen (z. B. timeline, github, review, wiki)..." oninput="filterSkillsCatalog(this.value)" style="flex:1;">
+                            <input type="text" class="input-text" id="skills-search-input" placeholder="Skills durchsuchen (z. B. timeline, github, review, wiki)..." data-on-input="filterSkillsCatalog(this.value)" style="flex:1;">
                             <div style="display:flex; gap:0.25rem;">
-                                <button class="profile-pill-btn skill-filter-btn active" id="btn-skill-filter-all" onclick="setSkillStatusFilter('all')">Alle</button>
-                                <button class="profile-pill-btn skill-filter-btn" id="btn-skill-filter-active" onclick="setSkillStatusFilter('active')">🟢 Aktiv</button>
-                                <button class="profile-pill-btn skill-filter-btn" id="btn-skill-filter-disabled" onclick="setSkillStatusFilter('disabled')">⚪ Deaktiviert</button>
+                                <button class="profile-pill-btn skill-filter-btn active" id="btn-skill-filter-all" data-on-click="setSkillStatusFilter('all')">Alle</button>
+                                <button class="profile-pill-btn skill-filter-btn" id="btn-skill-filter-active" data-on-click="setSkillStatusFilter('active')">🟢 Aktiv</button>
+                                <button class="profile-pill-btn skill-filter-btn" id="btn-skill-filter-disabled" data-on-click="setSkillStatusFilter('disabled')">⚪ Deaktiviert</button>
                             </div>
                         </div>
                         <div id="skills-grid-container" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:0.75rem;">
@@ -1004,14 +1044,14 @@
                             <h1 class="page-title">🧠 Gedächtnis &amp; Persona (SOUL.md, AGENTS.md, USER.md &amp; MEMORY.md)</h1>
                             <p class="page-desc">Bearbeite das Langzeitgedächtnis, die Agenten-Regeln, das Benutzerprofil und die Kernpersönlichkeit von Rainbow Hermes direkt im Browser.</p>
                         </div>
-                        <button type="button" class="btn-outline" id="btn-mem-open-settings" onclick="openProfilePersonaSettings(activeMemoryFile)" title="Vollständige Profil-, Persönlichkeits- &amp; Datei-Verwaltung in Einstellungen öffnen">⚙️ In Einstellungen öffnen</button>
+                        <button type="button" class="btn-outline" id="btn-mem-open-settings" data-on-click="openProfilePersonaSettings(activeMemoryFile)" title="Vollständige Profil-, Persönlichkeits- &amp; Datei-Verwaltung in Einstellungen öffnen">⚙️ In Einstellungen öffnen</button>
                     </div>
                     <div style="display:flex; gap:0.5rem; margin-bottom:0.65rem; flex-wrap:wrap; align-items:center;">
-                        <button class="btn-outline" id="btn-mem-soul" onclick="loadMemoryEditor('SOUL.md')">SOUL.md (Persönlichkeit)</button>
-                        <button class="btn-outline" id="btn-mem-agents" onclick="loadMemoryEditor('AGENTS.md')">AGENTS.md (Agent-Regeln)</button>
-                        <button class="btn-outline" id="btn-mem-user" onclick="loadMemoryEditor('USER.md')">USER.md (Benutzerprofil)</button>
-                        <button class="btn-outline active" id="btn-mem-memory" onclick="loadMemoryEditor('MEMORY.md')">MEMORY.md (Wissen)</button>
-                        <button class="btn-send" style="margin-left:auto; padding:0.35rem 0.85rem; font-size:0.8rem;" onclick="saveMemoryEditor()">💾 Speichern</button>
+                        <button class="btn-outline" id="btn-mem-soul" data-on-click="loadMemoryEditor('SOUL.md')">SOUL.md (Persönlichkeit)</button>
+                        <button class="btn-outline" id="btn-mem-agents" data-on-click="loadMemoryEditor('AGENTS.md')">AGENTS.md (Agent-Regeln)</button>
+                        <button class="btn-outline" id="btn-mem-user" data-on-click="loadMemoryEditor('USER.md')">USER.md (Benutzerprofil)</button>
+                        <button class="btn-outline active" id="btn-mem-memory" data-on-click="loadMemoryEditor('MEMORY.md')">MEMORY.md (Wissen)</button>
+                        <button class="btn-send" style="margin-left:auto; padding:0.35rem 0.85rem; font-size:0.8rem;" data-on-click="saveMemoryEditor()">💾 Speichern</button>
                     </div>
                     <div id="memory-editor-meta" style="font-size:0.74rem; color:var(--text-secondary); margin-bottom:0.55rem;">Profil: wird geladen…</div>
                     <textarea id="memory-editor-textarea" style="width:100%; height:420px; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; padding:0.75rem; color:var(--text-primary); font-family:'JetBrains Mono', Consolas, monospace; font-size:0.85rem; resize:vertical; outline:none;"></textarea>
@@ -1044,7 +1084,7 @@
                                 <div class="card-label">Terminal Output Clipping (Bytes)</div>
                                 <div class="card-hint">Schneidet Ausgaben ab, um Kontextüberlauf zu verhindern (Standard: 100.000 Bytes).</div>
                             </div>
-                            <input type="number" id="gr-max-bytes" class="input-text" value="100000" onchange="saveConfigField('tool_output.max_bytes', this.value)" style="width:140px;">
+                            <input type="number" id="gr-max-bytes" class="input-text" value="100000" data-on-change="saveConfigField('tool_output.max_bytes', this.value)" style="width:140px;">
                         </div>
                     </div>
                     <div class="card">
@@ -1053,7 +1093,7 @@
                                 <div class="card-label">Stagnations-Erkennung (Fehlerschleifen)</div>
                                 <div class="card-hint">Stoppt den Agenten automatisch, wenn er dreimal hintereinander denselben Fehler wiederholt.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" id="gr-stagnation" checked onchange="saveConfigField('agent.stagnation_detection', this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" id="gr-stagnation" checked data-on-change="saveConfigField('agent.stagnation_detection', this.checked)"><span class="slider"></span></label>
                         </div>
                     </div>
                     <div class="card">
@@ -1062,7 +1102,7 @@
                                 <div class="card-label">Freigabemodus (Approval Policy)</div>
                                 <div class="card-hint">Regelt, ob destruktive Befehle vorab eine Bestätigung erfordern.</div>
                             </div>
-                            <select id="gr-approval-mode" class="input-text" style="width:200px;" onchange="saveConfigField('security.approval_mode', this.value)">
+                            <select id="gr-approval-mode" class="input-text" style="width:200px;" data-on-change="saveConfigField('security.approval_mode', this.value)">
                                 <option value="smart">Smart Approval (Standard)</option>
                                 <option value="auto">Auto-Approve (Autonom)</option>
                                 <option value="ask_destructive">Destruktiv immer fragen</option>
@@ -1073,10 +1113,13 @@
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Yolo Mode (Phase 2.6)</div>
-                                <div class="card-hint">Überspringt alle Approval-Fragen und Blockaden — der Agent handelt vollautonom, auch im Modus „immer".</div>
+                                <div class="card-label">Yolo Mode (Zero-Trust CLI-geschützt)</div>
+                                <div class="card-hint">Überspringt Approval-Fragen — aus Sicherheitsgründen über HTTP gesperrt und ausschließlich per CLI aktivierbar.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" id="gr-yolo-mode" onchange="saveConfigField('security.yolo_mode', this.checked)"><span class="slider"></span></label>
+                            <div style="display:flex; align-items:center; gap:0.45rem;">
+                                <label class="switch" style="opacity:0.55;"><input type="checkbox" id="gr-yolo-mode" disabled data-cli-only="true"><span class="slider"></span></label>
+                                <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="hermes config set security.yolo_mode true" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>
+                            </div>
                         </div>
                     </div>
                     <div class="card">
@@ -1085,7 +1128,7 @@
                                 <div class="card-label">Approval Timeout (Sekunden)</div>
                                 <div class="card-hint">Wartezeit auf die Freigabe-Entscheidung im UI, bevor die Aktion automatisch abgelehnt wird.</div>
                             </div>
-                            <input type="number" id="gr-approval-timeout" class="input-text" value="300" min="10" onchange="saveConfigField('security.approval_timeout', this.value)" style="width:140px;">
+                            <input type="number" id="gr-approval-timeout" class="input-text" value="300" min="10" data-on-change="saveConfigField('security.approval_timeout', this.value)" style="width:140px;">
                         </div>
                     </div>
 
@@ -1097,8 +1140,8 @@
                                 <div class="card-hint" id="dpapi-status-detail">Schützt API-Keys und Vault-Einträge lokal pro Windows-Benutzerkonto in SQLite.</div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button class="btn-outline" id="btn-dpapi-encrypt" onclick="migrateSecretsEncryption(true)">🔐 Secrets verschlüsseln</button>
-                                <button class="btn-outline" id="btn-dpapi-decrypt" onclick="migrateSecretsEncryption(false)">🔓 Entschlüsseln</button>
+                                <button class="btn-outline" id="btn-dpapi-encrypt" data-on-click="migrateSecretsEncryption(true)">🔐 Secrets verschlüsseln</button>
+                                <button class="btn-outline" id="btn-dpapi-decrypt" data-on-click="migrateSecretsEncryption(false)">🔓 Entschlüsseln</button>
                             </div>
                         </div>
                     </div>
@@ -1110,8 +1153,8 @@
                                 <div class="card-hint">Dauerhaft in SQLite gespeicherte Tool-Muster — können einzeln oder gesamt widerrufen werden.</div>
                             </div>
                             <div style="display:flex; gap:0.45rem;">
-                                <button class="btn-outline" onclick="loadApprovedPatterns()">🔄 Aktualisieren</button>
-                                <button class="btn-danger" onclick="clearAllApprovedPatterns()">🗑️ Alle widerrufen</button>
+                                <button class="btn-outline" data-on-click="loadApprovedPatterns()">🔄 Aktualisieren</button>
+                                <button class="btn-danger" data-on-click="clearAllApprovedPatterns()">🗑️ Alle widerrufen</button>
                             </div>
                         </div>
                         <div id="approved-patterns-list" style="font-size:0.8rem; color:var(--text-secondary);">Lade gespeicherte Freigaben…</div>
@@ -1124,16 +1167,16 @@
                                 <div class="card-hint" id="sec-log-file-hint">Guardrail-Blockaden, Freigabe-Entscheidungen, isolierte Terminal-Aufrufe und Laufzeitlogs.</div>
                             </div>
                             <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
-                                <button class="btn-outline active" id="btn-sec-tab-audit" onclick="loadSecurityAuditAndLogs('audit')">🛡️ Audit-Log</button>
-                                <button class="btn-outline" id="btn-sec-tab-logs" onclick="loadSecurityAuditAndLogs('logs')">📜 System-Logs</button>
-                                <select id="sec-audit-category" class="input-text" style="width:155px;" onchange="loadSecurityAuditAndLogs('audit')">
+                                <button class="btn-outline active" id="btn-sec-tab-audit" data-on-click="loadSecurityAuditAndLogs('audit')">🛡️ Audit-Log</button>
+                                <button class="btn-outline" id="btn-sec-tab-logs" data-on-click="loadSecurityAuditAndLogs('logs')">📜 System-Logs</button>
+                                <select id="sec-audit-category" class="input-text" style="width:155px;" data-on-change="loadSecurityAuditAndLogs('audit')">
                                     <option value="">Alle Kategorien</option>
                                     <option value="guardrail">Guardrails</option>
                                     <option value="approval">Approvals</option>
                                     <option value="terminal">Terminal-Backend</option>
                                     <option value="security">DPAPI / Security</option>
                                 </select>
-                                <button class="btn-outline" onclick="loadSecurityAuditAndLogs()">🔄</button>
+                                <button class="btn-outline" data-on-click="loadSecurityAuditAndLogs()">🔄</button>
                             </div>
                         </div>
                         <div id="security-audit-log-box" class="audit-log-viewer">Lade Sicherheitsprotokoll…</div>
@@ -1273,9 +1316,9 @@
                                         </div>
                                     </div>
                                     <div style="display:flex; align-items:center; gap:0.75rem;">
-                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" data-mcp-id="${escPanelsAttr(s.id)}" onclick="testMcpProbe(this.dataset.mcpId)">🔍 Testen</button>
-                                        <label class="switch"><input type="checkbox" ${s.enabled ? 'checked' : ''} data-mcp-id="${escPanelsAttr(s.id)}" onchange="toggleMcpServer(this.dataset.mcpId, this.checked)"><span class="slider"></span></label>
-                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px; color:var(--danger);" data-mcp-id="${escPanelsAttr(s.id)}" onclick="removeMcpServer(this.dataset.mcpId)">🗑️</button>
+                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px;" data-mcp-id="${escPanelsAttr(s.id)}" data-on-click="testMcpProbe(this.dataset.mcpId)">🔍 Testen</button>
+                                        <label class="switch"><input type="checkbox" ${s.enabled ? 'checked' : ''} data-mcp-id="${escPanelsAttr(s.id)}" data-on-change="toggleMcpServer(this.dataset.mcpId, this.checked)"><span class="slider"></span></label>
+                                        <button class="btn-outline" style="font-size:0.75rem; padding:3px 8px; color:var(--danger);" data-mcp-id="${escPanelsAttr(s.id)}" data-on-click="removeMcpServer(this.dataset.mcpId)">🗑️</button>
                                     </div>
                                 </div>
                             </div>
@@ -1299,7 +1342,7 @@
                                     </div>
                                 </div>
                                 <div style="display:flex; justify-content:flex-end;">
-                                    <button class="btn-send" style="padding:0.25rem 0.65rem; font-size:0.75rem;" data-mcp-id="${escPanelsAttr(c.id)}" onclick="toggleMcpServer(this.dataset.mcpId, true)">
+                                    <button class="btn-send" style="padding:0.25rem 0.65rem; font-size:0.75rem;" data-mcp-id="${escPanelsAttr(c.id)}" data-on-click="toggleMcpServer(this.dataset.mcpId, true)">
                                         ➕ Aktivieren
                                     </button>
                                 </div>
@@ -1525,7 +1568,7 @@
                             <div><strong>${escapeHtml(String(p.tool_name || ""))}</strong> · <span style="color:var(--text-secondary); font-size:0.72rem;">Session: ${escapeHtml(String(p.session_id || "*"))} · ${escapeHtml(String(p.created_at || ""))}</span></div>
                             <div style="font-family:'JetBrains Mono',Consolas,monospace; font-size:0.74rem; color:var(--text-primary); word-break:break-word;">${escapeHtml(String(p.input_summary || p.pattern_key || ""))}</div>
                         </div>
-                        <button class="btn-danger" style="padding:0.25rem 0.55rem; font-size:0.72rem;" data-pattern-id="${escapeHtml(String(p.id))}" onclick="revokeApprovedPattern(this.dataset.patternId)">✖ Widerrufen</button>
+                        <button class="btn-danger" style="padding:0.25rem 0.55rem; font-size:0.72rem;" data-pattern-id="${escapeHtml(String(p.id))}" data-on-click="revokeApprovedPattern(this.dataset.patternId)">✖ Widerrufen</button>
                     </div>
                 `).join("");
             } catch (e) {
@@ -1718,7 +1761,7 @@
                                 </div>
                             </div>
                             <div style="display:flex; justify-content:flex-end;">
-                                <button class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-conn-id="${escPanelsAttr(c.id)}" data-conn-name="${escPanelsAttr(c.name)}" data-conn-endpoint="${escPanelsAttr(c.endpoint || '')}" onclick="openConnectorEditModal(this.dataset.connId, this.dataset.connName, this.dataset.connEndpoint)">
+                                <button class="btn-outline" style="font-size:0.75rem; padding:4px 10px;" data-conn-id="${escPanelsAttr(c.id)}" data-conn-name="${escPanelsAttr(c.name)}" data-conn-endpoint="${escPanelsAttr(c.endpoint || '')}" data-on-click="openConnectorEditModal(this.dataset.connId, this.dataset.connName, this.dataset.connEndpoint)">
                                     🔑 Konfigurieren
                                 </button>
                             </div>
@@ -1805,11 +1848,11 @@
                             <div style="font-weight:700; font-size:0.85rem; color:var(--text-primary); margin-bottom:0.4rem;">🔗 REST &amp; Webhook Endpunkt</div>
                             <div style="font-family:monospace; font-size:0.8rem; color:var(--accent, #38bdf8); background:var(--bg-input, #060911); padding:0.5rem 0.75rem; border-radius:6px; margin-bottom:0.75rem; display:flex; justify-content:space-between; align-items:center;">
                                 <span>POST ${escapeHtml(API_BASE || window.location.origin)}/api/chat</span>
-                                <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" onclick="copyToClipboard((API_BASE || window.location.origin) + '/api/chat')">Kopieren</button>
+                                <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" data-on-click="copyToClipboard((API_BASE || window.location.origin) + '/api/chat')">Kopieren</button>
                             </div>
                             <div style="display:flex; justify-content:space-between; align-items:center;">
                                 <span style="font-size:0.75rem; color:var(--text-secondary);">Testet das Senden einer Nachricht an den internen Agenten</span>
-                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" onclick="sendWebhookTest()">🔔 Test-Payload senden</button>
+                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-on-click="sendWebhookTest()">🔔 Test-Payload senden</button>
                             </div>
                         </div>
                         <!-- WP-8.3a: Inbound-Routen CRUD gegen /api/webhooks/routes -->
@@ -1822,16 +1865,16 @@
                             </p>
                             <div id="wh-routes-list" style="margin-bottom:0.6rem;">Lade Routen...</div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <input type="text" class="input-text" id="wh-route-name-input" placeholder="Routen-Name (z. B. github-ci)" maxlength="64" style="width:180px;" onkeydown="if(event.key==='Enter') saveWebhookRoute()">
-                                <input type="password" class="input-text" id="wh-route-secret-input" placeholder="Secret (HMAC-Schlüssel; INSECURE_NO_AUTH = ohne Prüfung)" style="flex:1; min-width:200px;" onkeydown="if(event.key==='Enter') saveWebhookRoute()">
-                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="saveWebhookRoute()">💾 Speichern</button>
+                                <input type="text" class="input-text" id="wh-route-name-input" placeholder="Routen-Name (z. B. github-ci)" maxlength="64" style="width:180px;" data-on-keydown="if(event.key==='Enter') saveWebhookRoute()">
+                                <input type="password" class="input-text" id="wh-route-secret-input" placeholder="Secret (HMAC-Schlüssel; INSECURE_NO_AUTH = ohne Prüfung)" style="flex:1; min-width:200px;" data-on-keydown="if(event.key==='Enter') saveWebhookRoute()">
+                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="saveWebhookRoute()">💾 Speichern</button>
                             </div>
                         </div>
                         <!-- WP-8.3a: Event-Log (Ring-Buffer) + Outbound-Test -->
                         <div class="card" style="margin-top:0.75rem;">
                             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.35rem;">
                                 <span style="font-weight:700; font-size:0.85rem; color:var(--text-primary);">📜 Event-Log (letzte akzeptierte Deliveries)</span>
-                                <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" onclick="loadWebhookPanels()">⟳ Aktualisieren</button>
+                                <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" data-on-click="loadWebhookPanels()">⟳ Aktualisieren</button>
                             </div>
                             <div id="wh-events-log">Lade Events...</div>
                         </div>
@@ -1841,8 +1884,8 @@
                                 Pusht ein Event in die Outbound-Queue (fire-and-forget). Zustellung läuft asynchron an alle registrierten Ziele, die dieses Event abonniert haben.
                             </p>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.5rem;">
-                                <input type="text" class="input-text" id="wh-outbound-event-input" placeholder="Event-Name (z. B. agent.turn_complete)" style="width:260px;" onkeydown="if(event.key==='Enter') sendOutboundTest()">
-                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="sendOutboundTest()">🚀 In Queue pushen</button>
+                                <input type="text" class="input-text" id="wh-outbound-event-input" placeholder="Event-Name (z. B. agent.turn_complete)" style="width:260px;" data-on-keydown="if(event.key==='Enter') sendOutboundTest()">
+                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="sendOutboundTest()">🚀 In Queue pushen</button>
                             </div>
                             <textarea class="input-text" id="wh-outbound-payload-input" rows="2" placeholder='{"any":"json payload"}' style="width:100%; box-sizing:border-box; font-family:monospace;"></textarea>
                         </div>
@@ -1873,12 +1916,12 @@
                                 <div id="telegram-qr-box" style="background:#ffffff; padding:8px; border-radius:8px; min-width:96px; min-height:96px;"></div>
                                 <div style="flex:1; min-width:220px;">
                                     <div style="display:flex; gap:0.5rem; margin-bottom:0.5rem;">
-                                        <input type="text" id="tg-bot-username-input" class="input-text" value="${escapeHtml(tgUsername)}" placeholder="z. B. MyHermesBot (ohne @)" style="flex:1;" onkeydown="if(event.key==='Enter') saveTelegramUsername()">
-                                        <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="saveTelegramUsername()">💾 Speichern</button>
+                                        <input type="text" id="tg-bot-username-input" class="input-text" value="${escapeHtml(tgUsername)}" placeholder="z. B. MyHermesBot (ohne @)" style="flex:1;" data-on-keydown="if(event.key==='Enter') saveTelegramUsername()">
+                                        <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="saveTelegramUsername()">💾 Speichern</button>
                                     </div>
                                     <div id="telegram-link-row" style="display:none;">
                                         <code id="telegram-tme-link" style="font-size:0.8rem; color:#38bdf8;"></code>
-                                        <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" onclick="copyToClipboard(document.getElementById('telegram-tme-link').innerText)">Kopieren</button>
+                                        <button class="btn-outline" style="font-size:0.7rem; padding:2px 8px;" data-on-click="copyToClipboard(document.getElementById('telegram-tme-link').innerText)">Kopieren</button>
                                     </div>
                                 </div>
                             </div>
@@ -1901,7 +1944,7 @@
                             </p>
                             <div style="display:flex; gap:0.5rem;">
                                 <input type="password" id="slack-signing-secret-input" class="input-text" value="${escapeHtml(slackSecret)}" placeholder="Enter Signing Secret here..." style="flex:1;">
-                                <button class="btn-send" style="padding:0.4rem 1rem;" onclick="saveSlackSigningSecret()">💾 Save</button>
+                                <button class="btn-send" style="padding:0.4rem 1rem;" data-on-click="saveSlackSigningSecret()">💾 Save</button>
                             </div>
                         </div>
                     `;
@@ -1934,7 +1977,7 @@
                                 <div class="card-label">Hintergrund-Daemon Ausführung</div>
                                 <div class="card-hint">Empfängt und beantwortet eingehende Nachrichten autonom.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" ${isRunning ? 'checked' : ''} data-msg-tab="${escPanelsAttr(tab)}" onchange="toggleMessagingDaemon(this.dataset.msgTab, this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" ${isRunning ? 'checked' : ''} data-msg-tab="${escPanelsAttr(tab)}" data-on-change="toggleMessagingDaemon(this.dataset.msgTab, this.checked)"><span class="slider"></span></label>
                         </div>
                         ${tab !== 'webhooks' ? `
                         <div class="card-row" style="margin-top:0.6rem; padding-top:0.6rem; border-top:1px solid var(--border);">
@@ -1942,7 +1985,7 @@
                                 <div class="card-label">Live-Steering (<code>/steer</code>, <code>/steer!</code>, <code>!</code>)</div>
                                 <div class="card-hint">Erlaubt autorisierten Nutzern, laufende Agent-Turns über ${escapeHtml(p.name)} live umzulenken oder zu unterbrechen.</div>
                             </div>
-                            <label class="switch"><input type="checkbox" ${allowLiveSteer ? 'checked' : ''} data-config-key="messaging.${escPanelsAttr(tab)}.allow_live_steer" onchange="saveConfigField(this.dataset.configKey, this.checked ? 'true' : 'false')"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" ${allowLiveSteer ? 'checked' : ''} data-config-key="messaging.${escPanelsAttr(tab)}.allow_live_steer" data-on-change="saveConfigField(this.dataset.configKey, this.checked ? 'true' : 'false')"><span class="slider"></span></label>
                         </div>` : ''}
                     </div>
 
@@ -1951,14 +1994,14 @@
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Bot-Token / API-Schlüssel</label>
                             <div style="display:flex; gap:0.5rem;">
                                 <input type="password" id="msg-token-input" class="input-text" placeholder="${tokenPlaceholder}" style="flex:1;">
-                                <button class="btn-send" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" onclick="saveMessagingToken(this.dataset.msgTab)">💾 Speichern</button>
+                                <button class="btn-send" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" data-on-click="saveMessagingToken(this.dataset.msgTab)">💾 Speichern</button>
                             </div>
                         </div>
                         <div>
                             <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Zugelassene Benutzer-IDs (Allowlist, Komma-getrennt)</label>
                             <div style="display:flex; gap:0.5rem;">
                                 <input type="text" id="msg-allowlist-input" class="input-text" value="${escapeHtml((p.allowlist || []).join(', '))}" placeholder="z. B. 12345678, @mein_username" style="flex:1;">
-                                <button class="btn-outline" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" onclick="saveMessagingAllowlist(this.dataset.msgTab)">Aktualisieren</button>
+                                <button class="btn-outline" style="padding:0.4rem 1rem;" data-msg-tab="${escPanelsAttr(tab)}" data-on-click="saveMessagingAllowlist(this.dataset.msgTab)">Aktualisieren</button>
                             </div>
                         </div>
                     </div>
@@ -1978,8 +2021,8 @@
                                 <option value="discord" ${tab === 'discord' ? 'selected' : ''}>Discord</option>
                                 <option value="slack" ${tab === 'slack' ? 'selected' : ''}>Slack</option>
                             </select>
-                            <input type="text" class="input-text" id="pairing-code-input" placeholder="Code (6–8 Zeichen)" maxlength="8" style="width:170px; font-family:monospace;" onkeydown="if(event.key==='Enter') approvePairing()">
-                            <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" onclick="approvePairing()">✔ Freigeben</button>
+                            <input type="text" class="input-text" id="pairing-code-input" placeholder="Code (6–8 Zeichen)" maxlength="8" style="width:170px; font-family:monospace;" data-on-keydown="if(event.key==='Enter') approvePairing()">
+                            <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="approvePairing()">✔ Freigeben</button>
                         </div>
                         <div id="pairing-approved-list" style="margin-top:0.75rem;"></div>
                     </div>
@@ -2083,7 +2126,7 @@
                         const ttlMin = Math.max(0, Math.round(((e.expires_at || 0) - nowSecs) / 60));
                         const codeStr = e.code ? String(e.code) : '';
                         const quickBtn = codeStr
-                            ? `<button class="btn-send" style="padding:2px 10px; font-size:0.72rem;" data-pair-platform="${escapeHtml(e.platform || '')}" data-pair-code="${escapeHtml(codeStr)}" onclick="approvePairing(this.dataset.pairPlatform, this.dataset.pairCode)">✔ Freigeben (${escapeHtml(codeStr)})</button>`
+                            ? `<button class="btn-send" style="padding:2px 10px; font-size:0.72rem;" data-pair-platform="${escapeHtml(e.platform || '')}" data-pair-code="${escapeHtml(codeStr)}" data-on-click="approvePairing(this.dataset.pairPlatform, this.dataset.pairCode)">✔ Freigeben (${escapeHtml(codeStr)})</button>`
                             : '';
                         return `
                             <div class="vault-card" style="padding:0.5rem;">
@@ -2111,7 +2154,7 @@
                                     <div style="flex:1; min-width:140px;">
                                         <div style="font-weight:600; font-size:0.82rem; color:var(--text-primary);">${escapeHtml(e.user_name || 'Unbekannter Nutzer')} <code style="font-size:0.72rem; color:#94a3b8;">(${escapeHtml(String(e.user_id))})</code></div>
                                     </div>
-                                    <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-revoke-platform="${escapeHtml(e.platform)}" data-revoke-user="${escapeHtml(String(e.user_id))}" onclick="revokePairing(this.dataset.revokePlatform, this.dataset.revokeUser)">✕ Widerrufen</button>
+                                    <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-revoke-platform="${escapeHtml(e.platform)}" data-revoke-user="${escapeHtml(String(e.user_id))}" data-on-click="revokePairing(this.dataset.revokePlatform, this.dataset.revokeUser)">✕ Widerrufen</button>
                                 </div>
                             </div>`).join('')}
                     `;
@@ -2232,7 +2275,7 @@
                                     <div class="card-label"><code>${escapeHtml(r.name)}</code></div>
                                     <div class="card-hint">${r.insecure_no_auth ? '⚠ INSECURE_NO_AUTH (Validierung deaktiviert — nur für Tests)' : (r.has_secret ? 'Signaturprüfung aktiv' : 'Ohne Secret')}</div>
                                 </div>
-                                <button class="btn-outline" style="color:var(--danger); font-size:0.7rem; padding:2px 8px;" data-route-name="${escPanelsAttr(r.name)}" onclick="deleteWebhookRoute(this.dataset.routeName)">🗑 Löschen</button>
+                                <button class="btn-outline" style="color:var(--danger); font-size:0.7rem; padding:2px 8px;" data-route-name="${escPanelsAttr(r.name)}" data-on-click="deleteWebhookRoute(this.dataset.routeName)">🗑 Löschen</button>
                             </div>`).join('');
                 }
             } catch (err) {
@@ -2345,14 +2388,14 @@
                         </div>
                         <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                             <span class="badge-status" id="art-count-badge">Lade...</span>
-                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.35rem 0.7rem;" onclick="reloadActiveArtifactsView()" title="Artefakt-Liste neu laden">↻ Aktualisieren</button>
-                            <button type="button" class="btn-outline" id="btn-clear-all-artifacts" style="font-size:0.76rem; padding:0.35rem 0.75rem; border-color:#ef4444; color:#f87171;" onclick="clearAllArtifacts()" title="Alle Artefakte und Vorschauen löschen">🗑️ Alle Artefakte löschen</button>
+                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.35rem 0.7rem;" data-on-click="reloadActiveArtifactsView()" title="Artefakt-Liste neu laden">↻ Aktualisieren</button>
+                            <button type="button" class="btn-outline" id="btn-clear-all-artifacts" style="font-size:0.76rem; padding:0.35rem 0.75rem; border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()" title="Alle Artefakte und Vorschauen löschen">🗑️ Alle Artefakte löschen</button>
                         </div>
                     </div>
                 </div>
 
                 <div style="margin-bottom:0.75rem;">
-                    <input type="text" class="input-text" id="artifacts-search-input" placeholder="🔍 Artefakte nach Name, Typ oder Session durchsuchen..." oninput="filterArtifacts(this.value)" style="width:100%;">
+                    <input type="text" class="input-text" id="artifacts-search-input" placeholder="🔍 Artefakte nach Name, Typ oder Session durchsuchen..." data-on-input="filterArtifacts(this.value)" style="width:100%;">
                 </div>
 
                 <div style="display:grid; grid-template-columns:330px 1fr; gap:1rem; height:calc(100vh - 240px); overflow:hidden;">
@@ -2426,13 +2469,13 @@
                 const srcLabel = a.session_title ? `💬 ${a.session_title}` : (a.source || '');
 
                 return `
-                    <div class="card" data-art-id="${escapeHtml(a.id)}" style="padding:0.6rem 0.65rem; margin-bottom:0; cursor:pointer; background:${isSelected ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-card)'}; border-color:${isSelected ? 'var(--accent)' : 'var(--border)'}; transition:all 0.15s ease;" onclick="selectArtifactById(this.dataset.artId)">
+                    <div class="card" data-art-id="${escapeHtml(a.id)}" style="padding:0.6rem 0.65rem; margin-bottom:0; cursor:pointer; background:${isSelected ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-card)'}; border-color:${isSelected ? 'var(--accent)' : 'var(--border)'}; transition:all 0.15s ease;" data-on-click="selectArtifactById(this.dataset.artId)">
                         <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem; margin-bottom:0.2rem;">
                             <div style="display:flex; align-items:center; gap:0.4rem; min-width:0; flex:1;">
                                 <span>${icon}</span>
                                 <strong style="font-size:0.82rem; color:var(--text-primary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</strong>
                             </div>
-                            <button type="button" class="btn-outline" data-art-id="${escapeHtml(a.id)}" style="border:none; padding:2px 5px; font-size:0.72rem; color:#94a3b8; flex-shrink:0;" onclick="deleteArtifactById(this.dataset.artId, event)" title="Artefakt löschen">🗑️</button>
+                            <button type="button" class="btn-outline" data-art-id="${escapeHtml(a.id)}" style="border:none; padding:2px 5px; font-size:0.72rem; color:#94a3b8; flex-shrink:0;" data-on-click="deleteArtifactById(this.dataset.artId, event)" title="Artefakt löschen">🗑️</button>
                         </div>
                         <div style="display:flex; justify-content:space-between; font-size:0.7rem; color:var(--text-secondary); gap:0.4rem;">
                             <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(a.size_formatted || '')}${srcLabel ? ' · ' + escapeHtml(srcLabel) : ''}</span>
@@ -2526,9 +2569,9 @@
                             <div style="font-family:monospace; font-size:0.75rem; color:#38bdf8;">${escapeHtml(selectedArtifact.path)}</div>
                         </div>
                         <div style="display:flex; gap:0.5rem;">
-                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px;" data-art-path="${escapeHtml(selectedArtifact.path)}" onclick="copyToClipboard(this.dataset.artPath)">📋 Pfad kopieren</button>
-                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px;" data-art-path="${escapeHtml(selectedArtifact.path)}" onclick="openArtifactExternal(this.dataset.artPath)">📂 Im Editor öffnen</button>
-                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" data-art-path="${escapeHtml(selectedArtifact.path)}" onclick="deleteArtifactItem(this.dataset.artPath)">🗑️ Löschen</button>
+                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px;" data-art-path="${escapeHtml(selectedArtifact.path)}" data-on-click="copyToClipboard(this.dataset.artPath)">📋 Pfad kopieren</button>
+                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px;" data-art-path="${escapeHtml(selectedArtifact.path)}" data-on-click="openArtifactExternal(this.dataset.artPath)">📂 Im Editor öffnen</button>
+                            <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" data-art-path="${escapeHtml(selectedArtifact.path)}" data-on-click="deleteArtifactItem(this.dataset.artPath)">🗑️ Löschen</button>
                         </div>
                     </div>
                     <div style="flex:1; overflow-y:auto;">
@@ -2661,8 +2704,8 @@
                                 <p class="page-desc">Autonome Hintergrund-Aufgaben und wiederkehrende Prompts für den Agenten.</p>
                             </div>
                             <div style="display:flex; align-items:center; gap:0.5rem;">
-                                <button class="btn-outline" style="font-size:0.8rem; padding:0.35rem 0.85rem;" onclick="loadCronJobs()">🔄 Aktualisieren</button>
-                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.8rem; display:flex; align-items:center; gap:0.4rem;" onclick="openCronCreateModal()">
+                                <button class="btn-outline" style="font-size:0.8rem; padding:0.35rem 0.85rem;" data-on-click="loadCronJobs()">🔄 Aktualisieren</button>
+                                <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.8rem; display:flex; align-items:center; gap:0.4rem;" data-on-click="openCronCreateModal()">
                                     <span>➕</span>
                                     <span>Neuer Cron-Job</span>
                                 </button>
@@ -2682,7 +2725,7 @@
                                 <h1 class="page-title">📜 Ausführungsverlauf &amp; Logs</h1>
                                 <p class="page-desc">Historie der ausgeführten Hintergrund-Routinen mit Status und Dauer.</p>
                             </div>
-                            <button class="btn-outline" style="font-size:0.8rem; padding:0.35rem 0.85rem;" onclick="renderCron('history')">🔄 Aktualisieren</button>
+                            <button class="btn-outline" style="font-size:0.8rem; padding:0.35rem 0.85rem;" data-on-click="renderCron('history')">🔄 Aktualisieren</button>
                         </div>
                     </div>
                     <div id="cron-history-table-container">
@@ -2732,10 +2775,10 @@
                                     </div>
                                 </div>
                                 <div style="display:flex; align-items:center; gap:0.55rem; margin-left:1rem; flex-shrink:0;">
-                                    <button class="btn-send" style="font-size:0.75rem; padding:4px 10px; background:#10b981; color:#041019;" data-job-id="${escPanelsAttr(j.id)}" onclick="runCronJobNow(this.dataset.jobId)">▶️ Jetzt ausführen</button>
-                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 9px;" title="Cron-Job bearbeiten" data-job-id="${escPanelsAttr(j.id)}" onclick="openCronEditModal(this.dataset.jobId)">✏️ Bearbeiten</button>
-                                    <label class="switch"><input type="checkbox" ${isEnabled ? 'checked' : ''} data-job-id="${escPanelsAttr(j.id)}" onchange="toggleCronJob(this.dataset.jobId, this.checked)"><span class="slider"></span></label>
-                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" data-job-id="${escPanelsAttr(j.id)}" onclick="deleteCronJob(this.dataset.jobId)">🗑️</button>
+                                    <button class="btn-send" style="font-size:0.75rem; padding:4px 10px; background:#10b981; color:#041019;" data-job-id="${escPanelsAttr(j.id)}" data-on-click="runCronJobNow(this.dataset.jobId)">▶️ Jetzt ausführen</button>
+                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 9px;" title="Cron-Job bearbeiten" data-job-id="${escPanelsAttr(j.id)}" data-on-click="openCronEditModal(this.dataset.jobId)">✏️ Bearbeiten</button>
+                                    <label class="switch"><input type="checkbox" ${isEnabled ? 'checked' : ''} data-job-id="${escPanelsAttr(j.id)}" data-on-change="toggleCronJob(this.dataset.jobId, this.checked)"><span class="slider"></span></label>
+                                    <button class="btn-outline" style="font-size:0.75rem; padding:4px 8px; color:var(--danger);" data-job-id="${escPanelsAttr(j.id)}" data-on-click="deleteCronJob(this.dataset.jobId)">🗑️</button>
                                 </div>
                             </div>
                         </div>
@@ -3481,8 +3524,8 @@
                                 <code style="font-size:0.72rem; color:#94a3b8;">${escapeHtml(v.redacted_value || '')}</code>
                             </div>
                             <div style="display:flex; gap:0.5rem;">
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-vault-key="${escPanelsAttr(key)}" onclick="vaultCopy(this.dataset.vaultKey, this)">Kopieren</button>
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-vault-key="${escPanelsAttr(key)}" onclick="vaultDelete(this.dataset.vaultKey)">Löschen</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem;" data-vault-key="${escPanelsAttr(key)}" data-on-click="vaultCopy(this.dataset.vaultKey, this)">Kopieren</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.7rem; color:var(--danger);" data-vault-key="${escPanelsAttr(key)}" data-on-click="vaultDelete(this.dataset.vaultKey)">Löschen</button>
                             </div>
                         </div>`;
                 }).join('');
@@ -3839,6 +3882,7 @@
                     if (sbCwd) sbCwd.innerText = data.cwd;
                     const input = document.getElementById("cwd-input-field");
                     if (input) input.value = data.cwd;
+                    if (typeof refreshGitStatusBar === "function") refreshGitStatusBar();
                 }
             } catch (e) {
                 console.warn("Konnte CWD nicht laden:", e);
@@ -3890,8 +3934,8 @@
                     closeDirectoryPickerModal();
                     showButterbarNotice(`✔ CWD erfolgreich geändert: ${data.cwd}`);
                     switchDirectory('.');
+                    if (typeof refreshGitStatusBar === "function") refreshGitStatusBar();
                     if (typeof loadGitReviewView === "function") loadGitReviewView();
-                    saveConfigField('terminal.cwd', data.cwd);
                 } else {
                     alert(`Fehler beim Wechseln des Verzeichnisses:\n\n${data.error || 'Verzeichnis existiert nicht.'}`);
                 }
@@ -3912,9 +3956,10 @@
             let count = 0;
 
             for (const el of inputs) {
+                if (el.disabled || el.getAttribute("data-cli-only") === "true") continue;
                 let key = el.getAttribute("data-config-key");
                 if (!key) {
-                    const oc = el.getAttribute("onchange") || "";
+                    const oc = el.getAttribute("onchange") || el.getAttribute("data-on-change") || "";
                     const m = oc.match(/saveConfigField\s*\(\s*['"]([^'"]+)['"]/);
                     if (m) key = m[1];
                 }
@@ -3922,11 +3967,20 @@
                 if (key) {
                     let val = el.type === 'checkbox' ? (el.checked ? "true" : "false") : el.value;
                     try {
-                        await fetch(`${API_BASE}/api/config`, {
+                        if (key === 'terminal.cwd') {
+                            await saveConfigField(key, val, { silent: true });
+                            count++;
+                            continue;
+                        }
+                        const res = await fetch(`${API_BASE}/api/config`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ key, value: String(val) })
                         });
+                        const respData = await res.json().catch(() => null);
+                        if (respData && respData.ok === false) {
+                            continue;
+                        }
                         count++;
                         syncFieldDef(key, val);
                         applySettingSideEffect(key, val);

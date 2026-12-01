@@ -18,6 +18,34 @@ pub const PIPER_VOICE_ONNX_SHA256: &str =
 pub const PIPER_VOICE_JSON_SHA256: &str =
     "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9";
 
+/// Normalizes `--prompt-guard-variant` (`22m`, `86m`, `both`; default `86m`).
+pub fn normalize_prompt_guard_variant(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "22m" | "small" | "fast" => "22m",
+        "both" | "all" => "both",
+        _ => "86m",
+    }
+}
+
+/// Detects whether Llama Prompt Guard 2 (`22M`, `86M`) Safetensors weights & tokenizer files
+/// are already installed under `<state_root>/models/prompt-guard-2-{22m,86m}`.
+pub fn detect_prompt_guard_models(state_root: &Path) -> (bool, bool) {
+    let check_dir = |subdir: &str| -> bool {
+        let dir = state_root.join("models").join(subdir);
+        let weights_ok = fs::metadata(dir.join("model.safetensors"))
+            .is_ok_and(|m| m.is_file() && m.len() > 1024);
+        let tok_ok = fs::metadata(dir.join("tokenizer.json"))
+            .is_ok_and(|m| m.is_file() && m.len() > 100);
+        let cfg_ok = fs::metadata(dir.join("config.json"))
+            .is_ok_and(|m| m.is_file() && m.len() > 20);
+        weights_ok && tok_ok && cfg_ok
+    };
+    (
+        check_dir("prompt-guard-2-22m"),
+        check_dir("prompt-guard-2-86m"),
+    )
+}
+
 /// Parsed installer CLI arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerArgs {
@@ -28,6 +56,8 @@ pub struct InstallerArgs {
     pub with_node: bool,
     pub with_voice: bool,
     pub with_graphify: bool,
+    pub with_prompt_guard: bool,
+    pub prompt_guard_variant: String,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
     pub no_extras: bool,
@@ -39,7 +69,7 @@ pub struct InstallerArgs {
     pub show_version: bool,
 }
 
-/// Parses the flat flag list (`--remote-token`/`--server`/`--dir`/`--with-python`/`--with-node`/`--with-voice`/`--with-whisper`/`--with-graphify`/`--with-wireshark`/`--with-ghidra`/`--no-extras`/`--no-shortcut`/`--wait-pid`/`--restart-desktop`/`--cli`/`--gui`/`--version`).
+/// Parses the flat flag list (`--remote-token`/`--server`/`--dir`/`--with-python`/`--with-node`/`--with-voice`/`--with-whisper`/`--with-graphify`/`--with-prompt-guard`/`--prompt-guard-variant`/`--with-wireshark`/`--with-ghidra`/`--no-extras`/`--no-shortcut`/`--wait-pid`/`--restart-desktop`/`--cli`/`--gui`/`--version`).
 pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut remote_token = None;
     let mut remote_server = None;
@@ -48,6 +78,8 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut with_node = false;
     let mut with_voice = false;
     let mut with_graphify = false;
+    let mut with_prompt_guard = false;
+    let mut prompt_guard_variant = "86m".to_string();
     let mut with_wireshark = false;
     let mut with_ghidra = false;
     let mut no_extras = false;
@@ -80,6 +112,15 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
             with_voice = true;
         } else if args[i] == "--with-graphify" {
             with_graphify = true;
+        } else if args[i] == "--with-prompt-guard" {
+            with_prompt_guard = true;
+        } else if args[i] == "--prompt-guard-variant" && i + 1 < args.len() {
+            with_prompt_guard = true;
+            prompt_guard_variant = normalize_prompt_guard_variant(&args[i + 1]).to_string();
+            i += 1;
+        } else if let Some(val) = args[i].strip_prefix("--prompt-guard-variant=") {
+            with_prompt_guard = true;
+            prompt_guard_variant = normalize_prompt_guard_variant(val).to_string();
         } else if args[i] == "--with-wireshark" {
             with_wireshark = true;
         } else if args[i] == "--with-ghidra" {
@@ -108,6 +149,8 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         with_node,
         with_voice,
         with_graphify,
+        with_prompt_guard,
+        prompt_guard_variant,
         with_wireshark,
         with_ghidra,
         no_extras,

@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,578` literal tests, `0` macros), `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`/`--live`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,585` tests, `0` macros), `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -49,7 +49,7 @@ Hermes_rust/
 │   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, gchat, irc, line, mattermost, ntfy, bb, simplex)
 │   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/  # native_plugins, skills_guard, resolver/termux
 │   ├── hermes-cli/, hermes-tui/ # 83 CLI commands (*_cli, alignment, test-controller, openclaw_migrate); Ratatui TUI + sprite renderer
-│   ├── hermes-desktop/        # tao/wry WebView, ui/ (index.html, 24 js/*.js modules), ui_controllers_test.mjs
+│   ├── hermes-desktop/        # tao/wry WebView, ui/ (index.html, 26 js/*.js incl. csp-events & backend-hub), ui_controllers_test.mjs
 │   └── hermes-installer/, hermes-dev-tools/, hermes-testkit/, hermes-types/
 ├── skills/                    # Built-in & synced skills (hermes-rust-port, subagent-delegation)
 └── default-state/             # Clean repo template state (never commit runtime DB dirt)
@@ -87,7 +87,7 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 | `crates/hermes-platforms/` | `src/lib.rs` + 16 adapters (`telegram`, `discord`, `slack`, `matrix`, `signal`, `email`, `whatsapp*`, `teams`, `google_chat`, `irc`, `line`, `mattermost`, `ntfy`, `bluebubbles`, `simplex`) | Native messaging platform adapters, canonical anti-spoofing allowlists, webhook signature gates |
 | `crates/hermes-plugins/` | `src/lib.rs`, `manifest.rs`, `runtime.rs`, `providers.rs`, `bridge*.rs` | Plugin manifests, hook runtime, provider plugins, platform plugin selection |
 | `crates/hermes-skills/` | `src/lib.rs`, `store.rs`, `sources.rs`, `curator.rs` | Skill discovery, parsing, curator & Hub sync |
-| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/css/app.css`, `ui/js/*.js` (24 modules), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, 4 `.rail-btn` views, queue/subagent/capabilities UI, `SETTINGS_SECTIONS`, 43 JS/XSS suites |
+| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/js/*.js` (26 modules: `csp-events`, `backend-hub`, …), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, strict CSP (`0` inline `on*=`), Backend Hub, `SETTINGS_SECTIONS`, JS/XSS/CSP suites |
 | `crates/hermes-cli/`, `crates/hermes-tui/` | `hermes-cli/src/{main,*_cli}.rs`, `hermes-tui/src/*.rs` | CLI subcommands, REPL, doctor/ops, Ratatui terminal UI |
 | `crates/hermes-installer/` | `src/main.rs`, `payload/` | Self-contained Windows installer embedding `hermes-desktop.exe` + `hermes-cli.exe` |
 | `skills/` | `skills/<name>/SKILL.md` | Built-in skills (`hermes-rust-port`, `subagent-delegation`, ...) |

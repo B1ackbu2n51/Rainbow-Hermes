@@ -112,8 +112,8 @@ function renderNotificationPanel() {
     if (NotifCenter.items.length === 0) {
         p.innerHTML = '<div style="padding:1rem; font-size:0.8rem; color:var(--text-secondary); text-align:center;">Keine Benachrichtigungen</div>';
     } else {
-        p.innerHTML = '<div style="display:flex; justify-content:space-between; padding:0.35rem 0.6rem; border-bottom:1px solid var(--border); font-size:0.7rem; color:var(--text-secondary);"><span>Benachrichtigungen</span><span onclick="clearNotifications()" style="cursor:pointer;">Alle gelesen</span></div>' +
-            NotifCenter.items.slice(0, 30).map((n, i) => '<div class="dropdown-item" style="white-space:normal; line-height:1.3;" data-notif-idx="' + Number(i) + '" onclick="openNotification(Number(this.dataset.notifIdx))"><strong>' + escapeHtml(n.icon) + ' ' + escapeHtml(n.title) + '</strong><br><span style="font-size:0.72rem; color:var(--text-secondary);">' + escapeHtml(n.body) + '</span></div>').join('');
+        p.innerHTML = '<div style="display:flex; justify-content:space-between; padding:0.35rem 0.6rem; border-bottom:1px solid var(--border); font-size:0.7rem; color:var(--text-secondary);"><span>Benachrichtigungen</span><span data-on-click="clearNotifications()" style="cursor:pointer;">Alle gelesen</span></div>' +
+            NotifCenter.items.slice(0, 30).map((n, i) => '<div class="dropdown-item" style="white-space:normal; line-height:1.3;" data-notif-idx="' + Number(i) + '" data-on-click="openNotification(Number(this.dataset.notifIdx))"><strong>' + escapeHtml(n.icon) + ' ' + escapeHtml(n.title) + '</strong><br><span style="font-size:0.72rem; color:var(--text-secondary);">' + escapeHtml(n.body) + '</span></div>').join('');
     }
     NotifCenter.unread = 0; updateNotifBadge();
 }
@@ -232,11 +232,11 @@ function renderProfileList(activeName) {
         const safeName = escExtrasAttr(p.name);
         const actions = p.is_default ? '' : (
             '<span class="profile-row-actions">' +
-            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" onclick="event.stopPropagation(); renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Umbenennen"'}>✏️</button>` +
-            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" onclick="event.stopPropagation(); deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Löschen"'}>🗑️</button>` +
+            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" data-on-click="event.stopPropagation(); renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Umbenennen"'}>✏️</button>` +
+            `<button type="button" class="profile-icon-btn" data-profile-name="${safeName}" data-on-click="event.stopPropagation(); deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Löschen"'}>🗑️</button>` +
             '</span>'
         );
-        return `<div class="dropdown-item profile-row-item ${p.active ? 'is-active' : ''}" data-profile-name="${safeName}" onclick="switchProfile(this.dataset.profileName)" title="${p.active ? 'Aktiv' : 'Wechseln'}${p.has_soul ? ' • SOUL.md vorhanden' : ''}">` +
+        return `<div class="dropdown-item profile-row-item ${p.active ? 'is-active' : ''}" data-profile-name="${safeName}" data-on-click="switchProfile(this.dataset.profileName)" title="${p.active ? 'Aktiv' : 'Wechseln'}${p.has_soul ? ' • SOUL.md vorhanden' : ''}">` +
             `<span class="profile-row-main">${p.active ? '🟢' : '⚪'} ${escapeHtml(p.name)}${p.is_default ? ' (Standard)' : ''}${p.has_soul ? ' <span title="SOUL.md vorhanden">🧠</span>' : ''}</span>` +
             actions +
             '</div>';
@@ -609,7 +609,7 @@ async function runChatSearch() {
         if (!d.ok) { countEl.textContent = 'Fehler: ' + (d.error || '?'); return; }
         const results = d.results || [];
         countEl.textContent = results.length + ' Treffer';
-        resBox.innerHTML = results.map(h => '<div class="dropdown-item" style="white-space:normal;" data-mid="' + Number(h.message_id || 0) + '" data-sid="' + escapeHtml(h.session_id) + '" onclick="jumpToSearchResult(Number(this.dataset.mid), this.dataset.sid)"><strong>' + escapeHtml(h.session_id) + '</strong> <span style="font-size:0.7rem; color:var(--text-secondary);">[' + escapeHtml(h.role) + ']</span><br><span style="font-size:0.75rem;">' + escapeHtml(h.snippet) + '</span></div>').join('') || '<div style="padding:0.6rem; font-size:0.8rem; color:var(--text-secondary);">Keine Treffer</div>';
+        resBox.innerHTML = results.map(h => '<div class="dropdown-item" style="white-space:normal;" data-mid="' + Number(h.message_id || 0) + '" data-sid="' + escapeHtml(h.session_id) + '" data-on-click="jumpToSearchResult(Number(this.dataset.mid), this.dataset.sid)"><strong>' + escapeHtml(h.session_id) + '</strong> <span style="font-size:0.7rem; color:var(--text-secondary);">[' + escapeHtml(h.role) + ']</span><br><span style="font-size:0.75rem;">' + escapeHtml(h.snippet) + '</span></div>').join('') || '<div style="padding:0.6rem; font-size:0.8rem; color:var(--text-secondary);">Keine Treffer</div>';
         resBox.style.display = 'block';
     } catch (e) { countEl.textContent = 'Fehler: ' + e.message; }
 }
@@ -966,7 +966,7 @@ function renderSubagentMatrix(mountId) {
                 <select class="input-select" data-matrix-field="profile">${profOptions}</select>
                 <input type="text" class="input-text" data-matrix-field="model" value="${escapeHtml(r.model || '')}" placeholder="Modell (leer = Profil)">
                 <select class="input-select" data-matrix-field="toolset">${tsOptions}</select>
-                <button type="button" class="btn-outline" style="padding:0.28rem 0.5rem;" data-mount-id="${escExtrasAttr(mountId)}" data-matrix-idx="${Number(idx)}" onclick="deleteSubagentMatrixRow(this.dataset.mountId, Number(this.dataset.matrixIdx))" title="Regel entfernen">🗑️</button>
+                <button type="button" class="btn-outline" style="padding:0.28rem 0.5rem;" data-mount-id="${escExtrasAttr(mountId)}" data-matrix-idx="${Number(idx)}" data-on-click="deleteSubagentMatrixRow(this.dataset.mountId, Number(this.dataset.matrixIdx))" title="Regel entfernen">🗑️</button>
                 <input type="text" class="input-text subagent-matrix-row-inst" data-matrix-field="instructions" value="${escExtrasAttr(r.instructions || '')}" placeholder="Optionale Rollen-Anweisung für den Subagenten (z. B. Fokus, Ausgabeformat)...">
             </div>
         `;
@@ -980,9 +980,9 @@ function renderSubagentMatrix(mountId) {
                     <div class="card-hint">Verknüpft Aufgaben-Typen (z. B. Lesen, Analyse, Coding, Review) mit einem Profil (inkl. dessen <code>SOUL.md</code>/Modell) und Toolset. Der Master-Agent nutzt passende Rollen automatisch via <code>delegate_task</code>.</div>
                 </div>
                 <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" onclick="addSubagentMatrixRow(this.dataset.mountId)">➕ Regel</button>
-                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" onclick="resetSubagentMatrixDefault(this.dataset.mountId)">↺ Standard</button>
-                    <button type="button" class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-mount-id="${escExtrasAttr(mountId)}" onclick="saveSubagentMatrixFromMount(this.dataset.mountId)">💾 Matrix speichern</button>
+                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" data-on-click="addSubagentMatrixRow(this.dataset.mountId)">➕ Regel</button>
+                    <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" data-on-click="resetSubagentMatrixDefault(this.dataset.mountId)">↺ Standard</button>
+                    <button type="button" class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-mount-id="${escExtrasAttr(mountId)}" data-on-click="saveSubagentMatrixFromMount(this.dataset.mountId)">💾 Matrix speichern</button>
                 </div>
             </div>
             <div class="subagent-matrix-table">
@@ -1027,7 +1027,7 @@ async function renderAgentsPanel() {
         list.forEach(it => { (groups[it.parent_session_id || '?'] = groups[it.parent_session_id || '?'] || []).push(it); });
         tree.innerHTML = Object.entries(groups).map(([pid, items]) => '<div style="border:1px solid var(--border); border-radius:8px; padding:0.6rem;">' +
             '<div style="font-weight:bold; font-size:0.85rem; margin-bottom:0.4rem;">📌 Parent-Session: ' + escapeHtml(pid) + '</div>' +
-            items.map(it => '<div class="dropdown-item" style="white-space:normal;" data-sid="' + escExtrasAttr(it.child_session_id || '') + '" onclick="openAgentSession(this.dataset.sid)">' +
+            items.map(it => '<div class="dropdown-item" style="white-space:normal;" data-sid="' + escExtrasAttr(it.child_session_id || '') + '" data-on-click="openAgentSession(this.dataset.sid)">' +
                 '<strong>' + agentStatusIcon(it.status) + ' ' + escapeHtml(String(it.goal || String(it.id || '').slice(0, 12)).slice(0, 90)) + '</strong><br>' +
                 '<span style="font-size:0.7rem; color:var(--text-secondary);">→ ' + escapeHtml(it.child_session_id || '?') + ' (' + escapeHtml(it.status || 'unknown') + ')</span></div>').join('') +
             '</div>').join('');
@@ -1084,12 +1084,12 @@ async function renderGoalsPanel() {
                                 ${verif}
                             </div>
                             <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
-                                ${!isDone ? `<button class="btn-send" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'step')">▶ Schritt</button>` : ''}
-                                ${!isDone ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'complete')">✅ Abschließen</button>` : ''}
-                                ${!isDone && !isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'pause')">⏸ Pause</button>` : ''}
-                                ${isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'resume')">▶ Fortsetzen</button>` : ''}
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gsid="${escapeHtml(g.session_id || '')}" onclick="openAgentSession(this.dataset.gsid)">↗ Session</button>
-                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem; color:var(--danger);" data-gid="${escapeHtml(g.id)}" onclick="goalAction(this.dataset.gid, 'delete')">🗑️</button>
+                                ${!isDone ? `<button class="btn-send" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" data-on-click="goalAction(this.dataset.gid, 'step')">▶ Schritt</button>` : ''}
+                                ${!isDone ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" data-on-click="goalAction(this.dataset.gid, 'complete')">✅ Abschließen</button>` : ''}
+                                ${!isDone && !isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" data-on-click="goalAction(this.dataset.gid, 'pause')">⏸ Pause</button>` : ''}
+                                ${isPaused ? `<button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gid="${escapeHtml(g.id)}" data-on-click="goalAction(this.dataset.gid, 'resume')">▶ Fortsetzen</button>` : ''}
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-gsid="${escapeHtml(g.session_id || '')}" data-on-click="openAgentSession(this.dataset.gsid)">↗ Session</button>
+                                <button class="btn-outline" style="padding:2px 8px; font-size:0.72rem; color:var(--danger);" data-gid="${escapeHtml(g.id)}" data-on-click="goalAction(this.dataset.gid, 'delete')">🗑️</button>
                             </div>
                         </div>
                     </div>`;
@@ -1102,7 +1102,7 @@ async function renderGoalsPanel() {
                         <h3 style="margin:0; font-size:1rem;">🎯 Autonome Ziele (Goals)</h3>
                         <p style="margin:0.15rem 0 0; font-size:0.76rem; color:var(--text-secondary);">Langzeit-Ziele mit Budget-Grenzen, optionalem Verifikationsbefehl und automatischem Wakeup.</p>
                     </div>
-                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" onclick="refreshGoalsPanel()">🔄 Ziele aktualisieren</button>
+                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" data-on-click="refreshGoalsPanel()">🔄 Ziele aktualisieren</button>
                 </div>
                 <div class="card" style="padding:0.75rem; margin-bottom:0.75rem;">
                     <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.5rem; margin-bottom:0.5rem;">
@@ -1110,9 +1110,9 @@ async function renderGoalsPanel() {
                         <input type="text" id="goal-new-verify" class="input-text" placeholder="Optional: Verify-Command (z. B. cargo test)">
                     </div>
                     <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
-                        <input type="text" id="goal-new-objective" class="input-text" placeholder="Konkrete Zielsetzung / Definition of Done" style="flex:1; min-width:220px;" onkeydown="if(event.key==='Enter') createGoalFromPanel()">
+                        <input type="text" id="goal-new-objective" class="input-text" placeholder="Konkrete Zielsetzung / Definition of Done" style="flex:1; min-width:220px;" data-on-keydown="if(event.key==='Enter') createGoalFromPanel()">
                         <input type="number" id="goal-new-steps" class="input-text" value="10" min="1" max="500" style="width:76px;" title="Max. Schritte">
-                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" onclick="createGoalFromPanel()">➕ Ziel anlegen</button>
+                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" data-on-click="createGoalFromPanel()">➕ Ziel anlegen</button>
                     </div>
                 </div>
                 <div id="agents-goals-list">${rowsHtml}</div>
@@ -1211,16 +1211,16 @@ async function renderSessionInboxPanel() {
                         <h3 style="margin:0; font-size:1rem;">📨 Session-Inbox &amp; Inter-Agent-DM</h3>
                         <p style="margin:0.15rem 0 0; font-size:0.76rem; color:var(--text-secondary);">Nachrichten an laufende Sessions werden live eingespeist; sonst persistent in die Inbox zugestellt.</p>
                     </div>
-                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" onclick="refreshSessionInbox()">🔄 Aktualisieren</button>
+                    <button class="btn-outline" style="font-size:0.74rem; padding:3px 9px;" data-on-click="refreshSessionInbox()">🔄 Aktualisieren</button>
                 </div>
                 <div class="card" style="padding:0.7rem; margin-bottom:0.65rem;">
                     <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
                         <input type="text" id="inbox-target-sid" class="input-text" value="${escapeHtml(targetSid)}" placeholder="Ziel-Session-ID" style="width:190px; font-family:monospace;">
-                        <input type="text" id="inbox-msg-input" class="input-text" placeholder="Nachricht / Hinweis an Ziel-Session…" style="flex:1; min-width:200px;" onkeydown="if(event.key==='Enter') sendSessionInboxFromPanel()">
+                        <input type="text" id="inbox-msg-input" class="input-text" placeholder="Nachricht / Hinweis an Ziel-Session…" style="flex:1; min-width:200px;" data-on-keydown="if(event.key==='Enter') sendSessionInboxFromPanel()">
                         <label style="font-size:0.74rem; color:var(--text-secondary); display:flex; align-items:center; gap:0.25rem; cursor:pointer;">
                             <input type="checkbox" id="inbox-interrupt-chk"> ⚡ Interrupt
                         </label>
-                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" onclick="sendSessionInboxFromPanel()">📨 Senden</button>
+                        <button class="btn-send" style="padding:0.4rem 0.9rem; font-size:0.78rem;" data-on-click="sendSessionInboxFromPanel()">📨 Senden</button>
                     </div>
                 </div>
                 <div id="agents-inbox-list">${listHtml}</div>
@@ -1409,7 +1409,7 @@ function renderPickerList(filter) {
     const items = pickerSessions.filter(s => !f || ((s.title || '') + ' ' + s.id).toLowerCase().includes(f));
     if (!items.length) { list.innerHTML = '<div style="color:var(--text-secondary); font-size:0.78rem; padding:0.5rem;">Keine Session gefunden.</div>'; return; }
     list.innerHTML = items.map((s, i) => `
-        <div class="session-item ${i === 0 ? 'active' : ''}" data-pidx="${i}" data-session-id="${escExtrasAttr(s.id)}" onclick="pickerSelect(this.dataset.sessionId)" style="cursor:pointer;">
+        <div class="session-item ${i === 0 ? 'active' : ''}" data-pidx="${i}" data-session-id="${escExtrasAttr(s.id)}" data-on-click="pickerSelect(this.dataset.sessionId)" style="cursor:pointer;">
             <div class="session-item-title">${escapeHtml(s.title || s.id)}</div>
             <span class="session-count-badge" style="${s.message_count ? '' : 'display:none'}">${s.message_count}</span>
         </div>`).join('');
@@ -1441,13 +1441,13 @@ async function ccAppendMaintenanceCard(pane) {
     card.style.marginTop = '1rem';
     card.innerHTML = '<div class="cc-rank-title">🔧 WARTUNG & IMPORT (Phase 4)</div>' +
         '<div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.6rem;">' +
-        '<button class="btn-outline" onclick="ccReindexFts()">🔄 FTS-Index neu aufbauen</button>' +
-        '<button class="btn-outline" onclick="ccShowIntegrity()">🩺 Integritätsbericht</button>' +
-        '<button class="btn-outline" onclick="runMaintenanceBackup(\'cc-maint-output\')">💾 Backup erstellen</button>' +
-        '<button class="btn-outline" onclick="runMaintenanceOptimize(\'cc-maint-output\')">🧹 DB optimieren</button></div>' +
+        '<button class="btn-outline" data-on-click="ccReindexFts()">🔄 FTS-Index neu aufbauen</button>' +
+        '<button class="btn-outline" data-on-click="ccShowIntegrity()">🩺 Integritätsbericht</button>' +
+        '<button class="btn-outline" data-on-click="runMaintenanceBackup(\'cc-maint-output\')">💾 Backup erstellen</button>' +
+        '<button class="btn-outline" data-on-click="runMaintenanceOptimize(\'cc-maint-output\')">🧹 DB optimieren</button></div>' +
         '<div style="display:flex; gap:0.5rem; align-items:center;">' +
         '<input type="text" id="cc-import-path" class="input-text" placeholder="Pfad zu state.db (Import)" style="flex:1; font-size:0.75rem;">' +
-        '<button class="btn-outline" onclick="ccImportStateDb()">📥 Sessions importieren</button></div>' +
+        '<button class="btn-outline" data-on-click="ccImportStateDb()">📥 Sessions importieren</button></div>' +
         '<pre id="cc-maint-output" style="margin-top:0.6rem; font-size:0.7rem; color:var(--text-secondary); white-space:pre-wrap; max-height:180px; overflow-y:auto;"></pre>';
     pane.appendChild(card);
 }
@@ -1518,7 +1518,7 @@ async function loadSystemDiagnostics() {
                 <span class="diag-tile-label">At-Rest Secrets</span>
                 <span class="${sec.enabled && secPlainTotal === 0 ? 'diag-pill-ok' : 'diag-pill-warn'}">${sec.enabled ? `🔐 Aktiv (${secBackend})` : '🔓 Klartext'}</span>
                 <span style="font-size:0.7rem;color:var(--text-secondary);">Verschl.: ${secEncTotal} · Klartext: ${secPlainTotal}</span>
-                ${needsEncryptBtn ? `<button class="btn-outline" style="margin-top:0.25rem; font-size:0.7rem; padding:2px 8px;" onclick="encryptSecretsNow()">🔒 Jetzt verschlüsseln</button>` : ''}
+                ${needsEncryptBtn ? `<button class="btn-outline" style="margin-top:0.25rem; font-size:0.7rem; padding:2px 8px;" data-on-click="encryptSecretsNow()">🔒 Jetzt verschlüsseln</button>` : ''}
             </div>
             <div class="diag-tile">
                 <span class="diag-tile-label">Provider Health</span>

@@ -17,13 +17,13 @@ mod gui;
 
 pub(crate) use hermes_installer::{
     APP_VERSION, InstallerArgs, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
-    canonicalize_install_dir, cli_bin_name, desktop_bin_name, ensure_no_symlink_components,
-    extract_exe_from_command_line, graphify_venv_bin,
+    canonicalize_install_dir, cli_bin_name, desktop_bin_name, detect_prompt_guard_models,
+    ensure_no_symlink_components, extract_exe_from_command_line, graphify_venv_bin,
     install_binaries_atomic, install_timestamp_tag, is_valid_existing_install_dir,
-    make_reinstall_backup_dir, parse_args, parse_node_version_output,
-    should_overwrite_on_reinstall, should_skip_bundled_artifact, state_dest,
-    validate_remote_server_url, validate_remote_token,
-    voice_venv_dir, voice_venv_python,
+    make_reinstall_backup_dir, normalize_prompt_guard_variant, parse_args,
+    parse_node_version_output, should_overwrite_on_reinstall, should_skip_bundled_artifact,
+    state_dest, validate_remote_server_url, validate_remote_token, voice_venv_dir,
+    voice_venv_python,
 };
 #[cfg(any(windows, test))]
 pub(crate) use hermes_installer::{escape_ps_single_quoted, strip_windows_verbatim_prefix};
@@ -84,6 +84,8 @@ pub(crate) struct InstallConfig {
     pub with_node: bool,
     pub with_voice: bool,
     pub with_graphify: bool,
+    pub with_prompt_guard: bool,
+    pub prompt_guard_variant: String,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
     pub no_extras: bool,
@@ -378,8 +380,16 @@ pub(crate) fn perform_install(
 
     // ── 5. Desktop-Shortcut / .desktop Starter (best-effort) ────────────────
     let desktop_exe = install_dir.join(desktop_bin_name());
+    let workspace_dir = state_root.join("workspace");
+    let _ = fs::create_dir_all(&workspace_dir);
+    let shortcut_wd = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| workspace_dir.clone());
     if cfg.create_shortcut {
-        match create_desktop_shortcut(&desktop_exe, &install_dir) {
+        match create_desktop_shortcut(&desktop_exe, &shortcut_wd) {
             Ok(path) => on_progress(96, &format!("✔ Desktop-Verknüpfung: {}", path.display())),
             Err(e) => on_progress(96, &format!("⚠ Desktop-Verknüpfung übersprungen: {e}")),
         }
@@ -448,6 +458,8 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         with_node: cli.with_node,
         with_voice: cli.with_voice,
         with_graphify: cli.with_graphify,
+        with_prompt_guard: cli.with_prompt_guard,
+        prompt_guard_variant: cli.prompt_guard_variant.clone(),
         with_wireshark: cli.with_wireshark,
         with_ghidra: cli.with_ghidra,
         no_extras: cli.no_extras,
@@ -607,6 +619,7 @@ fn main() -> Result<()> {
             && !cli.with_node
             && !cli.with_voice
             && !cli.with_graphify
+            && !cli.with_prompt_guard
             && !cli.with_wireshark
             && !cli.with_ghidra
             && !cli.no_extras
@@ -1886,11 +1899,105 @@ fn setup_optional_tools(
     }
 
     if let Some(gdir) = detect_ghidra_dir(state_root) {
-        on_progress(94, &format!("✔ Ghidra erkannt: {}", gdir.display()));
+        on_progress(91, &format!("✔ Ghidra erkannt: {}", gdir.display()));
     } else if cfg.with_ghidra || (cfg.interactive_extras && ask_yes_no("Optional: Ghidra SRE + Temurin JDK 21 für Reverse Engineering installieren?")) {
         install_ghidra_bundle(state_root, on_progress);
     } else {
-        on_progress(94, "• Ghidra übersprungen.");
+        on_progress(91, "• Ghidra übersprungen.");
+    }
+
+    setup_prompt_guard_optional(state_root, install_dir, cfg, on_progress);
+}
+
+fn setup_prompt_guard_optional(
+    state_root: &Path,
+    install_dir: &Path,
+    cfg: &InstallConfig,
+    on_progress: &mut dyn FnMut(u8, &str),
+) {
+    let (has_22m, has_86m) = detect_prompt_guard_models(state_root);
+    let variant = normalize_prompt_guard_variant(&cfg.prompt_guard_variant);
+    let already_ready = match variant {
+        "22m" => has_22m,
+        "both" => has_22m && has_86m,
+        _ => has_86m,
+    };
+    if already_ready {
+        on_progress(
+            94,
+            &format!(
+                "✔ Llama Prompt Guard 2 ({variant}) bereits installiert ({}).",
+                state_root.join("models").display()
+            ),
+        );
+        return;
+    }
+    let should_download = cfg.with_prompt_guard
+        || (cfg.interactive_extras
+            && ask_yes_no(
+                "Optional: Llama Prompt Guard 2 (86M Web-/Dokument-Schutz, ~1,06 GB Safetensors) jetzt herunterladen?",
+            ));
+    if !should_download {
+        on_progress(94, "• Llama Prompt Guard 2 übersprungen (später via UI oder `hermes security prompt-guard download`).");
+        return;
+    }
+
+    let hermes_bin = install_dir.join(cli_bin_name());
+    if !hermes_bin.is_file() {
+        on_progress(
+            94,
+            "⚠ Llama Prompt Guard 2 Download übersprungen (hermes CLI-Binary nicht gefunden).",
+        );
+        return;
+    }
+
+    let variants: &[&str] = if variant == "both" {
+        &["22m", "86m"]
+    } else {
+        &[variant]
+    };
+    for v in variants {
+        if (*v == "22m" && has_22m) || (*v == "86m" && has_86m) {
+            on_progress(94, &format!("✔ Llama Prompt Guard 2 ({v}) bereits vorhanden."));
+            continue;
+        }
+        on_progress(
+            93,
+            &format!("⏳ Lade Llama Prompt Guard 2 ({v}) Safetensors (Web-/Dokument-Schutz)…"),
+        );
+        #[cfg(windows)]
+        let mut cmd = spawn_silent_command(hermes_bin.to_string_lossy().as_ref());
+        #[cfg(not(windows))]
+        let mut cmd = Command::new(&hermes_bin);
+        let output = cmd
+            .args(["security", "prompt-guard", "download", "--variant", v])
+            .env("RUSTY_HERMES_HOME", state_root)
+            .stdin(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                on_progress(
+                    95,
+                    &format!("✔ Llama Prompt Guard 2 ({v}) erfolgreich installiert."),
+                );
+            }
+            Ok(out) => {
+                let err_tail = String::from_utf8_lossy(&out.stderr);
+                let msg = err_tail.lines().last().unwrap_or("Offline oder Netzwerkfehler").trim();
+                on_progress(
+                    95,
+                    &format!(
+                        "⚠ Llama Prompt Guard 2 ({v}) konnte nicht geladen werden ({msg}) — offline jederzeit nachholbar in Einstellungen → Sicherheit → Prompt Guard 2."
+                    ),
+                );
+            }
+            Err(e) => {
+                on_progress(
+                    95,
+                    &format!("⚠ Llama Prompt Guard 2 ({v}) Startfehler: {e}"),
+                );
+            }
+        }
     }
 }
 
@@ -2195,19 +2302,20 @@ fn setup_optional_tools(
     }
 
     if let Some(gdir) = detect_ghidra_dir(state_root) {
-        on_progress(94, &format!("✔ Ghidra erkannt: {}", gdir.display()));
+        on_progress(91, &format!("✔ Ghidra erkannt: {}", gdir.display()));
     } else if cfg.with_ghidra || (cfg.interactive_extras && ask_yes_no("Optional: Einrichtungshinweis für Ghidra anzeigen?")) {
         on_progress(
-            94,
+            91,
             &format!(
                 "ℹ Ghidra nicht gefunden — OpenJDK 21 installieren und offizielles ZIP nach {} entpacken (oder GHIDRA_INSTALL_DIR setzen).",
                 state_root.join("tools").display()
             ),
         );
     } else {
-        on_progress(94, "• Ghidra übersprungen.");
+        on_progress(91, "• Ghidra übersprungen.");
     }
 
+    setup_prompt_guard_optional(state_root, install_dir, cfg, on_progress);
     register_linux_runtime_paths(install_dir, state_root, on_progress);
 }
 
@@ -2422,6 +2530,30 @@ mod wp71b_tests {
         let b = parse_args(&args(["prog", "--with-whisper", "--no-extras"]));
         assert!(b.with_voice);
         assert!(b.no_extras);
+
+        let c = parse_args(&args(["prog", "--with-prompt-guard", "--prompt-guard-variant", "22m"]));
+        assert!(c.with_prompt_guard);
+        assert_eq!(c.prompt_guard_variant, "22m");
+
+        let d = parse_args(&args(["prog", "--prompt-guard-variant=both"]));
+        assert!(d.with_prompt_guard);
+        assert_eq!(d.prompt_guard_variant, "both");
+    }
+
+    #[test]
+    fn detect_prompt_guard_models_checks_required_files() {
+        let root = std::env::temp_dir().join(format!("hermes_inst_pg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(detect_prompt_guard_models(&root), (false, false));
+
+        let dir86 = root.join("models").join("prompt-guard-2-86m");
+        fs::create_dir_all(&dir86).unwrap();
+        fs::write(dir86.join("model.safetensors"), vec![0u8; 2048]).unwrap();
+        fs::write(dir86.join("tokenizer.json"), "{".repeat(120)).unwrap();
+        fs::write(dir86.join("config.json"), r#"{"model_type":"deberta-v2"}"#).unwrap();
+
+        assert_eq!(detect_prompt_guard_models(&root), (false, true));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -19,8 +19,8 @@ Dieses Kapitel dokumentiert den **verifizierten aktuellen Code- und Modulstand**
 | `hermes-gateway` | Modularisierter Axum REST/SSE/WS + JSON-RPC + ACP + MCP Server + Desktop-Bridge | `lib.rs`, `gateway_server/*` (16 Module, Default-Loopback-Auth), `desktop_bridge`, `rpc/`, `acp_server`, `mcp_server`, `skills_hub`, `updater` (+Nix), `i18n`, `dashboard_api`, `runs_api`, `goals_api`, `kanban_supervisor`, `pairing`, `webhooks`, `local_models/`, `pty_api`, `audio_api`, `tests` |
 | `hermes-cli` | CLI-Binary (`hermes`): 84 Top-Level-Subcommands (inkl. `sessions export|fork`, `soak`, local-first `debug share`) | `main.rs`, `*_cli.rs`, `openclaw_migrate.rs` |
 | `hermes-tui` | Ratatui-TUI (`[HH:MM]`-Zeitstempel, `/fork`, `/export`) + Multi-Protokoll-Sprite-Renderer | `app.rs`, `client.rs`, `render.rs`, `state.rs`, `sprite.rs` |
-| `hermes-desktop` | Native `tao`/`wry` WebView-Shell + modulare Web-UI (24 JS-Module, 139-Key-i18n, Zeitstempel, Export & Forking) | `main.rs`, `shell.rs`, `ui/index.html`, `ui/js/*.js`, `tests/ui_controllers_test.mjs` |
-| `hermes-installer` | Windows/Linux-Offline-Installer & Remote-Agent | `lib.rs`, `main.rs` |
+| `hermes-desktop` | Native `tao`/`wry` WebView-Shell + modulare Web-UI (26 JS-Module inkl. `csp-events.js` & `backend-hub.js`, `0` inline `on*=`, 139-Key-i18n, Zeitstempel, Export & Forking) | `main.rs`, `shell.rs`, `ui/index.html`, `ui/js/*.js`, `tests/ui_controllers_test.mjs` |
+| `hermes-installer` | Windows/Linux-Offline-Installer (inkl. `--with-prompt-guard` & Win32-GUI) & Remote-Agent | `lib.rs`, `main.rs`, `gui.rs` |
 | `hermes-dev-tools` | Workspace-Audit, Alignment-Gate, Test-Controller & Ed25519-Signierung | `main.rs` |
 | `hermes-testkit` | Test-Harness (`GatewayRig`, `GoldenRun`, `MockProvider`, `cli_golden`) | `gateway_rig.rs`, `cli_golden.rs`, `mock_provider.rs` |
 

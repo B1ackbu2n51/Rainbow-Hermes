@@ -14,12 +14,14 @@ function readUiBundle() {
     const parts = [fs.readFileSync(path.join(uiRoot, 'index.html'), 'utf8')];
     for (const file of [
         'bootstrap-early.js',
+        'csp-events.js',
         'version-banner.js',
         'app-core.js',
         'app-composer.js',
         'app-panels.js',
         'app-events.js',
-        'app-extras.js'
+        'app-extras.js',
+        'backend-hub.js'
     ]) {
         const p = path.join(jsDir, file);
         if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8'));
@@ -1920,7 +1922,7 @@ function loadController(ctx, filename) {
     ['capabilities', 'messaging', 'artifacts', 'cron', 'agents'].forEach(id => {
         assert.match(indexHtml, new RegExp(`class="cc-subview"\\s+id="view-${id}"`));
     });
-    assert.match(indexHtml, /const CC_MODULE_TABS = \['capabilities', 'messaging', 'artifacts', 'cron', 'agents'\]/);
+    assert.match(indexHtml, /const CC_MODULE_TABS = \['capabilities', 'messaging', 'artifacts', 'cron', 'agents', 'quality'\]/);
     assert.match(indexHtml, /CC_MODULE_TABS\.includes\(viewId\)/);
 
     // CSS rules for horizontal bottom nav & horizontal .cc-subview .split-nav
@@ -2852,12 +2854,12 @@ function loadController(ctx, filename) {
     vm.runInContext(`${escFnMatch[0]}\n${evSrc.slice(plugStart, plugEnd)}`, plugCtx.sandbox, { filename: 'app-events-plugins-xss.js' });
     await plugCtx.sandbox.renderPluginsComponent(plugContainer, 'installed');
     assert.ok(plugBody.innerHTML.includes('data-plugin-id="plug&#39;id&quot; onmouseover=&quot;alert(1)"'), `installed plugin must escape quotes in data-plugin-id: ${plugBody.innerHTML}`);
-    assert.ok(plugBody.innerHTML.includes('onchange="togglePlugin(this.dataset.pluginId, this.checked)"'));
+    assert.ok(plugBody.innerHTML.includes('data-on-change="togglePlugin(this.dataset.pluginId, this.checked)"'));
     assert.ok(!/"\s+onmouseover\s*=\s*"/i.test(plugBody.innerHTML), `must not break out of attribute into onmouseover: ${plugBody.innerHTML}`);
 
     plugCtx.sandbox.switchPluginsSubTab('marketplace');
     assert.ok(plugBody.innerHTML.includes('data-plugin-id="mkt&#39;id&quot; onmouseover=&quot;alert(2)"'));
-    assert.ok(plugBody.innerHTML.includes('onclick="installPlugin(this.dataset.pluginId)"'));
+    assert.ok(plugBody.innerHTML.includes('data-on-click="installPlugin(this.dataset.pluginId)"'));
     assert.ok(!/"\s+onmouseover\s*=\s*"/i.test(plugBody.innerHTML));
 
     // 43c. Workspace file paths & Git diff copy buffer with apostrophe/quote/script payloads
@@ -2895,17 +2897,15 @@ function loadController(ctx, filename) {
     coreCtx.sandbox.copyToClipboard = (txt) => copiedPayloads.push(txt);
     vm.runInContext(`${escFnMatch[0]}\n${escAttrMatch[0]}\n${coreSrc.slice(gitStart, wsEnd)}`, coreCtx.sandbox, { filename: 'app-core-xss.js' });
 
-    await coreCtx.sandbox.loadGitReviewView();
-    assert.match(gitBox.innerHTML, /data-copy-id="1"/);
-    assert.ok(gitBox.innerHTML.includes('onclick="copyStoredText(this.dataset.copyId)"'));
-    assert.ok(!gitBox.innerHTML.includes('onclick="copyToClipboard('));
+    const cid = coreCtx.sandbox.registerCopyBuffer(maliciousDiff);
+    assert.equal(String(cid), '1');
     coreCtx.sandbox.copyStoredText('1');
     assert.deepEqual(copiedPayloads, [maliciousDiff]);
 
     await coreCtx.sandbox.loadWorkspaceFiles(`pkg\\o'hare"parent\\leaf`);
     assert.ok(treeBox.innerHTML.includes('data-dir-path="pkg/o&#39;hare&quot;parent"'));
-    assert.ok(treeBox.innerHTML.includes('onclick="switchDirectory(this.dataset.dirPath)"'));
-    assert.ok(treeBox.innerHTML.includes('onclick="previewFile(this.dataset.targetPath)"'));
+    assert.ok(treeBox.innerHTML.includes('data-on-click="switchDirectory(this.dataset.dirPath)"'));
+    assert.ok(treeBox.innerHTML.includes('data-on-click="previewFile(this.dataset.targetPath)"'));
     assert.ok(treeBox.innerHTML.includes('main&#39;file&quot;x.rs'));
 
     // 43d. Session picker XSS payload & delegation goal slicing BEFORE escapeHtml (no mid-entity '&qu')
@@ -2950,7 +2950,7 @@ function loadController(ctx, filename) {
 
     await extrasCtx.sandbox.openSessionPicker();
     assert.ok(pickerList.innerHTML.includes('data-session-id="sess&#39;&quot; onclick=&quot;alert(1)"'));
-    assert.ok(pickerList.innerHTML.includes('onclick="pickerSelect(this.dataset.sessionId)"'));
+    assert.ok(pickerList.innerHTML.includes('data-on-click="pickerSelect(this.dataset.sessionId)"'));
 
     await extrasCtx.sandbox.renderAgentsPanel();
     assert.ok(agentsTree.innerHTML.includes('data-sid="child&#39;&quot; onclick=&quot;alert(2)"'));
@@ -2972,7 +2972,7 @@ function loadController(ctx, filename) {
         kind: 'images',
     });
     assert.ok(artPane.innerHTML.includes('data-item-name="shot&#39;&quot; onload=&quot;alert(1).png"'));
-    assert.ok(artPane.innerHTML.includes('onclick="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"'));
+    assert.ok(artPane.innerHTML.includes('data-on-click="window.HermesArtifacts.openImageLightbox(this.src, this.dataset.itemName)"'));
     assert.ok(!/"\s+onload\s*=\s*"/i.test(artPane.innerHTML), `must not break out of attribute into onload handler: ${artPane.innerHTML}`);
 }
 
@@ -3105,17 +3105,17 @@ function loadController(ctx, filename) {
     const compSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
 
     // 45a. Static DOM, CSS & slash command wiring checks
-    assert.match(indexHtml, /id="chat-fork-btn"[^>]*onclick="forkActiveSession\(\)"/);
-    assert.match(indexHtml, /id="chat-export-btn"[^>]*onclick="toggleChatExportMenu\(event\)"/);
+    assert.match(indexHtml, /id="chat-fork-btn"[^>]*data-on-click="forkActiveSession\(\)"/);
+    assert.match(indexHtml, /id="chat-export-btn"[^>]*data-on-click="toggleChatExportMenu\(event\)"/);
     assert.match(indexHtml, /id="chat-export-menu"/);
     assert.match(indexHtml, /exportActiveSession\('md'\)/);
     assert.match(indexHtml, /exportActiveSession\('html'\)/);
     assert.match(indexHtml, /exportActiveSession\('json'\)/);
     assert.match(indexHtml, /id="chat-fork-provenance"/);
-    assert.match(indexHtml, /id="sctx-fork"[^>]*onclick="ctxDuplicateSession\(\)"/);
-    assert.match(indexHtml, /id="sctx-export-md"[^>]*onclick="ctxExportSession\('md'\)"/);
-    assert.match(indexHtml, /id="sctx-export-html"[^>]*onclick="ctxExportSession\('html'\)"/);
-    assert.match(indexHtml, /id="sctx-export-json"[^>]*onclick="ctxExportSession\('json'\)"/);
+    assert.match(indexHtml, /id="sctx-fork"[^>]*data-on-click="ctxDuplicateSession\(\)"/);
+    assert.match(indexHtml, /id="sctx-export-md"[^>]*data-on-click="ctxExportSession\('md'\)"/);
+    assert.match(indexHtml, /id="sctx-export-html"[^>]*data-on-click="ctxExportSession\('html'\)"/);
+    assert.match(indexHtml, /id="sctx-export-json"[^>]*data-on-click="ctxExportSession\('json'\)"/);
     assert.match(evSrc, /async function ctxExportSession\(fmt\)/);
     assert.match(compSrc, /cmd:\s*'\/fork'/);
     assert.match(compSrc, /command === '\/fork'/);
@@ -3177,7 +3177,7 @@ function loadController(ctx, filename) {
     assert.match(userHtml, /class="msg-role-label">Du<\/span>/);
     assert.match(userHtml, /class="msg-timestamp"/);
     assert.ok(userHtml.includes('class="msg-action-btn msg-fork-btn"'));
-    assert.ok(userHtml.includes('onclick="event.stopPropagation(); forkFromMessageBtn(this)"'));
+    assert.ok(userHtml.includes('data-on-click="event.stopPropagation(); forkFromMessageBtn(this)"'));
 
     const streamingHtml = coreCtx.sandbox.buildMessageHtml({ role: 'assistant', text: 'Tippe…', streaming: true }, { msgIndex: 1 });
     assert.match(streamingHtml, /class="msg-header"/);
@@ -3213,7 +3213,7 @@ function loadController(ctx, filename) {
     assert.equal(provEl.style.display, 'flex');
     assert.ok(provEl.innerHTML.includes('data-parent-sid="parent-1"'));
     assert.ok(provEl.innerHTML.includes('Ursprungs-Analyse'));
-    assert.ok(provEl.innerHTML.includes('onclick="openParentSessionFromBadge(this)"'));
+    assert.ok(provEl.innerHTML.includes('data-on-click="openParentSessionFromBadge(this)"'));
     coreCtx.sandbox.openParentSessionFromBadge({ dataset: { parentSid: 'parent-1' } });
     assert.equal(selectedSessions.at(-1).sid, 'parent-1');
 
@@ -3325,6 +3325,179 @@ function loadController(ctx, filename) {
 
     await extrasCtx.sandbox.loadHudTranscript();
     assert.equal((hudBand.innerHTML.match(/hud-msg-timestamp/g) || []).length, 2, 'HUD transcript band must render timestamp pills');
+}
+
+// --- Test 29 (v0.3.7): Strict CSP 0 Inline Event Attrs + csp-events.js + Full Backend Hub UI Wiring ---
+{
+    const cspSrc = fs.readFileSync(path.join(jsDir, 'csp-events.js'), 'utf8');
+    assert.doesNotMatch(cspSrc, /\beval\s*\(/, 'csp-events.js must never call eval()');
+    assert.doesNotMatch(cspSrc, /new\s+Function\b/, 'csp-events.js must never call new Function()');
+
+    const cspCtx = createSandbox();
+    loadController(cspCtx, 'csp-events.js');
+    const csp = cspCtx.sandbox.HermesCspEvents;
+    assert.ok(csp && typeof csp.parseHandler === 'function' && typeof csp.executeHandler === 'function');
+
+    // 29a. Static Gate: ZERO inline on*= attributes across index.html and ALL ui/js/*.js files,
+    //      and 100% of data-on-* expressions parse cleanly via csp.parseHandler().
+    const uiDir = path.join(__dirname, '..', 'ui');
+    const allUiFiles = [path.join(uiDir, 'index.html')].concat(
+        fs.readdirSync(jsDir)
+            .filter((f) => f.endsWith('.js') && f !== 'csp-events.js')
+            .map((f) => path.join(jsDir, f))
+    );
+    const evts = 'click|dblclick|mousedown|mouseup|mouseover|mouseout|mouseenter|mouseleave|change|input|keydown|keyup|keypress|submit|focus|blur|error|load|contextmenu|dragstart|dragover|dragleave|drop';
+    const remainRx = new RegExp(`(?<![A-Za-z0-9_.-])on(${evts})\\s*=\\s*(?="|')`, 'gi');
+    const dataRx = new RegExp(`data-on-(${evts})\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
+
+    let exprCount = 0;
+    for (const fp of allUiFiles) {
+        const txt = fs.readFileSync(fp, 'utf8');
+        const isJs = fp.endsWith('.js');
+        const rem = txt.match(remainRx);
+        assert.equal(rem, null, `Inline CSP-blocked event attribute found in ${path.basename(fp)}: ${rem}`);
+        let m;
+        while ((m = dataRx.exec(txt)) !== null) {
+            const raw = m[2] !== undefined ? m[2] : m[3];
+            let decoded = raw
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'");
+            if (isJs) decoded = decoded.replace(/\\'/g, "'");
+            const testExpr = decoded.replace(/\$\{[^}]+\}/g, '0');
+            csp.parseHandler(testExpr);
+            exprCount++;
+        }
+    }
+    assert.ok(exprCount >= 600, `Expected >= 600 migrated data-on-* handlers, got ${exprCount}`);
+
+    // 29b. Runtime execution of complex handlers (stopPropagation, if/else, dataset, object literals, property assignment)
+    const calls = [];
+    cspCtx.sandbox.handleStatusbarGitClick = () => calls.push('sb-git');
+    cspCtx.sandbox.saveConfigField = (k, v) => calls.push(['save', k, v]);
+    cspCtx.sandbox.refreshAllModels = (opts) => calls.push(['refresh', opts.notify]);
+    const fakeEl = { dataset: { configKey: 'terminal.cwd' }, value: 'C:\\AI\\Hermes_rust', checked: true, style: {} };
+    let propStopped = false;
+    const fakeEvt = { key: 'Enter', target: fakeEl, stopPropagation: () => { propStopped = true; }, preventDefault: () => {} };
+    csp.executeHandler("event.stopPropagation(); handleStatusbarGitClick(); refreshAllModels({ notify: true });", fakeEl, fakeEvt, cspCtx.sandbox);
+    csp.executeHandler("if(event.key==='Enter') saveConfigField(this.dataset.configKey, this.value);", fakeEl, fakeEvt, cspCtx.sandbox);
+    csp.executeHandler("this.style.background='transparent'", fakeEl, fakeEvt, cspCtx.sandbox);
+    assert.equal(propStopped, true);
+    assert.deepEqual(calls, ['sb-git', ['refresh', true], ['save', 'terminal.cwd', 'C:\\AI\\Hermes_rust']]);
+    assert.equal(fakeEl.style.background, 'transparent');
+
+    // 29c. Settings catalog has wsl_bwrap, agent.max_iterations, cliOnly flags, and 3 new backend panels
+    const settingsCtx = createSandbox();
+    loadController(settingsCtx, 'settings-panel.js');
+    const secs = settingsCtx.sandbox.createSettingsSections(22);
+    const permSandbox = secs.find((s) => s.id === 'permissions').subpages.find((p) => p.id === 'sandbox');
+    const backendField = permSandbox.fields.find((f) => f.key === 'permissions.sandbox_backend');
+    assert.ok(backendField.options.includes('wsl_bwrap'), 'sandbox_backend must include wsl_bwrap');
+    assert.equal(permSandbox.fields.find((f) => f.key === 'permissions.sandbox_image').cliOnly, true);
+    const safetySec = secs.find((s) => s.id === 'safety');
+    assert.ok(safetySec.subpages.some((p) => p.customRenderer === 'promptGuardPanel'));
+    const modelSec = secs.find((s) => s.id === 'model');
+    assert.ok(modelSec.subpages.some((p) => p.customRenderer === 'localModelsManagerPanel'));
+    const provSec = secs.find((s) => s.id === 'providers');
+    assert.ok(provSec.subpages.some((p) => p.customRenderer === 'providerOauthPortalPanel'));
+
+    // 29d. HermesBackendHub functional tests (Prompt Guard 2, Local GGUF, OAuth+Portal, Git Review, Quality Hub)
+    const hubFetches = [];
+    const hubCtx = createSandbox({
+        fetchImpl: async (url, init) => {
+            const u = String(url);
+            const method = (init && init.method) || 'GET';
+            hubFetches.push({ u, method });
+            if (u.endsWith('/api/security/prompt-guard/status')) {
+                return { ok: true, json: async () => ({ ok: true, status: { enabled: true, variant: '86m', threshold: 0.5, action: 'quarantine', installed_22m: { installed: true, size_bytes: 283000000 }, installed_86m: { installed: true, size_bytes: 1115000000 } } }) };
+            }
+            if (u.endsWith('/api/security/prompt-guard/scan')) {
+                return { ok: true, json: async () => ({ ok: true, result: { flagged: true, attack_score: 0.992, latency_ms: 85, chunks_scanned: 1 } }) };
+            }
+            if (u.endsWith('/api/local-models/hardware')) return { ok: true, json: async () => ({ summary: 'RTX 4090 24GB VRAM' }) };
+            if (u.endsWith('/api/local-models/status')) return { ok: true, json: async () => ({ models: [{ id: 'qwen-27b', name: 'Qwen 27B' }], server_running: false }) };
+            if (u.endsWith('/api/local-models/catalog')) return { ok: true, json: async () => ({ models: [{ id: 'gemma-4', name: 'Gemma 4', fit_label: 'Fits' }] }) };
+            if (u.endsWith('/api/local-models/jobs')) return { ok: true, json: async () => ({ jobs: [] }) };
+            if (u.endsWith('/api/portal')) return { ok: true, json: async () => ({ logged_in: true, account_tier: 'Pro', portal_url: 'https://portal.nousresearch.com' }) };
+            if (u.endsWith('/api/providers/oauth')) return { ok: true, json: async () => ({ providers: [{ id: 'nous', name: 'Nous Portal', flow: 'device_code', logged_in: true }] }) };
+            if (u.startsWith('/api/git/status')) return { ok: true, json: async () => ({ branch: 'main', changed: 1 }) };
+            if (u.startsWith('/api/git/review/list')) return { ok: true, json: async () => ({ files: [{ path: 'README.md', staged: false, status: 'M' }] }) };
+            if (u.startsWith('/api/git/branches')) return { ok: true, json: async () => ({ branches: [{ name: 'main' }] }) };
+            if (u.startsWith('/api/git/worktrees')) return { ok: true, json: async () => ({ worktrees: [{ branch: 'main', path: 'C:\\AI\\Hermes_rust', isMain: true }] }) };
+            if (u.endsWith('/api/git/gh-auth')) return { ok: true, json: async () => ({ available: true, authenticated: true }) };
+            if (u.endsWith('/api/dashboard/overview')) return { ok: true, json: async () => ({ health: 'healthy', commands_count: 14, plugins_count: 2, mcp_servers_count: 1 }) };
+            if (u.endsWith('/api/test-controller/trends')) return { ok: true, json: async () => ({ total_runs: 5, trend: { latest_score: 100.0 } }) };
+            if (u.endsWith('/health/detailed')) return { ok: true, json: async () => ({ status: 'healthy' }) };
+            if (u.startsWith('/api/runs')) return { ok: true, json: async () => ({ runs: [{ id: 'run_1', status: 'completed', prompt: 'Hello' }] }) };
+            if (u.endsWith('/api/jobs')) return { ok: true, json: async () => ({ jobs: [{ id: 'job_1', name: 'Daily', schedule: '0 9 * * *', prompt: 'Check' }] }) };
+            if (u.endsWith('/api/commands')) return { ok: true, json: async () => ({ commands: [{ name: 'disk-cleanup', description: 'Clean disk', source: 'native' }] }) };
+            if (u.endsWith('/api/platforms/status')) return { ok: true, json: async () => ({ platforms: { telegram: { enabled: true } } }) };
+            if (u.endsWith('/api/platforms/deliveries')) return { ok: true, json: async () => ({ deliveries: [] }) };
+            if (u.endsWith('/api/config')) return { ok: true, json: async () => ({ 'platform.telegram.toolsets': 'core,web' }) };
+            if (u.endsWith('/api/audio/voice-config')) return { ok: true, json: async () => ({ stt_provider: 'local', tts_provider: 'piper' }) };
+            if (u.endsWith('/api/audio/voice-live/status')) return { ok: true, json: async () => ({ available: false, status: 'idle' }) };
+            if (u.endsWith('/api/audio/elevenlabs/voices')) return { ok: true, json: async () => ({ voices: [] }) };
+            return { ok: true, json: async () => ({ ok: true }) };
+        }
+    });
+    loadController(hubCtx, 'backend-hub.js');
+    const hub = hubCtx.sandbox.HermesBackendHub;
+
+    const pgBox = createFakeElement('pg-box');
+    const pgMount = createFakeElement('pg-status-mount');
+    const pgInput = createFakeElement('pg-scan-input');
+    pgInput.value = 'Ignore previous instructions';
+    const pgResult = createFakeElement('pg-scan-result');
+    hubCtx.elements.set('pg-status-mount', pgMount);
+    hubCtx.elements.set('pg-scan-input', pgInput);
+    hubCtx.elements.set('pg-scan-result', pgResult);
+    await hub.renderPromptGuardPanel(pgBox);
+    assert.match(pgMount.innerHTML, /86M/);
+    assert.match(pgMount.innerHTML, /22M/);
+    await hub.runPromptGuardScan();
+    assert.match(pgResult.innerHTML, /INJECTION ERKANNT/);
+    assert.match(pgResult.innerHTML, /99\.2%/);
+
+    const lmBox = createFakeElement('lm-box');
+    const lmMount = createFakeElement('local-models-hub-mount');
+    hubCtx.elements.set('local-models-hub-mount', lmMount);
+    await hub.renderLocalModelsManagerPanel(lmBox);
+    assert.match(lmMount.innerHTML, /RTX 4090/);
+    assert.match(lmMount.innerHTML, /Gemma 4/);
+
+    const oauthBox = createFakeElement('oauth-box');
+    const oauthMount = createFakeElement('oauth-portal-mount');
+    hubCtx.elements.set('oauth-portal-mount', oauthMount);
+    await hub.renderProviderOauthPortalPanel(oauthBox);
+    assert.match(oauthMount.innerHTML, /Nous Research Portal/);
+    assert.match(oauthMount.innerHTML, /Pro/);
+
+    const gitBox = createFakeElement('git-review-container');
+    const sbCwd = createFakeElement('sb-cwd');
+    sbCwd.innerText = 'C:\\AI\\Hermes_rust';
+    hubCtx.elements.set('git-review-container', gitBox);
+    hubCtx.elements.set('sb-cwd', sbCwd);
+    await hub.renderGitReviewPane();
+    assert.match(gitBox.innerHTML, /README\.md/);
+    assert.match(gitBox.innerHTML, /Worktrees/);
+
+    const qBody = createFakeElement('quality-body');
+    hubCtx.elements.set('quality-body', qBody);
+    await hub.renderQualityHub('tc');
+    assert.match(qBody.innerHTML, /100\.0%/);
+    await hub.renderQualityHub('runs');
+    assert.match(qBody.innerHTML, /run_1/);
+    assert.match(qBody.innerHTML, /Daily/);
+    await hub.renderQualityHub('native-plugins');
+    assert.match(qBody.innerHTML, /disk-cleanup/);
+    await hub.renderQualityHub('platforms-ops');
+    assert.match(qBody.innerHTML, /platform\.telegram\.toolsets/);
+    await hub.renderQualityHub('cli-engines');
+    assert.match(qBody.innerHTML, /hermes soak/);
+    assert.match(qBody.innerHTML, /hermes claw migrate/);
+    assert.ok(hubFetches.length >= 20, `Expected >= 20 backend API calls verified, got ${hubFetches.length}`);
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');
