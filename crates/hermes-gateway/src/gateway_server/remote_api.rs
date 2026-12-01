@@ -15,7 +15,9 @@ impl GatewayServer {
         State(state): State<AppState>,
     ) -> Json<serde_json::Value> {
         let session = state.remote_manager.create_token().await;
-        let (primary, _) = Self::get_lan_ips();
+        let (primary, _) = tokio::task::spawn_blocking(Self::get_lan_ips)
+            .await
+            .unwrap_or_else(|_| (None, Vec::new()));
         let host_ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());
         // M-10: Tatsächlicher Gateway-Port statt harter 8808
         let host_url = format!("http://{}:{}", host_ip, state.port);
@@ -283,11 +285,16 @@ impl GatewayServer {
             ));
         }
         // M-10: Tatsächlicher Gateway-Port statt harter 8808 (relevant bei Port-Fallback)
-        let server = query.server.unwrap_or_else(|| {
-            let (primary, _) = Self::get_lan_ips();
-            let ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());
-            format!("http://{}:{}", ip, state.port)
-        });
+        let server = match query.server {
+            Some(s) => s,
+            None => {
+                let (primary, _) = tokio::task::spawn_blocking(Self::get_lan_ips)
+                    .await
+                    .unwrap_or_else(|_| (None, Vec::new()));
+                let ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());
+                format!("http://{}:{}", ip, state.port)
+            }
+        };
         if !is_valid_remote_server_url(&server) {
             return axum::response::IntoResponse::into_response((
                 axum::http::StatusCode::BAD_REQUEST,

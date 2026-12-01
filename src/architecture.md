@@ -9,13 +9,13 @@
 | `hermes-state` | SQLite-Layer (WAL + 4 Read-Connections, FTS5 + Vektor-Embeddings mit RRF, Multi-Profile-Isolation `TASK_PROFILE_DB`, DPAPI / ChaCha20-Poly1305 AEAD Secrets, `spawn-ledger.json`) |
 | `hermes-providers` | Inferenz-Anbindung für **40 Provider**: OpenAI Chat Completions & Responses API, Anthropic Messages, Gemini / Vertex AI, AWS Bedrock SigV4, LM Studio, Ollama, vLLM, Custom-Endpoints, lokale Discovery |
 | `hermes-skills` | Skill-Discovery, Store, Hub-Quellen (`skills.sh`, GitHub-Taps, ClawHub), statischer Risiko-Scanner (`skills_guard`) & Curator |
-| `hermes-pm` | Paketverwaltung (`lock`/`install`/`environments`/`downloader`) für `hermes pm` |
-| `hermes-plugins` | Native Plugin-Auswahl (`PluginSelection`) & Python-Bridge (`BridgeClient`, stdio JSON-RPC) |
-| `hermes-tools` | **77 registrierte Tools in 59 Toolsets**: Shell/Process-Registry + SSH/Modal/Daytona/Vercel, File-Ops, 7 Web-APIs + Scraper, Code-Kernel, CDP & Cloud Browser, Windows UIA & Linux Computer-Use, Kanban (15), Audio, Vision, TTS, Image/Video-Gen, Comms |
-| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop`, `turn_loop`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `skills_runtime`, `delegation_matrix`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, `loop_guard`, `eval_batch`, `rl_env`) |
+| `hermes-pm` | Paketverwaltung (`lock`/`install`/`resolver`/`termux`/`environments`/`downloader`) für `hermes pm` |
+| `hermes-plugins` | Native Plugins (`disk-cleanup`, `security-guidance`), `PluginSelection` & Python-Bridge (`BridgeClient`, stdio JSON-RPC) |
+| `hermes-tools` | **77 registrierte Tools in 59 Toolsets** (inkl. Pro-Plattform-Filterung & Nous-Hermes-Parser): Shell/Process-Registry + SSH/Modal/Daytona/Vercel, File-Ops, 7 Web-APIs + Scraper, Code-Kernel, CDP & Cloud Browser, Windows UIA & Linux Computer-Use, Kanban (15), Audio, Vision, TTS, Image/Video-Gen, Comms |
+| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop`, `turn_loop`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `skills_runtime`, `delegation_matrix`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, `loop_guard`, `alignment`, `test_controller`, `command_registry`, `native_plugins`, `eval_batch`, `rl_env`) |
 | `hermes-platforms` | **16 native Chat-Plattform-Runtimes** (Telegram, Discord, Slack, Matrix, Signal, E-Mail, WhatsApp/Cloud, Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX) |
-| `hermes-gateway` | Modularisierter Axum-Server (`gateway_server/*` 16 Module: REST/SSE/WS, `token_gate` 5 Auth-Modi, MCP-Server/-Client, ACP, Cron, Remote, Goals, Kanban, LM-Monitor, PTY, Audio, Ed25519-Updater) + `rpc/` + `api_parity` |
-| `hermes-tui` / `hermes-cli` / `hermes-desktop` / `hermes-installer` / `hermes-dev-tools` | Endbenutzer-Binaries (TUI, 81-Subcommand CLI inkl. OpenClaw/Batch/Eval/RL, WebView-Desktop, Windows/Linux-Offline-Installer, Dev-Audit & Signierung) |
+| `hermes-gateway` | Modularisierter Axum-Server (`gateway_server/*` 16 Module: REST/SSE/WS, `token_gate` 5 Auth-Modi, MCP-Server/-Client, ACP, Cron, Remote, Goals, Kanban, LM-Monitor, PTY, Audio, `i18n`, `dashboard_api`, Ed25519-/Nix-Updater) + `rpc/` + `api_parity` |
+| `hermes-tui` / `hermes-cli` / `hermes-desktop` / `hermes-installer` / `hermes-dev-tools` | Endbenutzer-Binaries (TUI + Sprite-Renderer, 83-Subcommand CLI inkl. OpenClaw/Batch/Eval/RL/Alignment/Test-Controller, WebView-Desktop, Windows/Linux-Offline-Installer, Dev-Audit, Test-Controller & Signierung) |
 | `hermes-testkit` | Test-Harness: `GatewayRig` / `GoldenRun` / `MockProvider` / `cli_golden` (test-only) |
 
 ## Datenfluss (Chat-Turn)

@@ -25,10 +25,27 @@ use hermes_types::{Message, Role, ToolCall};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// A-01: Constructs a structured tool-failure pair when a parallel `JoinSet` task panics or is cancelled.
+pub fn build_parallel_task_failure(func_name: &str) -> (String, String) {
+    (
+        "Fehler: Paralleler Tool-Task abgebrochen/abgestürzt".to_string(),
+        json!({
+            "ok": false,
+            "error": format!("Tool '{}' task failed or was cancelled", func_name)
+        })
+        .to_string(),
+    )
+}
+
+/// A-08: Strips any residual `<tool_call>`/`<function_calls>`/`<tool_use>` tags from final assistant text.
+pub fn sanitize_final_response_text(cleaned_content: &str) -> String {
+    hermes_tools::tool_call_parser::separate_text_and_calls(cleaned_content).0
+}
+
 /// Neutralisiert Prompt-Injection-Rahmenmarker in Out-of-Band-Steer- & Inter-Agent-Inbox-Texten
 /// und begrenzt die Textlänge (max. 8.192 Zeichen), damit Peer-/User-Strings keine
 /// System-Envelope-Grenzen fälschen können.
-pub(crate) fn sanitize_oob_envelope_text(raw: &str) -> String {
+pub fn sanitize_oob_envelope_text(raw: &str) -> String {
     let mut cleaned: String = raw
         .chars()
         .filter(|c| *c != '\0')
@@ -262,8 +279,9 @@ impl AgentLoop {
             .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
         // WP-0.1: config-gesteuerte Guardrails für die Tool-Ausführung (Permissions/Security/Browser-Einstellungen)
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        // M-07 + WP-1.1: Toolset-Toggles und optionales Upstream-Toolset aus den Einstellungen
-        let selection = Self::select_run_tools(&configs)?;
+        // M-07 + WP-1.1 + A-15a: Toolset-Toggles, optionales Upstream-Toolset und Plattform-Filterung
+        let session_platform = crate::tool_schemas::infer_session_platform(session_id, &configs);
+        let selection = Self::select_run_tools_for_platform(&configs, session_platform.as_deref())?;
         let mut allowed_tools = selection.allowed_tools;
         let mut tools = selection.tools;
 
@@ -570,6 +588,21 @@ impl AgentLoop {
                 system_prompt.push_str("\n\nDENKTIEFE: Denke gründlich und mehrstufig durch (Chain-of-Thought), bevor du antwortest oder Tools aufrufst. Prüfe Annahmen, Alternativen und mögliche Fehlerquellen.");
             }
             _ => {} // medium → Standardverhalten des Modells
+        }
+
+        // A-04: Optional `<tools>...</tools>` XML prompt injection for pure ChatML Nous-Hermes models
+        let tools_injection_mode = configs
+            .get("tools.injection_mode")
+            .map(String::as_str)
+            .unwrap_or("openai");
+        if tools_injection_mode.eq_ignore_ascii_case("hermes_xml")
+            || tools_injection_mode.eq_ignore_ascii_case("both")
+        {
+            system_prompt = crate::prompt::inject_hermes_tools_into_prompt(
+                &system_prompt,
+                &tools,
+                tools_injection_mode,
+            );
         }
 
         let mut api_messages = Vec::new();
@@ -901,12 +934,13 @@ impl AgentLoop {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
         if (mention_opts.allow_files || mention_opts.allow_git)
             && let Some((mention_block, mention_labels)) =
-                context_mentions::resolve_mentions_block_with_options(
+                context_mentions::resolve_mentions_async(
                     effective_prompt,
                     &mention_base_dir,
                     &guardrails,
                     mention_opts,
                 )
+                .await
         {
             if let Some(last_user) = api_messages
                 .iter_mut()
@@ -1170,7 +1204,11 @@ impl AgentLoop {
                 && (last_prompt_tokens > comp_cfg.threshold_tokens()
                     || compression::estimate_api_messages_tokens(&api_messages) > comp_cfg.threshold_tokens())
                 && let Some((head_end, tail_start, turns_text)) =
-                    compression::plan_in_turn_api_compaction(&api_messages, &comp_cfg)
+                    compression::plan_in_turn_api_compaction_with_observed(
+                        &api_messages,
+                        &comp_cfg,
+                        Some(last_prompt_tokens as usize),
+                    )
             {
                 let mut in_turn_comp_cancelled = false;
                 let summary_opt = if context_engine == "default" {
@@ -1270,9 +1308,11 @@ impl AgentLoop {
                 budget_hint_sent = true;
             }
 
-            // F-04: Tools werden in jedem regulären Schritt übergeben; nur im finalen
-            // Zusammenfassungs-Schritt (`step == max_steps`) werden sie deaktiviert.
-            let tools_to_pass: Option<&[Value]> = if is_final_summary_step {
+            // F-04 + A-04: Tools werden in jedem regulären Schritt übergeben; nur im finalen
+            // Zusammenfassungs-Schritt (`step == max_steps`) oder bei reinem `hermes_xml`-Modus deaktiviert.
+            let tools_to_pass: Option<&[Value]> = if is_final_summary_step
+                || tools_injection_mode.eq_ignore_ascii_case("hermes_xml")
+            {
                 None
             } else {
                 Some(&tools[..])
@@ -1625,7 +1665,7 @@ impl AgentLoop {
                             for tc in &parsed {
                                 tcs.push(text_call_to_json(tc));
                             }
-                            if !tcs.is_empty() && !is_final_summary_step {
+                            if !tcs.is_empty() || plain != cleaned_content {
                                 text_plain = Some(plain);
                             }
                         }
@@ -1774,14 +1814,26 @@ impl AgentLoop {
                                                 (offset, res)
                                             });
                                         }
-                                        let mut completed: Vec<(usize, (String, String))> = vec![(0, (String::new(), String::new())); meta.len()];
+                                        let mut completed: Vec<Option<(String, String)>> = vec![None; meta.len()];
                                         while let Some(joined) = join_set.join_next().await {
-                                            if let Ok((offset, res)) = joined {
-                                                completed[offset] = (offset, res);
+                                            match joined {
+                                                Ok((offset, res)) => {
+                                                    if offset < completed.len() {
+                                                        completed[offset] = Some(res);
+                                                    }
+                                                }
+                                                Err(join_err) => {
+                                                    tracing::error!(
+                                                        error = %join_err,
+                                                        "Paralleler Tool-Task abgebrochen oder abgestürzt"
+                                                    );
+                                                }
                                             }
                                         }
                                         for (offset, call_id, func_name, _) in meta {
-                                            let (input_summary, output) = std::mem::take(&mut completed[offset].1);
+                                            let (input_summary, output) = completed[offset]
+                                                .take()
+                                                .unwrap_or_else(|| build_parallel_task_failure(&func_name));
                                             if is_tool_failure(&input_summary, &output) {
                                                 step_error_sigs.push(format!(
                                                     "{}::{}",
@@ -1881,8 +1933,13 @@ impl AgentLoop {
                                 tc_idx += 1;
                             }
 
-                            let error_sig = if !step_had_success && !step_error_sigs.is_empty() {
-                                Some(step_error_sigs.join("|"))
+                            // A-17: Fehler-Signatur auch bei gemischten Batches (partial success) an LoopGuard weitergeben.
+                            let error_sig = if !step_error_sigs.is_empty() {
+                                if !step_had_success {
+                                    Some(step_error_sigs.join("|"))
+                                } else {
+                                    step_error_sigs.first().cloned()
+                                }
                             } else {
                                 None
                             };
@@ -1945,7 +2002,9 @@ impl AgentLoop {
                             continue;
                         }
 
-                        final_response = cleaned_content;
+                        // A-08: Residual <tool_call>/<function_calls>/<tool_use> Tags auch im final_summary_step strippen.
+                        final_response = text_plain
+                            .unwrap_or_else(|| sanitize_final_response_text(&cleaned_content));
                         break;
                     } else {
                         final_response = "Modell lieferte keine Antwort.".to_string();

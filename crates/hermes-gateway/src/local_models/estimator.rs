@@ -492,7 +492,7 @@ mod tests {
     fn ctx_bytes_scales_linearly_for_full_layers() {
         let p = dense_profile(0, 131_072);
         // 32 layers x 1024 B/token x q8 factor (0.53125) x window.
-        let expect = (32f64 * (1024u64 as f64) * KV_Q8_FACTOR * 65_536.0) as u64;
+        let expect = (32f64 * 1024_f64 * KV_Q8_FACTOR * 65_536.0) as u64;
         assert_eq!(ctx_bytes(&p, 65_536), expect);
     }
 

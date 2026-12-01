@@ -9,6 +9,7 @@
 pub mod app;
 pub mod client;
 pub mod render;
+pub mod sprite;
 pub mod state;
 
 #[cfg(test)]

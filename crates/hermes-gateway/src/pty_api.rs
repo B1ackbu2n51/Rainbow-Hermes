@@ -359,12 +359,18 @@ impl PtyRegistry {
         out
     }
 
-    /// Alle Sessions beenden (Shutdown-Hygiene; wird nicht automatisch aufgerufen).
+    /// Alle Sessions beenden (Shutdown-Hygiene).
     pub fn kill_all(&self) {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         for s in map.values() {
             s.kill();
         }
+    }
+}
+
+impl Drop for PtyRegistry {
+    fn drop(&mut self) {
+        self.kill_all();
     }
 }
 
@@ -1069,7 +1075,22 @@ impl Drop for PtySession {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Console::ClosePseudoConsole;
+            if self.exit_code.load(Ordering::Acquire) < 0 {
+                self.kill();
+            }
             if let Some(h) = self.handles.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if self
+                    .pc_closed
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                    && h.h_pc != 0
+                {
+                    // SAFETY: PSEUDOCONSOLE-Handle gehört zu dieser Session.
+                    unsafe {
+                        ClosePseudoConsole(h.h_pc);
+                    }
+                }
                 // h_process wurde vom Watcher-Thread geschlossen (oder ist noch offen,
                 // wenn der Prozess läuft — dann wartet der Watcher weiter auf dem Arc).
                 // SAFETY: Handles gehören zu dieser Session.

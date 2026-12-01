@@ -281,7 +281,9 @@ impl InferenceProvider {
         if let Some(t) = tools
             && !t.is_empty()
         {
-            body["tools"] = json!(t);
+            let mut sanitized = t.to_vec();
+            crate::schema_sanitizer::sanitize_tool_schemas_in_place(&mut sanitized);
+            body["tools"] = json!(sanitized);
         }
 
         let mut req = self.client.post(&url).json(&body);
@@ -429,7 +431,9 @@ impl InferenceProvider {
         if let Some(t) = tools
             && !t.is_empty()
         {
-            body["tools"] = json!(t);
+            let mut sanitized = t.to_vec();
+            crate::schema_sanitizer::sanitize_tool_schemas_in_place(&mut sanitized);
+            body["tools"] = json!(sanitized);
         }
 
         let mut req = self.client.post(&url).json(&body);
@@ -553,14 +557,24 @@ impl InferenceProvider {
                     let slot = tool_calls.entry(idx).or_insert_with(|| {
                         json!({"type": "function", "id": "", "function": {"name": "", "arguments": ""}})
                     });
-                    if let Some(id) = tc["id"].as_str() {
+                    if let Some(id) = tc["id"].as_str()
+                        && !id.is_empty()
+                    {
                         slot["id"] = json!(id);
                     }
-                    if let Some(name) = tc["function"]["name"].as_str() {
-                        slot["function"]["name"] = json!(name);
-                        if !name.trim().is_empty() && emitted_tool_starts.insert(idx) {
+                    if let Some(name) = tc["function"]["name"].as_str()
+                        && !name.is_empty()
+                    {
+                        let existing = slot["function"]["name"].as_str().unwrap_or("");
+                        if existing.is_empty() || name.starts_with(existing) {
+                            slot["function"]["name"] = json!(name);
+                        } else if existing != name {
+                            slot["function"]["name"] = Value::String(format!("{existing}{name}"));
+                        }
+                        let current_name = slot["function"]["name"].as_str().unwrap_or("");
+                        if !current_name.trim().is_empty() && emitted_tool_starts.insert(idx) {
                             let call_id_now = slot["id"].as_str().unwrap_or("");
-                            callbacks.emit_tool_start(idx, call_id_now, name);
+                            callbacks.emit_tool_start(idx, call_id_now, current_name);
                         }
                     }
                     if let Some(args) = tc["function"]["arguments"].as_str() {

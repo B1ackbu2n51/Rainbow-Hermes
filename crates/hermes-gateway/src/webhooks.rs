@@ -76,7 +76,7 @@ pub fn timestamp_fresh(raw: &str, window_secs: u64) -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    (now - ts).abs() <= window_secs as i64
+    now.abs_diff(ts) <= window_secs
 }
 
 /// Svix-kompatible Signatur (AgentMail / Standard Webhooks): base64-HMAC-SHA256 von
@@ -208,10 +208,119 @@ pub struct OutboundTarget {
     pub timeout_secs: u64,
 }
 
+fn is_blocked_ssrf_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            if v4.is_loopback() {
+                return !allow_loopback;
+            }
+            // Unspecified, private (RFC 1918), link-local / cloud metadata (169.254.0.0/16),
+            // CGNAT (100.64.0.0/10), broadcast, multicast, benchmark (198.18.0.0/15), reserved (240.0.0.0/4)
+            v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                || oct[0] >= 240
+                || oct[0] == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ssrf_ip(std::net::IpAddr::V4(mapped_v4), allow_loopback);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7 (includes fd00:ec2::254)
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+        }
+    }
+}
+
+fn env_allows_webhook_loopback() -> bool {
+    std::env::var("HERMES_WEBHOOK_ALLOW_LOOPBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn validate_outbound_webhook_url_with_opts(url: &str, allow_loopback: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Outbound webhook URL darf nicht leer sein.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Ungültige Outbound-Webhook-URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unerlaubtes URL-Schema '{other}' für Outbound-Webhook (nur http/https)."
+            ));
+        }
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return Err("Outbound-Webhook-URL enthält keinen Hostnamen.".to_string());
+    };
+    let host_str = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let bare_ip = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_str);
+    if let Ok(ip) = bare_ip.parse::<std::net::IpAddr>() {
+        if is_blocked_ssrf_ip(ip, allow_loopback) {
+            return Err(format!(
+                "SSRF-Schutz: Outbound-Webhook-Ziel-IP '{ip}' ist nicht erlaubt."
+            ));
+        }
+        return Ok(());
+    }
+    if host_str.is_empty() {
+        return Err("Outbound-Webhook-Host ist leer.".to_string());
+    }
+    if host_str == "localhost" || host_str.ends_with(".localhost") {
+        if allow_loopback {
+            return Ok(());
+        }
+        return Err(
+            "SSRF-Schutz: Loopback-Host 'localhost' ist für Outbound-Webhooks gesperrt.".to_string(),
+        );
+    }
+    if host_str == "metadata.google.internal"
+        || host_str == "metadata.goog"
+        || host_str == "instance-data"
+        || host_str == "metadata"
+        || host_str.ends_with(".internal")
+        || host_str.ends_with(".local")
+    {
+        return Err(format!(
+            "SSRF-Schutz: Interner/Metadata-Host '{host_str}' ist für Outbound-Webhooks gesperrt."
+        ));
+    }
+    Ok(())
+}
+
+/// Validiert eine Outbound-Webhook-URL gegen SSRF (blockiert Loopback, RFC1918, Link-Local,
+/// Cloud-Metadata, CGNAT & nicht-HTTP(S)-Schemata). `HERMES_WEBHOOK_ALLOW_LOOPBACK=1` schaltet
+/// ausschließlich Loopback-Ziele für lokale Tests frei.
+pub fn validate_outbound_webhook_url(url: &str) -> Result<(), String> {
+    validate_outbound_webhook_url_with_opts(url, env_allows_webhook_loopback())
+}
+
 impl OutboundTarget {
     fn from_value(v: &Value) -> Option<Self> {
         let url = v.get("url")?.as_str()?.to_string();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        if validate_outbound_webhook_url(&url).is_err() {
             return None;
         }
         let events = v
@@ -247,13 +356,22 @@ pub struct WebhookState {
 impl WebhookState {
     /// Erzeugt den State und spawnt den Outbound-Worker (1 Task, bounded Queue).
     pub fn start() -> Self {
+        Self::start_with_loopback(false)
+    }
+
+    pub(crate) fn start_with_loopback(allow_loopback_override: bool) -> Self {
         let outbound_targets: Arc<Mutex<Vec<OutboundTarget>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(256);
         let worker_targets = outbound_targets.clone();
         tokio::spawn(async move {
-            let client = hermes_tools::shared_http_client();
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
             while let Some(event) = rx.recv().await {
-                outbound_deliver(client, &worker_targets, &event).await;
+                let allow_lo = allow_loopback_override || env_allows_webhook_loopback();
+                outbound_deliver(&client, &worker_targets, &event, allow_lo).await;
             }
         });
         Self {
@@ -330,6 +448,7 @@ async fn outbound_deliver(
     client: &reqwest::Client,
     targets: &Arc<Mutex<Vec<OutboundTarget>>>,
     event: &Value,
+    allow_loopback: bool,
 ) {
     let Some(event_name) = event.get("event").and_then(|e| e.as_str()) else {
         return;
@@ -342,6 +461,20 @@ async fn outbound_deliver(
     for target in &snapshot {
         if !target.events.iter().any(|e| e == event_name) {
             continue;
+        }
+        if validate_outbound_webhook_url_with_opts(&target.url, allow_loopback).is_err() {
+            continue;
+        }
+        // DNS-Auflösung vor dem Senden gegen DNS-Rebinding auf interne/Metadata-IPs prüfen.
+        if let Ok(parsed) = reqwest::Url::parse(&target.url)
+            && let Some(host_str) = parsed.host_str()
+        {
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            if let Ok(addrs) = tokio::net::lookup_host((host_str, port)).await
+                && addrs.into_iter().any(|sa| is_blocked_ssrf_ip(sa.ip(), allow_loopback))
+            {
+                continue;
+            }
         }
         for attempt in 0..2u32 {
             if attempt > 0 {
@@ -817,7 +950,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let state = WebhookState::start();
+        let state = WebhookState::start_with_loopback(true);
         state.add_outbound_target(OutboundTarget {
             url: format!("http://127.0.0.1:{port}/hook"),
             events: vec!["test_event".into()],
@@ -855,7 +988,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let state = WebhookState::start();
+        let state = WebhookState::start_with_loopback(true);
         state.add_outbound_target(OutboundTarget {
             url: format!("http://127.0.0.1:{port}/hook"),
             events: vec!["other_event".into()],

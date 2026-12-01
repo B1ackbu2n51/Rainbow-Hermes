@@ -512,24 +512,15 @@ impl ToolExecutor {
         if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
             let _ = g.assign_pid(pid);
         }
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
+        let read_cap = DEFAULT_MAX_BYTES.saturating_mul(4).max(2 * 1024 * 1024);
         let stdout_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf).await;
-            }
-            buf
+            Self::read_pipe_bounded(stdout_pipe, read_cap).await
         });
         let stderr_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf).await;
-            }
-            buf
+            Self::read_pipe_bounded(stderr_pipe, read_cap).await
         });
 
         // M-02: Hard timeout, damit hängende Befehle den Agenten nicht blockieren.
@@ -570,6 +561,33 @@ impl ToolExecutor {
             output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
             exit_code: status.code().unwrap_or(-1),
         })
+    }
+
+    /// Reads up to `cap` bytes from an async child pipe while draining any excess bytes
+    /// without storing them in RAM so the child process cannot deadlock on a full pipe.
+    async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+        mut pipe: Option<R>,
+        cap: usize,
+    ) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let Some(ref mut reader) = pipe else {
+            return buf;
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let keep = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
     }
 
     /// Beschneidet Tool-Ausgaben auf `max_bytes` mit 40% Head / 60% Tail Aufteilung
@@ -750,8 +768,8 @@ mod tests {
 
     #[tokio::test]
     async fn sanitize_child_env_strips_secrets_from_terminal_exec() {
-        static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_TEST_LOCK.lock().await;
         unsafe { std::env::set_var("HERMES_TEST_API_KEY", "super-secret-leak-check") };
         let cmd = if cfg!(target_os = "windows") {
             "Write-Output \"VAL=$($env:HERMES_TEST_API_KEY)\""

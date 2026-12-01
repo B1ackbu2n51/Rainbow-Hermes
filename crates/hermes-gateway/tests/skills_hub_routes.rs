@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Serialisiert die RUSTY_HERMES_HOME-manipulierenden Tests (Env ist prozessglobal).
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
@@ -21,7 +21,7 @@ fn client() -> reqwest::Client {
 
 /// Starts a rig whose skills dir is isolated under a fresh tempdir.
 async fn start_isolated_rig() -> Result<(hermes_testkit::GatewayHandle, TempDir)> {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = ENV_LOCK.lock().await;
     let tmp = TempDir::new().context("temp skills root")?;
     unsafe { std::env::set_var("RUSTY_HERMES_HOME", tmp.path()) };
     let handle = GatewayRig::start()

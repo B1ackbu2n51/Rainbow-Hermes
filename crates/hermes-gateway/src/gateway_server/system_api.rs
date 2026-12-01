@@ -27,6 +27,8 @@ impl AppState {
                     | "browser.chrome_path"
                     | "browser.command"
                     | "terminal.ssh_command"
+                    | "terminal.cwd"
+                    | "artifacts.registered_paths"
                     | "python.executable"
                     | "platforms.python"
                     | "security.master_key"
@@ -776,7 +778,14 @@ impl GatewayServer {
     }
 
     pub(super) async fn system_network_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-        let (primary, interfaces) = Self::get_lan_ips();
+        let (primary, interfaces) = tokio::task::spawn_blocking(Self::get_lan_ips)
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    None,
+                    vec![serde_json::json!({ "name": "Localhost", "ip": "127.0.0.1" })],
+                )
+            });
         // M-10: Tatsächlicher Port statt harter 8808 (relevant bei Port-Fallback)
         let port = state.port;
         let rec_ip = primary.unwrap_or_else(|| "127.0.0.1".to_string());

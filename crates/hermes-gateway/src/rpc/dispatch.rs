@@ -943,28 +943,52 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }
         }
 
-        // ── i18n (eingebetteter Minimal-Katalog) ────────────────────────────
+        // ── i18n (vollständiger DE/EN-Katalog, 1:1-Parität zur Desktop-UI) ──
         "i18n.languages" => rpc_result(
             id,
-            json!({ "ok": true, "languages": ["en", "de"], "default": "de" }),
+            json!({
+                "ok": true,
+                "languages": crate::i18n::supported_languages(),
+                "default": "de"
+            }),
         ),
         "i18n.catalog" => {
-            let lang = param_str(&params, "lang");
-            let catalog: Value = if lang == "en" {
-                json!({
-                    "send": "Send", "stop": "Stop", "new_session": "New session",
-                    "settings": "Settings", "reasoning": "Reasoning", "search": "Search sessions…",
-                })
-            } else {
-                json!({
-                    "send": "Senden", "stop": "Stopp", "new_session": "Neue Session",
-                    "settings": "Einstellungen", "reasoning": "Denkprozess", "search": "Sessions durchsuchen…",
-                })
-            };
+            let raw_lang = param_str(&params, "lang");
+            let norm = crate::i18n::normalize_language(&raw_lang);
+            let catalog = crate::i18n::catalog(norm);
+            let key_count = catalog.len();
             rpc_result(
                 id,
-                json!({ "ok": true, "lang": if lang.is_empty() { "de" } else { lang.as_str() }, "catalog": catalog }),
+                json!({
+                    "ok": true,
+                    "lang": norm,
+                    "key_count": key_count,
+                    "catalog": catalog
+                }),
             )
+        }
+
+        // ── A-15e / A-15h / A-16: Dynamic Commands, Dashboard & Test Controller ──
+        "commands.list" => {
+            let db = state.db.current();
+            let plugin_dirs = GatewayServer::collect_plugin_dirs();
+            let reg = hermes_agent::command_registry::CommandRegistry::for_runtime(
+                Some(&db),
+                &plugin_dirs,
+            );
+            let mut payload = reg.to_json();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_string(), Value::Bool(true));
+            }
+            rpc_result(id, payload)
+        }
+        "dashboard.overview" => rpc_result(id, crate::dashboard_api::build_dashboard_overview(state)),
+        "test_controller.run" => {
+            let report = crate::dashboard_api::run_test_controller_from_params(&params).await;
+            rpc_result(id, report)
+        }
+        "test_controller.trends" => {
+            rpc_result(id, crate::dashboard_api::load_test_controller_trends())
         }
 
         // ── Profiles ────────────────────────────────────────────────────────

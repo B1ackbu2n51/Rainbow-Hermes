@@ -1324,10 +1324,17 @@ fn which_ffmpeg() -> Option<String> {
 }
 
 /// Upstream `_ffmpeg_s16le_mono`: decode any audio to 24 kHz mono s16le via ffmpeg. None when
-/// ffmpeg is absent or fails (upstream raises "ffmpeg is required…" → the caller falls back).
+/// ffmpeg is absent, exceeds the 60s wall-clock timeout or 64 MiB PCM cap, or fails.
 pub fn ffmpeg_s16le_mono(path: &Path) -> Option<(Vec<u8>, u32)> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
+    const FFMPEG_MAX_PCM_BYTES: usize = 64 * 1024 * 1024;
+
     let ffmpeg = which_ffmpeg()?;
-    let output = std::process::Command::new(&ffmpeg)
+    let mut child = std::process::Command::new(&ffmpeg)
         .args([
             "-i",
             &path.to_string_lossy(),
@@ -1341,14 +1348,59 @@ pub fn ffmpeg_s16le_mono(path: &Path) -> Option<(Vec<u8>, u32)> {
             "error",
             "pipe:1",
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
+
+    let mut stdout = child.stdout.take()?;
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_reader = Arc::clone(&exceeded);
+    let reader_handle = std::thread::spawn(move || {
+        let mut pcm = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if pcm.len().saturating_add(n) > FFMPEG_MAX_PCM_BYTES {
+                        exceeded_reader.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    pcm.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        pcm
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        if exceeded.load(Ordering::Relaxed) || started.elapsed() >= FFMPEG_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    };
+
+    let pcm = reader_handle.join().ok()?;
+    if exceeded.load(Ordering::Relaxed) || !status.success() || pcm.is_empty() {
         return None;
     }
-    Some((output.stdout, 24000))
+    Some((pcm, 24000))
 }
 
 /// Upstream `_audio_file_to_pcm`: WAV via the stdlib path, anything else via ffmpeg.
@@ -1428,7 +1480,7 @@ mod tests {
                 "cmdwins": {
                     "type": "command",
                     "command": if std::env::consts::OS == "windows" {
-                        format!("copy /Y {{input_path}} {{output_path}}")
+                        "copy /Y {input_path} {output_path}".to_string()
                     } else {
                         "cp {input_path} {output_path}".to_string()
                     },
@@ -1676,7 +1728,9 @@ mod tests {
         let (pcm, rate) = wav_s16le_mono(&path).expect("valid s16le mono WAV decodes");
         assert_eq!(rate, 24000);
         let decoded: Vec<i16> = pcm
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(decoded, samples);
@@ -1734,7 +1788,7 @@ mod tests {
         );
 
         let err = SttResult::fail("boom", Some("mock".into()));
-        assert_eq!(err.success, false);
+        assert!(!err.success);
         assert_eq!(err.transcript, "");
         assert_eq!(err.to_value()["error"], "boom");
     }

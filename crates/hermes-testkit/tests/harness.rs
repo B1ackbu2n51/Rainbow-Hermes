@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// with HTTP 200, and shuts down without hanging.
 #[tokio::test]
 async fn gateway_rig_serves_status_and_shuts_down() -> Result<()> {
-    let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let handle = GatewayRig::start().await?;
 
         // Isolated state root with a real DB file inside.
@@ -36,7 +36,7 @@ async fn gateway_rig_serves_status_and_shuts_down() -> Result<()> {
     })
     .await
     .map_err(|_| anyhow::anyhow!("gateway rig test timed out (hang?)"))??;
-    Ok(result)
+    Ok(())
 }
 
 /// Test 2: CLI golden — `--help` exits 0 and prints the usage header.

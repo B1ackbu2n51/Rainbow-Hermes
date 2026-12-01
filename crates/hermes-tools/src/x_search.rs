@@ -546,9 +546,8 @@ mod tests {
         // SAFETY: test-only env mutation; this is the only test touching XAI_API_KEY.
         unsafe { std::env::remove_var("XAI_API_KEY") };
         let out = run_x_search(&json!({"query": "rust"})).await;
-        match saved {
-            Some(v) => unsafe { std::env::set_var("XAI_API_KEY", v) },
-            None => {}
+        if let Some(v) = saved {
+            unsafe { std::env::set_var("XAI_API_KEY", v) }
         }
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(
@@ -594,7 +593,7 @@ mod tests {
         assert_eq!(def["type"].as_str().unwrap(), "x_search");
         assert_eq!(def["from_date"].as_str().unwrap(), "2026-01-01");
         assert_eq!(def["to_date"].as_str().unwrap(), "2026-01-31");
-        assert_eq!(def["enable_image_understanding"].as_bool().unwrap(), true);
+        assert!(def["enable_image_understanding"].as_bool().unwrap());
         assert_eq!(active, vec!["from_date".to_string(), "to_date".to_string()]);
 
         // Handle normalization: @ stripped, empties dropped, max 10 enforced.

@@ -182,7 +182,7 @@ where
     while let Some(msg) = ws.next().await {
         match msg {
             Ok(WsMsg::Text(t)) => {
-                let v: Value = serde_json::from_str(&t.to_string()).context("frame JSON")?;
+                let v: Value = serde_json::from_str(t.as_ref()).context("frame JSON")?;
                 if v.get("type").and_then(|x| x.as_str()) == Some(stop_type) {
                     frames.push(v);
                     break;
@@ -223,7 +223,7 @@ where
         match msg {
             Some(Ok(WsMsg::Text(t))) => {
                 return Ok(Some(
-                    serde_json::from_str(&t.to_string()).context("frame JSON")?,
+                    serde_json::from_str(t.as_ref()).context("frame JSON")?,
                 ));
             }
             Some(Ok(WsMsg::Binary(bytes))) => return Ok(Some(json!({ "binary": bytes.len() }))),
@@ -897,7 +897,7 @@ async fn transcribe_stream_live_roundtrip() -> Result<()> {
         let mut frames = Vec::new();
         while let Some(Ok(msg)) = ws.next().await {
             if let WsMsg::Text(t) = msg {
-                let v: Value = serde_json::from_str(&t.to_string()).context("frame JSON")?;
+                let v: Value = serde_json::from_str(t.as_ref()).context("frame JSON")?;
                 frames.push(v);
                 if frames.len() == 3 {
                     break; // three partials collected — now end the utterance
@@ -1023,7 +1023,7 @@ async fn speak_stream_sync_wav_path() -> Result<()> {
             "one sentence → one PCM frame: {frames:?}"
         );
         // The mock maps each text byte to an i16 sample → len*2 bytes of PCM.
-        assert!(binaries[0] > 0 && binaries[0] % 2 == 0, "{frames:?}");
+        assert!(binaries[0] > 0 && binaries[0].is_multiple_of(2), "{frames:?}");
         assert_eq!(
             frames.last().context("no end frame")?["type"],
             "end",
@@ -1103,8 +1103,8 @@ async fn speak_stream_barge_in_stop() -> Result<()> {
         // The server closes without protocol frames: no start/end/fallback may arrive.
         let mut saw_protocol_frame = false;
         while let Some(Ok(msg)) = ws.next().await {
-            if let WsMsg::Text(t) = msg {
-                if serde_json::from_str::<Value>(&t.to_string())
+            if let WsMsg::Text(t) = msg
+                && serde_json::from_str::<Value>(t.as_ref())
                     .map(|v| {
                         matches!(
                             v.get("type").and_then(|x| x.as_str()),
@@ -1112,9 +1112,8 @@ async fn speak_stream_barge_in_stop() -> Result<()> {
                         )
                     })
                     .unwrap_or(false)
-                {
-                    saw_protocol_frame = true;
-                }
+            {
+                saw_protocol_frame = true;
             }
         }
         assert!(

@@ -182,24 +182,22 @@ async fn connect_consent_exec_roundtrip() -> Result<()> {
                     .get(format!("{base2}/api/remote/client/poll?token={token2}"))
                     .send()
                     .await
+                    && let Ok(v) = resp.json::<Value>().await
+                    && v["has_command"] == true
                 {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if v["has_command"] == true {
-                            let cmd_id = v["command"]["id"].as_str().unwrap_or("").to_string();
-                            assert!(!cmd_id.is_empty(), "{v}");
-                            let _ = c
-                                .post(format!("{base2}/api/remote/client/result"))
-                                .json(&json!({
-                                    "token": token2,
-                                    "command_id": cmd_id,
-                                    "output": "hello-from-target",
-                                    "exit_code": 0
-                                }))
-                                .send()
-                                .await;
-                            return;
-                        }
-                    }
+                    let cmd_id = v["command"]["id"].as_str().unwrap_or("").to_string();
+                    assert!(!cmd_id.is_empty(), "{v}");
+                    let _ = c
+                        .post(format!("{base2}/api/remote/client/result"))
+                        .json(&json!({
+                            "token": token2,
+                            "command_id": cmd_id,
+                            "output": "hello-from-target",
+                            "exit_code": 0
+                        }))
+                        .send()
+                        .await;
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

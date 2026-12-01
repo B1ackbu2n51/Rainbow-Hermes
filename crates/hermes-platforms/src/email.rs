@@ -334,9 +334,10 @@ fn match_imap_tag_completion(protocol_line: &str, tag: &str) -> Option<&'static 
     let after_tag = protocol_line.strip_prefix(tag)?.strip_prefix(' ')?;
     for status in ["OK", "NO", "BAD"] {
         if after_tag.eq_ignore_ascii_case(status)
-            || (after_tag.len() > status.len()
-                && after_tag[..status.len()].eq_ignore_ascii_case(status)
-                && after_tag.as_bytes()[status.len()] == b' ')
+            || (after_tag
+                .get(..status.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(status))
+                && after_tag.as_bytes().get(status.len()) == Some(&b' '))
         {
             return Some(status);
         }

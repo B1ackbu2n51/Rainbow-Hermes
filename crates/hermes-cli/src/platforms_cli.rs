@@ -255,49 +255,81 @@ pub enum SlackAction {
 const SLACK_LONG_DESC_MIN: usize = 175;
 const SLACK_LONG_DESC_MAX: usize = 4000;
 
-/// Kuratierte Kernmenge an Hermes-Gateway-Slash-Kommandos.
-///
-/// Dokumentiertes Deferral: Upstream leitet die Liste dynamisch aus `COMMAND_REGISTRY` ab
-/// (`slack_native_slashes()`). Der Rust-Fork hat noch keine solche Registry, daher wird hier eine
-/// stabile, repräsentative Kernmenge erzeugt — das Manifest ist gültiges Slack-JSON.
-const SLACK_SLASHES: &[(&str, &str, &str)] = &[
-    ("hermes", "Hermes Agent (Subkommando + Argumente)", "[subcommand] [args]"),
-    ("btw", "Kurze Frage nebenbei, ohne den aktuellen Kontext zu stören", "[frage]"),
-    ("stop", "Aktuelle Ausführung stoppen", ""),
-    ("model", "Aktives Modell anzeigen oder wechseln", "[modell]"),
-    ("new", "Neue Session starten (Kontext zurücksetzen)", ""),
-    ("help", "Verfügbare Kommandos anzeigen", ""),
-    ("status", "Session-Status anzeigen (Modell, Kontext, CWD)", ""),
-    ("clear", "Chat-History löschen", ""),
-    ("compact", "Kontext komprimieren", ""),
-    ("memory", "Langzeitgedächtnis anzeigen/verwalten", "[show|save|clear]"),
-    ("skills", "Skills verwalten (list/enable/disable)", "[aktion]"),
-    ("tools", "Toolsets anzeigen/toggle", "[name] [true|false]"),
-    ("whoami", "Aktuelle Identität/Konfiguration anzeigen", ""),
-    ("log", "Logging-Stufe wechseln (off/new/all/verbose/log)", "[stufe]"),
-    ("verbose", "Verbose-Modus umschalten", ""),
-    ("yolo", "Auto-Approval-Modus umschalten", ""),
-    ("resume", "Session fortsetzen", "[session-id]"),
-    ("checkpoint", "Message-History-Checkpoint setzen/listen", "[aktion]"),
-];
+/// Standard-Plugin-Verzeichnisse für dynamische Command-Registry-Discovery.
+fn default_plugin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![home_dir().join("plugins")];
+    let sel_dir = hermes_plugins::selection::plugins_dir();
+    if !dirs.contains(&sel_dir) {
+        dirs.push(sel_dir);
+    }
+    let repo_plugins = PathBuf::from("plugins");
+    if repo_plugins.is_dir() && !dirs.contains(&repo_plugins) {
+        dirs.push(repo_plugins);
+    }
+    dirs
+}
 
 /// Baut das vollständige Slack-Manifest (Upstream-Parität: `slack_cli._build_full_manifest`).
+///
+/// A-15e: Leitet die Slash-Kommandos dynamisch aus `CommandRegistry::for_runtime` ab
+/// (inkl. Built-in-Kommandos und dynamisch erkannter Plugin-Kommandos wie `/disk-cleanup`
+/// und `/security-guidance`).
+#[allow(dead_code)]
 fn build_slack_manifest(
     bot_name: &str,
     bot_description: &str,
     messaging_experience: &str,
     long_description: Option<&str>,
 ) -> Result<Value> {
-    let mut slash_entries = Vec::new();
-    for (name, desc, usage) in SLACK_SLASHES {
+    build_slack_manifest_with_db(
+        None,
+        bot_name,
+        bot_description,
+        messaging_experience,
+        long_description,
+    )
+}
+
+/// Baut das vollständige Slack-Manifest mit optionaler StateDb-Konfiguration (Custom Commands).
+fn build_slack_manifest_with_db(
+    db: Option<&StateDb>,
+    bot_name: &str,
+    bot_description: &str,
+    messaging_experience: &str,
+    long_description: Option<&str>,
+) -> Result<Value> {
+    use hermes_agent::command_registry::{CommandRegistry, CommandSource};
+
+    let registry = CommandRegistry::for_runtime(db, &default_plugin_dirs());
+    let mut selected: Vec<&hermes_agent::command_registry::CommandSpec> =
+        registry.slack_native_slashes();
+    let mut seen: std::collections::HashSet<&str> =
+        selected.iter().map(|c| c.name.as_str()).collect();
+    for spec in registry.list() {
+        if matches!(spec.source, CommandSource::Plugin(_)) && seen.insert(spec.name.as_str()) {
+            selected.push(spec);
+        }
+    }
+    selected.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut slash_entries = Vec::with_capacity(selected.len());
+    for spec in selected {
+        let cmd_prefix = format!("/{}", spec.name);
+        let usage_hint = spec
+            .usage
+            .trim()
+            .strip_prefix(&cmd_prefix)
+            .unwrap_or(spec.usage.trim())
+            .trim();
+        let desc: String = spec.description.chars().take(2000).collect();
         let mut entry = json!({
-            "command": format!("/{name}"),
-            "description": *desc,
+            "command": cmd_prefix,
+            "description": desc,
             "should_escape": false,
             "url": "https://hermes-agent.local/slack/commands",
         });
-        if !usage.is_empty() {
-            entry["usage_hint"] = json!(usage);
+        if !usage_hint.is_empty() {
+            entry["usage_hint"] = json!(usage_hint);
         }
         slash_entries.push(entry);
     }
@@ -362,7 +394,12 @@ fn build_slack_manifest(
     }))
 }
 
+#[allow(dead_code)]
 pub fn cmd_slack(action: SlackAction) -> Result<i32> {
+    cmd_slack_with_db(None, action)
+}
+
+pub fn cmd_slack_with_db(db: Option<&StateDb>, action: SlackAction) -> Result<i32> {
     match action {
         SlackAction::Manifest {
             write,
@@ -413,9 +450,9 @@ pub fn cmd_slack(action: SlackAction) -> Result<i32> {
             };
 
             let manifest: Value = if slashes_only {
-                json!({ "features": { "slash_commands": build_slack_manifest(&name, &description, messaging_experience, ld.as_deref())?["features"]["slash_commands"] } })
+                json!({ "features": { "slash_commands": build_slack_manifest_with_db(db, &name, &description, messaging_experience, ld.as_deref())?["features"]["slash_commands"] } })
             } else {
-                build_slack_manifest(&name, &description, messaging_experience, ld.as_deref())?
+                build_slack_manifest_with_db(db, &name, &description, messaging_experience, ld.as_deref())?
             };
 
             let payload = serde_json::to_string_pretty(&manifest).context("serialize manifest")?;
@@ -1310,16 +1347,18 @@ fn follow_log(
 
 /// `hermes prompt-size` — Byte-Aufschlüsselung von System-Prompt + Tool-Schemas.
 ///
-/// Real Backend: nutzt den echten Prompt-Builder der Fork (`AgentLoop::get_system_prompt`) und die
-/// echte Tool-Schema-Liste (`AgentLoop::get_tools_schema`) → die Zahlen entsprechen dem, was auf
-/// dem Draht landet. Dokumentiertes Deferral: pro-Plattform-Toolset-Filterung ist im Rust-Fork noch
-/// nicht verdrahtet (das Schema ist die volle Menge); `--platform` wird akzeptiert und gemeldet.
+/// Real Backend (A-15a): nutzt den echten Prompt-Builder (`AgentLoop::get_system_prompt`) und die
+/// plattformgefilterte Tool-Schema-Liste (`AgentLoop::get_tools_schema_for_platform`) unter
+/// Berücksichtigung der aktiven StateDb-Konfiguration → die Zahlen entsprechen exakt dem, was für
+/// die gewählte Plattform auf dem Draht landet.
 pub fn cmd_prompt_size(db: &std::sync::Arc<StateDb>, platform: &str, json_flag: bool) -> Result<i32> {
     use hermes_agent::AgentLoop;
 
     let agent = AgentLoop::new(std::sync::Arc::clone(db));
     let system_prompt_text = agent.get_system_prompt();
-    let tools_schema = AgentLoop::get_tools_schema();
+    let configs = db.get_all_configs().unwrap_or_default();
+    let unfiltered_count = AgentLoop::get_tools_schema().len();
+    let tools_schema = AgentLoop::get_tools_schema_for_platform(Some(platform), &configs);
 
     let sp_chars = system_prompt_text.chars().count();
     let sp_bytes = system_prompt_text.len(); // UTF-8 bytes
@@ -1330,7 +1369,7 @@ pub fn cmd_prompt_size(db: &std::sync::Arc<StateDb>, platform: &str, json_flag: 
         .map(|m| m.len() as usize)
         .unwrap_or(0);
 
-    // Tool-Schemas (echte JSON-Bytes + Anzahl).
+    // Tool-Schemas (echte JSON-Bytes + gefilterte & ungefilterte Anzahl).
     let tools_json = serde_json::to_string(&tools_schema).unwrap_or_default();
     let tools_bytes = tools_json.len();
     let tools_count = tools_schema.len();
@@ -1346,7 +1385,11 @@ pub fn cmd_prompt_size(db: &std::sync::Arc<StateDb>, platform: &str, json_flag: 
                 "system_prompt": { "chars": sp_chars, "bytes": sp_bytes },
                 "memory": { "bytes": memory_bytes },
                 "skills_index": { "count": skills.count, "skill_md_bytes": skills.total_bytes },
-                "tools": { "count": tools_count, "json_bytes": tools_bytes },
+                "tools": {
+                    "count": tools_count,
+                    "unfiltered_count": unfiltered_count,
+                    "json_bytes": tools_bytes,
+                },
             }))?
         );
         return Ok(0);
@@ -1370,8 +1413,8 @@ pub fn cmd_prompt_size(db: &std::sync::Arc<StateDb>, platform: &str, json_flag: 
     );
     println!();
     println!(
-        "  Tool-Schemas         : {:>9} B  ({}, {} Tools)",
-        tools_bytes, fmt_kb(tools_bytes), tools_count
+        "  Tool-Schemas         : {:>9} B  ({}, {} / {} Tools aktiv)",
+        tools_bytes, fmt_kb(tools_bytes), tools_count, unfiltered_count
     );
     if !skills.entries.is_empty() {
         println!();

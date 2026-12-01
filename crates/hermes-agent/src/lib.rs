@@ -15,6 +15,14 @@ pub mod context_mentions;
 pub mod goals;
 /// Batch-Runner, Trajectory-Export & Eval-Harness für Multi-Task-Läufe.
 pub mod eval_batch;
+/// 7-Säulen-Alignment- & Harness-Verifikationssystem (Identität, Sicherheit, Delegation, Recovery, Memory, Autonomie, Stabilität).
+pub mod alignment;
+/// A-15e: Dynamische Slash-Command-Registry (Builtins, Plugin-Discovery, Custom-Config, Native Plugin Commands).
+pub mod command_registry;
+/// A-15g: Native Rust Built-in Plugin Engines (`disk_cleanup` & `security_guidance`, cycle-free inside `hermes-agent`).
+pub mod native_plugins;
+/// A-16: Deterministischer Rainbow Hermes Test Controller & Evaluation Engine (6 Domänen, Reproduzierbarkeit, Trends).
+pub mod test_controller;
 /// RL-Umgebungen, ShareGPT-Trajektorien-Export & verlustsichere Kompression.
 pub mod rl_env;
 /// Phase 3: Platform-Sender-Registry für `send_message` / `react_to_message`.
@@ -32,9 +40,11 @@ pub use delegation::{
     track_session_delegation,
 };
 
+/// Graduated loop detection and automatic recovery steering for the ReAct turn loop.
+pub mod loop_guard;
+
 mod attachments;
 mod delegation_matrix;
-mod loop_guard;
 mod memory_extract;
 mod prompt;
 mod shell_session;
@@ -47,16 +57,28 @@ mod turn_runtime;
 #[cfg(test)]
 mod tests;
 
-pub use attachments::clean_generated_session_title;
+pub use attachments::{clean_generated_session_title, extract_think_blocks, record_tool_outcome};
 pub use delegation_matrix::{
     DelegationMatrixRule, load_profile_delegation_overrides, parse_delegation_matrix,
     resolve_delegation_matrix_rule,
 };
 pub use memory_extract::parse_memory_extraction_json;
+pub use prompt::{
+    default_soul_for_os, filter_markdown_for_os, format_runtime_os_block,
+    inject_hermes_tools_into_prompt, resolve_personality_instruction,
+};
 pub use skills_runtime::{
     extract_skill_description, format_active_skills_prompt, primary_skills_dir,
     resolve_active_skills, resolve_active_skills_from_roots, resolve_active_skills_with_paths,
     resolve_active_skills_with_paths_from_roots,
+};
+pub use tool_dispatch::{
+    closest_tool_names, execute_tool_guarded, is_known_tool_name, is_tool_error_output,
+    is_tool_failure, run_native_plugin_post_hooks, tool_batch_signature,
+};
+pub use tool_schemas::infer_session_platform;
+pub use turn_loop::{
+    build_parallel_task_failure, sanitize_final_response_text, sanitize_oob_envelope_text,
 };
 pub use turn_runtime::{
     AgentEventListenerGuard, CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn,

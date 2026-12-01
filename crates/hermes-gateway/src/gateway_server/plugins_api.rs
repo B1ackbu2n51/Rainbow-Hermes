@@ -34,6 +34,12 @@ impl GatewayServer {
         {
             plugin_dirs.push(p.join("plugins"));
         }
+        #[cfg(unix)]
+        if !isolated {
+            plugin_dirs.push(std::path::PathBuf::from(
+                "/usr/share/rusty-hermes/default-state/plugins",
+            ));
+        }
         plugin_dirs
     }
 

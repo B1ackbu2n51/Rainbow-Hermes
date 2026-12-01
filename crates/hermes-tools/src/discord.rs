@@ -1337,7 +1337,7 @@ mod tests {
             &json!({"id": "9", "content": "hi", "author": {"id": "1", "username": "a"}, "pinned": true}),
         );
         assert_eq!(msg["id"].as_str().unwrap(), "9");
-        assert_eq!(msg["pinned"].as_bool().unwrap(), true);
+        assert!(msg["pinned"].as_bool().unwrap());
 
         assert_eq!(channel_type_name(0), "text");
         assert_eq!(channel_type_name(42), "unknown(42)");

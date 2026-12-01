@@ -893,7 +893,7 @@ fn read_range(
         }
         let take = (n as u64).min(end - position);
         {
-            let mut file = file.lock().unwrap();
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
             file.seek(std::io::SeekFrom::Start(position))
                 .map_err(|e| DownloadError::Other(e.to_string()))?;
             file.write_all(&buf[..take as usize])
@@ -901,7 +901,7 @@ fn read_range(
         }
         position += take;
         {
-            let mut state = state.lock().unwrap();
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.push((start, position));
         }
     }

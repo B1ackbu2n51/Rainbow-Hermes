@@ -492,6 +492,16 @@ async fn webapp_help_and_status_not_running() -> Result<()> {
     Ok(())
 }
 
+/// `alignment --pillar safety --json` führt das 7-Säulen-Alignment-Gate via CLI aus (Exit 0).
+#[tokio::test]
+async fn alignment_cli_runs_safety_pillar_json() -> Result<()> {
+    let out = run(&["alignment", "--pillar", "safety", "--json"]).await?;
+    out.assert_success();
+    out.assert_stdout_contains("\"passed\": true");
+    out.assert_stdout_contains("\"slug\": \"safety\"");
+    Ok(())
+}
+
 /// Helper für Env-Overrides (eigene IsolatedEnv, damit Drop-Cleanup greift).
 async fn run_with_env(args: &[&str], extra: &[(&str, &str)]) -> Result<hermes_testkit::GoldenOutput> {
     let env = IsolatedEnv::new();

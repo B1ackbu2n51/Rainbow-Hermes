@@ -11,17 +11,17 @@ Dieses Kapitel dokumentiert den **verifizierten aktuellen Code- und Modulstand**
 | `hermes-auth` | Credential-Pool, Cooldowns, Sanitizer, MCP-Token-Store | `store`, `model`, `pool`, `sanitize`, `mcp_tokens`, `home` |
 | `hermes-providers` | Discovery, 40 Provider, 6 Protokolle (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex) | `lib.rs`, `protocols`, `catalog`, `discovery`, `schema_sanitizer` |
 | `hermes-skills` | Skill-Store, Hub-Quellen (`skills.sh`, GitHub-Taps, ClawHub), `skills_guard` & Curator | `lib.rs`, `guard`, `store`, `sources`, `curator`, `types` |
-| `hermes-pm` | Paket- & Environment-Manager (`hermes pm`) | `lock`, `store`, `downloader`, `environments`, … |
-| `hermes-plugins` | Native Plugin-Auswahl & Python-Bridge (stdio JSON-RPC) | `bridge`, `runtime`, `manifest`, `providers`, `platform_selection`, `selection` |
-| `hermes-tools` | 77 Tool-Implementierungen (59 Toolsets) + Guardrails + Landlock/Sandbox + Audio | `lib.rs`, `guardrails`, `sandbox`, `toolsets`, `tool_schemas`, `web`, `browser*`, `cloud_browser`, `remote_env`, `computer_use`, `kanban`, `audio`, `tts`, `vision`, `code_kernel`, `comms`, `image_generation`, `video_generation` |
-| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop` + Fachmodule) | `lib.rs`, `turn_loop`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `attachments`, `shell_session`, `skills_runtime`, `delegation*`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, `loop_guard`, `eval_batch`, `rl_env`, `context_mentions`, `provider_health` |
+| `hermes-pm` | Paket- & Environment-Manager (`hermes pm`) inkl. Artifact-Resolver & Termux-Pools | `lock`, `store`, `resolver`, `termux`, `downloader`, `environments`, … |
+| `hermes-plugins` | Native Plugins (`disk-cleanup`, `security-guidance`), Plugin-Auswahl & Python-Bridge (stdio JSON-RPC) | `native_plugins`, `bridge`, `runtime`, `manifest`, `providers`, `platform_selection`, `selection` |
+| `hermes-tools` | 77 Tool-Implementierungen (59 Toolsets + Pro-Plattform-Filter) + Guardrails + Landlock/Sandbox + Audio | `lib.rs`, `guardrails`, `sandbox`, `toolsets`, `tool_call_parser`, `tool_schemas`, `web`, `browser*`, `cloud_browser`, `remote_env`, `computer_use`, `kanban`, `audio`, `tts`, `vision`, `code_kernel`, `comms`, `image_generation`, `video_generation` |
+| `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop` + Fachmodule + Test Controller) | `lib.rs`, `turn_loop`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `attachments`, `shell_session`, `skills_runtime`, `delegation*`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, `loop_guard`, `alignment`, `test_controller`, `command_registry`, `native_plugins`, `eval_batch`, `rl_env`, `context_mentions`, `provider_health` |
 | `hermes-platforms` | 16 native Chat-Plattform-Runtimes inkl. Allowlists & Webhook-Signaturprüfung | `telegram`, `discord`, `slack`, `matrix`, `signal`, `email`, `whatsapp`, `whatsapp_cloud`, `teams`, `google_chat`, `irc`, `line`, `mattermost`, `ntfy`, `bluebubbles`, `simplex` |
-| `hermes-gateway` | Modularisierter Axum REST/SSE/WS + JSON-RPC + ACP + MCP Server | `lib.rs`, `gateway_server/*` (16 Module), `rpc/`, `acp_server`, `mcp_server`, `skills_hub`, `updater`, `runs_api`, `goals_api`, `kanban_supervisor`, `pairing`, `webhooks`, `local_models/`, `pty_api`, `audio_api`, `tests` |
-| `hermes-cli` | CLI-Binary (`hermes`): 81 Top-Level-Subcommands | `main.rs`, `*_cli.rs`, `openclaw_migrate.rs` |
-| `hermes-tui` | Ratatui-TUI | `app.rs`, `client.rs`, `render.rs`, `state.rs` |
-| `hermes-desktop` | Native `tao`/`wry` WebView-Shell + modulare Web-UI (24 JS-Module) | `main.rs`, `shell.rs`, `ui/index.html`, `ui/js/*.js`, `tests/ui_controllers_test.mjs` |
-| `hermes-installer` | Windows/Linux-Offline-Installer & Remote-Agent | `main.rs` |
-| `hermes-dev-tools` | Workspace-Audit, Skill-Validator & Ed25519-Signierung (`sign-keygen`/`sign-file`) | `main.rs` |
+| `hermes-gateway` | Modularisierter Axum REST/SSE/WS + JSON-RPC + ACP + MCP Server | `lib.rs`, `gateway_server/*` (16 Module), `rpc/`, `acp_server`, `mcp_server`, `skills_hub`, `updater` (+Nix), `i18n`, `dashboard_api`, `runs_api`, `goals_api`, `kanban_supervisor`, `pairing`, `webhooks`, `local_models/`, `pty_api`, `audio_api`, `tests` |
+| `hermes-cli` | CLI-Binary (`hermes`): 83 Top-Level-Subcommands | `main.rs`, `*_cli.rs`, `openclaw_migrate.rs` |
+| `hermes-tui` | Ratatui-TUI + Multi-Protokoll-Sprite-Renderer | `app.rs`, `client.rs`, `render.rs`, `state.rs`, `sprite.rs` |
+| `hermes-desktop` | Native `tao`/`wry` WebView-Shell + modulare Web-UI (24 JS-Module, 120-Key-i18n) | `main.rs`, `shell.rs`, `ui/index.html`, `ui/js/*.js`, `tests/ui_controllers_test.mjs` |
+| `hermes-installer` | Windows/Linux-Offline-Installer & Remote-Agent | `lib.rs`, `main.rs` |
+| `hermes-dev-tools` | Workspace-Audit, Alignment-Gate, Test-Controller & Ed25519-Signierung | `main.rs` |
 | `hermes-testkit` | Test-Harness (`GatewayRig`, `GoldenRun`, `MockProvider`, `cli_golden`) | `gateway_rig.rs`, `cli_golden.rs`, `mock_provider.rs` |
 
 ## Agent-Kern & Tool-Registry (77 Tools / 59 Toolsets)

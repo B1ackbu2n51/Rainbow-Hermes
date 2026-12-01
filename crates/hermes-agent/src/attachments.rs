@@ -610,7 +610,7 @@ pub(crate) fn is_parallel_safe_tool(name: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_tool_outcome(
+pub fn record_tool_outcome(
     db: &SwappedDb,
     session_id: &str,
     call_id: &str,
@@ -648,6 +648,7 @@ pub(crate) fn record_tool_outcome(
     api_messages.push(json!({
         "role": "tool",
         "tool_call_id": call_id,
+        "name": func_name,
         "content": output
     }));
 }
@@ -696,70 +697,106 @@ fn strip_tag_case_insensitive(input: &str, tag: &str) -> String {
     out
 }
 
-/// Extrahiert optionale <think>...</think> Blöcke aus Antwort-Strings.
-/// F-01: Robust gegen fehlerhaftes Modell-Output — panikt nie mehr:
-/// - Mehrere Blöcke werden extrahiert (per Zeilenumbruch verbunden)
-/// - Verwaistes `</think>` ohne vorheriges `<think>` (z. B. wenn Prompt-Template `<think>` öffnet):
-///   Präfix bis `</think>` wird als Denken gewertet und nicht in den sichtbaren Text geleakt
-/// - Unschlossener öffnender Tag: Rest wird als Denken gewertet und aus dem sichtbaren Text entfernt
-/// - ASCII-case-insensitives Matching (`<think>` / `<THINK>`).
-pub(crate) fn extract_think_blocks(content: &str) -> (Option<String>, String) {
-    const OPEN_TAG: &str = "<think>";
-    const CLOSE_TAG: &str = "</think>";
+/// Extrahiert optionale `<think>...</think>` und `<reasoning>...</reasoning>` Blöcke aus Antwort-Strings.
+/// F-01 / A-06: Robust gegen fehlerhaftes Modell-Output — panikt nie und leakt keine pre-opened Gedanken:
+/// - Unterstützt `<think>...</think>` sowie `<reasoning>...</reasoning>` (ASCII-case-insensitiv)
+/// - Mehrere Blöcke werden extrahiert (per `\n\n` verbunden)
+/// - Verwaistes `</think>` / `</reasoning>` (auch vor späterem `<think>`/`<reasoning>` oder am Anfang):
+///   `rest[..c]` wird als Reasoning gewertet (in `thoughts`), NIEMALS in den sichtbaren Text geleakt
+/// - Ungeschlossener öffnender Tag: Rest wird als Reasoning gewertet und aus dem sichtbaren Text entfernt.
+pub fn extract_think_blocks(content: &str) -> (Option<String>, String) {
+    const THINK_OPEN: &str = "<think>";
+    const THINK_CLOSE: &str = "</think>";
+    const REASON_OPEN: &str = "<reasoning>";
+    const REASON_CLOSE: &str = "</reasoning>";
 
-    let mut think_parts: Vec<&str> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum TagKind {
+        ThinkOpen,
+        ThinkClose,
+        ReasonOpen,
+        ReasonClose,
+    }
+
+    let find_next_tag = |s: &str| -> Option<(usize, TagKind)> {
+        let candidates = [
+            (find_ascii_case_insensitive(s, THINK_OPEN), TagKind::ThinkOpen),
+            (find_ascii_case_insensitive(s, THINK_CLOSE), TagKind::ThinkClose),
+            (find_ascii_case_insensitive(s, REASON_OPEN), TagKind::ReasonOpen),
+            (find_ascii_case_insensitive(s, REASON_CLOSE), TagKind::ReasonClose),
+        ];
+        candidates
+            .into_iter()
+            .filter_map(|(pos, kind)| pos.map(|p| (p, kind)))
+            .min_by_key(|(pos, _)| *pos)
+    };
+
+    let mut thoughts: Vec<&str> = Vec::new();
     let mut remaining: String = String::with_capacity(content.len());
     let mut rest = content;
-    loop {
-        let open_pos = find_ascii_case_insensitive(rest, OPEN_TAG);
-        let close_pos = find_ascii_case_insensitive(rest, CLOSE_TAG);
-        match (open_pos, close_pos) {
-            // Verwaistes </think> vor einem späteren <think>: nur den Tag aus dem Fließtext entfernen.
-            (Some(o), Some(c)) if c < o => {
-                remaining.push_str(&rest[..c]);
-                rest = &rest[c + CLOSE_TAG.len()..];
+    let mut saw_any_tag = false;
+
+    while let Some((pos, kind)) = find_next_tag(rest) {
+        saw_any_tag = true;
+        match kind {
+            TagKind::ThinkClose => {
+                // A-06: Verwaistes `</think>` (z. B. pre-opened durch Chat-Template):
+                // Präfix bis zum schließenden Tag als Reasoning werten, nie in `remaining` leaken.
+                thoughts.push(rest[..pos].trim());
+                rest = &rest[pos + THINK_CLOSE.len()..];
             }
-            // Verwaistes </think> ganz ohne <think> am Turn-Anfang (Prompt-Template hat <think> geöffnet):
-            // Präfix bis </think> als implizites Reasoning werten, damit keine Gedanken/Tool-Calls leaken.
-            (None, Some(c)) if think_parts.is_empty() && remaining.is_empty() => {
-                think_parts.push(rest[..c].trim());
-                rest = &rest[c + CLOSE_TAG.len()..];
+            TagKind::ReasonClose => {
+                thoughts.push(rest[..pos].trim());
+                rest = &rest[pos + REASON_CLOSE.len()..];
             }
-            (None, Some(c)) => {
-                remaining.push_str(&rest[..c]);
-                rest = &rest[c + CLOSE_TAG.len()..];
-            }
-            (Some(start), _) => {
-                let after_open = start + OPEN_TAG.len();
-                match find_ascii_case_insensitive(&rest[after_open..], CLOSE_TAG)
+            TagKind::ThinkOpen => {
+                let after_open = pos + THINK_OPEN.len();
+                remaining.push_str(&rest[..pos]);
+                match find_ascii_case_insensitive(&rest[after_open..], THINK_CLOSE)
                     .map(|rel| after_open + rel)
                 {
                     Some(end) => {
-                        remaining.push_str(&rest[..start]);
-                        think_parts.push(rest[after_open..end].trim());
-                        rest = &rest[end + CLOSE_TAG.len()..];
+                        thoughts.push(rest[after_open..end].trim());
+                        rest = &rest[end + THINK_CLOSE.len()..];
                     }
                     None => {
-                        // Unschlossen: Rest als Denken werten (F-01)
-                        remaining.push_str(&rest[..start]);
-                        think_parts.push(rest[after_open..].trim());
+                        thoughts.push(rest[after_open..].trim());
                         rest = "";
                         break;
                     }
                 }
             }
-            (None, None) => break,
+            TagKind::ReasonOpen => {
+                let after_open = pos + REASON_OPEN.len();
+                remaining.push_str(&rest[..pos]);
+                match find_ascii_case_insensitive(&rest[after_open..], REASON_CLOSE)
+                    .map(|rel| after_open + rel)
+                {
+                    Some(end) => {
+                        thoughts.push(rest[after_open..end].trim());
+                        rest = &rest[end + REASON_CLOSE.len()..];
+                    }
+                    None => {
+                        thoughts.push(rest[after_open..].trim());
+                        rest = "";
+                        break;
+                    }
+                }
+            }
         }
     }
-    if think_parts.is_empty() {
+
+    if !saw_any_tag {
         return (None, content.to_string());
     }
     let mut cleaned = remaining;
     cleaned.push_str(rest);
     // Verwaiste/ungültige Tags aus dem sichtbaren Text entfernen
-    let cleaned = strip_tag_case_insensitive(&cleaned, OPEN_TAG);
-    let cleaned = strip_tag_case_insensitive(&cleaned, CLOSE_TAG);
-    let think: String = think_parts
+    let cleaned = strip_tag_case_insensitive(&cleaned, THINK_OPEN);
+    let cleaned = strip_tag_case_insensitive(&cleaned, THINK_CLOSE);
+    let cleaned = strip_tag_case_insensitive(&cleaned, REASON_OPEN);
+    let cleaned = strip_tag_case_insensitive(&cleaned, REASON_CLOSE);
+    let think: String = thoughts
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()

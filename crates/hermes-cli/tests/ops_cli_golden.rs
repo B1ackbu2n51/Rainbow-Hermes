@@ -6,6 +6,7 @@
 //! - `RUSTY_HERMES_HOME=<tempdir>` — isoliert hermes-auth + pairing-Store + egress-Config.
 //! - `RUSTY_HERMES_PROFILE=golden-<pid>-<n>` — StateDb::open_default() öffnet damit die
 //!   isolierte Profile-DB (leer, ohne Auto-Import) → Config-Lese-/Schreibpfade deterministisch.
+//!
 //! NO_COLOR=1 hält die Ausgabe deterministisch; `stdin_null()` verhindert TTY-Blocking
 //! bei interaktiven Kommandos (`console`).
 

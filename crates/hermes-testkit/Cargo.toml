@@ -17,9 +17,9 @@ tempfile = "3"
 tokio = { workspace = true }
 
 [dev-dependencies]
-# Path-dev-dep so `cargo test -p hermes-testkit` also builds the CLI binary that
-# cli_golden executes (target/debug/hermes-cli.exe). No new lockfile entries.
-hermes-cli = { path = "../hermes-cli" }
+# Note: `cli_golden` resolves or builds `hermes-cli` dynamically at test time;
+# `hermes-cli` is a bin-only crate with no `[lib]` target, so listing it as a
+# Cargo dev-dependency would trigger an invalid-dependency warning.
 reqwest = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

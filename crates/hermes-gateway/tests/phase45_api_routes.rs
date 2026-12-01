@@ -12,7 +12,7 @@ use hermes_types::{Message, Role};
 use serde_json::{Value, json};
 
 /// Serialisiert die Env-mutierenden Tests (Env ist prozessglobal).
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
@@ -453,7 +453,7 @@ async fn maintenance_reindex_and_status() -> Result<()> {
 #[tokio::test]
 async fn profiles_create_and_hot_swap() -> Result<()> {
     run_with_timeout(240, "profiles hot swap test timed out", async {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.lock().await;
         // Profile-Root isolieren (LOCALAPPDATA/USERPROFILE/HOME → Tempdir, panic-sicher).
         let env_root = tempfile::tempdir()?;
         let mut env_guard = EnvGuard { vars: Vec::new() };
@@ -558,7 +558,7 @@ async fn profiles_create_and_hot_swap() -> Result<()> {
 #[tokio::test]
 async fn hot_swap_defaults_enabled_and_records_turn_usage_and_tps() -> Result<()> {
     run_with_timeout(240, "default hot swap and usage test timed out", async {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.lock().await;
         let env_root = tempfile::tempdir()?;
         let mut env_guard = EnvGuard { vars: Vec::new() };
         env_guard.set("LOCALAPPDATA", env_root.path());
@@ -634,7 +634,7 @@ async fn hot_swap_defaults_enabled_and_records_turn_usage_and_tps() -> Result<()
 #[tokio::test]
 async fn true_multi_profile_multiplexing_isolates_concurrent_headers() -> Result<()> {
     run_with_timeout(240, "true multi-profile multiplexing timed out", async {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ENV_LOCK.lock().await;
         let env_root = tempfile::tempdir()?;
         let mut env_guard = EnvGuard { vars: Vec::new() };
         env_guard.set("LOCALAPPDATA", env_root.path());
@@ -698,8 +698,8 @@ async fn true_multi_profile_multiplexing_isolates_concurrent_headers() -> Result
         let (res_a, res_b) = tokio::join!(fut_a, fut_b);
         let body_a: Value = res_a?.json().await?;
         let body_b: Value = res_b?.json().await?;
-        assert_eq!(body_a["choices"][0]["message"]["content"].as_str().is_some(), true, "{body_a}");
-        assert_eq!(body_b["choices"][0]["message"]["content"].as_str().is_some(), true, "{body_b}");
+        assert!(body_a["choices"][0]["message"]["content"].as_str().is_some(), "{body_a}");
+        assert!(body_b["choices"][0]["message"]["content"].as_str().is_some(), "{body_b}");
 
         // Verifizieren: sess_mux_a ist NUR in mux-alpha, sess_mux_b ist NUR in mux-beta
         let ga_ok: Value = client.get(format!("{base}/api/sessions/sess_mux_a")).header("X-Hermes-Profile", "mux-alpha").send().await?.json().await?;

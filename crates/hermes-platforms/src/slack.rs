@@ -76,7 +76,7 @@ impl SlackAdapter {
             Err(_) => return false,
         };
         let now = chrono::Utc::now().timestamp();
-        if (now - ts).abs() > 300 {
+        if now.abs_diff(ts) > 300 {
             return false;
         }
         let expected = Self::compute_signature(self.signing_secret.trim(), timestamp, body);

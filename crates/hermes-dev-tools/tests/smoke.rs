@@ -40,3 +40,50 @@ fn validate_skills_reports_existing_and_missing_dir() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("nicht gefunden"), "{stdout}");
 }
+
+#[test]
+fn alignment_subcommand_passes_and_emits_valid_json_scorecard() {
+    let out = run(&["alignment", "--pillar", "identity", "--json"]);
+    assert!(
+        out.status.success(),
+        "alignment failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"passed\": true"), "{stdout}");
+    assert!(stdout.contains("\"slug\": \"identity\""), "{stdout}");
+}
+
+#[test]
+fn install_hooks_creates_lf_pre_commit_and_sets_core_hooks_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .arg("init")
+        .arg(dir.path())
+        .output()
+        .expect("git init");
+    assert!(init.status.success());
+
+    let out = run(&["install-hooks", dir.path().to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "install-hooks failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let hook = dir.path().join(".githooks").join("pre-commit");
+    assert!(hook.is_file(), "pre-commit hook missing");
+    let content = std::fs::read_to_string(&hook).unwrap();
+    assert!(!content.contains("\r\n"), "pre-commit hook must use pure LF endings");
+    assert!(content.contains("alignment_gate"));
+
+    let cfg = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["config", "--get", "core.hooksPath"])
+        .output()
+        .expect("git config --get");
+    assert_eq!(String::from_utf8_lossy(&cfg.stdout).trim(), ".githooks");
+}

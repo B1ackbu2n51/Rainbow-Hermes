@@ -437,6 +437,18 @@ async fn pairing_approve_handler(
     Json(body): Json<ApproveBody>,
 ) -> Json<Value> {
     if let Some(user) = store().approve_code(&body.platform, &body.code) {
+        // A-19: File-Store-Freigabe auch in SQLite `platform_pairing` spiegeln (kein Split-Brain).
+        let uid = user["user_id"].as_str().unwrap_or("").trim();
+        let uname = user["user_name"].as_str();
+        let plat = user["platform"].as_str().unwrap_or(&body.platform).trim();
+        if !uid.is_empty() && !plat.is_empty() {
+            let db = state.db.current();
+            if !db.is_platform_user_paired(plat, uid).unwrap_or(false)
+                && let Ok(rec) = db.get_or_create_pairing_code(plat, uid, uid, uname)
+            {
+                let _ = db.approve_pairing_code_for_platform(&rec.code, Some(plat));
+            }
+        }
         let _ = state.event_bus.send(
             json!({
                 "type": "platform_pairing_approved",

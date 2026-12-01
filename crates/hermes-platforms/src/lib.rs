@@ -560,8 +560,9 @@ impl BotRunner {
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -595,7 +596,7 @@ fn normalize_phone_identifier(s: &str) -> Option<String> {
 
 /// Kanonisiert Telefonnummern, JIDs (`@s.whatsapp.net`, `@c.us`, `:device`), iMessage-Handles
 /// (`iMessage;-;...`), Signal-UUIDs und Plattform-Präfixe einheitlich für Adapter & `BotRunner`.
-pub(crate) fn canonicalize_messaging_address(raw: &str) -> String {
+pub fn canonicalize_messaging_address(raw: &str) -> String {
     let mut s = raw.trim();
     loop {
         let mut changed = false;

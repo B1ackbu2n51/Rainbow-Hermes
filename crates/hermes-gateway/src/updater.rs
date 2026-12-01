@@ -23,6 +23,7 @@ use std::sync::{LazyLock, Mutex};
 pub const DEFAULT_GITHUB_REPO: &str = "B1ackbu2n51/Rainbow-Hermes";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_DOCKER_IMAGE: &str = "ghcr.io/b1ackbu2n51/rainbow-hermes:latest";
+pub const DEFAULT_NIX_FLAKE_REF: &str = "github:B1ackbu2n51/Rainbow-Hermes#default";
 /// Standard Ed25519 Release-Public-Key (32 Bytes, Base64, generiert via `hermes-dev-tools sign-keygen`).
 /// Kann in eigenen Builds über `HERMES_RELEASE_SIGNING_PUBKEY` / `HERMES_UPDATE_SIGNING_PUBKEY` überschrieben werden.
 pub const DEFAULT_RELEASE_SIGNING_PUBKEY_B64: &str =
@@ -387,14 +388,7 @@ pub fn run_update(db: &hermes_state::StateDb, dry_run: bool) -> Value {
             .unwrap_or_else(|_| json!({ "ok": false, "channel": "github", "error": "Update-Thread fehlgeschlagen." }))
         }
         "docker" => docker_channel(db, dry_run),
-        "nix" => json!({
-            "ok": false,
-            "channel": channel,
-            "error": format!(
-                "Kanal '{}' wird für Runtime-Self-Update in diesem Port nicht unterstützt (dokumentiertes Deferral; flake.nix ist für Nix-Builds vorhanden).",
-                channel
-            ),
-        }),
+        "nix" => nix_channel(db, dry_run),
         other => json!({
             "ok": false,
             "channel": other,
@@ -404,10 +398,33 @@ pub fn run_update(db: &hermes_state::StateDb, dry_run: bool) -> Value {
 }
 
 /// Asynchrone Update-Ausführung (direkt vom Gateway-Handler genutzt).
+/// A-14: Blockierende Kanäle (`git`, `docker`, `nix`) laufen auf `spawn_blocking` mit 180s-Timeout.
 pub async fn run_update_async(db: &hermes_state::StateDb, dry_run: bool) -> Value {
     let channel = resolve_effective_channel(db);
     match channel.as_str() {
         "github" => github_channel_async(db, dry_run).await,
+        "git" | "docker" | "nix" => {
+            let db_clone = db.clone();
+            let ch_label = channel.clone();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                tokio::task::spawn_blocking(move || run_update(&db_clone, dry_run)),
+            )
+            .await
+            {
+                Ok(Ok(val)) => val,
+                Ok(Err(e)) => json!({
+                    "ok": false,
+                    "channel": ch_label,
+                    "error": format!("Update-Worker fehlgeschlagen: {e}"),
+                }),
+                Err(_) => json!({
+                    "ok": false,
+                    "channel": ch_label,
+                    "error": "Update-Timeout nach 180 Sekunden überschritten.",
+                }),
+            }
+        }
         _ => run_update(db, dry_run),
     }
 }
@@ -1069,10 +1086,32 @@ pub fn launch_staged_update(db: &hermes_state::StateDb, confirm: bool) -> Value 
         .is_some_and(|v| v.trim() == "true" || v.trim() == "1")
         || std::env::var("HERMES_UPDATE_NO_LAUNCH").as_deref() == Ok("1");
 
+    let existing_install_dir: Option<PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|dir| {
+            let s = dir.to_string_lossy().to_ascii_lowercase();
+            !s.contains("\\target\\")
+                && !s.contains("/target/")
+                && s != "/usr/bin"
+                && s != "/bin"
+        });
+
     let launched = if no_launch {
         false
     } else {
-        match Command::new(&canon_path).spawn() {
+        let mut cmd = Command::new(&canon_path);
+        if let Some(ref dir) = existing_install_dir {
+            #[cfg(windows)]
+            {
+                cmd.args(["--gui", "--dir"]).arg(dir);
+            }
+            #[cfg(not(windows))]
+            {
+                cmd.args(["--cli", "--no-extras", "--dir"]).arg(dir);
+            }
+        }
+        match cmd.spawn() {
             Ok(_) => true,
             Err(e) => {
                 return json!({
@@ -1366,7 +1405,362 @@ fn docker_channel(db: &hermes_state::StateDb, dry_run: bool) -> Value {
     })
 }
 
-/// POST /api/update/run {dry_run?, channel?, github_repo?, repo_path?, save_config?}
+/// Validiert eine Nix-Flake-Referenz (verhindert CLI-Flag-Injektion, Shell-Metazeichen und `..`-Traversal).
+/// Erlaubt:
+/// - `github:<owner>/<repo>[/<ref>][#<attr>]`
+/// - `path:<dir>[#<attr>]`
+/// - Lokales Verzeichnis mit `flake.nix` (optional mit `#<attr>`)
+pub fn validate_nix_flake_ref(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("Ungültige Nix-Flake-Referenz (leer oder > 512 Zeichen).".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Ungültige Nix-Flake-Referenz (führendes '-' nicht erlaubt).".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("Ungültige Nix-Flake-Referenz ('..' Pfad-Traversal nicht erlaubt).".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\0' | ';' | '|' | '&' | '`' | '$' | '(' | ')' | '\n' | '\r' | '<' | '>' | '\'' | '"'
+            )
+    }) {
+        return Err("Ungültige Nix-Flake-Referenz (Leer- oder Shell-Sonderzeichen enthalten).".to_string());
+    }
+
+    let (base, attr_opt) = match trimmed.split_once('#') {
+        Some((b, a)) => (b, Some(a)),
+        None => (trimmed, None),
+    };
+    if let Some(attr) = attr_opt
+        && (attr.is_empty()
+            || attr.contains('#')
+            || !attr
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        return Err(format!("Ungültiges Flake-Attribut '#{attr}'."));
+    }
+
+    if let Some(rest) = base.strip_prefix("github:") {
+        let mut segs = rest.split('/');
+        let owner = segs.next().unwrap_or("");
+        let repo = segs.next().unwrap_or("");
+        let valid_ident = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        };
+        if !valid_ident(owner) || !valid_ident(repo) {
+            return Err(format!("Ungültige GitHub-Flake-Referenz: '{trimmed}'."));
+        }
+        for ref_part in segs {
+            if !valid_ident(ref_part) {
+                return Err(format!("Ungültiges GitHub-Flake-Ref-Segment: '{ref_part}'."));
+            }
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if let Some(dir) = base.strip_prefix("path:") {
+        if dir.is_empty() || crate::is_unsafe_unc_or_device_path(Path::new(dir)) {
+            return Err(format!("Ungültiger Nix-path:-Flake-Pfad: '{trimmed}'."));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    let local_dir = Path::new(base);
+    if !crate::is_unsafe_unc_or_device_path(local_dir) && local_dir.join("flake.nix").is_file() {
+        return Ok(trimmed.to_string());
+    }
+
+    Err(format!(
+        "Ungültige Nix-Flake-Referenz '{trimmed}' (erwartet github:<owner>/<repo>, path:<dir> oder lokales Flake-Verzeichnis mit flake.nix)."
+    ))
+}
+
+fn run_cmd_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{bin} nicht ausführbar: {e}"))?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("{bin} Timeout nach {}s überschritten.", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("{bin} Prozessfehler: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn resolve_nix_binary() -> Result<String, String> {
+    if let Ok(env_bin) = std::env::var("HERMES_NIX_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains('\0')
+                || trimmed.contains('\n')
+                || trimmed.contains('\r')
+                || crate::is_unsafe_unc_or_device_path(Path::new(trimmed))
+            {
+                return Err("Ungültiger HERMES_NIX_BIN-Pfad.".to_string());
+            }
+            let p = Path::new(trimmed);
+            if !p.is_file() {
+                return Err(format!("HERMES_NIX_BIN existiert nicht oder ist keine Datei: '{trimmed}'"));
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    Ok("nix".to_string())
+}
+
+fn resolve_nix_flake_ref(db: &hermes_state::StateDb) -> Result<String, String> {
+    if let Some(raw) = db
+        .get_config("update.nix_flake")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return validate_nix_flake_ref(&raw);
+    }
+    if let Some(rp) = db
+        .get_config("update.repo_path")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        && Path::new(&rp).join("flake.nix").is_file()
+    {
+        return validate_nix_flake_ref(&rp);
+    }
+    Ok(DEFAULT_NIX_FLAKE_REF.to_string())
+}
+
+fn extract_flake_revision(meta: &Value) -> Option<String> {
+    meta.get("revision")
+        .and_then(|v| v.as_str())
+        .or_else(|| meta.get("locked").and_then(|l| l.get("rev")).and_then(|v| v.as_str()))
+        .map(str::to_string)
+}
+
+/// A-15d: Echter Nix-Runtime-Updater (`nix flake metadata` + `nix profile upgrade`/`install`).
+pub fn nix_channel(db: &hermes_state::StateDb, dry_run: bool) -> Value {
+    let flake_ref = match resolve_nix_flake_ref(db) {
+        Ok(r) => r,
+        Err(e) => return json!({ "ok": false, "channel": "nix", "error": e }),
+    };
+
+    let nix_bin = match resolve_nix_binary() {
+        Ok(b) => b,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "channel": "nix",
+                "nix_available": false,
+                "flake_ref": flake_ref,
+                "error": e,
+            });
+        }
+    };
+
+    let ver_ok = run_cmd_with_timeout(&nix_bin, &["--version"], std::time::Duration::from_secs(10))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ver_ok {
+        return json!({
+            "ok": false,
+            "channel": "nix",
+            "nix_available": false,
+            "flake_ref": flake_ref,
+            "error": "Nix CLI ('nix') ist auf diesem System nicht installiert oder nicht ausführbar.",
+        });
+    }
+
+    let meta_out = run_cmd_with_timeout(
+        &nix_bin,
+        &["flake", "metadata", "--json", &flake_ref],
+        std::time::Duration::from_secs(60),
+    );
+    let (meta_ok, meta_json, meta_err) = match meta_out {
+        Ok(o) if o.status.success() => {
+            let parsed = serde_json::from_slice::<Value>(&o.stdout).unwrap_or_else(|_| json!({}));
+            (true, parsed, String::new())
+        }
+        Ok(o) => (
+            false,
+            json!({}),
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        ),
+        Err(e) => (false, json!({}), e),
+    };
+    let revision = extract_flake_revision(&meta_json);
+
+    let profile_list_json: Value = run_cmd_with_timeout(
+        &nix_bin,
+        &["profile", "list", "--json"],
+        std::time::Duration::from_secs(30),
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+    .unwrap_or_else(|| json!({}));
+    let profile_entries = profile_list_json
+        .get("elements")
+        .cloned()
+        .unwrap_or(profile_list_json.clone());
+
+    if dry_run {
+        if !meta_ok {
+            return json!({
+                "ok": false,
+                "channel": "nix",
+                "dry_run": true,
+                "nix_available": true,
+                "flake_ref": flake_ref,
+                "profile_entries": profile_entries,
+                "error": format!("nix flake metadata fehlgeschlagen: {meta_err}"),
+            });
+        }
+        return json!({
+            "ok": true,
+            "channel": "nix",
+            "dry_run": true,
+            "nix_available": true,
+            "flake_ref": flake_ref,
+            "revision": revision,
+            "profile_entries": profile_entries,
+        });
+    }
+
+    let backup_path = backup_db_snapshot();
+
+    // Wenn bereits im Nix-Profil vorhanden → `nix profile upgrade`, sonst `nix profile install`.
+    let existing_entry = profile_entries.as_object().and_then(|map| {
+        map.iter()
+            .find(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                kl.contains("hermes")
+                    || v.to_string().to_ascii_lowercase().contains("rainbow-hermes")
+            })
+            .map(|(k, _)| k.clone())
+    });
+
+    let apply_res = if let Some(ref entry_name) = existing_entry {
+        match run_cmd_with_timeout(
+            &nix_bin,
+            &["profile", "upgrade", entry_name],
+            std::time::Duration::from_secs(120),
+        ) {
+            Ok(o) if o.status.success() => Ok(o),
+            _ => run_cmd_with_timeout(
+                &nix_bin,
+                &["profile", "install", &flake_ref],
+                std::time::Duration::from_secs(120),
+            ),
+        }
+    } else {
+        run_cmd_with_timeout(
+            &nix_bin,
+            &["profile", "install", &flake_ref],
+            std::time::Duration::from_secs(120),
+        )
+    };
+
+    match apply_res {
+        Ok(o) if o.status.success() => {
+            let _ = db.set_config("update.last_channel", "nix");
+            let _ = db.set_config("update.last_updated_at", &chrono::Utc::now().to_rfc3339());
+            json!({
+                "ok": true,
+                "channel": "nix",
+                "dry_run": false,
+                "nix_available": true,
+                "flake_ref": flake_ref,
+                "revision": revision,
+                "backup_path": backup_path,
+                "stdout": String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            })
+        }
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            json!({
+                "ok": false,
+                "channel": "nix",
+                "dry_run": false,
+                "nix_available": true,
+                "flake_ref": flake_ref,
+                "backup_path": backup_path,
+                "error": format!("nix profile Update fehlgeschlagen: {detail}"),
+            })
+        }
+        Err(e) => json!({
+            "ok": false,
+            "channel": "nix",
+            "dry_run": false,
+            "nix_available": true,
+            "flake_ref": flake_ref,
+            "backup_path": backup_path,
+            "error": e,
+        }),
+    }
+}
+
+/// POST /api/update/run {dry_run?, channel?, github_repo?, nix_flake?, repo_path?, save_config?}
 pub async fn update_run_handler(
     State(state): State<crate::gateway_server::AppState>,
     Json(req): Json<Value>,
@@ -1376,19 +1770,88 @@ pub async fn update_run_handler(
         .get("save_config")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let db = state.db.current();
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+
+    // A-11: Alle übergebenen Parameter strikt validieren, BEVOR irgendetwas gespeichert oder ausgeführt wird.
+    let validated_channel = if let Some(ch_raw) = req.get("channel").and_then(|v| v.as_str()) {
+        let ch = ch_raw.trim().to_ascii_lowercase();
+        if !matches!(ch.as_str(), "git" | "github" | "docker" | "nix") {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Ungültiger Update-Kanal '{ch}' (erlaubt: git, github, docker, nix)."),
+            }));
+        }
+        Some(ch)
+    } else {
+        None
+    };
+
+    let validated_github_repo = if let Some(gh_raw) = req.get("github_repo").and_then(|v| v.as_str()) {
+        match validate_github_repo(gh_raw) {
+            Ok(valid) => Some(valid),
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        }
+    } else {
+        None
+    };
+
+    let validated_nix_flake = if let Some(nf_raw) = req.get("nix_flake").and_then(|v| v.as_str()) {
+        match validate_nix_flake_ref(nf_raw) {
+            Ok(valid) => Some(valid),
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        }
+    } else {
+        None
+    };
+
+    let validated_repo_path = if let Some(rp_raw) = req.get("repo_path").and_then(|v| v.as_str()) {
+        let rp = rp_raw.trim();
+        let rp_path = Path::new(rp);
+        if rp.is_empty() || crate::is_unsafe_unc_or_device_path(rp_path) {
+            return Json(json!({
+                "ok": false,
+                "error": "Ungültiger repo_path (leer oder UNC-/Device-Pfad).",
+            }));
+        }
+        let canon_blocked = std::fs::canonicalize(rp_path).ok().is_some_and(|cp| {
+            let s = cp.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            guardrails.path_blocked(&s) || guardrails.path_blocked(stripped)
+        });
+        if guardrails.path_blocked(rp) || canon_blocked {
+            return Json(json!({
+                "ok": false,
+                "error": format!("repo_path ist durch Sicherheits-Guardrails gesperrt: {rp}"),
+            }));
+        }
+        if !rp_path.join(".git").exists() {
+            return Json(json!({
+                "ok": false,
+                "error": format!("repo_path ist kein gültiges Git-Repository (.git fehlt): {rp}"),
+            }));
+        }
+        Some(rp.to_string())
+    } else {
+        None
+    };
+
     if save_cfg {
-        let db = state.db.current();
-        if let Some(ch) = req.get("channel").and_then(|v| v.as_str()) {
-            let _ = db.set_config("update.channel", ch.trim());
+        if let Some(ref ch) = validated_channel {
+            let _ = db.set_config("update.channel", ch);
         }
-        if let Some(gh) = req.get("github_repo").and_then(|v| v.as_str()) {
-            let _ = db.set_config("update.github_repo", gh.trim());
+        if let Some(ref gh) = validated_github_repo {
+            let _ = db.set_config("update.github_repo", gh);
         }
-        if let Some(rp) = req.get("repo_path").and_then(|v| v.as_str()) {
-            let _ = db.set_config("update.repo_path", rp.trim());
+        if let Some(ref nf) = validated_nix_flake {
+            let _ = db.set_config("update.nix_flake", nf);
+        }
+        if let Some(ref rp) = validated_repo_path {
+            let _ = db.set_config("update.repo_path", rp);
         }
     }
-    let db = state.db.current();
+
     Json(run_update_async(&db, dry_run).await)
 }
 
@@ -1802,7 +2265,8 @@ mod tests {
     }
 
     #[test]
-    fn update_docker_channel_dry_run_validates_and_nix_remains_deferral() {
+    fn update_docker_and_nix_channels_validate_and_execute() {
+        let _env_guard = crate::test_env::ENV_LOCK.blocking_lock();
         let db = StateDb::open_in_memory().unwrap();
         db.set_config("update.channel", "docker").ok();
         db.set_config("update.docker_image", "ghcr.io/b1ackbu2n51/rainbow-hermes:v0.2.5")
@@ -1829,12 +2293,83 @@ mod tests {
         let bad_rt = run_update(&db, true);
         assert_eq!(bad_rt["ok"], false);
 
-        // Nix bleibt dokumentiertes Runtime-Deferral (flake.nix nur für Build/DevShell).
+        // A-15d: Nix-Flake-Validator & Nix-Kanal-Ausführung
+        assert!(validate_nix_flake_ref("github:B1ackbu2n51/Rainbow-Hermes#default").is_ok());
+        assert!(validate_nix_flake_ref("github:owner/repo/v1.0.0#pkg").is_ok());
+        assert!(validate_nix_flake_ref("-flag").is_err());
+        assert!(validate_nix_flake_ref("github:owner/repo;rm -rf /").is_err());
+        assert!(validate_nix_flake_ref("path:../escape").is_err());
+
+        // Fehlende Nix-Binary über HERMES_NIX_BIN -> strukturiertes nix_available=false
         db.set_config("update.channel", "nix").ok();
-        let nix_res = run_update(&db, true);
-        assert_eq!(nix_res["ok"], false);
-        assert_eq!(nix_res["channel"], "nix");
-        assert!(nix_res["error"].as_str().unwrap().contains("nicht unterstützt"));
+        db.set_config("update.nix_flake", "github:B1ackbu2n51/Rainbow-Hermes#default")
+            .ok();
+        let missing_bin = PathBuf::from("nonexistent_nix_cli_12345.exe");
+        let nix_missing = crate::test_env::with_var("HERMES_NIX_BIN", &missing_bin, || {
+            run_update(&db, true)
+        });
+        assert_eq!(nix_missing["ok"], false);
+        assert_eq!(nix_missing["channel"], "nix");
+        assert_eq!(nix_missing["nix_available"], false);
+
+        // Deterministisches Mock-Nix-Skript für dry_run=true und dry_run=false
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let mock_nix = {
+            let p = tmp.path().join("mock_nix.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\n\
+if \"%1\"==\"--version\" (echo nix 2.24.0 & exit /b 0)\r\n\
+if \"%1\"==\"flake\" (echo {\"revision\":\"abc1234567890\"} & exit /b 0)\r\n\
+if \"%1\"==\"profile\" (\r\n\
+  if \"%2\"==\"list\" (echo {\"elements\":{\"rainbow-hermes\":{\"active\":true}}} & exit /b 0)\r\n\
+  echo upgraded ok & exit /b 0\r\n\
+)\r\n\
+exit /b 1\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let mock_nix = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("mock_nix.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\n\
+case \"$1\" in\n\
+  --version) echo 'nix 2.24.0'; exit 0 ;;\n\
+  flake) echo '{\"revision\":\"abc1234567890\"}'; exit 0 ;;\n\
+  profile) if [ \"$2\" = \"list\" ]; then echo '{\"elements\":{\"rainbow-hermes\":{\"active\":true}}}'; else echo 'upgraded ok'; fi; exit 0 ;;\n\
+esac\n\
+exit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let dry_res = crate::test_env::with_var("HERMES_NIX_BIN", &mock_nix, || {
+            run_update(&db, true)
+        });
+        assert_eq!(dry_res["ok"], true, "Nix dry-run mit Mock: {dry_res}");
+        assert_eq!(dry_res["channel"], "nix");
+        assert_eq!(dry_res["dry_run"], true);
+        assert_eq!(dry_res["revision"], "abc1234567890");
+        assert!(dry_res["profile_entries"]["rainbow-hermes"].is_object());
+
+        let apply_res = crate::test_env::with_var("HERMES_NIX_BIN", &mock_nix, || {
+            run_update(&db, false)
+        });
+        assert_eq!(apply_res["ok"], true, "Nix upgrade mit Mock: {apply_res}");
+        assert_eq!(apply_res["channel"], "nix");
+        assert_eq!(apply_res["dry_run"], false);
+        assert_eq!(apply_res["revision"], "abc1234567890");
+        assert_eq!(
+            db.get_config("update.last_channel").unwrap().as_deref(),
+            Some("nix")
+        );
     }
 
     #[test]

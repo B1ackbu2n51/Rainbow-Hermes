@@ -36,7 +36,9 @@ pub mod paths;
 pub mod pip_check;
 pub mod plugin_declarations;
 pub mod plugins_state;
+pub mod resolver;
 pub mod store;
+pub mod termux;
 
 #[cfg(test)]
 pub mod testmirror;

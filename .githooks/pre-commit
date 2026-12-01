@@ -1,0 +1,56 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${HERMES_SKIP_ALIGNMENT_HOOK:-0}" = "1" ]; then
+    echo "[hermes-alignment] WARN: Pre-Commit Alignment Gate per HERMES_SKIP_ALIGNMENT_HOOK=1 übersprungen."
+    exit 0
+fi
+
+# Ensure cargo is reachable under Git for Windows sh.exe as well as Linux/macOS.
+if ! command -v cargo >/dev/null 2>&1; then
+    for cand in "$HOME/.cargo/bin" "${USERPROFILE:-}/.cargo/bin"; do
+        if [ -n "$cand" ] && [ -d "$cand" ]; then
+            PATH="$cand:$PATH"
+        fi
+    done
+    export PATH
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "[hermes-alignment] FEHLER: cargo nicht im PATH gefunden." >&2
+    exit 1
+fi
+
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export RUSTY_HERMES_NO_BROWSER=1
+
+TARGET_ARG=""
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        if rustup target list --installed 2>/dev/null | grep -q "x86_64-pc-windows-gnu"; then
+            TARGET_ARG="--target x86_64-pc-windows-gnu"
+        fi
+        ;;
+esac
+
+echo "[hermes-alignment] 1/4: Statische Dev-Tools & Signatur-Checks..."
+# shellcheck disable=SC2086
+cargo test --quiet -p hermes-dev-tools $TARGET_ARG --bin hermes-dev-tools
+
+echo "[hermes-alignment] 2/4: 7-Säulen Alignment Gate (Identität, Sicherheit, Delegation, Recovery, Memory, Autonomie, Stabilität)..."
+# shellcheck disable=SC2086
+cargo test --quiet -p hermes-agent $TARGET_ARG --test alignment_gate
+
+echo "[hermes-alignment] 3/4: Rainbow Hermes Test Controller (6 Domänen + Reproduzierbarkeit)..."
+# shellcheck disable=SC2086
+cargo run --quiet -p hermes-dev-tools $TARGET_ARG -- test-controller --verify-repro >/dev/null
+
+if [ -f "crates/hermes-installer/payload/hermes-desktop.exe" ] || [ -f "crates/hermes-installer/payload-linux/hermes-desktop" ]; then
+    echo "[hermes-alignment] 4/4: Installer Existing-Install & Upgrade-Sicherheit..."
+    # shellcheck disable=SC2086
+    cargo test --quiet -p hermes-installer $TARGET_ARG --test existing_install
+else
+    echo "[hermes-alignment] 4/4: Installer-Payload nicht vorhanden (Clean-Tree) — übersprungen."
+fi
+
+echo "[hermes-alignment] ✔ Alle Commit-Gates bestanden."

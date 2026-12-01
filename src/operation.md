@@ -4,9 +4,10 @@
 
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
-cargo clippy --workspace -- -D warnings        # 0 Warnings erwartet
-cargo test --workspace                         # vollständige Rust-Testsuite (alle 17 Crates)
-node crates/hermes-desktop/tests/ui_controllers_test.mjs  # 43 Frontend-/UI- & statische 24-Modul-XSS-Suiten
+cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
+cargo test --workspace                         # vollständige Rust-Testsuite (5.222+ Tests, 17 Crates)
+cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit
+node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, i18n- & statische 24-Modul-XSS-Suiten
 cargo run -p hermes-dev-tools -- audit .       # Codebase-Hygiene (Line-Endings, Pfade, unwraps)
 powershell -File .\build.ps1 -Variant Standard       # Windows Standard-Build → .\bin\ + %LOCALAPPDATA%\rusty-hermes\bin\
 powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.deb + Installer via Docker) → .\bin\linux\
@@ -40,3 +41,12 @@ Status-Check: `GET /api/status` → `{"status":"healthy","backend":"rusty-hermes
 | `HERMES_SOUL_PATH` / `HERMES_MEMORY_PATH` | Explizite Pfade für `SOUL.md` / `MEMORY.md` |
 | `GHIDRA_INSTALL_DIR` | Optionaler Installationspfad für Ghidra |
 | `HERMES_LEGACY_LM_MONITOR_DIR` | Optionaler Pfad für externen LM-Monitor-Traffic-Import |
+| `HERMES_INSTALL_DIR` | Optionaler Override für bestehendes Installationsverzeichnis im Installer |
+| `HERMES_SKIP_ALIGNMENT_HOOK` | `1` überspringt im Notfall den lokalen `.githooks/pre-commit` Alignment-Hook |
+
+## 5. Automatisches 7-Säulen-Alignment-Gate & Test Controller (Commit & CI)
+
+- Aktivierung im lokalen Git-Repo: `cargo run -p hermes-dev-tools -- install-hooks .` (setzt `core.hooksPath = .githooks`).
+- Manueller Alignment-Lauf (deterministisch / offline): `hermes alignment` oder `cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md`.
+- Reproduzierbarer 6-Domänen-Test-Controller (`SOUL`, `AGENTS`, `Security`, `Memory`, `Agent`, `Multi-Agent`): `hermes test-controller run --verify-repro` oder `cargo run -p hermes-dev-tools -- test-controller --verify-repro` (`hermes test-controller trends` für Verlaufsanalyse).
+- Optionaler Live-Modell-Lauf: `hermes alignment --live [--model <id>]` (prüft Identität, Guardrails, Delegation, Selbstkorrektur, Memory, Autonomie und Mehrturn-Stabilität gegen das konfigurierte Modell).

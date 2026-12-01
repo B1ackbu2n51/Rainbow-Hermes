@@ -165,11 +165,18 @@ fn ts(description: &str, tools: Vec<String>, includes: &[&str]) -> ToolsetSpec {
     }
 }
 
-/// Upstream `_bundle(description, extras=())`: the shared core tools plus platform extras.
+/// Fork-specific core tools folded into interactive CLI & messaging bundles (without mutating
+/// the 41-entry upstream `HERMES_CORE_TOOLS` constant or the 4-entry `file` set).
+const BUNDLE_FORK_EXTRAS: &[&str] = &["git_status", "fs_list", "send_message", "kanban_schedule"];
+
+/// Upstream `_bundle(description, extras=())`: the shared core tools plus fork & platform extras.
 fn bundle(description: &str, extras: &[&str]) -> ToolsetSpec {
     let mut tools = to_vec(HERMES_CORE_TOOLS);
+    for e in BUNDLE_FORK_EXTRAS {
+        push_unique(&mut tools, e);
+    }
     for e in extras {
-        tools.push(e.to_string());
+        push_unique(&mut tools, e);
     }
     ts(description, tools, &[])
 }
@@ -506,10 +513,13 @@ fn build_registry() -> ToolsetRegistry {
 
         // Coding posture, auto-selected in a code workspace (agent/coding_context.py).
         {
+            let mut coding_tools = CODING_TOOLS.clone();
+            push_unique(&mut coding_tools, "git_status");
+            push_unique(&mut coding_tools, "fs_list");
             let mut coding = ts(
                 "Coding-focused toolset: files, terminal, search, web docs, skills, todo, \
                  delegate, vision, browser",
-                CODING_TOOLS.clone(),
+                coding_tools,
                 &[],
             );
             coding.posture = true;
@@ -519,21 +529,35 @@ fn build_registry() -> ToolsetRegistry {
         // Full Hermes toolsets (CLI + messaging platforms). All share the core tools.
         (
             "hermes-acp",
-            ts(
-                "Editor integration (VS Code, Zed, JetBrains) — coding-focused tools without \
-                 messaging, audio, or clarify UI",
-                CODING_TOOLS.iter().filter(|t| *t != "clarify").cloned().collect(),
-                &[],
-            ),
+            {
+                let mut acp_tools: Vec<String> = CODING_TOOLS
+                    .iter()
+                    .filter(|t| *t != "clarify")
+                    .cloned()
+                    .collect();
+                push_unique(&mut acp_tools, "git_status");
+                push_unique(&mut acp_tools, "fs_list");
+                ts(
+                    "Editor integration (VS Code, Zed, JetBrains) — coding-focused tools without \
+                     messaging, audio, or clarify UI",
+                    acp_tools,
+                    &[],
+                )
+            },
         ),
         (
             "hermes-api-server",
-            ts(
-                "OpenAI-compatible API server — full agent tools accessible via HTTP (no \
-                 interactive UI tools like clarify or send_message)",
-                core_without(&["text_to_speech", "clarify", "computer_use"], false),
-                &[],
-            ),
+            {
+                let mut api_tools = core_without(&["text_to_speech", "clarify", "computer_use"], false);
+                push_unique(&mut api_tools, "git_status");
+                push_unique(&mut api_tools, "fs_list");
+                ts(
+                    "OpenAI-compatible API server — full agent tools accessible via HTTP (no \
+                     interactive UI tools like clarify or send_message)",
+                    api_tools,
+                    &[],
+                )
+            },
         ),
         ("hermes-cli", bundle("Full interactive CLI toolset - all default tools plus cronjob management", &[])),
 
@@ -604,7 +628,12 @@ fn build_registry() -> ToolsetRegistry {
         "Yuanbao Bot 元宝消息平台工具集 - 群信息、成员查询、私聊、贴纸表情",
         {
             let mut tools = to_vec(HERMES_CORE_TOOLS);
-            tools.extend(to_vec(YUANBAO_TOOLS));
+            for e in BUNDLE_FORK_EXTRAS {
+                push_unique(&mut tools, e);
+            }
+            for t in YUANBAO_TOOLS {
+                push_unique(&mut tools, t);
+            }
             tools
         },
         &[],
@@ -838,6 +867,187 @@ pub fn fork_tool_upstream_name(fork_name: &str) -> &str {
 pub fn fork_tool_in_resolved_set(resolved: &[String], fork_name: &str) -> bool {
     let upstream = fork_tool_upstream_name(fork_name);
     resolved.iter().any(|t| t == upstream)
+}
+
+/// Normalize a platform identifier into its canonical lowercase snake_case key.
+fn normalize_platform_name(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match norm.as_str() {
+        "tui" => "cli".to_string(),
+        "gui" => "desktop".to_string(),
+        "gchat" => "google_chat".to_string(),
+        "msteams" | "ms_teams" => "teams".to_string(),
+        "lark" => "feishu".to_string(),
+        _ => norm,
+    }
+}
+
+/// Insert `tool` plus its canonical upstream and fork-local aliases into `set`.
+fn insert_tool_with_aliases(set: &mut HashSet<String>, tool: &str) {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    set.insert(trimmed.to_string());
+    let upstream = fork_tool_upstream_name(trimmed);
+    set.insert(upstream.to_string());
+    match upstream {
+        "terminal" => {
+            set.insert("terminal_exec".to_string());
+        }
+        "read_file" => {
+            set.insert("fs_read".to_string());
+        }
+        "write_file" => {
+            set.insert("fs_write".to_string());
+        }
+        "delegate_task" => {
+            set.insert("send_session_message".to_string());
+            set.insert("goal_manage".to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Resolve the allowed tool-name filter for a runtime platform (`cli`, `desktop`, `telegram`,
+/// `discord`, `slack`, `whatsapp`, `whatsapp_cloud`, `signal`, `matrix`, `email`, `sms`, `irc`,
+/// `mattermost`, `teams`, `google_chat`, `line`, `ntfy`, `bluebubbles`, `simplex`, `webhook`,
+/// `feishu`, `yuanbao`).
+///
+/// Precedence:
+/// 1. `configs.get("platform.<p>.toolsets")` if set and non-empty (comma-separated list of
+///    toolset names, individual tool names, or `"all"`/`"*"`).
+/// 2. Canonical default platform bundle (`WEBHOOK_SAFE_TOOLS` for `webhook`, dedicated
+///    `hermes-<platform>` sets, core+desktop sets for `desktop`, and `hermes-gateway` for
+///    remaining messaging platforms).
+///
+/// Both upstream and fork tool names (e.g., `read_file` & `fs_read`, `terminal` & `terminal_exec`)
+/// are included in the returned set so callers can check membership seamlessly.
+pub fn resolve_platform_toolset_filter(
+    platform: Option<&str>,
+    configs: &HashMap<String, String>,
+) -> Option<HashSet<String>> {
+    let raw_platform = platform?.trim();
+    if raw_platform.is_empty() {
+        return None;
+    }
+    let p = normalize_platform_name(raw_platform);
+    let config_key = format!("platform.{p}.toolsets");
+
+    if let Some(override_spec) = configs.get(&config_key).map(String::as_str)
+        && !override_spec.trim().is_empty()
+    {
+        let mut allowed = HashSet::new();
+        for token in override_spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if token == "all" || token == "*" {
+                if let Ok(all_tools) = resolve_toolset("all") {
+                    for tool in all_tools {
+                        insert_tool_with_aliases(&mut allowed, &tool);
+                    }
+                }
+            } else if let Ok(resolved) = resolve_toolset(token) {
+                for tool in resolved {
+                    insert_tool_with_aliases(&mut allowed, &tool);
+                }
+            } else {
+                insert_tool_with_aliases(&mut allowed, token);
+            }
+        }
+        return Some(allowed);
+    }
+
+    let mut allowed = HashSet::new();
+    match p.as_str() {
+        "webhook" => {
+            for tool in WEBHOOK_SAFE_TOOLS {
+                insert_tool_with_aliases(&mut allowed, tool);
+            }
+        }
+        "telegram" => {
+            for tool in resolve_toolset("hermes-telegram").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "discord" => {
+            for tool in resolve_toolset("hermes-discord").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "slack" => {
+            for tool in resolve_toolset("hermes-slack").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "whatsapp" | "whatsapp_cloud" => {
+            for tool in resolve_toolset("hermes-whatsapp").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "signal" => {
+            for tool in resolve_toolset("hermes-signal").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "matrix" => {
+            for tool in resolve_toolset("hermes-matrix").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "email" => {
+            for tool in resolve_toolset("hermes-email").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "sms" => {
+            for tool in resolve_toolset("hermes-sms").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "feishu" => {
+            for tool in resolve_toolset("hermes-feishu").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "yuanbao" => {
+            for tool in resolve_toolset("hermes-yuanbao").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "cli" => {
+            for tool in resolve_toolset("hermes-cli").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "desktop" => {
+            for set_name in ["hermes-cli", "desktop_ui", "project", "onboarding", "catalog"] {
+                for tool in resolve_toolset(set_name).unwrap_or_default() {
+                    insert_tool_with_aliases(&mut allowed, &tool);
+                }
+            }
+        }
+        "mattermost" => {
+            for tool in resolve_toolset("hermes-mattermost").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "bluebubbles" => {
+            for tool in resolve_toolset("hermes-bluebubbles").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        "irc" | "teams" | "google_chat" | "line" | "ntfy" | "simplex" => {
+            for tool in resolve_toolset("hermes-gateway").unwrap_or_default() {
+                insert_tool_with_aliases(&mut allowed, &tool);
+            }
+        }
+        _ => return None,
+    }
+
+    Some(allowed)
 }
 
 /// Nischen-/Plattform-Toolsets, die im Lean-Default (`toolset` und `toolset.profile` ungesetzt)

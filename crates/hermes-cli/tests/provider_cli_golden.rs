@@ -7,6 +7,7 @@
 //! - `RUSTY_HERMES_PROFILE=golden-<pid>-<n>` — StateDb::open_default() öffnet damit die
 //!   isolierte Profile-DB `%LOCALAPPDATA%\rusty-hermes\profiles\<name>\hermes.db` (leer,
 //!   ohne Auto-Import). Damit sind Config-Lese- UND -Schreibpfade deterministisch.
+//!
 //! NO_COLOR=1 hält die Ausgabe deterministisch (colored deaktiviert sich auf Pipes ohnehin).
 
 use std::path::PathBuf;

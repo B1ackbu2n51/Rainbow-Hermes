@@ -962,7 +962,7 @@ mod tests {
             find_plugin(&rows, "web/firecrawl").unwrap().name,
             "web-firecrawl"
         ); // exact key
-        assert_eq!(find_plugin(&rows, "web-firecrawl").is_some(), true); // manifest name
+        assert!(find_plugin(&rows, "web-firecrawl").is_some()); // manifest name
         assert_eq!(find_plugin(&rows, "exa").unwrap().key, "web/exa"); // unique leaf
         assert!(find_plugin(&rows, "nope").is_none());
     }

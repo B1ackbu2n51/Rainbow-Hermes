@@ -527,12 +527,36 @@ impl BrowserSession {
                 dir
             }
         };
-        // WP-8.2b: Error-Pfade dürfen die persistente Snapshot-Dir nicht löschen.
-        let cleanup_user_data_dir = || {
-            if !uses_persistent_profile {
-                let _ = std::fs::remove_dir_all(&user_data_dir);
+        // Drop-guard ensures cancelling the launch future mid-flight kills the orphaned Chrome
+        // process tree and removes any temporary user-data-dir (never touching persistent profiles).
+        struct LaunchChildGuard {
+            pid: u32,
+            child: Option<Child>,
+            user_data_dir: PathBuf,
+            persistent: bool,
+            armed: bool,
+        }
+        impl LaunchChildGuard {
+            fn disarm(mut self) -> Option<Child> {
+                self.armed = false;
+                self.child.take()
             }
-        };
+        }
+        impl Drop for LaunchChildGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                Launched::kill_tree(self.pid);
+                if let Some(mut c) = self.child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if !self.persistent && !self.user_data_dir.as_os_str().is_empty() {
+                    let _ = std::fs::remove_dir_all(&self.user_data_dir);
+                }
+            }
+        }
 
         let child = Command::new(&chrome)
             .arg("--headless=new")
@@ -545,6 +569,13 @@ impl BrowserSession {
             .spawn()
             .with_context(|| format!("failed to launch Chrome at {}", chrome.display()))?;
         let pid = child.id();
+        let launch_guard = LaunchChildGuard {
+            pid,
+            child: Some(child),
+            user_data_dir: user_data_dir.clone(),
+            persistent: uses_persistent_profile,
+            armed: true,
+        };
 
         // 1) Wait for DevToolsActivePort (bounded).
         let port_file = user_data_dir.join("DevToolsActivePort");
@@ -557,8 +588,6 @@ impl BrowserSession {
                 port = Some(p);
             }
             if port.is_none() && Instant::now() > deadline {
-                Launched::kill_tree(pid);
-                cleanup_user_data_dir();
                 return Err(anyhow!(
                     "Chrome (pid {pid}) did not publish DevToolsActivePort within {}s",
                     LAUNCH_PORT_TIMEOUT.as_secs()
@@ -608,14 +637,10 @@ impl BrowserSession {
                 }
                 Ok(Err(_)) => {} // endpoint not ready yet — keep polling
                 Err(_) => {
-                    Launched::kill_tree(pid);
-                    cleanup_user_data_dir();
                     return Err(anyhow!("HTTP poll task for /json/list failed"));
                 }
             }
             if target.is_none() && Instant::now() > deadline {
-                Launched::kill_tree(pid);
-                cleanup_user_data_dir();
                 return Err(anyhow!(
                     "no page target appeared on {list_url} within {}s",
                     LAUNCH_TARGET_TIMEOUT.as_secs()
@@ -639,13 +664,9 @@ impl BrowserSession {
             match tokio::time::timeout(CDP_CONNECT_TIMEOUT, CdpClient::connect(&ws_url)).await {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
-                    Launched::kill_tree(pid);
-                    cleanup_user_data_dir();
                     return Err(e.context("CDP connect to page target failed"));
                 }
                 Err(_) => {
-                    Launched::kill_tree(pid);
-                    cleanup_user_data_dir();
                     return Err(anyhow!(
                         "CDP WebSocket handshake to {} timed out after {}s",
                         ws_url,
@@ -657,16 +678,15 @@ impl BrowserSession {
             .send_command("Page.enable", page_enable_params())
             .await
         {
-            Launched::kill_tree(pid);
-            cleanup_user_data_dir();
             return Err(e.context("Page.enable failed after CDP connect"));
         }
 
+        let child = launch_guard.disarm();
         self.state = Some(Launched {
             client,
             tab_id,
             chrome_pid: pid,
-            child: Some(child),
+            child,
             user_data_dir,
             persistent_user_data_dir: uses_persistent_profile,
             debug_port,
@@ -1132,21 +1152,54 @@ impl BrowserSession {
             Launched::kill_tree(launched.chrome_pid);
         }
         launched.reap();
-        // Retry briefly: on Windows, Chrome's just-killed children may still hold file handles
-        // for several seconds after the kill. Bounded so a wedged handle can't stall close().
+        // Remove temp user-data-dir without blocking a Tokio worker thread with `std::thread::sleep`.
         let dir = launched.user_data_dir.clone();
         let persistent = launched.persistent_user_data_dir;
-        if !persistent && !dir.as_os_str().is_empty() {
-            for attempt in 0..40 {
-                match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => break,
-                    Err(_) if attempt < 39 => std::thread::sleep(Duration::from_millis(500)),
-                    Err(e) => tracing::warn!(
-                        "browser_session[{}]: user-data-dir cleanup failed: {}",
-                        self.id,
-                        e
-                    ),
-                }
+        if !persistent && !dir.as_os_str().is_empty() && std::fs::remove_dir_all(&dir).is_err() {
+            let session_id = self.id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    for attempt in 0..40 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let target = dir.clone();
+                        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&target))
+                            .await
+                        {
+                            Ok(Ok(())) => break,
+                            Ok(Err(_)) if attempt < 39 => {}
+                            Ok(Err(e)) => tracing::warn!(
+                                "browser_session[{}]: user-data-dir cleanup failed: {}",
+                                session_id,
+                                e
+                            ),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "browser_session[{}]: user-data-dir cleanup task failed: {}",
+                                    session_id,
+                                    e
+                                );
+                                break;
+                            }
+                        }
+                    }
+                });
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("hermes-browser-cleanup".to_string())
+                    .spawn(move || {
+                        for attempt in 0..40 {
+                            std::thread::sleep(Duration::from_millis(500));
+                            match std::fs::remove_dir_all(&dir) {
+                                Ok(()) => break,
+                                Err(_) if attempt < 39 => {}
+                                Err(e) => tracing::warn!(
+                                    "browser_session[{}]: user-data-dir cleanup failed: {}",
+                                    session_id,
+                                    e
+                                ),
+                            }
+                        }
+                    });
             }
         }
         Ok(())

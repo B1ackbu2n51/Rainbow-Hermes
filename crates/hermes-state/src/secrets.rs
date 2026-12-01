@@ -35,6 +35,8 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
     }
     if lower == "webaccess.pin"
         || lower == "webhook_routes"
+        || lower == "webhooks.outbound"
+        || (lower.contains("webhook") && (lower.contains("secret") || lower.contains("outbound")))
         || matches!(
             lower.as_str(),
             "api_key"

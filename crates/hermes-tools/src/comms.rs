@@ -163,6 +163,12 @@ impl MailStream {
     }
 }
 
+/// Parse a 3-digit ASCII SMTP status code from a response line without panicking on non-ASCII UTF-8.
+pub fn parse_smtp_status_code(line: &str) -> Option<u16> {
+    let t = line.trim_end_matches(['\r', '\n']);
+    t.get(..3)?.parse::<u16>().ok()
+}
+
 async fn smtp_reply(conn: &mut MailStream) -> Result<(u16, String), String> {
     let mut all = String::new();
     let mut line = String::new();
@@ -172,7 +178,9 @@ async fn smtp_reply(conn: &mut MailStream) -> Result<(u16, String), String> {
             return Err("SMTP-Verbindung unerwartet beendet".to_string());
         }
         let t = line.trim_end_matches(['\r', '\n']);
-        if t.len() >= 3 && let Ok(c) = t[..3].parse::<u16>() {
+        if let Some(prefix) = t.get(..3)
+            && let Ok(c) = prefix.parse::<u16>()
+        {
             code = c;
         }
         all.push_str(t);

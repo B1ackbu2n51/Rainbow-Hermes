@@ -196,6 +196,22 @@ impl StateDb {
     /// Profile-DB (%LOCALAPPDATA%\rusty-hermes\profiles\<name>\hermes.db) — ohne Auto-Import,
     /// damit Profiles echte Inseln bleiben.
     pub fn open_default() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let has_explicit_home = std::env::var("RUSTY_HERMES_HOME")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if !has_explicit_home {
+                let share_dir = Path::new("/usr/share/rusty-hermes/default-state");
+                if share_dir.is_dir() {
+                    let root = Self::default_db_path()
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let _ = Self::seed_state_root_from_share_dir(&root, share_dir);
+                }
+            }
+        }
         let profile_name = std::env::var("RUSTY_HERMES_PROFILE")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
@@ -281,8 +297,96 @@ impl StateDb {
         Ok(db)
     }
 
+    /// Kopiert fehlende Default-State-Dateien (z. B. aus `/usr/share/rusty-hermes/default-state`
+    /// bei Linux-`.deb`-Installationen) nicht-destruktiv nach `state_root`. Bestehende Nutzerdaten,
+    /// Symlinks sowie transiente SQLite-Sidecars (`*.db-shm`, `*.db-wal`, `*.db-journal`) werden
+    /// niemals überschrieben bzw. kopiert.
+    pub fn seed_state_root_from_share_dir(state_root: &Path, share_dir: &Path) -> usize {
+        fn has_symlink_in_chain(root: &Path, target: &Path) -> bool {
+            let Ok(rel) = target.strip_prefix(root) else {
+                return true;
+            };
+            let mut cur = root.to_path_buf();
+            if let Ok(m) = std::fs::symlink_metadata(&cur)
+                && m.file_type().is_symlink()
+            {
+                return true;
+            }
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(m) = std::fs::symlink_metadata(&cur)
+                    && m.file_type().is_symlink()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn should_skip_share_rel(rel: &str) -> bool {
+            rel == "state.db"
+                || rel.ends_with(".db-shm")
+                || rel.ends_with(".db-wal")
+                || rel.ends_with(".db-journal")
+                || rel.starts_with("artifacts/")
+                || rel.starts_with("media/")
+                || rel.starts_with("screenshots/")
+                || rel.starts_with("workspace/")
+                || rel.starts_with("backups/")
+        }
+
+        fn walk_seed(root: &Path, base: &Path, dir: &Path, copied: &mut usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    walk_seed(root, base, &path, copied);
+                } else if meta.is_file()
+                    && let Ok(rel) = path.strip_prefix(base)
+                {
+                    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                    if should_skip_share_rel(&rel_norm) {
+                        continue;
+                    }
+                    let dest = root.join(rel);
+                    if std::fs::symlink_metadata(&dest).is_ok() {
+                        continue;
+                    }
+                    if has_symlink_in_chain(root, &dest) {
+                        continue;
+                    }
+                    if let Some(parent) = dest.parent()
+                        && std::fs::create_dir_all(parent).is_err()
+                    {
+                        continue;
+                    }
+                    if std::fs::copy(&path, &dest).is_ok() {
+                        *copied += 1;
+                    }
+                }
+            }
+        }
+
+        if !share_dir.is_dir() {
+            return 0;
+        }
+        let _ = std::fs::create_dir_all(state_root);
+        let mut copied = 0usize;
+        walk_seed(state_root, share_dir, share_dir, &mut copied);
+        copied
+    }
+
     /// Wendet einmalig die gebündelte `capability-seed.json` (Skills, Plugins, Toolsets & Basis-Settings
-    /// der lokalen Referenz-Version) auf eine bestehende oder frisch installierte Datenbank an.
+    /// der lokalen Referenz-Version) nicht-destruktiv (`INSERT OR IGNORE`) auf eine bestehende oder
+    /// frisch installierte Datenbank an, ohne vorhandene Nutzereinstellungen zu überschreiben.
     pub fn apply_capability_seed_if_needed(&self, db_path: &Path) {
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
         if let Some(parent) = db_path.parent() {
@@ -291,12 +395,26 @@ impl StateDb {
                 candidates.push(grand.join("capability-seed.json"));
             }
         }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(
-                std::path::PathBuf::from(local)
-                    .join("rusty-hermes")
-                    .join("capability-seed.json"),
-            );
+        let explicit_home = std::env::var("RUSTY_HERMES_HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(ref home) = explicit_home {
+            candidates.push(std::path::PathBuf::from(home).join("capability-seed.json"));
+        } else {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                candidates.push(
+                    std::path::PathBuf::from(local)
+                        .join("rusty-hermes")
+                        .join("capability-seed.json"),
+                );
+            }
+            #[cfg(unix)]
+            {
+                candidates.push(std::path::PathBuf::from(
+                    "/usr/share/rusty-hermes/default-state/capability-seed.json",
+                ));
+            }
         }
         let Some(seed_path) = candidates.into_iter().find(|p| p.is_file()) else {
             return;
@@ -323,7 +441,9 @@ impl StateDb {
         if let Some(configs) = val.get("configs").and_then(|v| v.as_object()) {
             for (k, v) in configs {
                 if let Some(s) = v.as_str() {
-                    let _ = self.set_config(k, s);
+                    for (pair_k, pair_v) in Self::config_write_pairs(k, s) {
+                        let _ = self.seed_config_if_absent(&pair_k, &pair_v);
+                    }
                 }
             }
             let _ = self.set_config("seed.capability_baseline_version", version);

@@ -1573,8 +1573,10 @@ mod tests {
             std::env::set_var("HOME", tmp.path());
         }
 
-        let mut reg = ProfileRegistry::default();
-        reg.active = "testprofil".to_string();
+        let mut reg = ProfileRegistry {
+            active: "testprofil".to_string(),
+            ..Default::default()
+        };
         reg.profiles.push(ProfileEntry { name: "testprofil".into(), created_at: 1234.0 });
         save_registry(&reg).expect("save");
 

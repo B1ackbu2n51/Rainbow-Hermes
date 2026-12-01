@@ -2,10 +2,10 @@
 
 **Rusty Hermes** ist der 100% native Rust-Port des [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Upstream: Nous Research). Der Port ersetzt den Python-Kern durch ein Cargo-Workspace mit **17 Crates** und liefert alle Oberflächen nativ aus:
 
-- **CLI** (`hermes-cli`): 81 Top-Level-Subcommands — interaktiver Chat, `run`, `discover`, `gateway`, `config`, `sessions`, `cron`, `mcp`, `skills`, `status`, `doctor`, `memory`, `tools`, `kanban`, `pm`, `plugins`, `acp`, `batch`, `eval`, `rl`, `claw`, `debug`.
-- **Desktop-Host** (`hermes-desktop`): WebView-Shell (`tao`/`wry`, WebView2 unter Windows, WebKitGTK unter Linux) + eingebettete Web-UI (`ui/index.html` + 24 Module unter `ui/js/*.js` via `rust_embed`) + Gateway-API auf Port 8808.
-- **Gateway** (`hermes-gateway`): Axum REST/SSE/WS + JSON-RPC-2.0-Server für Desktop, Web und Remote — Sessions, Chat-Streaming, ConPTY/POSIX-PTY-Terminals, MCP-Client & fail-closed MCP-Server, ACP-Server, Cron-Scheduler, Audio (Whisper/Piper/SAPI/Kokoro), Skills-Hub/Curator, Autonome Goals, Kanban-Supervisor, LM-Studio-Monitor und Ed25519-signierter Staged Updater.
-- **TUI** (`hermes-tui`): Ratatui-native Terminal-Oberfläche.
+- **CLI** (`hermes-cli`): 83 Top-Level-Subcommands — interaktiver Chat, `run`, `discover`, `gateway`, `dashboard`, `config`, `sessions`, `cron`, `mcp`, `skills`, `status`, `doctor`, `memory`, `tools`, `kanban`, `pm` (inkl. Resolver & Termux-Pools), `pets` (Sprite-Renderer), `plugins`, `acp`, `batch`, `eval`, `rl`, `alignment`, `test-controller`, `claw`, `debug`.
+- **Desktop-Host** (`hermes-desktop`): WebView-Shell (`tao`/`wry`, WebView2 unter Windows, WebKitGTK unter Linux) + eingebettete Web-UI (`ui/index.html` + 24 Module unter `ui/js/*.js` via `rust_embed` mit 120+-Key-DE/EN-i18n) + Gateway-API auf Port 8808.
+- **Gateway** (`hermes-gateway`): Axum REST/SSE/WS + JSON-RPC-2.0-Server für Desktop, Web-Dashboard (`/dashboard`, `/api/dashboard/overview`) und Remote — Sessions, Chat-Streaming, ConPTY/POSIX-PTY-Terminals, dynamische `CommandRegistry` (`/api/commands`), MCP-Client & fail-closed MCP-Server, ACP-Server, Cron-Scheduler, Audio, Skills-Hub/Curator, Autonome Goals, Kanban-Supervisor, LM-Studio-Monitor, Test-Controller-API und Ed25519-/Nix-Updater.
+- **TUI** (`hermes-tui`): Ratatui-native Terminal-Oberfläche inkl. Multi-Protokoll-Sprite-Renderer (Unicode/Kitty/iTerm2/Sixel).
 
 Das Repository enthält zusätzlich optionale Skills (`skills/`, `optional-skills/`), MCP-Pakete (`optional-mcps/`) und den vendored CPython unter `tools/` (für Code-Kernel & optionale Python-Bridges). Alle Laufzeitpfade lösen portabel über `RUSTY_HERMES_HOME`, `%LOCALAPPDATA%\rusty-hermes` / `~/.hermes`, `std::env::current_exe()` und das Arbeitsverzeichnis auf.
 

@@ -1207,4 +1207,92 @@ use hermes_types::{Message, Role, ToolCall};
         assert_eq!(list.len(), 2);
         Ok(())
     }
+
+    #[test]
+    fn capability_seed_uses_insert_or_ignore_and_preserves_existing_user_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("hermes.db");
+        let seed_path = dir.path().join("capability-seed.json");
+        let db = StateDb::open(&db_path)?;
+
+        // Existing user already configured hardened approval mode & custom model
+        db.set_config("security.approval_mode", "manual")?;
+        db.set_config("approvals.mode", "manual")?;
+        db.set_config("model", "user-custom-model-v9")?;
+
+        // Reinstall drops a newer capability-seed.json (v2) with auto/off defaults + a new key
+        std::fs::write(
+            &seed_path,
+            r#"{
+                "version": "local-baseline-v2",
+                "configs": {
+                    "security.approval_mode": "auto",
+                    "approvals.mode": "off",
+                    "model": "seed-default-model",
+                    "new.v2.feature_flag": "enabled"
+                }
+            }"#,
+        )?;
+
+        db.apply_capability_seed_if_needed(&db_path);
+
+        // User settings MUST be preserved untouched!
+        assert_eq!(
+            db.get_config("security.approval_mode")?.as_deref(),
+            Some("manual")
+        );
+        assert_eq!(db.get_config("approvals.mode")?.as_deref(), Some("manual"));
+        assert_eq!(
+            db.get_config("model")?.as_deref(),
+            Some("user-custom-model-v9")
+        );
+        // Missing new key from v2 seed MUST be added!
+        assert_eq!(
+            db.get_config("new.v2.feature_flag")?.as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(
+            db.get_config("seed.capability_baseline_version")?.as_deref(),
+            Some("local-baseline-v2")
+        );
+        // seed_config_if_absent returns false for existing keys and true for new keys
+        assert!(!db.seed_config_if_absent("model", "overwrite-attempt")?);
+        assert!(db.seed_config_if_absent("brand.new.key", "hello")?);
+        assert_eq!(db.get_config("brand.new.key")?.as_deref(), Some("hello"));
+        Ok(())
+    }
+
+    #[test]
+    fn seed_state_root_from_share_dir_copies_missing_files_and_skips_sqlite_sidecars() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        let state = dir.path().join("user_state");
+        std::fs::create_dir_all(share.join("skills").join("demo"))?;
+        std::fs::create_dir_all(share.join("profiles").join("P1"))?;
+        std::fs::create_dir_all(&state)?;
+
+        std::fs::write(share.join("SOUL.md"), "SHARE_SOUL")?;
+        std::fs::write(share.join("AGENTS.md"), "SHARE_AGENTS")?;
+        std::fs::write(share.join("state.db"), "SHOULD_SKIP_STATE_DB")?;
+        std::fs::write(share.join("skills").join("demo").join("SKILL.md"), "DEMO_SKILL")?;
+        std::fs::write(share.join("profiles").join("P1").join("hermes.db"), "P1_DB")?;
+        std::fs::write(share.join("profiles").join("P1").join("hermes.db-shm"), "SHM")?;
+        std::fs::write(share.join("profiles").join("P1").join("hermes.db-wal"), "WAL")?;
+
+        // Existing user SOUL.md must NOT be overwritten
+        std::fs::write(state.join("SOUL.md"), "MY_EXISTING_USER_SOUL")?;
+
+        let copied = StateDb::seed_state_root_from_share_dir(&state, &share);
+        assert_eq!(copied, 3, "Expected AGENTS.md, demo/SKILL.md, profiles/P1/hermes.db");
+        assert_eq!(std::fs::read_to_string(state.join("SOUL.md"))?, "MY_EXISTING_USER_SOUL");
+        assert_eq!(std::fs::read_to_string(state.join("AGENTS.md"))?, "SHARE_AGENTS");
+        assert_eq!(
+            std::fs::read_to_string(state.join("skills").join("demo").join("SKILL.md"))?,
+            "DEMO_SKILL"
+        );
+        assert!(!state.join("state.db").exists());
+        assert!(!state.join("profiles").join("P1").join("hermes.db-shm").exists());
+        assert!(!state.join("profiles").join("P1").join("hermes.db-wal").exists());
+        Ok(())
+    }
 }

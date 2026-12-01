@@ -191,6 +191,36 @@ fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
         }
     }
 
+    // Scan balanced top-level `{ ... }` JSON objects first so adjacent objects like
+    // `{"name":"a"}{"name":"b","arguments":{"x":1}}` each keep their own arguments.
+    let mut balanced_calls = Vec::new();
+    let mut scan = 0usize;
+    while scan < raw.len() {
+        let Some(open_rel) = raw[scan..].find('{') else {
+            break;
+        };
+        let open_idx = scan + open_rel;
+        let Some((_, end_idx)) = find_balanced_json_object_bounds(raw, open_idx) else {
+            break;
+        };
+        let obj_slice = &raw[open_idx..end_idx];
+        if let Some(val) = serde_json::from_str::<serde_json::Value>(obj_slice)
+            .ok()
+            .or_else(|| repair_json_args(obj_slice))
+        {
+            let extracted = tool_calls_from_json_value(&val);
+            if !extracted.is_empty() {
+                balanced_calls.extend(extracted);
+                scan = end_idx;
+                continue;
+            }
+        }
+        scan = open_idx + 1;
+    }
+    if !balanced_calls.is_empty() {
+        return balanced_calls;
+    }
+
     let mut calls = Vec::new();
     let mut cursor = 0usize;
     while cursor < raw.len() {
@@ -198,15 +228,39 @@ fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
             break;
         };
         let name_key_idx = cursor + name_rel;
-        let Some(name) = extract_json_string_value_from_key(raw, name_key_idx) else {
+        let Some(raw_name) = extract_json_string_value_from_key(raw, name_key_idx) else {
             cursor = name_key_idx + 6;
             continue;
         };
-        let Some(args_key_rel) = raw[name_key_idx..].find("\"arguments\"") else {
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
             cursor = name_key_idx + 6;
             continue;
+        }
+        let next_name_rel = raw[name_key_idx + 6..]
+            .find("\"name\"")
+            .map(|r| r + 6);
+        let args_key_rel = raw[name_key_idx..].find("\"arguments\"");
+        let has_own_args = match (args_key_rel, next_name_rel) {
+            (Some(a), Some(n)) => a < n,
+            (Some(_), None) => true,
+            (None, _) => false,
         };
-        let args_key_idx = name_key_idx + args_key_rel;
+        if !has_own_args {
+            if !name.trim().is_empty() {
+                calls.push(ToolCall {
+                    id: next_call_id(),
+                    function: FunctionCall {
+                        name,
+                        arguments: "{}".to_string(),
+                    },
+                    extra_content: None,
+                });
+            }
+            cursor = name_key_idx + 6;
+            continue;
+        }
+        let args_key_idx = name_key_idx + args_key_rel.expect("checked above");
         let Some(open_rel) = raw[args_key_idx..].find('{') else {
             cursor = args_key_idx + 11;
             continue;
@@ -230,6 +284,67 @@ fn parse_loose_json_tool_calls(raw: &str) -> Vec<ToolCall> {
         cursor = end_idx;
     }
     calls
+}
+
+static RE_THINK_BLOCK: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<think(?:\s[^>]*)?>.*?</think>").ok());
+static RE_REASONING_BLOCK: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<reasoning(?:\s[^>]*)?>.*?</reasoning>").ok());
+static RE_ORPHAN_REASONING_CLOSE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)</(?:think|reasoning)>").ok());
+static RE_REASONING_OPEN_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)<(?:think|reasoning)(?:\s[^>]*)?>").ok());
+static RE_UNCLOSED_REASONING_TAIL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<(?:think|reasoning)(?:\s[^>]*)?>.*$").ok());
+
+/// Strip `<think>...</think>` and `<reasoning>...</reasoning>` blocks (case-insensitively),
+/// any leading orphan `...</think>` / `...</reasoning>` (when a chat template pre-opened a
+/// reasoning block), and any unclosed trailing `<think>...` / `<reasoning>...` tail.
+pub fn strip_reasoning_blocks(content: &str) -> String {
+    let lower = content.to_ascii_lowercase();
+    if !lower.contains("think") && !lower.contains("reasoning") {
+        return content.to_string();
+    }
+
+    let mut out = content.to_string();
+    // 1. Remove paired <think>...</think> and <reasoning>...</reasoning> blocks.
+    loop {
+        let prev_len = out.len();
+        if let Some(re) = RE_THINK_BLOCK.as_ref() {
+            out = re.replace_all(&out, "").to_string();
+        }
+        if let Some(re) = RE_REASONING_BLOCK.as_ref() {
+            out = re.replace_all(&out, "").to_string();
+        }
+        if out.len() == prev_len {
+            break;
+        }
+    }
+
+    // 2. Remove any leading orphan `... </think>` or `... </reasoning>` when no opener precedes it.
+    if let Some(close_re) = RE_ORPHAN_REASONING_CLOSE.as_ref() {
+        while let Some(close_m) = close_re.find(&out) {
+            let has_open_before = RE_REASONING_OPEN_TAG
+                .as_ref()
+                .and_then(|r| r.find(&out[..close_m.start()]))
+                .is_some();
+            if has_open_before {
+                break;
+            }
+            out = out[close_m.end()..].to_string();
+        }
+    }
+
+    // 3. Remove any unclosed trailing `<think>...` or `<reasoning>...`.
+    if let Some(re) = RE_UNCLOSED_REASONING_TAIL.as_ref() {
+        out = re.replace_all(&out, "").to_string();
+    }
+
+    out
+}
+
+fn overlaps_any(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    ranges.iter().any(|&(rs, re)| start < re && end > rs)
 }
 
 static RE_FUNCTION_CALLS_CONTAINER: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -260,21 +375,23 @@ static RE_FENCED_TOOL_CALL: LazyLock<Option<Regex>> =
 static RE_INVOKE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?s)<invoke\s+name="([^"]+)">(.*?)</invoke>"#).ok());
 static RE_PARAMETER: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"<parameter\s+name="([^"]+)">(.*?)</parameter>"#).ok());
+    LazyLock::new(|| Regex::new(r#"(?s)<parameter\s+name="([^"]+)">(.*?)</parameter>"#).ok());
 static RE_ARGUMENTS_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?s)<arguments>\s*(.*?)\s*</arguments>").ok());
 static RE_ARGUMENT_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?s)<argument\s+name=['"]([^'"]+)['"]\s*>(.*?)</argument>"#).ok());
 static RE_STRAY_CLOSER: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"</(?:(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call|function))>\s*").ok()
+    Regex::new(r"</(?:(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call|tool_call|tool_use|function))>\s*").ok()
 });
 static RE_UNTERMINATED: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?s)(?:^|\n)[ \t]*<(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call)\b[^>]*>.*$").ok()
+    Regex::new(r"(?s)(?:^|\n)[ \t]*<(?:[\w.-]+:)?(?:function_calls|tool_calls|tool_result|function_call|tool_call|tool_use)\b[^>]*>.*$").ok()
 });
 
 impl ToolCallParser for HermesToolCallParser {
     fn parse(&self, content: &str) -> Result<Vec<ToolCall>, ToolCallParseError> {
-        let mut calls = Vec::new();
+        let sanitized = strip_reasoning_blocks(content);
+        let mut matched_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut positioned_calls: Vec<(usize, Vec<ToolCall>)> = Vec::new();
 
         // F-03/Upstream-Parität (_TOOL_CALL_TAG_NAMES): Container-Tags function_calls/tool_calls
         // mit optionalem Namespace-Prefix (z. B. <ns:function_calls>).
@@ -282,37 +399,49 @@ impl ToolCallParser for HermesToolCallParser {
             .into_iter()
             .flatten()
         {
-            if !calls.is_empty() {
-                break;
-            }
-            for caps in re.captures_iter(content) {
-                if let Some(m) = caps.get(1) {
-                    calls.extend(HermesToolCallParser::parse_container_block(m.as_str()));
+            for caps in re.captures_iter(&sanitized) {
+                let (Some(full), Some(m)) = (caps.get(0), caps.get(1)) else {
+                    continue;
+                };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
+                let parsed = HermesToolCallParser::parse_container_block(m.as_str());
+                if !parsed.is_empty() {
+                    matched_ranges.push((full.start(), full.end()));
+                    positioned_calls.push((full.start(), parsed));
                 }
             }
         }
 
-        // Benannte Singular-Blocke: tool_call (bestehend, +NS-Prefix; Name als Attribut) und
+        // Benannte Singular-Blöcke: tool_call (bestehend, +NS-Prefix; Name als Attribut) und
         // function_call (+NS; Name aus Attribut oder <name>-Kind).
-        if calls.is_empty()
-            && let Some(re) = RE_NAMED_TOOL_CALL.as_ref()
-        {
-            for call_caps in re.captures_iter(content) {
-                if let (Some(n), Some(b)) = (call_caps.get(1), call_caps.get(2)) {
-                    calls.extend(HermesToolCallParser::parse_named_block(
-                        n.as_str(),
-                        b.as_str(),
-                    ));
+        if let Some(re) = RE_NAMED_TOOL_CALL.as_ref() {
+            for call_caps in re.captures_iter(&sanitized) {
+                let (Some(full), Some(n), Some(b)) =
+                    (call_caps.get(0), call_caps.get(1), call_caps.get(2))
+                else {
+                    continue;
+                };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
+                let parsed = HermesToolCallParser::parse_named_block(n.as_str(), b.as_str());
+                if !parsed.is_empty() {
+                    matched_ranges.push((full.start(), full.end()));
+                    positioned_calls.push((full.start(), parsed));
                 }
             }
         }
-        if calls.is_empty()
-            && let Some(re) = RE_FUNCTION_CALL_SINGULAR.as_ref()
-        {
-            for caps in re.captures_iter(content) {
-                let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) else {
+        if let Some(re) = RE_FUNCTION_CALL_SINGULAR.as_ref() {
+            for caps in re.captures_iter(&sanitized) {
+                let (Some(full), Some(a), Some(b)) = (caps.get(0), caps.get(1), caps.get(2))
+                else {
                     continue;
                 };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
                 let attrs = a.as_str();
                 let block = b.as_str();
                 let name = if let Some(nm) = RE_NAME_ATTR.as_ref().and_then(|r| r.captures(attrs))
@@ -329,18 +458,23 @@ impl ToolCallParser for HermesToolCallParser {
                 if name.is_empty() {
                     continue;
                 }
-                calls.extend(HermesToolCallParser::parse_named_block(&name, block));
+                let parsed = HermesToolCallParser::parse_named_block(&name, block);
+                if !parsed.is_empty() {
+                    matched_ranges.push((full.start(), full.end()));
+                    positioned_calls.push((full.start(), parsed));
+                }
             }
         }
 
         // Bestehend: tool_use (Name + arguments)
-        if calls.is_empty()
-            && let Some(tool_use_re) = RE_TOOL_USE.as_ref()
-        {
-            for use_caps in tool_use_re.captures_iter(content) {
-                let Some(bm) = use_caps.get(1) else {
+        if let Some(tool_use_re) = RE_TOOL_USE.as_ref() {
+            for use_caps in tool_use_re.captures_iter(&sanitized) {
+                let (Some(full), Some(bm)) = (use_caps.get(0), use_caps.get(1)) else {
                     continue;
                 };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
                 let block = bm.as_str();
                 let Some(name_caps) = RE_NAME_CHILD.as_ref().and_then(|r| r.captures(block)) else {
                     continue;
@@ -352,46 +486,69 @@ impl ToolCallParser for HermesToolCallParser {
                 if name.is_empty() {
                     continue;
                 }
-                calls.extend(HermesToolCallParser::parse_named_block(&name, block));
-            }
-        }
-
-        // Bestehend: bare tool_call-JSON-Payloads (loose JSON + Markdown-Fence + repair_json_args)
-        if calls.is_empty()
-            && let Some(bare_tool_call_re) = RE_BARE_TOOL_CALL.as_ref()
-        {
-            for call_caps in bare_tool_call_re.captures_iter(content) {
-                if let Some(m) = call_caps.get(1) {
-                    calls.extend(parse_loose_json_tool_calls(m.as_str().trim()));
+                let parsed = HermesToolCallParser::parse_named_block(&name, block);
+                if !parsed.is_empty() {
+                    matched_ranges.push((full.start(), full.end()));
+                    positioned_calls.push((full.start(), parsed));
                 }
             }
         }
 
-        // Bestehend: ```tool_call-Fences (JSON-Objekt oder -Array; ungültiges JSON → Err)
-        if calls.is_empty()
-            && let Some(tool_call_re) = RE_FENCED_TOOL_CALL.as_ref()
-        {
-            for caps in tool_call_re.captures_iter(content) {
-                let Some(m) = caps.get(1) else {
+        // Bestehend: bare tool_call-JSON-Payloads (loose JSON + Markdown-Fence + repair_json_args)
+        if let Some(bare_tool_call_re) = RE_BARE_TOOL_CALL.as_ref() {
+            for call_caps in bare_tool_call_re.captures_iter(&sanitized) {
+                let (Some(full), Some(m)) = (call_caps.get(0), call_caps.get(1)) else {
                     continue;
                 };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
+                let parsed = parse_loose_json_tool_calls(m.as_str().trim());
+                if !parsed.is_empty() {
+                    matched_ranges.push((full.start(), full.end()));
+                    positioned_calls.push((full.start(), parsed));
+                }
+            }
+        }
+
+        // Bestehend: ```tool_call-Fences (JSON-Objekt oder -Array; repair_json_args-Fallback; ungültiges JSON → Err)
+        if let Some(tool_call_re) = RE_FENCED_TOOL_CALL.as_ref() {
+            for caps in tool_call_re.captures_iter(&sanitized) {
+                let (Some(full), Some(m)) = (caps.get(0), caps.get(1)) else {
+                    continue;
+                };
+                if overlaps_any(&matched_ranges, full.start(), full.end()) {
+                    continue;
+                }
                 let raw = m.as_str().trim();
-                let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-                    ToolCallParseError::InvalidToolCall(format!(
-                        "Invalid JSON in tool_call block: {}",
-                        e
-                    ))
-                })?;
-                let mut parsed_calls = tool_calls_from_json_value(&parsed);
+                let parsed: serde_json::Value = match serde_json::from_str(raw) {
+                    Ok(v) => v,
+                    Err(e) => match repair_json_args(raw) {
+                        Some(v) => v,
+                        None => {
+                            return Err(ToolCallParseError::InvalidToolCall(format!(
+                                "Invalid JSON in tool_call block: {}",
+                                e
+                            )));
+                        }
+                    },
+                };
+                let parsed_calls = tool_calls_from_json_value(&parsed);
                 if parsed_calls.is_empty() {
                     return Err(ToolCallParseError::InvalidToolCall(
                         "Missing 'name' field in tool_call block".to_string(),
                     ));
                 }
-                calls.append(&mut parsed_calls);
+                matched_ranges.push((full.start(), full.end()));
+                positioned_calls.push((full.start(), parsed_calls));
             }
         }
 
+        positioned_calls.sort_by_key(|(pos, _)| *pos);
+        let calls = positioned_calls
+            .into_iter()
+            .flat_map(|(_, batch)| batch)
+            .collect();
         Ok(calls)
     }
 
@@ -453,9 +610,11 @@ impl HermesToolCallParser {
             RE_ARGUMENTS_TAG.as_ref().and_then(|r| r.captures(block))
             && let Some(m) = arguments_caps.get(1)
         {
-            let raw_value = m.as_str().trim();
+            let raw_value = strip_markdown_fence(m.as_str().trim());
             let parsed_value = serde_json::from_str(raw_value)
-                .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()));
+                .ok()
+                .or_else(|| repair_json_args(raw_value))
+                .unwrap_or_else(|| serde_json::Value::String(raw_value.to_string()));
             if let serde_json::Value::Object(map) = parsed_value {
                 serde_json::Value::Object(map)
             } else {
@@ -516,8 +675,9 @@ pub fn parse_tool_calls(content: &str) -> Result<Vec<ToolCall>, ToolCallParseErr
 ///
 /// Returns a tuple of (plain_text, tool_calls).
 pub fn separate_text_and_calls(content: &str) -> (String, Vec<ToolCall>) {
-    let calls = parse_tool_calls(content).unwrap_or_default();
-    let mut result = content.to_string();
+    let sanitized = strip_reasoning_blocks(content);
+    let calls = parse_tool_calls(&sanitized).unwrap_or_default();
+    let mut result = sanitized;
 
     // F-03/Upstream-Parität (_TOOL_CALL_TAG_NAMES): alle Container-/Singular-Tags mit optionalem
     // Namespace-Prefix entfernen (tool_result wird nur gestrippt, nie geparst).
@@ -543,6 +703,96 @@ pub fn separate_text_and_calls(content: &str) -> (String, Vec<ToolCall>) {
     let result = result.trim().to_string();
 
     (result, calls)
+}
+
+/// Recover complete tool calls plus any truncated trailing `<tool_call>{...` JSON block
+/// during incremental streaming (after stripping `<think>`/`<reasoning>` blocks).
+pub fn parse_streaming_tool_calls(content: &str) -> Vec<ToolCall> {
+    let sanitized = strip_reasoning_blocks(content);
+    let mut calls = parse_tool_calls(&sanitized).unwrap_or_default();
+
+    // Check for an unclosed trailing `<tool_call>` block after the last `</tool_call>`.
+    let after_last_close = sanitized
+        .rfind("</tool_call>")
+        .map(|i| i + "</tool_call>".len())
+        .unwrap_or(0);
+    let tail_slice = &sanitized[after_last_close..];
+    if let Some(open_pos) = tail_slice.rfind("<tool_call>") {
+        let mut raw = tail_slice[open_pos + "<tool_call>".len()..].trim();
+        // Strip optional leading markdown fence (even if the closing ``` hasn't arrived yet).
+        if let Some(after_fence) = raw.strip_prefix("```") {
+            if let Some(nl) = after_fence.find('\n') {
+                raw = after_fence[nl + 1..].trim();
+            } else {
+                raw = "";
+            }
+        }
+        raw = raw.trim_end_matches('`').trim();
+
+        if !raw.is_empty()
+            && let Some(val) = repair_json_args(raw)
+                .or_else(|| repair_truncated_streaming_json(raw))
+        {
+            calls.extend(tool_calls_from_json_value(&val));
+        }
+    }
+
+    calls
+}
+
+/// Best-effort repair for mid-stream truncated JSON where a string value or key:value pair
+/// was cut off before completion (e.g. `{"name":"fs_read","arguments":{"path":"src/ma`).
+fn repair_truncated_streaming_json(raw: &str) -> Option<serde_json::Value> {
+    let mut s = raw.trim().to_string();
+    if !s.starts_with('{') && !s.starts_with('[') {
+        return None;
+    }
+
+    // Detect whether we are currently inside an unclosed double-quoted string.
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+    }
+    if in_string {
+        if escaped {
+            s.pop();
+        }
+        s.push('"');
+    }
+
+    if let Some(v) = repair_json_args(&s) {
+        return Some(v);
+    }
+
+    // Handle dangling colon like `{"name":"fs_read","arguments":{"path":` by appending `null`.
+    let trimmed_end = s.trim_end();
+    if trimmed_end.ends_with(':') {
+        let with_null = format!("{trimmed_end} null");
+        if let Some(v) = repair_json_args(&with_null) {
+            return Some(v);
+        }
+    }
+
+    // Handle dangling key without colon like `{"name":"fs_read","arguments"` by trimming to last comma.
+    if let Some(comma) = s.rfind(',') {
+        let prefix = &s[..comma];
+        if let Some(v) = repair_json_args(prefix) {
+            return Some(v);
+        }
+    }
+
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +852,38 @@ pub fn format_tool_calls(calls: &[ToolCall]) -> String {
     }
     buf.push_str("</function_calls>");
     buf
+}
+
+/// Format OpenAI tool JSON schemas into a Nous-Hermes `<tools>...</tools>` system prompt block
+/// with one valid JSON object per line.
+pub fn format_tools_xml_block(schemas: &[serde_json::Value]) -> String {
+    if schemas.is_empty() {
+        return String::new();
+    }
+    let mut buf = String::from("<tools>\n");
+    for schema in schemas {
+        if let Ok(line) = serde_json::to_string(schema) {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    }
+    buf.push_str("</tools>");
+    buf
+}
+
+/// Format a tool execution result into a Nous-Hermes
+/// `<tool_response>{"call_id":..., "name":..., "content":...}</tool_response>` block.
+pub fn format_tool_response_xml(
+    call_id: &str,
+    name: &str,
+    result: &serde_json::Value,
+) -> String {
+    let payload = serde_json::json!({
+        "call_id": call_id,
+        "name": name,
+        "content": result,
+    });
+    format!("<tool_response>{}</tool_response>", payload)
 }
 
 // ---------------------------------------------------------------------------

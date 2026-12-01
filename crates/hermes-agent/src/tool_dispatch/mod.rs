@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 
 mod helpers;
-pub(crate) use helpers::*;
+pub use helpers::*;
 
 fn resolve_relative_against_project(
     raw_path: &str,
@@ -64,8 +64,20 @@ async fn execute_tool_guarded_inner(
     approval_timeout_secs: u64,
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> (String, String) {
-    // M-07: Deaktivierte Toolsets werden hart abgelehnt (auch wenn das Modell sie trotzdem aufruft)
+    // M-07 + A-08: Unbekannte (halluzinierte) Tool-Namen mit strukturierter Selbstkorrektur beantworten;
+    // bekannte, aber deaktivierte Toolsets klar als Toolset-Toggle melden.
     if !allowed_tools.contains(name) {
+        if !is_known_tool_name(name) {
+            let msg = json!({
+                "ok": false,
+                "error": format!("Unbekanntes Tool '{}'", name),
+                "hint": "Verwende nur verfügbare Tool-Namen aus den Tool-Definitionen.",
+                "suggestions": closest_tool_names(name, allowed_tools, 5),
+            })
+            .to_string();
+            audit_guardrail_block(db, session_id, name, "unknown_tool", &msg);
+            return (name.to_string(), msg);
+        }
         let msg = format!(
             "Tool '{}' ist in den Einstellungen deaktiviert (Toolset-Toggle).",
             name
@@ -1845,7 +1857,27 @@ async fn execute_tool_guarded_inner(
                 }
             }
             let tts_config = Value::Object(tts_map);
-            let output = hermes_tools::tts::run_text_to_speech(&args, None, &tts_config);
+            let args_owned = args.clone();
+            let output = match tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                tokio::task::spawn_blocking(move || {
+                    hermes_tools::tts::run_text_to_speech(&args_owned, None, &tts_config)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => json!({
+                    "ok": false,
+                    "error": format!("TTS-Hintergrund-Task fehlgeschlagen: {e}")
+                })
+                .to_string(),
+                Err(_) => json!({
+                    "ok": false,
+                    "error": "TTS-Ausführung hat das Zeitlimit von 60 Sekunden überschritten."
+                })
+                .to_string(),
+            };
             (
                 "text_to_speech".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),

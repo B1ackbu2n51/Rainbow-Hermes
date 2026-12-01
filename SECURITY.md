@@ -63,4 +63,13 @@ This document summarizes the active security boundaries, cryptographic verificat
 
 ## Reporting a Vulnerability
 
+### E2E-Härtung, Installer-Integrität, Alignment-Gate & Test Controller (`v0.3.3`)
+
+- **SSRF-, Symlink-, Log-Redaction- & Updater-Härtung (`hermes-skills`, `hermes-gateway`, `hermes-state`, `hermes-platforms`, `hermes-plugins`):**
+  - `WellKnownSourceAdapter` und `UrlSkillAdapter` nutzen zentrales DNS-gepinntes `guarded_http_get_bytes` mit `redirect::Policy::none()` und Streaming-Byte-Caps; Outbound-Webhooks (`validate_outbound_webhook_url`) und MCP-HTTP-Aufrufe (`validate_mcp_http_url`) erzwingen Redirect-Sperre und Metadata-/SSRF-Validierung.
+  - `canonical_path_within`, `files_list`/`files_read` und `skills_save` weisen Dangling Symlinks und Windows-UNC-/Device-Pfade (`is_unsafe_unc_or_device_path`) strikt ab; `AppState::is_http_blocked_config_key` sperrt zusätzlich `terminal.cwd` und `artifacts.registered_paths`; `update_run_handler` und der Nix-Update-Kanal validieren Flake-Referenzen (`validate_nix_flake_ref`) und Repo-Pfade fail-closed.
+  - `webhooks.outbound` wird at-rest verschlüsselt (`is_sensitive_config_key`), `runtime_log::redact_log_secrets` schwärzt API-Keys/Bearer-/JWT-/PEM-Secrets vor Log-Ring und `hermes.log`, Webhook-/Slack-Zeitstempel prüfen overflow-frei via `abs_diff`, und native Plugins (`disk-cleanup` strikte Containment-Prüfung, `security-guidance` Pre/Post-Tool-Advisories) greifen direkt im Agent-Loop.
+- **Transaktionale Upgrades & Symlink-Schutz (`hermes-installer`, `hermes-state`):** Alle Binaries werden zunächst in temporäre `.new.<pid>`-Dateien gestaged und anschließend mit vollständigem Rollback (inkl. atomarem `.old`-Swap für laufende Windows-Prozesse und Bereinigung alter `.old`-Dateien) ersetzt. Symlinks/Reparse-Points in Installations- und State-Pfaden werden abgelehnt, transiente SQLite-Dateien (`*.db-shm`, `*.db-wal`, `*.db-journal`) niemals ausgeliefert, lokal geänderte Standard-Skills vor Überschreiben gesichert (`backups/reinstall-<ts>/`) und `capability-seed.json` strikt nicht-destruktiv (`INSERT OR IGNORE`) angewendet.
+- **Automatisches Commit- & CI-Alignment-Gate + Rainbow Hermes Test Controller:** `hermes-dev-tools install-hooks` aktiviert `.githooks/pre-commit`, das bei jedem Commit (sowie im CI-Job `alignment-gate`) deterministisch das 7-Säulen-Alignment-Gate (`19/19` Checks) UND den 6-Domänen-**Test Controller** (`SOUL`, `AGENTS`, `Security`, `Memory`, `Agent`, `Multi-Agent`, `--verify-repro`) ausführt.
+
 If you discover a security vulnerability in **Rainbow Hermes / Rusty Hermes**, please do **not** open a public issue with exploit details. Report it privately via GitHub Security Advisories on the repository or contact the maintainer (`B1ackbu2n51`).

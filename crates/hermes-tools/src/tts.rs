@@ -2069,6 +2069,9 @@ pub fn run_text_to_speech(
     .to_string()
 }
 
+#[cfg(test)]
+pub(crate) static VOICE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // ── Tests ─────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2136,9 +2139,9 @@ mod tests {
         let cfg = json!({
             "type": "command",
             "command": if std::env::consts::OS == "windows" {
-                format!("copy /Y {{input_path}} {{output_path}}")
+                "copy /Y {input_path} {output_path}".to_string()
             } else {
-                format!("cp {{input_path}} {{output_path}}")
+                "cp {input_path} {output_path}".to_string()
             },
             "format": "mp3",
         });
@@ -2300,9 +2303,9 @@ mod tests {
                 "fake-engine": {
                     "type": "command",
                     "command": if std::env::consts::OS == "windows" {
-                        format!("copy /Y {{input_path}} {{output_path}}")
+                        "copy /Y {input_path} {output_path}".to_string()
                     } else {
-                        format!("cp {{input_path}} {{output_path}}")
+                        "cp {input_path} {output_path}".to_string()
                     },
                     "format": "mp3",
                 }
@@ -2501,6 +2504,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-#[cfg(test)]
-pub(crate) static VOICE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

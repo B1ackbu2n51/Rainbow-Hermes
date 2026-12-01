@@ -2,11 +2,13 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 const MAX_MENTIONS_PER_PROMPT: usize = 6;
 const MAX_FILE_CHARS: usize = 12_000;
 const MAX_GIT_CHARS: usize = 8_000;
 const MAX_TOTAL_CHARS: usize = 24_000;
+const GIT_CMD_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMention {
@@ -104,15 +106,86 @@ pub fn extract_mentions(prompt: &str) -> Vec<ContextMention> {
 
 fn run_git_cmd(base_dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(base_dir);
+    cmd.args(args)
+        .current_dir(base_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("git konnte nicht gestartet werden: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(GIT_CMD_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "git Zeitüberschreitung nach {}s",
+                        GIT_CMD_TIMEOUT_SECS
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("git Statusprüfung fehlgeschlagen: {e}"));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git Ausgabe konnte nicht gelesen werden: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        let trimmed = stdout.trim();
+        Ok(if trimmed.is_empty() {
+            "(keine Änderungen)".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
+/// A-14: Async bounded `git` execution with 10s hard timeout and `kill_on_drop(true)`.
+async fn run_git_cmd_async(base_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(base_dir)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("git konnte nicht gestartet werden: {e}"))?;
+    let out = match tokio::time::timeout(
+        Duration::from_secs(GIT_CMD_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("git Ausführung fehlgeschlagen: {e}")),
+        Err(_) => {
+            return Err(format!(
+                "git Zeitüberschreitung nach {}s",
+                GIT_CMD_TIMEOUT_SECS
+            ));
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -239,6 +312,122 @@ pub fn resolve_mentions_block_with_options(
                 labels.push("@git:diff".to_string());
                 let stat = run_git_cmd(base_dir, &["diff", "--stat"]).unwrap_or_default();
                 match run_git_cmd(base_dir, &["diff"]) {
+                    Ok(diff) => {
+                        let combined = if stat.is_empty() {
+                            diff
+                        } else {
+                            format!("{stat}\n\n{diff}")
+                        };
+                        let redacted = guardrails.redact_output(&combined);
+                        let clipped = clip_utf8(&redacted, MAX_GIT_CHARS.min(remaining));
+                        format!("### @git:diff\n```diff\n{clipped}\n```\n")
+                    }
+                    Err(e) => format!("### @git:diff\n[git diff nicht verfügbar: {e}]\n"),
+                }
+            }
+        };
+        let sec_clipped = clip_utf8(&section, remaining);
+        total_chars += sec_clipped.chars().count();
+        sections.push(sec_clipped);
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+    let body = sections.join("\n");
+    Some((
+        format!("[ANGEHÄNGTER KONTEXT (@-Mentions)]\n{body}[/ANGEHÄNGTER KONTEXT]"),
+        labels,
+    ))
+}
+
+/// A-14: Async version of [`resolve_mentions_block_with_options`] that runs `git` via
+/// bounded `tokio::process::Command` (10s timeout + `kill_on_drop(true)`) and never blocks
+/// Tokio worker threads.
+pub async fn resolve_mentions_async(
+    prompt: &str,
+    base_dir: &Path,
+    guardrails: &hermes_tools::GuardrailConfig,
+    opts: ResolveMentionsOptions,
+) -> Option<(String, Vec<String>)> {
+    let mentions = extract_mentions(prompt);
+    if mentions.is_empty() {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    let mut labels = Vec::new();
+    let mut total_chars = 0usize;
+
+    for mention in mentions {
+        if total_chars >= MAX_TOTAL_CHARS {
+            break;
+        }
+        let remaining = MAX_TOTAL_CHARS - total_chars;
+        let section = match mention {
+            ContextMention::File(raw_path) => {
+                if !opts.allow_files {
+                    continue;
+                }
+                labels.push(format!("@file:{raw_path}"));
+                let p = Path::new(&raw_path);
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                };
+                let resolved_str = resolved.to_string_lossy().into_owned();
+                if guardrails.path_blocked(&raw_path) || guardrails.path_blocked(&resolved_str) {
+                    format!(
+                        "### @file:{raw_path}\n[Blockiert durch Guardrails (permissions.blocked_paths): {raw_path}]\n"
+                    )
+                } else if let Err(reason) = guardrails.read_allowed(&resolved_str) {
+                    format!(
+                        "### @file:{raw_path}\n[Blockiert durch Sandbox ({reason}): {raw_path}]\n"
+                    )
+                } else {
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        read_file_bounded_utf8(&resolved)
+                    })
+                    .await;
+                    match read_res {
+                        Ok(Ok(raw)) => {
+                            let redacted = guardrails.redact_output(&raw);
+                            let clipped = clip_utf8(&redacted, MAX_FILE_CHARS.min(remaining));
+                            format!("### @file:{raw_path}\n```\n{clipped}\n```\n")
+                        }
+                        Ok(Err(e)) => {
+                            format!("### @file:{raw_path}\n[Datei nicht lesbar: {raw_path} ({e})]\n")
+                        }
+                        Err(e) => {
+                            format!("### @file:{raw_path}\n[Datei-Task fehlgeschlagen: {raw_path} ({e})]\n")
+                        }
+                    }
+                }
+            }
+            ContextMention::GitStatus => {
+                if !opts.allow_git {
+                    continue;
+                }
+                labels.push("@git:status".to_string());
+                match run_git_cmd_async(base_dir, &["status", "--short", "-b"]).await {
+                    Ok(txt) => {
+                        let redacted = guardrails.redact_output(&txt);
+                        let clipped = clip_utf8(&redacted, MAX_GIT_CHARS.min(remaining));
+                        format!("### @git:status\n```\n{clipped}\n```\n")
+                    }
+                    Err(e) => format!("### @git:status\n[git status nicht verfügbar: {e}]\n"),
+                }
+            }
+            ContextMention::GitDiff => {
+                if !opts.allow_git {
+                    continue;
+                }
+                labels.push("@git:diff".to_string());
+                let stat = run_git_cmd_async(base_dir, &["diff", "--stat"])
+                    .await
+                    .unwrap_or_default();
+                match run_git_cmd_async(base_dir, &["diff"]).await {
                     Ok(diff) => {
                         let combined = if stat.is_empty() {
                             diff

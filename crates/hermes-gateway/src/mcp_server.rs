@@ -565,7 +565,7 @@ mod tests {
 
     fn make_mcp_agent() -> (tempfile::TempDir, Arc<StateDb>, Arc<AgentLoop>) {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Arc::new(StateDb::open(&tmp.path().join("hermes.db")).unwrap());
+        let db = Arc::new(StateDb::open(tmp.path().join("hermes.db")).unwrap());
         let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
         (tmp, db, agent)
     }

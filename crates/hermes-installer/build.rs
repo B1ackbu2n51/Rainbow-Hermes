@@ -104,6 +104,12 @@ fn main() {
                     walk_state(&p, base, prefix, skip_timeline, out);
                 } else if let Ok(rel) = p.strip_prefix(base) {
                     let rel_norm = format!("{}{}", prefix, rel.to_string_lossy().replace('\\', "/"));
+                    if rel_norm.ends_with(".db-shm")
+                        || rel_norm.ends_with(".db-wal")
+                        || rel_norm.ends_with(".db-journal")
+                    {
+                        continue;
+                    }
                     if skip_timeline && rel_norm.starts_with("skills/timeline-") {
                         continue;
                     }

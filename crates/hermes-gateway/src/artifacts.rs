@@ -286,9 +286,14 @@ impl ArtifactsManager {
 
     /// Listet alle Artefakte aus den erlaubten Verzeichnissen auf
     pub fn list() -> Vec<ArtifactItem> {
+        Self::list_in_dirs(&Self::search_dirs())
+    }
+
+    /// Listet alle Artefakte aus einer expliziten Verzeichnisliste auf (mit Symlink- & Zyklenschutz).
+    pub fn list_in_dirs(dirs: &[PathBuf]) -> Vec<ArtifactItem> {
         let mut items = Vec::new();
 
-        for dir in Self::search_dirs() {
+        for dir in dirs.iter().cloned() {
             // Root-Verzeichnisse (Projekt-Root): nur direkte Markdown-Dateien scannen
             let is_root_like = !dir.ends_with("artifacts")
                 && !dir.ends_with("docs")
@@ -299,7 +304,13 @@ impl ArtifactsManager {
                 if let Ok(entries) = fs::read_dir(&dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if path.is_file() {
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_file() {
                             let ext = path
                                 .extension()
                                 .and_then(|s| s.to_str())
@@ -314,13 +325,23 @@ impl ArtifactsManager {
                     }
                 }
             } else {
-                // In Unterverzeichnissen rekursiv scannen
+                // In Unterverzeichnissen rekursiv scannen — A-18: Zyklenschutz + Symlink-Skip
+                let mut visited: HashSet<PathBuf> = HashSet::new();
+                if let Ok(canon_root) = fs::canonicalize(&dir) {
+                    visited.insert(canon_root);
+                }
                 let mut stack = vec![dir];
                 while let Some(current) = stack.pop() {
                     if let Ok(entries) = fs::read_dir(&current) {
                         for entry in entries.flatten() {
                             let path = entry.path();
-                            if path.is_dir() {
+                            let Ok(meta) = fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() {
+                                continue;
+                            }
+                            if meta.is_dir() {
                                 let dirname = path
                                     .file_name()
                                     .unwrap_or_default()
@@ -329,10 +350,12 @@ impl ArtifactsManager {
                                 if !dirname.starts_with('.')
                                     && dirname != "target"
                                     && dirname != "node_modules"
+                                    && let Ok(canon) = fs::canonicalize(&path)
+                                    && visited.insert(canon)
                                 {
                                     stack.push(path);
                                 }
-                            } else if path.is_file()
+                            } else if meta.is_file()
                                 && let Some(item) = Self::item_from_path(&path)
                             {
                                 items.push(item);

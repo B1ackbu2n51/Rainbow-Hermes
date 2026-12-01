@@ -656,7 +656,7 @@ mod tests {
         c.write_and_save(&[json!({ "id": "2", "status": "completed" })], true)
             .unwrap();
         let d = TodoFileStore::open(&dir, sid);
-        assert_eq!(d.read().get(0).unwrap().status, "completed");
+        assert_eq!(d.read().first().unwrap().status, "completed");
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -15,13 +15,18 @@ use std::process::Command;
 #[cfg(windows)]
 mod gui;
 
-pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Pinned SHA-256 checksums for the bundled German offline Piper voice model (`de_DE-thorsten-medium`).
-const PIPER_VOICE_ONNX_SHA256: &str =
-    "fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f";
-const PIPER_VOICE_JSON_SHA256: &str =
-    "e5bb7410dcbbcc0be6f4544f6bc66612b315ab5cb3099ec44bb46d860bc7cca9";
+pub(crate) use hermes_installer::{
+    APP_VERSION, InstallerArgs, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
+    canonicalize_install_dir, cli_bin_name, desktop_bin_name, ensure_no_symlink_components,
+    escape_ps_single_quoted, extract_exe_from_command_line, graphify_venv_bin,
+    install_binaries_atomic, install_timestamp_tag, is_valid_existing_install_dir,
+    make_reinstall_backup_dir, parse_args, parse_node_version_output,
+    should_overwrite_on_reinstall, should_skip_bundled_artifact, state_dest,
+    strip_windows_verbatim_prefix, validate_remote_server_url, validate_remote_token,
+    voice_venv_dir, voice_venv_python,
+};
+#[cfg_attr(windows, allow(unused_imports))]
+pub(crate) use hermes_installer::{render_linux_desktop_entry, upsert_shell_path_block};
 
 /// Embedded payloads written out during install; each entry is (target file name, bytes),
 /// with aliases reusing the same binary bytes under a second name.
@@ -66,129 +71,12 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../hermes-desktop/icons/128x128.p
 // Default-State-Bundle (default-state/) — von build.rs generiert.
 include!(concat!(env!("OUT_DIR"), "/state_files.rs"));
 
-/// Parsed installer CLI arguments.
-pub(crate) struct InstallerArgs {
-    pub remote_token: Option<String>,
-    pub server: Option<String>,
-    pub install_dir: Option<PathBuf>,
-    pub with_python: bool,
-    pub with_node: bool,
-    pub with_voice: bool,
-    pub with_graphify: bool,
-    pub with_wireshark: bool,
-    pub with_ghidra: bool,
-    pub no_extras: bool,
-    #[allow(dead_code)]
-    pub cli_mode: bool,
-    #[allow(dead_code)]
-    pub gui_mode: bool,
-    pub show_version: bool,
-}
-
-/// Parses the flat flag list (`--remote-token`/`--server`/`--dir`/`--with-python`/`--with-node`/`--with-voice`/`--with-whisper`/`--with-graphify`/`--with-wireshark`/`--with-ghidra`/`--no-extras`/`--cli`/`--gui`/`--version`).
-pub(crate) fn parse_args(args: &[String]) -> InstallerArgs {
-    let mut remote_token = None;
-    let mut remote_server = None;
-    let mut install_dir_flag: Option<PathBuf> = None;
-    let mut with_python = false;
-    let mut with_node = false;
-    let mut with_voice = false;
-    let mut with_graphify = false;
-    let mut with_wireshark = false;
-    let mut with_ghidra = false;
-    let mut no_extras = false;
-    let mut cli_mode = false;
-    let mut gui_mode = false;
-    let mut show_version = false;
-
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--remote-token" && i + 1 < args.len() {
-            remote_token = Some(args[i + 1].clone());
-            i += 1;
-        } else if args[i] == "--server" && i + 1 < args.len() {
-            remote_server = Some(args[i + 1].clone());
-            i += 1;
-        } else if args[i] == "--dir" && i + 1 < args.len() {
-            install_dir_flag = Some(PathBuf::from(args[i + 1].clone()));
-            i += 1;
-        } else if args[i] == "--with-python" {
-            with_python = true;
-        } else if args[i] == "--with-node" {
-            with_node = true;
-        } else if args[i] == "--with-voice" || args[i] == "--with-whisper" {
-            with_voice = true;
-        } else if args[i] == "--with-graphify" {
-            with_graphify = true;
-        } else if args[i] == "--with-wireshark" {
-            with_wireshark = true;
-        } else if args[i] == "--with-ghidra" {
-            with_ghidra = true;
-        } else if args[i] == "--no-extras" {
-            no_extras = true;
-        } else if args[i] == "--cli" {
-            cli_mode = true;
-        } else if args[i] == "--gui" {
-            gui_mode = true;
-        } else if args[i] == "--version" || args[i] == "-V" {
-            show_version = true;
-        }
-        i += 1;
-    }
-
-    InstallerArgs {
-        remote_token,
-        server: remote_server,
-        install_dir: install_dir_flag,
-        with_python,
-        with_node,
-        with_voice,
-        with_graphify,
-        with_wireshark,
-        with_ghidra,
-        no_extras,
-        cli_mode,
-        gui_mode,
-        show_version,
-    }
-}
-
-/// Target path for one embedded state file: `state.db` → the standard StateDb seed (hermes.db),
-/// `plugins/*` next to the EXEs (the gateway scans `<exe_dir>\plugins`), everything else under
-/// the state root.
-pub(crate) fn state_dest(rel: &str, state_root: &Path, install_dir: &Path) -> PathBuf {
-    if rel == "state.db" {
-        state_root.join("hermes.db")
-    } else if let Some(rest) = rel.strip_prefix("plugins/") {
-        install_dir.join("plugins").join(rest)
-    } else {
-        state_root.join(rel)
-    }
-}
-
-/// Bundled plugins, skills and capability-seed refresh on reinstall so new defaults ship with updates,
-/// while user databases, profiles, AGENTS.md and SOUL.md stay untouched if already present.
-pub(crate) fn should_overwrite_on_reinstall(rel: &str) -> bool {
-    rel == "capability-seed.json"
-        || rel.starts_with("plugins/")
-        || rel.starts_with("skills/")
-        || rel.starts_with("optional-mcps/")
-}
-
-/// Never ship user/agent artifacts, media, screenshots, or workspace outputs via installer.
-pub(crate) fn should_skip_bundled_artifact(rel: &str) -> bool {
-    rel.starts_with("artifacts/")
-        || rel.starts_with("media/")
-        || rel.starts_with("screenshots/")
-        || rel.starts_with("workspace/")
-        || rel.starts_with("backups/")
-}
-
 /// Entry point: either remote-support mode (--remote-token) or a local offline install into
 /// %LOCALAPPDATA%\rusty-hermes\bin (or --dir).
 /// Nativer Rusty Hermes Windows Setup Installer & Remote Client Launcher
 pub(crate) struct InstallConfig {
     pub install_dir: PathBuf,
+    pub state_root_override: Option<PathBuf>,
     pub create_shortcut: bool,
     pub with_python: bool,
     pub with_node: bool,
@@ -198,6 +86,8 @@ pub(crate) struct InstallConfig {
     pub with_ghidra: bool,
     pub no_extras: bool,
     pub interactive_extras: bool,
+    pub wait_pid: Option<u32>,
+    pub restart_desktop: bool,
 }
 
 pub(crate) struct InstallSummary {
@@ -205,22 +95,10 @@ pub(crate) struct InstallSummary {
     pub total_bytes: u64,
     #[allow(dead_code)]
     pub state_written: u64,
-}
-
-pub(crate) fn desktop_bin_name() -> &'static str {
-    if cfg!(windows) {
-        "hermes-desktop.exe"
-    } else {
-        "hermes-desktop"
-    }
-}
-
-pub(crate) fn cli_bin_name() -> &'static str {
-    if cfg!(windows) {
-        "hermes.exe"
-    } else {
-        "hermes"
-    }
+    pub state_backed_up: u64,
+    pub hot_replaced_running: bool,
+    pub cleaned_old_files: usize,
+    pub backup_dir: Option<PathBuf>,
 }
 
 #[cfg(windows)]
@@ -241,6 +119,12 @@ pub(crate) fn default_install_dir() -> PathBuf {
 
 #[cfg(windows)]
 pub(crate) fn default_state_root() -> PathBuf {
+    if let Ok(explicit) = env::var("RUSTY_HERMES_HOME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     env::var("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("rusty-hermes"))
         .unwrap_or_else(|_| PathBuf::from(r"C:\rusty-hermes"))
@@ -248,6 +132,12 @@ pub(crate) fn default_state_root() -> PathBuf {
 
 #[cfg(not(windows))]
 pub(crate) fn default_state_root() -> PathBuf {
+    if let Ok(explicit) = env::var("RUSTY_HERMES_HOME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
@@ -255,45 +145,125 @@ pub(crate) fn default_state_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/.hermes"))
 }
 
-/// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\share` -> `\\srv\share`)
-/// so install paths written to `PATH`, `.lnk` shortcuts, and logs remain normal Win32 paths.
-pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc_rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
+/// Detects a previously installed Rusty Hermes binary directory (including custom `--dir` installs)
+/// via `HERMES_INSTALL_DIR`, deep-link / `.desktop` registration, default path, or `PATH`.
+pub(crate) fn detect_existing_install_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = env::var("HERMES_INSTALL_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_valid_existing_install_dir(&p) {
+                return Some(p);
+            }
         }
     }
-    path
+
+    #[cfg(windows)]
+    {
+        if let Ok(out) = spawn_silent_command("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Classes\hermes\shell\open\command",
+                "/ve",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(pos) = line.find("REG_SZ") {
+                    let value = line[pos + "REG_SZ".len()..].trim();
+                    if let Some(exe) = extract_exe_from_command_line(value)
+                        && let Some(parent) = exe.parent()
+                        && is_valid_existing_install_dir(parent)
+                    {
+                        return Some(strip_windows_verbatim_prefix(parent.to_path_buf()));
+                    }
+                }
+            }
+        }
+        let def = default_install_dir();
+        if is_valid_existing_install_dir(&def) {
+            return Some(def);
+        }
+        for exe in windows_where_paths("hermes-desktop.exe") {
+            if let Some(parent) = exe.parent()
+                && is_valid_existing_install_dir(parent)
+            {
+                return Some(strip_windows_verbatim_prefix(parent.to_path_buf()));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(data_home) = xdg_data_home() {
+            let desktop_file = data_home.join("applications").join("rusty-hermes.desktop");
+            if let Ok(content) = fs::read_to_string(&desktop_file) {
+                for line in content.lines() {
+                    if let Some(raw_exec) = line.trim().strip_prefix("Exec=") {
+                        let unescaped = raw_exec.replace("\\\"", "\"").replace("\\\\", "\\");
+                        if let Some(exe) = extract_exe_from_command_line(&unescaped)
+                            && let Some(parent) = exe.parent()
+                            && is_valid_existing_install_dir(parent)
+                        {
+                            return Some(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        let def = default_install_dir();
+        if is_valid_existing_install_dir(&def) {
+            return Some(def);
+        }
+    }
+
+    None
 }
 
-fn canonicalize_install_dir(install_dir: PathBuf) -> Result<PathBuf> {
-    let resolved = match install_dir.canonicalize() {
-        Ok(p) => p,
-        Err(_) => {
-            let mut parent = install_dir.clone();
-            let last = install_dir
-                .file_name()
-                .map(|n| n.to_os_string())
-                .context("Installationspfad ohne Dateinamen?")?;
-            if !parent.pop() {
-                parent = PathBuf::from(".");
-            }
-            let base = parent.canonicalize().unwrap_or(parent);
-            base.join(last)
+/// Returns `(target_install_dir, is_existing_upgrade)` for pre-filling CLI/GUI defaults.
+pub(crate) fn preferred_install_dir() -> (PathBuf, bool) {
+    match detect_existing_install_dir() {
+        Some(existing) => (existing, true),
+        None => (default_install_dir(), false),
+    }
+}
+
+fn wait_for_pid_exit(pid: u32, max_wait: std::time::Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        #[cfg(windows)]
+        let alive = spawn_silent_command("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+            });
+        #[cfg(not(windows))]
+        let alive = Path::new(&format!("/proc/{pid}")).exists();
+        if !alive {
+            return;
         }
-    };
-    Ok(strip_windows_verbatim_prefix(resolved))
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 pub(crate) fn perform_install(
     cfg: &InstallConfig,
     on_progress: &mut dyn FnMut(u8, &str),
 ) -> Result<InstallSummary> {
+    if let Some(pid) = cfg.wait_pid {
+        on_progress(
+            3,
+            &format!("⏳ Warte kurz auf Beendigung von Prozess PID {pid}..."),
+        );
+        wait_for_pid_exit(pid, std::time::Duration::from_secs(10));
+    }
+
     let install_dir = canonicalize_install_dir(cfg.install_dir.clone())?;
     on_progress(
         5,
@@ -306,55 +276,61 @@ pub(crate) fn perform_install(
         )
     })?;
 
-    // ── 2. Eingebettete Komponenten ausliefern (Offline, keine Sidecar-Dateien) ─
-    let mut total_bytes: u64 = 0;
-    let total_files = EMBEDDED.len().max(1);
-    for (idx, (name, source)) in EMBEDDED.iter().enumerate() {
-        let dest = install_dir.join(name);
-        #[cfg(unix)]
-        if dest.exists() {
-            // Unlink vor Neuschreiben verhindert ETXTBSY, falls ein altes Binary noch läuft.
-            let _ = fs::remove_file(&dest);
-        }
-        if let Err(err) = fs::write(&dest, source) {
-            if err.raw_os_error() == Some(32) {
-                anyhow::bail!(
-                    "Datei ist gerade gesperrt ({name} läuft noch) — bitte Rusty Hermes zuerst komplett schließen und erneut versuchen: {}",
-                    dest.display()
-                );
-            }
-            return Err(err).with_context(|| format!("Schreiben fehlgeschlagen: {}", dest.display()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("chmod +x fehlgeschlagen: {}", dest.display()))?;
-        }
-        let size = source.len();
-        total_bytes += size as u64;
-        let pct = 10 + (((idx + 1) * 55) / total_files) as u8;
-        on_progress(
-            pct,
-            &format!(
-                "✔ Kopiert (aus Installer): {}  [{:.1} MB]",
-                name,
-                size as f64 / 1_048_576.0
-            ),
-        );
-    }
+    // ── 2. Eingebettete Komponenten atomar ausliefern (Offline, keine Sidecar-Dateien) ─
+    let (total_bytes, hot_replaced_running, cleaned_old_files) =
+        install_binaries_atomic(&install_dir, EMBEDDED, on_progress)?;
 
     // ── 3. Default-State ausliefern (Skills, Plugins, Config-Saat) ───────────
-    let state_root = default_state_root();
+    let state_root = cfg
+        .state_root_override
+        .clone()
+        .unwrap_or_else(default_state_root);
+    let _ = fs::create_dir_all(&state_root);
     let mut state_written: u64 = 0;
+    let mut state_skipped_unchanged: u64 = 0;
+    let mut state_backed_up: u64 = 0;
     let mut state_failed: u64 = 0;
+    let mut backup_dir: Option<PathBuf> = None;
+    let backup_tag = install_timestamp_tag();
+
     for (rel, bytes) in EMBEDDED_STATE.iter().copied() {
         if should_skip_bundled_artifact(rel) {
             continue;
         }
+        let target_root = if rel.starts_with("plugins/") {
+            &install_dir
+        } else {
+            &state_root
+        };
         let dest = state_dest(rel, &state_root, &install_dir);
-        if dest.exists() && !should_overwrite_on_reinstall(rel) {
+        if ensure_no_symlink_components(target_root, &dest).is_err() {
+            state_failed += 1;
             continue;
+        }
+        if dest.exists() {
+            if !should_overwrite_on_reinstall(rel) {
+                continue;
+            }
+            if let Ok(existing_bytes) = fs::read(&dest) {
+                if existing_bytes.as_slice() == bytes {
+                    state_skipped_unchanged += 1;
+                    continue;
+                }
+                if rel.starts_with("skills/")
+                    || rel.starts_with("plugins/")
+                    || rel.starts_with("optional-mcps/")
+                {
+                    let bdir = backup_dir
+                        .get_or_insert_with(|| make_reinstall_backup_dir(&state_root, &backup_tag));
+                    let bdest = bdir.join(rel);
+                    if let Some(bp) = bdest.parent() {
+                        let _ = fs::create_dir_all(bp);
+                    }
+                    if fs::write(&bdest, &existing_bytes).is_ok() {
+                        state_backed_up += 1;
+                    }
+                }
+            }
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).ok();
@@ -369,16 +345,28 @@ pub(crate) fn perform_install(
     on_progress(
         78,
         &format!(
-            "✔ Default-State bereitgestellt: {} Dateien (Skills, Plugins, Config) → {}",
+            "✔ Default-State bereitgestellt: {} Dateien geschrieben ({} unverändert) → {}",
             state_written,
+            state_skipped_unchanged,
             state_root.display()
         ),
     );
+    if state_backed_up > 0
+        && let Some(ref bdir) = backup_dir
+    {
+        on_progress(
+            78,
+            &format!(
+                "ℹ {state_backed_up} lokal geänderte Standard-Skill/Plugin-Dateien gesichert unter: {}",
+                bdir.display()
+            ),
+        );
+    }
     if state_failed > 0 {
         on_progress(
             78,
             &format!(
-                "⚠ {state_failed} Default-State-Dateien konnten nicht geschrieben werden (Zugriffsrechte/Antivirus?)."
+                "⚠ {state_failed} Default-State-Dateien konnten nicht geschrieben werden (Symlink/Zugriffsrechte/Antivirus?)."
             ),
         );
     }
@@ -395,10 +383,22 @@ pub(crate) fn perform_install(
         }
     }
 
+    if cfg.restart_desktop && desktop_exe.is_file() {
+        let _ = Command::new(&desktop_exe).spawn();
+        on_progress(
+            99,
+            &format!("✔ Rusty Hermes neu gestartet: {}", desktop_exe.display()),
+        );
+    }
+
     Ok(InstallSummary {
         desktop_exe,
         total_bytes,
         state_written,
+        state_backed_up,
+        hot_replaced_running,
+        cleaned_old_files,
+        backup_dir,
     })
 }
 
@@ -413,7 +413,14 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
     println!("{}", "      (Self-Contained / Offline-fähig)     ".cyan());
     println!("{}", "==========================================".cyan());
 
-    let default_dir = default_install_dir();
+    let (default_dir, is_upgrade) = preferred_install_dir();
+    if is_upgrade && cli.install_dir.is_none() {
+        println!(
+            "{} Bestehende Installation erkannt: {} (Update-Modus — Datenbank, Profile & Einstellungen bleiben erhalten)",
+            "ℹ".cyan(),
+            default_dir.display()
+        );
+    }
     let interactive_dir = cli.install_dir.is_none();
     let install_dir: PathBuf = match &cli.install_dir {
         Some(dir) => dir.clone(),
@@ -433,7 +440,8 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
 
     let cfg = InstallConfig {
         install_dir: install_dir.clone(),
-        create_shortcut: true,
+        state_root_override: None,
+        create_shortcut: !cli.no_shortcut,
         with_python: cli.with_python,
         with_node: cli.with_node,
         with_voice: cli.with_voice,
@@ -442,6 +450,8 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         with_ghidra: cli.with_ghidra,
         no_extras: cli.no_extras,
         interactive_extras: interactive_dir,
+        wait_pid: cli.wait_pid,
+        restart_desktop: cli.restart_desktop,
     };
 
     let mut progress = |_pct: u8, msg: &str| {
@@ -456,6 +466,26 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         summary.desktop_exe.parent().unwrap_or(&install_dir).display(),
         summary.total_bytes as f64 / 1_048_576.0
     );
+    if summary.cleaned_old_files > 0 {
+        println!(
+            "ℹ {} alte .old-Backup-Dateien wurden bereinigt.",
+            summary.cleaned_old_files
+        );
+    }
+    if summary.state_backed_up > 0
+        && let Some(ref bdir) = summary.backup_dir
+    {
+        println!(
+            "ℹ {} lokal geänderte Skill/Plugin-Dateien gesichert in: {}",
+            summary.state_backed_up,
+            bdir.display()
+        );
+    }
+    if summary.hot_replaced_running {
+        println!(
+            "ℹ Laufende Instanz wurde unterbrechungsfrei aktualisiert — bitte Rusty Hermes neu starten."
+        );
+    }
     println!();
     println!("Starte die Anwendung über den Desktop-Shortcut oder direkt:");
     println!("  {}", summary.desktop_exe.to_string_lossy().yellow());
@@ -487,83 +517,6 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         "Installation erfolgreich abgeschlossen!".bold().green()
     );
     Ok(())
-}
-
-pub(crate) fn validate_remote_server_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty()
-        || !trimmed.chars().all(|c| {
-            c.is_ascii()
-                && (c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        ':' | '/' | '.' | '-' | '_' | '~' | '[' | ']' | '?' | '=' | '%' | '+'
-                    ))
-        })
-    {
-        anyhow::bail!(
-            "Ungültige Server-URL (nur druckbare ASCII RFC-3986-Zeichen erlaubt; Leerzeichen, Steuerzeichen, Unicode-Quotes und Metazeichen sind blockiert)"
-        );
-    }
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        anyhow::bail!("Server-URL muss mit https:// (oder lokal http://) beginnen: {trimmed}");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        anyhow::bail!("Ungültige Autorität oder eingebettete Credentials in Server-URL: {trimmed}");
-    }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|s| s.split(']').next())
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or(""))
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        anyhow::bail!("Fehlender Hostname in Server-URL: {trimmed}");
-    }
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    let allow_http = env::var("HERMES_ALLOW_INSECURE_HTTP").is_ok_and(|v| v == "1" || v == "true");
-    if !is_https && !is_loopback && !allow_http {
-        anyhow::bail!(
-            "Unverschlüsseltes http:// für Remote-Server '{host}' abgelehnt (https:// erforderlich oder HERMES_ALLOW_INSECURE_HTTP=1 setzen)"
-        );
-    }
-    Ok(trimmed.to_string())
-}
-
-pub(crate) fn validate_remote_token(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        anyhow::bail!("Ungültiges Remote-Token (erlaubt sind nur A-Z, a-z, 0-9, _ . -)");
-    }
-    Ok(trimmed.to_string())
-}
-
-pub(crate) fn escape_ps_single_quoted(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
-            out.push(c);
-            out.push(c);
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn sanitize_desktop_field(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
-        .collect()
 }
 
 fn main() -> Result<()> {
@@ -654,38 +607,21 @@ fn main() -> Result<()> {
             && !cli.with_graphify
             && !cli.with_wireshark
             && !cli.with_ghidra
-            && !cli.no_extras;
+            && !cli.no_extras
+            && !cli.no_shortcut
+            && cli.wait_pid.is_none()
+            && !cli.restart_desktop;
         if cli.gui_mode || auto_gui {
-            return gui::run_gui_installer(&default_install_dir(), &default_state_root());
+            let (pref_dir, detected_upgrade) = preferred_install_dir();
+            let (initial_dir, is_upgrade) = match cli.install_dir {
+                Some(ref dir) => (dir.clone(), is_valid_existing_install_dir(dir)),
+                None => (pref_dir, detected_upgrade),
+            };
+            return gui::run_gui_installer(&initial_dir, &default_state_root(), is_upgrade);
         }
     }
 
     run_cli_install(&cli)
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn render_linux_desktop_entry(
-    target: &Path,
-    working_dir: &Path,
-    icon_name_or_path: &str,
-) -> String {
-    let exec_path = sanitize_desktop_field(&target.display().to_string())
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let work_path = sanitize_desktop_field(&working_dir.display().to_string());
-    let icon_clean = sanitize_desktop_field(icon_name_or_path);
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Rusty Hermes\n\
-         Comment=Rusty Hermes AI Coding Agent\n\
-         Exec=\"{exec_path}\" %U\n\
-         Path={work_path}\n\
-         Icon={icon_clean}\n\
-         Terminal=false\n\
-         Categories=Development;Utility;\n\
-         StartupWMClass=hermes-desktop\n"
-    )
 }
 
 /// Locate the user's Desktop folder; falls back to the COM Known Folder when USERPROFILE/Desktop is missing.
@@ -1080,19 +1016,6 @@ fn check_python_candidate(candidate: &Path) -> Option<(PathBuf, String)> {
     let ver = probe_binary_version(candidate)?;
     if ver.starts_with("Python 3") {
         Some((candidate.to_path_buf(), ver))
-    } else {
-        None
-    }
-}
-
-/// Validates `node --version` output and returns the first trimmed version line (e.g. `"v22.14.0"`).
-pub(crate) fn parse_node_version_output(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).find(|s| !s.is_empty())?;
-    let rest = line.strip_prefix('v')?;
-    if rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && !rest.contains(char::is_whitespace)
-    {
-        Some(line.to_string())
     } else {
         None
     }
@@ -1508,19 +1431,6 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
     }
 }
 
-pub(crate) fn voice_venv_dir(state_root: &Path) -> PathBuf {
-    state_root.join("venv")
-}
-
-pub(crate) fn voice_venv_python(state_root: &Path) -> PathBuf {
-    let vdir = voice_venv_dir(state_root);
-    if cfg!(windows) {
-        vdir.join("Scripts").join("python.exe")
-    } else {
-        vdir.join("bin").join("python3")
-    }
-}
-
 fn resolve_win_system_tool(program: &std::ffi::OsStr) -> PathBuf {
     let raw = program.to_string_lossy();
     let lower = raw.to_ascii_lowercase();
@@ -1533,6 +1443,8 @@ fn resolve_win_system_tool(program: &std::ffi::OsStr) -> PathBuf {
         "powershell" | "powershell.exe" => sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe"),
         "where" | "where.exe" => sys32.join("where.exe"),
         "cmd" | "cmd.exe" => sys32.join("cmd.exe"),
+        "reg" | "reg.exe" => sys32.join("reg.exe"),
+        "tasklist" | "tasklist.exe" => sys32.join("tasklist.exe"),
         _ => return PathBuf::from(program),
     };
     if candidate.is_file() {
@@ -1569,15 +1481,6 @@ pub(crate) fn detect_voice_venv(state_root: &Path) -> Option<PathBuf> {
         .status()
         .is_ok_and(|s| s.success());
     if ok { Some(py) } else { None }
-}
-
-pub(crate) fn graphify_venv_bin(state_root: &Path) -> PathBuf {
-    let vdir = voice_venv_dir(state_root);
-    if cfg!(windows) {
-        vdir.join("Scripts").join("graphify.exe")
-    } else {
-        vdir.join("bin").join("graphify")
-    }
 }
 
 pub(crate) fn detect_graphify(state_root: &Path) -> Option<PathBuf> {
@@ -1988,68 +1891,6 @@ fn setup_optional_tools(
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn upsert_shell_path_block(existing: &str, export_dirs: &[PathBuf]) -> String {
-    const START_MARK: &str = "# >>> rusty-hermes PATH >>>";
-    const END_MARK: &str = "# <<< rusty-hermes PATH <<<";
-
-    let mut kept_lines: Vec<String> = Vec::new();
-    let mut skipping = false;
-    for line in existing.replace("\r\n", "\n").lines() {
-        let trimmed = line.trim();
-        if trimmed == START_MARK {
-            skipping = true;
-            continue;
-        }
-        if skipping {
-            if trimmed == END_MARK {
-                skipping = false;
-            }
-            continue;
-        }
-        kept_lines.push(line.to_string());
-    }
-    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
-        kept_lines.pop();
-    }
-
-    let mut unique_dirs: Vec<String> = Vec::new();
-    for dir in export_dirs {
-        let s = dir.to_string_lossy().trim().to_string();
-        if !s.is_empty() && !unique_dirs.iter().any(|u| u == &s) {
-            unique_dirs.push(s);
-        }
-    }
-
-    let mut out = kept_lines.join("\n");
-    if !unique_dirs.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(START_MARK);
-        out.push('\n');
-        for d in unique_dirs {
-            let clean: String = d
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
-                .collect();
-            let escaped = clean
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('$', "\\$")
-                .replace('`', "\\`");
-            out.push_str(&format!(
-                "case \":$PATH:\" in\n    *:\"{escaped}\":*) ;;\n    *) export PATH=\"{escaped}:$PATH\" ;;\nesac\n"
-            ));
-        }
-        out.push_str(END_MARK);
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
 #[cfg(not(windows))]
 fn link_node_tools_into_install_dir(bin_dir: &Path, install_dir: &Path) {
     for tool in ["node", "npm", "npx"] {
@@ -2372,6 +2213,7 @@ fn setup_optional_tools(
 #[cfg(test)]
 mod wp71b_tests {
     use super::*;
+    use hermes_installer::cleanup_stale_old_binaries;
 
     fn args(v: impl IntoIterator<Item = &'static str>) -> Vec<String> {
         v.into_iter().map(|s| s.to_string()).collect()
@@ -2738,5 +2580,141 @@ mod wp71b_tests {
         assert!(!path_block.contains("\nrm -rf /"));
         assert!(path_block.contains("\\$HOME"));
         assert!(path_block.contains("\\`id\\`"));
+    }
+
+    #[test]
+    fn existing_install_helpers_extract_exe_skip_sqlite_sidecars_and_clean_old() {
+        assert_eq!(
+            extract_exe_from_command_line(r#""D:\Tools\Hermes\bin\hermes-desktop.exe" "%1""#),
+            Some(PathBuf::from(r"D:\Tools\Hermes\bin\hermes-desktop.exe"))
+        );
+        assert_eq!(
+            extract_exe_from_command_line(r#""/home/alice/.local/bin/hermes-desktop" %U"#),
+            Some(PathBuf::from("/home/alice/.local/bin/hermes-desktop"))
+        );
+        assert_eq!(extract_exe_from_command_line("   "), None);
+
+        assert!(should_skip_bundled_artifact("profiles/Blacky/hermes.db-shm"));
+        assert!(should_skip_bundled_artifact("profiles/Blacky/hermes.db-wal"));
+        assert!(should_skip_bundled_artifact("profiles/Blacky/hermes.db-journal"));
+        assert!(!should_skip_bundled_artifact("profiles/Blacky/hermes.db"));
+
+        // Verify EMBEDDED_STATE never ships any SQLite lock/WAL sidecars
+        assert!(
+            !EMBEDDED_STATE.iter().any(|(rel, _)| rel.ends_with(".db-shm")
+                || rel.ends_with(".db-wal")
+                || rel.ends_with(".db-journal")),
+            "build.rs must exclude *.db-shm / *.db-wal / *.db-journal"
+        );
+
+        let a = parse_args(&args([
+            "prog",
+            "--no-shortcut",
+            "--wait-pid",
+            "4242",
+            "--restart-desktop",
+        ]));
+        assert!(a.no_shortcut);
+        assert_eq!(a.wait_pid, Some(4242));
+        assert!(a.restart_desktop);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_cleanup_old_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("hermes-desktop.20261102.old"), b"1").unwrap();
+        fs::write(tmp.join("rusty-hermes-desktop.old.exe"), b"2").unwrap();
+        fs::write(tmp.join("WebView2Loader.dll.123.old"), b"3").unwrap();
+        fs::write(tmp.join("keep_me.old"), b"4").unwrap();
+        fs::write(tmp.join("hermes-desktop.exe"), b"5").unwrap();
+
+        let removed = cleanup_stale_old_binaries(&tmp);
+        assert_eq!(removed, 3);
+        assert!(tmp.join("keep_me.old").is_file());
+        assert!(tmp.join("hermes-desktop.exe").is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_binaries_atomic_rolls_back_completely_when_commit_is_blocked() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_atomic_rb_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Pre-existing binary A with original v1 content
+        fs::write(tmp.join("hermes-a.bin"), b"OLD_VERSION_A").unwrap();
+        // Blocking directory at target B causes phase-2 commit of B to fail mid-transaction!
+        fs::create_dir_all(tmp.join("hermes-b.bin")).unwrap();
+
+        let mut logs = Vec::new();
+        let res = install_binaries_atomic(
+            &tmp,
+            &[
+                ("hermes-a.bin", b"NEW_VERSION_A"),
+                ("hermes-b.bin", b"NEW_VERSION_B"),
+            ],
+            &mut |_, m| logs.push(m.to_string()),
+        );
+        assert!(res.is_err(), "Commit over directory target must fail");
+
+        // Binary A MUST be rolled back to OLD_VERSION_A (zero torn state!) and no .new.* leftovers!
+        assert_eq!(fs::read(tmp.join("hermes-a.bin")).unwrap(), b"OLD_VERSION_A");
+        let leftovers: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".new."))
+            .collect();
+        assert!(leftovers.is_empty(), "Staged .new files must be cleaned on rollback");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn adversarial_fuzz_corpus_across_installer_parsers_never_panics_and_enforces_invariants() {
+        // Deterministic LCG PRNG corpus (220+ adversarial strings with control chars, quotes, metachars, Unicode)
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let alphabet: &[char] = &[
+            'a', 'Z', '0', '/', '\\', ':', '.', '-', '_', '\'', '"', '`', '$', ';', '|', '&',
+            '(', ')', '{', '}', '\r', '\n', '\0', ' ', '@', '#', '?', '%', '\u{2018}', '\u{2019}',
+            '\u{201c}', '\u{201d}', '\u{202e}',
+        ];
+        for case in 0..220usize {
+            let len = (case % 48) + 1;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = ((seed >> 33) as usize) % alphabet.len();
+                s.push(alphabet[idx]);
+            }
+
+            // 1. Remote URL validator must never accept control chars, quotes, whitespace, or non-ASCII
+            if let Ok(ok_url) = validate_remote_server_url(&s) {
+                assert!(ok_url.is_ascii());
+                assert!(!ok_url.chars().any(|c| c.is_control() || c.is_whitespace()));
+                assert!(ok_url.starts_with("https://") || ok_url.starts_with("http://"));
+            }
+
+            // 2. Remote token validator must only accept [A-Za-z0-9_.-]
+            if let Ok(tok) = validate_remote_token(&s) {
+                assert!(tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')));
+            }
+
+            // 3. Linux .desktop entry sanitizer must never allow injected newline keys
+            let desktop = render_linux_desktop_entry(Path::new(&s), Path::new(&s), &s);
+            assert!(!desktop.contains('\r'));
+            assert_eq!(desktop.lines().count(), 10);
+
+            // 4. Shell PATH block generator must stay idempotent and never inject raw newlines
+            let block = upsert_shell_path_block("export FOO=1\n", &[PathBuf::from(&s)]);
+            assert_eq!(block.matches("# >>> rusty-hermes PATH >>>").count(), block.matches("# <<< rusty-hermes PATH <<<").count());
+            assert!(block.contains("export FOO=1"));
+
+            // 5. Command-line parser must never panic
+            let _ = extract_exe_from_command_line(&s);
+        }
     }
 }

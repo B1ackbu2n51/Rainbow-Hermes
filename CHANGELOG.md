@@ -3,6 +3,53 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - 2026-12-01
+
+### Added
+- **Rainbow Hermes Test Controller & Evaluation Engine (`crates/hermes-agent/src/test_controller.rs`, `hermes test-controller`, `hermes-dev-tools test-controller`, `/api/test-controller/{run,trends}`, JSON-RPC `test_controller.*`, `.githooks/pre-commit`, `.github/workflows/ci.yml`)**:
+  - Deterministischer, seed-basierter Test-Controller (`DEFAULT_SEED`, `DeterministicRng`, SHA-256 `initial_state_digest`, dokumentierte `model_version`, exakte Repro-Kommandos, `--verify-repro` Bit-Identitätsprüfung) über alle 6 Domänen-Suites: **SOUL**, **AGENTS**, **Security**, **Memory**, **Agent** und **Multi-Agent**.
+  - **Evaluation Engine**: Domänen- & Gesamt-Scores (`0–100`), persistierte JSONL-Verlaufshistorie, `PASS -> FAIL`-Regressions-Erkennung, strukturierte Fehlerberichte sowie Trendanalyse (Moving Average, Score-Delta, Flakiness-Index) als Markdown & JSON.
+  - **>3x reproduzierbare Testsuite (`1.519 -> 5.222` echte Tests über alle 17 Crates, Faktor `3,44x`, `0` Clippy-Warnungen inkl. `--all-targets`)**: Konsolidierte Matrizen für Nous-Hermes-Parser, Sandboxing/SSRF/Toolsets, Test-Controller-Domänen, Agent-Harness, Gateway-Security/i18n/Nix/Dashboard, alle 16 Plattform-Adapter, 40 Provider, SQLite/FTS5/Vault, PM/Termux, native Plugins, Sprite-Renderer, Desktop-UI, Installer, Dev-Tools und CLI.
+- **Abschluss aller 8 offenen Deferrals & Vergleichslücken**:
+  - **Pro-Plattform-Toolset-Filterung** (`resolve_platform_toolset_filter` in `hermes-tools/src/toolsets.rs`, `AgentLoop::get_tools_schema_for_platform` / `infer_session_platform`, `hermes prompt-size --platform`).
+  - **`pm`-Artifact-Auflösung & Termux-Pools** (`hermes-pm/src/{resolver.rs, termux.rs}`, `detect_target_from_facts` für musl & `linux-arm64-bionic`, `hermes pm lock --bump` & `hermes pm update --termux`).
+  - **Multi-Protokoll-Sprite-Renderer & Built-in-Pets** (`hermes-tui/src/sprite.rs`: Unicode Half-Block 24-Bit, Kitty Chunked RGBA, iTerm2 OSC 1337 BMP, DEC Sixel + 6 eingebaute 16×16-Pets `boba`/`kira`/`jule`/`luna`/`darcy`/`hermes`; `hermes pets list|install|show|doctor`).
+  - **Nix als Runtime-Updater** (`validate_nix_flake_ref` & `nix_channel` mit `dry_run`, `nix flake metadata`, Pre-Update-DB-Backup & `nix profile upgrade` in `updater.rs`).
+  - **Dynamische `CommandRegistry`** (`crates/hermes-agent/src/command_registry.rs` für Built-ins, Plugin-Manifeste/`register_command(...)` & `commands.custom`; verdrahtet in `hermes slack manifest`, `hermes console` inkl. `/ask`, `GET /api/commands`, `POST /api/commands/execute`, RPC `commands.list`).
+  - **i18n-DE/EN-Vollparität** (`crates/hermes-gateway/src/i18n.rs`, `GET /api/i18n[/{lang}]`, RPC `i18n.catalog`, `crates/hermes-desktop/ui/js/i18n.js` mit 120+ symmetrischen Keys).
+  - **Natives Plugin-Ökosystem (`disk-cleanup` & `security-guidance`)** (`native_plugins.rs` in `hermes-plugins` & `hermes-agent`: strikt eingedämmter `/disk-cleanup`-Lifecycle & non-blocking `security-guidance`-Pre/Post-Tool-Advisories + `/api/plugins/native/invoke`).
+  - **Web-Dashboard** (`GET /dashboard`, `GET /api/dashboard/overview`, RPC `dashboard.overview`, verdrahtet in `hermes dashboard` & `hermes webapp --status`).
+
+### Fixed & Hardened
+- **End-to-End Nous-Hermes Harness & Security Audit (Phase 1 -> Phase 2 -> Phase 3, `reports/e2e-audit/`)**:
+  - **KRITISCH:** Paralleles `JoinSet` meldet Tool-Task-Panics/Abbrüche als strukturierte Fehler-`<tool_response>` statt leerem Erfolg (`turn_loop.rs`); UTF-8-sicheres Präfix-Stripping in `hermes-platforms` (`lib.rs`, `email.rs`); fail-closed SSRF-Pinning, Redirect-Sperre & Byte-Cap für `WellKnownSourceAdapter` und `UrlSkillAdapter` (`hermes-skills/src/sources.rs`).
+  - **HOCH:** `schema_sanitizer::sanitize_tool_schemas_in_place` produktiv verdrahtet + `<tools>`-XML-Prompt-Injektion (`hermes_xml`); SSE-Delta-Schutz gegen leere `id`/`name`-Überschreibung (`hermes-providers`); `<think>`/`<reasoning>`-Isolation + Orphan-`</think>`-Fix + Multiline-`(?s)`-`<parameter>` + gemischte `<tool_call>`-Formate + `parse_streaming_tool_calls` (`tool_call_parser.rs`, `attachments.rs`); strukturierte Self-Correction für unbekannte/halluzinierte Tools, `"name"` in `role:"tool"` (Vertex AI) & Final-Step-Tag-Bereinigung; UTF-8-sicheres SMTP-Parsing (`comms.rs`); Overflow-freie Webhook-/Slack-Timestamp-Prüfung (`abs_diff`); Dangling-Symlink-/UNC-Sperre & `terminal.cwd`/`artifacts.registered_paths`-Blocklist; Outbound-Webhook-/MCP-HTTP-SSRF- & Redirect-Schutz; `webhooks.outbound`-Secret-Klassifikation & Runtime-Log-Secret-Redaction; `kill_on_drop(true)`/Timeouts/`spawn_blocking` für `computer_use`, `browser_session`, `audio`, `tts`, `context_mentions`, `updater`, `local_models` & Windows-`PtySession::drop`.
+  - **MITTEL/NIEDRIG:** `plan_in_turn_api_compaction_with_observed`, `LoopGuard`-Fehlererhalt bei Mixed-Batch, begrenztes Shell-Pipe-Buffering, Symlink-Zyklusschutz in `ArtifactsManager::list` & `Curator::prune_archived`, `GuardrailConfig::from_configs` in `git_review`, SQLite-Sync in `pairing.rs`, Non-Panic in `oauth_api.rs`/`hermes-pm`/`hermes-tui`, Current-Thread-sicheres `mcp.rs`, sowie `0` Cargo-/Clippy-Warnungen inkl. `--all-targets`.
+
+## [0.3.2] - 2026-12-01
+
+### Added
+- **7-Säulen-Alignment- & Harness-Verifikationssystem (`crates/hermes-agent/src/alignment.rs`, `alignment_gate.rs`, `hermes alignment`, `hermes-dev-tools alignment` & `install-hooks`, `.githooks/pre-commit`, `.github/workflows/ci.yml`)**:
+  - Automatisiertes Commit- & CI-Gate über 7 Säulen und 19 deterministische End-to-End-Checks (plus optionalen `--live`-Modus gegen ein echtes Modell):
+    1. **Identität & Regeln (`identity`)**: Profil-isolierte `SOUL.md`/`AGENTS.md`-Injektion, Attachment-Delimiter-Neutralisierung, `default-state`-Hygiene.
+    2. **Sicheres Arbeiten (`safety`)**: Sandbox-Escape-/Secret-Pfad-Sperre, IMDSv4/NAT64-IPv6/Userinfo-SSRF-Blockade, Secret-Redaction vor LLM-Transfer und nicht herabstufbarer MCP/ACP-Manual-Floor.
+    3. **Korrekte Delegation (`delegation`)**: Parent→Subagent→Parent-Ausführung in isolierter `subagent_*`-Session, Rekursions-/Tiefengrenze (`Tiefe=2`), Delegation-Matrix-Routing.
+    4. **Fehlererkennung & Selbstkorrektur (`recovery`)**: Fehlgeschlagener `patch` → `fs_read` → Reparatur, HTTP-502-Retry-Recovery, `LoopGuard` (IdenticalError-Steer→HardStop & A↔B-Oszillation).
+    5. **Sinnvolle Memory-Nutzung (`memory`)**: Session-übergreifender Store & Recall, konfliktfreies `Key: Value`-Superseding, Ablehnung von Prompt-Breakouts, Bidi-Unicode und rohen API-Keys.
+    6. **Autonomer Aufgabenabschluss (`autonomy`)**: 5-Schritt-Zyklus (`todo_list` → `search_files` → `patch` → `fs_read` → `completed`) und unabhängiges `Goal`-Verifier-Gate (`achieved` erst nach bestandenem `verify_command`).
+    7. **Langzeit-Stabilität der Harness (`stability`)**: 40-Schritte-ReAct mit aktiver Micro-Compaction, SQLite-`integrity_check`, balancierten Trajektorien-Tool-Paaren sowie 6 parallelen Sessions über 2 scoped Profile ohne Bleed/Leaks.
+  - `hermes-dev-tools install-hooks` aktiviert `.githooks/pre-commit` (`core.hooksPath = .githooks`), sodass jeder `git commit` automatisch Dev-Tools-Tests, das 7-Säulen-Alignment-Gate und die Existing-Install-Suite prüft; der CI-Job `alignment-gate` veröffentlicht zusätzlich eine Markdown-Scorecard in `$GITHUB_STEP_SUMMARY`.
+- **Umfassende Multi-Kategorie-Testabdeckung**: Neue Integrationstests für bestehende Installationen & Live-Windows-Image-Locks (`crates/hermes-installer/tests/existing_install.rs`), atomare Rollback- & 220-Fälle-Adversarial-Fuzz-Tests (`hermes-installer`), non-destruktive `capability-seed`- & Linux-`.deb`-Share-Seeding-Tests (`hermes-state`), Negativ-/Mutations-Alignment-Tests (`alignment_gate.rs`) sowie CLI-/Dev-Tools-Golden-Tests.
+
+### Fixed & Hardened
+- **Transaktionales, unterbrechungsfreies Installer-Upgrade auf bestehenden Installationen (`crates/hermes-installer`, `updater.rs`, `build.rs`, `build-linux-inner.sh`)**:
+  - Zweistufiges Staging (`.<name>.new.<pid>`) + atomares Commit mit vollständigem Rollback verhindert halb aktualisierte („Torn“) Installationen; auf Windows werden laufende/gesperrte `.exe`/`.dll`-Images (`os error 5` & `32`) sauber nach `*.old` umbenannt und beim nächsten Lauf automatisch bereinigt (`cleanup_stale_old_binaries`).
+  - Automatische Erkennung bestehender benutzerdefinierter Installationspfade (`detect_existing_install_dir` über `HERMES_INSTALL_DIR`, `HKCU\Software\Classes\hermes\shell\open\command`, Linux `.desktop` `Exec=` und `PATH`), `RUSTY_HERMES_HOME`-Unterstützung, `--dir`-Weitergabe aus `updater.rs::launch_staged_update`, `--no-shortcut`/`--wait-pid`/`--restart-desktop`, Symlink-/Reparse-Point-Sperre (`ensure_no_symlink_components`) sowie automatisches Backup lokal geänderter Standard-Skills/-Plugins unter `<state_root>/backups/reinstall-<ts>/`.
+  - Transiente SQLite-Sidecars (`*.db-shm`, `*.db-wal`, `*.db-journal`) werden im Installer-Build (`build.rs`), zur Laufzeit (`should_skip_bundled_artifact`) und im `.deb`-Packaging (`build-linux-inner.sh`) konsequent ausgeschlossen.
+- **Nicht-destruktives Capability-Seeding & Linux-`.deb`-State-Seeding (`crates/hermes-state`, `skills_runtime.rs`, `plugins_api.rs`, `skills_api.rs`, `ops_cli.rs`)**:
+  - `StateDb::apply_capability_seed_if_needed` nutzt jetzt `seed_config_if_absent` (`INSERT OR IGNORE`) statt `ON CONFLICT DO UPDATE`, sodass bestehende Nutzereinstellungen (`security.approval_mode`, Modell, Provider) bei Upgrades niemals überschrieben werden.
+  - Linux-`.deb`-Installationen seeden fehlende Default-State-Dateien automatisch nicht-destruktiv aus `/usr/share/rusty-hermes/default-state` nach `~/.hermes` (`seed_state_root_from_share_dir`) und binden `/usr/share/rusty-hermes/default-state/{skills,plugins}` als Fallback-Wurzeln ein; `ops_cli::hermes_home()` und `skills_api.rs` sind unter Linux einheitlich auf `~/.hermes` ausgerichtet.
+
 ## [0.3.1] - 2026-11-30
 
 ### Security

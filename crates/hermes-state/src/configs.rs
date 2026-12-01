@@ -65,6 +65,42 @@ impl StateDb {
         Ok(())
     }
 
+    /// Ergänzt einen Default-Konfigurationswert ausschließlich dann, wenn `key` noch nicht existiert
+    /// (`INSERT OR IGNORE`), sodass bestehende Nutzereinstellungen bei Upgrades erhalten bleiben.
+    pub fn seed_config_if_absent(&self, key: &str, value: &str) -> Result<bool> {
+        let inserted = {
+            let conn = self.conn.lock();
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM configs WHERE key = ?1 LIMIT 1",
+                    params![key],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if exists {
+                return Ok(false);
+            }
+            let stored_value = if secrets::dpapi_supported()
+                && secrets::is_sensitive_config_key(key)
+                && !value.is_empty()
+                && !secrets::is_encrypted_value(value)
+                && Self::is_encrypt_secrets_enabled_locked(&conn)
+            {
+                secrets::protect_secret(value)?
+            } else {
+                value.to_string()
+            };
+            conn.execute(
+                "INSERT OR IGNORE INTO configs (key, value) VALUES (?1, ?2)",
+                params![key, stored_value],
+            )?
+        };
+        if inserted > 0 {
+            self.invalidate_config_cache();
+        }
+        Ok(inserted > 0)
+    }
+
     /// Liest einen Konfigurationswert
     pub fn get_config(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock();

@@ -16,6 +16,7 @@
 pub mod bridge;
 pub mod bridge_platform;
 pub mod manifest;
+pub mod native_plugins;
 pub mod platform_selection;
 pub mod providers;
 pub mod runtime;

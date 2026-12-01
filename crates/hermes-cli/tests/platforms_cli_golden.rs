@@ -156,15 +156,15 @@ async fn slack_manifest_help_and_json() -> Result<()> {
     let out = run(&["slack", "manifest"]).await?;
     out.assert_success();
     let v: serde_json::Value = serde_json::from_str(&out.stdout).expect("Manifest-JSON");
-    assert!(v["features"]["slash_commands"].as_array().unwrap().len() > 0);
-    assert!(v["oauth_config"]["scopes"]["bot"].as_array().unwrap().len() > 0);
+    assert!(!v["features"]["slash_commands"].as_array().unwrap().is_empty());
+    assert!(!v["oauth_config"]["scopes"]["bot"].as_array().unwrap().is_empty());
     assert_eq!(v["settings"]["socket_mode_enabled"], true);
 
     // --slashes-only → nur das features.slash_commands-Array.
     let out = run(&["slack", "manifest", "--slashes-only"]).await?;
     out.assert_success();
     let v: serde_json::Value = serde_json::from_str(&out.stdout).expect("slashes-only JSON");
-    assert!(v["features"]["slash_commands"].as_array().unwrap().len() > 0);
+    assert!(!v["features"]["slash_commands"].as_array().unwrap().is_empty());
     assert!(v.get("display_information").is_none());
 
     // Validierung: zu kurze Long-Description → Exit 2.

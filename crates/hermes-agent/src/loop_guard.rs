@@ -7,14 +7,14 @@
 
 /// Kind of stagnation or oscillation loop detected across consecutive ReAct steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoopKind {
+pub enum LoopKind {
     IdenticalError,
     IdenticalToolCall,
     OscillationCycle(usize),
 }
 
 impl LoopKind {
-    pub(crate) fn reason_key(self) -> &'static str {
+    pub fn reason_key(self) -> &'static str {
         match self {
             Self::IdenticalError => "identical_error_loop",
             Self::IdenticalToolCall => "identical_tool_call_loop",
@@ -34,7 +34,7 @@ impl LoopKind {
 
 /// Decision returned by `LoopGuard::record_step`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LoopAction {
+pub enum LoopAction {
     Continue,
     Steer {
         kind: LoopKind,
@@ -57,7 +57,7 @@ pub(crate) enum LoopAction {
 
 /// Stateful per-turn loop detector with configurable recovery steering budget.
 #[derive(Debug, Clone)]
-pub(crate) struct LoopGuard {
+pub struct LoopGuard {
     enabled: bool,
     max_recovery_attempts: usize,
     recovery_attempts: usize,
@@ -69,7 +69,7 @@ pub(crate) struct LoopGuard {
 }
 
 impl LoopGuard {
-    pub(crate) fn new(enabled: bool, max_recovery_attempts: usize) -> Self {
+    pub fn new(enabled: bool, max_recovery_attempts: usize) -> Self {
         Self {
             enabled,
             max_recovery_attempts: max_recovery_attempts.min(10),
@@ -82,7 +82,7 @@ impl LoopGuard {
         }
     }
 
-    pub(crate) fn record_step(&mut self, call_sig: &str, error_sig: Option<&str>) -> LoopAction {
+    pub fn record_step(&mut self, call_sig: &str, error_sig: Option<&str>) -> LoopAction {
         if !self.enabled {
             return LoopAction::Continue;
         }

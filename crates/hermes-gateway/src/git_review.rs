@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1382,7 +1382,7 @@ pub fn base_branch_list(cwd: &Path) -> Vec<Value> {
 
 /// Hardened API path (compact port of upstream `_fs_path`): rejects empty/NUL/blocked paths,
 /// resolves `file:` URLs and Git-Bash-style `/x/...` paths on Windows.
-fn git_path(raw: &str) -> Result<PathBuf, String> {
+fn git_path(raw: &str, db: &hermes_state::StateDb) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Path is required".to_string());
@@ -1408,11 +1408,21 @@ fn git_path(raw: &str) -> Result<PathBuf, String> {
         let drive = s.chars().nth(1).unwrap().to_uppercase();
         s = format!("{drive}:{}", &s[2..]);
     }
-    let guardrails = hermes_tools::GuardrailConfig::default();
-    if guardrails.path_blocked(&s) {
+    let candidate = PathBuf::from(&s);
+    if crate::is_unsafe_unc_or_device_path(&candidate) {
+        return Err("UNC/device paths are blocked by security guardrails".to_string());
+    }
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+    let canon_blocked = std::fs::canonicalize(&candidate).ok().is_some_and(|cp| {
+        let cs = cp.to_string_lossy();
+        let stripped = cs.strip_prefix(r"\\?\").unwrap_or(&cs);
+        guardrails.path_blocked(&cs) || guardrails.path_blocked(stripped)
+    });
+    if guardrails.path_blocked(&s) || canon_blocked {
         return Err("Path is blocked by security guardrails".to_string());
     }
-    Ok(PathBuf::from(s))
+    Ok(candidate)
 }
 
 fn bad_request(detail: String) -> Response {
@@ -1435,8 +1445,8 @@ pub struct PathQuery {
     path: String,
 }
 
-pub async fn git_status_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_status_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(repo_status(Path::new(&cwd)))).await {
         Ok(v) => Json(v.unwrap_or(Value::Null)).into_response(),
         Err(_) => Json(Value::Null).into_response(),
@@ -1489,24 +1499,24 @@ pub async fn gh_auth_status_route(Query(q): Query<GhAuthQuery>) -> Response {
     Json(payload).into_response()
 }
 
-pub async fn git_worktrees_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_worktrees_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(worktree_list(Path::new(&cwd)))).await {
         Ok(trees) => Json(json!({ "worktrees": trees })).into_response(),
         Err(_) => Json(json!({ "worktrees": [] })).into_response(),
     }
 }
 
-pub async fn git_branches_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_branches_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(branch_list(Path::new(&cwd)))).await {
         Ok(b) => Json(json!({ "branches": b })).into_response(),
         Err(_) => Json(json!({ "branches": [] })).into_response(),
     }
 }
 
-pub async fn git_base_branches_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_base_branches_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(base_branch_list(Path::new(&cwd)))).await {
         Ok(b) => Json(json!({ "branches": b })).into_response(),
         Err(_) => Json(json!({ "branches": [] })).into_response(),
@@ -1520,8 +1530,8 @@ pub struct ReviewListQuery {
     base: Option<String>,
 }
 
-pub async fn git_review_list_route(Query(q): Query<ReviewListQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_review_list_route(State(state): State<AppState>, Query(q): Query<ReviewListQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     let scope = q.scope.unwrap_or_else(|| "uncommitted".into());
     match git_op(move || Ok(review_list(Path::new(&cwd), &scope, q.base.as_deref()))).await {
         Ok(v) => Json(v).into_response(),
@@ -1538,8 +1548,8 @@ pub struct ReviewDiffQuery {
     staged: Option<bool>,
 }
 
-pub async fn git_review_diff_route(Query(q): Query<ReviewDiffQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_review_diff_route(State(state): State<AppState>, Query(q): Query<ReviewDiffQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     let file = q.file;
     let scope = q.scope.unwrap_or_else(|| "uncommitted".into());
     match git_op(move || Ok(review_diff(Path::new(&cwd), &file, &scope, q.base.as_deref(), q.staged.unwrap_or(false))))
@@ -1556,8 +1566,8 @@ pub struct FileDiffQuery {
     file: String,
 }
 
-pub async fn git_file_diff_route(Query(q): Query<FileDiffQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_file_diff_route(State(state): State<AppState>, Query(q): Query<FileDiffQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     let file = q.file;
     match git_op(move || Ok(file_diff_vs_head(Path::new(&cwd), &file))).await {
         Ok(d) => Json(json!({ "diff": d })).into_response(),
@@ -1565,8 +1575,8 @@ pub async fn git_file_diff_route(Query(q): Query<FileDiffQuery>) -> Response {
     }
 }
 
-pub async fn git_commit_context_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_commit_context_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(review_commit_context(Path::new(&cwd)))).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => Json(json!({ "diff": "", "recent": "" })).into_response(),
@@ -1579,16 +1589,16 @@ pub struct RevParseQuery {
     ref_name: Option<String>,
 }
 
-pub async fn git_rev_parse_route(Query(q): Query<RevParseQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_rev_parse_route(State(state): State<AppState>, Query(q): Query<RevParseQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(review_rev_parse(Path::new(&cwd), q.ref_name.as_deref()))).await {
         Ok(sha) => Json(json!({ "sha": sha })).into_response(),
         Err(_) => Json(json!({ "sha": null })).into_response(),
     }
 }
 
-pub async fn git_ship_info_route(Query(q): Query<PathQuery>) -> Response {
-    let cwd = match git_path(&q.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_ship_info_route(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let cwd = match git_path(&q.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || Ok(review_ship_info(Path::new(&cwd)))).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => Json(json!({ "ghReady": false, "pr": null })).into_response(),
@@ -1648,8 +1658,8 @@ pub struct GitBranchSwitchBody {
     branch: String,
 }
 
-pub async fn git_pr_list_route(Json(body): Json<GitPrListBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_pr_list_route(State(state): State<AppState>, Json(body): Json<GitPrListBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     let branches = body.branches.unwrap_or_default();
     let numbers = body.numbers;
     match git_op(move || Ok(review_pr_list(Path::new(&cwd), &branches, numbers.as_deref()))).await {
@@ -1658,56 +1668,56 @@ pub async fn git_pr_list_route(Json(body): Json<GitPrListBody>) -> Response {
     }
 }
 
-pub async fn git_stage_route(Json(body): Json<GitFileBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_stage_route(State(state): State<AppState>, Json(body): Json<GitFileBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_stage(Path::new(&cwd), body.file.as_deref())).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_unstage_route(Json(body): Json<GitFileBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_unstage_route(State(state): State<AppState>, Json(body): Json<GitFileBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_unstage(Path::new(&cwd), body.file.as_deref())).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_revert_route(Json(body): Json<GitFileBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_revert_route(State(state): State<AppState>, Json(body): Json<GitFileBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_revert(Path::new(&cwd), body.file.as_deref())).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_commit_route(Json(body): Json<GitCommitBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_commit_route(State(state): State<AppState>, Json(body): Json<GitCommitBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_commit(Path::new(&cwd), &body.message, body.push)).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_push_route(Json(body): Json<GitPathBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_push_route(State(state): State<AppState>, Json(body): Json<GitPathBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_push(Path::new(&cwd))).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_create_pr_route(Json(body): Json<GitPathBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_create_pr_route(State(state): State<AppState>, Json(body): Json<GitPathBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || review_create_pr(Path::new(&cwd))).await {
         Ok(url) => Json(json!({ "url": url })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_worktree_add_route(Json(body): Json<GitWorktreeAddBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_worktree_add_route(State(state): State<AppState>, Json(body): Json<GitWorktreeAddBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     let options = json!({
         "name": body.name,
         "branch": body.branch,
@@ -1720,16 +1730,16 @@ pub async fn git_worktree_add_route(Json(body): Json<GitWorktreeAddBody>) -> Res
     }
 }
 
-pub async fn git_worktree_remove_route(Json(body): Json<GitWorktreeRemoveBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_worktree_remove_route(State(state): State<AppState>, Json(body): Json<GitWorktreeRemoveBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || worktree_remove(Path::new(&cwd), &body.worktree_path, body.force)).await {
         Ok(p) => Json(json!({ "removed": p })).into_response(),
         Err(e) => bad_request(e),
     }
 }
 
-pub async fn git_branch_switch_route(Json(body): Json<GitBranchSwitchBody>) -> Response {
-    let cwd = match git_path(&body.path) { Ok(p) => p, Err(e) => return bad_request(e) };
+pub async fn git_branch_switch_route(State(state): State<AppState>, Json(body): Json<GitBranchSwitchBody>) -> Response {
+    let cwd = match git_path(&body.path, &state.db.current()) { Ok(p) => p, Err(e) => return bad_request(e) };
     match git_op(move || branch_switch(Path::new(&cwd), &body.branch)).await {
         Ok(b) => Json(json!({ "branch": b })).into_response(),
         Err(e) => bad_request(e),
@@ -2103,23 +2113,24 @@ mod tests {
 
     #[test]
     fn git_path_hardening() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
         // Empty / NUL rejected.
-        assert!(git_path("").is_err());
-        assert!(git_path("   ").is_err());
-        assert!(git_path("a\0b").is_err());
+        assert!(git_path("", &db).is_err());
+        assert!(git_path("   ", &db).is_err());
+        assert!(git_path("a\0b", &db).is_err());
         // Relative paths pass through untouched.
-        let p = git_path("some/repo").unwrap();
+        let p = git_path("some/repo", &db).unwrap();
         assert_eq!(p, PathBuf::from("some/repo"));
         #[cfg(not(windows))]
         {
             // POSIX absolute path passes through (no MSYS conversion off-Windows).
-            let p = git_path("/some/repo").unwrap();
+            let p = git_path("/some/repo", &db).unwrap();
             assert_eq!(p, PathBuf::from("/some/repo"));
         }
         #[cfg(windows)]
         {
             // Git Bash style: /c/Users/x → C:\Users\x
-            let p = git_path("/c/Users/example/proj").unwrap();
+            let p = git_path("/c/Users/example/proj", &db).unwrap();
             assert!(p.to_string_lossy().starts_with("C:"), "{p:?}");
         }
     }

@@ -1578,7 +1578,7 @@ mod tests {
 
         let found = crate::test_env::with_var("PATH", tmp.path(), || {
             crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
-                crate::test_env::with_var("HOME", empty_home.path(), || find_lms())
+                crate::test_env::with_var("HOME", empty_home.path(), find_lms)
             })
         });
         assert_eq!(found, Some(lms), "lms.exe aus PATH muss gefunden werden");
@@ -1599,7 +1599,7 @@ mod tests {
         std::fs::write(&lms_home, "@echo off").unwrap();
         let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
             crate::test_env::with_var("USERPROFILE", home.path(), || {
-                crate::test_env::with_var("HOME", home.path(), || find_lms())
+                crate::test_env::with_var("HOME", home.path(), find_lms)
             })
         });
         assert_eq!(found, Some(lms_home), "Home-Fallback muss greifen");
@@ -1608,7 +1608,7 @@ mod tests {
         let empty_home = tempfile::tempdir().unwrap();
         let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
             crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
-                crate::test_env::with_var("HOME", empty_home.path(), || find_lms())
+                crate::test_env::with_var("HOME", empty_home.path(), find_lms)
             })
         });
         assert_eq!(found, None);

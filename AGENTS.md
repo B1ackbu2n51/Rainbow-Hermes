@@ -6,7 +6,7 @@ For AI coding assistants and developers working on `rusty-hermes`. This root fil
 
 ## What Rusty Hermes Is
 
-Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`, 81 top-level subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` with 16 native platform adapters), Ratatui TUI (`hermes-tui`), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, serves ACP/MCP (`hermes acp`, `hermes mcp serve`), runs batch/eval/RL harnesses, migrates OpenClaw configs (`hermes claw`), and drives OS-native shells/sandboxes (`PowerShell` on Windows, `bash` + Landlock/bwrap/Docker on Linux) and CDP/Cloud browsers. Extended through **plugins, MCP servers, and skills**, not core bloat.
+Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`, 83 top-level subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` with 16 native adapters), Ratatui TUI (`hermes-tui` + sprite renderer), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, serves ACP/MCP (`hermes acp`, `hermes mcp serve`), runs batch/eval/RL/test-controller harnesses, migrates OpenClaw configs (`hermes claw`), and drives OS-native shells/sandboxes (`PowerShell` on Windows, `bash` + Landlock/bwrap/Docker on Linux) and CDP/Cloud browsers. Extended through **plugins, MCP servers, and skills**, not core bloat.
 
 Two invariants shape every design decision:
 
@@ -24,18 +24,13 @@ Two invariants shape every design decision:
 ## Development Environment
 
 <!-- os:windows -->
-- **Canonical build & deploy commands** (Windows host, run from repo root after every Rust, UI, or asset change):
-  `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), snapshots `hermes-desktop.exe`/`hermes-cli.exe` into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys binaries + `WebView2Loader.dll` + signed `SHA256SUMS.txt` to `.\bin\` and `%LOCALAPPDATA%\rusty-hermes\bin\`. `build-linux.ps1` builds Linux `.deb` + offline installer into `.\bin\linux\` via Docker. `crates/hermes-gateway/build.rs` watches `../hermes-desktop/ui` and stamps `GIT_SHA_SHORT`.
+- **Canonical build & deploy** (Windows host, repo root after Rust/UI/asset changes): `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), snapshots `hermes-desktop.exe`/`hermes-cli.exe` into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys binaries + `WebView2Loader.dll` + signed `SHA256SUMS.txt` to `.\bin\` & `%LOCALAPPDATA%\rusty-hermes\bin\`. `build-linux.ps1` builds Linux `.deb` + installer into `.\bin\linux\` via Docker. `crates/hermes-gateway/build.rs` watches `../hermes-desktop/ui` & stamps `GIT_SHA_SHORT`.
 - **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `%LOCALAPPDATA%\rusty-hermes\` or `default-state/*.db*`.
 <!-- /os:windows -->
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification commands** (all must exit `0` before finishing):
-  - `cargo check --workspace --all-targets`
-  - `cargo clippy --workspace -- -D warnings`
-  - `cargo test --workspace`
-  - `node crates/hermes-desktop/tests/ui_controllers_test.mjs`
+- **Verification** (all exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `alignment_gate` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -46,14 +41,14 @@ Hermes_rust/
 ├── Cargo.toml, Cargo.lock     # Workspace deps & lockfile
 ├── build.ps1                  # MinGW release build, installer payload sync & .\bin\ deploy
 ├── crates/
-│   ├── hermes-agent/          # AgentLoop, turn_loop, tool_dispatch/, tool_schemas, prompt, approval, compression, moa, goals, loop_guard, eval_batch, rl_env
-│   ├── hermes-gateway/        # Axum gateway_server/* (16 modules), rpc/, acp_server, mcp_server, skills_hub, updater, api_parity, local_models/, bots_and_cron
-│   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), swapped, ledger
-│   ├── hermes-tools/          # ToolExecutor, guardrails, sandbox (Landlock/Job/bwrap/docker), toolsets (59), browser*, cloud_browser, remote_env, computer_use, audio/tts/vision, kanban
+│   ├── hermes-agent/          # AgentLoop, turn_loop, tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, command_registry, native_plugins, eval_batch, rl_env
+│   ├── hermes-gateway/        # Axum gateway_server/*, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
+│   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), runtime_log, swapped, ledger
+│   ├── hermes-tools/          # ToolExecutor, guardrails, sandbox (Landlock/Job/bwrap/docker), toolsets (59 + platform filter), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
 │   ├── hermes-providers/      # protocols (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex), catalog (40), discovery, schema_sanitizer
-│   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, google_chat, irc, line, mattermost, ntfy, bluebubbles, simplex)
-│   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/
-│   ├── hermes-cli/, hermes-tui/ # 81 CLI commands (*_cli, openclaw_migrate); Ratatui TUI (app, client, render, state)
+│   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, gchat, irc, line, mattermost, ntfy, bb, simplex)
+│   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/  # native_plugins, skills_guard, resolver/termux
+│   ├── hermes-cli/, hermes-tui/ # 83 CLI commands (*_cli, alignment, test-controller, openclaw_migrate); Ratatui TUI + sprite renderer
 │   ├── hermes-desktop/        # tao/wry WebView, ui/ (index.html, 24 js/*.js modules), ui_controllers_test.mjs
 │   └── hermes-installer/, hermes-dev-tools/, hermes-testkit/, hermes-types/
 ├── skills/                    # Built-in & synced skills (hermes-rust-port, subagent-delegation)
@@ -72,9 +67,9 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 
 ## Rules that apply everywhere
 
-- **No defensive clutter:** no dead feature flags, no silent error swallowing on real failures, and no unconsumed settings. Every key in `SETTINGS_SECTIONS` (`crates/hermes-desktop/ui/index.html`) must have an active Rust or JS consumer.
-- **Never infer gateway process identity from argv substrings alone:** verify managed gateways using `spawn-ledger.json` (`crates/hermes-state/src/ledger.rs`, PID + port + identity) so unrelated local services are never killed.
-- **Never hardcode `~/.hermes` or `%LOCALAPPDATA%\rusty-hermes`:** always call `StateDb::state_root_dir()`, `StateDb::profiles_root()`, `StateDb::profile_db_path(...)`, and `hermes_agent::primary_skills_dir()`.
+- **No defensive clutter:** no dead flags, no silent error swallowing, no unconsumed settings; every `SETTINGS_SECTIONS` key (`index.html`) needs a Rust/JS consumer.
+- **Never infer gateway process identity from argv alone:** verify via `spawn-ledger.json` (`crates/hermes-state/src/ledger.rs`, PID + port + identity).
+- **Never hardcode `~/.hermes` or `%LOCALAPPDATA%\rusty-hermes`:** use `StateDb::state_root_dir()`, `profiles_root()`, `profile_db_path(...)`, `primary_skills_dir()`.
 - **One process serves many profiles (`TASK_PROFILE_DB`):** any `tokio::spawn`, `TurnJob`, `DelegationJob`, or background watcher outside the synchronous request stack MUST capture `hermes_state::current_scoped_profile_db().unwrap_or_else(|| Arc::clone(&db))` and wrap its future in `hermes_state::scope_profile_db(profile_db, async move { ... })`. Unscoped spawns silently leak into the default profile DB.
 - **Per-session turn serialization (`TurnGate`):** every chat entrypoint (`/api/chat`, `/api/sessions/{id}/chat/stream`, JSON-RPC `chat.send`/`turn.start`) must acquire `state.turn_gate.acquire_session(&session_id).await` or `try_mark_running`. Concurrent follow-ups belong in `HermesQueuePanel` (`queue-panel.js`).
 - **Cargo & JS discipline:** pin shared deps in root `Cargo.toml`; keep `Cargo.lock` synced; preserve dual-mode UMD + static-guard hooks tested by `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.

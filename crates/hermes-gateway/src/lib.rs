@@ -9,6 +9,10 @@ pub mod api_parity;
 pub mod artifacts;
 /// Desktop-UI-Bridge + Preview-Snapshot-Store (verbindet hermes_tools::desktop_ui mit SSE/SPA).
 pub mod desktop_bridge;
+/// A-15g / A-15h / A-16: Operational Dashboard, Dynamic Commands HTTP API, Native Plugin Invoke & Test Controller API.
+pub mod dashboard_api;
+/// A-15f: Complete DE/EN i18n catalog with 1:1 parity against desktop UI.
+pub mod i18n;
 /// WP-3.1: Audio/TTS/STT endpoints (upstream hermes_cli/web_routers/audio.py).
 pub mod audio_api;
 pub mod bots_and_cron;
@@ -154,16 +158,55 @@ pub fn find_skill_dir_in_roots(name: &str) -> Option<(std::path::PathBuf, &'stat
     None
 }
 
-pub(crate) fn canonical_path_within(candidate: &std::path::Path, allowed_roots: &[std::path::PathBuf]) -> bool {
-    let check_path = if candidate.exists() {
-        candidate.canonicalize().ok()
-    } else if let Some(parent) = candidate.parent() {
-        parent
-            .canonicalize()
-            .ok()
-            .and_then(|cp| candidate.file_name().map(|f| cp.join(f)))
-    } else {
-        None
+/// Rejects Windows UNC network shares (`\\server\share`, `//server/share`) and Win32 device/verbatim paths
+/// (`\\.\...`, `\\?\...`, `\??\...`) as well as empty or NUL-containing paths.
+pub fn is_unsafe_unc_or_device_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return true;
+    }
+    trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\??\")
+}
+
+pub fn canonical_path_within(candidate: &std::path::Path, allowed_roots: &[std::path::PathBuf]) -> bool {
+    if is_unsafe_unc_or_device_path(candidate) {
+        return false;
+    }
+    // Check `symlink_metadata` FIRST so dangling symlinks (`candidate.exists() == false`,
+    // `symlink_metadata().is_ok()` with `is_symlink() == true`) are rejected outright and
+    // can NEVER escape `allowed_roots` via parent-directory fallback!
+    let check_path = match std::fs::symlink_metadata(candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if !candidate.exists() {
+                return false;
+            }
+            candidate.canonicalize().ok()
+        }
+        Ok(_) => candidate.canonicalize().ok(),
+        Err(_) => {
+            if let Some(parent) = candidate.parent() {
+                if is_unsafe_unc_or_device_path(parent) {
+                    return false;
+                }
+                if let Ok(pmeta) = std::fs::symlink_metadata(parent)
+                    && pmeta.file_type().is_symlink()
+                    && !parent.exists()
+                {
+                    return false;
+                }
+                parent
+                    .canonicalize()
+                    .ok()
+                    .and_then(|cp| candidate.file_name().map(|f| cp.join(f)))
+            } else {
+                None
+            }
+        }
     };
     let Some(canon) = check_path else {
         return false;

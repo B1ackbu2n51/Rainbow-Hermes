@@ -6,6 +6,7 @@
 //! - `RUSTY_HERMES_HOME=<tempdir>` — isoliert hermes-auth + pets/skills/bundles-Verzeichnisse.
 //! - `RUSTY_HERMES_PROFILE=golden-<pid>-<n>` — StateDb::open_default() öffnet damit die
 //!   isolierte Profile-DB (leer, ohne Auto-Import) → Config-/Vault-/Checkpoint-Pfade deterministisch.
+//!
 //! NO_COLOR=1 hält die Ausgabe deterministisch; `stdin_null()` verhindert TTY-Blocking.
 
 use std::path::PathBuf;

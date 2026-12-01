@@ -56,11 +56,12 @@ fn think_block_close_before_open_no_panic() {
 
 #[test]
 fn think_block_stray_close_in_prose() {
-    // Verwaister schließender Tag in Fließtext: kein Panic, Tag wird aus Sichtbarem entfernt
+    // A-06: Verwaister schließender Tag (z. B. pre-opened durch Chat-Template):
+    // Text vor `</think>` geht ins Reasoning und leakt niemals in den sichtbaren Output.
     let out = extract_think_blocks(&format!("x {} y {} z", T_CLOSE, T_OPEN));
-    assert_eq!(out.0.as_deref(), Some("z"));
+    assert_eq!(out.0.as_deref(), Some("x\n\nz"));
     assert!(!out.1.contains(T_CLOSE), "verwaister Tag bleibt sichtbar: {}", out.1);
-    assert_eq!(out.1, "x  y"); // Rest nach ungeschlossenen Tag ist Denken, nicht sichtbarer Text
+    assert_eq!(out.1, "y"); // Präfix vor </think> & Rest nach ungeschlossenem <think> sind Denken
 }
 
 #[test]

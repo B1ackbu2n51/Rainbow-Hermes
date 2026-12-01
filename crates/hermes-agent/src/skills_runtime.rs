@@ -50,6 +50,15 @@ pub(crate) fn default_skill_roots() -> Vec<std::path::PathBuf> {
     {
         raw.push(dir.join("skills"));
     }
+    #[cfg(unix)]
+    if std::env::var("RUSTY_HERMES_HOME")
+        .ok()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        raw.push(std::path::PathBuf::from(
+            "/usr/share/rusty-hermes/default-state/skills",
+        ));
+    }
     raw.push(std::path::PathBuf::from("skills"));
 
     let mut seen = Vec::new();

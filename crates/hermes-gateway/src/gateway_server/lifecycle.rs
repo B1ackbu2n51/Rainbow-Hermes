@@ -1,8 +1,30 @@
 use super::{AppState, GatewayServer};
 use crate::*;
 use serde_json::json;
+use std::sync::{LazyLock, Mutex, Weak};
 use axum::Router;
 use hermes_types::{JsonRpcRequest, JsonRpcResponse};
+
+static ACTIVE_PTY_REGISTRIES: LazyLock<Mutex<Vec<Weak<crate::pty_api::PtyRegistry>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub(super) fn register_pty_registry_for_shutdown(reg: &std::sync::Arc<crate::pty_api::PtyRegistry>) {
+    let mut guard = ACTIVE_PTY_REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(std::sync::Arc::downgrade(reg));
+}
+
+fn kill_all_registered_pty_sessions() {
+    let regs: Vec<std::sync::Arc<crate::pty_api::PtyRegistry>> = {
+        let mut guard = ACTIVE_PTY_REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let live: Vec<_> = guard.iter().filter_map(Weak::upgrade).collect();
+        guard.clear();
+        live
+    };
+    for reg in regs {
+        reg.kill_all();
+    }
+}
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -126,6 +148,7 @@ impl GatewayServer {
         )
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+        kill_all_registered_pty_sessions();
         hermes_state::runtime_log::append_log("INFO", "gateway", "Gateway sauber beendet");
         Ok(())
     }

@@ -273,6 +273,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut hdr_tx = Some(hdr_tx);
+            #[allow(clippy::result_large_err)]
             let mut ws = tokio_tungstenite::accept_hdr_async(stream, |req: &HsReq, resp: HsResp| {
                 let auth = req
                     .headers()

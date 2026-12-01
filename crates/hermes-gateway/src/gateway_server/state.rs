@@ -40,7 +40,7 @@ mod swapped_db_tests {
         assert_eq!(sw2.get_config("probe").ok().flatten(), Some("B".to_string()));
 
         // Append-Only-Pool: 40 weitere Swaps erzwingen Vec-Reallokationen; gehaltene &StateDb-Referenz bleibt gültig.
-        let held_ref: &hermes_state::StateDb = &*sw;
+        let held_ref: &hermes_state::StateDb = &sw;
         for i in 0..40 {
             let db_n = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
             db_n.set_config("idx", &i.to_string()).ok();

@@ -1,6 +1,7 @@
 // Modulare i18n-Unterstützung (de / en) für Hermes Desktop
 window.HERMES_I18N = {
     de: {
+        // Navigation & Rail (Bestand)
         rail_chat: 'Chat',
         rail_center: 'Command Center',
         rail_command_center: 'Command Center',
@@ -14,6 +15,8 @@ window.HERMES_I18N = {
         rail_settings: 'Einstellungen',
         rail_info: 'Über',
         rail_about: 'Über',
+
+        // Chat & Session-Shell (Bestand)
         new_session: '+ Neue Session',
         sessions_tab: 'SESSIONS',
         bots_tab: 'BOTS',
@@ -27,6 +30,8 @@ window.HERMES_I18N = {
         status_connecting: 'Verbinde…',
         model_loading: 'Lade Modell…',
         profile_default: 'Standard',
+
+        // Artefakte & Fähigkeiten (Bestand)
         art_all: 'Alle Artefakte',
         art_markdown: 'Berichte & Pläne',
         art_code: 'Generierter Code',
@@ -39,8 +44,103 @@ window.HERMES_I18N = {
         cap_toolsets: 'Toolsets',
         cap_plugins: 'Desktop-Plugins',
         cap_connectors: 'Connectors & Accounts',
+
+        // Core Actions
+        send: 'Senden',
+        stop: 'Stoppen',
+        reasoning: 'Denkschritte',
+        search: 'Suchen',
+        save: 'Speichern',
+        cancel: 'Abbrechen',
+        delete: 'Löschen',
+        refresh: 'Aktualisieren',
+        copy: 'Kopieren',
+        close: 'Schließen',
+        apply: 'Übernehmen',
+        reset: 'Zurücksetzen',
+        confirm: 'Bestätigen',
+        export: 'Exportieren',
+        import: 'Importieren',
+        retry: 'Erneut versuchen',
+        loading: 'Wird geladen…',
+        empty: 'Keine Einträge vorhanden',
+        enabled: 'Aktiviert',
+        disabled: 'Deaktiviert',
+        active: 'Aktiv',
+        inactive: 'Inaktiv',
+
+        // Command Center & Kanban
+        cc_title: 'Command Center',
+        cc_goals: 'Ziele',
+        cc_kanban: 'Kanban-Board',
+        cc_todo: 'Offen',
+        cc_in_progress: 'In Arbeit',
+        cc_review: 'Prüfung',
+        cc_done: 'Erledigt',
+        cc_blocked: 'Blockiert',
+        cc_new_goal: 'Neues Ziel',
+        cc_verify: 'Verifizieren',
+        cc_heartbeat: 'Heartbeat-Status',
+
+        // Dashboard & Telemetry
+        dash_title: 'Dashboard & Telemetrie',
+        dash_overview: 'Übersicht',
+        dash_health: 'Systemzustand',
+        dash_sessions: 'Aktive Sessions',
+        dash_tokens: 'Token-Verbrauch',
+        dash_cache_hits: 'Cache-Treffer',
+        dash_platforms: 'Plattform-Adapter',
+        dash_plugins: 'Geladene Plugins',
+        dash_mcp: 'MCP-Verbindungen',
+        dash_uptime: 'Laufzeit',
+        dash_open_webapp: 'Web-App öffnen',
+
+        // Test Controller & Alignment
+        tc_title: 'Test-Controller',
+        tc_run: 'Tests ausführen',
+        tc_trends: 'Qualitätstrends',
+        tc_score: 'Gesamtwertung',
+        tc_regressions: 'Regressionen',
+        tc_failures: 'Fehlschläge',
+        tc_repro_verified: 'Reproduktion verifiziert',
+        tc_suite_soul: 'Suite: SOUL',
+        tc_suite_agents: 'Suite: AGENTS',
+        tc_suite_security: 'Suite: Sicherheit',
+        tc_suite_memory: 'Suite: Gedächtnis',
+        tc_suite_agent: 'Suite: Agent-Loop',
+        tc_suite_multi_agent: 'Suite: Multi-Agent',
+        align_gate_title: 'Alignment-Gate',
+        align_pass: 'Bestanden',
+        align_fail: 'Fehlgeschlagen',
+
+        // Plugins & Commands
+        plug_disk_cleanup: 'Speicherbereinigung',
+        plug_security_guidance: 'Sicherheits-Hinweise',
+        plug_native: 'Natives Plugin',
+        plug_bridge: 'Bridge-Plugin',
+        cmd_palette: 'Befehlspalette',
+        cmd_registry: 'Befehlsregister',
+
+        // Settings, Security, Updater & Errors
+        sec_audit: 'Sicherheits-Audit',
+        sec_approvals: 'Freigaben & Regeln',
+        sec_sandbox: 'Sandbox-Isolation',
+        sec_vault: 'Geheimnis-Tresor',
+        sec_pairing: 'Geräte-Kopplung',
+        upd_title: 'Aktualisierungen',
+        upd_check: 'Nach Updates suchen',
+        upd_apply: 'Update installieren',
+        upd_channel_nix: 'Kanal: Nix',
+        upd_channel_github: 'Kanal: GitHub Releases',
+        upd_channel_docker: 'Kanal: Docker',
+        upd_channel_git: 'Kanal: Git-Quelle',
+        err_generic: 'Ein unerwarteter Fehler ist aufgetreten.',
+        err_network: 'Netzwerkverbindung fehlgeschlagen.',
+        err_unauthorized: 'Nicht autorisiert – bitte Zugangsdaten prüfen.',
+        err_blocked: 'Aktion aus Sicherheitsgründen blockiert.',
     },
     en: {
+        // Navigation & Rail (Existing)
         rail_chat: 'Chat',
         rail_center: 'Command Center',
         rail_command_center: 'Command Center',
@@ -54,6 +154,8 @@ window.HERMES_I18N = {
         rail_settings: 'Settings',
         rail_info: 'About',
         rail_about: 'About',
+
+        // Chat & Session Shell (Existing)
         new_session: '+ New Session',
         sessions_tab: 'SESSIONS',
         bots_tab: 'BOTS',
@@ -67,6 +169,8 @@ window.HERMES_I18N = {
         status_connecting: 'Connecting…',
         model_loading: 'Loading model…',
         profile_default: 'Default',
+
+        // Artifacts & Capabilities (Existing)
         art_all: 'All Artifacts',
         art_markdown: 'Reports & Plans',
         art_code: 'Generated Code',
@@ -79,5 +183,115 @@ window.HERMES_I18N = {
         cap_toolsets: 'Toolsets',
         cap_plugins: 'Desktop Plugins',
         cap_connectors: 'Connectors & Accounts',
+
+        // Core Actions
+        send: 'Send',
+        stop: 'Stop',
+        reasoning: 'Reasoning',
+        search: 'Search',
+        save: 'Save',
+        cancel: 'Cancel',
+        delete: 'Delete',
+        refresh: 'Refresh',
+        copy: 'Copy',
+        close: 'Close',
+        apply: 'Apply',
+        reset: 'Reset',
+        confirm: 'Confirm',
+        export: 'Export',
+        import: 'Import',
+        retry: 'Retry',
+        loading: 'Loading…',
+        empty: 'No items available',
+        enabled: 'Enabled',
+        disabled: 'Disabled',
+        active: 'Active',
+        inactive: 'Inactive',
+
+        // Command Center & Kanban
+        cc_title: 'Command Center',
+        cc_goals: 'Goals',
+        cc_kanban: 'Kanban Board',
+        cc_todo: 'To Do',
+        cc_in_progress: 'In Progress',
+        cc_review: 'Review',
+        cc_done: 'Done',
+        cc_blocked: 'Blocked',
+        cc_new_goal: 'New Goal',
+        cc_verify: 'Verify',
+        cc_heartbeat: 'Heartbeat Status',
+
+        // Dashboard & Telemetry
+        dash_title: 'Dashboard & Telemetry',
+        dash_overview: 'Overview',
+        dash_health: 'System Health',
+        dash_sessions: 'Active Sessions',
+        dash_tokens: 'Token Usage',
+        dash_cache_hits: 'Cache Hits',
+        dash_platforms: 'Platform Adapters',
+        dash_plugins: 'Loaded Plugins',
+        dash_mcp: 'MCP Connections',
+        dash_uptime: 'Uptime',
+        dash_open_webapp: 'Open Web App',
+
+        // Test Controller & Alignment
+        tc_title: 'Test Controller',
+        tc_run: 'Run Tests',
+        tc_trends: 'Quality Trends',
+        tc_score: 'Overall Score',
+        tc_regressions: 'Regressions',
+        tc_failures: 'Failures',
+        tc_repro_verified: 'Repro Verified',
+        tc_suite_soul: 'Suite: SOUL',
+        tc_suite_agents: 'Suite: AGENTS',
+        tc_suite_security: 'Suite: Security',
+        tc_suite_memory: 'Suite: Memory',
+        tc_suite_agent: 'Suite: Agent Loop',
+        tc_suite_multi_agent: 'Suite: Multi-Agent',
+        align_gate_title: 'Alignment Gate',
+        align_pass: 'Passed',
+        align_fail: 'Failed',
+
+        // Plugins & Commands
+        plug_disk_cleanup: 'Disk Cleanup',
+        plug_security_guidance: 'Security Guidance',
+        plug_native: 'Native Plugin',
+        plug_bridge: 'Bridge Plugin',
+        cmd_palette: 'Command Palette',
+        cmd_registry: 'Command Registry',
+
+        // Settings, Security, Updater & Errors
+        sec_audit: 'Security Audit',
+        sec_approvals: 'Approvals & Rules',
+        sec_sandbox: 'Sandbox Isolation',
+        sec_vault: 'Secret Vault',
+        sec_pairing: 'Device Pairing',
+        upd_title: 'Updates',
+        upd_check: 'Check for Updates',
+        upd_apply: 'Install Update',
+        upd_channel_nix: 'Channel: Nix',
+        upd_channel_github: 'Channel: GitHub Releases',
+        upd_channel_docker: 'Channel: Docker',
+        upd_channel_git: 'Channel: Git Source',
+        err_generic: 'An unexpected error occurred.',
+        err_network: 'Network connection failed.',
+        err_unauthorized: 'Unauthorized — please verify credentials.',
+        err_blocked: 'Action blocked for security reasons.',
+    },
+};
+
+window.hermesTranslate = function(lang, key, fallback) {
+    const catalogs = window.HERMES_I18N || {};
+    const normalized = typeof lang === 'string' ? lang.trim().toLowerCase().slice(0, 2) : '';
+    const primary = normalized && catalogs[normalized];
+    if (primary && Object.prototype.hasOwnProperty.call(primary, key) && primary[key]) {
+        return primary[key];
     }
+    if (catalogs.de && Object.prototype.hasOwnProperty.call(catalogs.de, key) && catalogs.de[key]) {
+        return catalogs.de[key];
+    }
+    if (catalogs.en && Object.prototype.hasOwnProperty.call(catalogs.en, key) && catalogs.en[key]) {
+        return catalogs.en[key];
+    }
+    return fallback !== undefined && fallback !== null && fallback !== '' ? fallback : key;
 };

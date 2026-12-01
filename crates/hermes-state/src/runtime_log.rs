@@ -38,6 +38,429 @@ pub fn log_file_path() -> Option<PathBuf> {
     LOG_FILE.lock().as_ref().map(|c| c.path.clone())
 }
 
+const REDACTED: &str = "[REDACTED]";
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
+}
+
+fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("permissions.")
+        || lower == "security.encrypt_secrets"
+        || lower.contains("max_tokens")
+        || lower.contains("total_tokens")
+        || lower.contains("prompt_tokens")
+        || lower.contains("completion_tokens")
+        || lower.contains("context_length")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "x_api_key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "bot_token"
+            | "app_token"
+            | "auth_token"
+            | "oauth_token"
+            | "id_token"
+            | "session_token"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "passphrase"
+            | "secret"
+            | "client_secret"
+            | "signing_secret"
+            | "webhook_secret"
+            | "app_secret"
+            | "api_secret"
+            | "private_key"
+            | "master_key"
+            | "authorization"
+    ) || lower.ends_with("_api_key")
+        || lower.ends_with(".api_key")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("_token")
+        || lower.ends_with(".token")
+        || lower.ends_with("-token")
+        || lower.ends_with("_secret")
+        || lower.ends_with(".secret")
+        || lower.ends_with("-secret")
+        || lower.ends_with("_password")
+        || lower.ends_with(".password")
+        || lower.ends_with("-password")
+        || lower.ends_with("_passwd")
+        || lower.ends_with("_passphrase")
+        || lower.ends_with("_private_key")
+        || lower.ends_with(".private_key")
+        || lower.ends_with("_master_key")
+}
+
+fn match_prefixed_secret(rest: &str) -> Option<usize> {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 6),
+        ("sk-proj-", 6),
+        ("sk-live-", 6),
+        ("sk-test-", 6),
+        ("sk-", 8),
+        ("github_pat_", 8),
+        ("ghp_", 8),
+        ("gho_", 8),
+        ("ghu_", 8),
+        ("ghs_", 8),
+        ("ghr_", 8),
+        ("xoxb-", 8),
+        ("xoxp-", 8),
+        ("xoxa-", 8),
+        ("xoxr-", 8),
+        ("xapp-", 8),
+        ("AIza", 12),
+        ("hf_", 8),
+        ("gsk_", 8),
+        ("pplx-", 8),
+        ("pk_live_", 8),
+        ("rk_live_", 8),
+        ("glpat-", 8),
+        ("npm_", 8),
+        ("sbp_", 8),
+        ("sq0atp-", 8),
+        ("sq0csp-", 8),
+        ("whsec_", 8),
+        ("dckr_pat_", 8),
+        ("SG.", 12),
+    ];
+    let bytes = rest.as_bytes();
+    for &(prefix, min_tail) in PREFIXES {
+        if rest.starts_with(prefix) {
+            let mut end = prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            while end > prefix.len() && matches!(bytes[end - 1], b'.' | b',' | b';' | b')' | b']') {
+                end -= 1;
+            }
+            if end >= prefix.len() + min_tail {
+                return Some(end);
+            }
+        }
+    }
+    // AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric characters.
+    if (rest.starts_with("AKIA") || rest.starts_with("ASIA")) && bytes.len() >= 20 {
+        let mut end = 4;
+        while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit()) {
+            end += 1;
+        }
+        if end == 20 {
+            return Some(end);
+        }
+    }
+    // JWTs: eyJ<b64>.<b64>.<b64>
+    if rest.starts_with("eyJ") {
+        let mut end = 3;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
+        {
+            end += 1;
+        }
+        let cand = &rest[..end];
+        let mut parts = cand.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() >= 6
+            && p.len() >= 6
+            && s.len() >= 6
+        {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_pos..];
+        let Some(header_end) = after_begin.find("PRIVATE KEY-----") else {
+            out.push_str(&rest[..begin_pos + 11]);
+            rest = &rest[begin_pos + 11..];
+            continue;
+        };
+        out.push_str(&rest[..begin_pos]);
+        out.push_str(REDACTED);
+        let search_from = header_end + "PRIVATE KEY-----".len();
+        if let Some(end_rel) = after_begin[search_from..].find("-----END ") {
+            let tail = &after_begin[search_from + end_rel..];
+            if let Some(close_rel) = tail.find("PRIVATE KEY-----") {
+                rest = &tail[close_rel + "PRIVATE KEY-----".len()..];
+                continue;
+            }
+        }
+        rest = "";
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = &rest[scheme_pos + 3..];
+        let auth_end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}'))
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if userinfo.contains(':') && userinfo != REDACTED {
+                out.push_str(&rest[..scheme_pos + 3]);
+                out.push_str(REDACTED);
+                out.push('@');
+                rest = &after_scheme[at_pos + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..scheme_pos + 3]);
+        rest = after_scheme;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_kv_assignments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii() {
+            let ch = input[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if is_word_boundary_before(bytes, i) && (b.is_ascii_alphabetic() || b == b'_') {
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || matches!(bytes[key_end], b'_' | b'-' | b'.'))
+            {
+                key_end += 1;
+            }
+            let key = &input[i..key_end];
+            if is_sensitive_kv_key(key) {
+                let mut j = key_end;
+                let key_quoted = i > 0 && matches!(bytes[i - 1], b'"' | b'\'');
+                if key_quoted && j < bytes.len() && bytes[j] == bytes[i - 1] {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                    let sep_end = j + 1;
+                    let mut val_start = sep_end;
+                    while val_start < bytes.len() && bytes[val_start] == b' ' {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() {
+                        // Preserve `Bearer ` / `Basic ` prefix inside Authorization headers (handled cleanly).
+                        let val_rest = &input[val_start..];
+                        if key.eq_ignore_ascii_case("authorization")
+                            && let Some(scheme_len) = val_rest
+                                .get(..7)
+                                .filter(|h| h.eq_ignore_ascii_case("bearer "))
+                                .map(|_| 7)
+                                .or_else(|| {
+                                    val_rest
+                                        .get(..6)
+                                        .filter(|h| h.eq_ignore_ascii_case("basic "))
+                                        .map(|_| 6)
+                                })
+                                .or_else(|| {
+                                    val_rest
+                                        .get(..6)
+                                        .filter(|h| h.eq_ignore_ascii_case("token "))
+                                        .map(|_| 6)
+                                })
+                        {
+                            let tok_start = val_start + scheme_len;
+                            if input[tok_start..].starts_with(REDACTED) {
+                                out.push_str(&input[i..tok_start + REDACTED.len()]);
+                                i = tok_start + REDACTED.len();
+                                continue;
+                            }
+                            let mut tok_end = tok_start;
+                            while tok_end < bytes.len()
+                                && !bytes[tok_end].is_ascii_whitespace()
+                                && !matches!(
+                                    bytes[tok_end],
+                                    b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                                )
+                            {
+                                tok_end += 1;
+                            }
+                            if tok_end > tok_start {
+                                out.push_str(&input[i..tok_start]);
+                                out.push_str(REDACTED);
+                                i = tok_end;
+                                continue;
+                            }
+                        }
+
+                        if matches!(bytes[val_start], b'"' | b'\'') {
+                            let quote = bytes[val_start];
+                            let mut val_end = val_start + 1;
+                            while val_end < bytes.len() && bytes[val_end] != quote {
+                                if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                                    val_end += 2;
+                                } else {
+                                    val_end += 1;
+                                }
+                            }
+                            if val_end < bytes.len() && bytes[val_end] == quote {
+                                let inner = &input[val_start + 1..val_end];
+                                out.push_str(&input[i..=val_start]);
+                                if inner.is_empty() || inner == REDACTED {
+                                    out.push_str(inner);
+                                } else if key.eq_ignore_ascii_case("authorization")
+                                    && inner
+                                        .get(..7)
+                                        .is_some_and(|h| h.eq_ignore_ascii_case("bearer "))
+                                {
+                                    out.push_str(&inner[..7]);
+                                    out.push_str(REDACTED);
+                                } else {
+                                    out.push_str(REDACTED);
+                                }
+                                out.push(quote as char);
+                                i = val_end + 1;
+                                continue;
+                            }
+                        } else {
+                            if input[val_start..].starts_with(REDACTED) {
+                                out.push_str(&input[i..val_start + REDACTED.len()]);
+                                i = val_start + REDACTED.len();
+                                continue;
+                            }
+                            let mut val_end = val_start;
+                            while val_end < bytes.len()
+                                && !bytes[val_end].is_ascii_whitespace()
+                                && !matches!(
+                                    bytes[val_end],
+                                    b',' | b';' | b'&' | b')' | b']' | b'}' | b'"' | b'\''
+                                )
+                            {
+                                val_end += 1;
+                            }
+                            let val = &input[val_start..val_end];
+                            if !val.is_empty()
+                                && !val.eq_ignore_ascii_case("null")
+                                && !val.eq_ignore_ascii_case("none")
+                                && val != REDACTED
+                            {
+                                out.push_str(&input[i..val_start]);
+                                out.push_str(REDACTED);
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Redacts credentials, bearer tokens, provider API keys, PEM keys, URL userinfo,
+/// and sensitive key-value assignments before log lines are stored or emitted.
+pub fn redact_log_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let stage1 = redact_pem_blocks(input);
+    let stage2 = redact_url_userinfo(&stage1);
+    let stage3 = redact_kv_assignments(&stage2);
+
+    let bytes = stage3.as_bytes();
+    let mut out = String::with_capacity(stage3.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii() {
+            let ch = stage3[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if is_word_boundary_before(bytes, i) {
+            let rest = &stage3[i..];
+            // Bearer <token>
+            if let Some(head) = rest.get(..7)
+                && head.eq_ignore_ascii_case("bearer ")
+            {
+                let mut tok_start = i + 7;
+                while tok_start < bytes.len() && bytes[tok_start] == b' ' {
+                    tok_start += 1;
+                }
+                if stage3[tok_start..].starts_with(REDACTED) {
+                    out.push_str(&stage3[i..tok_start + REDACTED.len()]);
+                    i = tok_start + REDACTED.len();
+                    continue;
+                }
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len()
+                    && !bytes[tok_end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[tok_end],
+                        b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                    )
+                {
+                    tok_end += 1;
+                }
+                if tok_end > tok_start {
+                    out.push_str(&stage3[i..tok_start]);
+                    out.push_str(REDACTED);
+                    i = tok_end;
+                    continue;
+                }
+            }
+            // Prefixed API keys / provider tokens / AWS keys / JWTs
+            if let Some(len) = match_prefixed_secret(rest) {
+                out.push_str(REDACTED);
+                i += len;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
 fn sanitize_single_line(msg: &str) -> String {
     let cleaned: String = msg
         .chars()
@@ -73,7 +496,8 @@ pub fn append_log(level: &str, target: &str, message: &str) {
     } else {
         tgt_clean.as_str()
     };
-    let body = sanitize_single_line(message);
+    let redacted = redact_log_secrets(message);
+    let body = sanitize_single_line(&redacted);
     let line = format!("[{ts}] [{lvl}] [{tgt}] {body}");
 
     {

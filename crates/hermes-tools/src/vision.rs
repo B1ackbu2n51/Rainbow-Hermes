@@ -948,7 +948,7 @@ mod tests {
         let mut raw = Vec::with_capacity((w * 3 + 1) as usize * h as usize);
         for _ in 0..h {
             raw.push(0u8); // filter: none
-            raw.extend(std::iter::repeat(0xABu8).take(w as usize * 3));
+            raw.extend(std::iter::repeat_n(0xABu8, w as usize * 3));
         }
         let compressed = deflate(&raw);
         let mut idat = Vec::new();

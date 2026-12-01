@@ -224,10 +224,28 @@ impl GatewayServer {
             }));
         }
 
+        if std::fs::symlink_metadata(&target_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "Skill-Zielverzeichnis darf kein Symlink sein."
+            }));
+        }
         if let Err(e) = std::fs::create_dir_all(&target_dir) {
             return Json(json!({ "ok": false, "error": e.to_string() }));
         }
         let skill_md = target_dir.join("SKILL.md");
+        if !std::fs::symlink_metadata(&skill_md)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "SKILL.md darf kein Symlink sein."
+            }));
+        }
         if let Err(e) = std::fs::write(&skill_md, &req.content) {
             return Json(json!({ "ok": false, "error": e.to_string() }));
         }
@@ -422,7 +440,11 @@ impl GatewayServer {
                     .join(&sanitized_name),
             );
         } else {
-            targets.push(std::path::PathBuf::from("skills").join(&sanitized_name));
+            targets.push(
+                hermes_state::StateDb::state_root_dir()
+                    .join("skills")
+                    .join(&sanitized_name),
+            );
         }
 
         let mut installed_at = Vec::new();

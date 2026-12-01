@@ -596,7 +596,7 @@ impl TuiState {
                     Key::Enter => {
                         // Aktuelle Frage bestätigen → nächste Frage oder request.answer.
                         let answer: Option<Value> = match &choices {
-                            Some(arr) if !multi => selected.first().map(|&i| arr[i].clone()),
+                            Some(arr) if !multi => selected.first().and_then(|&i| arr.get(i).cloned()),
                             Some(arr) => {
                                 if selected.is_empty() {
                                     None
@@ -604,7 +604,15 @@ impl TuiState {
                                     // Multi-Select → Array der gewählten Optionen (in Options-Reihenfolge).
                                     let mut idxs = selected.clone();
                                     idxs.sort_unstable();
-                                    Some(Value::Array(idxs.into_iter().map(|i| arr[i].clone()).collect()))
+                                    let chosen: Vec<Value> = idxs
+                                        .into_iter()
+                                        .filter_map(|i| arr.get(i).cloned())
+                                        .collect();
+                                    if chosen.is_empty() {
+                                        None
+                                    } else {
+                                        Some(Value::Array(chosen))
+                                    }
                                 }
                             }
                             // Open-Ended: Freitext aus der Eingabezeile.

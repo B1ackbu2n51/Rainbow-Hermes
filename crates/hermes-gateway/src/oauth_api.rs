@@ -1358,10 +1358,15 @@ async fn save_and_approve(
     refresh: Option<String>,
     expires_at_ms: Option<i64>,
 ) -> Result<(), ApiError> {
-    let meta = provider_catalog()
-        .into_iter()
-        .find(|m| m.id == provider)
-        .unwrap_or_else(|| panic!("poller for unknown provider {provider}"));
+    let Some(meta) = provider_catalog().into_iter().find(|m| m.id == provider) else {
+        let mut s = sess.lock().await;
+        s.status = "failed".to_string();
+        s.error_message = Some(format!("Unbekannter OAuth-Provider: {provider}"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unbekannter OAuth-Provider: {provider}"),
+        ));
+    };
     let path = auth_store_path_for_profile(sess.lock().await.profile.as_deref());
     // Hold the session lock across the pool write (small JSON file — mirrors upstream, which
     // holds _oauth_sessions_lock + the profile scope across its savers).

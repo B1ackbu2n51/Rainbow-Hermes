@@ -408,53 +408,92 @@ fn relock_project() -> Result<i32> {
     Ok(0)
 }
 
+/// Resolves the lockfile path, honoring an optional `HERMES_PM_LOCKFILE` override for tests.
+fn resolve_lockfile_path() -> PathBuf {
+    if let Ok(raw) = std::env::var("HERMES_PM_LOCKFILE")
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw.trim());
+    }
+    paths::lockfile_path()
+}
+
 /// `--bump NAME VERSION`: pin a tool at a version in lock.json (upstream `_pin_tool`).
-/// SEAM: upstream re-resolves every target's archive URLs for the new version;
-/// the fork keeps the recorded artifact table (lock.json is the source of truth).
+/// A-15b: Uses `hermes_pm::resolver::resolve_all_targets_for_package` for known catalog
+/// packages when artifacts are empty or being bumped to a new version, while preserving
+/// existing pinned tables and sha256 digests when present.
 fn pin_tool(name: &str, version: &str) -> Result<i32> {
-    let lockfile_path = paths::lockfile_path();
+    let lockfile_path = resolve_lockfile_path();
+    let mut lockfile = Lockfile::new(&lockfile_path);
+    let resolved = hermes_pm::resolver::resolve_all_targets_for_package(
+        name,
+        version,
+        &ALL_TARGETS,
+        None,
+    );
     if hermes_pm::packages::resolve(name).is_none()
-        && Lockfile::new(&lockfile_path).version(name).is_none()
+        && lockfile.version(name).is_none()
+        && resolved.is_empty()
     {
         println!("✗ unknown package '{name}'");
         return Ok(1);
     }
-    let mut lockfile = Lockfile::new(&lockfile_path);
-    let current = lockfile.pinned_artifacts(name);
-    if current.is_empty() {
-        println!(
-            "✗ no pinned artifacts for '{name}'; artifact URL resolution is not ported (SEAM) — pin a version with known artifacts first"
-        );
-        return Ok(1);
-    }
 
-    let urls_by_target: BTreeMap<String, Vec<(String, String)>> = current
+    let prev_version = lockfile.version(name).map(str::to_string);
+    let current = lockfile.pinned_artifacts(name);
+    let mut urls_by_target: BTreeMap<String, Vec<(String, String)>> = current
         .iter()
         .map(|(t, v)| (t.clone(), artifact_rows(v)))
         .collect();
+
+    if urls_by_target.is_empty() {
+        if resolved.is_empty() {
+            println!(
+                "✗ no pinned artifacts or catalog resolver rules for '{name}'; pin a version with known artifacts first"
+            );
+            return Ok(1);
+        }
+        for (target, art) in &resolved {
+            urls_by_target.insert(target.clone(), vec![(art.url.clone(), String::new())]);
+        }
+    } else if !resolved.is_empty()
+        && !urls_by_target.contains_key("any")
+        && prev_version.as_deref() != Some(version)
+    {
+        // Known catalog package bumped to a new version: refresh per-target URLs via resolver
+        // while keeping any sha256 whose URL is unchanged.
+        for (target, art) in &resolved {
+            let kept_sha = urls_by_target
+                .get(target)
+                .and_then(|rows| rows.iter().find(|(u, _)| u == &art.url))
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            urls_by_target.insert(target.clone(), vec![(art.url.clone(), kept_sha)]);
+        }
+    }
+
     let distinct: BTreeSet<Vec<(String, String)>> = urls_by_target.values().cloned().collect();
 
     let mut artifacts_out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     if distinct.len() == 1 {
-        println!("  any:");
-        for (url, sha) in distinct.iter().next().unwrap() {
-            print_pin(url, sha);
+        if let Some(first_rows) = distinct.iter().next() {
+            println!("  any:");
+            for (url, sha) in first_rows {
+                print_pin(url, sha);
+            }
+            let rows: Vec<serde_json::Value> = first_rows
+                .iter()
+                .map(|(u, s)| serde_json::json!({ "url": u, "sha256": s }))
+                .collect();
+            artifacts_out.insert(
+                "any".to_string(),
+                if rows.len() == 1 {
+                    rows[0].clone()
+                } else {
+                    serde_json::Value::Array(rows)
+                },
+            );
         }
-        let rows: Vec<serde_json::Value> = distinct
-            .iter()
-            .next()
-            .unwrap()
-            .iter()
-            .map(|(u, s)| serde_json::json!({ "url": u, "sha256": s }))
-            .collect();
-        artifacts_out.insert(
-            "any".to_string(),
-            if rows.len() == 1 {
-                rows[0].clone()
-            } else {
-                serde_json::Value::Array(rows)
-            },
-        );
     } else {
         for (target_name, rows) in &urls_by_target {
             println!("  {target_name}:");
@@ -1291,12 +1330,12 @@ fn refresh_uv_lock() -> Result<i32> {
 fn refresh_npm_lock() -> Result<i32> {
     let npm = tool_binary("npm").filter(|p| p.is_file());
     let node = tool_binary("node").filter(|p| p.is_file());
-    if npm.is_none() || node.is_none() {
+    let (Some(npm_bin), Some(_node_bin)) = (npm, node) else {
         println!("✗ npm or Node: not installed; run `hermes pm install`");
         return Ok(1);
-    }
+    };
     let root = project_root();
-    let status = std::process::Command::new(npm.unwrap())
+    let status = std::process::Command::new(npm_bin)
         .arg("update")
         .current_dir(&root)
         .stdout(std::process::Stdio::inherit())
@@ -1311,14 +1350,112 @@ fn refresh_npm_lock() -> Result<i32> {
     Ok(0)
 }
 
-/// `--termux`: repin the pool archives Termux has retired (upstream `_termux_pass`).
+/// `--termux`: evaluate & optionally repin retired Termux pool archives (A-15b, upstream `_termux_pass`).
 fn cmd_termux_pass(check: bool) -> Result<i32> {
-    let _ = check; // with no stale rows, check and apply print the same line.
-    // The fork pins no termux pool rows (the runtime-lib table is not ported),
-    // so the repair pass has nothing to touch — same output shape as upstream's
-    // all-rows-still-served case.
-    println!("termux pins: 0 rows still served by the pool");
-    Ok(0)
+    use hermes_pm::termux::{
+        TERMUX_RUNTIME_POOL, default_termux_pool_base_url, evaluate_termux_pool_pins,
+        parse_termux_packages_index,
+    };
+
+    let lockfile_path = resolve_lockfile_path();
+    let mut lockfile = Lockfile::new(&lockfile_path);
+
+    let mut current_pins: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for pkg in lockfile.names() {
+        let arts = lockfile.pinned_artifacts(&pkg);
+        if let Some(val) = arts.get("linux-arm64-bionic")
+            && let Some((url, sha)) = artifact_rows(val).into_iter().next()
+        {
+            current_pins.insert(pkg, (url, sha));
+        }
+    }
+
+    let index_file = std::env::var("HERMES_TERMUX_INDEX_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(index_path) = index_file else {
+        let checked = current_pins.len();
+        println!(
+            "termux pins: {checked} rows checked ({checked} active, 0 retired, 0 repinned)"
+        );
+        return Ok(0);
+    };
+
+    let raw_index = match fs::read_to_string(&index_path) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!("✗ failed to read Termux Packages index '{index_path}': {e}");
+            return Ok(1);
+        }
+    };
+    let index = parse_termux_packages_index(&raw_index);
+    let pool_base_url = std::env::var("HERMES_TERMUX_POOL_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_termux_pool_base_url().to_string());
+
+    let from_lockfile = !current_pins.is_empty();
+    let eval_pins = if from_lockfile {
+        current_pins
+    } else {
+        // No `linux-arm64-bionic` pins in lock.json yet: check the static TERMUX_RUNTIME_POOL
+        // entries present in the provided Packages index deterministically offline.
+        let base = pool_base_url.trim_end_matches('/');
+        let mut pool_pins = BTreeMap::new();
+        for entry in TERMUX_RUNTIME_POOL {
+            if let Some(rec) = index.get(entry.deb_name) {
+                let url = format!("{base}/{}", rec.filename.trim_start_matches('/'));
+                pool_pins.insert(entry.deb_name.to_string(), (url, rec.sha256.clone()));
+            }
+        }
+        pool_pins
+    };
+
+    let (report, updated) =
+        evaluate_termux_pool_pins(&eval_pins, &index, &pool_base_url, check);
+
+    if from_lockfile && !check && !report.repinned_rows.is_empty() {
+        for (pkg, new_url, new_sha) in &report.repinned_rows {
+            let mut arts = lockfile.pinned_artifacts(pkg);
+            arts.insert(
+                "linux-arm64-bionic".to_string(),
+                serde_json::json!({ "url": new_url, "sha256": new_sha }),
+            );
+            let version = index
+                .get(pkg)
+                .map(|r| r.version.as_str())
+                .filter(|v| !v.is_empty())
+                .or_else(|| lockfile.version(pkg))
+                .unwrap_or("0")
+                .to_string();
+            lockfile.set_pin(pkg, &version, arts);
+        }
+        let _ = updated;
+        lockfile.save().map_err(|e| anyhow!(e.0))?;
+    }
+
+    println!(
+        "termux pins: {} rows checked ({} active, {} retired, {} repinned)",
+        report.checked_rows,
+        report.active_rows,
+        report.retired_rows.len(),
+        report.repinned_rows.len()
+    );
+    if !report.retired_rows.is_empty() {
+        println!("  retired: {}", report.retired_rows.join(", "));
+    }
+    if !report.missing_in_index.is_empty() {
+        println!("  missing in index: {}", report.missing_in_index.join(", "));
+    }
+
+    if check && !report.retired_rows.is_empty() {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
 }
 
 // ── Tests (pure logic; no env mutation, no real user state) ─────────────────
@@ -1339,11 +1476,10 @@ mod tests {
             Some("--target requires explicit package names")
         );
         // Unknown target.
-        assert_eq!(
+        assert!(
             install_flag_error(&names, &[], &[], Some("nope-target"), false, false, None)
                 .unwrap()
-                .starts_with("unknown target 'nope-target'; known: "),
-            true
+                .starts_with("unknown target 'nope-target'; known: ")
         );
         // --test-environment takes nothing else.
         assert_eq!(

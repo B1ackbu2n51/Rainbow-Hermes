@@ -324,7 +324,31 @@ impl AgentLoop {
 
 }
 
-pub(crate) fn resolve_personality_instruction(cfg_map: &HashMap<String, String>) -> Option<(String, String)> {
+/// A-04: Injiziert `<tools>...</tools>`-XML-Definitionen (Nous-Hermes ChatML Format) in den
+/// System-Prompt, wenn `mode` `"hermes_xml"` oder `"both"` (case-insensitiv) ist.
+pub fn inject_hermes_tools_into_prompt(
+    system_prompt: &str,
+    tools_schema: &[Value],
+    mode: &str,
+) -> String {
+    let norm = mode.trim();
+    if !norm.eq_ignore_ascii_case("hermes_xml") && !norm.eq_ignore_ascii_case("both") {
+        return system_prompt.to_string();
+    }
+    let xml_block = hermes_tools::tool_call_parser::format_tools_xml_block(tools_schema);
+    if xml_block.is_empty() {
+        return system_prompt.to_string();
+    }
+    let instruction = "# Verfügbare Werkzeuge (Hermes XML Tool-Calling)\n\
+        Um ein Werkzeug aufzurufen, gib einen `<tool_call>`-Block mit gültigem JSON (`{\"name\": \"...\", \"arguments\": {...}}`) zurück:\n";
+    if system_prompt.trim().is_empty() {
+        format!("{instruction}{xml_block}")
+    } else {
+        format!("{system_prompt}\n\n{instruction}{xml_block}")
+    }
+}
+
+pub fn resolve_personality_instruction(cfg_map: &HashMap<String, String>) -> Option<(String, String)> {
     let selected = cfg_map
         .get("display.personality")
         .map(|s| s.trim())
@@ -352,7 +376,7 @@ pub(crate) fn resolve_personality_instruction(cfg_map: &HashMap<String, String>)
 }
 
 /// OS-abhängiger Fallback-Prompt, falls keine `SOUL.md` geladen wurde.
-pub(crate) fn default_soul_for_os(target_os: &str) -> String {
+pub fn default_soul_for_os(target_os: &str) -> String {
     let sys_desc = match target_os.to_ascii_lowercase().as_str() {
         "windows" => "das Windows-System, Dateisystem und PowerShell",
         "linux" => "das Linux-System, Dateisystem und Bash/Shell",
@@ -368,7 +392,7 @@ pub(crate) fn default_soul_for_os(target_os: &str) -> String {
 }
 
 /// Baut den `# Laufzeitumgebung & Arbeitsweise`-Abschnitt passend zum laufenden Betriebssystem.
-pub(crate) fn format_runtime_os_block(
+pub fn format_runtime_os_block(
     target_os: &str,
     arch: &str,
     now_str: &str,
@@ -407,7 +431,7 @@ pub(crate) fn format_runtime_os_block(
 
 /// Filtert optionale `<!-- os:<name> -->...<!-- /os:<name> -->`-Sektionen aus Markdown-Dokumenten
 /// (z. B. `AGENTS.md`), sodass nur die zum aktuellen Betriebssystem passenden Anweisungen geladen werden.
-pub(crate) fn filter_markdown_for_os(doc: &str, current_os: &str) -> String {
+pub fn filter_markdown_for_os(doc: &str, current_os: &str) -> String {
     let target = current_os.trim().to_ascii_lowercase();
     let mut out = doc.to_string();
     for os_name in ["windows", "linux", "macos"] {

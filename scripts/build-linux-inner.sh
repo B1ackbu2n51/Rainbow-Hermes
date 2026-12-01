@@ -94,6 +94,9 @@ EOF
         --exclude='./screenshots' \
         --exclude='./workspace' \
         --exclude='./backups' \
+        --exclude='*.db-shm' \
+        --exclude='*.db-wal' \
+        --exclude='*.db-journal' \
         -cf - . | tar -C "$stage_dir/usr/share/rusty-hermes/default-state" -xf -
 
     if [ "$is_tl" = "1" ]; then

@@ -293,27 +293,50 @@ pub fn clear_runtime_state(profile: Option<&str>) {
     let _ = fs::remove_file(runtime_state_path(profile));
 }
 
-/// Is the recorded pid still alive (best-effort on Windows via `tasklist`)?
+/// Is the recorded pid still alive (Windows via `tasklist`, Unix via `kill -0`)?
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let out = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            String::from_utf8_lossy(&o.stdout).contains(&format!("{pid:>12}"))
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                String::from_utf8_lossy(&o.stdout).contains(&format!("{pid:>12}"))
+            }
+            _ => false,
         }
-        _ => false,
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 
 /// Terminate the recorded pid (best-effort; a dead pid is already fine).
 fn terminate_pid(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .output();
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
 }
 
 // ── router requests against a live server (upstream `_router_request`) ───────────────
@@ -467,6 +490,7 @@ pub async fn start_runtime(
 
     // Verify the endpoint comes up (bounded wait — a dead binary must not read as running).
     if !probe_server(&base_url).await {
+        terminate_pid(pid);
         clear_runtime_state(profile);
         return Err(SERVER_START_FAILED.to_string());
     }

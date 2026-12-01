@@ -2090,6 +2090,39 @@ async fn spawn_gateway_if_needed(base_url: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Holt `/api/dashboard/overview` vom laufenden Gateway (800ms Timeout, graceful Fallback).
+async fn fetch_dashboard_overview(base_url: &str) -> Option<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(format!("{}/api/dashboard/overview", base_url.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// Druckt die kompakte Live-Telemetrie-Zusammenfassung aus `/api/dashboard/overview`.
+fn print_dashboard_overview_summary(overview: &Value) {
+    let version = overview["version"].as_str().unwrap_or("-");
+    let sessions = overview["sessions_count"].as_u64().unwrap_or(0);
+    let goals_total = overview["goals_summary"]["total"].as_u64().unwrap_or(0);
+    let goals_active = overview["goals_summary"]["active"].as_u64().unwrap_or(0);
+    let plugins = overview["plugins_count"].as_u64().unwrap_or(0);
+    let tc_score = overview["test_controller_latest_trend"]["latest_score"]
+        .as_f64()
+        .map(|s| format!("{s:.1}%"))
+        .unwrap_or_else(|| "n/a".to_string());
+    println!(
+        "  Übersicht:  v{version} | Sessions: {sessions} | Goals: {goals_active}/{goals_total} aktiv | Plugins: {plugins} | Test-Controller: {tc_score}"
+    );
+}
+
 pub async fn cmd_dashboard(db: &StateDb, no_open: bool, no_spawn: bool) -> Result<i32> {
     let url = resolve_gateway_url(db);
     let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
@@ -2100,20 +2133,22 @@ pub async fn cmd_dashboard(db: &StateDb, no_open: bool, no_spawn: bool) -> Resul
     }
     spawn_gateway_if_needed(&url, port).await?;
 
+    let base = url.trim_end_matches('/');
+    let dashboard_url = format!("{base}/dashboard");
     println!(
         "{} Dashboard: {}",
         "☤".bold().cyan(),
-        url.bold().green()
+        dashboard_url.bold().green()
     );
-    println!("  API-Status: {}/api/status", url.trim_end_matches('/'));
-    println!(
-        "  Web-UI:     {} (direkt vom Gateway ausgeliefert)",
-        url.trim_end_matches('/')
-    );
+    println!("  API-Status: {base}/api/status");
+    println!("  Web-UI:     {base} (direkt vom Gateway ausgeliefert)");
+    if let Some(overview) = fetch_dashboard_overview(&url).await {
+        print_dashboard_overview_summary(&overview);
+    }
     if no_open {
-        println!("Browser nicht geöffnet (--no-open): {url}");
+        println!("Browser nicht geöffnet (--no-open): {dashboard_url}");
     } else {
-        open_browser(&url);
+        open_browser(&dashboard_url);
     }
     Ok(0)
 }
@@ -2130,12 +2165,18 @@ pub struct WebappArgs {
 pub async fn cmd_webapp(db: &StateDb, args: WebappArgs) -> Result<i32> {
     let url = resolve_gateway_url(db);
     let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
+    let base = url.trim_end_matches('/');
+    let dashboard_url = format!("{base}/dashboard");
 
     if args.status {
         if gateway_reachable(&url).await {
             println!(
                 "Webapp-Status: Gateway + eingebettete Web-UI erreichbar ({url})."
             );
+            println!("  Dashboard:  {dashboard_url}");
+            if let Some(overview) = fetch_dashboard_overview(&url).await {
+                print_dashboard_overview_summary(&overview);
+            }
         } else {
             println!("Webapp-Status: Gateway nicht erreichbar ({url}).");
         }
@@ -2160,6 +2201,10 @@ pub async fn cmd_webapp(db: &StateDb, args: WebappArgs) -> Result<i32> {
         "☤".bold().cyan(),
         url.bold().green()
     );
+    println!("  Dashboard:  {dashboard_url}");
+    if let Some(overview) = fetch_dashboard_overview(&url).await {
+        print_dashboard_overview_summary(&overview);
+    }
     if args.skip_build {
         println!("{} --skip-build: eingebettete Web-UI des Gateways wird direkt genutzt.", "ℹ".cyan());
     }

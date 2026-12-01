@@ -30,10 +30,10 @@ where
 /// Serialisiert alle Rig-Tests dieser Datei: `AppState::new` registriert prozess-globale
 /// Agent-Event-Hooks (last rig wins — siehe gateway_rig.rs), daher würden parallele Rigs
 /// Agent-Events in den falschen Bus routen.
-static RIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn lock_rigs() -> std::sync::MutexGuard<'static, ()> {
-    RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+async fn lock_rigs() -> tokio::sync::MutexGuard<'static, ()> {
+    RIG_LOCK.lock().await
 }
 
 /// P2: Default = native for telegram (unchanged behavior); explicit `telegram.backend=bridge`
@@ -41,7 +41,7 @@ fn lock_rigs() -> std::sync::MutexGuard<'static, ()> {
 #[tokio::test]
 async fn p2_backend_selection_gateway_level() -> Result<()> {
     run_with_timeout(180, "p2 backend selection test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
 
@@ -187,7 +187,7 @@ async fn p2_backend_selection_gateway_level() -> Result<()> {
 #[tokio::test]
 async fn p3_health_endpoints() -> Result<()> {
     run_with_timeout(120, "health endpoints test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();
@@ -225,7 +225,7 @@ async fn p3_health_endpoints() -> Result<()> {
 #[tokio::test]
 async fn p3_openai_responses_roundtrip() -> Result<()> {
     run_with_timeout(180, "responses roundtrip test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new().start().await?;
         let handle = GatewayRig::start().await?;
         // Point the agent at the mock provider (custom endpoint override).
@@ -279,7 +279,7 @@ async fn p3_openai_responses_roundtrip() -> Result<()> {
 #[tokio::test]
 async fn p3_platform_webhook_ingress() -> Result<()> {
     run_with_timeout(120, "webhook ingress test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();
@@ -647,7 +647,7 @@ async fn p3_platform_webhook_ingress() -> Result<()> {
 #[tokio::test]
 async fn p3_session_subroutes() -> Result<()> {
     run_with_timeout(120, "session subroutes test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         handle
             .db
@@ -737,7 +737,7 @@ async fn p3_session_subroutes() -> Result<()> {
 #[tokio::test]
 async fn p3_job_aliases() -> Result<()> {
     run_with_timeout(120, "job aliases test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();
@@ -806,7 +806,7 @@ async fn p3_job_aliases() -> Result<()> {
 #[tokio::test]
 async fn p3_cron_fire_by_title() -> Result<()> {
     run_with_timeout(180, "cron fire test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new().start().await?;
         let handle = GatewayRig::start().await?;
         handle.db.set_config("model.provider", "mock")?;
@@ -858,7 +858,7 @@ async fn p3_cron_fire_by_title() -> Result<()> {
 #[tokio::test]
 async fn p3_capability_metadata_endpoints() -> Result<()> {
     run_with_timeout(120, "capability endpoints test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         handle.db.set_config("model", "mock-model")?;
         handle.db.set_config("provider.openai.api_key", "x")?; // → shows up in provider list
@@ -919,7 +919,7 @@ async fn p3_capability_metadata_endpoints() -> Result<()> {
 #[tokio::test]
 async fn p3_model_options_shape() -> Result<()> {
     run_with_timeout(120, "model options test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();
@@ -964,7 +964,7 @@ async fn p3_model_options_shape() -> Result<()> {
 #[tokio::test]
 async fn phase6_chat_offline_provider_returns_diagnostic_and_stream_completion() -> Result<()> {
     run_with_timeout(120, "offline provider chat test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let dead_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let dead_port = dead_listener.local_addr()?.port();
         drop(dead_listener);
@@ -1023,7 +1023,7 @@ async fn phase6_chat_offline_provider_returns_diagnostic_and_stream_completion()
 #[tokio::test]
 async fn p3_session_chat_stream_and_model_lock() -> Result<()> {
     run_with_timeout(240, "session chat/stream test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new().start().await?;
         let handle = GatewayRig::start().await?;
         handle.db.set_config("model.provider", "mock")?;
@@ -1098,7 +1098,7 @@ async fn p3_session_chat_stream_and_model_lock() -> Result<()> {
 #[tokio::test]
 async fn p3_jobs_list_patch_run() -> Result<()> {
     run_with_timeout(240, "jobs list/patch/run test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new().start().await?;
         let handle = GatewayRig::start().await?;
         handle.db.set_config("model.provider", "mock")?;
@@ -1162,7 +1162,7 @@ async fn p3_jobs_list_patch_run() -> Result<()> {
 #[tokio::test]
 async fn wp82a_chat_stream_incremental_deltas() -> Result<()> {
     run_with_timeout(240, "incremental stream test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new()
             .chat_stream(vec![
                 json!({ "index": 0, "delta": { "content": "Hallo" } }),
@@ -1233,7 +1233,7 @@ async fn wp82a_chat_stream_incremental_deltas() -> Result<()> {
 #[tokio::test]
 async fn wp82a_session_compress_endpoint() -> Result<()> {
     run_with_timeout(120, "compress endpoint test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new().start().await?;
         let handle = GatewayRig::start().await?;
         handle.db.set_config("model.provider", "mock")?;
@@ -1299,7 +1299,7 @@ async fn wp82a_session_compress_endpoint() -> Result<()> {
 #[tokio::test]
 async fn phase7_chat_stream_emits_reasoning_delta_and_splits_think_tags() -> Result<()> {
     run_with_timeout(120, "phase7 reasoning stream test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let mock = MockProvider::new()
             .chat_stream(vec![
                 json!({ "index": 0, "delta": { "reasoning_content": "Plan " } }),
@@ -1360,7 +1360,7 @@ async fn phase7_chat_stream_emits_reasoning_delta_and_splits_think_tags() -> Res
 #[tokio::test]
 async fn phase7_session_messages_preserve_tool_calls_and_tool_call_id() -> Result<()> {
     run_with_timeout(120, "phase7 tool_calls persistence test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let sid = "sess_tool_cards";
         handle.db.create_session(sid, "test", None)?;
@@ -1457,7 +1457,7 @@ async fn followup_session_visible_immediately_and_lm_monitor_shape() -> Result<(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     run_with_timeout(120, "followup immediate session visibility test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mock_port = listener.local_addr()?.port();
         let (req_tx, req_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1557,7 +1557,7 @@ async fn stream_chat_forwards_image_attachments_and_persists_them() -> Result<()
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     run_with_timeout(120, "stream_chat image attachment test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mock_port = listener.local_addr()?.port();
         let (body_tx, body_rx) = tokio::sync::oneshot::channel::<String>();
@@ -1675,7 +1675,7 @@ async fn stream_chat_forwards_text_and_binary_file_attachments() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     run_with_timeout(120, "stream_chat text/binary attachment test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mock_port = listener.local_addr()?.port();
         let (body_tx, body_rx) = tokio::sync::oneshot::channel::<String>();
@@ -1793,7 +1793,7 @@ async fn stream_chat_forwards_text_and_binary_file_attachments() -> Result<()> {
 #[tokio::test]
 async fn delegations_tail_steer_and_interrupt_routes() -> Result<()> {
     run_with_timeout(60, "delegation control routes test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();
@@ -1864,7 +1864,7 @@ async fn delegations_tail_steer_and_interrupt_routes() -> Result<()> {
 #[tokio::test]
 async fn sessions_list_auto_archives_expired_non_pinned_sessions() -> Result<()> {
     run_with_timeout(60, "sessions auto archive test timed out", async {
-        let _rig_lock = lock_rigs();
+        let _rig_lock = lock_rigs().await;
         let handle = GatewayRig::start().await?;
         let client = client();
         let base = handle.base_url.clone();

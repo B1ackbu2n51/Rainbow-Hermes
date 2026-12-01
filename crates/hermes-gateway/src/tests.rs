@@ -1235,7 +1235,7 @@ async fn plugins_skills_hub_and_import_enforce_guardrails_and_traversal_blocks()
     let wrong_manifest = home.path().join("evil.json");
     std::fs::write(&wrong_manifest, r#"{"id":"evil"}"#).unwrap();
 
-    let db = Arc::new(StateDb::open(&home.path().join("hermes.db")).unwrap());
+    let db = Arc::new(StateDb::open(home.path().join("hermes.db")).unwrap());
     let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
     let remote = Arc::new(RemoteSessionManager::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

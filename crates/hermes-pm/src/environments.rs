@@ -67,7 +67,8 @@ pub fn create_venv(dir: &Path) -> Result<PathBuf, String> {
 
     // Fallback: uv (fast, no ensurepip needed for our purposes).
     match Command::new("uv")
-        .args(["venv", dir.to_str().unwrap()])
+        .arg("venv")
+        .arg(dir)
         .output()
     {
         Ok(o) if o.status.success() && venv_python(dir).is_file() => return Ok(venv_python(dir)),

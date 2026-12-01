@@ -389,12 +389,43 @@ impl HttpSourceAdapter {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!(
+                "rainbow-hermes-skills-hub/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .build()
             .context("build HttpSourceAdapter client")
     }
 
-    async fn send_guarded_get(url: &str) -> Result<reqwest::Response> {
-        let mut parsed = validate_http_source_url(url)?;
+    async fn send_guarded_get_with_policy(
+        url: &str,
+        allow_loopback_for_tests: bool,
+    ) -> Result<reqwest::Response> {
+        let mut parsed = if allow_loopback_for_tests {
+            let trimmed = url.trim();
+            let p = reqwest::Url::parse(trimmed)
+                .with_context(|| format!("Ungültige URL '{url}'"))?;
+            if !matches!(p.scheme(), "http" | "https") {
+                anyhow::bail!("URL-Scheme '{}' ist nicht erlaubt: {url}", p.scheme());
+            }
+            if !p.username().is_empty() || p.password().is_some() {
+                anyhow::bail!("URL mit eingebetteten Zugangsdaten blockiert: {url}");
+            }
+            let host = p
+                .host_str()
+                .ok_or_else(|| anyhow::anyhow!("URL ohne Host abgelehnt: {url}"))?
+                .trim()
+                .trim_matches(['[', ']']);
+            if let Ok(ip) = host.parse::<std::net::IpAddr>()
+                && ip.is_loopback()
+            {
+                p
+            } else {
+                validate_http_source_url(url)?
+            }
+        } else {
+            validate_http_source_url(url)?
+        };
         let host_raw = parsed
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL ohne Host"))?
@@ -426,7 +457,11 @@ impl HttpSourceAdapter {
             }
             let mut b = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none());
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!(
+                    "rainbow-hermes-skills-hub/",
+                    env!("CARGO_PKG_VERSION")
+                ));
             b = if addrs.len() == 1 {
                 b.resolve(&host, addrs[0])
             } else {
@@ -443,7 +478,14 @@ impl HttpSourceAdapter {
             .context("HTTP source request failed")
     }
 
-    async fn read_limited_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    pub(crate) async fn send_guarded_get(url: &str) -> Result<reqwest::Response> {
+        Self::send_guarded_get_with_policy(url, false).await
+    }
+
+    pub(crate) async fn read_limited_bytes(
+        resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         check_content_length_cap(resp.content_length(), max_bytes)?;
         let mut resp = resp;
         let mut buf = Vec::new();
@@ -454,6 +496,30 @@ impl HttpSourceAdapter {
             buf.extend_from_slice(&chunk);
         }
         Ok(buf)
+    }
+
+    pub(crate) async fn guarded_http_get_bytes(
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+        Self::guarded_http_get_bytes_with_policy(url, max_bytes, false).await
+    }
+
+    async fn guarded_http_get_bytes_with_policy(
+        url: &str,
+        max_bytes: usize,
+        allow_loopback_for_tests: bool,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+        let resp = Self::send_guarded_get_with_policy(url, allow_loopback_for_tests).await?;
+        let status = resp.status();
+        if status.is_redirection() {
+            anyhow::bail!("HTTP redirect rejected by SSRF guard ({status})");
+        }
+        if !status.is_success() {
+            return Ok((status, Vec::new()));
+        }
+        let bytes = Self::read_limited_bytes(resp, max_bytes).await?;
+        Ok((status, bytes))
     }
 }
 
@@ -1167,27 +1233,57 @@ impl SourceAdapter for ClawHubAdapter {
     }
 }
 
+const WELL_KNOWN_INDEX_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SKILL_FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const WELL_KNOWN_MAX_FILES_PER_SKILL: usize = 64;
+
 /// `.well-known/skills/index.json` source adapter.
 #[derive(Default)]
 pub struct WellKnownSourceAdapter {
     pub origin_base: Option<String>,
+    #[cfg(test)]
+    allow_loopback_for_tests: bool,
 }
 
 impl WellKnownSourceAdapter {
     pub fn new(origin_base: Option<String>) -> Self {
         Self {
             origin_base: origin_base.map(|s| s.trim_end_matches('/').to_string()),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_loopback_for_tests(mut self) -> Self {
+        self.allow_loopback_for_tests = true;
+        self
+    }
+
+    fn loopback_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_loopback_for_tests
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
     async fn fetch_index(&self, base: &str) -> Result<Vec<(SkillMeta, Vec<String>)>> {
-        let client = shared_hub_client()?;
         let url = format!("{}/.well-known/skills/index.json", base.trim_end_matches('/'));
-        let resp = client.get(&url).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("well-known index returned {}", resp.status());
+        let (status, bytes) = HttpSourceAdapter::guarded_http_get_bytes_with_policy(
+            &url,
+            WELL_KNOWN_INDEX_MAX_BYTES,
+            self.loopback_allowed(),
+        )
+        .await?;
+        if !status.is_success() {
+            anyhow::bail!("well-known index returned {}", status);
         }
-        let val: serde_json::Value = resp.json().await?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&bytes).context("parse well-known skills index")?;
         let mut out = Vec::new();
         if let Some(arr) = val["skills"].as_array() {
             for item in arr {
@@ -1276,20 +1372,24 @@ impl SourceAdapter for WellKnownSourceAdapter {
         } else {
             format!("https://{}", base_raw.trim_end_matches('/'))
         };
-        let client = shared_hub_client()?;
         let index = self.fetch_index(&base).await?;
         let Some((meta, rel_files)) = index.into_iter().find(|(m, _)| m.name == skill_name) else {
             return Ok(None);
         };
         let mut files = HashMap::new();
-        for rel in rel_files {
+        for rel in rel_files.into_iter().take(WELL_KNOWN_MAX_FILES_PER_SKILL) {
             if !crate::guard::is_safe_bundle_rel_path(&rel) {
                 continue;
             }
             let file_url = format!("{}/.well-known/skills/{}/{}", base, skill_name, rel);
-            if let Ok(r) = client.get(&file_url).send().await
-                && r.status().is_success()
-                && let Ok(text) = r.text().await
+            if let Ok((status, bytes)) = HttpSourceAdapter::guarded_http_get_bytes_with_policy(
+                &file_url,
+                SKILL_FILE_MAX_BYTES,
+                self.loopback_allowed(),
+            )
+            .await
+                && status.is_success()
+                && let Ok(text) = String::from_utf8(bytes)
             {
                 files.insert(rel, text);
             }
@@ -1308,48 +1408,40 @@ impl SourceAdapter for WellKnownSourceAdapter {
     }
 }
 
-/// Direct `http://`/`https://` `SKILL.md` URL adapter.
+/// Direct `http://`/`https://` `SKILL.md` URL adapter (SSRF-guarded, no redirects, bounded response).
 pub struct UrlSkillAdapter;
 
-#[async_trait::async_trait]
-impl SourceAdapter for UrlSkillAdapter {
-    fn source_id(&self) -> &str {
-        "url"
-    }
-
-    fn label(&self) -> &str {
-        "Direct Skill URL"
-    }
-
-    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SkillMeta>> {
-        Ok(Vec::new())
-    }
-
-    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
-        Ok(Vec::new())
-    }
-
-    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
-        let raw_url = identifier
-            .strip_prefix("url:")
-            .unwrap_or(identifier)
-            .trim();
-        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+impl UrlSkillAdapter {
+    async fn resolve_inner(
+        &self,
+        identifier: &str,
+        allow_loopback_for_tests: bool,
+    ) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        let (explicit_prefix, raw_url) = match identifier.strip_prefix("url:") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, identifier.trim()),
+        };
+        if !explicit_prefix && !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
             return Ok(None);
         }
         let parsed = reqwest::Url::parse(raw_url).context("invalid skill URL")?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            anyhow::bail!("URL with embedded credentials rejected");
-        }
-        let client = shared_hub_client()?;
-        let resp = client.get(parsed.clone()).send().await?;
-        if resp.status().as_u16() == 404 {
+        let (status, bytes) = if allow_loopback_for_tests {
+            HttpSourceAdapter::guarded_http_get_bytes_with_policy(
+                raw_url,
+                SKILL_FILE_MAX_BYTES,
+                true,
+            )
+            .await?
+        } else {
+            HttpSourceAdapter::guarded_http_get_bytes(raw_url, SKILL_FILE_MAX_BYTES).await?
+        };
+        if status.as_u16() == 404 {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            anyhow::bail!("skill URL returned {}", resp.status());
+        if !status.is_success() {
+            anyhow::bail!("skill URL returned {}", status);
         }
-        let md = resp.text().await?;
+        let md = String::from_utf8(bytes).context("skill URL response is not valid UTF-8")?;
         let fallback_name = parsed
             .path_segments()
             .and_then(|mut s| s.rfind(|seg| !seg.is_empty() && *seg != "SKILL.md"))
@@ -1375,6 +1467,37 @@ impl SourceAdapter for UrlSkillAdapter {
             files,
         };
         Ok(Some((meta, bundle)))
+    }
+
+    #[cfg(test)]
+    async fn resolve_for_tests_allow_loopback(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        self.resolve_inner(identifier, true).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for UrlSkillAdapter {
+    fn source_id(&self) -> &str {
+        "url"
+    }
+
+    fn label(&self) -> &str {
+        "Direct Skill URL"
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SkillMeta>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_all(&self) -> Result<Vec<SkillMeta>> {
+        Ok(Vec::new())
+    }
+
+    async fn resolve(&self, identifier: &str) -> Result<Option<(SkillMeta, SkillBundle)>> {
+        self.resolve_inner(identifier, false).await
     }
 }
 
@@ -1650,7 +1773,25 @@ mod sources_tests {
             .expect("clawhub resolve");
         assert_eq!(ch_meta.name, "claw-one");
 
-        let wk = WellKnownSourceAdapter::new(Some(base.clone()));
+        // Default adapters must fail-closed on loopback SSRF targets.
+        let wk_default = WellKnownSourceAdapter::new(Some(base.clone()));
+        assert!(wk_default.list_all().await.is_err());
+        assert!(
+            wk_default
+                .resolve(&format!("well-known:{base}/wk-skill"))
+                .await
+                .is_err()
+        );
+        let url_ad = UrlSkillAdapter;
+        assert!(
+            url_ad
+                .resolve(&format!("{base}/direct/my-url/SKILL.md"))
+                .await
+                .is_err()
+        );
+
+        // Explicit test-only loopback opt-in verifies parsing & bounded guarded HTTP retrieval.
+        let wk = WellKnownSourceAdapter::new(Some(base.clone())).allow_loopback_for_tests();
         assert_eq!(wk.list_all().await?.len(), 1);
         let (wk_meta, _) = wk
             .resolve(&format!("well-known:{base}/wk-skill"))
@@ -1658,9 +1799,8 @@ mod sources_tests {
             .expect("well-known resolve");
         assert_eq!(wk_meta.name, "wk-skill");
 
-        let url_ad = UrlSkillAdapter;
         let (u_meta, _) = url_ad
-            .resolve(&format!("{base}/direct/my-url/SKILL.md"))
+            .resolve_for_tests_allow_loopback(&format!("{base}/direct/my-url/SKILL.md"))
             .await?
             .expect("url resolve");
         assert_eq!(u_meta.name, "wk-or-url");

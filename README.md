@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-100%25%20Native-orange?style=for-the-badge&logo=rust" alt="Rust 100% Native">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.3.1-blue?style=for-the-badge" alt="Version v0.3.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.3.3-blue?style=for-the-badge" alt="Version v0.3.3"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Based%20on-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Based on Nous Research Hermes Agent"></a>
@@ -29,10 +29,11 @@ Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**,
 ## Features
 
 <table>
-<tr><td><b>Native Desktop App &amp; Embedded Web UI</b></td><td>Native <code>tao</code>/<code>wry</code> shell (WebView2 on Windows, WebKitGTK on Linux) backed by an Axum HTTP/SSE/WS + JSON-RPC 2.0 gateway (<code>127.0.0.1:8808</code>) with graceful shutdown (<code>Ctrl+C</code>/<code>SIGTERM</code>). Includes 22 Theme Presets (8 Light + 14 Dark) synced live across all panels &amp; auxiliary windows, Split-View with independent chat composers per pane, interactive PTY terminals (ConPTY/POSIX PTY), and custom sitting-cat desktop companions (<i>Kira</i>, <i>Jule</i>, <i>Luna</i>, <i>Darcy</i>).</td></tr>
-<tr><td><b>A real terminal &amp; CLI interface</b></td><td>Full TUI (<code>hermes-tui</code>) and CLI (<code>hermes</code> / <code>hermes-cli</code>) with multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, conversation history, interrupt-and-redirect, and streaming tool output.</td></tr>
-<tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, and Nous Portal (<code>/api/portal</code>), multi-provider Image/Video generation (fal, krea, OpenAI, OpenRouter, xAI, DeepInfra, Meta AI), circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
-<tr><td><b>77 registered tools, 59 toolsets &amp; LoopGuard</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends (SearXNG, Tavily, Exa, Firecrawl, Brave, Perplexity, Parallel + keyfree scrapers), CDP headless &amp; Cloud Browser (Browserbase, Browser Use, Firecrawl), native Windows UIA &amp; Linux Computer-Use, Python code kernel (<code>execute_code</code>), FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover sync), <code>skills_list</code>/<code>skill_view</code>/<code>skill_manage</code>, <code>email_send</code>/<code>email_read</code>/<code>sms_send</code>, <code>delegate_task</code> (with recursion/deadlock guards), <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), and escalating loop recovery (<code>LoopGuard</code>). Modular toolsets (<code>coding</code>, <code>safe</code>, <code>hermes-webhook</code>, <code>toolset.*</code>) scope visible schemas down for smaller 7B–27B models.</td></tr>
+<tr><td><b>Native Desktop App, Web-Dashboard &amp; i18n</b></td><td>Native <code>tao</code>/<code>wry</code> shell (WebView2 on Windows, WebKitGTK on Linux) backed by an Axum HTTP/SSE/WS + JSON-RPC 2.0 gateway (<code>127.0.0.1:8808</code>) with graceful shutdown (<code>Ctrl+C</code>/<code>SIGTERM</code>), live operational <b>Web-Dashboard</b> (<code>/dashboard</code>, <code>/api/dashboard/overview</code>, <code>hermes dashboard</code>), full 120+-key <b>DE/EN i18n</b> parity (<code>/api/i18n</code>, <code>i18n.js</code>), 22 Theme Presets (8 Light + 14 Dark), Split-View, interactive ConPTY/POSIX PTY terminals, and sitting-cat desktop companions (<i>Kira</i>, <i>Jule</i>, <i>Luna</i>, <i>Darcy</i>).</td></tr>
+<tr><td><b>A real terminal, TUI &amp; multi-protocol Sprite Renderer</b></td><td>Full TUI (<code>hermes-tui</code>) and 83-subcommand CLI (<code>hermes</code> / <code>hermes-cli</code>) with dynamic <code>CommandRegistry</code> (<code>/api/commands</code>, Slack manifest, console <code>/ask</code>), multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, multi-protocol terminal <b>Sprite Renderer</b> (<code>hermes pets</code> — Unicode 24-bit half-block, Kitty chunked RGBA, iTerm2 OSC 1337, DEC Sixel + 6 built-in pixel pets), and <code>hermes pm</code> per-target artifact resolver &amp; Termux runtime pools.</td></tr>
+<tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, and Nous Portal (<code>/api/portal</code>), live tool-schema sanitization + Nous-Hermes <code>&lt;tools&gt;</code> XML injection, multi-provider Image/Video generation (fal, krea, OpenAI, OpenRouter, xAI, DeepInfra, Meta AI), circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
+<tr><td><b>77 registered tools, 59 toolsets &amp; per-platform filtering</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends, CDP headless &amp; Cloud Browser, native Windows UIA &amp; Linux Computer-Use, Python code kernel, FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover), <code>skills_*</code>, <code>email_*</code>/<code>sms_send</code>, <code>delegate_task</code>, <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), native <code>disk-cleanup</code> &amp; <code>security-guidance</code> plugins, and escalating <code>LoopGuard</code>. Per-platform toolset filtering (22 platforms, <code>platform.&lt;name&gt;.toolsets</code>, <code>hermes prompt-size --platform</code>) scopes schemas cleanly for smaller 7B–27B models.</td></tr>
+<tr><td><b>Test Controller, Evaluation Engine &amp; Alignment Gate</b></td><td>Reproducible <b>Rainbow Hermes Test Controller</b> (<code>hermes test-controller</code>, <code>hermes-dev-tools test-controller --verify-repro</code>, <code>/api/test-controller/*</code>) across 6 deterministic suites (<b>SOUL</b>, <b>AGENTS</b>, <b>Security</b>, <b>Memory</b>, <b>Agent</b>, <b>Multi-Agent</b>) with <b>Evaluation Engine</b> (domain/composite scores, JSONL history, <code>PASS→FAIL</code> regression detection, failure reports, trend analysis) + 7-pillar Commit/CI Alignment Gate and <b>5,222+ tests</b> across all 17 crates.</td></tr>
 <tr><td><b>ACP Engine, MCP Server, OpenClaw &amp; RL Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>hermes acp</code>), MCP Server over stdio and hardened fail-closed Streamable HTTP (<code>hermes mcp serve</code>, <code>POST /api/mcp/serve</code>), remote orchestration (<code>/api/runs</code>, <code>hermes peer run|status|stop</code>), OpenClaw workspace/skill migration (<code>hermes claw migrate|cleanup</code>, <code>hermes import-agent openclaw</code>), concurrent JSONL Batch/Eval execution (<code>hermes batch</code>, <code>hermes eval</code>), and built-in RL environments + ShareGPT trajectory exporter/compressor (<code>hermes rl list|run|compress|inspect</code>) for offline evaluation/training pipelines.</td></tr>
 <tr><td><b>Live Steering &amp; Inter-Agent DMs</b></td><td>Soft &amp; immediate interrupt steering (<code>steer_turn_with_options</code>, <code>steer_applied</code> event) with multimodal attachments, cooperative <code>delegation.pause</code> / <code>delegation.resume</code>, and cross-session direct messages via <code>send_session_message</code> and persistent <code>session_inbox</code> (<code>/api/sessions/{id}/inbox</code>).</td></tr>
 <tr><td><b>Autonomous Goals &amp; Kanban Engine</b></td><td>Long-running autonomous Goals (<code>/goal</code>, <code>goal_manage</code> agent tool, <code>/api/goals</code>, <code>DELETE /api/goals/{id}</code>, <code>POST /api/goals/{id}/complete</code>) with step/token/duration budgets (<code>paused_budget</code>), checkpoints, guardrailed <code>verify_command</code> gates, Command Center <b>Autonomous Goals</b> &amp; <b>Session-Inbox</b> panels, live <code>kanban_supervisor</code> dispatching (<code>kanban.auto_dispatch</code>) with worker PID tracking, result writeback, global ESTOP (<code>pause.active</code>), and time/event wakeups.</td></tr>
@@ -49,35 +50,35 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.3.1.exe`** from the latest Release.
-2. Run the installer (GUI or CLI `--dir <path> --cli`). It installs `hermes-desktop.exe` (`rusty-hermes-desktop.exe`), `hermes.exe` (`hermes-cli.exe`), `WebView2Loader.dll`, default skills/plugins, and optionally sets up Python 3.14, Node.js, Faster-Whisper, and Graphify under `%LOCALAPPDATA%\rusty-hermes`.
+1. Download **`hermes-installer-v0.3.3.exe`** from the latest Release.
+2. Run the installer (GUI or CLI `--dir <path> --cli`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs `hermes-desktop.exe` (`rusty-hermes-desktop.exe`), `hermes.exe` (`hermes-cli.exe`), `WebView2Loader.dll`, default skills/plugins, and optionally sets up Python 3.14, Node.js, Faster-Whisper, and Graphify under `%LOCALAPPDATA%\rusty-hermes`.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.3.1
-./hermes-installer-linux-x86_64-v0.3.1
+chmod +x hermes-installer-linux-x86_64-v0.3.3
+./hermes-installer-linux-x86_64-v0.3.3
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.3.1_amd64.deb
+sudo apt install ./rusty-hermes_0.3.3_amd64.deb
 ```
 
-> **Safe Upgrades:** Re-running the installer updates binaries, bundled plugins, skills, and MCP templates while **preserving** your existing `hermes.db`, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
+> **Safe Non-Destructive Upgrades:** Re-running the installer (or upgrading via `.deb`) updates binaries atomically, refreshes bundled plugins/skills/MCP templates while **backing up** any locally modified bundled skills to `backups/reinstall-<ts>/`, skips transient SQLite `.db-shm`/`.db-wal` sidecars, applies `capability-seed.json` via `INSERT OR IGNORE`, and **preserves** your existing `hermes.db`, settings, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
 
 ### Troubleshooting
 
 #### Built-in Updater (`hermes update` / Desktop `Über → Updates`)
 
-Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://github.com/B1ackbu2n51/Rainbow-Hermes/releases), fast-forward Git checkouts, or Docker/Podman images (`auto` / `github` / `git` / `docker` channels; `nix` runtime self-update remains a documented deferral, while `flake.nix` provides Nix builds/devShells). GitHub downloads verify **fail-closed** against `SHA256SUMS.txt` **and** its Ed25519 signature `SHA256SUMS.txt.sig` using the embedded release public key (`R8ZLdDhT5UAf7ojpB3Aazecx55CnujRA58vJamu6Z/k=`), stage the verified installer in memory (`0o600` non-executable on Unix), and **never** auto-execute it until explicitly confirmed (`POST /api/update/launch` or the UI confirmation button, with TOCTOU SHA-256 re-check).
+Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://github.com/B1ackbu2n51/Rainbow-Hermes/releases), fast-forward Git checkouts, Docker/Podman images, or **Nix flake/profile** updates (`auto` / `github` / `git` / `docker` / `nix` channels with pre-update SQLite backups and strict flake-ref validation). GitHub downloads verify **fail-closed** against `SHA256SUMS.txt` **and** its Ed25519 signature `SHA256SUMS.txt.sig` using the embedded release public key (`R8ZLdDhT5UAf7ojpB3Aazecx55CnujRA58vJamu6Z/k=`), stage the verified installer in memory (`0o600` non-executable on Unix), and **never** auto-execute it until explicitly confirmed (`POST /api/update/launch` or the UI confirmation button, with TOCTOU SHA-256 re-check).
 
 #### Verify Release Checksums (`SHA256SUMS.txt` + `SHA256SUMS.txt.sig`)
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.3.1.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.3.3.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -99,7 +100,11 @@ hermes tools        # Configure enabled tools & toolsets
 hermes config set   # Set individual config values
 hermes config get   # Print individual config values
 hermes gateway      # Start the local/messaging gateway
-hermes update       # Check & stage signed GitHub Release, fast-forward Git, or Docker pull updates
+hermes dashboard    # Open & query the live Web-Dashboard (/dashboard & /api/dashboard/overview)
+hermes update       # Check & stage GitHub Release, Git, Docker, or Nix flake/profile updates
+hermes test-controller run --verify-repro # Run 6-domain Test Controller & Evaluation Engine
+hermes alignment    # Run the 7-pillar deterministic (or --live) Alignment Gate
+hermes pets show    # Render built-in pixel pets (Unicode/Kitty/iTerm2/Sixel sprite renderer)
 hermes batch        # Run concurrent JSONL task batches and write JSONL trajectories
 hermes eval         # Grade batch runs with exact/substring/regex/json_keys checks
 hermes rl list      # List built-in RL environments (run/compress/inspect ShareGPT JSONL)
@@ -132,19 +137,26 @@ hermes doctor       # Diagnose environment, DB, and provider issues
 Requires **Rust** (Edition 2024 toolchain), **Node.js** (for UI tests), and on Windows **MinGW-w64** (`x86_64-pc-windows-gnu`) or on Linux `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libssl-dev`, `liblzma-dev`.
 
 ```powershell
-# Type-check & lint (zero warnings; add --target x86_64-pc-windows-gnu on Windows)
+# Type-check & lint (zero warnings across all prod & test targets; add --target x86_64-pc-windows-gnu on Windows)
 cargo check --workspace --all-targets
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Run Rust & UI test suites (81 CLI commands, 77 tools, 59 toolsets, 16 native platforms)
+# Run Rust, UI, 7-Pillar Alignment Gate & 6-Domain Test Controller suites (5,222+ tests, 83 CLI commands, 77 tools, 59 toolsets, 16 native platforms)
 cargo test --workspace
+cargo test -p hermes-agent --test alignment_gate
+cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md
+cargo run -p hermes-dev-tools -- test-controller --verify-repro
+cargo run -p hermes-dev-tools -- install-hooks .   # enables automatic .githooks/pre-commit on every commit
 node crates/hermes-desktop/tests/ui_controllers_test.mjs
+
+# Optional: run the 7-pillar alignment suite live against your active local/cloud model
+hermes alignment --live
 
 # Optional: generate or configure an Ed25519 release signing key (stored outside the repo)
 cargo run --release -p hermes-dev-tools -- sign-keygen
 $env:HERMES_SIGNING_KEY = "C:\path\to\ed25519-release.key"
 
-# Windows Release Build (Standard -> .\bin\hermes-installer-v0.3.1.exe + SHA256SUMS.txt[.sig])
+# Windows Release Build (Standard -> .\bin\hermes-installer-v0.3.3.exe + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard
 
 # Linux Release Build via Docker (outputs to .\bin\linux\ + SHA256SUMS.txt[.sig])
@@ -159,7 +171,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer & AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, approval gates, gateway token gate, AEAD/DPAPI vault & vulnerability reporting |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.3.0` / `v0.2.6` / `v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.3.2` / `v0.3.1` / `v0.3.0` / `v0.2.6` / `v0.2.5` / `v0.2.4` / `v0.2.2` / `v0.2.1` / `v0.2.0` / `v0.1.0`) |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Bundled frontend libs, native DLLs, Rust crate license audit & external runtimes |
 | [`src/introduction.md`](src/introduction.md) & [`src/architecture.md`](src/architecture.md) | Rust workspace architecture & design (mdBook under `src/`) |
 | [`src/porting-status.md`](src/porting-status.md) & [`src/implementation.md`](src/implementation.md) | Crate/module reference and parity status |

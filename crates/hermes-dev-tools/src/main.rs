@@ -51,6 +51,130 @@ enum Commands {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Run the 7-pillar agent alignment & harness verification gate.
+    Alignment {
+        /// Optional pillar filter (`identity`, `safety`, `delegation`, `recovery`, `memory`, `autonomy`, `stability`, or `1`..`7`).
+        #[arg(long)]
+        pillar: Option<String>,
+        /// Output JSON scorecard instead of Markdown summary.
+        #[arg(long)]
+        json: bool,
+        /// Optional JSON report output path.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Optional Markdown scorecard output path.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Install & activate `.githooks/pre-commit` (`core.hooksPath = .githooks`) so every commit runs the Alignment Gate.
+    InstallHooks {
+        /// Git repository root (default: current directory).
+        #[arg(default_value = ".")]
+        repo_path: PathBuf,
+    },
+    /// Run the deterministic Rainbow Hermes Test Controller & Evaluation Engine (A-16).
+    TestController {
+        /// Deterministic PRNG seed (default: `DEFAULT_SEED`).
+        #[arg(long, default_value_t = hermes_agent::test_controller::DEFAULT_SEED)]
+        seed: u64,
+        /// Optional domain suite (`all`, `soul`, `agents`, `security`, `memory`, `agent`, `multi-agent`).
+        #[arg(long)]
+        suite: Option<String>,
+        /// Optional case_id or title substring filter.
+        #[arg(long)]
+        case: Option<String>,
+        /// Run two identical-seed passes and fail with exit code 1 if non-deterministic.
+        #[arg(long)]
+        verify_repro: bool,
+        /// Optional JSONL history path for regression & trend analysis.
+        #[arg(long)]
+        history: Option<PathBuf>,
+        /// Output machine-readable JSON report instead of Markdown.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+const PRE_COMMIT_HOOK_SCRIPT: &str = "#!/usr/bin/env sh
+set -eu
+
+if [ \"${HERMES_SKIP_ALIGNMENT_HOOK:-0}\" = \"1\" ]; then
+    echo \"[hermes-alignment] WARN: Pre-Commit Alignment Gate per HERMES_SKIP_ALIGNMENT_HOOK=1 übersprungen.\"
+    exit 0
+fi
+
+# Ensure cargo is reachable under Git for Windows sh.exe as well as Linux/macOS.
+if ! command -v cargo >/dev/null 2>&1; then
+    for cand in \"$HOME/.cargo/bin\" \"${USERPROFILE:-}/.cargo/bin\"; do
+        if [ -n \"$cand\" ] && [ -d \"$cand\" ]; then
+            PATH=\"$cand:$PATH\"
+        fi
+    done
+    export PATH
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo \"[hermes-alignment] FEHLER: cargo nicht im PATH gefunden.\" >&2
+    exit 1
+fi
+
+export CARGO_INCREMENTAL=\"${CARGO_INCREMENTAL:-0}\"
+export RUSTY_HERMES_NO_BROWSER=1
+
+TARGET_ARG=\"\"
+case \"$(uname -s 2>/dev/null || echo unknown)\" in
+    MINGW*|MSYS*|CYGWIN*)
+        if rustup target list --installed 2>/dev/null | grep -q \"x86_64-pc-windows-gnu\"; then
+            TARGET_ARG=\"--target x86_64-pc-windows-gnu\"
+        fi
+        ;;
+esac
+
+echo \"[hermes-alignment] 1/3: Statische Dev-Tools & Signatur-Checks...\"
+# shellcheck disable=SC2086
+cargo test --quiet -p hermes-dev-tools $TARGET_ARG --lib
+
+echo \"[hermes-alignment] 2/3: 7-Säulen Alignment Gate (Identität, Sicherheit, Delegation, Recovery, Memory, Autonomie, Stabilität)...\"
+# shellcheck disable=SC2086
+cargo test --quiet -p hermes-agent $TARGET_ARG --test alignment_gate
+
+if [ -f \"crates/hermes-installer/payload/hermes-desktop.exe\" ] || [ -f \"crates/hermes-installer/payload-linux/hermes-desktop\" ]; then
+    echo \"[hermes-alignment] 3/3: Installer Existing-Install & Upgrade-Sicherheit...\"
+    # shellcheck disable=SC2086
+    cargo test --quiet -p hermes-installer $TARGET_ARG --test existing_install
+else
+    echo \"[hermes-alignment] 3/3: Installer-Payload nicht vorhanden (Clean-Tree) — übersprungen.\"
+fi
+
+echo \"[hermes-alignment] ✔ Alle Commit-Gates bestanden.\"
+";
+
+pub(crate) fn install_git_hooks(repo_path: &Path) -> Result<PathBuf> {
+    let hooks_dir = repo_path.join(".githooks");
+    std::fs::create_dir_all(&hooks_dir)
+        .with_context(|| format!("Konnte {} nicht anlegen", hooks_dir.display()))?;
+    let hook_path = hooks_dir.join("pre-commit");
+    // Always write pure LF (\n) so Git's POSIX sh executes cleanly on both Windows and Linux.
+    let lf_script = PRE_COMMIT_HOOK_SCRIPT.replace("\r\n", "\n");
+    std::fs::write(&hook_path, lf_script.as_bytes())
+        .with_context(|| format!("Konnte {} nicht schreiben", hook_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["config", "core.hooksPath", ".githooks"])
+        .status()
+        .with_context(|| "git config core.hooksPath fehlgeschlagen")?;
+    if !status.success() {
+        return Err(anyhow!(
+            "git config core.hooksPath .githooks beendet mit Status {status}"
+        ));
+    }
+    Ok(hook_path)
 }
 
 /// Generates an Ed25519 keypair and returns `(pkcs8_private_b64, raw_public_32b_b64)`.
@@ -97,6 +221,9 @@ pub(crate) fn sign_file_ed25519(key_spec: &str, file: &Path) -> Result<(PathBuf,
     Ok((sig_path, sig_b64, pub_b64))
 }
 
+/// Maximum recommended character length for `AGENTS.md` files so they fit whole in context windows.
+pub(crate) const AGENTS_MD_MAX_CHARS: usize = 12_000;
+
 /// Result of one static audit scan (one entry per finding category).
 pub(crate) struct AuditFindings {
     pub checked_files: usize,
@@ -106,6 +233,8 @@ pub(crate) struct AuditFindings {
     pub hardcoded_paths: Vec<(String, usize)>,
     /// format!-basiertes Shell-Interpolation-Risiko (Datei, 1-basierte Zeilennummer).
     pub shell_interpolation: Vec<(String, usize)>,
+    /// Übergroße `AGENTS.md`-Dateien (> `AGENTS_MD_MAX_CHARS` Zeichen): (Datei, Zeichenanzahl).
+    pub oversized_agents_md: Vec<(String, usize)>,
     /// Anzahl der .unwrap()-Aufrufe in .rs-Dateien.
     pub unwrap_count: usize,
 }
@@ -116,6 +245,7 @@ pub(crate) fn run_audit(path: &Path) -> AuditFindings {
     let mut mixed_line_endings: Vec<String> = Vec::new();
     let mut hardcoded_paths: Vec<(String, usize)> = Vec::new(); // (Datei, Zeile)
     let mut shell_interpolation: Vec<(String, usize)> = Vec::new();
+    let mut oversized_agents_md: Vec<(String, usize)> = Vec::new();
     let mut unwrap_count = 0usize;
 
     for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
@@ -148,15 +278,23 @@ pub(crate) fn run_audit(path: &Path) -> AuditFindings {
             }
         }
 
+        // 2. AGENTS.md Größen-Check (< 12k Zeichen für vollständiges Context-Window-Laden)
+        if p.file_name().and_then(|s| s.to_str()) == Some("AGENTS.md") {
+            let char_count = content.chars().count();
+            if char_count > AGENTS_MD_MAX_CHARS {
+                oversized_agents_md.push((p.to_string_lossy().to_string(), char_count));
+            }
+        }
+
         if ext == "rs" {
-            // 2. Maschinen-spezifische Hardcode-Pfade (C:\Users\…, C:\AI\…)
+            // 3. Maschinen-spezifische Hardcode-Pfade (C:\Users\…, C:\AI\…)
             // Collapse doubled backslashes so escaped paths (e.g. "C:\\AI") match the same patterns as raw ones.
             let normalized = content.replace("\\\\", "\\");
             for (idx, line) in normalized.lines().enumerate() {
                 if line.contains(r"C:\Users\") || line.contains(r"C:\AI\") {
                     hardcoded_paths.push((p.to_string_lossy().to_string(), idx + 1));
                 }
-                // 3. Shell-Interpolation-Risiko: format! directly in Command/arg
+                // 4. Shell-Interpolation-Risiko: format! directly in Command/arg
                 if line.contains("Command::new(format!") || line.contains(".arg(format!") {
                     shell_interpolation.push((p.to_string_lossy().to_string(), idx + 1));
                 }
@@ -170,7 +308,90 @@ pub(crate) fn run_audit(path: &Path) -> AuditFindings {
         mixed_line_endings,
         hardcoded_paths,
         shell_interpolation,
+        oversized_agents_md,
         unwrap_count,
+    }
+}
+
+/// Parses `--suite` for `test-controller` (`all`, `soul`, `agents`, `security`, `memory`, `agent`, `multi-agent`).
+pub(crate) fn parse_test_controller_suite(
+    suite: Option<&str>,
+) -> Result<Vec<hermes_agent::test_controller::TestDomain>> {
+    use hermes_agent::test_controller::TestDomain;
+
+    let Some(raw) = suite else {
+        return Ok(TestDomain::ALL.to_vec());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "Leerer Wert für --suite. Erlaubt: all, soul, agents, security, memory, agent, multi-agent"
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(TestDomain::ALL.to_vec());
+    }
+
+    let mut domains = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(anyhow!(
+                "Ungültige --suite-Angabe '{}'. Erlaubt: all, soul, agents, security, memory, agent, multi-agent",
+                raw
+            ));
+        }
+        if token.eq_ignore_ascii_case("all") {
+            return Ok(TestDomain::ALL.to_vec());
+        }
+        let domain = TestDomain::from_str_lossy(token).ok_or_else(|| {
+            anyhow!(
+                "Unbekannte Test-Suite '{}'. Erlaubt: all, soul, agents, security, memory, agent, multi-agent",
+                token
+            )
+        })?;
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    Ok(domains)
+}
+
+/// Populates domain-level regression findings when current scores dropped relative to the previous JSONL history point.
+pub(crate) fn populate_history_regressions(
+    report: &mut hermes_agent::test_controller::EvaluationReport,
+    prev_history: &[hermes_agent::test_controller::TrendPoint],
+) {
+    use hermes_agent::test_controller::{RegressionFinding, TestDomain};
+
+    let Some(prev) = prev_history.last() else {
+        return;
+    };
+    for (slug, &delta) in &report.trend.per_domain_delta {
+        if delta < -0.001
+            && let Some(domain) = TestDomain::from_str_lossy(slug)
+        {
+            let prev_score = prev
+                .domain_scores
+                .get(slug)
+                .copied()
+                .unwrap_or(100.0);
+            let cur_score = prev_score + delta;
+            report.regressions.push(RegressionFinding {
+                case_id: format!("domain.{}", domain.slug()),
+                domain,
+                previous_passed: prev_score >= 99.999,
+                current_passed: cur_score >= 99.999,
+                score_delta: delta,
+                detail: format!(
+                    "Domain '{}' score dropped by {:.2} ({:.1} -> {:.1}) compared to previous history run",
+                    domain.slug(),
+                    delta,
+                    prev_score,
+                    cur_score
+                ),
+            });
+        }
     }
 }
 
@@ -192,6 +413,7 @@ fn main() -> Result<()> {
             if findings.mixed_line_endings.is_empty()
                 && findings.hardcoded_paths.is_empty()
                 && findings.shell_interpolation.is_empty()
+                && findings.oversized_agents_md.is_empty()
             {
                 println!("Keine Footguns gefunden.");
             } else {
@@ -225,6 +447,17 @@ fn main() -> Result<()> {
                         println!("  {}:{}", f, l);
                     }
                 }
+                if !findings.oversized_agents_md.is_empty() {
+                    println!(
+                        "\n{} Übergroße AGENTS.md (> {} Zeichen) — {} Datei(en):",
+                        "⚠".yellow(),
+                        AGENTS_MD_MAX_CHARS,
+                        findings.oversized_agents_md.len()
+                    );
+                    for (f, len) in findings.oversized_agents_md.iter().take(10) {
+                        println!("  {} ({} Zeichen)", f, len);
+                    }
+                }
             }
             println!("\nℹ .unwrap()-Aufrufe insgesamt: {}", findings.unwrap_count);
         }
@@ -255,6 +488,118 @@ fn main() -> Result<()> {
             );
             println!("PUBLIC_KEY_B64={pub_b64}");
             println!("SIGNATURE_B64={sig_b64}");
+        }
+        Commands::Alignment {
+            pillar,
+            json,
+            output,
+            markdown,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("Tokio-Runtime für Alignment-Suite fehlgeschlagen")?;
+            let opts = hermes_agent::alignment::AlignmentRunOptions {
+                pillar_filter: pillar,
+                live_model: None,
+                workspace_root: std::env::current_dir().ok(),
+            };
+            let report = rt.block_on(hermes_agent::alignment::run_alignment_suite(&opts))?;
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(out_path, report.to_pretty_json())?;
+            }
+            if let Some(ref md_path) = markdown {
+                if let Some(parent) = md_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(md_path, report.to_markdown())?;
+            }
+            if json {
+                println!("{}", report.to_pretty_json());
+            } else {
+                println!("{}", report.to_markdown());
+            }
+            if !report.passed {
+                std::process::exit(1);
+            }
+        }
+        Commands::InstallHooks { repo_path } => {
+            let hook_path = install_git_hooks(&repo_path)?;
+            println!(
+                "{} Pre-Commit Alignment Hook installiert & aktiviert (core.hooksPath=.githooks): {}",
+                "✔".green(),
+                hook_path.display()
+            );
+        }
+        Commands::TestController {
+            seed,
+            suite,
+            case,
+            verify_repro,
+            history,
+            json,
+        } => {
+            use hermes_agent::test_controller::{
+                EvaluationEngine, TestController, TestControllerConfig,
+            };
+
+            let domains = parse_test_controller_suite(suite.as_deref())?;
+            let prev_history = history
+                .as_deref()
+                .map(EvaluationEngine::load_history)
+                .unwrap_or_default();
+
+            let cfg = TestControllerConfig {
+                seed,
+                domains,
+                case_filter: case,
+                history_path: history,
+                ..TestControllerConfig::default()
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("Tokio-Runtime für Test-Controller fehlgeschlagen")?;
+
+            let mut report = rt.block_on(TestController::run(&cfg));
+            populate_history_regressions(&mut report, &prev_history);
+
+            if verify_repro {
+                let repro_check = rt.block_on(TestController::verify_reproducibility(&cfg));
+                if !repro_check.verified {
+                    for mismatch in &repro_check.mismatches {
+                        eprintln!("Reproducibility mismatch: {mismatch}");
+                    }
+                }
+                report.reproducibility_verified = Some(repro_check.verified);
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .context("JSON-Serialisierung des EvaluationReport fehlgeschlagen")?
+                );
+            } else {
+                println!("{}", EvaluationEngine::render_markdown_report(&report));
+            }
+
+            let all_passed = !report.cases.is_empty() && report.failures.is_empty();
+            let repro_ok = report.reproducibility_verified.unwrap_or(true);
+            if report.cases.is_empty() {
+                eprintln!("Keine Testfälle für die angegebenen Filter ausgeführt.");
+            }
+            if !all_passed || !repro_ok {
+                std::process::exit(1);
+            }
         }
     }
 

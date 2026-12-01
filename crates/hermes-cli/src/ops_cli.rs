@@ -36,7 +36,12 @@ pub fn hermes_home() -> PathBuf {
     #[cfg(not(windows))]
     {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".rusty-hermes");
+            let primary = PathBuf::from(&home).join(".hermes");
+            let legacy = PathBuf::from(&home).join(".rusty-hermes");
+            if !primary.exists() && legacy.exists() {
+                return legacy;
+            }
+            return primary;
         }
     }
     PathBuf::from(".")
@@ -2760,16 +2765,45 @@ pub fn cmd_pairing(action: PairingAction) -> Result<i32> {
 
 // ─────────────────────────────── console (safe command console) ──────────────
 
-/// `console` — kuratiertes REPL über die bestehenden CLI-Commands.
+/// Sammelt Plugin-Verzeichnisse für dynamische Command-Registry-Discovery in der Konsole.
+fn console_plugin_dirs(db: &StateDb) -> Vec<PathBuf> {
+    let mut dirs = vec![hermes_home().join("plugins")];
+    let sel_dir = hermes_plugins::selection::plugins_dir();
+    if !dirs.contains(&sel_dir) {
+        dirs.push(sel_dir);
+    }
+    if let Ok(Some(value)) = db.get_config("plugins.roots") {
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    let repo_plugins = PathBuf::from("plugins");
+    if repo_plugins.is_dir() && !dirs.contains(&repo_plugins) {
+        dirs.push(repo_plugins);
+    }
+    dirs
+}
+
+/// `console` — dynamisches Kommando- & Agent-REPL (A-15e).
 ///
-/// HONEST SEAM (WP-6.2): Upstream `console_engine.py` ist ein volles Agent-REPL mit
-/// eigenem Command-Registry; der Fork bietet hier einen sicheren Konsolen-Zugriff auf
-/// die portierten CLI-Befehle (mutierende Aktionen require confirmation). No agent
-/// turns are run from the console yet.
+/// Kombiniert die dynamische `CommandRegistry` (Builtins, Plugin-Kommandos, Custom-Config),
+/// native Rust-Plugin-Kommandos (`disk-cleanup`, `security-guidance`), die portierten CLI-Befehle
+/// (mutierende Aktionen verlangen Bestätigung) sowie interaktive Agent-Turns via `ask <prompt>`.
 pub async fn cmd_console(
     db: &StateDb,
 ) -> Result<()> {
-    println!("{}", "Hermes console — type `help` for commands, `exit` to quit.".magenta());
+    use hermes_agent::command_registry::{CommandRegistry, CommandSource};
+
+    let plugin_dirs = console_plugin_dirs(db);
+    let registry = CommandRegistry::for_runtime(Some(db), &plugin_dirs);
+
+    println!("{}", "Hermes console — type `help` for commands, `ask <prompt>` for agent turns, `exit` to quit.".magenta());
     loop {
         print!("hermes> ");
         std::io::stdout().flush()?;
@@ -2783,14 +2817,30 @@ pub async fn cmd_console(
         if line.is_empty() {
             continue;
         }
-        match line.to_lowercase().as_str() {
-            "exit" | "quit" => break,
-            "help" => {
-                println!(
-                    "  commands: status, doctor, sessions, config, cron, mcp, skills, tools,\n\
-                     \u{2009}\u{2009}memory, pairing, webhook, project, help, exit\n\
-                     \u{2009}\u{2009}(mutating actions ask for confirmation)"
-                );
+        let lower_line = line.to_lowercase();
+        match lower_line.as_str() {
+            "exit" | "quit" | "/exit" | "/quit" => break,
+            "help" | "/help" => {
+                let mut builtins: Vec<String> = Vec::new();
+                let mut plugins: Vec<String> = Vec::new();
+                let mut custom: Vec<String> = Vec::new();
+                for spec in registry.console_commands() {
+                    let item = format!("{} ({})", spec.name, spec.usage);
+                    match &spec.source {
+                        CommandSource::Builtin => builtins.push(item),
+                        CommandSource::Plugin(_) | CommandSource::Skill(_) => plugins.push(item),
+                        CommandSource::CustomConfig => custom.push(item),
+                    }
+                }
+                println!("  cli commands: status, doctor, sessions, config, cron, mcp, skills, tools, memory, pairing, webhook, project, ask <prompt>, help, exit");
+                println!("  builtin ({}): {}", builtins.len(), builtins.join(", "));
+                if !plugins.is_empty() {
+                    println!("  plugin  ({}): {}", plugins.len(), plugins.join(", "));
+                }
+                if !custom.is_empty() {
+                    println!("  custom  ({}): {}", custom.len(), custom.join(", "));
+                }
+                println!("  (mutating actions ask for confirmation)");
                 continue;
             }
             _ => {}
@@ -2799,11 +2849,13 @@ pub async fn cmd_console(
         if tokens.is_empty() {
             continue;
         }
-        let root = tokens.remove(0);
-        // Read-only (root, subcommand)-Paare — alles andere fragt nach.
-        let read_only = matches!(
+        let raw_root = tokens.remove(0);
+        let root = raw_root.trim_start_matches('/').to_ascii_lowercase();
+
+        // Read-only-Prüfung: CLI-Subcommand-Matrix + dynamische CommandRegistry.
+        let cli_read_only = matches!(
             (root.as_str(), tokens.first().map(String::as_str)),
-            ("status", _) | ("doctor", _)
+            ("status", _) | ("doctor", _) | ("ask", _)
                 | ("sessions", Some("list" | "show" | "search"))
                 | ("config", Some("get" | "list"))
                 | ("cron", Some("list" | "history"))
@@ -2814,7 +2866,18 @@ pub async fn cmd_console(
                 | ("pairing", Some("list"))
                 | ("webhook", Some("list"))
                 | ("project", Some("list" | "show"))
+                | ("disk-cleanup", Some("status" | "dry-run") | None)
+                | ("security-guidance", _)
         );
+        let is_cli_group = matches!(
+            root.as_str(),
+            "sessions" | "config" | "cron" | "mcp" | "skills" | "tools" | "memory" | "pairing" | "webhook" | "project"
+        );
+        let read_only = if is_cli_group {
+            cli_read_only
+        } else {
+            cli_read_only || registry.get(&root).is_some_and(|c| c.read_only)
+        };
         if !read_only {
             print!("Run `hermes {}`? [y/N] ", line);
             std::io::stdout().flush()?;
@@ -2825,7 +2888,30 @@ pub async fn cmd_console(
                 continue;
             }
         }
-        // Dispatch auf die bestehenden cmd_*-Funktionen (main.rs, pub(crate)).
+
+        // 1. Interaktiver Agent-Turn via `ask <prompt>` / `/ask <prompt>`.
+        if root == "ask" {
+            let prompt = tokens.join(" ");
+            if prompt.trim().is_empty() {
+                eprintln!("{}", "usage: ask <prompt>".yellow());
+                continue;
+            }
+            let agent = hermes_agent::AgentLoop::new(std::sync::Arc::new(db.clone()));
+            match agent.run_turn("console", &prompt).await {
+                Ok(out) => println!("{}", out.response),
+                Err(e) => eprintln!("{}", format!("error: {e:#}").red()),
+            }
+            continue;
+        }
+
+        // 2. Native Rust-Plugin-Kommandos (`disk-cleanup`, `security-guidance`).
+        let arg_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        if let Some(output) = CommandRegistry::execute_native_command(&root, &arg_refs, &hermes_home()) {
+            println!("{output}");
+            continue;
+        }
+
+        // 3. Dispatch auf die bestehenden cmd_*-Funktionen (main.rs, pub(crate)).
         let result: Result<()> = match root.as_str() {
             "status" => crate::cmd_status(db).await,
             "doctor" => crate::cmd_doctor(db).await,

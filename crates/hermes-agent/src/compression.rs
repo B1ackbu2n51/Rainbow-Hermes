@@ -405,11 +405,23 @@ pub fn plan_in_turn_api_compaction(
     api_messages: &[Value],
     cfg: &CompressionConfig,
 ) -> Option<(usize, usize, String)> {
+    plan_in_turn_api_compaction_with_observed(api_messages, cfg, None)
+}
+
+/// A-17: Wie [`plan_in_turn_api_compaction`], berücksichtigt aber zusätzlich tatsächlich beobachtete
+/// Prompt-Tokens (`observed_prompt_tokens`) aus dem letzten Provider-Usage-Response.
+pub fn plan_in_turn_api_compaction_with_observed(
+    api_messages: &[Value],
+    cfg: &CompressionConfig,
+    observed_prompt_tokens: Option<usize>,
+) -> Option<(usize, usize, String)> {
     if !cfg.enabled || api_messages.len() <= 6 {
         return None;
     }
-    let total = estimate_api_messages_tokens(api_messages);
-    if total <= cfg.threshold_tokens() {
+    let threshold = cfg.threshold_tokens();
+    let observed = observed_prompt_tokens.unwrap_or(0) as u64;
+    let estimated = estimate_api_messages_tokens(api_messages);
+    if observed <= threshold && estimated <= threshold {
         return None;
     }
     let head_end = if api_messages.get(1).and_then(|m| m["role"].as_str()) == Some("user") {

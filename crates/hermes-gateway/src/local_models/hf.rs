@@ -765,7 +765,11 @@ async fn transfer_one<P: FnMut(u64, u64) + Send>(
     if let Some(parent) = dest_parent {
         fs::create_dir_all(parent).map_err(|e| HfDownloadError::Other(e.to_string()))?;
     }
-    replace_when_released(&part, &row.dest)
+    let part_for_rename = part.clone();
+    let dest_for_rename = row.dest.clone();
+    tokio::task::spawn_blocking(move || replace_when_released(&part_for_rename, &dest_for_rename))
+        .await
+        .map_err(|e| HfDownloadError::Other(format!("rename worker failed: {e}")))?
         .map_err(|e| HfDownloadError::Other(format!("rename failed: {e}")))?;
     let _ = fs::remove_file(&side);
 
@@ -946,23 +950,23 @@ mod tests {
                         .unwrap();
                 }
                 // Resume requests use "N-" suffixes.
-                if let Ok(start) = spec.trim_end_matches('-').parse::<usize>() {
-                    if start < payload_len(&state) {
-                        let body = state[start..].to_vec();
-                        return axum::response::Response::builder()
-                            .status(206)
-                            .header(
-                                "content-range",
-                                format!(
-                                    "bytes {start}-/{}/{}",
-                                    start + body.len() - 1,
-                                    state.len()
-                                ),
-                            )
-                            .header("etag", "\"test-etag\"")
-                            .body(Body::from(body))
-                            .unwrap();
-                    }
+                if let Ok(start) = spec.trim_end_matches('-').parse::<usize>()
+                    && start < payload_len(&state)
+                {
+                    let body = state[start..].to_vec();
+                    return axum::response::Response::builder()
+                        .status(206)
+                        .header(
+                            "content-range",
+                            format!(
+                                "bytes {start}-/{}/{}",
+                                start + body.len() - 1,
+                                state.len()
+                            ),
+                        )
+                        .header("etag", "\"test-etag\"")
+                        .body(Body::from(body))
+                        .unwrap();
                 }
             }
             axum::response::Response::builder()
@@ -973,7 +977,7 @@ mod tests {
                 .unwrap()
         }
 
-        fn payload_len(p: &Vec<u8>) -> usize {
+        fn payload_len(p: &[u8]) -> usize {
             p.len()
         }
 
@@ -1039,8 +1043,7 @@ mod tests {
         let pause2 = AtomicBool::new(true);
         let err = download_rows(&client, &rows2, &partials, &pause2, &mut |_, _| {})
             .await
-            .err()
-            .expect("paused transfer reports Paused");
+            .expect_err("paused transfer reports Paused");
         assert!(matches!(err, HfDownloadError::Paused));
 
         // 3) Resume: unpause → the durable prefix is reused and the file completes.
@@ -1079,8 +1082,7 @@ mod tests {
         let pause = AtomicBool::new(false);
         let err = download_rows(&client, &rows, tmp.path(), &pause, &mut |_, _| {})
             .await
-            .err()
-            .expect("non-https is refused");
+            .expect_err("non-https is refused");
         assert!(matches!(err, HfDownloadError::Other(_)));
     }
 }

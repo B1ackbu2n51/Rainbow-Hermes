@@ -217,7 +217,9 @@ impl Lockfile {
         let current_doc = read_state(&self.path, true).map_err(StaleLockRow)?;
         let mut updated = packages_of(&current_doc);
         for name in &self.touched {
-            let intended = self.packages[name].clone();
+            let Some(intended) = self.packages.get(name).cloned() else {
+                continue;
+            };
             let base_row = self.base.get(name);
             let current_row = updated.get(name);
             if current_row != base_row && current_row != Some(&intended) {

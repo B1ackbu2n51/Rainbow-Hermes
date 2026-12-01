@@ -643,9 +643,11 @@ pub async fn dispatch_contract_rpc(
             let mut pairs = Vec::new();
             let mut canon = serde_json::Map::new();
             let mut commands = serde_json::Map::new();
-            let mut categories_set = std::collections::BTreeSet::new();
+            let mut plugin_commands = serde_json::Map::new();
+            let mut categories_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             for cmd in SLASH_COMMANDS {
-                categories_set.insert(cmd.category);
+                categories_set.insert(cmd.category.to_string());
                 pairs.push(json!([cmd.name, cmd.description]));
                 canon.insert(cmd.name.to_string(), json!(cmd.name));
                 for al in cmd.aliases {
@@ -656,6 +658,54 @@ pub async fn dispatch_contract_rpc(
                     json!({ "category": cmd.category, "description": cmd.description, "aliases": cmd.aliases }),
                 );
             }
+            // A-15e: Dynamisch registrierte Commands (Builtins, Plugins, Custom Config) zusammenführen.
+            let db = state.db.current();
+            let plugin_dirs = GatewayServer::collect_plugin_dirs();
+            let dynamic_reg = hermes_agent::command_registry::CommandRegistry::for_runtime(
+                Some(&db),
+                &plugin_dirs,
+            );
+            for spec in dynamic_reg.list() {
+                let slash_name = format!("/{}", spec.name);
+                let cat_str = serde_json::to_value(spec.category)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "custom".to_string());
+                categories_set.insert(cat_str.clone());
+                if !commands.contains_key(&slash_name) {
+                    pairs.push(json!([slash_name, spec.description]));
+                    canon.insert(slash_name.clone(), json!(slash_name));
+                    commands.insert(
+                        slash_name.clone(),
+                        json!({
+                            "category": cat_str,
+                            "description": spec.description,
+                            "usage": spec.usage,
+                            "aliases": [],
+                            "source": spec.source,
+                            "read_only": spec.read_only,
+                            "slack_native": spec.slack_native,
+                        }),
+                    );
+                }
+                if matches!(
+                    spec.source,
+                    hermes_agent::command_registry::CommandSource::Plugin(_)
+                        | hermes_agent::command_registry::CommandSource::CustomConfig
+                ) {
+                    plugin_commands.insert(
+                        slash_name,
+                        json!({
+                            "name": spec.name,
+                            "category": cat_str,
+                            "description": spec.description,
+                            "usage": spec.usage,
+                            "source": spec.source,
+                            "read_only": spec.read_only,
+                        }),
+                    );
+                }
+            }
             let mut skills_map = serde_json::Map::new();
             for s in &skills_raw {
                 if let Some(n) = s["name"].as_str() {
@@ -663,7 +713,7 @@ pub async fn dispatch_contract_rpc(
                 }
             }
             let skill_count = skills_map.len();
-            let categories: Vec<&str> = categories_set.into_iter().collect();
+            let categories: Vec<String> = categories_set.into_iter().collect();
             rpc_result(
                 id.clone(),
                 json!({
@@ -677,7 +727,7 @@ pub async fn dispatch_contract_rpc(
                     "skill_count": skill_count,
                     "warning": "",
                     "plugin_discovery_error": "",
-                    "plugin_commands": {},
+                    "plugin_commands": plugin_commands,
                 }),
             )
         }

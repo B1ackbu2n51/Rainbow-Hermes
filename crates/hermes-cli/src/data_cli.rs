@@ -1105,27 +1105,28 @@ pub fn cmd_curator(action: CuratorAction) -> Result<i32> {
 
 // ─────────────────────────────── pets ────────────────────────────────────────
 
-/// `hermes pets` — Petdex-Verwaltung.
+/// `hermes pets` — Petdex-Verwaltung & Multi-Protokoll-Sprite-Renderer (A-15c).
 ///
-/// Fork-Semantik: Config-Teile (`display.pet.*`) laufen echt über die StateDb; installierte
-/// Pets liegen unter `<home>/pets/<slug>/`. Die petdex-Gallery (Remote-Manifest), das
-/// Sprite-Rendering und der Installer fehlen im Fork → ehrliche Seams (G1).
+/// Config-Teile (`display.pet.*`) laufen über die StateDb; installierte Pets liegen unter
+/// `<home>/pets/<slug>/` (`pet.json` + `sprite.rgba.json`). Die eingebaute Pixel-Art-Gallery
+/// (`boba`, `kira`, `jule`, `luna`, `darcy`, `hermes`) sowie der Terminal-Sprite-Renderer
+/// (Unicode Half-Block, Kitty, iTerm2, Sixel) stammen direkt aus `hermes_tui::sprite`.
 #[derive(Subcommand)]
 pub enum PetAction {
-    /// Petdex-Gallery durchsuchen (Fork: nur --installed verfügbar)
+    /// Built-in-Gallery & installierte Pets auflisten
     List {
-        /// Filter nach Slug/Name (nur mit --installed wirksam)
+        /// Filter nach Slug/Name/Tagline
         query: Option<String>,
-        /// Nur installierte Pets anzeigen
+        /// Nur lokal installierte Pets anzeigen
         #[arg(long)]
         installed: bool,
         /// Max. Zeilen (0 = alle; Default 40)
         #[arg(long, default_value_t = 40)]
         limit: usize,
     },
-    /// Pet aus der Gallery installieren (Fork: kein Gallery-Client)
+    /// Built-in-Pet aus der Gallery lokal installieren
     Install {
-        /// Pet-Slug (z. B. boba)
+        /// Pet-Slug (z. B. boba, kira, jule, luna, darcy, hermes)
         slug: String,
         #[arg(short, long)]
         force: bool,
@@ -1137,7 +1138,7 @@ pub enum PetAction {
         /// Pet-Slug (Default: erstes installiertes)
         slug: Option<String>,
     },
-    /// Aktives Pet im Terminal animieren (Fork: kein Sprite-Renderer)
+    /// Aktives oder angegebenes Pet im Terminal rendern (Unicode/Kitty/iTerm2/Sixel)
     Show {
         slug: Option<String>,
     },
@@ -1153,8 +1154,15 @@ pub enum PetAction {
         /// Pet-Slug
         slug: String,
     },
-    /// Pet-Setup + Terminal-Grafik prüfen
+    /// Pet-Setup + Terminal-Grafikprotokoll prüfen
     Doctor,
+}
+
+fn is_valid_pet_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn pets_dir() -> PathBuf {
@@ -1171,11 +1179,16 @@ fn installed_pets() -> Vec<(String, String)> {
                 continue;
             }
             let slug = e.file_name().to_string_lossy().to_string();
-            // Display-Name aus pet.json, falls vorhanden.
+            // Display-Name aus pet.json (`display_name` oder `name`), falls vorhanden.
             let display = std::fs::read_to_string(e.path().join("pet.json"))
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v["display_name"].as_str().map(String::from))
+                .and_then(|v| {
+                    v["display_name"]
+                        .as_str()
+                        .or_else(|| v["name"].as_str())
+                        .map(String::from)
+                })
                 .unwrap_or(slug.clone());
             out.push((slug, display));
         }
@@ -1188,38 +1201,171 @@ fn pet_config_get(db: &StateDb, key: &str) -> Option<String> {
     db.get_config(&format!("display.pet.{key}")).ok().flatten().filter(|v| !v.trim().is_empty())
 }
 
+fn sprite_protocol_label(proto: hermes_tui::sprite::SpriteProtocol) -> &'static str {
+    match proto {
+        hermes_tui::sprite::SpriteProtocol::UnicodeHalfBlock => "unicode-halfblock",
+        hermes_tui::sprite::SpriteProtocol::Kitty => "kitty",
+        hermes_tui::sprite::SpriteProtocol::ITerm2 => "iterm2",
+        hermes_tui::sprite::SpriteProtocol::Sixel => "sixel",
+    }
+}
+
 pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
+    use hermes_tui::sprite::{
+        RgbaGrid, builtin_pets, detect_sprite_protocol, find_builtin_pet,
+        render_builtin_pet_grid, render_sprite,
+    };
+
     match action {
         PetAction::List { query, installed, limit } => {
-            if !installed {
-                // Upstream holt hier das Remote-Gallery-Manifest; der Fork hat keinen Client.
-                return Ok(seam_error(
-                    "pets list (gallery)",
-                    "the petdex gallery manifest is not reachable from the Rust fork — use `hermes pets list --installed`",
-                ));
-            }
-            let mut pets = installed_pets();
-            if let Some(q) = query.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-                pets.retain(|(slug, name)| slug.to_lowercase().contains(&q) || name.to_lowercase().contains(&q));
-            }
-            if pets.is_empty() {
-                println!("No pets installed. Try: hermes pets install boba");
+            let active_slug = pet_config_get(db, "slug").unwrap_or_default();
+            let q_filter = query
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+
+            if installed {
+                let mut pets = installed_pets();
+                if let Some(ref q) = q_filter {
+                    pets.retain(|(slug, name)| {
+                        slug.to_lowercase().contains(q) || name.to_lowercase().contains(q)
+                    });
+                }
+                if pets.is_empty() {
+                    println!("No pets installed. Try: hermes pets install boba");
+                    return Ok(0);
+                }
+                let shown = if limit > 0 {
+                    &pets[..pets.len().min(limit)]
+                } else {
+                    pets.as_slice()
+                };
+                println!("Installed pets ({}):", shown.len());
+                for (slug, name) in shown {
+                    let active_tag = if slug == &active_slug { " [active]" } else { "" };
+                    println!("{:<24} {}{}", slug, name, active_tag);
+                }
                 return Ok(0);
             }
-            let shown = if limit > 0 { &pets[..pets.len().min(limit)] } else { pets.as_slice() };
-            println!("Installed pets ({}):", shown.len());
-            for (slug, name) in shown {
-                println!("{:<24} {}", slug, name);
+
+            // Built-in Gallery gemerged mit lokal installierten Pets (A-15c).
+            let local_installed = installed_pets();
+            let installed_slugs: std::collections::HashSet<String> = local_installed
+                .iter()
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .collect();
+
+            let mut rows: Vec<(String, String, String, bool, bool)> = Vec::new();
+            let mut seen_slugs: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for bp in builtin_pets() {
+                let is_inst = installed_slugs.contains(bp.slug);
+                let is_act = active_slug.eq_ignore_ascii_case(bp.slug);
+                seen_slugs.insert(bp.slug.to_string());
+                rows.push((
+                    bp.slug.to_string(),
+                    bp.name.to_string(),
+                    bp.tagline.to_string(),
+                    is_inst,
+                    is_act,
+                ));
+            }
+            for (slug, name) in local_installed {
+                if seen_slugs.insert(slug.to_ascii_lowercase()) {
+                    let is_act = active_slug.eq_ignore_ascii_case(&slug);
+                    rows.push((slug, name, "Local custom pet".to_string(), true, is_act));
+                }
+            }
+
+            if let Some(ref q) = q_filter {
+                rows.retain(|(slug, name, tagline, _, _)| {
+                    slug.to_lowercase().contains(q)
+                        || name.to_lowercase().contains(q)
+                        || tagline.to_lowercase().contains(q)
+                });
+            }
+            if limit > 0 && rows.len() > limit {
+                rows.truncate(limit);
+            }
+            if rows.is_empty() {
+                println!("No pets matched the query.");
+                return Ok(0);
+            }
+            println!("Pet gallery ({}):", rows.len());
+            for (slug, name, tagline, is_inst, is_act) in rows {
+                let mut tags = String::new();
+                if is_inst {
+                    tags.push_str(" [installed]");
+                }
+                if is_act {
+                    tags.push_str(" [active]");
+                }
+                println!("{:<16} {:<12} {}{}", slug, name, tagline, tags);
             }
             Ok(0)
         }
-        PetAction::Install { slug, force: _, select: _ } => Ok(seam_error(
-            &format!("pets install '{slug}'"),
-            &format!(
-                "no petdex gallery client in the Rust fork — copy a pet directory into {} manually",
-                pets_dir().display()
-            ),
-        )),
+        PetAction::Install { slug, force, select } => {
+            if !is_valid_pet_slug(&slug) {
+                eprintln!(
+                    "✗ Ungültiger Pet-Slug '{slug}' (erlaubt: A-Z, a-z, 0-9, -, _)"
+                );
+                return Ok(1);
+            }
+            let Some(pet) = find_builtin_pet(&slug) else {
+                let avail = builtin_pets()
+                    .iter()
+                    .map(|p| p.slug)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!(
+                    "✗ Unknown pet '{slug}'. Available built-in pets: {avail}"
+                );
+                return Ok(1);
+            };
+            let Some(grid) = render_builtin_pet_grid(pet.slug) else {
+                eprintln!("✗ Failed to render built-in sprite grid for '{}'", pet.slug);
+                return Ok(1);
+            };
+
+            let target_dir = pets_dir().join(pet.slug);
+            if target_dir.exists() && !force {
+                eprintln!(
+                    "✗ '{}' is already installed at {} (use --force to overwrite)",
+                    pet.slug,
+                    target_dir.display()
+                );
+                return Ok(1);
+            }
+            std::fs::create_dir_all(&target_dir)?;
+
+            let meta = json!({
+                "slug": pet.slug,
+                "name": pet.name,
+                "display_name": pet.name,
+                "tagline": pet.tagline,
+                "builtin": true,
+            });
+            std::fs::write(
+                target_dir.join("pet.json"),
+                format!("{}\n", serde_json::to_string_pretty(&meta)?),
+            )?;
+            let rgba_json = grid.to_json()?;
+            std::fs::write(target_dir.join("sprite.rgba.json"), rgba_json)?;
+
+            if select {
+                db.set_config("display.pet.slug", pet.slug)?;
+                db.set_config("display.pet.enabled", "true")?;
+            }
+            println!(
+                "✓ installed {} ({}) into {}{}",
+                pet.name,
+                pet.slug,
+                target_dir.display(),
+                if select { " [active]" } else { "" }
+            );
+            Ok(0)
+        }
         PetAction::Select { slug } => {
             let installed = installed_pets();
             if installed.is_empty() {
@@ -1240,10 +1386,51 @@ pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
             println!("✓ active pet set to {name} (display.pet.slug={slug}, enabled)");
             Ok(0)
         }
-        PetAction::Show { slug: _ } => Ok(seam_error(
-            "pets show",
-            "no sprite renderer in the Rust fork (kitty/iTerm2/sixel/unicode pipeline not ported)",
-        )),
+        PetAction::Show { slug } => {
+            let target_slug = slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| pet_config_get(db, "slug"))
+                .or_else(|| installed_pets().into_iter().next().map(|(s, _)| s))
+                .unwrap_or_else(|| "hermes".to_string());
+
+            if !is_valid_pet_slug(&target_slug) {
+                eprintln!(
+                    "✗ Ungültiger Pet-Slug '{target_slug}' (erlaubt: A-Z, a-z, 0-9, -, _)"
+                );
+                return Ok(1);
+            }
+
+            let installed_sprite = pets_dir().join(&target_slug).join("sprite.rgba.json");
+            let grid = if installed_sprite.is_file() {
+                let raw = std::fs::read_to_string(&installed_sprite)?;
+                RgbaGrid::from_json(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid sprite.rgba.json for '{target_slug}': {e}"))?
+            } else if let Some(builtin_grid) = render_builtin_pet_grid(&target_slug) {
+                builtin_grid
+            } else {
+                let avail = builtin_pets()
+                    .iter()
+                    .map(|p| p.slug)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!(
+                    "✗ Unknown pet '{target_slug}'. Available built-in pets: {avail}"
+                );
+                return Ok(1);
+            };
+
+            let scale = pet_config_get(db, "scale")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            let scaled = grid.scale(scale);
+            let proto = detect_sprite_protocol();
+            let rendered = render_sprite(&scaled, proto);
+            println!("{rendered}");
+            Ok(0)
+        }
         PetAction::Off => {
             db.set_config("display.pet.enabled", "false")?;
             println!("✓ pet disabled (display.pet.enabled=false)");
@@ -1263,11 +1450,7 @@ pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
             }
         },
         PetAction::Remove { slug } => {
-            if slug.is_empty()
-                || !slug
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if !is_valid_pet_slug(&slug) {
                 eprintln!("✗ Ungültiger Pet-Slug '{slug}' (erlaubt: A-Z, a-z, 0-9, -, _)");
                 return Ok(1);
             }
@@ -1290,6 +1473,7 @@ pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
             let enabled = pet_config_get(db, "enabled").as_deref() == Some("true");
             let slug = pet_config_get(db, "slug").unwrap_or_default();
             let scale = pet_config_get(db, "scale").unwrap_or_else(|| "1".into());
+            let proto = detect_sprite_protocol();
             println!("petdex doctor");
             println!("  pets dir:        {}", pets_dir().display());
             println!(
@@ -1305,8 +1489,7 @@ pub fn cmd_pets(db: &StateDb, action: PetAction) -> Result<i32> {
                 active.map(|(_, n)| n.clone()).unwrap_or_else(|| "(none)".into())
             );
             println!("  display.pet.scale:       {scale}");
-            // Fork: keine Grafik-Protokoll-Erkennung → ehrliche Meldung.
-            println!("  detected graphics:       (not probed in the Rust fork — unicode fallback assumed)");
+            println!("  detected graphics:       {}", sprite_protocol_label(proto));
             if installed.is_empty() {
                 println!("  → no pets installed. Run: hermes pets install boba");
             } else if active.is_none() {

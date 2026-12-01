@@ -23,31 +23,82 @@ pub const ALL_TARGETS: [&str; 9] = [
     "darwin-arm64",
 ];
 
-/// The target triple of this machine (upstream `current_target`).
-pub fn current_target() -> String {
-    let arch = std::env::consts::ARCH; // x86_64 / aarch64 on supported hosts
-    if cfg!(windows) {
-        // Honor the OS-reported architecture (WOW64/translation aware).
-        let os_arch = std::env::var("PROCESSOR_ARCHITECTURE")
-            .ok()
-            .map(|v| v.to_lowercase());
-        return match os_arch.as_deref() {
-            Some("arm64") => "win32-arm64".to_string(),
-            _ if arch == "aarch64" => "win32-arm64".to_string(),
+/// Pure, testable target-triple resolver from host environment facts.
+///
+/// Recognizes Windows (x64/arm64, WOW64-aware), macOS (x64/arm64), Termux/Android
+/// (`linux-arm64-bionic`), musl Linux (`linux-{arch}-musl`), and glibc Linux (`linux-{arch}`).
+pub fn detect_target_from_facts(
+    os: &str,
+    arch: &str,
+    processor_arch: Option<&str>,
+    termux_version: Option<&str>,
+    prefix: Option<&str>,
+    has_bionic_linker: bool,
+    has_musl_loader: bool,
+) -> String {
+    let os_lower = os.trim().to_ascii_lowercase();
+    let arch_lower = arch.trim().to_ascii_lowercase();
+
+    if os_lower == "windows" {
+        let proc_lower = processor_arch.map(|v| v.trim().to_ascii_lowercase());
+        return match proc_lower.as_deref() {
+            Some("arm64") | Some("aarch64") => "win32-arm64".to_string(),
+            _ if arch_lower == "aarch64" || arch_lower == "arm64" => "win32-arm64".to_string(),
             _ => "win32-x64".to_string(),
         };
     }
-    let arch = match arch {
+
+    let norm_arch = match arch_lower.as_str() {
         "aarch64" | "arm64" => "arm64",
-        "x86_64" | "amd64" => "x64",
+        "x86_64" | "amd64" | "x64" => "x64",
         other => return format!("unsupported-architecture-{other}"),
     };
-    if cfg!(target_os = "macos") {
-        return format!("darwin-{arch}");
+
+    if os_lower == "macos" || os_lower == "darwin" {
+        return format!("darwin-{norm_arch}");
     }
-    // Linux: musl/bionic detection is a SEAM (ELF loader inspection); the
-    // common glibc case is returned. bionic hosts are out of Phase 1 scope.
-    format!("linux-{arch}")
+
+    let is_termux = termux_version.is_some_and(|v| !v.trim().is_empty())
+        || prefix.is_some_and(|p| p.contains("com.termux"))
+        || os_lower == "android"
+        || has_bionic_linker;
+
+    if is_termux {
+        return format!("linux-{norm_arch}-bionic");
+    }
+
+    if has_musl_loader {
+        return format!("linux-{norm_arch}-musl");
+    }
+
+    format!("linux-{norm_arch}")
+}
+
+/// The target triple of this machine (upstream `current_target`).
+pub fn current_target() -> String {
+    let processor_arch = std::env::var("PROCESSOR_ARCHITECTURE").ok();
+    let termux_version = std::env::var("TERMUX_VERSION").ok();
+    let prefix = std::env::var("PREFIX").ok();
+
+    let (has_bionic_linker, has_musl_loader) = if cfg!(any(target_os = "linux", target_os = "android")) {
+        let bionic = Path::new("/system/bin/linker64").exists()
+            || Path::new("/system/bin/linker").exists();
+        let musl = Path::new("/lib/ld-musl-x86_64.so.1").exists()
+            || Path::new("/lib/ld-musl-aarch64.so.1").exists();
+        (bionic, musl)
+    } else {
+        (false, false)
+    };
+
+    detect_target_from_facts(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        processor_arch.as_deref(),
+        termux_version.as_deref(),
+        prefix.as_deref(),
+        has_bionic_linker,
+        has_musl_loader,
+    )
 }
 
 /// sha256 hex of `bytes`.
@@ -555,7 +606,10 @@ pub fn flatten_single_dir(dest: &Path) -> std::io::Result<()> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
     {
-        let target = dest.join(item.file_name().unwrap());
+        let file_name = item.file_name().ok_or_else(|| {
+            std::io::Error::other(format!("flatten entry has no file name: {}", item.display()))
+        })?;
+        let target = dest.join(file_name);
         if target.exists() {
             return Ok(()); // collision: leave the layout as-is
         }
@@ -737,8 +791,14 @@ impl Store {
         let mut published = Vec::new();
         for source in &sources {
             if source.dest.starts_with(scratch) && source.dest.is_file() {
+                let parent = source.dest.parent().ok_or_else(|| {
+                    crate::downloader::DownloadError::Other(format!(
+                        "download destination has no parent directory: {}",
+                        source.dest.display()
+                    ))
+                })?;
                 self.publish(
-                    source.dest.parent().unwrap(),
+                    parent,
                     &format!("fetch-{}", source.sha256),
                 )
                 .map_err(|e| crate::downloader::DownloadError::Other(e.to_string()))?;

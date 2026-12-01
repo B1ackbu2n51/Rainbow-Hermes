@@ -838,5 +838,208 @@ impl AgentLoop {
             allowed_tools,
         })
     }
+}
 
+/// A-15a: Infers the canonical runtime platform from `configs["session.platform"]` or known
+/// session-ID prefixes (`telegram:`, `discord:`, `slack:`, `whatsapp:`, `whatsapp_cloud:`,
+/// `signal:`, `matrix:`, `email:`, `sms:`, `irc:`, `mattermost:`, `teams:`, `google_chat:`,
+/// `line:`, `ntfy:`, `bluebubbles:`, `simplex:`, `webhook:`, `feishu:`, `yuanbao:`, `cli:`, `desktop:`).
+pub fn infer_session_platform(
+    session_id: &str,
+    configs: &HashMap<String, String>,
+) -> Option<String> {
+    if let Some(explicit) = configs
+        .get("session.platform")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    const PLATFORM_PREFIXES: &[&str] = &[
+        "whatsapp_cloud:",
+        "google_chat:",
+        "bluebubbles:",
+        "mattermost:",
+        "telegram:",
+        "whatsapp:",
+        "discord:",
+        "simplex:",
+        "webhook:",
+        "yuanbao:",
+        "desktop:",
+        "signal:",
+        "matrix:",
+        "feishu:",
+        "slack:",
+        "email:",
+        "teams:",
+        "line:",
+        "ntfy:",
+        "sms:",
+        "irc:",
+        "cli:",
+    ];
+    let lower = session_id.trim().to_ascii_lowercase();
+    for prefix in PLATFORM_PREFIXES {
+        if lower.starts_with(prefix) {
+            return Some(prefix.trim_end_matches(':').to_string());
+        }
+    }
+    None
+}
+
+fn tool_toggle_family(tool_name: &str) -> &'static str {
+    match tool_name {
+        "terminal_exec" => "terminal",
+        "git_status" => "git",
+        "todo_list" => "todos",
+        "search_files" => "search",
+        "patch" => "edit",
+        "web_search" | "web_extract" => "web",
+        "process_manage" => "process",
+        "execute_code" => "code",
+        "session_search" => "session_search",
+        "memory" => "memory",
+        "skills_list" | "skill_view" | "skill_manage" => "skills",
+        "desktop_project" => "project",
+        "manage_connections" => "connections",
+        "vision_analyze" => "vision",
+        "image_generate" => "image_gen",
+        "video_generate" | "xai_video_edit" | "xai_video_extend" => "video_gen",
+        "text_to_speech" => "tts",
+        "x_search" => "x_search",
+        "computer_use" => "computer_use",
+        "discord" | "discord_admin" => "discord",
+        "feishu_doc_read"
+        | "feishu_drive_list_comments"
+        | "feishu_drive_list_comment_replies"
+        | "feishu_drive_reply_comment"
+        | "feishu_drive_add_comment" => "feishu",
+        "yb_query_group_info"
+        | "yb_query_group_members"
+        | "yb_send_dm"
+        | "yb_search_sticker"
+        | "yb_send_sticker" => "yuanbao",
+        "desktop_preview"
+        | "drive_preview"
+        | "read_terminal"
+        | "set_theme"
+        | "annotate_preview"
+        | "read_window_below"
+        | "focus_pane"
+        | "show_tip"
+        | "gui_tour"
+        | "close_terminal" => "desktop_ui",
+        "clarify" => "clarify",
+        "browser_exec" | "browser_cdp" | "browser_dialog" | "browser_vault" => "browser",
+        "delegate_task" | "send_session_message" | "goal_manage" => "delegation",
+        "send_message" | "react_to_message" => "platform",
+        "email_send" | "email_read" => "email",
+        "sms_send" => "sms",
+        "kanban_show"
+        | "kanban_list"
+        | "kanban_complete"
+        | "kanban_block"
+        | "kanban_request_review"
+        | "kanban_request_changes"
+        | "kanban_heartbeat"
+        | "kanban_comment"
+        | "kanban_create"
+        | "kanban_link"
+        | "kanban_unblock"
+        | "kanban_attach"
+        | "kanban_attach_url"
+        | "kanban_attachments"
+        | "kanban_schedule" => "kanban",
+        _ => "filesystem",
+    }
+}
+
+impl AgentLoop {
+    /// A-15a: Returns the tool schemas filtered for an optional runtime platform using
+    /// `hermes_tools::toolsets::resolve_platform_toolset_filter`.
+    pub fn get_tools_schema_for_platform(
+        platform: Option<&str>,
+        configs: &HashMap<String, String>,
+    ) -> Vec<Value> {
+        let all = Self::get_tools_schema();
+        let Some(allowed_set) =
+            hermes_tools::toolsets::resolve_platform_toolset_filter(platform, configs)
+        else {
+            return all;
+        };
+        all.into_iter()
+            .filter(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .is_some_and(|n| allowed_set.contains(n))
+            })
+            .collect()
+    }
+
+    /// A-15a: Selects per-run tools taking optional platform toolset filtering into account.
+    ///
+    /// When `platform` resolves to `None`, behaves identically to [`Self::select_run_tools`].
+    /// When a platform bundle or `platform.<p>.toolsets` override resolves, intersects with
+    /// explicit `toolset.*` disable overrides and any configured global `toolset`.
+    pub fn select_run_tools_for_platform(
+        configs: &HashMap<String, String>,
+        platform: Option<&str>,
+    ) -> Result<RunToolSelection> {
+        let Some(platform_allowed) =
+            hermes_tools::toolsets::resolve_platform_toolset_filter(platform, configs)
+        else {
+            return Self::select_run_tools(configs);
+        };
+
+        let explicit_toggle = |id: &str| -> Option<bool> {
+            configs.get(&format!("toolset.{id}")).map(|v| {
+                let t = v.trim();
+                t == "true" || t == "1"
+            })
+        };
+
+        let memory_globally_enabled = configs
+            .get("memory.memory_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+
+        let mut allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .filter(|name| {
+                if !platform_allowed.contains(*name) {
+                    return false;
+                }
+                if *name == "memory" && !memory_globally_enabled {
+                    return false;
+                }
+                let fam = tool_toggle_family(name);
+                if let Some(enabled) = explicit_toggle(fam) {
+                    return enabled;
+                }
+                true
+            })
+            .map(str::to_string)
+            .collect();
+
+        if let Some(ts_name) = hermes_tools::toolsets::configured_toolset(configs) {
+            let resolved = hermes_tools::toolsets::resolve_toolset(&ts_name)?;
+            allowed_tools
+                .retain(|name| hermes_tools::toolsets::fork_tool_in_resolved_set(&resolved, name));
+        }
+
+        let tools = Self::get_tools_schema()
+            .into_iter()
+            .filter(|t| {
+                let name = t["function"]["name"].as_str().unwrap_or("");
+                allowed_tools.contains(name)
+            })
+            .collect();
+
+        Ok(RunToolSelection {
+            tools,
+            allowed_tools,
+        })
+    }
 }

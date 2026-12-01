@@ -68,9 +68,22 @@ impl GatewayServer {
         Query(query): Query<DirQuery>,
     ) -> Json<serde_json::Value> {
         let root = query.path.unwrap_or_else(|| ".".to_string());
+        let root_path = std::path::Path::new(&root);
+        if crate::is_unsafe_unc_or_device_path(root_path) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("UNC-/Device-Pfad nicht erlaubt: {}", root),
+                "entries": []
+            }));
+        }
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        if guardrails.path_blocked(&root) {
+        let canon_blocked = std::fs::canonicalize(root_path).ok().is_some_and(|cp| {
+            let s = cp.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            guardrails.path_blocked(&s) || guardrails.path_blocked(stripped)
+        });
+        if guardrails.path_blocked(&root) || canon_blocked {
             return Json(json!({
                 "ok": false,
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", root),
@@ -103,10 +116,21 @@ impl GatewayServer {
         } else {
             std::path::PathBuf::from(&query.path)
         };
+        if crate::is_unsafe_unc_or_device_path(&resolved_path) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("UNC-/Device-Pfad nicht erlaubt: {}", resolved_path.display())
+            }));
+        }
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let resolved_str = resolved_path.to_string_lossy();
-        if guardrails.path_blocked(&resolved_str) {
+        let canon_blocked = std::fs::canonicalize(&resolved_path).ok().is_some_and(|cp| {
+            let s = cp.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            guardrails.path_blocked(&s) || guardrails.path_blocked(stripped)
+        });
+        if guardrails.path_blocked(&resolved_str) || canon_blocked {
             return Json(json!({
                 "ok": false,
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", resolved_str)

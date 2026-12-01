@@ -46,6 +46,7 @@ impl GatewayServer {
     pub fn create_router(state: AppState) -> Router {
         crate::pty_api::enrich_console_process_path();
         crate::mcp::McpManager::register_agent_bridge();
+        lifecycle::register_pty_registry_for_shutdown(&state.pty_registry);
         // K-03: Echter Cron-Scheduler — prüft alle 20 s auf fällige Jobs und führt sie
         // über den Agenten aus (früher gab es nur "run now", Jobs liefen nie automatisch).
         let cron_state = state.clone();
@@ -780,6 +781,9 @@ impl GatewayServer {
             .merge(crate::pty_api::routes())
             .merge(crate::browser_profile_api::routes())
             .merge(crate::goals_api::routes())
+            // A-15e / A-15f / A-15g / A-15h / A-16: i18n REST, Commands Registry, Dashboard, Native Plugins & Test Controller.
+            .merge(crate::i18n::routes())
+            .merge(crate::dashboard_api::routes())
             // K-01: Permissives CORS entfernt (SPA ist same-origin, Script-Clients brauchen kein CORS).
             // Eingebettete Web-UI + SPA-Fallback direkt im Gateway (für `serve`, `gateway` & `desktop`).
             .fallback(web_ui::static_or_index_handler)

@@ -718,6 +718,33 @@ enum Commands {
         #[command(subcommand)]
         action: eval_cli::RlAction,
     },
+    /// 7-Säulen-Alignment- & Harness-Verifikation (Identität, Sicherheit, Delegation, Recovery, Memory, Autonomie, Stabilität)
+    Alignment {
+        /// Optionale Säule (`identity`, `safety`, `delegation`, `recovery`, `memory`, `autonomy`, `stability` oder `1`..`7`)
+        #[arg(long)]
+        pillar: Option<String>,
+        /// Ergebnis als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
+        /// Optionaler Zielpfad für JSON-Report
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+        /// Optionaler Zielpfad für Markdown-Scorecard
+        #[arg(long)]
+        markdown: Option<std::path::PathBuf>,
+        /// Optional gegen ein echtes konfiguriertes Sprachmodell statt deterministischem Mock prüfen
+        #[arg(long)]
+        live: bool,
+        /// Modellname im `--live`-Modus (Default: aktives Modell aus Config)
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// A-16: Deterministischer Rainbow Hermes Test-Controller & Evaluations-Engine (run/trends)
+    #[command(name = "test-controller")]
+    TestController {
+        #[command(subcommand)]
+        action: TestControllerAction,
+    },
     /// Veraltetes Alias-Kommando (hidden) — zeigt eine Deprecation-Meldung
     #[command(hide = true)]
     Login {
@@ -748,6 +775,40 @@ enum Commands {
         /// TLS-Verifikation deaktivieren (nur zum Testen)
         #[arg(long)]
         insecure: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TestControllerAction {
+    /// Deterministische Test-Controller-Suite ausführen (SOUL/AGENTS/Security/Memory/Agent/Multi-Agent)
+    Run {
+        /// Deterministischer PRNG-Seed (Standard: DEFAULT_SEED)
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Ziel-Suite: all, soul, agents, security, memory, agent, multi-agent (kommagetrennt möglich)
+        #[arg(long, default_value = "all")]
+        suite: String,
+        /// Optionaler Case-ID-/Titel-Filter (Substring)
+        #[arg(long)]
+        case: Option<String>,
+        /// Reproduzierbarkeit über zwei identische Läufe bit-identisch verifizieren
+        #[arg(long)]
+        verify_repro: bool,
+        /// Optionaler Pfad für die JSONL-Trend-Historie (Standard: <hermes_home>/evals/test-controller-history.jsonl)
+        #[arg(long)]
+        history: Option<std::path::PathBuf>,
+        /// Strukturierten Report als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Historische Evaluation-Trends aus JSONL-Historie analysieren
+    Trends {
+        /// Optionaler Pfad zur JSONL-Trend-Historie
+        #[arg(long)]
+        history: Option<std::path::PathBuf>,
+        /// Trend-Analyse als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
     },
 }
 
@@ -2499,7 +2560,9 @@ async fn main() -> Result<()> {
                 disable,
             )?)
         }
-        Some(Commands::Slack { action }) => std::process::exit(platforms_cli::cmd_slack(action)?),
+        Some(Commands::Slack { action }) => {
+            std::process::exit(platforms_cli::cmd_slack_with_db(Some(&db), action)?)
+        }
         Some(Commands::Send { to, message, file, subject, mention, list_flag, quiet, json_flag }) => {
             std::process::exit(platforms_cli::cmd_send(&db, to, message, file, subject, mention, list_flag, quiet, json_flag).await?)
         }
@@ -2537,6 +2600,51 @@ async fn main() -> Result<()> {
         Some(Commands::Rl { action }) => {
             std::process::exit(eval_cli::cmd_rl(Some(agent.clone()), action).await?)
         }
+        Some(Commands::Alignment {
+            pillar,
+            json_flag,
+            output,
+            markdown,
+            live,
+            model,
+        }) => {
+            let live_model = if live {
+                Some(model.unwrap_or_else(|| "default".to_string()))
+            } else {
+                None
+            };
+            let opts = hermes_agent::alignment::AlignmentRunOptions {
+                pillar_filter: pillar,
+                live_model,
+                workspace_root: std::env::current_dir().ok(),
+            };
+            let report = hermes_agent::alignment::run_alignment_suite(&opts).await?;
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(out_path, report.to_pretty_json())?;
+            }
+            if let Some(ref md_path) = markdown {
+                if let Some(parent) = md_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(md_path, report.to_markdown())?;
+            }
+            if json_flag {
+                println!("{}", report.to_pretty_json());
+            } else {
+                println!("{}", report.to_markdown());
+            }
+            std::process::exit(if report.passed { 0 } else { 1 });
+        }
+        Some(Commands::TestController { action }) => {
+            std::process::exit(cmd_test_controller(action).await?);
+        }
         Some(Commands::Login { provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure }) => {
             std::process::exit(platforms_cli::cmd_login(provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure)?)
         }
@@ -2547,4 +2655,158 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Default JSONL trend history path for `hermes test-controller`.
+fn default_test_controller_history_path() -> std::path::PathBuf {
+    ops_cli::hermes_home()
+        .join("evals")
+        .join("test-controller-history.jsonl")
+}
+
+/// A-16: `hermes test-controller run|trends`.
+async fn cmd_test_controller(action: TestControllerAction) -> Result<i32> {
+    use hermes_agent::test_controller::{
+        DEFAULT_SEED, EvaluationEngine, TestController, TestControllerConfig, TestDomain,
+    };
+
+    match action {
+        TestControllerAction::Run {
+            seed,
+            suite,
+            case,
+            verify_repro,
+            history,
+            json_flag,
+        } => {
+            let trimmed_suite = suite.trim();
+            let domains: Vec<TestDomain> = if trimmed_suite.is_empty()
+                || trimmed_suite.eq_ignore_ascii_case("all")
+            {
+                TestDomain::ALL.to_vec()
+            } else {
+                let mut parsed = Vec::new();
+                for part in trimmed_suite.split(',') {
+                    let tok = part.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    match TestDomain::from_str_lossy(tok) {
+                        Some(d) => {
+                            if !parsed.contains(&d) {
+                                parsed.push(d);
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "✗ Ungültige Suite '{tok}' — erlaubt: all, soul, agents, security, memory, agent, multi-agent"
+                            );
+                            return Ok(2);
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    TestDomain::ALL.to_vec()
+                } else {
+                    parsed
+                }
+            };
+
+            let history_path = history.unwrap_or_else(default_test_controller_history_path);
+            let cfg = TestControllerConfig {
+                seed: seed.unwrap_or(DEFAULT_SEED),
+                model_version: "deterministic-harness-v1".to_string(),
+                domains,
+                case_filter: case.clone(),
+                history_path: Some(history_path),
+            };
+
+            let mut report = TestController::run(&cfg).await;
+            let mut repro_ok = true;
+            if verify_repro {
+                let check = TestController::verify_reproducibility(&cfg).await;
+                repro_ok = check.verified;
+                report.reproducibility_verified = Some(check.verified);
+                if !check.verified && !json_flag {
+                    eprintln!("✗ Reproduzierbarkeits-Prüfung fehlgeschlagen:");
+                    for m in &check.mismatches {
+                        eprintln!("  - {m}");
+                    }
+                }
+            }
+
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", EvaluationEngine::render_markdown_report(&report));
+            }
+
+            if case.is_some() && report.cases.is_empty() {
+                eprintln!("✗ Kein Testfall entspricht dem Filter {:?}", case);
+                return Ok(1);
+            }
+
+            if report.failures.is_empty() && repro_ok {
+                Ok(0)
+            } else {
+                Ok(1)
+            }
+        }
+        TestControllerAction::Trends { history, json_flag } => {
+            let history_path = history.unwrap_or_else(default_test_controller_history_path);
+            let points = EvaluationEngine::load_history(&history_path);
+
+            if points.is_empty() {
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "history_path": history_path.to_string_lossy(),
+                            "total_runs": 0,
+                            "latest": serde_json::Value::Null,
+                            "trend": serde_json::Value::Null,
+                            "points": [],
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Keine Test-Controller-Historie gefunden ({}). Führe zuerst `hermes test-controller run` aus.",
+                        history_path.display()
+                    );
+                }
+                return Ok(0);
+            }
+
+            let last = &points[points.len() - 1];
+            let prev = &points[..points.len().saturating_sub(1)];
+            let analysis = EvaluationEngine::compute_trends(prev, last);
+
+            if json_flag {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "history_path": history_path.to_string_lossy(),
+                        "total_runs": points.len(),
+                        "latest": last,
+                        "trend": analysis,
+                        "points": points,
+                    }))?
+                );
+            } else {
+                println!("Rainbow Hermes Test-Controller Trends ({})", history_path.display());
+                println!("  Läufe gesamt:      {}", analysis.runs_analyzed);
+                println!("  Letzter Score:     {:.2}% ({}/{} bestanden, run={})", analysis.latest_score, last.passed, last.total, last.run_id);
+                println!("  Gleitender Ø (10): {:.2}%", analysis.moving_avg_score);
+                println!("  Delta vs. Vorlauf: {:+.2}", analysis.score_delta_vs_prev);
+                println!("  Flakiness-Index:   {:.4}", analysis.flakiness_index);
+                if !analysis.per_domain_delta.is_empty() {
+                    println!("  Domänen-Deltas:");
+                    for (dom, delta) in &analysis.per_domain_delta {
+                        println!("    {:<14} {:+.2}", dom, delta);
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
 }

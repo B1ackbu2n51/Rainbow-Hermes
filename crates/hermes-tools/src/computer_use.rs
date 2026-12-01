@@ -413,9 +413,17 @@ impl WindowsComputerUseBackend {
         None
     }
 
-    fn run_ps_action(action: &str, args: &Value) -> Result<Value, String> {
+    async fn run_ps_action(action: &str, args: &Value) -> Result<Value, String> {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("hermes_cu_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).map_err(|e| format!("Tempdir Fehler: {e}"))?;
+        let _dir_guard = TempDirGuard(dir.clone());
         let ps1_path = dir.join("cu.ps1");
         let args_path = dir.join("args.json");
         let out_path = dir.join("out.json");
@@ -428,7 +436,10 @@ impl WindowsComputerUseBackend {
         std::fs::write(&args_path, serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
 
-        let res = crate::tts::tts_spawn_hidden("powershell.exe")
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -440,10 +451,13 @@ impl WindowsComputerUseBackend {
             ])
             .arg(&ps1_path)
             .arg(&args_path)
-            .arg(&out_path)
-            .output();
+            .arg(&out_path);
 
-        let parsed = match res {
+        let res = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| format!("PowerShell Computer-Use Aktion '{action}' Zeitüberschreitung nach 30s"))?;
+
+        match res {
             Ok(out) if out.status.success() => {
                 let raw = std::fs::read_to_string(&out_path)
                     .map_err(|e| format!("Computer-Use Ausgabe nicht lesbar: {e}"))?;
@@ -461,9 +475,7 @@ impl WindowsComputerUseBackend {
                 Err(if !err.is_empty() { err } else { stdout })
             }
             Err(e) => Err(format!("PowerShell Start fehlgeschlagen: {e}")),
-        };
-        let _ = std::fs::remove_dir_all(&dir);
-        parsed
+        }
     }
 }
 
@@ -527,9 +539,7 @@ impl ComputerUseBackend for WindowsComputerUseBackend {
         }
 
         let act = action.to_string();
-        let res = tokio::task::spawn_blocking(move || Self::run_ps_action(&act, &enriched))
-            .await
-            .map_err(|e| format!("Computer-Use Task Fehler: {e}"))??;
+        let res = Self::run_ps_action(&act, &enriched).await?;
 
         if action == "capture"
             && let Some(arr) = res.get("elements").and_then(Value::as_array)
@@ -558,9 +568,7 @@ impl ComputerUseBackend for WindowsComputerUseBackend {
                 "mode": "som",
                 "app": args.get("app").cloned().unwrap_or(Value::Null),
             });
-            if let Ok(cap) = tokio::task::spawn_blocking(move || Self::run_ps_action("capture", &cap_args)).await
-                && let Ok(cap_val) = cap
-            {
+            if let Ok(cap_val) = Self::run_ps_action("capture", &cap_args).await {
                 if let Some(arr) = cap_val.get("elements").and_then(Value::as_array) {
                     let mut map = self.elements.lock();
                     map.clear();
@@ -1337,10 +1345,11 @@ impl ComputerUseBackend for LinuxComputerUseBackend {
             } else {
                 return Err("Kein Linux-Screenshot-Tool gefunden (grim, scrot oder ImageMagick import erforderlich)".to_string());
             };
-            let output = tokio::process::Command::new(prog)
-                .args(&argv)
-                .output()
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.args(&argv).kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
                 .await
+                .map_err(|_| format!("{prog} Zeitüberschreitung nach 30s"))?
                 .map_err(|e| format!("{prog} fehlgeschlagen: {e}"))?;
             if !output.status.success() {
                 return Err(String::from_utf8_lossy(&output.stderr).to_string());
@@ -1356,10 +1365,11 @@ impl ComputerUseBackend for LinuxComputerUseBackend {
         }
 
         let (prog, argv) = build_linux_action_argv(action, args, None)?;
-        let output = tokio::process::Command::new(&prog)
-            .args(&argv)
-            .output()
+        let mut cmd = tokio::process::Command::new(&prog);
+        cmd.args(&argv).kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
             .await
+            .map_err(|_| format!("{prog} Zeitüberschreitung nach 30s"))?
             .map_err(|e| format!("{prog} Start fehlgeschlagen: {e}"))?;
         if !output.status.success() {
             return Err(format!(
@@ -1767,7 +1777,7 @@ mod tests {
             run_computer_use_with_backend(&json!({"action": "capture", "app": "Safari"}), &backend)
                 .await;
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["ok"].as_bool().unwrap(), true);
+        assert!(v["ok"].as_bool().unwrap());
         assert_eq!(v["screenshot_path"].as_str().unwrap(), "/tmp/shot.png");
 
         let out =

@@ -56,7 +56,7 @@ pub(crate) async fn execute_tool(
     .await
 }
 
-pub(crate) fn is_tool_error_output(out: &str) -> bool {
+pub fn is_tool_error_output(out: &str) -> bool {
     let s = out.trim();
     if s.is_empty() {
         return false;
@@ -90,16 +90,26 @@ pub(crate) fn is_tool_error_output(out: &str) -> bool {
     }
     if (s.starts_with('{') || s.starts_with('['))
         && let Ok(v) = serde_json::from_str::<Value>(s)
-        && (v.get("success").and_then(|b| b.as_bool()) == Some(false)
-            || v.get("ok").and_then(|b| b.as_bool()) == Some(false))
     {
-        return true;
+        let ok_flag = v.get("ok").and_then(|b| b.as_bool());
+        let success_flag = v.get("success").and_then(|b| b.as_bool());
+        if ok_flag == Some(false) || success_flag == Some(false) {
+            return true;
+        }
+        if ok_flag != Some(true)
+            && success_flag != Some(true)
+            && v.get("error")
+                .and_then(|e| e.as_str())
+                .is_some_and(|e| !e.trim().is_empty())
+        {
+            return true;
+        }
     }
     false
 }
 
-pub(crate) fn is_tool_failure(summary: &str, out: &str) -> bool {
-    if is_tool_error_output(out) {
+pub fn is_tool_failure(summary: &str, out: &str) -> bool {
+    if summary.trim_start().starts_with("Fehler:") || is_tool_error_output(out) {
         return true;
     }
     if summary.starts_with("Befehl: ")
@@ -115,11 +125,131 @@ pub(crate) fn is_tool_failure(summary: &str, out: &str) -> bool {
     false
 }
 
+/// A-08: Checks whether `name` is a known built-in tool schema name or an `mcp__*` bridged tool.
+pub fn is_known_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("mcp__") {
+        return true;
+    }
+    static KNOWN: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        crate::AgentLoop::get_tools_schema()
+            .into_iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    });
+    known.contains(trimmed)
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+/// A-08: Returns up to `limit` closest allowed tool names for a hallucinated/misspelled tool name.
+pub fn closest_tool_names(
+    query: &str,
+    allowed_tools: &std::collections::HashSet<String>,
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 || allowed_tools.is_empty() {
+        return Vec::new();
+    }
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(usize, usize, String)> = allowed_tools
+        .iter()
+        .map(|cand| {
+            let c = cand.to_ascii_lowercase();
+            let dist = levenshtein_distance(&q, &c);
+            let bonus_bucket = if !q.is_empty() && (c.contains(&q) || q.contains(&c)) {
+                0
+            } else if !q.is_empty()
+                && q.split('_').any(|part| part.len() >= 3 && c.contains(part))
+            {
+                1
+            } else {
+                2
+            };
+            (bonus_bucket, dist, cand.clone())
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    scored.into_iter().take(limit).map(|(_, _, name)| name).collect()
+}
+
+/// A-15g: Executes native built-in plugin post-tool hooks (`security-guidance` advisory scanner
+/// and optional `disk-cleanup` auto-tracking for ephemeral paths).
+///
+/// Returns `Some(banner)` only when non-empty security advisories are produced (never breaks
+/// benign tool output).
+pub fn run_native_plugin_post_hooks(
+    tool_name: &str,
+    args: &Value,
+    configs: &std::collections::HashMap<String, String>,
+    hermes_home: &std::path::Path,
+) -> Option<String> {
+    // 1. Optional disk-cleanup auto-tracking for safe ephemeral file writes
+    if configs
+        .get("plugin.disk-cleanup.enabled")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"))
+        && matches!(tool_name, "write_file" | "fs_write")
+        && let Some(raw_path) = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+    {
+        let p = std::path::Path::new(raw_path);
+        if crate::native_plugins::disk_cleanup::is_safe_cleanup_path(p, hermes_home)
+            && let Some(cat) = crate::native_plugins::disk_cleanup::guess_category(p)
+        {
+            let mut store =
+                crate::native_plugins::disk_cleanup::DiskCleanupStore::load(hermes_home);
+            let _ = store.track(p, cat);
+        }
+    }
+
+    // 2. security-guidance non-blocking advisory scanner (default active unless explicitly disabled)
+    let sec_enabled = configs
+        .get("plugin.security-guidance.enabled")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no"))
+        .unwrap_or(true);
+    if !sec_enabled {
+        return None;
+    }
+
+    let advisories = crate::native_plugins::security_guidance::scan_tool_call(tool_name, args);
+    if advisories.is_empty() {
+        return None;
+    }
+    crate::native_plugins::security_guidance::format_advisory_banner(&advisories)
+}
+
 /// Führt ein Werkzeug lokal aus.
 /// M-07: `allowed_tools` (Toolset-Toggles), `max_bytes` und `approval_mode` kommen jetzt aus den Einstellungen.
 /// WP-0.1: `guardrails` trägt die config-gesteuerten Permissions/Security/Browser-Regeln.
 #[allow(clippy::too_many_arguments)] // Phase 2.6 hat yolo + approval_timeout_secs hinzugefügt — bewusst flach gehalten
-pub(crate) async fn execute_tool_guarded(
+pub async fn execute_tool_guarded(
     name: &str,
     args_str: &str,
     allowed_tools: &std::collections::HashSet<String>,
@@ -154,9 +284,33 @@ pub(crate) async fn execute_tool_guarded(
     )
     .await;
 
+    let mut post_output = effective_guardrails.post_process(&raw_output);
+    if !is_tool_failure(&raw_summary, &raw_output) {
+        let parsed_args = serde_json::from_str::<Value>(args_str)
+            .ok()
+            .or_else(|| {
+                if name == "terminal_exec" {
+                    Some(json!({ "cmd": args_str.trim() }))
+                } else {
+                    hermes_tools::tool_call_parser::repair_json_args(args_str)
+                }
+            });
+        if let Some(ref parsed) = parsed_args {
+            let hermes_home = wp12_state_root();
+            if let Some(banner) =
+                run_native_plugin_post_hooks(name, parsed, live_configs.as_ref(), &hermes_home)
+            {
+                if !post_output.is_empty() {
+                    post_output.push_str("\n\n");
+                }
+                post_output.push_str(&banner);
+            }
+        }
+    }
+
     (
         effective_guardrails.redact_output(&raw_summary),
-        effective_guardrails.post_process(&raw_output),
+        post_output,
     )
 }
 
@@ -231,7 +385,7 @@ pub(crate) fn build_step_budget_hint(step: usize, max_steps: usize) -> Option<St
     }
 }
 
-pub(crate) fn tool_batch_signature(tool_calls: &[(String, String, String)]) -> String {
+pub fn tool_batch_signature(tool_calls: &[(String, String, String)]) -> String {
     let mut joined = String::new();
     for (idx, (_, name, args)) in tool_calls.iter().enumerate() {
         if idx > 0 {

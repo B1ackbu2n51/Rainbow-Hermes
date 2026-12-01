@@ -1004,6 +1004,177 @@ impl McpManager {
         specs
     }
 
+    /// Prüft MCP-HTTP-URLs auf blockierte Cloud-Metadata-Adressen (`169.254.169.254`, `169.254.170.2`,
+    /// `fd00:ec2::254`, `metadata.google.internal`, `metadata.goog`).
+    pub fn validate_mcp_http_url(url: &str) -> Result<(), String> {
+        let parsed = reqwest::Url::parse(url.trim())
+            .map_err(|e| format!("Ungültige MCP-HTTP-URL: {e}"))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => return Err(format!("Unerlaubtes MCP-HTTP-Schema: {other}")),
+        }
+        let Some(raw_host) = parsed.host_str() else {
+            return Err("MCP-HTTP-URL hat keinen Hostnamen".to_string());
+        };
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host);
+        if matches!(bare, "metadata.google.internal" | "metadata.goog" | "instance-data") {
+            return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-Host '{bare}' blockiert"));
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            let blocked_meta = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4 == std::net::Ipv4Addr::new(169, 254, 169, 254)
+                        || v4 == std::net::Ipv4Addr::new(169, 254, 170, 2)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    if let Some(mapped) = v6.to_ipv4_mapped() {
+                        mapped == std::net::Ipv4Addr::new(169, 254, 169, 254)
+                            || mapped == std::net::Ipv4Addr::new(169, 254, 170, 2)
+                    } else {
+                        v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+                    }
+                }
+            };
+            if blocked_meta {
+                return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-IP '{ip}' blockiert"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn http_jsonrpc_exchange_async(
+        id: &str,
+        entry: &McpServerEntry,
+        url: &str,
+        timeout_ms: u64,
+        call: Option<(&str, &serde_json::Value)>,
+    ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
+        Self::validate_mcp_http_url(url)?;
+        // A-12: Kein Redirect-Following, damit `Authorization: Bearer` niemals an Dritt-Hosts abfließt.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .map_err(|e| format!("MCP HTTP Client-Fehler: {e}"))?;
+
+        let mut auth_headers: Vec<(String, String)> = entry
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if entry.auth.as_deref() == Some("oauth")
+            && !auth_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            && let Some(tokens) = hermes_auth::load_mcp_tokens(id)
+            && let Some(tok) = tokens.get("access_token").and_then(|v| v.as_str())
+            && !tok.trim().is_empty()
+        {
+            auth_headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
+        }
+
+        let apply_headers = |mut rb: reqwest::RequestBuilder, session: Option<&str>| {
+            rb = rb
+                .timeout(std::time::Duration::from_millis(timeout_ms))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream");
+            for (k, v) in &auth_headers {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+            if let Some(sid) = session {
+                rb = rb.header("Mcp-Session-Id", sid);
+            }
+            rb
+        };
+
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "hermes-rust-gateway", "version": "0.1" }
+            }
+        });
+        let init_resp = apply_headers(client.post(url), None)
+            .json(&init_req)
+            .send()
+            .await
+            .map_err(|e| format!("MCP HTTP initialize fehlgeschlagen: {e}"))?;
+        let status = init_resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err(format!("Authentifizierung erforderlich (HTTP {status})"));
+        }
+        if status.is_redirection() {
+            return Err(format!("MCP HTTP Redirect abgelehnt (Status {status})"));
+        }
+        if !status.is_success() {
+            return Err(format!("MCP HTTP initialize Status {status}"));
+        }
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let init_body = init_resp.text().await.unwrap_or_default();
+        let init_json = Self::parse_http_jsonrpc(&init_body)?;
+        if let Some(err) = init_json.get("error") {
+            return Err(format!("MCP initialize abgelehnt: {err}"));
+        }
+
+        let _ = apply_headers(client.post(url), session_id.as_deref())
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .send()
+            .await;
+
+        let rpc_req = match call {
+            Some((tool_name, args)) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": if args.is_object() { args.clone() } else { serde_json::json!({}) }
+                }
+            }),
+            None => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        };
+
+        let resp = apply_headers(client.post(url), session_id.as_deref())
+            .json(&rpc_req)
+            .send()
+            .await
+            .map_err(|e| format!("MCP HTTP Anfrage fehlgeschlagen: {e}"))?;
+        if resp.status().is_redirection() {
+            return Err(format!("MCP HTTP Redirect abgelehnt (Status {})", resp.status()));
+        }
+        if !resp.status().is_success() {
+            return Err(format!("MCP HTTP Status {}", resp.status()));
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let parsed = Self::parse_http_jsonrpc(&body)?;
+        if let Some(err) = parsed.get("error") {
+            return Err(format!("MCP-Fehler: {err}"));
+        }
+        if call.is_some() {
+            let text = Self::format_mcp_call_result(&parsed["result"])?;
+            Ok((Vec::new(), Some(text)))
+        } else {
+            Ok((Self::parse_tools_list_result(&parsed), None))
+        }
+    }
+
     /// HTTP/Streamable-HTTP MCP-Handshake: `initialize` → `notifications/initialized` → `tools/list` oder `tools/call`.
     fn http_jsonrpc_exchange(
         id: &str,
@@ -1012,129 +1183,48 @@ impl McpManager {
         timeout_ms: u64,
         call: Option<(&str, &serde_json::Value)>,
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
-        let fut = async {
-            let client = hermes_tools::shared_http_client().clone();
-
-            let mut auth_headers: Vec<(String, String)> = entry
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if entry.auth.as_deref() == Some("oauth")
-                && !auth_headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                && let Some(tokens) = hermes_auth::load_mcp_tokens(id)
-                && let Some(tok) = tokens.get("access_token").and_then(|v| v.as_str())
-                && !tok.trim().is_empty()
-            {
-                auth_headers.push(("Authorization".to_string(), format!("Bearer {}", tok.trim())));
-            }
-
-            let apply_headers = |mut rb: reqwest::RequestBuilder, session: Option<&str>| {
-                rb = rb
-                    .timeout(std::time::Duration::from_millis(timeout_ms))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json, text/event-stream");
-                for (k, v) in &auth_headers {
-                    rb = rb.header(k.as_str(), v.as_str());
-                }
-                if let Some(sid) = session {
-                    rb = rb.header("Mcp-Session-Id", sid);
-                }
-                rb
-            };
-
-            let init_req = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": { "name": "hermes-rust-gateway", "version": "0.1" }
-                }
-            });
-            let init_resp = apply_headers(client.post(url), None)
-                .json(&init_req)
-                .send()
-                .await
-                .map_err(|e| format!("MCP HTTP initialize fehlgeschlagen: {e}"))?;
-            let status = init_resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(format!("Authentifizierung erforderlich (HTTP {status})"));
-            }
-            if !status.is_success() {
-                return Err(format!("MCP HTTP initialize Status {status}"));
-            }
-            let session_id = init_resp
-                .headers()
-                .get("mcp-session-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let init_body = init_resp.text().await.unwrap_or_default();
-            let init_json = Self::parse_http_jsonrpc(&init_body)?;
-            if let Some(err) = init_json.get("error") {
-                return Err(format!("MCP initialize abgelehnt: {err}"));
-            }
-
-            let _ = apply_headers(client.post(url), session_id.as_deref())
-                .json(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-                .send()
-                .await;
-
-            let rpc_req = match call {
-                Some((tool_name, args)) => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": tool_name,
-                        "arguments": if args.is_object() { args.clone() } else { serde_json::json!({}) }
-                    }
-                }),
-                None => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/list",
-                    "params": {}
-                }),
-            };
-
-            let resp = apply_headers(client.post(url), session_id.as_deref())
-                .json(&rpc_req)
-                .send()
-                .await
-                .map_err(|e| format!("MCP HTTP Anfrage fehlgeschlagen: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("MCP HTTP Status {}", resp.status()));
-            }
-            let body = resp.text().await.unwrap_or_default();
-            let parsed = Self::parse_http_jsonrpc(&body)?;
-            if let Some(err) = parsed.get("error") {
-                return Err(format!("MCP-Fehler: {err}"));
-            }
-            if call.is_some() {
-                let text = Self::format_mcp_call_result(&parsed["result"])?;
-                Ok((Vec::new(), Some(text)))
-            } else {
-                Ok((Self::parse_tools_list_result(&parsed), None))
-            }
-        };
-
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            return tokio::task::block_in_place(|| handle.block_on(fut));
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| {
+                    handle.block_on(Self::http_jsonrpc_exchange_async(
+                        id, entry, url, timeout_ms, call,
+                    ))
+                });
+            }
+            // A-20: Auf CurrentThread-Runtime (z. B. `#[tokio::test]`) panickt `block_in_place`.
+            // Stattdessen kurzlebigen Helper-OS-Thread mit eigener `current_thread`-Runtime nutzen.
+            let id_owned = id.to_string();
+            let entry_owned = entry.clone();
+            let url_owned = url.to_string();
+            let call_owned = call.map(|(n, v)| (n.to_string(), v.clone()));
+            return std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Tokio-Runtime Fehler: {e}"))?;
+                let call_ref = call_owned.as_ref().map(|(n, v)| (n.as_str(), v));
+                rt.block_on(Self::http_jsonrpc_exchange_async(
+                    &id_owned,
+                    &entry_owned,
+                    &url_owned,
+                    timeout_ms,
+                    call_ref,
+                ))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("MCP HTTP Helper-Thread fehlgeschlagen".to_string()));
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("Tokio-Runtime Fehler: {e}"))?;
-        rt.block_on(fut)
+        rt.block_on(Self::http_jsonrpc_exchange_async(
+            id, entry, url, timeout_ms, call,
+        ))
     }
 
     /// HTTP/Streamable-HTTP MCP-Handshake (`initialize` → `notifications/initialized` → `tools/list`).
-    pub(crate) fn probe_http(
+    pub fn probe_http(
         id: &str,
         entry: &McpServerEntry,
         url: &str,

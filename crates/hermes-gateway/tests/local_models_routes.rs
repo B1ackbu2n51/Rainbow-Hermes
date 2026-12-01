@@ -6,17 +6,17 @@
 //! - GET  /api/local-models/status            (shape + staged models + live-server probe)
 //! - GET  /api/local-models/hardware          (machine facts, best-effort probe)
 //! - GET  /api/local-models/catalog           (all entries priced for this machine)
-//! - POST /api/local-models/runtime/install   (unknown backend, no-command German envelope,
-//!                                             engine marker, profile scoping)
-//! - POST /api/local-models/download          (real ranged download via mock HF, assets +
-//!                                             draft, already_downloaded short-circuit, 404)
-//! - POST /api/local-models/download/pause    (mid-transfer pause → durable partial)
-//! - POST /api/local-models/download/resume   (Range resume from the durable prefix)
-//! - DELETE /api/local-models/models/{id}     (model + companion assets removed, 404)
-//! - POST /api/local-models/quickstart        (full flow: download → server → default model,
-//!                                             one-at-a-time lock)
-//! - POST /api/local-models/server            (stop/start persistence, German validation,
-//!                                             no-command envelope)
+//! - POST /api/local-models/runtime/install (unknown backend, no-command German envelope,
+//!   engine marker, profile scoping)
+//! - POST /api/local-models/download (real ranged download via mock HF, assets +
+//!   draft, already_downloaded short-circuit, 404)
+//! - POST /api/local-models/download/pause (mid-transfer pause → durable partial)
+//! - POST /api/local-models/download/resume (Range resume from the durable prefix)
+//! - DELETE /api/local-models/models/{id} (model + companion assets removed, 404)
+//! - POST /api/local-models/quickstart (full flow: download → server → default model,
+//!   one-at-a-time lock)
+//! - POST /api/local-models/server (stop/start persistence, German validation,
+//!   no-command envelope)
 //! - POST /api/local-models/eject             (409 without server, router unload with one)
 //! - POST /api/local-models/activate          (default-model roundtrip + profile scoping)
 //! - GET  /api/local-models/jobs              (flat list, active first)

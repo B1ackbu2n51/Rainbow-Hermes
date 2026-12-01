@@ -295,6 +295,7 @@ enum WorkerEvent {
 
 struct GuiState {
     default_dir: String,
+    is_upgrade: bool,
     python_found: Option<(PathBuf, String)>,
     node_found: Option<(PathBuf, String)>,
     voice_found: Option<PathBuf>,
@@ -457,6 +458,7 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
 
     let cfg = InstallConfig {
         install_dir,
+        state_root_override: None,
         create_shortcut: is_checked(ID_CHK_SHORTCUT),
         with_python: is_checked(ID_CHK_PYTHON),
         with_node: is_checked(ID_CHK_NODE),
@@ -466,6 +468,8 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
         with_ghidra: is_checked(ID_CHK_GHIDRA),
         no_extras: false,
         interactive_extras: false,
+        wait_pid: None,
+        restart_desktop: false,
     };
 
     state.installing = true;
@@ -736,11 +740,20 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(prog, PBM_SETRANGE32, 0, 100);
 
+                let initial_log = if state.is_upgrade {
+                    format!(
+                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Installieren\" klicken zum Aktualisieren.",
+                        state.default_dir
+                    )
+                } else {
+                    "Bereit zur Installation. Zielordner wählen und auf \"Installieren\" klicken."
+                        .to_string()
+                };
                 create_control(
                     hwnd,
                     h_inst,
                     "EDIT",
-                    "Bereit zur Installation. Zielordner wählen und auf \"Installieren\" klicken.",
+                    &initial_log,
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
@@ -908,10 +921,31 @@ unsafe extern "system" fn wnd_proc(
                             match res {
                                 Ok(summary) => unsafe {
                                     state.set_progress(hwnd, 100);
+                                    let mut extra = String::new();
+                                    if summary.state_backed_up > 0
+                                        && let Some(ref bdir) = summary.backup_dir
+                                    {
+                                        extra.push_str(&format!(
+                                            "\nℹ {} lokal geänderte Skill/Plugin-Dateien gesichert in: {}",
+                                            summary.state_backed_up,
+                                            bdir.display()
+                                        ));
+                                    }
+                                    if summary.cleaned_old_files > 0 {
+                                        extra.push_str(&format!(
+                                            "\nℹ {} alte .old-Backup-Dateien bereinigt.",
+                                            summary.cleaned_old_files
+                                        ));
+                                    }
+                                    if summary.hot_replaced_running {
+                                        extra.push_str(
+                                            "\nℹ Laufende Instanz wurde unterbrechungsfrei aktualisiert — Neustart aktiviert die neue Version.",
+                                        );
+                                    }
                                     state.append_log(
                                         hwnd,
                                         &format!(
-                                            "✔ Installation erfolgreich abgeschlossen ({:.1} MB, {} State-Dateien)!",
+                                            "✔ Installation erfolgreich abgeschlossen ({:.1} MB, {} State-Dateien)!{extra}",
                                             summary.total_bytes as f64 / 1_048_576.0,
                                             summary.state_written
                                         ),
@@ -976,7 +1010,11 @@ fn hide_own_console_if_standalone() {
     }
 }
 
-pub(crate) fn run_gui_installer(default_dir: &Path, state_root: &Path) -> Result<()> {
+pub(crate) fn run_gui_installer(
+    default_dir: &Path,
+    state_root: &Path,
+    is_upgrade: bool,
+) -> Result<()> {
     hide_own_console_if_standalone();
 
     unsafe {
@@ -1018,6 +1056,7 @@ pub(crate) fn run_gui_installer(default_dir: &Path, state_root: &Path) -> Result
 
     let state = Box::new(GuiState {
         default_dir: default_dir.to_string_lossy().to_string(),
+        is_upgrade,
         python_found: detect_python(),
         node_found: detect_node(state_root),
         voice_found: detect_voice_venv(state_root),

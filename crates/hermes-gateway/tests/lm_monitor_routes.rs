@@ -92,11 +92,11 @@ async fn lm_monitor_route_custom_base_url() -> Result<()> {
         // Server-Readiness abwarten.
         let mut v: Option<Value> = None;
         for _ in 0..100 {
-            if let Ok(resp) = client.get(format!("{base_url}/health")).send().await {
-                if resp.status().is_success() {
-                    v = Some(resp.json().await?);
-                    break;
-                }
+            if let Ok(resp) = client.get(format!("{base_url}/health")).send().await
+                && resp.status().is_success()
+            {
+                v = Some(resp.json().await?);
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

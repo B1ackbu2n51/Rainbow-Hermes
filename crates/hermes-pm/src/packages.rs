@@ -92,8 +92,7 @@ impl PackageMeta {
         }
         // Git ships both cmd/ (shims) and usr/bin (the real tools).
         if self.name == "git" {
-            diff.entry("PATH".to_string()).or_default();
-            let dirs = diff.get_mut("PATH").unwrap();
+            let dirs = diff.entry("PATH".to_string()).or_default();
             for sub in ["cmd", "usr/bin"] {
                 let dir = entry.join(sub);
                 if !dirs.iter().any(|d| std::path::Path::new(d) == dir) {

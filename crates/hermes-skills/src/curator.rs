@@ -263,7 +263,10 @@ impl Curator {
     /// Prune old archived skills (cleanup).
     pub fn prune_archived(&self, max_age_days: u64) -> Result<Vec<String>> {
         let archive_dir = self.skills_dir.join(crate::store::ARCHIVE_DIR);
-        if !archive_dir.exists() {
+        let Ok(archive_meta) = std::fs::symlink_metadata(&archive_dir) else {
+            return Ok(Vec::new());
+        };
+        if archive_meta.file_type().is_symlink() || !archive_meta.is_dir() {
             return Ok(Vec::new());
         }
 
@@ -272,14 +275,42 @@ impl Curator {
 
         for entry in archive_dir.read_dir()? {
             let entry = entry?;
-            let metadata = entry.metadata()?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            let is_reparse_or_symlink = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    ft.is_symlink()
+                        || std::fs::symlink_metadata(&path)
+                            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                            .unwrap_or(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    ft.is_symlink()
+                }
+            };
+            if is_reparse_or_symlink {
+                // Never follow symlinks/junctions out of the archive directory.
+                if std::fs::remove_file(&path).is_err() {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&path)?;
             if let Ok(modified) = metadata.modified() {
                 // SystemTime → DateTime<Utc>.
                 let duration = modified.duration_since(std::time::UNIX_EPOCH)?;
                 let mod_dt = DateTime::<Utc>::from_timestamp(duration.as_secs() as i64, 0);
                 if let Some(mod_dt) = mod_dt && mod_dt < cutoff {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    std::fs::remove_dir_all(entry.path())?;
+                    if ft.is_dir() {
+                        std::fs::remove_dir_all(&path)?;
+                    } else {
+                        std::fs::remove_file(&path)?;
+                    }
                     pruned.push(name);
                 }
             }
