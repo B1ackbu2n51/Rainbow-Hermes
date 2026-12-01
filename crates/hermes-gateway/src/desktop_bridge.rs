@@ -2,10 +2,91 @@
 //! `drive_preview`, `read_preview`, `read_terminal`, `set_theme`, `gui_tour`) und dem
 //! Desktop-Event-Bus + Preview-Snapshot-Store.
 
+use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
+
+/// Callback registered by `hermes-desktop` so the SPA can invoke native desktop shell actions
+/// over authenticated loopback HTTP (`/api/desktop/*`) without exposing `window.__TAURI__`.
+pub type DesktopBridgeFn = Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
+
+static DESKTOP_SHELL_BRIDGE: RwLock<Option<DesktopBridgeFn>> = RwLock::new(None);
+
+/// Registers the native desktop shell bridge callback for `/api/desktop/*` routes.
+pub fn register_desktop_bridge(handler: DesktopBridgeFn) {
+    let mut slot = DESKTOP_SHELL_BRIDGE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(handler);
+}
+
+/// Clears any registered native desktop shell bridge callback (primarily for isolated tests).
+pub fn clear_desktop_bridge() {
+    let mut slot = DESKTOP_SHELL_BRIDGE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+}
+
+/// Invokes the registered desktop shell bridge if present.
+pub fn invoke_desktop_bridge(action: &str, payload: Value) -> Option<Result<Value, String>> {
+    let handler = {
+        let slot = DESKTOP_SHELL_BRIDGE
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(Arc::clone)
+    }?;
+    Some(handler(action, payload))
+}
+
+fn map_bridge_result(res: Option<Result<Value, String>>, fallback: Value) -> Json<Value> {
+    match res {
+        None => Json(fallback),
+        Some(Ok(mut val)) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("ok".to_string()).or_insert(Value::Bool(true));
+                Json(val)
+            } else {
+                Json(json!({ "ok": true, "result": val }))
+            }
+        }
+        Some(Err(err)) => Json(json!({ "ok": false, "error": err })),
+    }
+}
+
+/// `POST /api/desktop/window/open` — requests opening a native auxiliary desktop window.
+pub async fn desktop_window_open_handler(Json(body): Json<Value>) -> Json<Value> {
+    map_bridge_result(
+        invoke_desktop_bridge("open_aux_window", body),
+        json!({ "ok": false, "fallback": true }),
+    )
+}
+
+/// `POST /api/desktop/window/close` — requests closing a native auxiliary desktop window.
+pub async fn desktop_window_close_handler(Json(body): Json<Value>) -> Json<Value> {
+    map_bridge_result(
+        invoke_desktop_bridge("close_aux_window", body),
+        json!({ "ok": false, "fallback": true }),
+    )
+}
+
+/// `POST /api/desktop/quick-relay` — relays a quick-prompt payload to the native desktop shell.
+pub async fn desktop_quick_relay_handler(Json(body): Json<Value>) -> Json<Value> {
+    map_bridge_result(
+        invoke_desktop_bridge("relay_quick_prompt", body),
+        json!({ "ok": false, "fallback": true }),
+    )
+}
+
+/// `GET /api/desktop/info` — reports native shell metadata (or headless gateway-http fallback).
+pub async fn desktop_info_handler() -> Json<Value> {
+    map_bridge_result(
+        invoke_desktop_bridge("get_desktop_info", json!({})),
+        json!({ "ok": true, "native_shell": "gateway-http" }),
+    )
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreviewSnapshot {

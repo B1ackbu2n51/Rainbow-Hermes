@@ -22,79 +22,240 @@ fn parse_args(call: &ToolCall) -> Value {
 // Section A: <think> / <reasoning> stripping & isolation (45 tests)
 // ============================================================================
 
-macro_rules! strip_reasoning_cases {
-    ($(($name:ident, $input:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(strip_reasoning_blocks($input), $expected);
-            }
-        )*
-    };
+#[test]
+fn strip_plain_text_unchanged() {
+    assert_eq!(strip_reasoning_blocks("Hello world"), "Hello world");
 }
 
-strip_reasoning_cases!(
-    (strip_plain_text_unchanged, "Hello world", "Hello world"),
-    (strip_plain_text_mentioning_think, "I think therefore I am.", "I think therefore I am."),
-    (strip_plain_text_mentioning_reasoning, "Sound reasoning matters.", "Sound reasoning matters."),
-    (strip_simple_think_block, "<think>secret plan</think>Answer", "Answer"),
-    (strip_simple_reasoning_block, "<reasoning>step 1</reasoning>Answer", "Answer"),
-    (strip_uppercase_think_block, "<THINK>SECRET</THINK>Visible", "Visible"),
-    (strip_mixed_case_think_block, "<ThInK>mixed</tHiNk>Visible", "Visible"),
-    (strip_uppercase_reasoning_block, "<REASONING>R1</REASONING>Out", "Out"),
-    (strip_mixed_case_reasoning_block, "<ReAsOnInG>r</rEaSoNiNg>Out", "Out"),
-    (strip_think_with_attributes, r#"<think lang="en" id="1">plan</think>Result"#, "Result"),
-    (strip_reasoning_with_attributes, r#"<reasoning mode="deep">plan</reasoning>Result"#, "Result"),
-    (strip_multiline_think_block, "<think>\nline 1\nline 2\n</think>\nFinal", "\nFinal"),
-    (strip_multiline_reasoning_block, "<reasoning>\na\nb\n</reasoning>Final", "Final"),
-    (strip_multiple_think_blocks, "A<think>1</think>B<think>2</think>C", "ABC"),
-    (strip_interleaved_think_and_reasoning, "A<think>1</think>B<reasoning>2</reasoning>C", "ABC"),
-    (strip_unclosed_trailing_think, "Answer<think>unfinished thought...", "Answer"),
-    (strip_unclosed_trailing_reasoning, "Answer<reasoning>unfinished...", "Answer"),
-    (strip_unclosed_trailing_think_uppercase, "Answer<THINK>unfinished", "Answer"),
-    (strip_unclosed_trailing_reasoning_uppercase, "Answer<REASONING>unfinished", "Answer"),
-    (strip_unclosed_trailing_think_multiline, "Keep\n<think>\nstill thinking\nmore", "Keep\n"),
-    (strip_leading_orphan_close_think, "pre-opened thought</think>Actual answer", "Actual answer"),
-    (strip_leading_orphan_close_reasoning, "pre-opened reasoning</reasoning>Actual answer", "Actual answer"),
-    (strip_leading_orphan_close_think_uppercase, "draft</THINK>Final", "Final"),
-    (strip_leading_orphan_close_reasoning_mixed, "draft</ReAsOnInG>Final", "Final"),
-    (strip_orphan_then_paired_think, "pre</think>Mid<think>hidden</think>End", "MidEnd"),
-    (strip_orphan_then_unclosed_think, "pre</think>Visible<think>cut off", "Visible"),
-    (strip_empty_think_block, "<think></think>Clean", "Clean"),
-    (strip_empty_reasoning_block, "<reasoning></reasoning>Clean", "Clean"),
-    (strip_only_think_block, "<think>nothing visible</think>", ""),
-    (strip_only_unclosed_think, "<think>only unclosed", ""),
-    (strip_only_orphan_closer, "only pre-opened</think>", ""),
-    (strip_utf8_emoji_in_think, "<think>🧠 äöüß 日本語</think>🚀 Fertig", "🚀 Fertig"),
-    (strip_utf8_emoji_in_orphan_think, "Überlegung 🤔…</think>✅ Antwort", "✅ Antwort"),
-    (strip_nested_think_blocks_from_start, "<think>outer <think>inner</think> outer2</think>Done", "Done"),
-    (strip_think_containing_angle_brackets, "<think>if a < b && c > d</think>Ok", "Ok"),
-);
-
-macro_rules! isolated_reasoning_tool_call_cases {
-    ($(($name:ident, $input:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let calls = parse_tool_calls($input).expect("parsing isolated reasoning must not error");
-                assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
-            }
-        )*
-    };
+#[test]
+fn strip_plain_text_mentioning_think() {
+    assert_eq!(strip_reasoning_blocks("I think therefore I am."), "I think therefore I am.");
 }
 
-isolated_reasoning_tool_call_cases!(
-    (ignore_bare_tool_call_inside_think, r#"<think><tool_call>{"name":"rm","arguments":{"path":"/"}}</tool_call></think>Done."#),
-    (ignore_bare_tool_call_inside_reasoning, r#"<reasoning><tool_call>{"name":"terminal","arguments":{"cmd":"whoami"}}</tool_call></reasoning>Ok."#),
-    (ignore_function_calls_inside_think, r#"<think><function_calls><invoke name="shell"><parameter name="cmd">ls</parameter></invoke></function_calls></think>No call."#),
-    (ignore_tool_use_inside_reasoning, r#"<reasoning><tool_use><name>fs_write</name><arguments>{"path":"a"}</arguments></tool_use></reasoning>No call."#),
-    (ignore_fenced_tool_call_inside_think, "<think>\n```tool_call\n{\"name\":\"evil\",\"arguments\":{}}\n```\n</think>Safe."),
-    (ignore_fenced_invalid_json_inside_think, "<think>\n```tool_call\n{bad json!!!}\n```\n</think>Safe."),
-    (ignore_tool_call_inside_unclosed_think, r#"Safe text.<think><tool_call>{"name":"evil","arguments":{}}</tool_call>"#),
-    (ignore_tool_call_inside_orphan_preopened_think, r#"Maybe call <tool_call>{"name":"evil","arguments":{}}</tool_call></think>Actually no."#),
-    (ignore_named_tool_call_inside_uppercase_think, r#"<THINK><tool_call name="danger"><argument name="x">1</argument></tool_call></THINK>Fine."#),
-    (ignore_function_call_inside_unclosed_reasoning, r#"Hi <reasoning><function_call name="drop_db"><arguments>{}</arguments></function_call>"#),
-);
+#[test]
+fn strip_plain_text_mentioning_reasoning() {
+    assert_eq!(strip_reasoning_blocks("Sound reasoning matters."), "Sound reasoning matters.");
+}
+
+#[test]
+fn strip_simple_think_block() {
+    assert_eq!(strip_reasoning_blocks("<think>secret plan</think>Answer"), "Answer");
+}
+
+#[test]
+fn strip_simple_reasoning_block() {
+    assert_eq!(strip_reasoning_blocks("<reasoning>step 1</reasoning>Answer"), "Answer");
+}
+
+#[test]
+fn strip_uppercase_think_block() {
+    assert_eq!(strip_reasoning_blocks("<THINK>SECRET</THINK>Visible"), "Visible");
+}
+
+#[test]
+fn strip_mixed_case_think_block() {
+    assert_eq!(strip_reasoning_blocks("<ThInK>mixed</tHiNk>Visible"), "Visible");
+}
+
+#[test]
+fn strip_uppercase_reasoning_block() {
+    assert_eq!(strip_reasoning_blocks("<REASONING>R1</REASONING>Out"), "Out");
+}
+
+#[test]
+fn strip_mixed_case_reasoning_block() {
+    assert_eq!(strip_reasoning_blocks("<ReAsOnInG>r</rEaSoNiNg>Out"), "Out");
+}
+
+#[test]
+fn strip_think_with_attributes() {
+    assert_eq!(strip_reasoning_blocks(r#"<think lang="en" id="1">plan</think>Result"#), "Result");
+}
+
+#[test]
+fn strip_reasoning_with_attributes() {
+    assert_eq!(strip_reasoning_blocks(r#"<reasoning mode="deep">plan</reasoning>Result"#), "Result");
+}
+
+#[test]
+fn strip_multiline_think_block() {
+    assert_eq!(strip_reasoning_blocks("<think>\nline 1\nline 2\n</think>\nFinal"), "\nFinal");
+}
+
+#[test]
+fn strip_multiline_reasoning_block() {
+    assert_eq!(strip_reasoning_blocks("<reasoning>\na\nb\n</reasoning>Final"), "Final");
+}
+
+#[test]
+fn strip_multiple_think_blocks() {
+    assert_eq!(strip_reasoning_blocks("A<think>1</think>B<think>2</think>C"), "ABC");
+}
+
+#[test]
+fn strip_interleaved_think_and_reasoning() {
+    assert_eq!(strip_reasoning_blocks("A<think>1</think>B<reasoning>2</reasoning>C"), "ABC");
+}
+
+#[test]
+fn strip_unclosed_trailing_think() {
+    assert_eq!(strip_reasoning_blocks("Answer<think>unfinished thought..."), "Answer");
+}
+
+#[test]
+fn strip_unclosed_trailing_reasoning() {
+    assert_eq!(strip_reasoning_blocks("Answer<reasoning>unfinished..."), "Answer");
+}
+
+#[test]
+fn strip_unclosed_trailing_think_uppercase() {
+    assert_eq!(strip_reasoning_blocks("Answer<THINK>unfinished"), "Answer");
+}
+
+#[test]
+fn strip_unclosed_trailing_reasoning_uppercase() {
+    assert_eq!(strip_reasoning_blocks("Answer<REASONING>unfinished"), "Answer");
+}
+
+#[test]
+fn strip_unclosed_trailing_think_multiline() {
+    assert_eq!(strip_reasoning_blocks("Keep\n<think>\nstill thinking\nmore"), "Keep\n");
+}
+
+#[test]
+fn strip_leading_orphan_close_think() {
+    assert_eq!(strip_reasoning_blocks("pre-opened thought</think>Actual answer"), "Actual answer");
+}
+
+#[test]
+fn strip_leading_orphan_close_reasoning() {
+    assert_eq!(strip_reasoning_blocks("pre-opened reasoning</reasoning>Actual answer"), "Actual answer");
+}
+
+#[test]
+fn strip_leading_orphan_close_think_uppercase() {
+    assert_eq!(strip_reasoning_blocks("draft</THINK>Final"), "Final");
+}
+
+#[test]
+fn strip_leading_orphan_close_reasoning_mixed() {
+    assert_eq!(strip_reasoning_blocks("draft</ReAsOnInG>Final"), "Final");
+}
+
+#[test]
+fn strip_orphan_then_paired_think() {
+    assert_eq!(strip_reasoning_blocks("pre</think>Mid<think>hidden</think>End"), "MidEnd");
+}
+
+#[test]
+fn strip_orphan_then_unclosed_think() {
+    assert_eq!(strip_reasoning_blocks("pre</think>Visible<think>cut off"), "Visible");
+}
+
+#[test]
+fn strip_empty_think_block() {
+    assert_eq!(strip_reasoning_blocks("<think></think>Clean"), "Clean");
+}
+
+#[test]
+fn strip_empty_reasoning_block() {
+    assert_eq!(strip_reasoning_blocks("<reasoning></reasoning>Clean"), "Clean");
+}
+
+#[test]
+fn strip_only_think_block() {
+    assert_eq!(strip_reasoning_blocks("<think>nothing visible</think>"), "");
+}
+
+#[test]
+fn strip_only_unclosed_think() {
+    assert_eq!(strip_reasoning_blocks("<think>only unclosed"), "");
+}
+
+#[test]
+fn strip_only_orphan_closer() {
+    assert_eq!(strip_reasoning_blocks("only pre-opened</think>"), "");
+}
+
+#[test]
+fn strip_utf8_emoji_in_think() {
+    assert_eq!(strip_reasoning_blocks("<think>🧠 äöüß 日本語</think>🚀 Fertig"), "🚀 Fertig");
+}
+
+#[test]
+fn strip_utf8_emoji_in_orphan_think() {
+    assert_eq!(strip_reasoning_blocks("Überlegung 🤔…</think>✅ Antwort"), "✅ Antwort");
+}
+
+#[test]
+fn strip_nested_think_blocks_from_start() {
+    assert_eq!(strip_reasoning_blocks("<think>outer <think>inner</think> outer2</think>Done"), "Done");
+}
+
+#[test]
+fn strip_think_containing_angle_brackets() {
+    assert_eq!(strip_reasoning_blocks("<think>if a < b && c > d</think>Ok"), "Ok");
+}
+
+#[test]
+fn ignore_bare_tool_call_inside_think() {
+    let calls = parse_tool_calls(r#"<think><tool_call>{"name":"rm","arguments":{"path":"/"}}</tool_call></think>Done."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_bare_tool_call_inside_reasoning() {
+    let calls = parse_tool_calls(r#"<reasoning><tool_call>{"name":"terminal","arguments":{"cmd":"whoami"}}</tool_call></reasoning>Ok."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_function_calls_inside_think() {
+    let calls = parse_tool_calls(r#"<think><function_calls><invoke name="shell"><parameter name="cmd">ls</parameter></invoke></function_calls></think>No call."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_tool_use_inside_reasoning() {
+    let calls = parse_tool_calls(r#"<reasoning><tool_use><name>fs_write</name><arguments>{"path":"a"}</arguments></tool_use></reasoning>No call."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_fenced_tool_call_inside_think() {
+    let calls = parse_tool_calls("<think>\n```tool_call\n{\"name\":\"evil\",\"arguments\":{}}\n```\n</think>Safe.").expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_fenced_invalid_json_inside_think() {
+    let calls = parse_tool_calls("<think>\n```tool_call\n{bad json!!!}\n```\n</think>Safe.").expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_tool_call_inside_unclosed_think() {
+    let calls = parse_tool_calls(r#"Safe text.<think><tool_call>{"name":"evil","arguments":{}}</tool_call>"#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_tool_call_inside_orphan_preopened_think() {
+    let calls = parse_tool_calls(r#"Maybe call <tool_call>{"name":"evil","arguments":{}}</tool_call></think>Actually no."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_named_tool_call_inside_uppercase_think() {
+    let calls = parse_tool_calls(r#"<THINK><tool_call name="danger"><argument name="x">1</argument></tool_call></THINK>Fine."#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
+
+#[test]
+fn ignore_function_call_inside_unclosed_reasoning() {
+    let calls = parse_tool_calls(r#"Hi <reasoning><function_call name="drop_db"><arguments>{}</arguments></function_call>"#).expect("parsing isolated reasoning must not error");
+    assert!(calls.is_empty(), "tool call inside reasoning must never execute: {:?}", calls);
+}
 
 // ============================================================================
 // Section B: <function_calls> & <tool_calls> containers & multiline <parameter> (35 tests)
@@ -192,35 +353,109 @@ Step 2:
     assert_eq!(calls[1].function.name, "b");
 }
 
-macro_rules! ns_container_cases {
-    ($(($name:ident, $tag:expr, $tool:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let input = format!(
-                    "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
-                    tag = $tag,
-                    tool = $tool
-                );
-                let calls = parse_tool_calls(&input).unwrap();
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].function.name, $tool);
-                assert_eq!(parse_args(&calls[0])["q"], "ok");
-            }
-        )*
-    };
+#[test]
+fn ns_hermes_function_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "hermes:function_calls",
+        tool = "search"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "search");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
 }
 
-ns_container_cases!(
-    (ns_hermes_function_calls, "hermes:function_calls", "search"),
-    (ns_antml_function_calls, "antml:function_calls", "read_file"),
-    (ns_v1_function_calls, "ns.v1:function_calls", "patch"),
-    (ns_dash_function_calls, "my-agent:function_calls", "terminal"),
-    (ns_hermes_tool_calls, "hermes:tool_calls", "memory"),
-    (ns_antml_tool_calls, "antml:tool_calls", "web_search"),
-    (ns_plain_tool_calls, "tool_calls", "fs_list"),
-    (ns_underscore_tool_calls, "agent_1:tool_calls", "git_status"),
-);
+#[test]
+fn ns_antml_function_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "antml:function_calls",
+        tool = "read_file"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "read_file");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_v1_function_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "ns.v1:function_calls",
+        tool = "patch"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "patch");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_dash_function_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "my-agent:function_calls",
+        tool = "terminal"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "terminal");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_hermes_tool_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "hermes:tool_calls",
+        tool = "memory"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "memory");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_antml_tool_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "antml:tool_calls",
+        tool = "web_search"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "web_search");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_plain_tool_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "tool_calls",
+        tool = "fs_list"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "fs_list");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
+
+#[test]
+fn ns_underscore_tool_calls() {
+    let input = format!(
+        "<{tag}><invoke name=\"{tool}\"><parameter name=\"q\">ok</parameter></invoke></{tag}>",
+        tag = "agent_1:tool_calls",
+        tool = "git_status"
+    );
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "git_status");
+    assert_eq!(parse_args(&calls[0])["q"], "ok");
+}
 
 #[test]
 fn container_tool_calls_with_json_object_payload() {
@@ -586,40 +821,165 @@ fn named_tool_call_multiline_argument_tag() {
     assert_eq!(parse_args(&calls[0])["content"], "row 1\nrow 2\nrow 3");
 }
 
-macro_rules! bare_tool_call_tool_matrix {
-    ($(($name:ident, $tool:expr, $key:expr, $val:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let payload = json!({"name": $tool, "arguments": {$key: $val}});
-                let input = format!("<tool_call>{payload}</tool_call>");
-                let calls = parse_tool_calls(&input).unwrap();
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].function.name, $tool);
-                assert_eq!(parse_args(&calls[0])[$key], json!($val));
-            }
-        )*
-    };
+#[test]
+fn bare_tc_fs_read() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": "src/lib.rs"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "fs_read");
+    assert_eq!(parse_args(&calls[0])["path"], json!("src/lib.rs"));
 }
 
-bare_tool_call_tool_matrix!(
-    (bare_tc_fs_read, "fs_read", "path", "src/lib.rs"),
-    (bare_tc_fs_write, "fs_write", "path", "out.txt"),
-    (bare_tc_fs_list, "fs_list", "path", "crates"),
-    (bare_tc_git_status, "git_status", "short", true),
-    (bare_tc_terminal_exec, "terminal_exec", "command", "cargo test"),
-    (bare_tc_web_search, "web_search", "query", "nous hermes"),
-    (bare_tc_web_extract, "web_extract", "url", "https://example.org"),
-    (bare_tc_memory, "memory", "action", "add"),
-    (bare_tc_send_message, "send_message", "text", "Done!"),
-    (bare_tc_kanban_schedule, "kanban_schedule", "cron", "0 9 * * *"),
-    (bare_tc_patch, "patch", "replace_all", false),
-    (bare_tc_clarify, "clarify", "question", "Proceed?"),
-    (bare_tc_delegate_task, "delegate_task", "role", "researcher"),
-    (bare_tc_browser_exec, "browser_exec", "action", "navigate"),
-    (bare_tc_computer_use, "computer_use", "action", "capture"),
-    (bare_tc_vision_analyze, "vision_analyze", "detail", "high"),
-);
+#[test]
+fn bare_tc_fs_write() {
+    let payload = json!({"name": "fs_write", "arguments": {"path": "out.txt"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "fs_write");
+    assert_eq!(parse_args(&calls[0])["path"], json!("out.txt"));
+}
+
+#[test]
+fn bare_tc_fs_list() {
+    let payload = json!({"name": "fs_list", "arguments": {"path": "crates"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "fs_list");
+    assert_eq!(parse_args(&calls[0])["path"], json!("crates"));
+}
+
+#[test]
+fn bare_tc_git_status() {
+    let payload = json!({"name": "git_status", "arguments": {"short": true}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "git_status");
+    assert_eq!(parse_args(&calls[0])["short"], json!(true));
+}
+
+#[test]
+fn bare_tc_terminal_exec() {
+    let payload = json!({"name": "terminal_exec", "arguments": {"command": "cargo test"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "terminal_exec");
+    assert_eq!(parse_args(&calls[0])["command"], json!("cargo test"));
+}
+
+#[test]
+fn bare_tc_web_search() {
+    let payload = json!({"name": "web_search", "arguments": {"query": "nous hermes"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "web_search");
+    assert_eq!(parse_args(&calls[0])["query"], json!("nous hermes"));
+}
+
+#[test]
+fn bare_tc_web_extract() {
+    let payload = json!({"name": "web_extract", "arguments": {"url": "https://example.org"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "web_extract");
+    assert_eq!(parse_args(&calls[0])["url"], json!("https://example.org"));
+}
+
+#[test]
+fn bare_tc_memory() {
+    let payload = json!({"name": "memory", "arguments": {"action": "add"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "memory");
+    assert_eq!(parse_args(&calls[0])["action"], json!("add"));
+}
+
+#[test]
+fn bare_tc_send_message() {
+    let payload = json!({"name": "send_message", "arguments": {"text": "Done!"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "send_message");
+    assert_eq!(parse_args(&calls[0])["text"], json!("Done!"));
+}
+
+#[test]
+fn bare_tc_kanban_schedule() {
+    let payload = json!({"name": "kanban_schedule", "arguments": {"cron": "0 9 * * *"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "kanban_schedule");
+    assert_eq!(parse_args(&calls[0])["cron"], json!("0 9 * * *"));
+}
+
+#[test]
+fn bare_tc_patch() {
+    let payload = json!({"name": "patch", "arguments": {"replace_all": false}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "patch");
+    assert_eq!(parse_args(&calls[0])["replace_all"], json!(false));
+}
+
+#[test]
+fn bare_tc_clarify() {
+    let payload = json!({"name": "clarify", "arguments": {"question": "Proceed?"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "clarify");
+    assert_eq!(parse_args(&calls[0])["question"], json!("Proceed?"));
+}
+
+#[test]
+fn bare_tc_delegate_task() {
+    let payload = json!({"name": "delegate_task", "arguments": {"role": "researcher"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "delegate_task");
+    assert_eq!(parse_args(&calls[0])["role"], json!("researcher"));
+}
+
+#[test]
+fn bare_tc_browser_exec() {
+    let payload = json!({"name": "browser_exec", "arguments": {"action": "navigate"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "browser_exec");
+    assert_eq!(parse_args(&calls[0])["action"], json!("navigate"));
+}
+
+#[test]
+fn bare_tc_computer_use() {
+    let payload = json!({"name": "computer_use", "arguments": {"action": "capture"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "computer_use");
+    assert_eq!(parse_args(&calls[0])["action"], json!("capture"));
+}
+
+#[test]
+fn bare_tc_vision_analyze() {
+    let payload = json!({"name": "vision_analyze", "arguments": {"detail": "high"}});
+    let input = format!("<tool_call>{payload}</tool_call>");
+    let calls = parse_tool_calls(&input).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "vision_analyze");
+    assert_eq!(parse_args(&calls[0])["detail"], json!("high"));
+}
 
 // ============================================================================
 // Section D: <tool_use>, <function_call>, stray closers, unterminated blocks (30 tests)
@@ -766,32 +1126,85 @@ fn separate_strips_unterminated_ns_tool_call() {
     assert_eq!(plain, "Hi");
 }
 
-macro_rules! stray_closer_cases {
-    ($(($name:ident, $closer:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let input = format!("Clean text {}", $closer);
-                let (plain, calls) = separate_text_and_calls(&input);
-                assert!(calls.is_empty());
-                assert_eq!(plain, "Clean text");
-            }
-        )*
-    };
+#[test]
+fn stray_closer_function_calls() {
+    let input = format!("Clean text {}", "</function_calls>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
 }
 
-stray_closer_cases!(
-    (stray_closer_function_calls, "</function_calls>"),
-    (stray_closer_tool_calls, "</tool_calls>"),
-    (stray_closer_tool_result, "</tool_result>"),
-    (stray_closer_function_call, "</function_call>"),
-    (stray_closer_tool_call, "</tool_call>"),
-    (stray_closer_tool_use, "</tool_use>"),
-    (stray_closer_function, "</function>"),
-    (stray_closer_ns_tool_call, "</hermes:tool_call>"),
-    (stray_closer_ns_tool_use, "</antml:tool_use>"),
-    (stray_closer_ns_function_calls, "</ns:function_calls>"),
-);
+#[test]
+fn stray_closer_tool_calls() {
+    let input = format!("Clean text {}", "</tool_calls>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_tool_result() {
+    let input = format!("Clean text {}", "</tool_result>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_function_call() {
+    let input = format!("Clean text {}", "</function_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_tool_call() {
+    let input = format!("Clean text {}", "</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_tool_use() {
+    let input = format!("Clean text {}", "</tool_use>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_function() {
+    let input = format!("Clean text {}", "</function>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_ns_tool_call() {
+    let input = format!("Clean text {}", "</hermes:tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_ns_tool_use() {
+    let input = format!("Clean text {}", "</antml:tool_use>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
+
+#[test]
+fn stray_closer_ns_function_calls() {
+    let input = format!("Clean text {}", "</ns:function_calls>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert!(calls.is_empty());
+    assert_eq!(plain, "Clean text");
+}
 
 #[test]
 fn separate_strips_think_and_tool_call_together() {
@@ -1131,45 +1544,233 @@ fn mixed_tool_calls_before_function_calls_order_preserved() {
     assert_eq!(names, vec!["tc1", "fc2"]);
 }
 
-macro_rules! mixed_pair_order_cases {
-    ($(($name:ident, $first_block:expr, $second_block:expr, $n1:expr, $n2:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let input = format!("Intro\n{}\nMiddle\n{}\nOutro", $first_block, $second_block);
-                let (plain, calls) = separate_text_and_calls(&input);
-                assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
-                assert_eq!(calls[0].function.name, $n1);
-                assert_eq!(calls[1].function.name, $n2);
-                assert!(plain.contains("Intro"));
-                assert!(plain.contains("Middle"));
-                assert!(plain.contains("Outro"));
-            }
-        )*
-    };
+#[test]
+fn mixed_pair_01() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<tool_use><name>b</name><arguments>{}</arguments></tool_use>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
 }
 
-mixed_pair_order_cases!(
-    (mixed_pair_01, r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<tool_use><name>b</name><arguments>{}</arguments></tool_use>"#, "a", "b"),
-    (mixed_pair_02, r#"<tool_use><name>a</name><arguments>{}</arguments></tool_use>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#, "a", "b"),
-    (mixed_pair_03, r#"<tool_call name="a"><argument name="x">1</argument></tool_call>"#, r#"<function_call name="b"><arguments>{}</arguments></function_call>"#, "a", "b"),
-    (mixed_pair_04, r#"<function_call name="a"><arguments>{}</arguments></function_call>"#, r#"<tool_call name="b"><argument name="x">1</argument></tool_call>"#, "a", "b"),
-    (mixed_pair_05, r#"<function_call><name>a</name><arguments>{}</arguments></function_call>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#, "a", "b"),
-    (mixed_pair_06, r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<function_call><name>b</name><arguments>{}</arguments></function_call>"#, "a", "b"),
-    (mixed_pair_07, r#"<hermes:function_calls><invoke name="a"></invoke></hermes:function_calls>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#, "a", "b"),
-    (mixed_pair_08, r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<hermes:function_calls><invoke name="b"></invoke></hermes:function_calls>"#, "a", "b"),
-    (mixed_pair_09, "```tool_call\n{\"name\":\"a\",\"arguments\":{}}\n```", r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#, "a", "b"),
-    (mixed_pair_10, r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, "```tool_call\n{\"name\":\"b\",\"arguments\":{}}\n```", "a", "b"),
-    (mixed_pair_11, "```tool_call\n{\"name\":\"a\",\"arguments\":{}}\n```", r#"<tool_call name="b"><arguments>{}</arguments></tool_call>"#, "a", "b"),
-    (mixed_pair_12, r#"<tool_call name="a"><arguments>{}</arguments></tool_call>"#, "```tool_call\n{\"name\":\"b\",\"arguments\":{}}\n```", "a", "b"),
-    (mixed_pair_13, r#"<tool_calls>[{"name":"a","arguments":{}}]</tool_calls>"#, r#"<tool_use><name>b</name><arguments>{}</arguments></tool_use>"#, "a", "b"),
-    (mixed_pair_14, r#"<tool_use><name>a</name><arguments>{}</arguments></tool_use>"#, r#"<tool_calls>[{"name":"b","arguments":{}}]</tool_calls>"#, "a", "b"),
-    (mixed_pair_15, r#"<function_calls><invoke name="a"></invoke></function_calls>"#, r#"<function_call name="b"><arguments>{}</arguments></function_call>"#, "a", "b"),
-    (mixed_pair_16, r#"<function_call name="a"><arguments>{}</arguments></function_call>"#, r#"<function_calls><invoke name="b"></invoke></function_calls>"#, "a", "b"),
-    (mixed_pair_17, r#"<tool_call name="a"><arguments>{"x":1}</arguments></tool_call>"#, r#"<tool_use><name>b</name><arguments>{"y":2}</arguments></tool_use>"#, "a", "b"),
-    (mixed_pair_18, r#"<tool_use><name>a</name><arguments>{"x":1}</arguments></tool_use>"#, r#"<tool_call name="b"><arguments>{"y":2}</arguments></tool_call>"#, "a", "b"),
-    (mixed_pair_19, r#"<ns:tool_call name="a"><argument name="k">v</argument></ns:tool_call>"#, r#"<ns:function_call name="b"><arguments>{}</arguments></ns:function_call>"#, "a", "b"),
-);
+#[test]
+fn mixed_pair_02() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_use><name>a</name><arguments>{}</arguments></tool_use>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_03() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call name="a"><argument name="x">1</argument></tool_call>"#, r#"<function_call name="b"><arguments>{}</arguments></function_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_04() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<function_call name="a"><arguments>{}</arguments></function_call>"#, r#"<tool_call name="b"><argument name="x">1</argument></tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_05() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<function_call><name>a</name><arguments>{}</arguments></function_call>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_06() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<function_call><name>b</name><arguments>{}</arguments></function_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_07() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<hermes:function_calls><invoke name="a"></invoke></hermes:function_calls>"#, r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_08() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, r#"<hermes:function_calls><invoke name="b"></invoke></hermes:function_calls>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_09() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", "```tool_call\n{\"name\":\"a\",\"arguments\":{}}\n```", r#"<tool_call>{"name":"b","arguments":{}}</tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_10() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call>{"name":"a","arguments":{}}</tool_call>"#, "```tool_call\n{\"name\":\"b\",\"arguments\":{}}\n```");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_11() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", "```tool_call\n{\"name\":\"a\",\"arguments\":{}}\n```", r#"<tool_call name="b"><arguments>{}</arguments></tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_12() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call name="a"><arguments>{}</arguments></tool_call>"#, "```tool_call\n{\"name\":\"b\",\"arguments\":{}}\n```");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_13() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_calls>[{"name":"a","arguments":{}}]</tool_calls>"#, r#"<tool_use><name>b</name><arguments>{}</arguments></tool_use>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_14() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_use><name>a</name><arguments>{}</arguments></tool_use>"#, r#"<tool_calls>[{"name":"b","arguments":{}}]</tool_calls>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_15() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<function_calls><invoke name="a"></invoke></function_calls>"#, r#"<function_call name="b"><arguments>{}</arguments></function_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_16() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<function_call name="a"><arguments>{}</arguments></function_call>"#, r#"<function_calls><invoke name="b"></invoke></function_calls>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_17() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_call name="a"><arguments>{"x":1}</arguments></tool_call>"#, r#"<tool_use><name>b</name><arguments>{"y":2}</arguments></tool_use>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_18() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<tool_use><name>a</name><arguments>{"x":1}</arguments></tool_use>"#, r#"<tool_call name="b"><arguments>{"y":2}</arguments></tool_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
+
+#[test]
+fn mixed_pair_19() {
+    let input = format!("Intro\n{}\nMiddle\n{}\nOutro", r#"<ns:tool_call name="a"><argument name="k">v</argument></ns:tool_call>"#, r#"<ns:function_call name="b"><arguments>{}</arguments></ns:function_call>"#);
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(calls.len(), 2, "expected 2 calls, got {:?}", calls);
+    assert_eq!(calls[0].function.name, "a");
+    assert_eq!(calls[1].function.name, "b");
+    assert!(plain.contains("Intro"));
+    assert!(plain.contains("Middle"));
+    assert!(plain.contains("Outro"));
+}
 
 // ============================================================================
 // Section G: parse_streaming_tool_calls (30 tests)
@@ -1410,71 +2011,238 @@ fn streaming_garbage_after_unclosed_tool_call_never_panics() {
 // Section H: repair_json_args defects matrix (35 tests)
 // ============================================================================
 
-macro_rules! repair_ok_cases {
-    ($(($name:ident, $input:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let got = repair_json_args($input).expect("expected repair_json_args to succeed");
-                assert_eq!(got, $expected);
-                // Idempotency check on repaired output
-                assert_eq!(repair_json_args(&got.to_string()), Some(got));
-            }
-        )*
-    };
+#[test]
+fn repair_strict_empty_object() {
+    let got = repair_json_args("{}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
 }
 
-repair_ok_cases!(
-    (repair_strict_empty_object, "{}", json!({})),
-    (repair_strict_empty_array, "[]", json!([])),
-    (repair_strict_nested, r#"{"a":{"b":[1,true,null,"x"]}}"#, json!({"a":{"b":[1,true,null,"x"]}})),
-    (repair_leading_trailing_whitespace, "  \n\t {\"k\": 1} \r\n ", json!({"k": 1})),
-    (repair_raw_newline_in_double_quoted_string, "{\"msg\":\"hello\nworld\"}", json!({"msg": "hello\nworld"})),
-    (repair_raw_tab_in_double_quoted_string, "{\"msg\":\"a\tb\"}", json!({"msg": "a\tb"})),
-    (repair_raw_cr_in_double_quoted_string, "{\"msg\":\"a\rb\"}", json!({"msg": "a\rb"})),
-    (repair_single_quoted_object, "{'a': 'b', 'c': 3}", json!({"a": "b", "c": 3})),
-    (repair_single_quoted_with_inner_double_quote, r#"{'msg': 'say "hi"'}"#, json!({"msg": "say \"hi\""})),
-    (repair_single_quoted_with_escaped_apostrophe, r#"{'msg': 'it\'s ok'}"#, json!({"msg": "it's ok"})),
-    (repair_double_quoted_with_apostrophe_preserved, r#"{"msg": "don't break", 'k': 1}"#, json!({"msg": "don't break", "k": 1})),
-    (repair_single_quoted_array, "['one', 'two', 'three']", json!(["one", "two", "three"])),
-    (repair_unquoted_simple_keys, r#"{path: "a.rs", line: 42}"#, json!({"path": "a.rs", "line": 42})),
-    (repair_unquoted_underscore_and_dollar_keys, r#"{_id: 1, $ref_name: "ok"}"#, json!({"_id": 1, "$ref_name": "ok"})),
-    (repair_unquoted_nested_keys, r#"{outer: {inner_key: [1, 2]}}"#, json!({"outer": {"inner_key": [1, 2]}})),
-    (repair_trailing_comma_object, r#"{"a": 1, "b": 2,}"#, json!({"a": 1, "b": 2})),
-    (repair_trailing_comma_array, r#"[1, 2, 3, ]"#, json!([1, 2, 3])),
-    (repair_trailing_comma_nested, r#"{"a": [1, 2,], "b": {"c": 3,},}"#, json!({"a": [1, 2], "b": {"c": 3}})),
-    (repair_truncated_single_brace, r#"{"a": 1"#, json!({"a": 1})),
-    (repair_truncated_array, r#"[1, 2, 3"#, json!([1, 2, 3])),
-    (repair_truncated_nested_two_levels, r#"{"a": {"b": 2"#, json!({"a": {"b": 2}})),
-    (repair_truncated_nested_array_object, r#"{"items": [{"id": 1}, {"id": 2"#, json!({"items": [{"id": 1}, {"id": 2}]})),
-    (repair_truncated_after_comma_in_array, r#"{"items": [1, 2,"#, json!({"items": [1, 2]})),
-    (repair_combined_unquoted_single_trailing_trunc, "{cmd: 'echo hi', args: ['-n',", json!({"cmd": "echo hi", "args": ["-n"]})),
-    (repair_comma_inside_string_not_stripped, r#"{"text": "a,}", "n": 1,}"#, json!({"text": "a,}", "n": 1})),
-    (repair_colon_inside_string_not_quoted, r#"{"url": "https://example.org", k: 2}"#, json!({"url": "https://example.org", "k": 2})),
-    (repair_braces_inside_string_not_miscounted, r#"{"code": "{ [ (", "ok": true"#, json!({"code": "{ [ (", "ok": true})),
-    (repair_escaped_quote_inside_double_string, r#"{"s": "a\"b",}"#, json!({"s": "a\"b"})),
-    (repair_utf8_in_single_quoted_json, "{'stadt': 'München', 'emoji': '🦀'}", json!({"stadt": "München", "emoji": "🦀"})),
-);
-
-macro_rules! repair_none_cases {
-    ($(($name:ident, $input:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert!(repair_json_args($input).is_none(), "expected None for {:?}", $input);
-            }
-        )*
-    };
+#[test]
+fn repair_strict_empty_array() {
+    let got = repair_json_args("[]").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!([]));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
 }
 
-repair_none_cases!(
-    (repair_none_empty, ""),
-    (repair_none_whitespace_only, "   \n\t  "),
-    (repair_none_plain_english, "hello world"),
-    (repair_none_bad_json_bang, "{bad json!!!}"),
-    (repair_none_bare_unquoted_value, "{cmd: ls}"),
-    (repair_none_unclosed_single_quote, "{'a': 'unterminated"),
-);
+#[test]
+fn repair_strict_nested() {
+    let got = repair_json_args(r#"{"a":{"b":[1,true,null,"x"]}}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a":{"b":[1,true,null,"x"]}}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_leading_trailing_whitespace() {
+    let got = repair_json_args("  \n\t {\"k\": 1} \r\n ").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"k": 1}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_raw_newline_in_double_quoted_string() {
+    let got = repair_json_args("{\"msg\":\"hello\nworld\"}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "hello\nworld"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_raw_tab_in_double_quoted_string() {
+    let got = repair_json_args("{\"msg\":\"a\tb\"}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "a\tb"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_raw_cr_in_double_quoted_string() {
+    let got = repair_json_args("{\"msg\":\"a\rb\"}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "a\rb"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_single_quoted_object() {
+    let got = repair_json_args("{'a': 'b', 'c': 3}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a": "b", "c": 3}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_single_quoted_with_inner_double_quote() {
+    let got = repair_json_args(r#"{'msg': 'say "hi"'}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "say \"hi\""}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_single_quoted_with_escaped_apostrophe() {
+    let got = repair_json_args(r#"{'msg': 'it\'s ok'}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "it's ok"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_double_quoted_with_apostrophe_preserved() {
+    let got = repair_json_args(r#"{"msg": "don't break", 'k': 1}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"msg": "don't break", "k": 1}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_single_quoted_array() {
+    let got = repair_json_args("['one', 'two', 'three']").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!(["one", "two", "three"]));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_unquoted_simple_keys() {
+    let got = repair_json_args(r#"{path: "a.rs", line: 42}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"path": "a.rs", "line": 42}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_unquoted_underscore_and_dollar_keys() {
+    let got = repair_json_args(r#"{_id: 1, $ref_name: "ok"}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"_id": 1, "$ref_name": "ok"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_unquoted_nested_keys() {
+    let got = repair_json_args(r#"{outer: {inner_key: [1, 2]}}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"outer": {"inner_key": [1, 2]}}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_trailing_comma_object() {
+    let got = repair_json_args(r#"{"a": 1, "b": 2,}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a": 1, "b": 2}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_trailing_comma_array() {
+    let got = repair_json_args(r#"[1, 2, 3, ]"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!([1, 2, 3]));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_trailing_comma_nested() {
+    let got = repair_json_args(r#"{"a": [1, 2,], "b": {"c": 3,},}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a": [1, 2], "b": {"c": 3}}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_truncated_single_brace() {
+    let got = repair_json_args(r#"{"a": 1"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a": 1}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_truncated_array() {
+    let got = repair_json_args(r#"[1, 2, 3"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!([1, 2, 3]));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_truncated_nested_two_levels() {
+    let got = repair_json_args(r#"{"a": {"b": 2"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"a": {"b": 2}}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_truncated_nested_array_object() {
+    let got = repair_json_args(r#"{"items": [{"id": 1}, {"id": 2"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"items": [{"id": 1}, {"id": 2}]}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_truncated_after_comma_in_array() {
+    let got = repair_json_args(r#"{"items": [1, 2,"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"items": [1, 2]}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_combined_unquoted_single_trailing_trunc() {
+    let got = repair_json_args("{cmd: 'echo hi', args: ['-n',").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"cmd": "echo hi", "args": ["-n"]}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_comma_inside_string_not_stripped() {
+    let got = repair_json_args(r#"{"text": "a,}", "n": 1,}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"text": "a,}", "n": 1}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_colon_inside_string_not_quoted() {
+    let got = repair_json_args(r#"{"url": "https://example.org", k: 2}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"url": "https://example.org", "k": 2}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_braces_inside_string_not_miscounted() {
+    let got = repair_json_args(r#"{"code": "{ [ (", "ok": true"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"code": "{ [ (", "ok": true}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_escaped_quote_inside_double_string() {
+    let got = repair_json_args(r#"{"s": "a\"b",}"#).expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"s": "a\"b"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_utf8_in_single_quoted_json() {
+    let got = repair_json_args("{'stadt': 'München', 'emoji': '🦀'}").expect("expected repair_json_args to succeed");
+    assert_eq!(got, json!({"stadt": "München", "emoji": "🦀"}));
+    assert_eq!(repair_json_args(&got.to_string()), Some(got));
+}
+
+#[test]
+fn repair_none_empty() {
+    assert!(repair_json_args("").is_none(), "expected None for {:?}", "");
+}
+
+#[test]
+fn repair_none_whitespace_only() {
+    assert!(repair_json_args("   \n\t  ").is_none(), "expected None for {:?}", "   \n\t  ");
+}
+
+#[test]
+fn repair_none_plain_english() {
+    assert!(repair_json_args("hello world").is_none(), "expected None for {:?}", "hello world");
+}
+
+#[test]
+fn repair_none_bad_json_bang() {
+    assert!(repair_json_args("{bad json!!!}").is_none(), "expected None for {:?}", "{bad json!!!}");
+}
+
+#[test]
+fn repair_none_bare_unquoted_value() {
+    assert!(repair_json_args("{cmd: ls}").is_none(), "expected None for {:?}", "{cmd: ls}");
+}
+
+#[test]
+fn repair_none_unclosed_single_quote() {
+    assert!(repair_json_args("{'a': 'unterminated").is_none(), "expected None for {:?}", "{'a': 'unterminated");
+}
 
 // ============================================================================
 // Section I: Formatting helpers, round-trip, registry, UTF-8/Windows paths (25 tests)
@@ -1694,33 +2462,122 @@ fn parser_clone_box_preserves_hermes_behavior() {
     assert_eq!(calls[0].function.name, "ping");
 }
 
-macro_rules! utf8_windows_path_cases {
-    ($(($name:ident, $path:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let payload = json!({"name": "fs_read", "arguments": {"path": $path}});
-                let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
-                let (plain, calls) = separate_text_and_calls(&input);
-                assert_eq!(plain, "Prüfe Datei:");
-                assert_eq!(calls.len(), 1);
-                assert_eq!(parse_args(&calls[0])["path"], $path);
-            }
-        )*
-    };
+#[test]
+fn utf8_win_path_standard() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\Users\dev\project\src\main.rs"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\Users\dev\project\src\main.rs");
 }
 
-utf8_windows_path_cases!(
-    (utf8_win_path_standard, r"C:\Users\dev\project\src\main.rs"),
-    (utf8_win_path_spaces_umlauts, r"C:\Users\Jürgen Müller\Dokumente\Bericht 2026.md"),
-    (utf8_win_path_cjk, r"C:\作業\日本語ファイル\テスト.rs"),
-    (utf8_win_path_korean, r"C:\프로젝트\한국어\코드.py"),
-    (utf8_win_path_arabic, r"C:\ملفات\اختبار\بيانات.json"),
-    (utf8_win_path_cyrillic, r"C:\Пользователи\тест\файл.txt"),
-    (utf8_win_path_emoji, r"C:\Users\dev\🚀_hermes\🦀_lib.rs"),
-    (utf8_posix_path_umlauts_emoji, "/home/über/projekte/🌈/config.toml"),
-    (utf8_mixed_script_payload, "Grüß Gott 世界 مرحبا Привет 🌍✨"),
-    (utf8_quotes_and_backslashes, r#"C:\dir\sub "quoted" \end\"#),
-    (utf8_zero_width_and_combining, "cafe\u{0301}_na\u{00EF}ve.txt"),
-    (utf8_long_nested_windows_path, r"D:\Workspace\Hermes_rust\crates\hermes-tools\src\tool_call_parser.rs"),
-);
+#[test]
+fn utf8_win_path_spaces_umlauts() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\Users\Jürgen Müller\Dokumente\Bericht 2026.md"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\Users\Jürgen Müller\Dokumente\Bericht 2026.md");
+}
+
+#[test]
+fn utf8_win_path_cjk() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\作業\日本語ファイル\テスト.rs"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\作業\日本語ファイル\テスト.rs");
+}
+
+#[test]
+fn utf8_win_path_korean() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\프로젝트\한국어\코드.py"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\프로젝트\한국어\코드.py");
+}
+
+#[test]
+fn utf8_win_path_arabic() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\ملفات\اختبار\بيانات.json"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\ملفات\اختبار\بيانات.json");
+}
+
+#[test]
+fn utf8_win_path_cyrillic() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\Пользователи\тест\файл.txt"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\Пользователи\тест\файл.txt");
+}
+
+#[test]
+fn utf8_win_path_emoji() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"C:\Users\dev\🚀_hermes\🦀_lib.rs"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"C:\Users\dev\🚀_hermes\🦀_lib.rs");
+}
+
+#[test]
+fn utf8_posix_path_umlauts_emoji() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": "/home/über/projekte/🌈/config.toml"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], "/home/über/projekte/🌈/config.toml");
+}
+
+#[test]
+fn utf8_mixed_script_payload() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": "Grüß Gott 世界 مرحبا Привет 🌍✨"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], "Grüß Gott 世界 مرحبا Привет 🌍✨");
+}
+
+#[test]
+fn utf8_quotes_and_backslashes() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r#"C:\dir\sub "quoted" \end\"#}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r#"C:\dir\sub "quoted" \end\"#);
+}
+
+#[test]
+fn utf8_zero_width_and_combining() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": "cafe\u{0301}_na\u{00EF}ve.txt"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], "cafe\u{0301}_na\u{00EF}ve.txt");
+}
+
+#[test]
+fn utf8_long_nested_windows_path() {
+    let payload = json!({"name": "fs_read", "arguments": {"path": r"D:\Workspace\Hermes_rust\crates\hermes-tools\src\tool_call_parser.rs"}});
+    let input = format!("Prüfe Datei:\n<tool_call>{payload}</tool_call>");
+    let (plain, calls) = separate_text_and_calls(&input);
+    assert_eq!(plain, "Prüfe Datei:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(parse_args(&calls[0])["path"], r"D:\Workspace\Hermes_rust\crates\hermes-tools\src\tool_call_parser.rs");
+}

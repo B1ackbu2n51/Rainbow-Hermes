@@ -3,11 +3,103 @@
 //! Ergänzt `local`, `docker` und `ssh` um HTTP-basierte Sandbox-Backends ohne stillen
 //! lokalen Fallback: fehlende Endpoints, Sandbox-IDs oder Tokens liefern klare Fehler.
 
-use crate::guardrails::GuardrailConfig;
+use crate::guardrails::{GuardrailConfig, is_credential_store_command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
+
+/// Prüft einen Befehl/Code-Payload vor dem Versand an Remote-Backends (SSH/Modal/Daytona/Vercel)
+/// bzw. Computer-Use auf OS-Credential-Store-Dumper, eingebettete Roh-API-Keys/Private-Keys
+/// sowie gesperrte Secret-Pfade (`.ssh`, `.aws`, `.env`, `hermes.db`, `.master.key`).
+pub fn validate_remote_command_payload(
+    cmd: &str,
+    guardrails: &GuardrailConfig,
+) -> Result<(), String> {
+    if let Some(reason) = is_credential_store_command(cmd) {
+        return Err(format!(
+            "Remote-Befehl blockiert (OS-Credential-Store-Schutz): {reason}"
+        ));
+    }
+
+    static RAW_SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                (r"sk-[A-Za-z0-9_\-]{16,}", "OpenAI/Anthropic/Stripe API key (sk-)"),
+                (r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "GitHub token"),
+                (r"xox[baprs]-[A-Za-z0-9\-]{10,}", "Slack token (xox-)"),
+                (r"AIza[0-9A-Za-z_\-]{20,}", "Google/Gemini API key (AIza)"),
+                (r"AKIA[0-9A-Z]{16}", "AWS Access Key ID (AKIA)"),
+                (
+                    r"(?i)BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY",
+                    "PEM private key material (BEGIN PRIVATE KEY)",
+                ),
+            ]
+            .into_iter()
+            .map(|(pat, label)| (regex::Regex::new(pat).expect("valid secret regex"), label))
+            .collect()
+        });
+
+    for (re, label) in RAW_SECRET_PATTERNS.iter() {
+        if re.is_match(cmd) {
+            return Err(format!(
+                "Remote-Befehl blockiert (Secret-Leak-Schutz): eingebettetes Secret erkannt ({label})"
+            ));
+        }
+    }
+
+    if let Some(path_reason) = guardrails.command_blocked_path_reason(cmd) {
+        return Err(format!("Remote-Befehl blockiert: {path_reason}"));
+    }
+
+    static EMBEDDED_SECRET_PATH_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                (r#"(?i)(?:^|[\s/'\"\\~])\.ssh(?:[/\\'\"();|&\s]|$)"#, ".ssh"),
+                (r#"(?i)(?:^|[\s/'\"\\~])\.aws(?:[/\\'\"();|&\s]|$)"#, ".aws"),
+                (
+                    r#"(?i)(?:^|[\s/'\"\\])hermes\.db(?:-[a-z]+)?(?:[\s'\"();|&]|$)"#,
+                    "hermes.db",
+                ),
+                (
+                    r#"(?i)(?:^|[\s/'\"\\])\.master\.key(?:[\s'\"();|&]|$)"#,
+                    ".master.key",
+                ),
+            ]
+            .into_iter()
+            .map(|(pat, label)| (regex::Regex::new(pat).expect("valid path regex"), label))
+            .collect()
+        });
+
+    for (re, label) in EMBEDDED_SECRET_PATH_PATTERNS.iter() {
+        if re.is_match(cmd) {
+            return Err(format!(
+                "Remote-Befehl blockiert (Secret-Pfad-Schutz): Zugriff auf '{label}' erkannt"
+            ));
+        }
+    }
+
+    static EMBEDDED_DOTENV_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:^|[\s/'\"\\])(\.env(?:\.[A-Za-z0-9_-]+)?)(?:[\s'\"();|&]|$)"#)
+            .expect("valid dotenv regex")
+    });
+    for caps in EMBEDDED_DOTENV_RE.captures_iter(cmd) {
+        if let Some(m) = caps.get(1) {
+            let matched = m.as_str().to_ascii_lowercase();
+            if !matches!(
+                matched.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            ) {
+                return Err(format!(
+                    "Remote-Befehl blockiert (Secret-Pfad-Schutz): Zugriff auf '{}' erkannt",
+                    m.as_str()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteExecConfig {
@@ -232,6 +324,7 @@ fn parse_exec_response(backend: &str, body: &Value) -> RemoteExecResult {
 }
 
 pub async fn exec_remote(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
+    validate_remote_command_payload(cmd, &GuardrailConfig::default())?;
     match cfg.backend.trim().to_ascii_lowercase().as_str() {
         "modal" => exec_modal(cmd, cfg).await,
         "daytona" => exec_daytona(cmd, cfg).await,
@@ -241,6 +334,7 @@ pub async fn exec_remote(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExec
 }
 
 pub async fn exec_modal(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
+    validate_remote_command_payload(cmd, &GuardrailConfig::default())?;
     let endpoint = non_empty(&cfg.modal_endpoint, "MODAL_SANDBOX_ENDPOINT").ok_or_else(|| {
         "terminal.backend=modal erfordert 'terminal.modal_endpoint' oder MODAL_SANDBOX_ENDPOINT (kein stiller lokaler Fallback).".to_string()
     })?;
@@ -284,6 +378,7 @@ pub async fn exec_modal(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecR
 }
 
 pub async fn exec_daytona(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
+    validate_remote_command_payload(cmd, &GuardrailConfig::default())?;
     let sandbox_id = non_empty(&cfg.daytona_sandbox_id, "DAYTONA_SANDBOX_ID").ok_or_else(|| {
         "terminal.backend=daytona erfordert 'terminal.daytona_sandbox_id' oder DAYTONA_SANDBOX_ID (kein stiller lokaler Fallback).".to_string()
     })?;
@@ -325,6 +420,7 @@ pub async fn exec_daytona(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExe
 }
 
 pub async fn exec_vercel(cmd: &str, cfg: &RemoteExecConfig) -> Result<RemoteExecResult, String> {
+    validate_remote_command_payload(cmd, &GuardrailConfig::default())?;
     let sandbox_id = non_empty(&cfg.vercel_sandbox_id, "VERCEL_SANDBOX_ID").ok_or_else(|| {
         "terminal.backend=vercel erfordert 'terminal.vercel_sandbox_id' oder VERCEL_SANDBOX_ID (kein stiller lokaler Fallback).".to_string()
     })?;

@@ -2058,8 +2058,13 @@ pub async fn cmd_portal(db: &StateDb, action: PortalAction) -> Result<i32> {
             let port = gateway_port(db);
             let base = format!("http://127.0.0.1:{port}", );
             let client = reqwest::Client::new();
+            let gw_token = crate::system_cli::resolve_gateway_token(db);
             // Gateway erreichbar?
-            let probe = client.get(format!("{base}/api/status")).send().await;
+            let mut probe_req = client.get(format!("{base}/api/status"));
+            if let Some(ref tok) = gw_token {
+                probe_req = probe_req.bearer_auth(tok);
+            }
+            let probe = probe_req.send().await;
             if probe.is_err() {
                 eprintln!(
                     "✗ gateway is not reachable at {} — start it first (`hermes gateway`) to run the device-code login.",
@@ -2067,7 +2072,11 @@ pub async fn cmd_portal(db: &StateDb, action: PortalAction) -> Result<i32> {
                 );
                 return Ok(1);
             }
-            let resp = client.post(format!("{base}/api/providers/oauth/nous/start")).send().await;
+            let mut start_req = client.post(format!("{base}/api/providers/oauth/nous/start"));
+            if let Some(ref tok) = gw_token {
+                start_req = start_req.bearer_auth(tok);
+            }
+            let resp = start_req.send().await;
             let v: Value = match resp {
                 Ok(r) => r.json::<Value>().await.unwrap_or(Value::Null),
                 Err(e) => {
@@ -2093,10 +2102,12 @@ pub async fn cmd_portal(db: &StateDb, action: PortalAction) -> Result<i32> {
                     eprintln!("✗ login timed out (no confirmation within 5 minutes).");
                     return Ok(1);
                 }
-                let poll = client
-                    .get(format!("{base}/api/providers/oauth/nous/poll/{session_id}"))
-                    .send()
-                    .await;
+                let mut poll_req =
+                    client.get(format!("{base}/api/providers/oauth/nous/poll/{session_id}"));
+                if let Some(ref tok) = gw_token {
+                    poll_req = poll_req.bearer_auth(tok);
+                }
+                let poll = poll_req.send().await;
                 let pv: Value = match poll {
                     Ok(r) => r.json::<Value>().await.unwrap_or(Value::Null),
                     Err(_) => continue, // Gateway kurzzeitig weg → weiterpollen

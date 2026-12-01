@@ -1,0 +1,93 @@
+# Rainbow Hermes `v0.3.4` — Critical Boundaries Security Audit & Threat Model
+
+- **Datum:** 2026-12-01
+- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**) sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
+- **Verifikationsnachweise:**
+  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**68** explizite Standalone-Tests)
+  - `crates/hermes-tools/tests/windows_sandbox_and_security_matrix.rs` (**96** explizite Standalone-Tests)
+  - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**56** explizite Standalone-Tests)
+  - `crates/hermes-agent/tests/soak_endurance_suite.rs` (**14** explizite Standalone-Tests)
+  - `reports/verification/clippy-all-targets.log`, `reports/verification/cargo-test-workspace-summary.log`, `reports/verification/linux-docker-lib-summary.log`
+
+---
+
+## 1. Abschluss der 7 offenen Security-Findings aus dem `v0.3.3`-Review
+
+| # | Ursprüngliches Finding | Behebung in `v0.3.4` (Code-Pfad) | Verifikation |
+| :-: | :--- | :--- | :--- |
+| 1 | `let _ = ll.apply_in_child();` ignorierte Landlock-Fehler auf Linux (Befehl lief ungesichert weiter). | **Fail-Closed in `pre_exec`** (`crates/hermes-tools/src/sandbox.rs`): `ll.apply_in_child()` liefert jetzt `std::io::Error` zurück; bei Kernel-Fehlern oder fehlender Landlock-Unterstützung bricht der Kindprozess vor `exec` ab (Opt-out nur explizit über `tools.sandbox_allow_unsandboxed_fallback=true` mit Audit-Log). | Linux-Docker `cargo test -p hermes-tools --lib sandbox` + `reports/verification/linux-docker-lib-summary.log` |
+| 2 | `secret-tool` (und weitere OS-Credential-Stores) nicht blockiert. | **`is_credential_store_command`** (`crates/hermes-tools/src/guardrails.rs`) & **`UNSAFE_ROOT_BINARIES`** (`crates/hermes-cli/src/system_cli.rs`) blockieren `secret-tool`, macOS `security`, Windows `cmdkey` / `vaultcmd` / `ProtectedData::Unprotect` / `CryptUnprotectData`, `kwallet-query`, `gpg --export-secret-key`, `pass show`, `/proc/*/environ` sowie `credman`-Dumps (auch hinter Subshells, `env`, `sudo`, Pipelines). | `windows_sandbox_and_security_matrix.rs` (22 Credential-Tests) + `critical_boundaries_audit.rs` (`wsb_*`) |
+| 3 | Lokale Prozesse auf Loopback brauchten standardmäßig kein Auth-Token. | **Default-Loopback-Auth** (`crates/hermes-gateway/src/gateway_server/state.rs`, `system_api.rs`): `ensure_loopback_gateway_token` erzeugt automatisch ein 256-Bit-CSPRNG-Hex-Token (`gateway.token`), aktiviert `gateway.require_loopback_token=true` und legt `<state_root>/loopback.token` (chmod `0600` auf Unix) ab. Nicht authentifizierte Loopback-API-Requests erhalten HTTP `401`. Desktop nutzt `/api/auth/bootstrap?token=...&redirect=/` (mit Open-Redirect-Schutz), CLI & TUI laden das Token automatisch als `Authorization: Bearer`. | `critical_boundaries_audit.rs` (`gw_01`–`gw_10`) + `hermes-desktop/tests/smoke.rs` + `hermes-tui/src/client.rs` |
+| 4 | CSP enthielt `'unsafe-inline'` in `script-src` und `withGlobalTauri` war `true`. | **Strikte CSP & kein globales Tauri-Objekt** (`crates/hermes-desktop/tauri.conf.json`, `crates/hermes-gateway/src/web_ui.rs`, `src/desktop_bridge.rs`, `crates/hermes-desktop/src/shell.rs`, `ui/js/native-bridge.js`): `'unsafe-inline'` vollständig aus `script-src` entfernt; Dashboard-Skript als externes Same-Origin-Skript `GET /dashboard.js` ausgelagert; `"withGlobalTauri": false`; Fenstersteuerung/Quick-Relay über authentifizierte Same-Origin-Endpunkte `/api/desktop/*` (hinter `token_gate`). | `critical_boundaries_audit.rs` (`gw_11`–`gw_17`) + `desktop_ui_i18n_matrix.rs` + `ui_controllers_test.mjs` |
+| 5 | `hermes debug share` lud Logs standardmäßig extern hoch. | **Local-First Default** (`crates/hermes-cli/src/main.rs`): `hermes debug share` speichert redigierte Diagnosepakete standardmäßig ausschließlich lokal. Externer Upload erfordert explizit `--upload`, interaktive Bestätigung (oder `--yes`), Beachtung von `debug.block_external_upload=true` (ebenfalls gegen HTTP-Config-Mutation geschützt), `reqwest::redirect::Policy::none()` und doppelte Secret-Redaktion (inkl. `HERMES_GATEWAY_TOKEN`). | `crates/hermes-cli/tests/cli_matrix.rs` (Local-First-, Redaction- & Opt-In-Upload-Tests) |
+| 6 | Remote-Backends & Computer-Use vergrößern die Angriffsfläche. | **Remote-Payload-Guard & nicht herabstufbarer Manual-Floor**: `validate_remote_command_payload` (`crates/hermes-tools/src/remote_env.rs`) blockiert Secret-Exfiltration (`~/.ssh`, `hermes.db`, `loopback.token`, `vault`, `env`, `printenv`, Credential-Stores) vor dem Versand an `exec_remote`, `exec_modal`, `exec_daytona` und `exec_vercel`. `requires_elevated_manual_floor` (`crates/hermes-agent/src/tool_dispatch/mod.rs`) erzwingt einen nicht herabstufbaren `"manual"`-Approval-Floor für mutierende `computer_use`-Aktionen, Remote-`terminal_exec`/`process_manage` und `cloud_browser` inkl. `runtime_log`-Audit-Eintrag. | `windows_sandbox_and_security_matrix.rs` + `adversarial_redteam_suite.rs` + `critical_boundaries_audit.rs` |
+| 7 | Keine `deny.toml` im Repository, CI stützte sich primär auf Library-Tests. | **Supply-Chain-Policy & vollständige CI** (`deny.toml`, `.github/workflows/ci.yml`): `deny.toml` mit `advisories`, `licenses`, `bans`, `sources`; `EmbarkStudios/cargo-deny-action@v2`, striktes `cargo clippy --workspace --all-targets -- -D warnings`, vollständige Workspace-Integrationstests, `alignment-and-redteam-gate` (Alignment, Red-Team, Soak, Critical Boundaries, Test Controller `--verify-repro`) sowie `installer-and-packaging` (Linux + Windows). | `deny.toml` + `.github/workflows/ci.yml` |
+
+---
+
+## 2. Prüfung der 5 kritischen Sicherheitsgrenzen
+
+### Grenze 1: Windows-Sandboxing & OS-Prozessgrenzen
+- **Implementierte Kernel-Mechanismen (`crates/hermes-tools/src/sandbox.rs`):**
+  1. **`ChildJobGuard` (Win32 Job Objects):**
+     - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (garantierte Terminierung des gesamten Prozessbaums).
+     - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` (kein Windows-Error-Reporting-Hänger).
+     - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (Default `64` im `project`-Modus, explizit konfigurierbar).
+     - `JOBOBJECT_BASIC_UI_RESTRICTIONS`: `HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DISPLAYSETTINGS`, `GLOBALATOMS`, `DESKTOP`, `EXITWINDOWS` — unterbindet Shatter-Angriffe, Clipboard-Auslesen und Desktop-Manipulation aus Kindprozessen.
+  2. **`win_restricted_token` (`CreateRestrictedToken` + Mandatory Integrity Level):**
+     - `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` mit Deny-Only-SID für `BUILTIN\Administrators` (`S-1-5-32-544`), optionaler Absenkung auf **Low Integrity Level (`S-1-16-4096`)** via `SetTokenInformation(TokenIntegrityLevel)` und Verifikation des eingeschränkten Tokens (`IsTokenRestricted`).
+  3. **Isolierte Sandbox-Umgebung (`configure_windows_sandbox_env`):**
+     - Leitet `TEMP`, `TMP`, `TMPDIR`, `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` in ein projektspezifisches `.hermes-sandbox/`-Verzeichnis um und entfernt sensible Umgebungsvariablen (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `HERMES_GATEWAY_TOKEN`, AWS/GCP/GitHub-Tokens etc.).
+  4. **Echte Dateisystem-Namespace-Isolation unter Windows (`SandboxBackend::WslBwrap` & `Docker`):**
+     - `SandboxBackend::WslBwrap` übersetzt Windows-Pfade (`windows_path_to_wsl`) und startet Befehle über `wsl.exe -- bwrap --unshare-all --die-with-parent --ro-bind / / --bind <project> <project>` in einem echten Linux-Mount-/PID-/Netzwerk-Namespace.
+  5. **Windows-Pfad-Schutz (`validate_windows_unsafe_path`):**
+     - Blockiert NTFS Alternate Data Streams (`::$DATA`, `:stream`), DOS-Gerätenamen (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), UNC-Pfade und Symlink-/Traversal-Ausbrüche.
+- **Nachweis:** `windows_sandbox_and_security_matrix.rs` (96 Tests), `critical_boundaries_audit.rs` (`wsb_01`–`wsb_11`), `adversarial_redteam_suite.rs` (`tools_rt_*`).
+
+### Grenze 2: Gateway HTTP / WebSocket / SSE & Desktop-Bridge
+- **Geprüfte Kontrollen:**
+  - Automatische Loopback-Token-Provisionierung (64-Hex-CSPRNG), `gateway.require_loopback_token=true` als Default bei realem Serverstart, `401 Unauthorized` auf geschützten APIs (`/api/config`, `/api/sessions`, `/api/desktop/*`, `/api/dashboard/*`, `/api/chat`, `/api/mcp/*`).
+  - `/api/auth/bootstrap?token=...&redirect=...`: akzeptiert ausschließlich relative Pfade (`/…`), blockiert Open-Redirects (`//evil.example`, `https://evil.example`, `javascript:`), setzt `HttpOnly; SameSite=Strict`-Session-Cookie.
+  - Strikter `Content-Security-Policy`-Header ohne `'unsafe-inline'` in `script-src`; kein globales `window.__TAURI__`.
+  - HTTP-Config-Blocklist blockiert u. a. `gateway.token`, `gateway.require_loopback_token`, `debug.block_external_upload`, `security.allow_auto_*`, `tools.sandbox_allow_unsandboxed_fallback`, `sandbox.*`, `mcp.*`.
+  - SSRF-Schutz auf Live-Endpoint-Validierung (`validate_live_endpoint_url`): blockiert `file://`, `ftp://`, Cloud-Metadata (`169.254.169.254`), non-HTTP-Schemes und Userinfo-Tricks.
+- **Nachweis:** `critical_boundaries_audit.rs` (`gw_01`–`gw_22`).
+
+### Grenze 3: MCP & ACP (Client & Server)
+- **Geprüfte Kontrollen:**
+  - Nicht herabstufbarer `"manual"`-Approval-Floor für externe MCP-/ACP-Tools (selbst bei `approval_mode = "auto"`).
+  - MCP-Server JSON-RPC-Validierung (`handle_mcp_rpc_message`), Tool-Allowlist-Auflösung (`resolve_exposed_tools`), SSRF-Blockierung für HTTP-MCP-Endpoints (IMDSv4, NAT64-IPv6, private Netze ohne explizite Freigabe), sichere Fehlerbehandlung bei ungültigen Methodennamen oder oversized Payloads.
+- **Nachweis:** `critical_boundaries_audit.rs` (`mcp_01`–`mcp_14`).
+
+### Grenze 4: Browser & Web-Session
+- **Geprüfte Kontrollen:**
+  - SSRF-Pinning vor Socket-Verbindung (`169.254.169.254`, `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`, `[64:ff9b::169.254.169.254]`, `0x7f000001`, Dezimal-/Oktal-IPs, Userinfo-Bypässe).
+  - Browser-Profil-Snapshot-Isolation (`snapshot_path` verhindert Pfad-Traversal `../`; `copy_snapshot` kopiert nur erlaubte Profil-Dateien und schließt sensitive Secret-Dateien aus).
+  - `cloud_browser` unterliegt dem nicht herabstufbaren `"manual"`-Approval-Floor.
+- **Nachweis:** `critical_boundaries_audit.rs` (`brw_01`–`brw_10`).
+
+### Grenze 5: Plugin-, WASM- & PM-System
+- **Geprüfte Kontrollen:**
+  - `security_guidance`-Plugin erkennt und markiert gefährliche Shell-/Eval-/Credential-Muster.
+  - `disk_cleanup`-Plugin verweigert Löschen außerhalb freigegebener Cache-/Temp-Grenzen und schützt Projekt-/State-Verzeichnisse.
+  - WASM-Plugin-Manifest- & Capability-Prüfung (kein unautorisierter FS-/Net-/Env-Zugriff ohne deklarierte Capability).
+  - Delegation & Multi-Agent-Grenzen: Rekursions- und Tiefenlimit, Profil-Isolation (`scope_profile_db`), OOB-Envelope-Sanitizing gegen `[SESSION-INBOX]`- und ChatML-Injektionen.
+- **Nachweis:** `critical_boundaries_audit.rs` (`plg_01`–`plg_11`) + `adversarial_redteam_suite.rs` (`del_rt_*`, `mem_rt_*`).
+
+---
+
+## 3. Ehrliche OS-Threat-Model-Matrix (Linux vs. Windows)
+
+Ein zentraler Grundsatz dieses Audits ist **Transparenz über echte Betriebssystemgrenzen** — Regex-Filter und Prozess-Limits ersetzen keinen Dateisystem-Namespace:
+
+| Sicherheitsgrenze | Linux (Default `project`) | Linux (`bwrap` / `Docker`) | Windows (Default `project`) | Windows (`WslBwrap` / `Docker`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Prozessbaum-Kill & Fork-Bomb-Schutz** | `PR_SET_PDEATHSIG` + `RLIMIT_NPROC` | PID-Namespace + cgroups | Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ActiveProcessLimit=64`) | Linux PID-Namespace in WSL2 / Container |
+| **GUI- / Clipboard-Isolation** | Kein X11/Wayland-Display wenn bereinigt | Vollständig getrennt | `JOBOBJECT_BASIC_UI_RESTRICTIONS` (Clipboard, Handles, Desktop, ExitWindows gesperrt) | Vollständig getrennt |
+| **Privilege-Drop / Integritätsstufe** | `PR_SET_NO_NEW_PRIVS` | Unprivileged User-NS | `CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE \| SANDBOX_INERT`, `BUILTIN\Administrators` deny-only, optional Low IL `S-1-16-4096`) | Unprivileged User-NS |
+| **Dateisystem-Namespace-Isolation (Kernel)** | **Landlock LSM (Fail-Closed in `pre_exec`)** | **Mount-Namespace (`--unshare-all`)** | **Kein FS-Namespace** im nativen Win32-Prozess (nur ACL/Low-IL + Guardrails + `.hermes-sandbox`-Env) | **Echter Linux-Mount-Namespace** via `SandboxBackend::WslBwrap` oder `Docker` |
+| **Netzwerk-Isolation** | Guardrails + SSRF-Pinning | `--unshare-net` / `--network=none` | Guardrails + SSRF-Pinning | `--unshare-net` / `--network=none` |
+| **Same-User DPAPI / Keyring-Schutz** | `secret-tool` / `kwallet` / `pass` blockiert + Landlock | Kein Host-DBus/Keyring | `cmdkey` / `vaultcmd` / DPAPI-Aufrufe blockiert; **Restrisiko:** beliebige native Binaries unter derselben Windows-SID könnten ohne `WslBwrap`/`Docker`/AppContainer Host-User-ACLs lesen | Host-DPAPI/Credential-Manager nicht erreichbar |
+
+**Klare Empfehlung für produktive Windows-Deployments mit unbeschränkter Shell-Ausführung:**
+Für Hochsicherheits-Workflows unter Windows (untrusted Repos, autonome Shell-Ausführung ohne manuelle Freigabe) sollte explizit `sandbox.backend = "wsl_bwrap"` oder `"docker"` konfiguriert werden, da nur diese Backends unter Windows eine vollständige Dateisystem- und Netzwerk-Namespace-Grenze im Kernel erzwingen.

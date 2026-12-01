@@ -14,7 +14,7 @@ use rust_embed::Embed;
 #[folder = "../hermes-desktop/ui/"]
 struct Asset;
 
-const UI_CSP: &str = "default-src 'self' http://127.0.0.1:* http://localhost:*; script-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const UI_CSP: &str = "default-src 'self' http://127.0.0.1:* http://localhost:*; script-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 fn apply_ui_security_headers(res: &mut Response) {
     res.headers_mut().insert(
@@ -131,6 +131,20 @@ mod tests {
             assert!(csp.contains("img-src 'self' data: blob:"), "{label} CSP: {csp}");
             assert!(!csp.contains("https:"), "{label} CSP must not allow external https: images: {csp}");
             assert!(csp.contains("object-src 'none'"), "{label} CSP: {csp}");
+            assert!(csp.contains("script-src 'self'"), "{label} CSP missing script-src 'self': {csp}");
+            assert!(
+                !csp.contains("script-src 'self' 'unsafe-inline'"),
+                "{label} CSP must not allow unsafe-inline in script-src: {csp}"
+            );
+            let script_directive = csp
+                .split(';')
+                .map(str::trim)
+                .find(|d| d.starts_with("script-src "))
+                .unwrap_or("");
+            assert!(
+                !script_directive.contains("'unsafe-inline'"),
+                "{label} script-src must not contain 'unsafe-inline': {script_directive}"
+            );
         }
     }
 }

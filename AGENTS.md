@@ -6,7 +6,7 @@ For AI coding assistants and developers working on `rusty-hermes`. This root fil
 
 ## What Rusty Hermes Is
 
-Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`, 83 top-level subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` with 16 native adapters), Ratatui TUI (`hermes-tui` + sprite renderer), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, serves ACP/MCP (`hermes acp`, `hermes mcp serve`), runs batch/eval/RL/test-controller harnesses, migrates OpenClaw configs (`hermes claw`), and drives OS-native shells/sandboxes (`PowerShell` on Windows, `bash` + Landlock/bwrap/Docker on Linux) and CDP/Cloud browsers. Extended through **plugins, MCP servers, and skills**, not core bloat.
+Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`, 84 subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` with 16 native adapters), Ratatui TUI (`hermes-tui` + sprite renderer), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux, `withGlobalTauri: false`). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, serves ACP/MCP, runs batch/eval/RL/soak/test-controller harnesses, migrates OpenClaw (`hermes claw`), and drives OS sandboxes (Win32 Job+RestrictedToken/WslBwrap, Linux Landlock/bwrap/Docker). Extended via **plugins, MCP servers, and skills**.
 
 Two invariants shape every design decision:
 
@@ -24,13 +24,13 @@ Two invariants shape every design decision:
 ## Development Environment
 
 <!-- os:windows -->
-- **Canonical build & deploy** (Windows host, repo root after Rust/UI/asset changes): `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), snapshots `hermes-desktop.exe`/`hermes-cli.exe` into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys binaries + `WebView2Loader.dll` + signed `SHA256SUMS.txt` to `.\bin\` & `%LOCALAPPDATA%\rusty-hermes\bin\`. `build-linux.ps1` builds Linux `.deb` + installer into `.\bin\linux\` via Docker. `crates/hermes-gateway/build.rs` watches `../hermes-desktop/ui` & stamps `GIT_SHA_SHORT`.
+- **Canonical build & deploy** (Windows host, repo root): `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), syncs payload into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys to `.\bin\` & `%LOCALAPPDATA%\rusty-hermes\bin\` with Ed25519-signed `SHA256SUMS.txt`. `build-linux.ps1` builds `.deb` + installer into `.\bin\linux\` via Docker.
 - **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `%LOCALAPPDATA%\rusty-hermes\` or `default-state/*.db*`.
 <!-- /os:windows -->
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (all exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `alignment_gate` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,510` literal tests, `0` macros), `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`/`--live`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -41,10 +41,10 @@ Hermes_rust/
 ├── Cargo.toml, Cargo.lock     # Workspace deps & lockfile
 ├── build.ps1                  # MinGW release build, installer payload sync & .\bin\ deploy
 ├── crates/
-│   ├── hermes-agent/          # AgentLoop, turn_loop, tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, command_registry, native_plugins, eval_batch, rl_env
-│   ├── hermes-gateway/        # Axum gateway_server/*, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
+│   ├── hermes-agent/          # AgentLoop, turn_loop, tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, soak_harness, command_registry, native_plugins, eval_batch, rl_env
+│   ├── hermes-gateway/        # Axum gateway_server/* (loopback auth), desktop_bridge, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
 │   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), runtime_log, swapped, ledger
-│   ├── hermes-tools/          # ToolExecutor, guardrails, sandbox (Landlock/Job/bwrap/docker), toolsets (59 + platform filter), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
+│   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
 │   ├── hermes-providers/      # protocols (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex), catalog (40), discovery, schema_sanitizer
 │   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, gchat, irc, line, mattermost, ntfy, bb, simplex)
 │   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/  # native_plugins, skills_guard, resolver/termux

@@ -227,6 +227,14 @@ pub fn unregister_turn(session_id: &str) {
     turn_lock().remove(session_id);
 }
 
+/// Counts active turns whose session ID starts with `prefix` (used by soak/endurance leak checks).
+pub(crate) fn count_active_turns_with_prefix(prefix: &str) -> usize {
+    turn_lock()
+        .keys()
+        .filter(|sid| sid.starts_with(prefix))
+        .count()
+}
+
 /// Entfernt den aktiven Turn nur dann, wenn genau dieses Handle noch registriert ist
 /// (verhindert, dass ein auslaufender Turn einen bereits gestarteten Nachfolge-Turn austragen kann).
 pub(crate) fn unregister_turn_if_same(session_id: &str, handle: &Arc<TurnHandle>) {

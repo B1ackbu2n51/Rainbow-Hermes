@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -27,6 +28,111 @@ pub fn percent_encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Prüft, ob eine Gateway-URL auf Loopback (`localhost`, `127.0.0.0/8`, `[::1]`) zeigt.
+/// Nur bei Loopback-Verbindungen wird automatisch ein lokales Token aus State-Root / StateDb geladen.
+pub fn is_loopback_gateway_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Liefert das lokale Hermes-State-Root-Verzeichnis ohne Verzeichnisse anzulegen:
+/// `RUSTY_HERMES_HOME` → `%LOCALAPPDATA%\rusty-hermes` → `~/.hermes`.
+pub fn default_state_root() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("RUSTY_HERMES_HOME") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let t = local_app_data.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t).join("rusty-hermes"));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let t = home.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t).join(".hermes"));
+        }
+    }
+    None
+}
+
+/// Liest ein lokales Loopback-Token aus einer Datei (getrimmt, ohne Steuerzeichen).
+pub fn load_local_loopback_token_from_path(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let tok = raw.trim();
+    if tok.is_empty() || tok.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(tok.to_string())
+}
+
+/// Liest `gateway.token` aus einer bestehenden `StateDb`-Datei, ohne neue DB-Dateien anzulegen.
+pub fn load_gateway_token_from_state_db(db_path: &Path) -> Option<String> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let db = hermes_state::StateDb::open(db_path).ok()?;
+    let val = db.get_config("gateway.token").ok()??;
+    let tok = val.trim();
+    if tok.is_empty() || tok.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(tok.to_string())
+}
+
+/// Löst ein lokales Gateway-Token in definierter Priorität auf:
+/// 1. Env `HERMES_GATEWAY_TOKEN`
+/// 2. `<state_root>/loopback.token`
+/// 3. `gateway.token` aus der bestehenden lokalen `StateDb` (profilbewusst).
+pub fn load_local_loopback_token() -> Option<String> {
+    if let Ok(env_tok) = std::env::var("HERMES_GATEWAY_TOKEN") {
+        let t = env_tok.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let state_root = default_state_root()?;
+    if let Some(tok) = load_local_loopback_token_from_path(&state_root.join("loopback.token")) {
+        return Some(tok);
+    }
+    let profile = std::env::var("RUSTY_HERMES_PROFILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .unwrap_or_default();
+    let db_path = if !profile.is_empty() && !profile.eq_ignore_ascii_case("default") {
+        let safe = hermes_state::StateDb::sanitize_profile_name(&profile);
+        state_root.join("profiles").join(safe).join("hermes.db")
+    } else {
+        state_root.join("hermes.db")
+    };
+    load_gateway_token_from_state_db(&db_path)
 }
 
 /// Eine eingehende WS-Nachricht aus Sicht des Clients.
@@ -92,10 +198,22 @@ impl GatewayClient {
     }
 
     /// Verbindet mit `url` (http(s):// wird zu ws(s):// umgeschrieben).
-    /// `HERMES_GATEWAY_TOKEN` wird primär als `Authorization: Bearer <token>` im Handshake gesendet.
+    /// `HERMES_GATEWAY_TOKEN` (oder bei Loopback automatisch `<state_root>/loopback.token`
+    /// bzw. `gateway.token` aus `StateDb`) wird primär als `Authorization: Bearer <token>`
+    /// im Handshake gesendet.
     pub async fn connect(url: &str) -> Result<Self> {
-        let env_token = std::env::var("HERMES_GATEWAY_TOKEN").ok();
-        Self::connect_with_token(url, env_token.as_deref()).await
+        let env_token = std::env::var("HERMES_GATEWAY_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let token = env_token.or_else(|| {
+            if is_loopback_gateway_url(url) {
+                load_local_loopback_token()
+            } else {
+                None
+            }
+        });
+        Self::connect_with_token(url, token.as_deref()).await
     }
 
     /// Verbindet mit `url` und optionalem API-Token (`Authorization: Bearer <token>`, Fallback: Query).
@@ -336,5 +454,100 @@ mod tests {
 
         client.close().await;
         let _ = server.await;
+    }
+
+    #[test]
+    fn load_local_loopback_token_from_path_reads_trimmed_token() {
+        let unique = format!(
+            "hermes-tui-tok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("loopback.token");
+        std::fs::write(&tok_path, "  loopback-secret-42 \r\n").unwrap();
+
+        assert_eq!(
+            load_local_loopback_token_from_path(&tok_path).as_deref(),
+            Some("loopback-secret-42")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_local_loopback_token_from_path_rejects_missing_empty_and_multiline() {
+        let unique = format!(
+            "hermes-tui-tok-bad-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.token");
+        assert_eq!(load_local_loopback_token_from_path(&missing), None);
+
+        let empty = dir.join("empty.token");
+        std::fs::write(&empty, "   \r\n\t  ").unwrap();
+        assert_eq!(load_local_loopback_token_from_path(&empty), None);
+
+        let multiline = dir.join("multiline.token");
+        std::fs::write(&multiline, "line1\nline2").unwrap();
+        assert_eq!(load_local_loopback_token_from_path(&multiline), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_gateway_token_from_state_db_reads_token_without_creating_missing_db() {
+        let unique = format!(
+            "hermes-tui-db-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hermes.db");
+
+        assert_eq!(load_gateway_token_from_state_db(&db_path), None);
+        assert!(
+            !db_path.exists(),
+            "loading token from absent DB path must not create a new database file"
+        );
+
+        let db = hermes_state::StateDb::open(&db_path).unwrap();
+        assert_eq!(load_gateway_token_from_state_db(&db_path), None);
+
+        db.set_config("gateway.token", "  db-gateway-tok-99  ").unwrap();
+        assert_eq!(
+            load_gateway_token_from_state_db(&db_path).as_deref(),
+            Some("db-gateway-tok-99")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_loopback_gateway_url_distinguishes_local_from_remote() {
+        assert!(is_loopback_gateway_url("http://127.0.0.1:8808"));
+        assert!(is_loopback_gateway_url("ws://localhost:8808/api/ws?profile=work"));
+        assert!(is_loopback_gateway_url("http://[::1]:8808"));
+        assert!(is_loopback_gateway_url("https://127.0.0.2:443/api/ws"));
+        assert!(!is_loopback_gateway_url("https://example.org:8443"));
+        assert!(!is_loopback_gateway_url("http://192.168.1.5:8808"));
+        assert!(!is_loopback_gateway_url("http://127.0.0.1.evil.example:8808"));
+        assert!(!is_loopback_gateway_url("http://localhost.evil.example:8808"));
     }
 }

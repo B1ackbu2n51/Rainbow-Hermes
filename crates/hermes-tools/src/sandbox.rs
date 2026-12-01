@@ -82,6 +82,7 @@ impl SandboxLimits {
 pub enum SandboxBackend {
     Os,
     Bwrap,
+    WslBwrap,
     Docker(String),
     Podman(String),
 }
@@ -132,6 +133,7 @@ impl SandboxBackend {
             .unwrap_or_else(|| "alpine:3.20".to_string());
         match raw.as_str() {
             "bwrap" | "bubblewrap" => Self::Bwrap,
+            "wsl-bwrap" | "wsl_bwrap" => Self::WslBwrap,
             "docker" => Self::Docker(image),
             "podman" => Self::Podman(image),
             _ => Self::Os,
@@ -175,7 +177,49 @@ fn resolve_absolute_sandbox_dir(project_dir: Option<&str>) -> Option<String> {
     Some(text)
 }
 
-/// Baut eine gehärtete Wrapper-Kommandozeile für `bwrap`, `docker` oder `podman`.
+/// Konvertiert einen Windows-Laufwerkspfad (z. B. `C:\foo\bar`) sauber in einen WSL2-Mountpfad (`/mnt/c/foo/bar`).
+/// Bereits gültige POSIX-Pfade (`/mnt/...`, `/tmp/...`) werden unverändert durchgereicht;
+/// leere, UNC- oder Steuerzeichen-behaftete Pfade schlagen geschlossen (`None`) fehl.
+pub fn windows_path_to_wsl(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        if rest.starts_with("UNC\\") || rest.starts_with("unc\\") {
+            return None;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    if stripped.starts_with(r"\\") {
+        return None;
+    }
+    if stripped.starts_with('/') {
+        return Some(stripped.to_string());
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest_raw = &stripped[2..];
+        // Laufwerksrelative Pfade wie `C:foo` ablehnen (muss `C:`, `C:\...` oder `C:/...` sein)
+        if !rest_raw.is_empty() && !rest_raw.starts_with(['\\', '/']) {
+            return None;
+        }
+        let rest_posix = rest_raw.replace('\\', "/");
+        let rest_clean = rest_posix.trim_start_matches('/').trim_end_matches('/');
+        if rest_clean.is_empty() {
+            Some(format!("/mnt/{drive}"))
+        } else {
+            Some(format!("/mnt/{drive}/{rest_clean}"))
+        }
+    } else {
+        None
+    }
+}
+
+/// Baut eine gehärtete Wrapper-Kommandozeile für `bwrap`, `wsl-bwrap`, `docker` oder `podman`.
 pub fn wrap_command_for_backend(
     backend: &SandboxBackend,
     cmd: &str,
@@ -187,6 +231,38 @@ pub fn wrap_command_for_backend(
     let abs_dir = resolve_absolute_sandbox_dir(project_dir)?;
     match backend {
         SandboxBackend::Os => None,
+        SandboxBackend::WslBwrap => {
+            let wsl_dir = windows_path_to_wsl(&abs_dir)?;
+            let args = vec![
+                "--exec".to_string(),
+                "bwrap".to_string(),
+                "--unshare-all".to_string(),
+                "--die-with-parent".to_string(),
+                "--new-session".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp".to_string(),
+                "--tmpfs".to_string(),
+                "/root".to_string(),
+                "--tmpfs".to_string(),
+                "/home".to_string(),
+                "--bind".to_string(),
+                wsl_dir.clone(),
+                wsl_dir.clone(),
+                "--chdir".to_string(),
+                wsl_dir,
+                "bash".to_string(),
+                "-c".to_string(),
+                cmd.to_string(),
+            ];
+            Some(("wsl.exe".to_string(), args))
+        }
         SandboxBackend::Bwrap => {
             let mut args = vec![
                 "--unshare-all".to_string(),
@@ -273,9 +349,13 @@ mod win_job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+        JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+        JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
@@ -284,9 +364,15 @@ mod win_job {
         fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
     }
 
-    /// RAII-Guard für ein Windows-Job-Object (`KILL_ON_JOB_CLOSE`).
+    /// Standard-Prozesslimit für `sandbox_mode == "project"` gegen Fork-Bombs.
+    const DEFAULT_PROJECT_ACTIVE_PROCESS_LIMIT: u32 = 64;
+
+    /// RAII-Guard für ein Windows-Job-Object (`KILL_ON_JOB_CLOSE`, UI-/Desktop-Restriktionen,
+    /// `DIE_ON_UNHANDLED_EXCEPTION`, optionale Memory-/Prozess-Limits).
     pub struct ChildJobGuard {
         handle: HANDLE,
+        ui_restrictions_applied: bool,
+        active_process_limit: Option<u32>,
     }
 
     unsafe impl Send for ChildJobGuard {}
@@ -299,12 +385,20 @@ mod win_job {
                 return None;
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
             if let Some(mb) = limits.max_memory_mb.filter(|&m| m > 0) {
                 flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
                 info.ProcessMemoryLimit = (mb as usize).saturating_mul(1024 * 1024);
             }
-            if let Some(procs) = limits.max_processes.filter(|&p| p > 0) {
+            let effective_max_procs = limits.max_processes.filter(|&p| p > 0).or_else(|| {
+                if limits.sandbox_mode.as_deref() == Some("project") {
+                    Some(DEFAULT_PROJECT_ACTIVE_PROCESS_LIMIT)
+                } else {
+                    None
+                }
+            });
+            if let Some(procs) = effective_max_procs {
                 flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
                 info.BasicLimitInformation.ActiveProcessLimit = procs;
             }
@@ -321,7 +415,38 @@ mod win_job {
                 unsafe { CloseHandle(handle) };
                 return None;
             }
-            Some(Self { handle })
+
+            let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+            };
+            let ui_restrictions_applied = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectBasicUIRestrictions,
+                    (&raw const ui_info).cast::<c_void>(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                )
+            } != 0;
+
+            Some(Self {
+                handle,
+                ui_restrictions_applied,
+                active_process_limit: effective_max_procs,
+            })
+        }
+
+        pub fn ui_restrictions_applied(&self) -> bool {
+            self.ui_restrictions_applied
+        }
+
+        pub fn active_process_limit(&self) -> Option<u32> {
+            self.active_process_limit
         }
 
         pub fn assign_pid(&self, pid: u32) -> bool {
@@ -347,6 +472,292 @@ mod win_job {
 #[cfg(windows)]
 pub use win_job::ChildJobGuard;
 
+/// Win32 Restricted Process Token (`CreateRestrictedToken` + `DISABLE_MAX_PRIVILEGE` +
+/// `SANDBOX_INERT` + Builtin-Administrators-SID-Entzug + optional Low Mandatory Integrity Level).
+#[cfg(windows)]
+pub mod win_restricted_token {
+    use std::ffi::c_void;
+
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+
+    const DISABLE_MAX_PRIVILEGE: u32 = 0x0001;
+    const SANDBOX_INERT: u32 = 0x0002;
+
+    const TOKEN_INFORMATION_PRIVILEGES: u32 = 3;
+    const TOKEN_INFORMATION_INTEGRITY_LEVEL: u32 = 25;
+    const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+        fn GetLengthSid(p_sid: *mut c_void) -> u32;
+        fn CreateRestrictedToken(
+            existing_token_handle: isize,
+            flags: u32,
+            disable_sid_count: u32,
+            sids_to_disable: *const SidAndAttributes,
+            delete_privilege_count: u32,
+            privileges_to_delete: *const c_void,
+            restricted_sid_count: u32,
+            sids_to_restrict: *const SidAndAttributes,
+            new_token_handle: *mut isize,
+        ) -> i32;
+        fn SetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *const c_void,
+            token_information_length: u32,
+        ) -> i32;
+    }
+
+    /// Ergebnisbericht einer Windows-Restricted-Token-Erstellung.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RestrictedTokenReport {
+        pub created: bool,
+        pub disable_max_privilege: bool,
+        pub admin_sid_disabled: bool,
+        pub low_integrity_applied: bool,
+        pub privilege_count_before: u32,
+        pub privilege_count_after: u32,
+    }
+
+    /// RAII-Wrapper um ein Win32-Token-Handle, der beim Drop garantiert `CloseHandle` aufruft.
+    pub struct OwnedTokenHandle {
+        handle: isize,
+    }
+
+    impl OwnedTokenHandle {
+        pub fn from_raw(handle: isize) -> Option<Self> {
+            if handle == 0 || handle == -1 {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+
+        pub fn raw(&self) -> isize {
+            self.handle
+        }
+
+        pub fn into_raw(mut self) -> isize {
+            let h = self.handle;
+            self.handle = 0;
+            h
+        }
+    }
+
+    impl Drop for OwnedTokenHandle {
+        fn drop(&mut self) {
+            close_token_handle(self.handle);
+            self.handle = 0;
+        }
+    }
+
+    struct LocalSidGuard(*mut c_void);
+
+    impl LocalSidGuard {
+        fn from_str(sid_str: &str) -> std::io::Result<Self> {
+            let wide: Vec<u16> = sid_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut ptr) };
+            if ok == 0 || ptr.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self(ptr))
+        }
+
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for LocalSidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Schließt ein rohes Win32-Token-Handle sicher (No-Op für `0` / `INVALID_HANDLE_VALUE`).
+    pub fn close_token_handle(h: isize) {
+        if h != 0 && h != -1 {
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+    }
+
+    fn query_token_privilege_count(token: isize) -> std::io::Result<u32> {
+        let mut needed: u32 = 0;
+        let _ = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INFORMATION_PRIVILEGES,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed < 4 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INFORMATION_PRIVILEGES,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]))
+    }
+
+    /// Erstellt ein eingeschränktes Windows-Prozess-Token mit `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT`,
+    /// deaktiviert die Builtin-Administrators-SID (`S-1-5-32-544`) und setzt bei `low_integrity == true`
+    /// das Low Mandatory Integrity Level (`S-1-16-4096`).
+    pub fn create_restricted_token(
+        low_integrity: bool,
+    ) -> std::io::Result<(isize, RestrictedTokenReport)> {
+        let mut raw_proc_token: isize = 0;
+        let open_ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY,
+                &mut raw_proc_token,
+            )
+        };
+        if open_ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let proc_token = OwnedTokenHandle::from_raw(raw_proc_token).ok_or_else(|| {
+            std::io::Error::other("OpenProcessToken returned invalid handle")
+        })?;
+
+        let privilege_count_before = query_token_privilege_count(proc_token.raw())?;
+
+        // Builtin Administrators SID: S-1-5-32-544
+        let admin_sid = LocalSidGuard::from_str("S-1-5-32-544")?;
+        let admin_sid_attr = SidAndAttributes {
+            sid: admin_sid.as_ptr(),
+            attributes: 0,
+        };
+
+        let mut raw_restricted: isize = 0;
+        let create_ok = unsafe {
+            CreateRestrictedToken(
+                proc_token.raw(),
+                DISABLE_MAX_PRIVILEGE | SANDBOX_INERT,
+                1,
+                &admin_sid_attr,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut raw_restricted,
+            )
+        };
+        if create_ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let restricted = OwnedTokenHandle::from_raw(raw_restricted).ok_or_else(|| {
+            std::io::Error::other("CreateRestrictedToken returned invalid handle")
+        })?;
+
+        let mut low_integrity_applied = false;
+        if low_integrity {
+            // Low Mandatory Integrity Level SID: S-1-16-4096
+            let low_sid = LocalSidGuard::from_str("S-1-16-4096")?;
+            let sid_len = unsafe { GetLengthSid(low_sid.as_ptr()) };
+            let total_len = std::mem::size_of::<TokenMandatoryLabel>() + sid_len as usize;
+            let mut buf = vec![0u64; total_len.div_ceil(8)];
+            let tml = TokenMandatoryLabel {
+                label: SidAndAttributes {
+                    sid: low_sid.as_ptr(),
+                    attributes: SE_GROUP_INTEGRITY,
+                },
+            };
+            unsafe {
+                std::ptr::write(buf.as_mut_ptr().cast::<TokenMandatoryLabel>(), tml);
+            }
+            let set_ok = unsafe {
+                SetTokenInformation(
+                    restricted.raw(),
+                    TOKEN_INFORMATION_INTEGRITY_LEVEL,
+                    buf.as_ptr().cast::<c_void>(),
+                    total_len as u32,
+                )
+            };
+            if set_ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            low_integrity_applied = true;
+        }
+
+        let privilege_count_after = query_token_privilege_count(restricted.raw())?;
+        let report = RestrictedTokenReport {
+            created: true,
+            disable_max_privilege: true,
+            admin_sid_disabled: true,
+            low_integrity_applied,
+            privilege_count_before,
+            privilege_count_after,
+        };
+        Ok((restricted.into_raw(), report))
+    }
+
+    /// Erstellt ein Restricted Token, vergleicht Privilegienanzahl vorher/nachher, schließt das
+    /// Handle sauber über `OwnedTokenHandle` und liefert den Fähigkeitsbericht zurück.
+    pub fn probe_restricted_token_capabilities(
+        low_integrity: bool,
+    ) -> std::io::Result<RestrictedTokenReport> {
+        let (raw_handle, report) = create_restricted_token(low_integrity)?;
+        let _guard = OwnedTokenHandle::from_raw(raw_handle);
+        Ok(report)
+    }
+}
+
 #[cfg(not(windows))]
 pub struct ChildJobGuard {
     pid: Option<u32>,
@@ -356,6 +767,14 @@ pub struct ChildJobGuard {
 impl ChildJobGuard {
     pub fn new(_limits: &SandboxLimits) -> Option<Self> {
         Some(Self { pid: None })
+    }
+
+    pub fn ui_restrictions_applied(&self) -> bool {
+        false
+    }
+
+    pub fn active_process_limit(&self) -> Option<u32> {
+        None
     }
 
     pub fn assign_pid(&mut self, pid: u32) -> bool {
@@ -371,6 +790,36 @@ impl Drop for ChildJobGuard {
             let _ = kill_process_group(pid);
         }
     }
+}
+
+/// Konfiguriert unter Windows im `project`-Sandbox-Modus ein isoliertes Arbeits-Temp-Verzeichnis
+/// `<project_dir>\.hermes-sandbox\{tmp,home,appdata}` (nur sofern `project_dir` bereits existiert)
+/// und setzt `TEMP`, `TMP`, `HERMES_SANDBOX_HOME`, `HERMES_SANDBOX_APPDATA` sowie
+/// `HERMES_SANDBOX_ISOLATED=1` am Kindprozess (ohne `USERPROFILE`/`APPDATA` für PowerShell zu brechen).
+pub fn configure_windows_sandbox_env(
+    cmd: &mut tokio::process::Command,
+    limits: &SandboxLimits,
+) -> Option<PathBuf> {
+    if !cfg!(windows) || limits.sandbox_mode.as_deref() != Some("project") {
+        return None;
+    }
+    let project_dir = limits.project_dir.as_ref()?;
+    if !project_dir.is_dir() {
+        return None;
+    }
+    let sandbox_root = project_dir.join(".hermes-sandbox");
+    let tmp_dir = sandbox_root.join("tmp");
+    let home_dir = sandbox_root.join("home");
+    let appdata_dir = sandbox_root.join("appdata");
+    std::fs::create_dir_all(&tmp_dir).ok()?;
+    std::fs::create_dir_all(&home_dir).ok()?;
+    std::fs::create_dir_all(&appdata_dir).ok()?;
+    cmd.env("TEMP", &tmp_dir)
+        .env("TMP", &tmp_dir)
+        .env("HERMES_SANDBOX_HOME", &home_dir)
+        .env("HERMES_SANDBOX_APPDATA", &appdata_dir)
+        .env("HERMES_SANDBOX_ISOLATED", "1");
+    Some(sandbox_root)
 }
 
 #[cfg(target_os = "linux")]
@@ -578,8 +1027,13 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
                 let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
             }
             #[cfg(target_os = "linux")]
-            if let Some(ref ll) = prepared_landlock {
-                let _ = ll.apply_in_child();
+            if let Some(ref ll) = prepared_landlock
+                && !ll.apply_in_child()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Landlock LSM restriction failed in child pre_exec (fail-closed)",
+                ));
             }
             Ok(())
         });

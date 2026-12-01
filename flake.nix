@@ -14,7 +14,7 @@
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "rainbow-hermes";
-          version = "0.3.3";
+          version = "0.3.4";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "hermes-cli" "-p" "hermes-gateway" ];

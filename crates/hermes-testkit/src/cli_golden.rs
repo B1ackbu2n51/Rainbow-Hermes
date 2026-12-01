@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow};
 use tempfile::TempDir;
 
 /// Builder for one CLI execution (see [`GoldenRun::run`]).
+#[derive(Debug)]
 pub struct GoldenRun {
     args: Vec<String>,
     envs: Vec<(String, String)>,

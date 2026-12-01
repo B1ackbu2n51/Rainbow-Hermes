@@ -94,7 +94,10 @@ pub use crate::artifacts::{ArtifactItem, ArtifactsManager};
 pub use crate::bots_and_cron::{
     CronHistoryEntry, CronJob, CronScheduler, MessagingManager, PlatformInfo,
 };
-pub use crate::gateway_server::{AppState, GatewayServer, walkdir_skills};
+pub use crate::desktop_bridge::{DesktopBridgeFn, register_desktop_bridge};
+pub use crate::gateway_server::{
+    AppState, GatewayServer, ensure_loopback_gateway_token, walkdir_skills,
+};
 
 /// Liefert priorisierte Verzeichnisse für lokale Skills inkl. Herkunft (`bundled` / `hub` / `external`).
 pub fn skill_root_candidates() -> Vec<(std::path::PathBuf, &'static str)> {

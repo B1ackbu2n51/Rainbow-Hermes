@@ -19,111 +19,198 @@ fn builtin_pets_contains_all_six_expected_slugs() {
     assert_eq!(slugs, vec!["boba", "kira", "jule", "luna", "darcy", "hermes"]);
 }
 
-macro_rules! pet_matrix_tests {
-    ($slug:expr, $meta_fn:ident, $grid_fn:ident, $uni_fn:ident, $kitty_fn:ident, $iterm_fn:ident) => {
-        #[test]
-        fn $meta_fn() {
-            let pet = find_builtin_pet($slug).expect("pet exists");
-            assert_eq!(pet.slug, $slug);
-            assert!(!pet.name.is_empty());
-            assert!(!pet.tagline.is_empty());
-            assert!(!pet.palette.is_empty());
-            assert_eq!(pet.art.len(), 16, "pet {} must be 16 rows", $slug);
-            for (i, row) in pet.art.iter().enumerate() {
-                assert_eq!(
-                    row.chars().count(),
-                    16,
-                    "pet {} row {i} must be 16 cols",
-                    $slug
-                );
-            }
-        }
-
-        #[test]
-        fn $grid_fn() {
-            let grid = render_builtin_pet_grid($slug).expect("grid renders");
-            assert_eq!(grid.width, 16);
-            assert_eq!(grid.height, 16);
-            assert_eq!(grid.pixels.len(), 256);
-            let opaque = grid.pixels.iter().filter(|p| p[3] == 255).count();
-            assert!(opaque >= 40, "pet {} should have rich pixel art, got {opaque}", $slug);
-        }
-
-        #[test]
-        fn $uni_fn() {
-            let grid = render_builtin_pet_grid($slug).unwrap();
-            let out = render_sprite(&grid, SpriteProtocol::UnicodeHalfBlock);
-            assert_eq!(out.lines().count(), 8);
-            assert!(out.contains("\x1b[38;2;"));
-            assert!(out.ends_with("\x1b[0m"));
-        }
-
-        #[test]
-        fn $kitty_fn() {
-            let grid = render_builtin_pet_grid($slug).unwrap();
-            let out = render_sprite(&grid, SpriteProtocol::Kitty);
-            assert!(out.starts_with("\x1b_Ga=T,f=32,s=16,v=16,"));
-            assert!(out.ends_with("\x1b\\"));
-        }
-
-        #[test]
-        fn $iterm_fn() {
-            let grid = render_builtin_pet_grid($slug).unwrap();
-            let out = render_sprite(&grid, SpriteProtocol::ITerm2);
-            assert!(out.starts_with("\x1b]1337;File=inline=1;width=16px;height=16px;"));
-            assert!(out.ends_with('\x07'));
-        }
-    };
+fn assert_pet_metadata(slug: &str) {
+    let pet = find_builtin_pet(slug).expect("pet exists");
+    assert_eq!(pet.slug, slug);
+    assert!(!pet.name.is_empty());
+    assert!(!pet.tagline.is_empty());
+    assert!(!pet.palette.is_empty());
+    assert_eq!(pet.art.len(), 16, "pet {} must be 16 rows", slug);
+    for (i, row) in pet.art.iter().enumerate() {
+        assert_eq!(
+            row.chars().count(),
+            16,
+            "pet {} row {i} must be 16 cols",
+            slug
+        );
+    }
 }
 
-pet_matrix_tests!(
-    "boba",
-    pet_boba_metadata,
-    pet_boba_grid,
-    pet_boba_unicode,
-    pet_boba_kitty,
-    pet_boba_iterm2
-);
-pet_matrix_tests!(
-    "kira",
-    pet_kira_metadata,
-    pet_kira_grid,
-    pet_kira_unicode,
-    pet_kira_kitty,
-    pet_kira_iterm2
-);
-pet_matrix_tests!(
-    "jule",
-    pet_jule_metadata,
-    pet_jule_grid,
-    pet_jule_unicode,
-    pet_jule_kitty,
-    pet_jule_iterm2
-);
-pet_matrix_tests!(
-    "luna",
-    pet_luna_metadata,
-    pet_luna_grid,
-    pet_luna_unicode,
-    pet_luna_kitty,
-    pet_luna_iterm2
-);
-pet_matrix_tests!(
-    "darcy",
-    pet_darcy_metadata,
-    pet_darcy_grid,
-    pet_darcy_unicode,
-    pet_darcy_kitty,
-    pet_darcy_iterm2
-);
-pet_matrix_tests!(
-    "hermes",
-    pet_hermes_metadata,
-    pet_hermes_grid,
-    pet_hermes_unicode,
-    pet_hermes_kitty,
-    pet_hermes_iterm2
-);
+fn assert_pet_grid(slug: &str) {
+    let grid = render_builtin_pet_grid(slug).expect("grid renders");
+    assert_eq!(grid.width, 16);
+    assert_eq!(grid.height, 16);
+    assert_eq!(grid.pixels.len(), 256);
+    let opaque = grid.pixels.iter().filter(|p| p[3] == 255).count();
+    assert!(opaque >= 40, "pet {} should have rich pixel art, got {opaque}", slug);
+}
+
+fn assert_pet_unicode(slug: &str) {
+    let grid = render_builtin_pet_grid(slug).unwrap();
+    let out = render_sprite(&grid, SpriteProtocol::UnicodeHalfBlock);
+    assert_eq!(out.lines().count(), 8);
+    assert!(out.contains("\x1b[38;2;"));
+    assert!(out.ends_with("\x1b[0m"));
+}
+
+fn assert_pet_kitty(slug: &str) {
+    let grid = render_builtin_pet_grid(slug).unwrap();
+    let out = render_sprite(&grid, SpriteProtocol::Kitty);
+    assert!(out.starts_with("\x1b_Ga=T,f=32,s=16,v=16,"));
+    assert!(out.ends_with("\x1b\\"));
+}
+
+fn assert_pet_iterm2(slug: &str) {
+    let grid = render_builtin_pet_grid(slug).unwrap();
+    let out = render_sprite(&grid, SpriteProtocol::ITerm2);
+    assert!(out.starts_with("\x1b]1337;File=inline=1;width=16px;height=16px;"));
+    assert!(out.ends_with('\x07'));
+}
+
+#[test]
+fn pet_boba_metadata() {
+    assert_pet_metadata("boba");
+}
+
+#[test]
+fn pet_boba_grid() {
+    assert_pet_grid("boba");
+}
+
+#[test]
+fn pet_boba_unicode() {
+    assert_pet_unicode("boba");
+}
+
+#[test]
+fn pet_boba_kitty() {
+    assert_pet_kitty("boba");
+}
+
+#[test]
+fn pet_boba_iterm2() {
+    assert_pet_iterm2("boba");
+}
+#[test]
+fn pet_kira_metadata() {
+    assert_pet_metadata("kira");
+}
+
+#[test]
+fn pet_kira_grid() {
+    assert_pet_grid("kira");
+}
+
+#[test]
+fn pet_kira_unicode() {
+    assert_pet_unicode("kira");
+}
+
+#[test]
+fn pet_kira_kitty() {
+    assert_pet_kitty("kira");
+}
+
+#[test]
+fn pet_kira_iterm2() {
+    assert_pet_iterm2("kira");
+}
+#[test]
+fn pet_jule_metadata() {
+    assert_pet_metadata("jule");
+}
+
+#[test]
+fn pet_jule_grid() {
+    assert_pet_grid("jule");
+}
+
+#[test]
+fn pet_jule_unicode() {
+    assert_pet_unicode("jule");
+}
+
+#[test]
+fn pet_jule_kitty() {
+    assert_pet_kitty("jule");
+}
+
+#[test]
+fn pet_jule_iterm2() {
+    assert_pet_iterm2("jule");
+}
+#[test]
+fn pet_luna_metadata() {
+    assert_pet_metadata("luna");
+}
+
+#[test]
+fn pet_luna_grid() {
+    assert_pet_grid("luna");
+}
+
+#[test]
+fn pet_luna_unicode() {
+    assert_pet_unicode("luna");
+}
+
+#[test]
+fn pet_luna_kitty() {
+    assert_pet_kitty("luna");
+}
+
+#[test]
+fn pet_luna_iterm2() {
+    assert_pet_iterm2("luna");
+}
+#[test]
+fn pet_darcy_metadata() {
+    assert_pet_metadata("darcy");
+}
+
+#[test]
+fn pet_darcy_grid() {
+    assert_pet_grid("darcy");
+}
+
+#[test]
+fn pet_darcy_unicode() {
+    assert_pet_unicode("darcy");
+}
+
+#[test]
+fn pet_darcy_kitty() {
+    assert_pet_kitty("darcy");
+}
+
+#[test]
+fn pet_darcy_iterm2() {
+    assert_pet_iterm2("darcy");
+}
+#[test]
+fn pet_hermes_metadata() {
+    assert_pet_metadata("hermes");
+}
+
+#[test]
+fn pet_hermes_grid() {
+    assert_pet_grid("hermes");
+}
+
+#[test]
+fn pet_hermes_unicode() {
+    assert_pet_unicode("hermes");
+}
+
+#[test]
+fn pet_hermes_kitty() {
+    assert_pet_kitty("hermes");
+}
+
+#[test]
+fn pet_hermes_iterm2() {
+    assert_pet_iterm2("hermes");
+}
 
 #[test]
 fn find_builtin_pet_is_case_insensitive_and_trimmed() {

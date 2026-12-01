@@ -38,6 +38,19 @@ fn is_non_loopback_bind_host(bind_host: &str) -> bool {
         && !trimmed.eq_ignore_ascii_case("localhost")
 }
 
+/// Builds the WebView/browser initial launch URL. When a gateway token is present, routes through
+/// `/api/auth/bootstrap?token=<tok>&redirect=/` so the gateway sets an `HttpOnly` session cookie
+/// before redirecting to `/` (keeping the token out of `window.location` and aux window URLs).
+fn build_webview_bootstrap_url(base_url: &str, token: Option<&str>) -> String {
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => {
+            let base = base_url.trim_end_matches('/');
+            format!("{base}/api/auth/bootstrap?token={tok}&redirect=/")
+        }
+        None => base_url.to_string(),
+    }
+}
+
 /// WP-0.1: gateway.port aus den Einstellungen (Default 8808) — ungültige oder ≤0 Werte fallen auf den Default zurück.
 fn preferred_gateway_port(db: &StateDb) -> u16 {
     db.get_config("gateway.port")
@@ -153,17 +166,29 @@ async fn main() -> Result<()> {
         && !is_profile_reexec
         && let Some(existing) = GatewayServer::discover_active_gateway(Some(preferred_port)).await
     {
-        let attach_url = existing.dial_url();
+        let attach_base_url = existing.dial_url();
+        let attach_token = std::env::var("HERMES_GATEWAY_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                db.get_config("gateway.token")
+                    .ok()
+                    .flatten()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            });
+        let attach_url = build_webview_bootstrap_url(&attach_base_url, attach_token.as_deref());
         println!(
             "🔗 Hänge an laufendes Host-Gateway an: {} ({}, PID {})",
-            attach_url, existing.purpose, existing.pid
+            attach_base_url, existing.purpose, existing.pid
         );
         if !shell::webview2_runtime_installed() {
             let url_clone = attach_url.clone();
             let _ = tokio::task::spawn_blocking(move || shell::launch_standalone_window(&url_clone))
                 .await;
         } else {
-            shell::run_native_window(&attach_url, single_instance.as_ref(), None);
+            shell::run_native_window(&attach_base_url, &attach_url, single_instance.as_ref(), None);
         }
         return Ok(());
     }
@@ -208,6 +233,18 @@ async fn main() -> Result<()> {
     // zufälliges Session-Token generiert (Loopback bleibt offen, s. token_gate), damit LAN-Geräte
     // die API nicht unauthentifiziert nutzen können. Token wird angezeigt + in der State-DB persistiert.
     let non_loopback = is_non_loopback_bind_host(&bind_host);
+    let allow_unauth_loopback = db
+        .get_config("gateway.allow_unauthenticated_loopback")
+        .ok()
+        .flatten()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    let loopback_token = if !non_loopback && !allow_unauth_loopback {
+        hermes_gateway::ensure_loopback_gateway_token(&db)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
         || db
@@ -225,7 +262,7 @@ async fn main() -> Result<()> {
         .flatten()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
-    let mut active_token = env_token.or(db_token);
+    let mut active_token = loopback_token.clone().or(env_token).or(db_token);
     if (non_loopback || require_loopback_token) && active_token.is_none() {
         let generated = uuid::Uuid::new_v4().simple().to_string();
         // Persistiert in StateDb (`AppState` liest `gateway.token` aus StateDb — kein UB `env::set_var` im Tokio-Runtime).
@@ -272,15 +309,11 @@ async fn main() -> Result<()> {
     // Kombinierter Router: API + eingebettetes Web-/Desktop-UI kommen direkt aus hermes-gateway
     let app = GatewayServer::create_router(state);
 
-    let url = if require_loopback_token {
-        if let Some(tok) = active_token.as_deref() {
-            format!("http://127.0.0.1:{}/api/auth/bootstrap?token={}", port, tok)
-        } else {
-            format!("http://127.0.0.1:{}", port)
-        }
-    } else {
-        format!("http://127.0.0.1:{}", port)
-    };
+    let url = format!("http://127.0.0.1:{}", port);
+    let bootstrap_token = loopback_token
+        .as_deref()
+        .or_else(|| require_loopback_token.then_some(active_token.as_deref()).flatten());
+    let launch_url = build_webview_bootstrap_url(&url, bootstrap_token);
     println!(
         "✔ Desktop-Anwendung läuft auf: http://127.0.0.1:{} (Bind: {}:{})",
         port, bind_host, port
@@ -299,7 +332,7 @@ async fn main() -> Result<()> {
                 "   Für das native Fenster installiere den Microsoft Edge WebView2 Runtime: \
 https://go.microsoft.com/fwlink/p/?LinkId=2124703"
             );
-            let url_clone = url.clone();
+            let url_clone = launch_url.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
                 // F-06: Die synchrone Funktion (enthält blockierende Wartezeiten) läuft im
@@ -316,8 +349,12 @@ https://go.microsoft.com/fwlink/p/?LinkId=2124703"
                 tokio::spawn(
                     async move { GatewayServer::serve_with_listener(listener, app).await },
                 );
-            let normal_exit =
-                shell::run_native_window(&url, single_instance.as_ref(), Some(notify_rx));
+            let normal_exit = shell::run_native_window(
+                &url,
+                &launch_url,
+                single_instance.as_ref(),
+                Some(notify_rx),
+            );
             if !normal_exit {
                 // Browser-Fallback aktiv: Gateway im Vordergrund weiterlaufen lassen.
                 serve.await??;
@@ -413,5 +450,33 @@ mod wp71b_tests {
                 "expected non-loopback host: {exposed}"
             );
         }
+    }
+
+    #[test]
+    fn build_webview_bootstrap_url_appends_bootstrap_route_for_non_empty_token() {
+        assert_eq!(
+            build_webview_bootstrap_url("http://127.0.0.1:8808", Some("abc123")),
+            "http://127.0.0.1:8808/api/auth/bootstrap?token=abc123&redirect=/"
+        );
+        assert_eq!(
+            build_webview_bootstrap_url("http://127.0.0.1:8808/", Some("  tok-9  ")),
+            "http://127.0.0.1:8808/api/auth/bootstrap?token=tok-9&redirect=/"
+        );
+    }
+
+    #[test]
+    fn build_webview_bootstrap_url_returns_base_url_when_token_absent_or_blank() {
+        assert_eq!(
+            build_webview_bootstrap_url("http://127.0.0.1:8808", None),
+            "http://127.0.0.1:8808"
+        );
+        assert_eq!(
+            build_webview_bootstrap_url("http://127.0.0.1:8808", Some("")),
+            "http://127.0.0.1:8808"
+        );
+        assert_eq!(
+            build_webview_bootstrap_url("http://127.0.0.1:8808", Some("   ")),
+            "http://127.0.0.1:8808"
+        );
     }
 }

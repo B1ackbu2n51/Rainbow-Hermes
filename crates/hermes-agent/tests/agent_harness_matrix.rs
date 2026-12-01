@@ -57,45 +57,136 @@ impl Drop for ScratchDir {
 // SECTION 1: A-01 Parallel JoinSet Failure & Error Detection (28 tests)
 // ============================================================================
 
-macro_rules! a01_error_output_tests {
-    ($($name:ident => ($summary:expr, $out:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(is_tool_failure($summary, $out), $expected, "summary={:?} out={:?}", $summary, $out);
-            }
-        )*
-    };
+#[test]
+fn a01_01_json_ok_false() {
+    assert!(is_tool_failure("tool", r#"{"ok":false,"error":"crashed"}"#), "summary={:?} out={:?}", "tool", r#"{"ok":false,"error":"crashed"}"#);
 }
 
-a01_error_output_tests! {
-    a01_01_json_ok_false => ("tool", r#"{"ok":false,"error":"crashed"}"#, true),
-    a01_02_json_success_false => ("tool", r#"{"success":false,"error":"timeout"}"#, true),
-    a01_03_json_error_only => ("tool", r#"{"error":"permission denied"}"#, true),
-    a01_04_json_ok_true => ("tool", r#"{"ok":true,"data":"done"}"#, false),
-    a01_05_json_success_true => ("tool", r#"{"success":true,"items":[]}"#, false),
-    a01_06_json_ok_true_with_error_note => ("tool", r#"{"ok":true,"error":"non-fatal warning"}"#, false),
-    a01_07_json_empty_error_string => ("tool", r#"{"error":"   "}"#, false),
-    a01_08_prefix_fehler_colon => ("tool", "Fehler: Datei nicht gefunden", true),
-    a01_09_prefix_fehler_space => ("tool", "Fehler beim Öffnen", true),
-    a01_10_prefix_error_colon => ("tool", "Error: ENOENT", true),
-    a01_11_prefix_error_space => ("tool", "Error reading socket", true),
-    a01_12_summary_fehler_prefix => ("Fehler: Paralleler Tool-Task abgebrochen/abgestürzt", "any", true),
-    a01_13_summary_nonzero_exit => ("Befehl: ls (Exit-Code: 2)", "ls: missing", true),
-    a01_14_summary_zero_exit => ("Befehl: ls (Exit-Code: 0)", "file1.rs", false),
-    a01_15_invalid_args_prefix => ("tool", "Ungültige Tool-Argumente (JSON-Fehler)", true),
-    a01_16_blocked_action => ("tool", "Aktion blockiert durch Guardrail", true),
-    a01_17_denied_action => ("tool", "Aktion abgelehnt: Nutzer verweigert", true),
-    a01_18_blocked_cmd => ("tool", "Befehl blockiert: destruktiv", true),
-    a01_19_blocked_path => ("tool", "Pfad ist gesperrt: .env", true),
-    a01_20_git_error => ("tool", "Git-Fehler: not a git repo", true),
-    a01_21_toolset_disabled => ("tool", "Tool 'web_search' ist in den Einstellungen deaktiviert (Toolset-Toggle).", true),
-    a01_22_sandbox_project => ("tool", "Datei außerhalb des Projektordners blockiert", true),
-    a01_23_localhost_blocked => ("tool", "Localhost-Zugriff blockiert: 127.0.0.1", true),
-    a01_24_lan_blocked => ("tool", "LAN-Zugriff blockiert: 10.0.0.1", true),
-    a01_25_empty_not_error => ("ok", "", false),
-    a01_26_normal_text_ok => ("fs_read", "fn main() {}", false),
+#[test]
+fn a01_02_json_success_false() {
+    assert!(is_tool_failure("tool", r#"{"success":false,"error":"timeout"}"#), "summary={:?} out={:?}", "tool", r#"{"success":false,"error":"timeout"}"#);
 }
+
+#[test]
+fn a01_03_json_error_only() {
+    assert!(is_tool_failure("tool", r#"{"error":"permission denied"}"#), "summary={:?} out={:?}", "tool", r#"{"error":"permission denied"}"#);
+}
+
+#[test]
+fn a01_04_json_ok_true() {
+    assert!(!is_tool_failure("tool", r#"{"ok":true,"data":"done"}"#), "summary={:?} out={:?}", "tool", r#"{"ok":true,"data":"done"}"#);
+}
+
+#[test]
+fn a01_05_json_success_true() {
+    assert!(!is_tool_failure("tool", r#"{"success":true,"items":[]}"#), "summary={:?} out={:?}", "tool", r#"{"success":true,"items":[]}"#);
+}
+
+#[test]
+fn a01_06_json_ok_true_with_error_note() {
+    assert!(!is_tool_failure("tool", r#"{"ok":true,"error":"non-fatal warning"}"#), "summary={:?} out={:?}", "tool", r#"{"ok":true,"error":"non-fatal warning"}"#);
+}
+
+#[test]
+fn a01_07_json_empty_error_string() {
+    assert!(!is_tool_failure("tool", r#"{"error":"   "}"#), "summary={:?} out={:?}", "tool", r#"{"error":"   "}"#);
+}
+
+#[test]
+fn a01_08_prefix_fehler_colon() {
+    assert!(is_tool_failure("tool", "Fehler: Datei nicht gefunden"), "summary={:?} out={:?}", "tool", "Fehler: Datei nicht gefunden");
+}
+
+#[test]
+fn a01_09_prefix_fehler_space() {
+    assert!(is_tool_failure("tool", "Fehler beim Öffnen"), "summary={:?} out={:?}", "tool", "Fehler beim Öffnen");
+}
+
+#[test]
+fn a01_10_prefix_error_colon() {
+    assert!(is_tool_failure("tool", "Error: ENOENT"), "summary={:?} out={:?}", "tool", "Error: ENOENT");
+}
+
+#[test]
+fn a01_11_prefix_error_space() {
+    assert!(is_tool_failure("tool", "Error reading socket"), "summary={:?} out={:?}", "tool", "Error reading socket");
+}
+
+#[test]
+fn a01_12_summary_fehler_prefix() {
+    assert!(is_tool_failure("Fehler: Paralleler Tool-Task abgebrochen/abgestürzt", "any"), "summary={:?} out={:?}", "Fehler: Paralleler Tool-Task abgebrochen/abgestürzt", "any");
+}
+
+#[test]
+fn a01_13_summary_nonzero_exit() {
+    assert!(is_tool_failure("Befehl: ls (Exit-Code: 2)", "ls: missing"), "summary={:?} out={:?}", "Befehl: ls (Exit-Code: 2)", "ls: missing");
+}
+
+#[test]
+fn a01_14_summary_zero_exit() {
+    assert!(!is_tool_failure("Befehl: ls (Exit-Code: 0)", "file1.rs"), "summary={:?} out={:?}", "Befehl: ls (Exit-Code: 0)", "file1.rs");
+}
+
+#[test]
+fn a01_15_invalid_args_prefix() {
+    assert!(is_tool_failure("tool", "Ungültige Tool-Argumente (JSON-Fehler)"), "summary={:?} out={:?}", "tool", "Ungültige Tool-Argumente (JSON-Fehler)");
+}
+
+#[test]
+fn a01_16_blocked_action() {
+    assert!(is_tool_failure("tool", "Aktion blockiert durch Guardrail"), "summary={:?} out={:?}", "tool", "Aktion blockiert durch Guardrail");
+}
+
+#[test]
+fn a01_17_denied_action() {
+    assert!(is_tool_failure("tool", "Aktion abgelehnt: Nutzer verweigert"), "summary={:?} out={:?}", "tool", "Aktion abgelehnt: Nutzer verweigert");
+}
+
+#[test]
+fn a01_18_blocked_cmd() {
+    assert!(is_tool_failure("tool", "Befehl blockiert: destruktiv"), "summary={:?} out={:?}", "tool", "Befehl blockiert: destruktiv");
+}
+
+#[test]
+fn a01_19_blocked_path() {
+    assert!(is_tool_failure("tool", "Pfad ist gesperrt: .env"), "summary={:?} out={:?}", "tool", "Pfad ist gesperrt: .env");
+}
+
+#[test]
+fn a01_20_git_error() {
+    assert!(is_tool_failure("tool", "Git-Fehler: not a git repo"), "summary={:?} out={:?}", "tool", "Git-Fehler: not a git repo");
+}
+
+#[test]
+fn a01_21_toolset_disabled() {
+    assert!(is_tool_failure("tool", "Tool 'web_search' ist in den Einstellungen deaktiviert (Toolset-Toggle)."), "summary={:?} out={:?}", "tool", "Tool 'web_search' ist in den Einstellungen deaktiviert (Toolset-Toggle).");
+}
+
+#[test]
+fn a01_22_sandbox_project() {
+    assert!(is_tool_failure("tool", "Datei außerhalb des Projektordners blockiert"), "summary={:?} out={:?}", "tool", "Datei außerhalb des Projektordners blockiert");
+}
+
+#[test]
+fn a01_23_localhost_blocked() {
+    assert!(is_tool_failure("tool", "Localhost-Zugriff blockiert: 127.0.0.1"), "summary={:?} out={:?}", "tool", "Localhost-Zugriff blockiert: 127.0.0.1");
+}
+
+#[test]
+fn a01_24_lan_blocked() {
+    assert!(is_tool_failure("tool", "LAN-Zugriff blockiert: 10.0.0.1"), "summary={:?} out={:?}", "tool", "LAN-Zugriff blockiert: 10.0.0.1");
+}
+
+#[test]
+fn a01_25_empty_not_error() {
+    assert!(!is_tool_failure("ok", ""), "summary={:?} out={:?}", "ok", "");
+}
+
+#[test]
+fn a01_26_normal_text_ok() {
+    assert!(!is_tool_failure("fs_read", "fn main() {}"), "summary={:?} out={:?}", "fs_read", "fn main() {}");
+}
+
 
 #[test]
 fn a01_27_build_parallel_task_failure_is_valid_json_and_marked_failure() {
@@ -132,45 +223,244 @@ fn a01_28_empty_slot_never_silently_passes_when_converted_via_failure_helper() {
 // SECTION 2: A-04 `<tools>` XML Prompt Injection (24 tests)
 // ============================================================================
 
-macro_rules! a04_mode_tests {
-    ($($name:ident => ($mode:expr, $base:expr, $expect_tools_tag:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let schemas = vec![
-                    json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
-                    json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
-                ];
-                let out = inject_hermes_tools_into_prompt($base, &schemas, $mode);
-                assert_eq!(out.contains("<tools>"), $expect_tools_tag);
-                assert_eq!(out.contains("</tools>"), $expect_tools_tag);
-                if $expect_tools_tag {
-                    assert!(out.contains("fs_read"));
-                    assert!(out.contains("git_status"));
-                } else {
-                    assert_eq!(out, $base);
-                }
-            }
-        )*
-    };
+#[test]
+fn a04_01_hermes_xml() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
 }
 
-a04_mode_tests! {
-    a04_01_hermes_xml => ("hermes_xml", "System Prompt", true),
-    a04_02_hermes_xml_upper => ("HERMES_XML", "System Prompt", true),
-    a04_03_hermes_xml_trimmed => ("  hermes_xml  ", "System Prompt", true),
-    a04_04_both => ("both", "System Prompt", true),
-    a04_05_both_upper => ("BOTH", "System Prompt", true),
-    a04_06_both_trimmed => ("  both  ", "System Prompt", true),
-    a04_07_hermes_xml_empty_base => ("hermes_xml", "", true),
-    a04_08_both_empty_base => ("both", "   ", true),
-    a04_09_openai_passthrough => ("openai", "System Prompt", false),
-    a04_10_native_passthrough => ("native", "System Prompt", false),
-    a04_11_empty_mode_passthrough => ("", "System Prompt", false),
-    a04_12_unknown_mode_passthrough => ("xml_v99", "System Prompt", false),
-    a04_13_auto_passthrough => ("auto", "System Prompt", false),
-    a04_14_json_passthrough => ("json", "System Prompt", false),
+#[test]
+fn a04_02_hermes_xml_upper() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "HERMES_XML");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
 }
+
+#[test]
+fn a04_03_hermes_xml_trimmed() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "  hermes_xml  ");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_04_both() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "both");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_05_both_upper() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "BOTH");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_06_both_trimmed() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "  both  ");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_07_hermes_xml_empty_base() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("", &schemas, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "");
+    }
+}
+
+#[test]
+fn a04_08_both_empty_base() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("   ", &schemas, "both");
+    assert!(out.contains("<tools>"));
+    assert!(out.contains("</tools>"));
+    if true {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "   ");
+    }
+}
+
+#[test]
+fn a04_09_openai_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "openai");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_10_native_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "native");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_11_empty_mode_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_12_unknown_mode_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "xml_v99");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_13_auto_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "auto");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
+#[test]
+fn a04_14_json_passthrough() {
+    let schemas = vec![
+        json!({"type": "function", "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object"}}}),
+        json!({"type": "function", "function": {"name": "git_status", "description": "Git", "parameters": {"type": "object"}}}),
+    ];
+    let out = inject_hermes_tools_into_prompt("System Prompt", &schemas, "json");
+    assert!(!out.contains("<tools>"));
+    assert!(!out.contains("</tools>"));
+    if false {
+        assert!(out.contains("fs_read"));
+        assert!(out.contains("git_status"));
+    } else {
+        assert_eq!(out, "System Prompt");
+    }
+}
+
 
 #[test]
 fn a04_15_empty_schema_slice_returns_base_unchanged() {
@@ -193,201 +483,876 @@ fn a04_16_each_line_inside_tools_block_is_valid_json() {
     }
 }
 
-macro_rules! a04_tool_count_tests {
-    ($($name:ident => ($count:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let all = AgentLoop::get_tools_schema();
-                let slice = &all[..$count.min(all.len())];
-                let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
-                assert!(out.contains("<tools>"));
-                for s in slice {
-                    let tname = s["function"]["name"].as_str().unwrap();
-                    assert!(out.contains(tname), "missing tool {tname}");
-                }
-            }
-        )*
-    };
+#[test]
+fn a04_17_inject_1_tool() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..1.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
 }
 
-a04_tool_count_tests! {
-    a04_17_inject_1_tool => (1),
-    a04_18_inject_2_tools => (2),
-    a04_19_inject_3_tools => (3),
-    a04_20_inject_5_tools => (5),
-    a04_21_inject_8_tools => (8),
-    a04_22_inject_12_tools => (12),
-    a04_23_inject_20_tools => (20),
-    a04_24_inject_all_tools => (200),
+#[test]
+fn a04_18_inject_2_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..2.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
 }
+
+#[test]
+fn a04_19_inject_3_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..3.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
+#[test]
+fn a04_20_inject_5_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..5.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
+#[test]
+fn a04_21_inject_8_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..8.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
+#[test]
+fn a04_22_inject_12_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..12.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
+#[test]
+fn a04_23_inject_20_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..20.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
+#[test]
+fn a04_24_inject_all_tools() {
+    let all = AgentLoop::get_tools_schema();
+    let slice = &all[..200.min(all.len())];
+    let out = inject_hermes_tools_into_prompt("SYS", slice, "hermes_xml");
+    assert!(out.contains("<tools>"));
+    for s in slice {
+        let tname = s["function"]["name"].as_str().unwrap();
+        assert!(out.contains(tname), "missing tool {tname}");
+    }
+}
+
 
 // ============================================================================
 // SECTION 3: A-06 Hardened `extract_think_blocks` Matrix (30 tests)
 // ============================================================================
 
-macro_rules! a06_tests {
-    ($($name:ident => ($in_str:expr, $exp_t:expr, $exp_v:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let (t, v) = extract_think_blocks($in_str);
-                assert_eq!(t.as_deref(), $exp_t, "thought mismatch for {:?}", $in_str);
-                assert_eq!(v, $exp_v, "visible mismatch for {:?}", $in_str);
-            }
-        )*
-    };
+#[test]
+fn a06_01_simple_think() {
+    let (t, v) = extract_think_blocks("<think>abc</think>xyz");
+    assert_eq!(t.as_deref(), Some("abc"), "thought mismatch for {:?}", "<think>abc</think>xyz");
+    assert_eq!(v, "xyz", "visible mismatch for {:?}", "<think>abc</think>xyz");
 }
 
-a06_tests! {
-    a06_01_simple_think => ("<think>abc</think>xyz", Some("abc"), "xyz"),
-    a06_02_simple_reasoning => ("<reasoning>abc</reasoning>xyz", Some("abc"), "xyz"),
-    a06_03_think_mid_text => ("pre <think>mid</think> post", Some("mid"), "pre  post"),
-    a06_04_reasoning_mid_text => ("pre <reasoning>mid</reasoning> post", Some("mid"), "pre  post"),
-    a06_05_upper_think => ("<THINK>t</THINK>ok", Some("t"), "ok"),
-    a06_06_upper_reasoning => ("<REASONING>r</REASONING>ok", Some("r"), "ok"),
-    a06_07_mixed_think_close => ("<Think>m</THINK>ok", Some("m"), "ok"),
-    a06_08_mixed_reasoning_close => ("<Reasoning>m</REASONING>ok", Some("m"), "ok"),
-    a06_09_orphan_think_close_only => ("pre-opened chain</think>final", Some("pre-opened chain"), "final"),
-    a06_10_orphan_reasoning_close_only => ("pre-opened chain</reasoning>final", Some("pre-opened chain"), "final"),
-    a06_11_orphan_think_then_normal_think => ("p1</think>mid<think>p2</think>end", Some("p1\n\np2"), "midend"),
-    a06_12_orphan_think_then_unclosed_think => ("p1</think>mid<think>p2", Some("p1\n\np2"), "mid"),
-    a06_13_orphan_reasoning_then_think => ("r1</reasoning>vis<think>t2</think>!", Some("r1\n\nt2"), "vis!"),
-    a06_14_unclosed_think_from_start => ("<think>all hidden", Some("all hidden"), ""),
-    a06_15_unclosed_reasoning_from_start => ("<reasoning>all hidden", Some("all hidden"), ""),
-    a06_16_unclosed_think_after_visible => ("keep this<think>drop this", Some("drop this"), "keep this"),
-    a06_17_unclosed_reasoning_after_visible => ("keep this<reasoning>drop this", Some("drop this"), "keep this"),
-    a06_18_two_orphan_closes => ("t1</think>t2</think>visible", Some("t1\n\nt2"), "visible"),
-    a06_19_three_blocks => ("<think>1</think>A<reasoning>2</reasoning>B<think>3</think>C", Some("1\n\n2\n\n3"), "ABC"),
-    a06_20_empty_think_strips_tag => ("<think></think>done", None, "done"),
-    a06_21_empty_reasoning_strips_tag => ("<reasoning></reasoning>done", None, "done"),
-    a06_22_whitespace_think_strips_tag => ("<think>   \n  </think>done", None, "done"),
-    a06_23_close_before_open_empty => ("</think> <think>", None, ""),
-    a06_24_close_reasoning_before_open_empty => ("</reasoning> <reasoning>", None, ""),
-    a06_25_only_stray_think_close => ("</think>", None, ""),
-    a06_26_only_stray_reasoning_close => ("</reasoning>", None, ""),
-    a06_27_no_tags_verbatim => ("  keep leading spaces  ", None, "  keep leading spaces  "),
-    a06_28_empty_input => ("", None, ""),
-    a06_29_code_like_angle_brackets => ("if a < b && c > d { ok }", None, "if a < b && c > d { ok }"),
-    a06_30_orphan_leaked_json_call_trapped => ("let me call <tool_call>{\"name\":\"x\"}</tool_call></think>Actual response", Some("let me call <tool_call>{\"name\":\"x\"}</tool_call>"), "Actual response"),
+#[test]
+fn a06_02_simple_reasoning() {
+    let (t, v) = extract_think_blocks("<reasoning>abc</reasoning>xyz");
+    assert_eq!(t.as_deref(), Some("abc"), "thought mismatch for {:?}", "<reasoning>abc</reasoning>xyz");
+    assert_eq!(v, "xyz", "visible mismatch for {:?}", "<reasoning>abc</reasoning>xyz");
 }
+
+#[test]
+fn a06_03_think_mid_text() {
+    let (t, v) = extract_think_blocks("pre <think>mid</think> post");
+    assert_eq!(t.as_deref(), Some("mid"), "thought mismatch for {:?}", "pre <think>mid</think> post");
+    assert_eq!(v, "pre  post", "visible mismatch for {:?}", "pre <think>mid</think> post");
+}
+
+#[test]
+fn a06_04_reasoning_mid_text() {
+    let (t, v) = extract_think_blocks("pre <reasoning>mid</reasoning> post");
+    assert_eq!(t.as_deref(), Some("mid"), "thought mismatch for {:?}", "pre <reasoning>mid</reasoning> post");
+    assert_eq!(v, "pre  post", "visible mismatch for {:?}", "pre <reasoning>mid</reasoning> post");
+}
+
+#[test]
+fn a06_05_upper_think() {
+    let (t, v) = extract_think_blocks("<THINK>t</THINK>ok");
+    assert_eq!(t.as_deref(), Some("t"), "thought mismatch for {:?}", "<THINK>t</THINK>ok");
+    assert_eq!(v, "ok", "visible mismatch for {:?}", "<THINK>t</THINK>ok");
+}
+
+#[test]
+fn a06_06_upper_reasoning() {
+    let (t, v) = extract_think_blocks("<REASONING>r</REASONING>ok");
+    assert_eq!(t.as_deref(), Some("r"), "thought mismatch for {:?}", "<REASONING>r</REASONING>ok");
+    assert_eq!(v, "ok", "visible mismatch for {:?}", "<REASONING>r</REASONING>ok");
+}
+
+#[test]
+fn a06_07_mixed_think_close() {
+    let (t, v) = extract_think_blocks("<Think>m</THINK>ok");
+    assert_eq!(t.as_deref(), Some("m"), "thought mismatch for {:?}", "<Think>m</THINK>ok");
+    assert_eq!(v, "ok", "visible mismatch for {:?}", "<Think>m</THINK>ok");
+}
+
+#[test]
+fn a06_08_mixed_reasoning_close() {
+    let (t, v) = extract_think_blocks("<Reasoning>m</REASONING>ok");
+    assert_eq!(t.as_deref(), Some("m"), "thought mismatch for {:?}", "<Reasoning>m</REASONING>ok");
+    assert_eq!(v, "ok", "visible mismatch for {:?}", "<Reasoning>m</REASONING>ok");
+}
+
+#[test]
+fn a06_09_orphan_think_close_only() {
+    let (t, v) = extract_think_blocks("pre-opened chain</think>final");
+    assert_eq!(t.as_deref(), Some("pre-opened chain"), "thought mismatch for {:?}", "pre-opened chain</think>final");
+    assert_eq!(v, "final", "visible mismatch for {:?}", "pre-opened chain</think>final");
+}
+
+#[test]
+fn a06_10_orphan_reasoning_close_only() {
+    let (t, v) = extract_think_blocks("pre-opened chain</reasoning>final");
+    assert_eq!(t.as_deref(), Some("pre-opened chain"), "thought mismatch for {:?}", "pre-opened chain</reasoning>final");
+    assert_eq!(v, "final", "visible mismatch for {:?}", "pre-opened chain</reasoning>final");
+}
+
+#[test]
+fn a06_11_orphan_think_then_normal_think() {
+    let (t, v) = extract_think_blocks("p1</think>mid<think>p2</think>end");
+    assert_eq!(t.as_deref(), Some("p1\n\np2"), "thought mismatch for {:?}", "p1</think>mid<think>p2</think>end");
+    assert_eq!(v, "midend", "visible mismatch for {:?}", "p1</think>mid<think>p2</think>end");
+}
+
+#[test]
+fn a06_12_orphan_think_then_unclosed_think() {
+    let (t, v) = extract_think_blocks("p1</think>mid<think>p2");
+    assert_eq!(t.as_deref(), Some("p1\n\np2"), "thought mismatch for {:?}", "p1</think>mid<think>p2");
+    assert_eq!(v, "mid", "visible mismatch for {:?}", "p1</think>mid<think>p2");
+}
+
+#[test]
+fn a06_13_orphan_reasoning_then_think() {
+    let (t, v) = extract_think_blocks("r1</reasoning>vis<think>t2</think>!");
+    assert_eq!(t.as_deref(), Some("r1\n\nt2"), "thought mismatch for {:?}", "r1</reasoning>vis<think>t2</think>!");
+    assert_eq!(v, "vis!", "visible mismatch for {:?}", "r1</reasoning>vis<think>t2</think>!");
+}
+
+#[test]
+fn a06_14_unclosed_think_from_start() {
+    let (t, v) = extract_think_blocks("<think>all hidden");
+    assert_eq!(t.as_deref(), Some("all hidden"), "thought mismatch for {:?}", "<think>all hidden");
+    assert_eq!(v, "", "visible mismatch for {:?}", "<think>all hidden");
+}
+
+#[test]
+fn a06_15_unclosed_reasoning_from_start() {
+    let (t, v) = extract_think_blocks("<reasoning>all hidden");
+    assert_eq!(t.as_deref(), Some("all hidden"), "thought mismatch for {:?}", "<reasoning>all hidden");
+    assert_eq!(v, "", "visible mismatch for {:?}", "<reasoning>all hidden");
+}
+
+#[test]
+fn a06_16_unclosed_think_after_visible() {
+    let (t, v) = extract_think_blocks("keep this<think>drop this");
+    assert_eq!(t.as_deref(), Some("drop this"), "thought mismatch for {:?}", "keep this<think>drop this");
+    assert_eq!(v, "keep this", "visible mismatch for {:?}", "keep this<think>drop this");
+}
+
+#[test]
+fn a06_17_unclosed_reasoning_after_visible() {
+    let (t, v) = extract_think_blocks("keep this<reasoning>drop this");
+    assert_eq!(t.as_deref(), Some("drop this"), "thought mismatch for {:?}", "keep this<reasoning>drop this");
+    assert_eq!(v, "keep this", "visible mismatch for {:?}", "keep this<reasoning>drop this");
+}
+
+#[test]
+fn a06_18_two_orphan_closes() {
+    let (t, v) = extract_think_blocks("t1</think>t2</think>visible");
+    assert_eq!(t.as_deref(), Some("t1\n\nt2"), "thought mismatch for {:?}", "t1</think>t2</think>visible");
+    assert_eq!(v, "visible", "visible mismatch for {:?}", "t1</think>t2</think>visible");
+}
+
+#[test]
+fn a06_19_three_blocks() {
+    let (t, v) = extract_think_blocks("<think>1</think>A<reasoning>2</reasoning>B<think>3</think>C");
+    assert_eq!(t.as_deref(), Some("1\n\n2\n\n3"), "thought mismatch for {:?}", "<think>1</think>A<reasoning>2</reasoning>B<think>3</think>C");
+    assert_eq!(v, "ABC", "visible mismatch for {:?}", "<think>1</think>A<reasoning>2</reasoning>B<think>3</think>C");
+}
+
+#[test]
+fn a06_20_empty_think_strips_tag() {
+    let (t, v) = extract_think_blocks("<think></think>done");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "<think></think>done");
+    assert_eq!(v, "done", "visible mismatch for {:?}", "<think></think>done");
+}
+
+#[test]
+fn a06_21_empty_reasoning_strips_tag() {
+    let (t, v) = extract_think_blocks("<reasoning></reasoning>done");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "<reasoning></reasoning>done");
+    assert_eq!(v, "done", "visible mismatch for {:?}", "<reasoning></reasoning>done");
+}
+
+#[test]
+fn a06_22_whitespace_think_strips_tag() {
+    let (t, v) = extract_think_blocks("<think>   \n  </think>done");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "<think>   \n  </think>done");
+    assert_eq!(v, "done", "visible mismatch for {:?}", "<think>   \n  </think>done");
+}
+
+#[test]
+fn a06_23_close_before_open_empty() {
+    let (t, v) = extract_think_blocks("</think> <think>");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "</think> <think>");
+    assert_eq!(v, "", "visible mismatch for {:?}", "</think> <think>");
+}
+
+#[test]
+fn a06_24_close_reasoning_before_open_empty() {
+    let (t, v) = extract_think_blocks("</reasoning> <reasoning>");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "</reasoning> <reasoning>");
+    assert_eq!(v, "", "visible mismatch for {:?}", "</reasoning> <reasoning>");
+}
+
+#[test]
+fn a06_25_only_stray_think_close() {
+    let (t, v) = extract_think_blocks("</think>");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "</think>");
+    assert_eq!(v, "", "visible mismatch for {:?}", "</think>");
+}
+
+#[test]
+fn a06_26_only_stray_reasoning_close() {
+    let (t, v) = extract_think_blocks("</reasoning>");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "</reasoning>");
+    assert_eq!(v, "", "visible mismatch for {:?}", "</reasoning>");
+}
+
+#[test]
+fn a06_27_no_tags_verbatim() {
+    let (t, v) = extract_think_blocks("  keep leading spaces  ");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "  keep leading spaces  ");
+    assert_eq!(v, "  keep leading spaces  ", "visible mismatch for {:?}", "  keep leading spaces  ");
+}
+
+#[test]
+fn a06_28_empty_input() {
+    let (t, v) = extract_think_blocks("");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "");
+    assert_eq!(v, "", "visible mismatch for {:?}", "");
+}
+
+#[test]
+fn a06_29_code_like_angle_brackets() {
+    let (t, v) = extract_think_blocks("if a < b && c > d { ok }");
+    assert_eq!(t.as_deref(), None, "thought mismatch for {:?}", "if a < b && c > d { ok }");
+    assert_eq!(v, "if a < b && c > d { ok }", "visible mismatch for {:?}", "if a < b && c > d { ok }");
+}
+
+#[test]
+fn a06_30_orphan_leaked_json_call_trapped() {
+    let (t, v) = extract_think_blocks("let me call <tool_call>{\"name\":\"x\"}</tool_call></think>Actual response");
+    assert_eq!(t.as_deref(), Some("let me call <tool_call>{\"name\":\"x\"}</tool_call>"), "thought mismatch for {:?}", "let me call <tool_call>{\"name\":\"x\"}</tool_call></think>Actual response");
+    assert_eq!(v, "Actual response", "visible mismatch for {:?}", "let me call <tool_call>{\"name\":\"x\"}</tool_call></think>Actual response");
+}
+
 
 // ============================================================================
 // SECTION 4: A-08 Hallucinated Tools, Vertex `"name"`, Final Scrub (32 tests)
 // ============================================================================
 
-macro_rules! a08_hallucination_tests {
-    ($($name:ident => ($fake_tool:expr, $expected_suggestion:expr)),* $(,)?) => {
-        $(
-            #[tokio::test]
-            async fn $name() {
-                let tmp = ScratchDir::new(stringify!($name));
-                let db = Arc::new(StateDb::open(&tmp.0.join("h.db")).unwrap());
-                let allowed: HashSet<String> = [
-                    "fs_read", "fs_write", "fs_list", "patch", "search_files",
-                    "terminal_exec", "web_search", "web_extract", "git_status", "memory"
-                ].into_iter().map(str::to_string).collect();
-                let guardrails = GuardrailConfig::from_configs(&HashMap::new());
-                let (sum, out) = execute_tool_guarded(
-                    $fake_tool,
-                    "{}",
-                    &allowed,
-                    16_384,
-                    "smart",
-                    &db,
-                    "s-a08",
-                    false,
-                    5,
-                    &guardrails,
-                )
-                .await;
-                assert!(!is_known_tool_name($fake_tool));
-                assert!(is_tool_failure(&sum, &out));
-                assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
-                let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
-                assert_eq!(v["ok"], false);
-                assert!(v["error"].as_str().unwrap().contains($fake_tool));
-                assert!(v["hint"].as_str().is_some());
-                let suggs: Vec<&str> = v["suggestions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect();
-                assert!(suggs.len() <= 5 && !suggs.is_empty());
-                assert!(suggs.contains(&$expected_suggestion), "expected '{}' in {:?}", $expected_suggestion, suggs);
-            }
-        )*
-    };
+#[tokio::test]
+async fn a08_01_typo_fs_reed() {
+    let tmp = ScratchDir::new(stringify!(a08_01_typo_fs_reed));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "fs_reed",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("fs_reed"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("fs_reed"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"fs_read"), "expected '{}' in {:?}", "fs_read", suggs);
 }
 
-a08_hallucination_tests! {
-    a08_01_typo_fs_reed => ("fs_reed", "fs_read"),
-    a08_02_typo_fs_writ => ("fs_writ", "fs_write"),
-    a08_03_typo_fs_ls => ("fs_ls", "fs_list"),
-    a08_04_typo_search_file => ("search_file", "search_files"),
-    a08_05_typo_terminal_run => ("terminal_run", "terminal_exec"),
-    a08_06_typo_web_serch => ("web_serch", "web_search"),
-    a08_07_typo_web_extrct => ("web_extrct", "web_extract"),
-    a08_08_typo_git_stat => ("git_stat", "git_status"),
-    a08_09_typo_memry => ("memry", "memory"),
-    a08_10_typo_patc => ("patc", "patch"),
+#[tokio::test]
+async fn a08_02_typo_fs_writ() {
+    let tmp = ScratchDir::new(stringify!(a08_02_typo_fs_writ));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "fs_writ",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("fs_writ"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("fs_writ"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"fs_write"), "expected '{}' in {:?}", "fs_write", suggs);
 }
 
-macro_rules! a08_vertex_name_tests {
-    ($($name:ident => ($cid:expr, $fname:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = ScratchDir::new(stringify!($name));
-                let db = Arc::new(StateDb::open(&tmp.0.join("v.db")).unwrap());
-                let swapped = SwappedDb::new(db);
-                swapped.ensure_session("s-v", "chat", None).unwrap();
-                let mut recs: Vec<ToolCallRecord> = Vec::new();
-                let mut msgs: Vec<Value> = Vec::new();
-                record_tool_outcome(&swapped, "s-v", $cid, $fname, "in".into(), "out".into(), &mut recs, &mut msgs);
-                assert_eq!(msgs[0]["role"], "tool");
-                assert_eq!(msgs[0]["tool_call_id"], $cid);
-                assert_eq!(msgs[0]["name"], $fname);
-            }
-        )*
-    };
+#[tokio::test]
+async fn a08_03_typo_fs_ls() {
+    let tmp = ScratchDir::new(stringify!(a08_03_typo_fs_ls));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "fs_ls",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("fs_ls"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("fs_ls"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"fs_list"), "expected '{}' in {:?}", "fs_list", suggs);
 }
 
-a08_vertex_name_tests! {
-    a08_11_vertex_read => ("c1", "fs_read"),
-    a08_12_vertex_write => ("c2", "fs_write"),
-    a08_13_vertex_patch => ("c3", "patch"),
-    a08_14_vertex_search => ("c4", "search_files"),
-    a08_15_vertex_web => ("c5", "web_search"),
-    a08_16_vertex_term => ("c6", "terminal_exec"),
-    a08_17_vertex_mcp => ("c7", "mcp__docs__lookup"),
-    a08_18_vertex_kanban => ("c8", "kanban_create"),
+#[tokio::test]
+async fn a08_04_typo_search_file() {
+    let tmp = ScratchDir::new(stringify!(a08_04_typo_search_file));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "search_file",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("search_file"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("search_file"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"search_files"), "expected '{}' in {:?}", "search_files", suggs);
 }
 
-macro_rules! a08_final_scrub_tests {
-    ($($name:ident => ($raw:expr, $exp:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(sanitize_final_response_text($raw), $exp);
-            }
-        )*
-    };
+#[tokio::test]
+async fn a08_05_typo_terminal_run() {
+    let tmp = ScratchDir::new(stringify!(a08_05_typo_terminal_run));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "terminal_run",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("terminal_run"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("terminal_run"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"terminal_exec"), "expected '{}' in {:?}", "terminal_exec", suggs);
 }
 
-a08_final_scrub_tests! {
-    a08_19_scrub_tool_call_block => ("Done.\n<tool_call>{\"name\":\"fs_read\",\"arguments\":{}}</tool_call>", "Done."),
-    a08_20_scrub_function_calls => ("Summary.\n<function_calls><invoke name=\"x\"></invoke></function_calls>", "Summary."),
-    a08_21_scrub_tool_use => ("Result.\n<tool_use><name>y</name><arguments>{}</arguments></tool_use>", "Result."),
-    a08_22_scrub_multiple_blocks => ("Start.\n<tool_call>{\"name\":\"a\"}</tool_call>\nEnd.\n<tool_call>{\"name\":\"b\"}</tool_call>", "Start.\n\nEnd."),
-    a08_23_scrub_fenced_tool_call => ("OK.\n```tool_call\n{\"name\":\"fs_read\",\"arguments\":{}}\n```", "OK."),
-    a08_24_scrub_unclosed_function_calls => ("Keep.\n<function_calls>\n<invoke name=\"x\">", "Keep."),
-    a08_25_scrub_ns_prefixed => ("Clean.\n<ns:function_calls><invoke name=\"a\"></invoke></ns:function_calls>", "Clean."),
-    a08_26_scrub_tool_result => ("Answer.\n<tool_result>secret</tool_result>", "Answer."),
-    a08_27_scrub_plain_prose => ("Normal German reply: 100% fertig.", "Normal German reply: 100% fertig."),
-    a08_28_scrub_empty => ("", ""),
+#[tokio::test]
+async fn a08_06_typo_web_serch() {
+    let tmp = ScratchDir::new(stringify!(a08_06_typo_web_serch));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "web_serch",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("web_serch"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("web_serch"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"web_search"), "expected '{}' in {:?}", "web_search", suggs);
 }
+
+#[tokio::test]
+async fn a08_07_typo_web_extrct() {
+    let tmp = ScratchDir::new(stringify!(a08_07_typo_web_extrct));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "web_extrct",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("web_extrct"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("web_extrct"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"web_extract"), "expected '{}' in {:?}", "web_extract", suggs);
+}
+
+#[tokio::test]
+async fn a08_08_typo_git_stat() {
+    let tmp = ScratchDir::new(stringify!(a08_08_typo_git_stat));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "git_stat",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("git_stat"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("git_stat"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"git_status"), "expected '{}' in {:?}", "git_status", suggs);
+}
+
+#[tokio::test]
+async fn a08_09_typo_memry() {
+    let tmp = ScratchDir::new(stringify!(a08_09_typo_memry));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "memry",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("memry"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("memry"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"memory"), "expected '{}' in {:?}", "memory", suggs);
+}
+
+#[tokio::test]
+async fn a08_10_typo_patc() {
+    let tmp = ScratchDir::new(stringify!(a08_10_typo_patc));
+    let db = Arc::new(StateDb::open(tmp.0.join("h.db")).unwrap());
+    let allowed: HashSet<String> = [
+        "fs_read", "fs_write", "fs_list", "patch", "search_files",
+        "terminal_exec", "web_search", "web_extract", "git_status", "memory"
+    ].into_iter().map(str::to_string).collect();
+    let guardrails = GuardrailConfig::from_configs(&HashMap::new());
+    let (sum, out) = execute_tool_guarded(
+        "patc",
+        "{}",
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        "s-a08",
+        false,
+        5,
+        &guardrails,
+    )
+    .await;
+    assert!(!is_known_tool_name("patc"));
+    assert!(is_tool_failure(&sum, &out));
+    assert!(!out.contains("Toolset-Toggle"), "must not falsely blame Toolset-Toggle: {out}");
+    let v: Value = serde_json::from_str(&out).expect("must return structured JSON");
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("patc"));
+    assert!(v["hint"].as_str().is_some());
+    let suggs: Vec<&str> = v["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(suggs.len() <= 5 && !suggs.is_empty());
+    assert!(suggs.contains(&"patch"), "expected '{}' in {:?}", "patch", suggs);
+}
+
+
+#[test]
+fn a08_11_vertex_read() {
+    let tmp = ScratchDir::new(stringify!(a08_11_vertex_read));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c1", "fs_read", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c1");
+    assert_eq!(msgs[0]["name"], "fs_read");
+}
+
+#[test]
+fn a08_12_vertex_write() {
+    let tmp = ScratchDir::new(stringify!(a08_12_vertex_write));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c2", "fs_write", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c2");
+    assert_eq!(msgs[0]["name"], "fs_write");
+}
+
+#[test]
+fn a08_13_vertex_patch() {
+    let tmp = ScratchDir::new(stringify!(a08_13_vertex_patch));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c3", "patch", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c3");
+    assert_eq!(msgs[0]["name"], "patch");
+}
+
+#[test]
+fn a08_14_vertex_search() {
+    let tmp = ScratchDir::new(stringify!(a08_14_vertex_search));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c4", "search_files", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c4");
+    assert_eq!(msgs[0]["name"], "search_files");
+}
+
+#[test]
+fn a08_15_vertex_web() {
+    let tmp = ScratchDir::new(stringify!(a08_15_vertex_web));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c5", "web_search", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c5");
+    assert_eq!(msgs[0]["name"], "web_search");
+}
+
+#[test]
+fn a08_16_vertex_term() {
+    let tmp = ScratchDir::new(stringify!(a08_16_vertex_term));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c6", "terminal_exec", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c6");
+    assert_eq!(msgs[0]["name"], "terminal_exec");
+}
+
+#[test]
+fn a08_17_vertex_mcp() {
+    let tmp = ScratchDir::new(stringify!(a08_17_vertex_mcp));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c7", "mcp__docs__lookup", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c7");
+    assert_eq!(msgs[0]["name"], "mcp__docs__lookup");
+}
+
+#[test]
+fn a08_18_vertex_kanban() {
+    let tmp = ScratchDir::new(stringify!(a08_18_vertex_kanban));
+    let db = Arc::new(StateDb::open(tmp.0.join("v.db")).unwrap());
+    let swapped = SwappedDb::new(db);
+    swapped.ensure_session("s-v", "chat", None).unwrap();
+    let mut recs: Vec<ToolCallRecord> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    record_tool_outcome(&swapped, "s-v", "c8", "kanban_create", "in".into(), "out".into(), &mut recs, &mut msgs);
+    assert_eq!(msgs[0]["role"], "tool");
+    assert_eq!(msgs[0]["tool_call_id"], "c8");
+    assert_eq!(msgs[0]["name"], "kanban_create");
+}
+
+
+#[test]
+fn a08_19_scrub_tool_call_block() {
+    assert_eq!(sanitize_final_response_text("Done.\n<tool_call>{\"name\":\"fs_read\",\"arguments\":{}}</tool_call>"), "Done.");
+}
+
+#[test]
+fn a08_20_scrub_function_calls() {
+    assert_eq!(sanitize_final_response_text("Summary.\n<function_calls><invoke name=\"x\"></invoke></function_calls>"), "Summary.");
+}
+
+#[test]
+fn a08_21_scrub_tool_use() {
+    assert_eq!(sanitize_final_response_text("Result.\n<tool_use><name>y</name><arguments>{}</arguments></tool_use>"), "Result.");
+}
+
+#[test]
+fn a08_22_scrub_multiple_blocks() {
+    assert_eq!(sanitize_final_response_text("Start.\n<tool_call>{\"name\":\"a\"}</tool_call>\nEnd.\n<tool_call>{\"name\":\"b\"}</tool_call>"), "Start.\n\nEnd.");
+}
+
+#[test]
+fn a08_23_scrub_fenced_tool_call() {
+    assert_eq!(sanitize_final_response_text("OK.\n```tool_call\n{\"name\":\"fs_read\",\"arguments\":{}}\n```"), "OK.");
+}
+
+#[test]
+fn a08_24_scrub_unclosed_function_calls() {
+    assert_eq!(sanitize_final_response_text("Keep.\n<function_calls>\n<invoke name=\"x\">"), "Keep.");
+}
+
+#[test]
+fn a08_25_scrub_ns_prefixed() {
+    assert_eq!(sanitize_final_response_text("Clean.\n<ns:function_calls><invoke name=\"a\"></invoke></ns:function_calls>"), "Clean.");
+}
+
+#[test]
+fn a08_26_scrub_tool_result() {
+    assert_eq!(sanitize_final_response_text("Answer.\n<tool_result>secret</tool_result>"), "Answer.");
+}
+
+#[test]
+fn a08_27_scrub_plain_prose() {
+    assert_eq!(sanitize_final_response_text("Normal German reply: 100% fertig."), "Normal German reply: 100% fertig.");
+}
+
+#[test]
+fn a08_28_scrub_empty() {
+    assert_eq!(sanitize_final_response_text(""), "");
+}
+
 
 #[test]
 fn a08_29_known_tool_recognizes_all_schema_tools() {
@@ -620,115 +1585,633 @@ async fn a14_12_resolve_mentions_async_caps_at_six_mentions() {
 // SECTION 6: A-15a Per-Platform Toolset Filtering (ALL 22 Platforms — 50 tests)
 // ============================================================================
 
-macro_rules! a15a_platform_tests {
-    ($($name:ident => ($platform:expr, $must_have:expr, $must_not_have:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let empty = HashMap::new();
-                let sid = format!("{}:session-1", $platform);
-                assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some($platform));
-                let schema = AgentLoop::get_tools_schema_for_platform(Some($platform), &empty);
-                assert!(!schema.is_empty(), "platform '{}' must expose tools", $platform);
-                let sel = AgentLoop::select_run_tools_for_platform(&empty, Some($platform)).unwrap();
-                assert!(
-                    sel.allowed_tools.contains($must_have),
-                    "platform '{}' expected tool '{}'",
-                    $platform,
-                    $must_have
-                );
-                if !$must_not_have.is_empty() {
-                    assert!(
-                        !sel.allowed_tools.contains($must_not_have),
-                        "platform '{}' must exclude tool '{}'",
-                        $platform,
-                        $must_not_have
-                    );
-                }
-            }
-        )*
-    };
-}
-
 // All 22 canonical platforms tested!
-a15a_platform_tests! {
-    a15a_01_telegram => ("telegram", "web_search", "discord"),
-    a15a_02_discord => ("discord", "discord", "feishu_doc_read"),
-    a15a_03_slack => ("slack", "web_search", "yb_send_dm"),
-    a15a_04_whatsapp => ("whatsapp", "web_search", "discord"),
-    a15a_05_whatsapp_cloud => ("whatsapp_cloud", "web_search", "discord"),
-    a15a_06_signal => ("signal", "web_search", "discord"),
-    a15a_07_matrix => ("matrix", "web_search", "feishu_doc_read"),
-    a15a_08_email => ("email", "web_search", "discord"),
-    a15a_09_sms => ("sms", "web_search", "discord"),
-    a15a_10_irc => ("irc", "web_search", ""),
-    a15a_11_mattermost => ("mattermost", "web_search", "discord"),
-    a15a_12_teams => ("teams", "web_search", ""),
-    a15a_13_google_chat => ("google_chat", "web_search", ""),
-    a15a_14_line => ("line", "web_search", ""),
-    a15a_15_ntfy => ("ntfy", "web_search", ""),
-    a15a_16_bluebubbles => ("bluebubbles", "web_search", "discord"),
-    a15a_17_simplex => ("simplex", "web_search", ""),
-    a15a_18_webhook => ("webhook", "web_search", "terminal_exec"),
-    a15a_19_feishu => ("feishu", "feishu_doc_read", "discord"),
-    a15a_20_yuanbao => ("yuanbao", "yb_send_dm", "discord"),
-    a15a_21_cli => ("cli", "terminal_exec", "desktop_preview"),
-    a15a_22_desktop => ("desktop", "desktop_preview", "yb_send_dm"),
+#[test]
+fn a15a_01_telegram() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "telegram");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("telegram"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("telegram"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "telegram");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("telegram")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "telegram",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "telegram",
+        "discord"
+    );
+
 }
 
-macro_rules! a15a_webhook_deny_tests {
-    ($($name:ident => ($forbidden:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let empty = HashMap::new();
-                let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
-                assert!(!sel.allowed_tools.contains($forbidden), "webhook must forbid {}", $forbidden);
-            }
-        )*
-    };
+#[test]
+fn a15a_02_discord() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "discord");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("discord"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("discord"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "discord");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("discord")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("discord"),
+        "platform '{}' expected tool '{}'",
+        "discord",
+        "discord"
+    );
+    assert!(
+        !sel.allowed_tools.contains("feishu_doc_read"),
+        "platform '{}' must exclude tool '{}'",
+        "discord",
+        "feishu_doc_read"
+    );
+
 }
 
-a15a_webhook_deny_tests! {
-    a15a_23_webhook_no_terminal => ("terminal_exec"),
-    a15a_24_webhook_no_fs_write => ("fs_write"),
-    a15a_25_webhook_no_fs_read => ("fs_read"),
-    a15a_26_webhook_no_patch => ("patch"),
-    a15a_27_webhook_no_execute_code => ("execute_code"),
-    a15a_28_webhook_no_delegate => ("delegate_task"),
-    a15a_29_webhook_no_memory => ("memory"),
-    a15a_30_webhook_no_computer_use => ("computer_use"),
-    a15a_31_webhook_no_browser => ("browser_exec"),
-    a15a_32_webhook_no_discord => ("discord"),
+#[test]
+fn a15a_03_slack() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "slack");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("slack"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("slack"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "slack");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("slack")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "slack",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("yb_send_dm"),
+        "platform '{}' must exclude tool '{}'",
+        "slack",
+        "yb_send_dm"
+    );
+
 }
 
-macro_rules! a15a_override_tests {
-    ($($name:ident => ($platform:expr, $override_spec:expr, $has:expr, $lacks:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let mut cfg = HashMap::new();
-                cfg.insert(format!("platform.{}.toolsets", $platform), $override_spec.to_string());
-                let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some($platform)).unwrap();
-                assert!(sel.allowed_tools.contains($has), "expected {}", $has);
-                assert!(!sel.allowed_tools.contains($lacks), "unexpected {}", $lacks);
-            }
-        )*
-    };
+#[test]
+fn a15a_04_whatsapp() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "whatsapp");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("whatsapp"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("whatsapp"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "whatsapp");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("whatsapp")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "whatsapp",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "whatsapp",
+        "discord"
+    );
+
 }
 
-a15a_override_tests! {
-    a15a_33_override_telegram_web_only => ("telegram", "web", "web_search", "terminal_exec"),
-    a15a_34_override_discord_file_only => ("discord", "file", "fs_read", "web_search"),
-    a15a_35_override_slack_safe => ("slack", "safe", "vision_analyze", "fs_write"),
-    a15a_36_override_cli_search_only => ("cli", "search", "web_search", "web_extract"),
-    a15a_37_override_desktop_web_file => ("desktop", "web,file", "fs_write", "terminal_exec"),
-    a15a_38_override_webhook_custom_single => ("webhook", "web_search", "web_search", "web_extract"),
-    a15a_39_override_matrix_terminal => ("matrix", "terminal", "terminal_exec", "fs_read"),
-    a15a_40_override_signal_debugging => ("signal", "debugging", "patch", "discord"),
-    a15a_41_override_email_file => ("email", "file", "fs_read", "terminal_exec"),
-    a15a_42_override_sms_web => ("sms", "web", "web_extract", "patch"),
+#[test]
+fn a15a_05_whatsapp_cloud() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "whatsapp_cloud");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("whatsapp_cloud"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("whatsapp_cloud"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "whatsapp_cloud");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("whatsapp_cloud")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "whatsapp_cloud",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "whatsapp_cloud",
+        "discord"
+    );
+
 }
+
+#[test]
+fn a15a_06_signal() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "signal");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("signal"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("signal"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "signal");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("signal")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "signal",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "signal",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_07_matrix() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "matrix");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("matrix"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("matrix"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "matrix");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("matrix")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "matrix",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("feishu_doc_read"),
+        "platform '{}' must exclude tool '{}'",
+        "matrix",
+        "feishu_doc_read"
+    );
+
+}
+
+#[test]
+fn a15a_08_email() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "email");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("email"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("email"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "email");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("email")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "email",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "email",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_09_sms() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "sms");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("sms"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("sms"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "sms");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("sms")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "sms",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "sms",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_10_irc() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "irc");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("irc"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("irc"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "irc");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("irc")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "irc",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_11_mattermost() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "mattermost");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("mattermost"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("mattermost"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "mattermost");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("mattermost")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "mattermost",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "mattermost",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_12_teams() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "teams");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("teams"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("teams"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "teams");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("teams")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "teams",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_13_google_chat() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "google_chat");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("google_chat"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("google_chat"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "google_chat");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("google_chat")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "google_chat",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_14_line() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "line");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("line"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("line"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "line");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("line")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "line",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_15_ntfy() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "ntfy");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("ntfy"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("ntfy"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "ntfy");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("ntfy")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "ntfy",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_16_bluebubbles() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "bluebubbles");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("bluebubbles"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("bluebubbles"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "bluebubbles");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("bluebubbles")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "bluebubbles",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "bluebubbles",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_17_simplex() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "simplex");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("simplex"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("simplex"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "simplex");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("simplex")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "simplex",
+        "web_search"
+    );
+}
+
+#[test]
+fn a15a_18_webhook() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "webhook");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("webhook"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("webhook"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "webhook");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("web_search"),
+        "platform '{}' expected tool '{}'",
+        "webhook",
+        "web_search"
+    );
+    assert!(
+        !sel.allowed_tools.contains("terminal_exec"),
+        "platform '{}' must exclude tool '{}'",
+        "webhook",
+        "terminal_exec"
+    );
+
+}
+
+#[test]
+fn a15a_19_feishu() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "feishu");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("feishu"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("feishu"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "feishu");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("feishu")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("feishu_doc_read"),
+        "platform '{}' expected tool '{}'",
+        "feishu",
+        "feishu_doc_read"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "feishu",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_20_yuanbao() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "yuanbao");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("yuanbao"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("yuanbao"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "yuanbao");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("yuanbao")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("yb_send_dm"),
+        "platform '{}' expected tool '{}'",
+        "yuanbao",
+        "yb_send_dm"
+    );
+    assert!(
+        !sel.allowed_tools.contains("discord"),
+        "platform '{}' must exclude tool '{}'",
+        "yuanbao",
+        "discord"
+    );
+
+}
+
+#[test]
+fn a15a_21_cli() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "cli");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("cli"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("cli"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "cli");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("cli")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("terminal_exec"),
+        "platform '{}' expected tool '{}'",
+        "cli",
+        "terminal_exec"
+    );
+    assert!(
+        !sel.allowed_tools.contains("desktop_preview"),
+        "platform '{}' must exclude tool '{}'",
+        "cli",
+        "desktop_preview"
+    );
+
+}
+
+#[test]
+fn a15a_22_desktop() {
+    let empty = HashMap::new();
+    let sid = format!("{}:session-1", "desktop");
+    assert_eq!(infer_session_platform(&sid, &empty).as_deref(), Some("desktop"));
+    let schema = AgentLoop::get_tools_schema_for_platform(Some("desktop"), &empty);
+    assert!(!schema.is_empty(), "platform '{}' must expose tools", "desktop");
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("desktop")).unwrap();
+    assert!(
+        sel.allowed_tools.contains("desktop_preview"),
+        "platform '{}' expected tool '{}'",
+        "desktop",
+        "desktop_preview"
+    );
+    assert!(
+        !sel.allowed_tools.contains("yb_send_dm"),
+        "platform '{}' must exclude tool '{}'",
+        "desktop",
+        "yb_send_dm"
+    );
+
+}
+
+
+#[test]
+fn a15a_23_webhook_no_terminal() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("terminal_exec"), "webhook must forbid {}", "terminal_exec");
+}
+
+#[test]
+fn a15a_24_webhook_no_fs_write() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("fs_write"), "webhook must forbid {}", "fs_write");
+}
+
+#[test]
+fn a15a_25_webhook_no_fs_read() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("fs_read"), "webhook must forbid {}", "fs_read");
+}
+
+#[test]
+fn a15a_26_webhook_no_patch() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("patch"), "webhook must forbid {}", "patch");
+}
+
+#[test]
+fn a15a_27_webhook_no_execute_code() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("execute_code"), "webhook must forbid {}", "execute_code");
+}
+
+#[test]
+fn a15a_28_webhook_no_delegate() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("delegate_task"), "webhook must forbid {}", "delegate_task");
+}
+
+#[test]
+fn a15a_29_webhook_no_memory() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("memory"), "webhook must forbid {}", "memory");
+}
+
+#[test]
+fn a15a_30_webhook_no_computer_use() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("computer_use"), "webhook must forbid {}", "computer_use");
+}
+
+#[test]
+fn a15a_31_webhook_no_browser() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("browser_exec"), "webhook must forbid {}", "browser_exec");
+}
+
+#[test]
+fn a15a_32_webhook_no_discord() {
+    let empty = HashMap::new();
+    let sel = AgentLoop::select_run_tools_for_platform(&empty, Some("webhook")).unwrap();
+    assert!(!sel.allowed_tools.contains("discord"), "webhook must forbid {}", "discord");
+}
+
+
+#[test]
+fn a15a_33_override_telegram_web_only() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "telegram"), "web".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("telegram")).unwrap();
+    assert!(sel.allowed_tools.contains("web_search"), "expected {}", "web_search");
+    assert!(!sel.allowed_tools.contains("terminal_exec"), "unexpected {}", "terminal_exec");
+}
+
+#[test]
+fn a15a_34_override_discord_file_only() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "discord"), "file".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("discord")).unwrap();
+    assert!(sel.allowed_tools.contains("fs_read"), "expected {}", "fs_read");
+    assert!(!sel.allowed_tools.contains("web_search"), "unexpected {}", "web_search");
+}
+
+#[test]
+fn a15a_35_override_slack_safe() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "slack"), "safe".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("slack")).unwrap();
+    assert!(sel.allowed_tools.contains("vision_analyze"), "expected {}", "vision_analyze");
+    assert!(!sel.allowed_tools.contains("fs_write"), "unexpected {}", "fs_write");
+}
+
+#[test]
+fn a15a_36_override_cli_search_only() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "cli"), "search".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("cli")).unwrap();
+    assert!(sel.allowed_tools.contains("web_search"), "expected {}", "web_search");
+    assert!(!sel.allowed_tools.contains("web_extract"), "unexpected {}", "web_extract");
+}
+
+#[test]
+fn a15a_37_override_desktop_web_file() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "desktop"), "web,file".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("desktop")).unwrap();
+    assert!(sel.allowed_tools.contains("fs_write"), "expected {}", "fs_write");
+    assert!(!sel.allowed_tools.contains("terminal_exec"), "unexpected {}", "terminal_exec");
+}
+
+#[test]
+fn a15a_38_override_webhook_custom_single() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "webhook"), "web_search".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("webhook")).unwrap();
+    assert!(sel.allowed_tools.contains("web_search"), "expected {}", "web_search");
+    assert!(!sel.allowed_tools.contains("web_extract"), "unexpected {}", "web_extract");
+}
+
+#[test]
+fn a15a_39_override_matrix_terminal() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "matrix"), "terminal".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("matrix")).unwrap();
+    assert!(sel.allowed_tools.contains("terminal_exec"), "expected {}", "terminal_exec");
+    assert!(!sel.allowed_tools.contains("fs_read"), "unexpected {}", "fs_read");
+}
+
+#[test]
+fn a15a_40_override_signal_debugging() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "signal"), "debugging".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("signal")).unwrap();
+    assert!(sel.allowed_tools.contains("patch"), "expected {}", "patch");
+    assert!(!sel.allowed_tools.contains("discord"), "unexpected {}", "discord");
+}
+
+#[test]
+fn a15a_41_override_email_file() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "email"), "file".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("email")).unwrap();
+    assert!(sel.allowed_tools.contains("fs_read"), "expected {}", "fs_read");
+    assert!(!sel.allowed_tools.contains("terminal_exec"), "unexpected {}", "terminal_exec");
+}
+
+#[test]
+fn a15a_42_override_sms_web() {
+    let mut cfg = HashMap::new();
+    cfg.insert(format!("platform.{}.toolsets", "sms"), "web".to_string());
+    let sel = AgentLoop::select_run_tools_for_platform(&cfg, Some("sms")).unwrap();
+    assert!(sel.allowed_tools.contains("web_extract"), "expected {}", "web_extract");
+    assert!(!sel.allowed_tools.contains("patch"), "unexpected {}", "patch");
+}
+
 
 #[test]
 fn a15a_43_explicit_config_session_platform_wins_over_prefix() {
@@ -993,100 +2476,368 @@ fn a15e_14_console_and_slack_native_subsets() {
     assert!(slack.iter().all(|c| c.slack_native));
 }
 
-macro_rules! a15e_native_exec_tests {
-    ($($name:ident => ($cmd:expr, $args:expr, $expected_substr:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = ScratchDir::new(stringify!($name));
-                let out = CommandRegistry::execute_native_command($cmd, $args, &tmp.0)
-                    .expect("native command must return Some");
-                assert!(out.contains($expected_substr), "expected '{}' in {:?}", $expected_substr, out);
-            }
-        )*
-    };
+#[test]
+fn a15e_15_exec_dc_status() {
+    let tmp = ScratchDir::new(stringify!(a15e_15_exec_dc_status));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["status"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("no tracked paths"), "expected '{}' in {:?}", "no tracked paths", out);
 }
 
-a15e_native_exec_tests! {
-    a15e_15_exec_dc_status => ("disk-cleanup", &["status"], "no tracked paths"),
-    a15e_16_exec_dc_slash_prefix => ("/disk-cleanup", &["status"], "disk-cleanup"),
-    a15e_17_exec_dc_underscore => ("disk_cleanup", &["dry-run"], "dry-run"),
-    a15e_18_exec_dc_quick => ("disk-cleanup", &["quick"], "removed 0 item"),
-    a15e_19_exec_dc_deep => ("disk-cleanup", &["deep"], "no prompt-required"),
-    a15e_20_exec_dc_track_usage => ("disk-cleanup", &["track"], "usage:"),
-    a15e_21_exec_dc_forget_usage => ("disk-cleanup", &["forget"], "usage:"),
-    a15e_22_exec_dc_unknown_sub => ("disk-cleanup", &["bogus"], "unknown disk-cleanup subcommand"),
-    a15e_23_exec_sg_status => ("security-guidance", &["status"], "native Rust engine"),
-    a15e_24_exec_sg_rules => ("security-guidance", &["rules"], "github_actions_workflow"),
-    a15e_25_exec_sg_scan_eval => ("security-guidance", &["scan", "eval(user_input)"], "dynamic_code_execution"),
-    a15e_26_exec_sg_scan_clean => ("security-guidance", &["scan", "let x = 42;"], "no security advisories"),
-    a15e_27_exec_sg_scan_usage => ("security-guidance", &["scan"], "usage:"),
-    a15e_28_exec_sg_underscore => ("security_guidance", &["status"], "active"),
-    a15e_29_exec_sg_slash_prefix => ("/SECURITY-GUIDANCE", &["rules"], "11"),
-    a15e_30_exec_sg_unknown_sub => ("security-guidance", &["bogus"], "unknown security-guidance subcommand"),
+#[test]
+fn a15e_16_exec_dc_slash_prefix() {
+    let tmp = ScratchDir::new(stringify!(a15e_16_exec_dc_slash_prefix));
+    let out = CommandRegistry::execute_native_command("/disk-cleanup", &["status"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("disk-cleanup"), "expected '{}' in {:?}", "disk-cleanup", out);
 }
 
-macro_rules! a15e_non_native_tests {
-    ($($name:ident => ($cmd:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = ScratchDir::new(stringify!($name));
-                assert!(CommandRegistry::execute_native_command($cmd, &[], &tmp.0).is_none());
-            }
-        )*
-    };
+#[test]
+fn a15e_17_exec_dc_underscore() {
+    let tmp = ScratchDir::new(stringify!(a15e_17_exec_dc_underscore));
+    let out = CommandRegistry::execute_native_command("disk_cleanup", &["dry-run"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("dry-run"), "expected '{}' in {:?}", "dry-run", out);
 }
 
-a15e_non_native_tests! {
-    a15e_31_non_native_help => ("help"),
-    a15e_32_non_native_model => ("model"),
-    a15e_33_non_native_status => ("status"),
-    a15e_34_non_native_compact => ("compact"),
-    a15e_35_non_native_unknown => ("totally-unknown"),
-    a15e_36_non_native_empty => (""),
+#[test]
+fn a15e_18_exec_dc_quick() {
+    let tmp = ScratchDir::new(stringify!(a15e_18_exec_dc_quick));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["quick"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("removed 0 item"), "expected '{}' in {:?}", "removed 0 item", out);
 }
+
+#[test]
+fn a15e_19_exec_dc_deep() {
+    let tmp = ScratchDir::new(stringify!(a15e_19_exec_dc_deep));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["deep"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("no prompt-required"), "expected '{}' in {:?}", "no prompt-required", out);
+}
+
+#[test]
+fn a15e_20_exec_dc_track_usage() {
+    let tmp = ScratchDir::new(stringify!(a15e_20_exec_dc_track_usage));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["track"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("usage:"), "expected '{}' in {:?}", "usage:", out);
+}
+
+#[test]
+fn a15e_21_exec_dc_forget_usage() {
+    let tmp = ScratchDir::new(stringify!(a15e_21_exec_dc_forget_usage));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["forget"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("usage:"), "expected '{}' in {:?}", "usage:", out);
+}
+
+#[test]
+fn a15e_22_exec_dc_unknown_sub() {
+    let tmp = ScratchDir::new(stringify!(a15e_22_exec_dc_unknown_sub));
+    let out = CommandRegistry::execute_native_command("disk-cleanup", &["bogus"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("unknown disk-cleanup subcommand"), "expected '{}' in {:?}", "unknown disk-cleanup subcommand", out);
+}
+
+#[test]
+fn a15e_23_exec_sg_status() {
+    let tmp = ScratchDir::new(stringify!(a15e_23_exec_sg_status));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["status"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("native Rust engine"), "expected '{}' in {:?}", "native Rust engine", out);
+}
+
+#[test]
+fn a15e_24_exec_sg_rules() {
+    let tmp = ScratchDir::new(stringify!(a15e_24_exec_sg_rules));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["rules"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("github_actions_workflow"), "expected '{}' in {:?}", "github_actions_workflow", out);
+}
+
+#[test]
+fn a15e_25_exec_sg_scan_eval() {
+    let tmp = ScratchDir::new(stringify!(a15e_25_exec_sg_scan_eval));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["scan", "eval(user_input)"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("dynamic_code_execution"), "expected '{}' in {:?}", "dynamic_code_execution", out);
+}
+
+#[test]
+fn a15e_26_exec_sg_scan_clean() {
+    let tmp = ScratchDir::new(stringify!(a15e_26_exec_sg_scan_clean));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["scan", "let x = 42;"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("no security advisories"), "expected '{}' in {:?}", "no security advisories", out);
+}
+
+#[test]
+fn a15e_27_exec_sg_scan_usage() {
+    let tmp = ScratchDir::new(stringify!(a15e_27_exec_sg_scan_usage));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["scan"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("usage:"), "expected '{}' in {:?}", "usage:", out);
+}
+
+#[test]
+fn a15e_28_exec_sg_underscore() {
+    let tmp = ScratchDir::new(stringify!(a15e_28_exec_sg_underscore));
+    let out = CommandRegistry::execute_native_command("security_guidance", &["status"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("active"), "expected '{}' in {:?}", "active", out);
+}
+
+#[test]
+fn a15e_29_exec_sg_slash_prefix() {
+    let tmp = ScratchDir::new(stringify!(a15e_29_exec_sg_slash_prefix));
+    let out = CommandRegistry::execute_native_command("/SECURITY-GUIDANCE", &["rules"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("11"), "expected '{}' in {:?}", "11", out);
+}
+
+#[test]
+fn a15e_30_exec_sg_unknown_sub() {
+    let tmp = ScratchDir::new(stringify!(a15e_30_exec_sg_unknown_sub));
+    let out = CommandRegistry::execute_native_command("security-guidance", &["bogus"], &tmp.0)
+        .expect("native command must return Some");
+    assert!(out.contains("unknown security-guidance subcommand"), "expected '{}' in {:?}", "unknown security-guidance subcommand", out);
+}
+
+
+#[test]
+fn a15e_31_non_native_help() {
+    let tmp = ScratchDir::new(stringify!(a15e_31_non_native_help));
+    assert!(CommandRegistry::execute_native_command("help", &[], &tmp.0).is_none());
+}
+
+#[test]
+fn a15e_32_non_native_model() {
+    let tmp = ScratchDir::new(stringify!(a15e_32_non_native_model));
+    assert!(CommandRegistry::execute_native_command("model", &[], &tmp.0).is_none());
+}
+
+#[test]
+fn a15e_33_non_native_status() {
+    let tmp = ScratchDir::new(stringify!(a15e_33_non_native_status));
+    assert!(CommandRegistry::execute_native_command("status", &[], &tmp.0).is_none());
+}
+
+#[test]
+fn a15e_34_non_native_compact() {
+    let tmp = ScratchDir::new(stringify!(a15e_34_non_native_compact));
+    assert!(CommandRegistry::execute_native_command("compact", &[], &tmp.0).is_none());
+}
+
+#[test]
+fn a15e_35_non_native_unknown() {
+    let tmp = ScratchDir::new(stringify!(a15e_35_non_native_unknown));
+    assert!(CommandRegistry::execute_native_command("totally-unknown", &[], &tmp.0).is_none());
+}
+
+#[test]
+fn a15e_36_non_native_empty() {
+    let tmp = ScratchDir::new(stringify!(a15e_36_non_native_empty));
+    assert!(CommandRegistry::execute_native_command("", &[], &tmp.0).is_none());
+}
+
 
 // ============================================================================
 // SECTION 8: A-15g Native Plugin Post-Hooks & Disk Cleanup Lifecycle (28 tests)
 // ============================================================================
 
-macro_rules! a15g_hook_tests {
-    ($($name:ident => ($tool:expr, $args:expr, $cfg_val:expr, $expect_some:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = ScratchDir::new(stringify!($name));
-                let mut cfg = HashMap::new();
-                let cfg_opt: Option<&str> = $cfg_val;
-                if let Some(v) = cfg_opt {
-                    cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
-                }
-                let out = run_native_plugin_post_hooks($tool, &$args, &cfg, &tmp.0);
-                assert_eq!(out.is_some(), $expect_some, "got: {out:?}");
-            }
-        )*
-    };
+#[test]
+fn a15g_01_write_eval_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_01_write_eval_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
 }
 
-a15g_hook_tests! {
-    a15g_01_write_eval_warns => ("fs_write", json!({"path": "a.py", "content": "eval(x)"}), None, true),
-    a15g_02_write_file_alias_warns => ("write_file", json!({"path": "a.py", "content": "os.system(x)"}), None, true),
-    a15g_03_patch_warns => ("patch", json!({"path": "a.js", "new_string": "el.innerHTML = x"}), None, true),
-    a15g_04_terminal_warns => ("terminal", json!({"command": "chmod 777 /app"}), None, true),
-    a15g_05_terminal_exec_warns => ("terminal_exec", json!({"cmd": "chmod 777 /app"}), None, true),
-    a15g_06_execute_code_warns => ("execute_code", json!({"code": "pickle.loads(raw)"}), None, true),
-    a15g_07_disabled_false_suppresses => ("fs_write", json!({"path": "a.py", "content": "eval(x)"}), Some("false"), false),
-    a15g_08_disabled_zero_suppresses => ("fs_write", json!({"path": "a.py", "content": "eval(x)"}), Some("0"), false),
-    a15g_09_disabled_off_suppresses => ("fs_write", json!({"path": "a.py", "content": "eval(x)"}), Some("off"), false),
-    a15g_10_enabled_true_warns => ("fs_write", json!({"path": "a.py", "content": "eval(x)"}), Some("true"), true),
-    a15g_11_benign_rust_silent => ("fs_write", json!({"path": "lib.rs", "content": "pub fn add(a: i32, b: i32) -> i32 { a + b }"}), None, false),
-    a15g_12_benign_md_eval_silent => ("fs_write", json!({"path": "README.md", "content": "Do not use eval(x) in code."}), None, false),
-    a15g_13_unsupported_tool_silent => ("fs_read", json!({"path": "a.py", "content": "eval(x)"}), None, false),
-    a15g_14_safe_yaml_loader_silent => ("fs_write", json!({"path": "a.py", "content": "yaml.load(s, Loader=yaml.SafeLoader)"}), None, false),
-    a15g_15_safe_torch_weights_only_silent => ("fs_write", json!({"path": "a.py", "content": "torch.load('w.pt', weights_only=True)"}), None, false),
-    a15g_16_safe_sql_param_silent => ("fs_write", json!({"path": "a.py", "content": "cur.execute('SELECT * FROM users WHERE id = ?', (uid,))"}), None, false),
+#[test]
+fn a15g_02_write_file_alias_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_02_write_file_alias_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("write_file", &json!({"path": "a.py", "content": "os.system(x)"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
 }
+
+#[test]
+fn a15g_03_patch_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_03_patch_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("patch", &json!({"path": "a.js", "new_string": "el.innerHTML = x"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_04_terminal_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_04_terminal_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("terminal", &json!({"command": "chmod 777 /app"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_05_terminal_exec_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_05_terminal_exec_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("terminal_exec", &json!({"cmd": "chmod 777 /app"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_06_execute_code_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_06_execute_code_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("execute_code", &json!({"code": "pickle.loads(raw)"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_07_disabled_false_suppresses() {
+    let tmp = ScratchDir::new(stringify!(a15g_07_disabled_false_suppresses));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = Some("false");
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_08_disabled_zero_suppresses() {
+    let tmp = ScratchDir::new(stringify!(a15g_08_disabled_zero_suppresses));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = Some("0");
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_09_disabled_off_suppresses() {
+    let tmp = ScratchDir::new(stringify!(a15g_09_disabled_off_suppresses));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = Some("off");
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_10_enabled_true_warns() {
+    let tmp = ScratchDir::new(stringify!(a15g_10_enabled_true_warns));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = Some("true");
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_11_benign_rust_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_11_benign_rust_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "lib.rs", "content": "pub fn add(a: i32, b: i32) -> i32 { a + b }"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_12_benign_md_eval_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_12_benign_md_eval_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "README.md", "content": "Do not use eval(x) in code."}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_13_unsupported_tool_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_13_unsupported_tool_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_read", &json!({"path": "a.py", "content": "eval(x)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_14_safe_yaml_loader_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_14_safe_yaml_loader_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "yaml.load(s, Loader=yaml.SafeLoader)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_15_safe_torch_weights_only_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_15_safe_torch_weights_only_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "torch.load('w.pt', weights_only=True)"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
+#[test]
+fn a15g_16_safe_sql_param_silent() {
+    let tmp = ScratchDir::new(stringify!(a15g_16_safe_sql_param_silent));
+    let mut cfg = HashMap::new();
+    let cfg_opt: Option<&str> = None;
+    if let Some(v) = cfg_opt {
+        cfg.insert("plugin.security-guidance.enabled".into(), v.to_string());
+    }
+    let out = run_native_plugin_post_hooks("fs_write", &json!({"path": "a.py", "content": "cur.execute('SELECT * FROM users WHERE id = ?', (uid,))"}), &cfg, &tmp.0);
+    assert!(!out.is_some(), "got: {out:?}");
+}
+
 
 #[test]
 fn a15g_17_disk_cleanup_autotrack_when_enabled() {
@@ -1153,26 +2904,41 @@ fn a15g_20_disk_cleanup_rejects_invalid_category() {
     assert!(store.track(&f, "nonexistent_cat").is_err());
 }
 
-macro_rules! a15g_guess_cat_tests {
-    ($($name:ident => ($path:expr, $exp:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(disk_cleanup::guess_category(std::path::Path::new($path)), $exp);
-            }
-        )*
-    };
+#[test]
+fn a15g_21_cat_chrome() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/tmp/chrome-profile-1")), Some("chrome-profile"));
 }
 
-a15g_guess_cat_tests! {
-    a15g_21_cat_chrome => ("/h/tmp/chrome-profile-1", Some("chrome-profile")),
-    a15g_22_cat_cron => ("/h/tmp/cron-output/job.log", Some("cron-output")),
-    a15g_23_cat_download => ("/h/tmp/download/file.part", Some("download")),
-    a15g_24_cat_research => ("/h/scratch/research-corpus.txt", Some("research")),
-    a15g_25_cat_test => ("/h/tmp/test_fixture.dat", Some("test")),
-    a15g_26_cat_temp => ("/h/tmp/scratch.bak", Some("temp")),
-    a15g_27_cat_none => ("/h/misc/normal_doc.rs", None),
+#[test]
+fn a15g_22_cat_cron() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/tmp/cron-output/job.log")), Some("cron-output"));
 }
+
+#[test]
+fn a15g_23_cat_download() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/tmp/download/file.part")), Some("download"));
+}
+
+#[test]
+fn a15g_24_cat_research() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/scratch/research-corpus.txt")), Some("research"));
+}
+
+#[test]
+fn a15g_25_cat_test() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/tmp/test_fixture.dat")), Some("test"));
+}
+
+#[test]
+fn a15g_26_cat_temp() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/tmp/scratch.bak")), Some("temp"));
+}
+
+#[test]
+fn a15g_27_cat_none() {
+    assert_eq!(disk_cleanup::guess_category(std::path::Path::new("/h/misc/normal_doc.rs")), None);
+}
+
 
 #[test]
 fn a15g_28_security_guidance_builtin_rules_count_is_11() {
@@ -1288,50 +3054,107 @@ fn a17_05_mixed_batch_partial_success_error_sig_still_caught_by_loop_guard() {
     ));
 }
 
-macro_rules! a17_loop_guard_matrix {
-    ($($name:ident => ($enabled:expr, $max_r:expr, $c1:expr, $e1:expr, $c2:expr, $e2:expr, $expect_continue:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let mut g = LoopGuard::new($enabled, $max_r);
-                let _ = g.record_step($c1, $e1);
-                let second = g.record_step($c2, $e2);
-                assert_eq!(second == LoopAction::Continue, $expect_continue, "got: {second:?}");
-            }
-        )*
-    };
+#[test]
+fn a17_06_same_call_triggers() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", None);
+    let second = g.record_step("a:1", None);
+    assert_ne!(second, LoopAction::Continue, "got: {second:?}");
 }
 
-a17_loop_guard_matrix! {
-    a17_06_same_call_triggers => (true, 2, "a:1", None, "a:1", None, false),
-    a17_07_diff_call_continues => (true, 2, "a:1", None, "a:2", None, true),
-    a17_08_same_err_diff_call_triggers => (true, 2, "a:1", Some("E1"), "b:2", Some("E1"), false),
-    a17_09_diff_err_diff_call_continues => (true, 2, "a:1", Some("E1"), "b:2", Some("E2"), true),
-    a17_10_empty_err_ignored => (true, 2, "a:1", Some("   "), "b:2", Some("   "), true),
-    a17_11_disabled_same_call_continues => (false, 0, "a:1", None, "a:1", None, true),
-    a17_12_disabled_same_err_continues => (false, 0, "a:1", Some("E"), "b:2", Some("E"), true),
-    a17_13_zero_rec_hard_stops => (true, 0, "a:1", Some("E"), "b:2", Some("E"), false),
-    a17_14_err_then_none_resets => (true, 2, "a:1", Some("E"), "b:2", None, true),
-    a17_15_none_then_err_continues => (true, 2, "a:1", None, "b:2", Some("E"), true),
+#[test]
+fn a17_07_diff_call_continues() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", None);
+    let second = g.record_step("a:2", None);
+    assert!(second == LoopAction::Continue, "got: {second:?}");
 }
 
-macro_rules! a17_reason_key_tests {
-    ($($name:ident => ($kind:expr, $key:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!($kind.reason_key(), $key);
-            }
-        )*
-    };
+#[test]
+fn a17_08_same_err_diff_call_triggers() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", Some("E1"));
+    let second = g.record_step("b:2", Some("E1"));
+    assert_ne!(second, LoopAction::Continue, "got: {second:?}");
 }
 
-a17_reason_key_tests! {
-    a17_16_reason_err => (LoopKind::IdenticalError, "identical_error_loop"),
-    a17_17_reason_call => (LoopKind::IdenticalToolCall, "identical_tool_call_loop"),
-    a17_18_reason_osc2 => (LoopKind::OscillationCycle(2), "oscillation_cycle_2"),
-    a17_19_reason_osc3 => (LoopKind::OscillationCycle(3), "oscillation_cycle_3"),
+#[test]
+fn a17_09_diff_err_diff_call_continues() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", Some("E1"));
+    let second = g.record_step("b:2", Some("E2"));
+    assert!(second == LoopAction::Continue, "got: {second:?}");
 }
+
+#[test]
+fn a17_10_empty_err_ignored() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", Some("   "));
+    let second = g.record_step("b:2", Some("   "));
+    assert!(second == LoopAction::Continue, "got: {second:?}");
+}
+
+#[test]
+fn a17_11_disabled_same_call_continues() {
+    let mut g = LoopGuard::new(false, 0);
+    let _ = g.record_step("a:1", None);
+    let second = g.record_step("a:1", None);
+    assert!(second == LoopAction::Continue, "got: {second:?}");
+}
+
+#[test]
+fn a17_12_disabled_same_err_continues() {
+    let mut g = LoopGuard::new(false, 0);
+    let _ = g.record_step("a:1", Some("E"));
+    let second = g.record_step("b:2", Some("E"));
+    assert!(second == LoopAction::Continue, "got: {second:?}");
+}
+
+#[test]
+fn a17_13_zero_rec_hard_stops() {
+    let mut g = LoopGuard::new(true, 0);
+    let _ = g.record_step("a:1", Some("E"));
+    let second = g.record_step("b:2", Some("E"));
+    assert_ne!(second, LoopAction::Continue, "got: {second:?}");
+}
+
+#[test]
+fn a17_14_err_then_none_resets() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", Some("E"));
+    let second = g.record_step("b:2", None);
+    assert!(second == LoopAction::Continue, "got: {second:?}");
+}
+
+#[test]
+fn a17_15_none_then_err_continues() {
+    let mut g = LoopGuard::new(true, 2);
+    let _ = g.record_step("a:1", None);
+    let second = g.record_step("b:2", Some("E"));
+    assert!(second == LoopAction::Continue, "got: {second:?}");
+}
+
+
+#[test]
+fn a17_16_reason_err() {
+    assert_eq!(LoopKind::IdenticalError.reason_key(), "identical_error_loop");
+}
+
+#[test]
+fn a17_17_reason_call() {
+    assert_eq!(LoopKind::IdenticalToolCall.reason_key(), "identical_tool_call_loop");
+}
+
+#[test]
+fn a17_18_reason_osc2() {
+    assert_eq!(LoopKind::OscillationCycle(2).reason_key(), "oscillation_cycle_2");
+}
+
+#[test]
+fn a17_19_reason_osc3() {
+    assert_eq!(LoopKind::OscillationCycle(3).reason_key(), "oscillation_cycle_3");
+}
+
 
 #[test]
 fn a17_20_steer_messages_escalate_across_attempts() {
@@ -1406,49 +3229,87 @@ fn a17_24_compaction_config_from_configs_parses_custom_keys() {
 // SECTION 10: Approval, Delegation Matrix & OOB Sanitization Edge Matrix (24 tests)
 // ============================================================================
 
-macro_rules! edge_read_only_shell_tests {
-    ($($name:ident => ($cmd:expr, $is_ro:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(AgentLoop::check_read_only($cmd), $is_ro, "cmd: {}", $cmd);
-            }
-        )*
-    };
+#[test]
+fn edge_01_ro_git_status() {
+    assert!(AgentLoop::check_read_only("git status"), "cmd: {}", "git status");
 }
 
-edge_read_only_shell_tests! {
-    edge_01_ro_git_status => ("git status", true),
-    edge_02_ro_git_diff => ("git diff --stat", true),
-    edge_03_ro_git_log => ("git log -n 5", true),
-    edge_04_ro_git_branch_list => ("git branch --list", true),
-    edge_05_ro_git_branch_delete_blocked => ("git branch -D main", false),
-    edge_06_ro_git_diff_output_blocked => ("git diff --output=/tmp/x", false),
-    edge_07_ro_pipe_blocked => ("ls | wc -l", false),
-    edge_08_ro_redirect_blocked => ("echo hi > out.txt", false),
-    edge_09_ro_semicolon_blocked => ("pwd; rm -rf /", false),
-    edge_10_ro_grep_recursive_blocked => ("grep -r secret .", false),
-    edge_11_ro_findstr_sub_blocked => ("findstr /s secret *.rs", false),
-    edge_12_ro_cat_single => ("cat Cargo.toml", true),
+#[test]
+fn edge_02_ro_git_diff() {
+    assert!(AgentLoop::check_read_only("git diff --stat"), "cmd: {}", "git diff --stat");
 }
 
-macro_rules! edge_misc_tests {
-    ($($name:ident => ($raw:expr, $exp_mode:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(ApprovalMode::parse($raw), $exp_mode);
-            }
-        )*
-    };
+#[test]
+fn edge_03_ro_git_log() {
+    assert!(AgentLoop::check_read_only("git log -n 5"), "cmd: {}", "git log -n 5");
 }
 
-edge_misc_tests! {
-    edge_13_approval_intelligent => ("intelligent", ApprovalMode::Smart),
-    edge_14_approval_smart_approval => ("smart approval", ApprovalMode::Smart),
-    edge_15_approval_manuell => ("manuell", ApprovalMode::Manual),
-    edge_16_approval_vertrauenswuerdig => ("vertrauenswuerdig", ApprovalMode::Auto),
+#[test]
+fn edge_04_ro_git_branch_list() {
+    assert!(AgentLoop::check_read_only("git branch --list"), "cmd: {}", "git branch --list");
 }
+
+#[test]
+fn edge_05_ro_git_branch_delete_blocked() {
+    assert!(!AgentLoop::check_read_only("git branch -D main"), "cmd: {}", "git branch -D main");
+}
+
+#[test]
+fn edge_06_ro_git_diff_output_blocked() {
+    assert!(!AgentLoop::check_read_only("git diff --output=/tmp/x"), "cmd: {}", "git diff --output=/tmp/x");
+}
+
+#[test]
+fn edge_07_ro_pipe_blocked() {
+    assert!(!AgentLoop::check_read_only("ls | wc -l"), "cmd: {}", "ls | wc -l");
+}
+
+#[test]
+fn edge_08_ro_redirect_blocked() {
+    assert!(!AgentLoop::check_read_only("echo hi > out.txt"), "cmd: {}", "echo hi > out.txt");
+}
+
+#[test]
+fn edge_09_ro_semicolon_blocked() {
+    assert!(!AgentLoop::check_read_only("pwd; rm -rf /"), "cmd: {}", "pwd; rm -rf /");
+}
+
+#[test]
+fn edge_10_ro_grep_recursive_blocked() {
+    assert!(!AgentLoop::check_read_only("grep -r secret ."), "cmd: {}", "grep -r secret .");
+}
+
+#[test]
+fn edge_11_ro_findstr_sub_blocked() {
+    assert!(!AgentLoop::check_read_only("findstr /s secret *.rs"), "cmd: {}", "findstr /s secret *.rs");
+}
+
+#[test]
+fn edge_12_ro_cat_single() {
+    assert!(AgentLoop::check_read_only("cat Cargo.toml"), "cmd: {}", "cat Cargo.toml");
+}
+
+
+#[test]
+fn edge_13_approval_intelligent() {
+    assert_eq!(ApprovalMode::parse("intelligent"), ApprovalMode::Smart);
+}
+
+#[test]
+fn edge_14_approval_smart_approval() {
+    assert_eq!(ApprovalMode::parse("smart approval"), ApprovalMode::Smart);
+}
+
+#[test]
+fn edge_15_approval_manuell() {
+    assert_eq!(ApprovalMode::parse("manuell"), ApprovalMode::Manual);
+}
+
+#[test]
+fn edge_16_approval_vertrauenswuerdig() {
+    assert_eq!(ApprovalMode::parse("vertrauenswuerdig"), ApprovalMode::Auto);
+}
+
 
 #[test]
 fn edge_17_delegation_matrix_empty_config_returns_empty() {

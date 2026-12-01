@@ -85,17 +85,34 @@ fn open_browser(url: &str) {
     }
 }
 
+/// Löst das lokale Gateway-Bearer-Token auf: `HERMES_GATEWAY_TOKEN` > `StateDb["gateway.token"]`.
+pub(crate) fn resolve_gateway_token(db: &StateDb) -> Option<String> {
+    if let Ok(v) = std::env::var("HERMES_GATEWAY_TOKEN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    db.get_config("gateway.token")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// HTTP-GET auf /api/status des Gateways (kurzes Timeout) — true, wenn erreichbar.
-async fn gateway_reachable(base_url: &str) -> bool {
+async fn gateway_reachable(base_url: &str, token: Option<&str>) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(800))
         .build()
     else {
         return false;
     };
-    client
-        .get(format!("{base_url}/api/status"))
-        .send()
+    let mut req = client.get(format!("{}/api/status", base_url.trim_end_matches('/')));
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    req.send()
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false)
@@ -720,6 +737,7 @@ const UNSAFE_ROOT_BINARIES: &[&str] = &[
     "del", "format", "truncate", "mkswap",
     "sh", "bash", "zsh", "dash", "fish", "pwsh", "powershell", "powershell.exe",
     "cmd", "cmd.exe", "python", "python3", "node", "perl", "ruby",
+    "secret-tool", "cmdkey", "vaultcmd", "security", "kwallet-query", "pass",
 ];
 
 /// true, wenn der Befehl Shell-Operatoren enthält (kein sicherer Präfix ableitbar).
@@ -1047,7 +1065,8 @@ pub async fn build_dump_lines(db: &StateDb, show_keys: bool) -> Vec<String> {
     }
 
     let gateway_url = resolve_gateway_url(db);
-    let gateway_status = if gateway_reachable(&gateway_url).await {
+    let gateway_token = resolve_gateway_token(db);
+    let gateway_status = if gateway_reachable(&gateway_url, gateway_token.as_deref()).await {
         "running".to_string()
     } else {
         format!("stopped ({gateway_url} nicht erreichbar)")
@@ -1101,7 +1120,7 @@ pub async fn cmd_dump(db: &StateDb, show_keys: bool) -> Result<i32> {
 
 #[derive(Subcommand)]
 pub enum DebugAction {
-    /// Upload debug report to a paste service and print a shareable URL
+    /// Save a redacted local debug report (opt-in `--upload` for external paste services)
     Share {
         /// Number of log lines to include per log file (default 200)
         #[arg(long, default_value_t = 200)]
@@ -1109,16 +1128,22 @@ pub enum DebugAction {
         /// dpaste.com fallback retention in days (minimum 1; default 1)
         #[arg(long, default_value_t = 1)]
         expire: i64,
-        /// Print the report locally instead of uploading
+        /// Print the report to stdout locally instead of writing a bundle file
         #[arg(long)]
         local: bool,
-        /// Skip the confirmation prompt and upload immediately
+        /// Explicitly opt in to uploading the redacted debug report to an external paste service
+        #[arg(long)]
+        upload: bool,
+        /// Custom output file path for the local diagnostic bundle (default: <hermes_home>/diagnostics/debug-report-<ts>.txt)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Skip the confirmation prompt when uploading (`--upload`)
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Disable upload-time secret redaction (default: redact)
+        /// Disable secret redaction (default: redact)
         #[arg(long)]
         no_redact: bool,
-        /// Upload to Nous-internal storage instead of a public paste service
+        /// Upload to Nous-internal storage instead of a public paste service (requires `--upload`)
         #[arg(long)]
         nous: bool,
     },
@@ -1126,9 +1151,11 @@ pub enum DebugAction {
     Delete { urls: Vec<String> },
 }
 
-/// Maskiert Secret-artige Werte in Text (Upload-Redaction; Upstream-redact_sensitive_text-Analogon).
+/// Maskiert Secret-artige Werte in Text mit GuardrailConfig + runtime_log::redact_log_secrets
+/// sowie zusätzlichen Debug-Mustern (Defense-in-Depth).
 fn redact_debug_text(text: &str) -> String {
-    let mut out = text.to_string();
+    let pass1 = hermes_state::runtime_log::redact_log_secrets(text);
+    let mut out = hermes_tools::guardrails::GuardrailConfig::default().redact_output(&pass1);
     for (re_src, repl) in [
         (r"(?i)\b(sk-|ghp_|gho_|github_pat_|xoxb-|xoxp-|glpat-|AIza)[A-Za-z0-9_-]{8,}\b", "$1***REDACTED***"),
         (r"\bAKIA[A-Z0-9]{12,}\b", "AKIA***REDACTED***"),
@@ -1226,7 +1253,16 @@ fn validate_paste_url(raw: &str) -> Result<reqwest::Url> {
 
 pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
     match action {
-        DebugAction::Share { lines, expire, local, yes, no_redact, nous } => {
+        DebugAction::Share {
+            lines,
+            expire,
+            local,
+            upload,
+            output,
+            yes,
+            no_redact,
+            nous,
+        } => {
             let mut report = vec![
                 "--- hermes debug report ---".to_string(),
                 format!("generated:      {}", chrono::Utc::now().to_rfc3339()),
@@ -1256,23 +1292,72 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
             }
             report.push("--- end debug report ---".to_string());
 
+            let raw_report = report.join("\n");
             let text = if no_redact {
-                report.join("\n")
+                raw_report
             } else {
-                redact_debug_text(&report.join("\n"))
+                redact_debug_text(&raw_report)
             };
 
-            if local {
+            if local && !upload {
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(out_path, &text)?;
+                }
                 println!("{text}");
                 return Ok(0);
+            }
+
+            if !upload {
+                let out_path = output.unwrap_or_else(|| {
+                    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+                    hermes_home()
+                        .join("diagnostics")
+                        .join(format!("debug-report-{ts}.txt"))
+                });
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, &text)?;
+                println!(
+                    "{} Lokaler Debug-Report gespeichert: {}",
+                    "✔".green(),
+                    out_path.display()
+                );
+                println!(
+                    "{} Kein externer Upload durchgeführt — für einen externen Paste-Upload explizit `--upload` angeben.",
+                    "ℹ".cyan()
+                );
+                return Ok(0);
+            }
+
+            let upload_blocked = db
+                .get_config("debug.block_external_upload")
+                .ok()
+                .flatten()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+            if upload_blocked {
+                eprintln!(
+                    "{} Externer Debug-Upload ist per Konfiguration deaktiviert (`debug.block_external_upload=true`).",
+                    "✖".red()
+                );
+                return Ok(1);
             }
 
             if !yes {
                 print!("Debug-Report an Paste-Dienst hochladen ({} Bytes)? [y/N] ", text.len());
                 let _ = std::io::stdout().flush();
                 let mut ans = String::new();
-                let _ = std::io::stdin().read_line(&mut ans);
-                if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja") {
+                let n = std::io::stdin().read_line(&mut ans).unwrap_or(0);
+                if n == 0
+                    || !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja")
+                {
                     println!("Upload abgebrochen.");
                     return Ok(1);
                 }
@@ -1316,7 +1401,7 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
 
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::limited(3))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
 
             let mut last_err = String::new();
@@ -1398,7 +1483,7 @@ pub async fn cmd_debug(db: &StateDb, action: DebugAction) -> Result<i32> {
             }
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::limited(2))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             let mut ledger = load_debug_pastes();
             let mut failed = 0usize;
@@ -2072,8 +2157,8 @@ fn cmd_completion_inner(shell: &str) -> Result<i32> {
 // ─────────────────────────────── dashboard / webapp / serve ────────────────────────────────
 
 /// Startet das Gateway als Kind-Prozess (falls nicht erreichbar) und wartet auf den Port.
-async fn spawn_gateway_if_needed(base_url: &str, port: u16) -> Result<()> {
-    if gateway_reachable(base_url).await {
+async fn spawn_gateway_if_needed(base_url: &str, port: u16, token: Option<&str>) -> Result<()> {
+    if gateway_reachable(base_url, token).await {
         return Ok(());
     }
     let exe = std::env::current_exe()?;
@@ -2091,16 +2176,19 @@ async fn spawn_gateway_if_needed(base_url: &str, port: u16) -> Result<()> {
 }
 
 /// Holt `/api/dashboard/overview` vom laufenden Gateway (800ms Timeout, graceful Fallback).
-async fn fetch_dashboard_overview(base_url: &str) -> Option<Value> {
+async fn fetch_dashboard_overview(base_url: &str, token: Option<&str>) -> Option<Value> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(800))
         .build()
         .ok()?;
-    let resp = client
-        .get(format!("{}/api/dashboard/overview", base_url.trim_end_matches('/')))
-        .send()
-        .await
-        .ok()?;
+    let mut req = client.get(format!(
+        "{}/api/dashboard/overview",
+        base_url.trim_end_matches('/')
+    ));
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2126,12 +2214,13 @@ fn print_dashboard_overview_summary(overview: &Value) {
 pub async fn cmd_dashboard(db: &StateDb, no_open: bool, no_spawn: bool) -> Result<i32> {
     let url = resolve_gateway_url(db);
     let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
+    let token = resolve_gateway_token(db);
 
-    if !gateway_reachable(&url).await && no_spawn {
+    if !gateway_reachable(&url, token.as_deref()).await && no_spawn {
         eprintln!("Gateway nicht erreichbar ({url}) — starte es mit `hermes serve`.");
         return Ok(1);
     }
-    spawn_gateway_if_needed(&url, port).await?;
+    spawn_gateway_if_needed(&url, port, token.as_deref()).await?;
 
     let base = url.trim_end_matches('/');
     let dashboard_url = format!("{base}/dashboard");
@@ -2142,7 +2231,8 @@ pub async fn cmd_dashboard(db: &StateDb, no_open: bool, no_spawn: bool) -> Resul
     );
     println!("  API-Status: {base}/api/status");
     println!("  Web-UI:     {base} (direkt vom Gateway ausgeliefert)");
-    if let Some(overview) = fetch_dashboard_overview(&url).await {
+    let token = resolve_gateway_token(db);
+    if let Some(overview) = fetch_dashboard_overview(&url, token.as_deref()).await {
         print_dashboard_overview_summary(&overview);
     }
     if no_open {
@@ -2167,14 +2257,15 @@ pub async fn cmd_webapp(db: &StateDb, args: WebappArgs) -> Result<i32> {
     let port: u16 = url.rsplit_once(':').and_then(|p| p.1.parse().ok()).unwrap_or(8808);
     let base = url.trim_end_matches('/');
     let dashboard_url = format!("{base}/dashboard");
+    let token = resolve_gateway_token(db);
 
     if args.status {
-        if gateway_reachable(&url).await {
+        if gateway_reachable(&url, token.as_deref()).await {
             println!(
                 "Webapp-Status: Gateway + eingebettete Web-UI erreichbar ({url})."
             );
             println!("  Dashboard:  {dashboard_url}");
-            if let Some(overview) = fetch_dashboard_overview(&url).await {
+            if let Some(overview) = fetch_dashboard_overview(&url, token.as_deref()).await {
                 print_dashboard_overview_summary(&overview);
             }
         } else {
@@ -2195,14 +2286,15 @@ pub async fn cmd_webapp(db: &StateDb, args: WebappArgs) -> Result<i32> {
         return Ok(0);
     }
 
-    spawn_gateway_if_needed(&url, port).await?;
+    spawn_gateway_if_needed(&url, port, token.as_deref()).await?;
     println!(
         "{} Webapp: {}",
         "☤".bold().cyan(),
         url.bold().green()
     );
     println!("  Dashboard:  {dashboard_url}");
-    if let Some(overview) = fetch_dashboard_overview(&url).await {
+    let token = resolve_gateway_token(db);
+    if let Some(overview) = fetch_dashboard_overview(&url, token.as_deref()).await {
         print_dashboard_overview_summary(&overview);
     }
     if args.skip_build {
@@ -2270,7 +2362,7 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
         }
     };
 
-    // LAN-Token-Generierung (Parität K-01/F-01).
+    // LAN-Token-Generierung (Parität K-01/F-01) + Loopback-Token-Provisioning.
     let non_loopback = host
         .trim_matches(['[', ']'])
         .parse::<std::net::IpAddr>()
@@ -2291,6 +2383,20 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
             "🔑".yellow(),
             generated.bold()
         );
+    } else if !non_loopback {
+        let allow_unauth_loopback = db
+            .get_config("gateway.allow_unauthenticated_loopback")
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        if !allow_unauth_loopback
+            && hermes_gateway::ensure_loopback_gateway_token(&db)?.is_some()
+        {
+            println!(
+                "{} Loopback-Token-Authentifizierung aktiv (Token via HERMES_GATEWAY_TOKEN, StateDb `gateway.token` oder `<state_root>/loopback.token`).",
+                "🔒".cyan()
+            );
+        }
     }
 
     let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
@@ -2432,5 +2538,53 @@ dependencies = [
         assert_eq!(severity_order("unknown"), 0);
         assert!(severity_order("critical") > severity_order("high"));
         assert!(severity_order("high") > severity_order("moderate"));
+    }
+
+    #[test]
+    fn unsafe_root_binaries_blocks_os_credential_stores() {
+        for bin in [
+            "secret-tool",
+            "cmdkey",
+            "vaultcmd",
+            "security",
+            "kwallet-query",
+            "pass",
+        ] {
+            assert!(
+                UNSAFE_ROOT_BINARIES.contains(&bin),
+                "expected OS credential-store binary '{bin}' in UNSAFE_ROOT_BINARIES"
+            );
+            assert_eq!(
+                derive_prefix(&format!("{bin} list")),
+                None,
+                "derive_prefix must reject '{bin}'"
+            );
+            assert_eq!(
+                derive_prefix(&format!("/usr/bin/{bin} show foo")),
+                None,
+                "derive_prefix must reject full-path '{bin}'"
+            );
+            assert_eq!(
+                derive_prefix(&format!(r"C:\Windows\System32\{bin}.exe /list")),
+                None,
+                "derive_prefix must reject Windows .exe '{bin}'"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_debug_text_scrubs_secrets_bearer_and_userinfo() {
+        let sample = concat!(
+            "api_key=sk-testSecretKey1234567890abcdef\n",
+            "Authorization: Bearer super_secret_token_9876543210\n",
+            "url=https://alice:topsecretpass@example.com/v1\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n"
+        );
+        let cleaned = redact_debug_text(sample);
+        assert!(!cleaned.contains("sk-testSecretKey1234567890abcdef"), "{cleaned}");
+        assert!(!cleaned.contains("super_secret_token_9876543210"), "{cleaned}");
+        assert!(!cleaned.contains("topsecretpass"), "{cleaned}");
+        assert!(!cleaned.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC"), "{cleaned}");
+        assert!(cleaned.contains("REDACTED"), "{cleaned}");
     }
 }

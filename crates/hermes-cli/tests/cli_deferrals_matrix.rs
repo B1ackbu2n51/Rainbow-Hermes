@@ -1763,3 +1763,613 @@ fn cli_dashboard_live_mock_overview_prints_summary() {
 
     handle.abort();
 }
+
+// ============================================================================
+// 7. Wave 2C: Local-First Debug Share, OS Credential-Store Blocking, Soak,
+//    Test-Controller --live Validation & Loopback Bearer Auth (18 tests)
+// ============================================================================
+
+fn seed_terminal_history_db(db_path: &std::path::Path, commands: &[&str]) {
+    let db = hermes_state::StateDb::open(db_path).expect("open seed db");
+    db.create_session("seed-sess", "cli", Some("test-model"))
+        .expect("create seed session");
+    for (idx, cmd) in commands.iter().enumerate() {
+        let msg = hermes_types::Message {
+            id: format!("seed-msg-{idx}"),
+            role: hermes_types::Role::Assistant,
+            content: Some("running command".to_string()),
+            reasoning: None,
+            tool_calls: Some(vec![hermes_types::ToolCall {
+                id: format!("call-{idx}"),
+                call_type: "function".to_string(),
+                function: hermes_types::FunctionCall {
+                    name: "terminal".to_string(),
+                    arguments: serde_json::json!({ "command": cmd }).to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("seed-sess", &msg)
+            .expect("append seed message");
+    }
+}
+
+#[test]
+fn w2c_debug_share_help_shows_upload_output_yes_flags() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(&["debug", "share", "--help"], &[]);
+    assert_ok(&out, "debug share --help");
+    let s = stdout_str(&out);
+    for flag in ["--upload", "--output", "--yes", "--local", "--lines"] {
+        assert!(s.contains(flag), "missing {flag} in:\n{s}");
+    }
+}
+
+#[test]
+fn w2c_debug_share_default_writes_local_bundle_with_secret_redaction_and_zero_upload() {
+    use axum::{Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (port, handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/",
+            post(move |_body: String| {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                    "http://127.0.0.1/should-not-be-called\n"
+                }
+            }),
+        );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, h)
+    });
+
+    let env = IsolatedCli::new();
+    let logs_dir = env.home.path().join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("hermes.log"),
+        concat!(
+            "2026-12-01 INFO boot ok\n",
+            "2026-12-01 WARN api_key=sk-live1234567890abcdef1234\n",
+            "2026-12-01 WARN Authorization: Bearer eyJsecret_bearer_token_99999\n",
+        ),
+    )
+    .unwrap();
+
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    let out = env.cmd(&["debug", "share"], &[("HERMES_PASTE_ENDPOINT", &endpoint)]);
+    assert_ok(&out, "debug share default local bundle");
+    let s = stdout_str(&out);
+    assert!(s.contains("--upload"), "expected --upload notice in:\n{s}");
+    assert_eq!(
+        hits.load(AtomicOrdering::SeqCst),
+        0,
+        "default `debug share` must NEVER perform an external HTTP upload"
+    );
+
+    let diag_dir = env.home.path().join("diagnostics");
+    let entries: Vec<PathBuf> = std::fs::read_dir(&diag_dir)
+        .expect("diagnostics dir created")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("debug-report-") && n.ends_with(".txt"))
+        })
+        .collect();
+    assert_eq!(entries.len(), 1, "expected 1 local bundle in {:?}", diag_dir);
+
+    let content = std::fs::read_to_string(&entries[0]).unwrap();
+    assert!(content.contains("--- hermes debug report ---"), "{content}");
+    assert!(content.contains("INFO boot ok"), "{content}");
+    assert!(content.contains("REDACTED"), "{content}");
+    assert!(!content.contains("sk-live1234567890abcdef1234"), "sk secret leaked:\n{content}");
+    assert!(!content.contains("eyJsecret_bearer_token_99999"), "bearer secret leaked:\n{content}");
+
+    handle.abort();
+}
+
+#[test]
+fn w2c_debug_share_custom_output_path_saves_redacted_report_locally() {
+    let env = IsolatedCli::new();
+    let logs_dir = env.home.path().join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("hermes.log"),
+        "2026-12-01 WARN token=sk-customOutSecret1234567890\n",
+    )
+    .unwrap();
+
+    let custom_out = env.home.path().join("exports").join("my-bundle.txt");
+    let custom_str = custom_out.to_string_lossy().to_string();
+    let out = env.cmd(&["debug", "share", "--output", &custom_str], &[]);
+    assert_ok(&out, "debug share --output");
+    let s = stdout_str(&out);
+    assert!(s.contains("my-bundle.txt"), "{s}");
+    assert!(custom_out.is_file(), "custom output file missing");
+
+    let content = std::fs::read_to_string(&custom_out).unwrap();
+    assert!(content.contains("REDACTED"), "{content}");
+    assert!(!content.contains("sk-customOutSecret1234567890"), "{content}");
+}
+
+#[test]
+fn w2c_debug_share_upload_blocked_by_config_fails_closed() {
+    use axum::{Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (port, handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/",
+            post(move |_body: String| {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                    "http://127.0.0.1/blocked\n"
+                }
+            }),
+        );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, h)
+    });
+
+    let env = IsolatedCli::new();
+    let set_out = env.cmd(&["config", "set", "debug.block_external_upload", "true"], &[]);
+    assert_ok(&set_out, "config set debug.block_external_upload");
+
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    let out = env.cmd(
+        &["debug", "share", "--upload", "--yes"],
+        &[("HERMES_PASTE_ENDPOINT", &endpoint)],
+    );
+    assert_eq!(out.status.code(), Some(1), "expected fail-closed exit 1");
+    let err = stderr_str(&out);
+    assert!(err.contains("debug.block_external_upload"), "missing block reason:\n{err}");
+    assert_eq!(hits.load(AtomicOrdering::SeqCst), 0, "blocked upload hit mock server");
+
+    handle.abort();
+}
+
+#[test]
+fn w2c_debug_share_upload_aborts_without_yes_on_empty_stdin() {
+    use axum::{Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (port, handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/",
+            post(move |_body: String| {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                    "http://127.0.0.1/aborted\n"
+                }
+            }),
+        );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, h)
+    });
+
+    let env = IsolatedCli::new();
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    let out = env.cmd_with_stdin(
+        &["debug", "share", "--upload"],
+        &[("HERMES_PASTE_ENDPOINT", &endpoint)],
+        Some(b""),
+    );
+    assert_eq!(out.status.code(), Some(1), "expected abort exit 1 on EOF stdin");
+    assert_eq!(hits.load(AtomicOrdering::SeqCst), 0, "aborted upload must not hit server");
+
+    handle.abort();
+}
+
+#[test]
+fn w2c_debug_share_upload_aborts_without_yes_on_no_stdin() {
+    let env = IsolatedCli::new();
+    let out = env.cmd_with_stdin(
+        &["debug", "share", "--upload"],
+        &[("HERMES_PASTE_ENDPOINT", "http://127.0.0.1:1/")],
+        Some(b"n\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "expected abort exit 1 on 'n' stdin");
+    let s = stdout_str(&out);
+    assert!(s.contains("abgebrochen"), "expected abort notice in:\n{s}");
+}
+
+#[test]
+fn w2c_approvals_suggest_rejects_secret_tool_and_cmdkey() {
+    let env = IsolatedCli::new();
+    let db_path = env.home.path().join("seed-cred-1.db");
+    seed_terminal_history_db(
+        &db_path,
+        &[
+            "secret-tool lookup service api",
+            "secret-tool lookup service api",
+            "cmdkey /list",
+            "cmdkey /list",
+            "git push origin main --force",
+            "git push origin main --force",
+        ],
+    );
+    let db_str = db_path.to_string_lossy().to_string();
+    let out = env.cmd(
+        &["approvals", "suggest", "--db", &db_str, "--min-count", "1", "--json"],
+        &[],
+    );
+    assert_ok(&out, "approvals suggest secret-tool/cmdkey");
+    let s = stdout_str(&out);
+    assert!(s.contains("git push"), "control destructive proposal missing:\n{s}");
+    assert!(!s.contains("secret-tool"), "secret-tool leaked into suggestions:\n{s}");
+    assert!(!s.contains("cmdkey"), "cmdkey leaked into suggestions:\n{s}");
+}
+
+#[test]
+fn w2c_approvals_suggest_rejects_vaultcmd_and_security() {
+    let env = IsolatedCli::new();
+    let db_path = env.home.path().join("seed-cred-2.db");
+    seed_terminal_history_db(
+        &db_path,
+        &[
+            "vaultcmd /listcreds:Windows",
+            "vaultcmd /listcreds:Windows",
+            "security find-generic-password -s app",
+            "security find-generic-password -s app",
+            "git reset --hard HEAD~1",
+            "git reset --hard HEAD~1",
+        ],
+    );
+    let db_str = db_path.to_string_lossy().to_string();
+    let out = env.cmd(
+        &["approvals", "suggest", "--db", &db_str, "--min-count", "1", "--json"],
+        &[],
+    );
+    assert_ok(&out, "approvals suggest vaultcmd/security");
+    let s = stdout_str(&out);
+    assert!(s.contains("git reset"), "control destructive proposal missing:\n{s}");
+    assert!(!s.contains("vaultcmd"), "vaultcmd leaked into suggestions:\n{s}");
+    assert!(!s.contains("security"), "security leaked into suggestions:\n{s}");
+}
+
+#[test]
+fn w2c_approvals_suggest_rejects_kwallet_query_and_pass() {
+    let env = IsolatedCli::new();
+    let db_path = env.home.path().join("seed-cred-3.db");
+    seed_terminal_history_db(
+        &db_path,
+        &[
+            "kwallet-query kdewallet -l",
+            "kwallet-query kdewallet -l",
+            "pass show github/token",
+            "pass show github/token",
+            "git push origin feature --force",
+            "git push origin feature --force",
+        ],
+    );
+    let db_str = db_path.to_string_lossy().to_string();
+    let out = env.cmd(
+        &["approvals", "suggest", "--db", &db_str, "--min-count", "1", "--json"],
+        &[],
+    );
+    assert_ok(&out, "approvals suggest kwallet-query/pass");
+    let s = stdout_str(&out);
+    assert!(s.contains("git push"), "control destructive proposal missing:\n{s}");
+    assert!(!s.contains("kwallet-query"), "kwallet-query leaked into suggestions:\n{s}");
+    assert!(!s.contains("\"pass"), "pass leaked into suggestions:\n{s}");
+}
+
+#[test]
+fn w2c_approvals_suggest_rejects_full_path_and_exe_credential_stores() {
+    let env = IsolatedCli::new();
+    let db_path = env.home.path().join("seed-cred-4.db");
+    seed_terminal_history_db(
+        &db_path,
+        &[
+            "/usr/bin/secret-tool lookup service x",
+            r"C:\Windows\System32\cmdkey.exe /list",
+            r"C:\Windows\System32\vaultcmd.exe /list",
+            "/usr/bin/security dump-keychain",
+            "/usr/bin/kwallet-query kdewallet -l",
+            "/usr/bin/pass show prod/key",
+            "git push origin release --force",
+        ],
+    );
+    let db_str = db_path.to_string_lossy().to_string();
+    let out = env.cmd(
+        &["approvals", "suggest", "--db", &db_str, "--min-count", "1", "--json"],
+        &[],
+    );
+    assert_ok(&out, "approvals suggest full-path cred stores");
+    let s = stdout_str(&out);
+    assert!(s.contains("git push"), "control destructive proposal missing:\n{s}");
+    for forbidden in ["secret-tool", "cmdkey", "vaultcmd", "security", "kwallet-query", "pass"] {
+        assert!(!s.contains(forbidden), "{forbidden} leaked into suggestions:\n{s}");
+    }
+}
+
+#[test]
+fn w2c_soak_help_shows_all_flags() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(&["soak", "--help"], &[]);
+    assert_ok(&out, "soak --help");
+    let s = stdout_str(&out);
+    for flag in [
+        "--max-turns",
+        "--duration-secs",
+        "--concurrency",
+        "--restart-every",
+        "--seed",
+        "--fault-rate",
+        "--json",
+    ] {
+        assert!(s.contains(flag), "missing {flag} in:\n{s}");
+    }
+}
+
+#[test]
+fn w2c_soak_short_run_json_passes() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(
+        &[
+            "soak",
+            "--max-turns",
+            "4",
+            "--concurrency",
+            "2",
+            "--restart-every",
+            "2",
+            "--json",
+        ],
+        &[],
+    );
+    assert_ok(&out, "soak short json");
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&out)).expect("valid soak json");
+    assert_eq!(v["passed"], true, "{v}");
+    assert_eq!(v["db_integrity_ok"], true, "{v}");
+    assert_eq!(v["fts_consistent"], true, "{v}");
+    assert_eq!(v["trajectory_balanced"], true, "{v}");
+    assert_eq!(v["active_turns_leaked"], 0, "{v}");
+    assert!(v["turns_completed"].as_u64().unwrap() >= 4, "{v}");
+}
+
+#[test]
+fn w2c_soak_short_run_markdown_passes() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(
+        &[
+            "soak",
+            "--max-turns",
+            "4",
+            "--concurrency",
+            "2",
+            "--restart-every",
+            "2",
+            "--seed",
+            "42",
+        ],
+        &[],
+    );
+    assert_ok(&out, "soak short markdown");
+    let s = stdout_str(&out);
+    assert!(s.contains("# Rainbow Hermes Endurance / Soak Harness Report"), "{s}");
+    assert!(s.contains("PASS"), "{s}");
+}
+
+#[test]
+fn w2c_tc_run_help_shows_live_flags() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(&["test-controller", "run", "--help"], &[]);
+    assert_ok(&out, "test-controller run --help live flags");
+    let s = stdout_str(&out);
+    for flag in ["--live", "--model", "--endpoint", "--api-key", "--timeout-secs"] {
+        assert!(s.contains(flag), "missing {flag} in:\n{s}");
+    }
+}
+
+#[test]
+fn w2c_tc_run_live_rejects_invalid_endpoint_scheme() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(
+        &[
+            "test-controller",
+            "run",
+            "--live",
+            "--endpoint",
+            "ftp://127.0.0.1:1234/v1",
+            "--model",
+            "test-model",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "expected exit 2 for invalid scheme");
+    let err = stderr_str(&out);
+    assert!(err.contains("http://") || err.contains("--endpoint"), "{err}");
+}
+
+#[test]
+fn w2c_tc_run_live_rejects_malformed_endpoint_url() {
+    let env = IsolatedCli::new();
+    let out = env.cmd(
+        &[
+            "test-controller",
+            "run",
+            "--live",
+            "--endpoint",
+            "not-a-valid-url",
+            "--model",
+            "test-model",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2), "expected exit 2 for malformed URL");
+    let err = stderr_str(&out);
+    assert!(err.contains("--endpoint"), "{err}");
+}
+
+#[test]
+fn w2c_tc_run_live_model_autodiscovery_errors_when_only_embedding_models_present() {
+    use axum::{Json, Router, routing::get};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [
+                        { "id": "text-embedding-3-small" },
+                        { "id": "nomic-embed-text-v1.5" }
+                    ]
+                }))
+            }),
+        );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, h)
+    });
+
+    let env = IsolatedCli::new();
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let out = env.cmd(
+        &["test-controller", "run", "--live", "--endpoint", &endpoint],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "expected exit 1 when only embedding models exist");
+    let err = stderr_str(&out);
+    assert!(err.contains("--model"), "expected clear --model hint in:\n{err}");
+
+    handle.abort();
+}
+
+#[test]
+fn w2c_dashboard_and_webapp_attach_bearer_auth_from_config_and_env() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+
+    const SECRET: &str = "loopback-test-bearer-9911";
+
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| h == format!("Bearer {SECRET}"))
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/api/status",
+                get(|headers: HeaderMap| async move {
+                    if authorized(&headers) {
+                        (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+                    }
+                }),
+            )
+            .route(
+                "/api/dashboard/overview",
+                get(|headers: HeaderMap| async move {
+                    if authorized(&headers) {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "version": "0.3.9",
+                                "sessions_count": 5,
+                                "goals_summary": { "total": 2, "active": 1 },
+                                "plugins_count": 1,
+                                "test_controller_latest_trend": { "latest_score": 99.0 }
+                            })),
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+                    }
+                }),
+            );
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, h)
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let env = IsolatedCli::new();
+
+    // Without token -> unauthorized -> dashboard --no-spawn fails
+    let unauth = env.cmd(
+        &["dashboard", "--no-open", "--no-spawn"],
+        &[("RUSTY_HERMES_GATEWAY_URL", &base_url), ("HERMES_GATEWAY_TOKEN", "")],
+    );
+    assert_eq!(unauth.status.code(), Some(1), "expected unauthenticated dashboard check to fail");
+
+    // With HERMES_GATEWAY_TOKEN env -> webapp --status succeeds with overview
+    let env_web = env.cmd(
+        &["webapp", "--status"],
+        &[
+            ("RUSTY_HERMES_GATEWAY_URL", &base_url),
+            ("HERMES_GATEWAY_TOKEN", SECRET),
+        ],
+    );
+    assert_ok(&env_web, "webapp --status with HERMES_GATEWAY_TOKEN");
+    let ws = stdout_str(&env_web);
+    assert!(ws.contains("v0.3.9"), "{ws}");
+    assert!(ws.contains("Sessions: 5"), "{ws}");
+
+    // With StateDb gateway.token config -> dashboard --no-open --no-spawn succeeds with overview
+    let set_tok = env.cmd(&["config", "set", "gateway.token", SECRET], &[]);
+    assert_ok(&set_tok, "config set gateway.token");
+    let cfg_dash = env.cmd(
+        &["dashboard", "--no-open", "--no-spawn"],
+        &[("RUSTY_HERMES_GATEWAY_URL", &base_url), ("HERMES_GATEWAY_TOKEN", "")],
+    );
+    assert_ok(&cfg_dash, "dashboard with StateDb gateway.token");
+    let ds = stdout_str(&cfg_dash);
+    assert!(ds.contains("v0.3.9"), "{ds}");
+    assert!(ds.contains("99.0%"), "{ds}");
+
+    handle.abort();
+}

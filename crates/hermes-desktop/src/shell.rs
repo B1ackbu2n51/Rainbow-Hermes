@@ -189,9 +189,8 @@ fn hermes_open_aux_window(
     open_aux_window_inner(&app, &state.gateway_url, &kind)
 }
 
-#[tauri::command]
-fn hermes_close_aux_window(app: tauri::AppHandle, kind: String) -> Result<bool, String> {
-    let spec = aux_window_spec(&kind)
+fn close_aux_window_inner(app: &tauri::AppHandle, kind: &str) -> Result<bool, String> {
+    let spec = aux_window_spec(kind)
         .ok_or_else(|| format!("Unbekanntes Auxiliary-Fenster: {kind}"))?;
     if let Some(w) = app.get_webview_window(spec.label) {
         let _ = w.hide();
@@ -217,6 +216,11 @@ fn hermes_close_aux_window(app: tauri::AppHandle, kind: String) -> Result<bool, 
         return Ok(true);
     }
     Ok(false)
+}
+
+#[tauri::command]
+fn hermes_close_aux_window(app: tauri::AppHandle, kind: String) -> Result<bool, String> {
+    close_aux_window_inner(&app, &kind)
 }
 
 #[tauri::command]
@@ -1111,22 +1115,28 @@ pub fn launch_standalone_window(url: &str) {
 /// Runs the native Tauri/WebView2 shell for the given gateway URL. Blocks until the app exits
 /// (window closed). Returns `true` on a normal exit, or `false` when it fell back to a browser
 /// window — in which case the caller must keep serving HTTP in the foreground.
+///
+/// `gateway_base_url` is the clean loopback origin (`http://127.0.0.1:<port>`, without query token)
+/// used for auxiliary windows (which share the WebView2 `HttpOnly` cookie), while `bootstrap_url`
+/// is loaded into the initial main window to mint the session cookie via `/api/auth/bootstrap`.
 pub fn run_native_window(
-    url: &str,
+    gateway_base_url: &str,
+    bootstrap_url: &str,
     single_instance: Option<&SingleInstanceGuard>,
     // WP-8.3b: attention frames mirrored from the tokio event bus (None in fallback paths).
     notify_rx: Option<std::sync::mpsc::Receiver<String>>,
 ) -> bool {
     let fallback = std::sync::Arc::new(AtomicBool::new(false));
-    let url_owned = url.to_string();
+    let gateway_base_owned = gateway_base_url.to_string();
+    let bootstrap_owned = bootstrap_url.to_string();
 
-    // The WebView loads the gateway URL directly (the embedded SPA is served by axum).
-    let webview_url = match url::Url::parse(&url_owned) {
+    // The WebView loads the bootstrap URL directly (the embedded SPA is served by axum).
+    let webview_url = match url::Url::parse(&bootstrap_owned) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("⚠ Ungültige Gateway-URL ({e}) — Browser-Fallback.");
             fallback.store(true, Ordering::SeqCst);
-            launch_standalone_window(url);
+            launch_standalone_window(&bootstrap_owned);
             return false;
         }
     };
@@ -1137,7 +1147,7 @@ pub fn run_native_window(
     let fallback_setup = fallback.clone();
 
     let app_result = tauri::Builder::default()
-        .manage(DesktopShellState::new(url_owned.clone()))
+        .manage(DesktopShellState::new(gateway_base_owned.clone()))
         .invoke_handler(tauri::generate_handler![
             hermes_get_desktop_info,
             hermes_take_pending_deep_link,
@@ -1147,6 +1157,72 @@ pub fn run_native_window(
         ])
         .setup(move |app_handle| {
             let handle = app_handle.handle();
+
+            // Register authenticated loopback HTTP bridge (`/api/desktop/*`) so the SPA can
+            // trigger native Tauri window actions with `withGlobalTauri: false`.
+            let bridge_handle = handle.clone();
+            let gw_url = gateway_base_owned.clone();
+            hermes_gateway::desktop_bridge::register_desktop_bridge(std::sync::Arc::new(
+                move |action: &str, payload: serde_json::Value| -> Result<serde_json::Value, String> {
+                    match action {
+                        "open_aux_window" => {
+                            let kind = payload
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "Fehlendes Feld: kind".to_string())?;
+                            let opened = open_aux_window_inner(&bridge_handle, &gw_url, kind)?;
+                            Ok(serde_json::json!({ "ok": opened, "kind": kind }))
+                        }
+                        "close_aux_window" => {
+                            let kind = payload
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "Fehlendes Feld: kind".to_string())?;
+                            let closed = close_aux_window_inner(&bridge_handle, kind)?;
+                            Ok(serde_json::json!({
+                                "ok": closed,
+                                "fallback": !closed,
+                                "kind": kind,
+                            }))
+                        }
+                        "relay_quick_prompt" => {
+                            let prompt = payload
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let target = payload
+                                .get("target")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("current")
+                                .to_string();
+                            let _ = bridge_handle.emit_to(
+                                "main",
+                                "hermes-quick-submit",
+                                serde_json::json!({ "prompt": prompt, "target": target }),
+                            );
+                            if let Some(main_win) = bridge_handle.get_webview_window("main") {
+                                let _ = main_win.show();
+                                let _ = main_win.unminimize();
+                            }
+                            Ok(serde_json::json!({ "ok": true }))
+                        }
+                        "get_desktop_info" => {
+                            let windows: Vec<String> =
+                                bridge_handle.webview_windows().keys().cloned().collect();
+                            Ok(serde_json::json!({
+                                "ok": true,
+                                "native_shell": "tauri-v2-http-bridge",
+                                "with_global_tauri": false,
+                                "platform": std::env::consts::OS,
+                                "gateway_url": gw_url,
+                                "windows": windows,
+                            }))
+                        }
+                        other => Err(format!("Unbekannte Desktop-Bridge-Aktion: {other}")),
+                    }
+                },
+            ));
 
             // Single-instance: a second launch signals the focus event → raise our window.
             // WP-8.3b: on every idle tick (no pending signal) also poll the staged deep-link relay
@@ -1228,7 +1304,7 @@ pub fn run_native_window(
                     }
                     // Der Event-Handler erhält das lebende AppHandle als erstes Argument (Tauri 2.12) —
                     // Events gehen typisiert über `hermes:menu-action` bzw. öffnen Auxiliary-Windows direkt.
-                    let menu_url = url_owned.clone();
+                    let menu_url = gateway_base_owned.clone();
                     handle.on_menu_event(move |app_handle, event| {
                         match event.id().as_ref() {
                             "quick-entry" => {
@@ -1330,7 +1406,7 @@ pub fn run_native_window(
                     // fall back to the standalone browser window and keep serving in the foreground.
                     eprintln!("⚠ Native-Fenster konnte nicht erstellt werden ({e}) — Browser-Fallback.");
                     fallback_setup.store(true, Ordering::SeqCst);
-                    launch_standalone_window(&url_owned);
+                    launch_standalone_window(&bootstrap_owned);
                     handle.exit(0);
                     Ok(())
                 }
@@ -1343,7 +1419,7 @@ pub fn run_native_window(
         Err(e) => {
             eprintln!("⚠ Tauri-App konnte nicht initialisiert werden ({e}) — Browser-Fallback.");
             fallback.store(true, Ordering::SeqCst);
-            launch_standalone_window(url);
+            launch_standalone_window(bootstrap_url);
             return false;
         }
     };
@@ -1351,6 +1427,7 @@ pub fn run_native_window(
     // Blocks the main thread in the WebView event loop. The tokio runtime keeps serving HTTP
     // concurrently on its worker threads until the process exits.
     app.run(|_handle, _event| {});
+    hermes_gateway::desktop_bridge::clear_desktop_bridge();
 
     !fallback.load(Ordering::SeqCst)
 }

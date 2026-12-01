@@ -1432,6 +1432,7 @@ mod tests {
     #[tokio::test]
     async fn unix_pty_concurrent_io_resize_and_drop_is_fd_race_free() {
         let s = PtySession::spawn("sh").expect("sh session");
+        let mut exit_rx = s.subscribe_exit();
         let s1 = Arc::clone(&s);
         let s2 = Arc::clone(&s);
         let t1 = std::thread::spawn(move || {
@@ -1444,8 +1445,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(30));
             s2.kill();
         });
-        t1.join().unwrap();
-        t2.join().unwrap();
+        assert!(t1.join().is_ok(), "concurrent I/O+resize thread must not panic");
+        assert!(t2.join().is_ok(), "concurrent kill thread must not panic");
+        if s.exit_code().is_none() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), exit_rx.recv()).await;
+        }
+        assert!(
+            s.exit_code().is_some() || s.write_input(b"echo after\n").is_err(),
+            "killed PTY session must be closed or report an exit code"
+        );
         drop(s);
     }
 }

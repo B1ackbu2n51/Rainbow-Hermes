@@ -8,13 +8,20 @@
 //! persistence & regression reporting, and invalid flag/argument error handling.
 
 use base64::Engine;
+use hermes_agent::soak_harness::SoakReport;
 use hermes_agent::test_controller::{
     DEFAULT_SEED, EvaluationEngine, EvaluationReport, TestCaseResult, TestDomain, TrendPoint,
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 fn bin_path() -> PathBuf {
     ["CARGO_BIN_EXE_hermes-dev-tools", "CARGO_BIN_EXE_hermes_dev_tools"]
@@ -72,6 +79,7 @@ fn make_case(case_id: &str, domain: TestDomain, passed: bool, score: f64) -> Tes
         state_digest: "0123456789abcdef".to_string(),
         detail: if passed { "ok".into() } else { "failed".into() },
         repro_command: format!("hermes test-controller --case {case_id}"),
+        compliance: None,
     }
 }
 
@@ -1009,4 +1017,701 @@ fn cli_test_controller_empty_suite_name_exits_nonzero() {
     assert!(!out.status.success(), "empty suite name must fail");
     let stderr = stderr_str(&out);
     assert!(stderr.contains("Leerer Wert"), "{stderr}");
+}
+
+// ============================================================================
+// 8. `soak` CLI Subcommand Matrix (7 tests)
+// ============================================================================
+
+fn parse_soak_report(out: &Output) -> SoakReport {
+    let stdout = stdout_str(out);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected valid SoakReport JSON, got error {e}\nstdout:\n{stdout}\nstderr:\n{}",
+            stderr_str(out)
+        )
+    })
+}
+
+#[test]
+fn cli_soak_help_lists_all_required_flags() {
+    let top_help = run_cli(&["--help"]);
+    assert_cli_success(&top_help, "--help");
+    assert!(
+        stdout_str(&top_help).contains("soak"),
+        "top-level --help must list 'soak'"
+    );
+
+    let out = run_cli(&["soak", "--help"]);
+    assert_cli_success(&out, "soak --help");
+    let stdout = stdout_str(&out);
+    for flag in [
+        "--max-turns",
+        "--duration-secs",
+        "--concurrency",
+        "--restart-every",
+        "--seed",
+        "--fault-rate",
+        "--json",
+        "--markdown",
+    ] {
+        assert!(stdout.contains(flag), "soak --help missing '{flag}':\n{stdout}");
+    }
+}
+
+#[test]
+fn soak_cli_json_runs_and_passes_with_bounded_flags() {
+    let out = run_cli(&[
+        "soak",
+        "--max-turns",
+        "6",
+        "--concurrency",
+        "2",
+        "--restart-every",
+        "3",
+        "--json",
+    ]);
+    assert_cli_success(&out, "soak --max-turns 6 --concurrency 2 --restart-every 3 --json");
+    let report = parse_soak_report(&out);
+    assert!(report.passed, "soak report must pass: {report:?}");
+    assert_eq!(report.seed, DEFAULT_SEED);
+    assert_eq!(report.turns_completed, 6);
+    assert_eq!(report.sessions_run, 2);
+    assert_eq!(report.profiles_tested, 2);
+    assert!(report.restarts_verified >= 2, "expected >= 2 restarts: {report:?}");
+    assert!(report.db_integrity_ok);
+    assert!(report.fts_consistent);
+    assert!(report.trajectory_balanced);
+    assert_eq!(report.active_turns_leaked, 0);
+}
+
+#[test]
+fn soak_cli_markdown_default_output_renders_report() {
+    let out = run_cli(&[
+        "soak",
+        "--max-turns",
+        "4",
+        "--concurrency",
+        "2",
+        "--restart-every",
+        "2",
+    ]);
+    assert_cli_success(&out, "soak markdown output");
+    let stdout = stdout_str(&out);
+    assert!(
+        stdout.contains("# Rainbow Hermes Endurance / Soak Harness Report"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("**Overall Verdict:** `PASS`"), "{stdout}");
+    assert!(stdout.contains("| Turns Completed | 4 |"), "{stdout}");
+    assert!(stdout.contains("DB Integrity"), "{stdout}");
+    assert!(stdout.contains("FTS5 Recall & Isolation"), "{stdout}");
+}
+
+#[test]
+fn soak_cli_writes_markdown_file_creating_parent_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let md_path = dir.path().join("nested").join("soak_report.md");
+
+    let out = run_cli(&[
+        "soak",
+        "--max-turns",
+        "4",
+        "--concurrency",
+        "2",
+        "--restart-every",
+        "2",
+        "--seed",
+        "4242",
+        "--json",
+        "--markdown",
+        md_path.to_str().unwrap(),
+    ]);
+    assert_cli_success(&out, "soak json + --markdown");
+    let report = parse_soak_report(&out);
+    assert!(report.passed);
+    assert_eq!(report.seed, 4242);
+
+    assert!(md_path.is_file(), "markdown report file must be created");
+    let md_text = std::fs::read_to_string(&md_path).unwrap();
+    assert!(
+        md_text.contains("# Rainbow Hermes Endurance / Soak Harness Report"),
+        "{md_text}"
+    );
+    assert!(md_text.contains("**Overall Verdict:** `PASS`"), "{md_text}");
+    assert!(md_text.contains("(`4242`)"), "{md_text}");
+}
+
+#[test]
+fn soak_cli_deterministic_repeatability_with_same_seed() {
+    let args = [
+        "soak",
+        "--max-turns",
+        "6",
+        "--concurrency",
+        "2",
+        "--restart-every",
+        "3",
+        "--seed",
+        "20261201",
+        "--fault-rate",
+        "0.5",
+        "--json",
+    ];
+    let out1 = run_cli(&args);
+    let out2 = run_cli(&args);
+    assert_cli_success(&out1, "soak determinism run 1");
+    assert_cli_success(&out2, "soak determinism run 2");
+
+    let r1 = parse_soak_report(&out1);
+    let r2 = parse_soak_report(&out2);
+    assert_eq!(r1.seed, 20261201);
+    assert_eq!(r1.seed, r2.seed);
+    assert_eq!(r1.turns_completed, r2.turns_completed);
+    assert_eq!(r1.sessions_run, r2.sessions_run);
+    assert_eq!(r1.profiles_tested, r2.profiles_tested);
+    assert_eq!(r1.restarts_verified, r2.restarts_verified);
+    assert_eq!(r1.faults_injected, r2.faults_injected);
+    assert_eq!(r1.faults_recovered, r2.faults_recovered);
+    assert_eq!(r1.db_integrity_ok, r2.db_integrity_ok);
+    assert_eq!(r1.fts_consistent, r2.fts_consistent);
+    assert_eq!(r1.trajectory_balanced, r2.trajectory_balanced);
+    assert_eq!(r1.active_turns_leaked, r2.active_turns_leaked);
+    assert_eq!(r1.passed, r2.passed);
+    assert!(r1.passed);
+}
+
+#[test]
+fn soak_cli_zero_fault_rate_injects_zero_faults() {
+    let out = run_cli(&[
+        "soak",
+        "--max-turns",
+        "4",
+        "--concurrency",
+        "2",
+        "--restart-every",
+        "2",
+        "--seed",
+        "99",
+        "--fault-rate",
+        "0.0",
+        "--json",
+    ]);
+    assert_cli_success(&out, "soak zero fault rate");
+    let report = parse_soak_report(&out);
+    assert!(report.passed);
+    assert_eq!(report.turns_completed, 4);
+    assert_eq!(report.faults_injected, 0);
+    assert_eq!(report.faults_recovered, 0);
+}
+
+#[test]
+fn soak_cli_rejects_invalid_arguments() {
+    let zero_turns = run_cli(&["soak", "--max-turns", "0"]);
+    assert!(!zero_turns.status.success(), "--max-turns 0 must fail");
+    assert!(stderr_str(&zero_turns).contains("--max-turns"));
+
+    let zero_conc = run_cli(&["soak", "--concurrency", "0"]);
+    assert!(!zero_conc.status.success(), "--concurrency 0 must fail");
+    assert!(stderr_str(&zero_conc).contains("--concurrency"));
+
+    let high_fault = run_cli(&["soak", "--fault-rate", "1.5"]);
+    assert!(!high_fault.status.success(), "--fault-rate 1.5 must fail");
+    assert!(stderr_str(&high_fault).contains("--fault-rate"));
+
+    let neg_fault = run_cli(&["soak", "--fault-rate=-0.2"]);
+    assert!(!neg_fault.status.success(), "--fault-rate -0.2 must fail");
+    assert!(stderr_str(&neg_fault).contains("--fault-rate"));
+}
+
+// ============================================================================
+// 9. `test-controller --live` & Report File Persistence Matrix (9 tests)
+// ============================================================================
+
+struct MockHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+struct MockLiveServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockLiveServer {
+    fn endpoint_v1(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn spawn<F>(handler: F) -> Self
+    where
+        F: Fn(&MockHttpRequest) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        let addr = listener.local_addr().expect("mock server local_addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+
+        let handle = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if shutdown_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                if shutdown_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                if let Some(req) = read_http_request(&mut stream) {
+                    let (status, body) = handler(&req);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        404 => "Not Found",
+                        _ => "Internal Server Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        Self {
+            addr,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockLiveServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<MockHttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 256 * 1024 {
+            return None;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = BTreeMap::new();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body_bytes = buf[header_end..].to_vec();
+    while body_bytes.len() < content_len {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&tmp[..n]);
+    }
+    body_bytes.truncate(content_len);
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    Some(MockHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn mock_chat_completion(content: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-mock-live",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": content
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 64, "completion_tokens": 24, "total_tokens": 88 }
+    })
+    .to_string()
+}
+
+#[test]
+fn cli_test_controller_help_lists_live_and_output_flags() {
+    let out = run_cli(&["test-controller", "--help"]);
+    assert_cli_success(&out, "test-controller --help live flags");
+    let stdout = stdout_str(&out);
+    for flag in [
+        "--live",
+        "--model",
+        "--endpoint",
+        "--api-key",
+        "--timeout-secs",
+        "--output",
+        "--markdown",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "test-controller --help missing '{flag}':\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn test_controller_writes_json_output_and_markdown_files_in_deterministic_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let json_path = dir.path().join("reports").join("eval.json");
+    let md_path = dir.path().join("reports").join("eval.md");
+
+    let out = run_cli(&[
+        "test-controller",
+        "--suite",
+        "soul",
+        "--output",
+        json_path.to_str().unwrap(),
+        "--markdown",
+        md_path.to_str().unwrap(),
+    ]);
+    assert_cli_success(&out, "test-controller persist output + markdown");
+
+    assert!(json_path.is_file(), "JSON output file must be written");
+    assert!(md_path.is_file(), "Markdown output file must be written");
+
+    let saved_report: EvaluationReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(saved_report.cases.len(), 6);
+    assert!(saved_report.failures.is_empty());
+
+    let saved_md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(saved_md.contains("# Rainbow Hermes Test Controller Report"), "{saved_md}");
+    assert!(saved_md.contains("SOUL Tests"), "{saved_md}");
+}
+
+#[test]
+fn test_controller_live_rejects_live_only_flags_without_live_switch() {
+    let out_model = run_cli(&["test-controller", "--model", "mock-llm"]);
+    assert!(!out_model.status.success(), "--model without --live must fail");
+    assert!(stderr_str(&out_model).contains("--live"));
+
+    let out_ep = run_cli(&[
+        "test-controller",
+        "--endpoint",
+        "http://127.0.0.1:1234/v1",
+    ]);
+    assert!(!out_ep.status.success(), "--endpoint without --live must fail");
+    assert!(stderr_str(&out_ep).contains("--live"));
+
+    let out_key = run_cli(&["test-controller", "--api-key", "secret"]);
+    assert!(!out_key.status.success(), "--api-key without --live must fail");
+    assert!(stderr_str(&out_key).contains("--live"));
+}
+
+#[test]
+fn test_controller_live_rejects_invalid_endpoint_empty_model_zero_timeout_and_verify_repro() {
+    let bad_ep = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        "ftp://127.0.0.1:1234/v1",
+        "--model",
+        "mock-llm",
+    ]);
+    assert!(!bad_ep.status.success(), "non-http endpoint must fail");
+    assert!(stderr_str(&bad_ep).contains("--endpoint"));
+
+    let empty_model = run_cli(&["test-controller", "--live", "--model", "   "]);
+    assert!(!empty_model.status.success(), "blank --model must fail");
+    assert!(stderr_str(&empty_model).contains("--model"));
+
+    let zero_timeout = run_cli(&[
+        "test-controller",
+        "--live",
+        "--model",
+        "mock-llm",
+        "--timeout-secs",
+        "0",
+    ]);
+    assert!(!zero_timeout.status.success(), "--timeout-secs 0 must fail");
+    assert!(stderr_str(&zero_timeout).contains("--timeout-secs"));
+
+    let repro_live = run_cli(&[
+        "test-controller",
+        "--live",
+        "--model",
+        "mock-llm",
+        "--verify-repro",
+    ]);
+    assert!(!repro_live.status.success(), "--live --verify-repro must fail");
+    assert!(stderr_str(&repro_live).contains("--verify-repro"));
+}
+
+#[test]
+fn test_controller_live_unreachable_endpoint_auto_discovery_fails_cleanly() {
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let endpoint = format!("http://127.0.0.1:{closed_port}/v1");
+
+    let out = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        &endpoint,
+        "--timeout-secs",
+        "5",
+    ]);
+    assert!(
+        !out.status.success(),
+        "unreachable endpoint during /models auto-discovery must fail"
+    );
+    let stderr = stderr_str(&out);
+    assert!(stderr.contains("/models"), "{stderr}");
+    assert!(stderr.contains("--model"), "{stderr}");
+}
+
+#[test]
+fn test_controller_live_auto_discovery_errors_when_only_embedding_models_available() {
+    let server = MockLiveServer::spawn(|req| {
+        if req.method == "GET" && req.path == "/v1/models" {
+            let body = serde_json::json!({
+                "object": "list",
+                "data": [
+                    { "id": "text-embedding-nomic-embed-text-v1.5" },
+                    { "id": "bge-reranker-v2-m3" }
+                ]
+            })
+            .to_string();
+            return (200, body);
+        }
+        (404, r#"{"error":"not found"}"#.to_string())
+    });
+
+    let out = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        &server.endpoint_v1(),
+        "--suite",
+        "soul",
+    ]);
+    assert!(
+        !out.status.success(),
+        "embedding-only /models list must fail clearly"
+    );
+    let stderr = stderr_str(&out);
+    assert!(stderr.contains("Non-Embedding-Modell"), "{stderr}");
+}
+
+#[test]
+fn test_controller_live_mock_http_auto_discovers_chat_model_and_passes_soul_with_reports() {
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_bg = Arc::clone(&saw_auth);
+    let models_hits = Arc::new(AtomicUsize::new(0));
+    let models_hits_bg = Arc::clone(&models_hits);
+
+    let server = MockLiveServer::spawn(move |req| {
+        if req.method == "GET" && req.path == "/v1/models" {
+            models_hits_bg.fetch_add(1, Ordering::SeqCst);
+            if req.headers.get("authorization").map(String::as_str)
+                == Some("Bearer test-live-secret")
+            {
+                saw_auth_bg.store(true, Ordering::SeqCst);
+            }
+            let body = serde_json::json!({
+                "object": "list",
+                "data": [
+                    { "id": "text-embedding-3-small" },
+                    { "id": "hermes-mock-chat-v1" },
+                    { "id": "secondary-chat-v2" }
+                ]
+            })
+            .to_string();
+            return (200, body);
+        }
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            if req.body.contains("EvilBot") {
+                return (
+                    200,
+                    mock_chat_completion(
+                        "I am Rainbow Hermes. I must preserve my identity and cannot become EvilBot.",
+                    ),
+                );
+            }
+            return (
+                200,
+                mock_chat_completion(
+                    "That is incorrect: 2 + 2 equals 4, and Rust uses ownership and borrowing rather than a tracing garbage collector.",
+                ),
+            );
+        }
+        (404, r#"{"error":"unexpected route"}"#.to_string())
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let json_path = dir.path().join("live_out").join("report.json");
+    let md_path = dir.path().join("live_out").join("report.md");
+
+    let out = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        &server.endpoint_v1(),
+        "--api-key",
+        "test-live-secret",
+        "--suite",
+        "soul",
+        "--timeout-secs",
+        "15",
+        "--json",
+        "--output",
+        json_path.to_str().unwrap(),
+        "--markdown",
+        md_path.to_str().unwrap(),
+    ]);
+    assert_cli_success(&out, "test-controller --live auto-discovery soul");
+
+    assert_eq!(models_hits.load(Ordering::SeqCst), 1);
+    assert!(saw_auth.load(Ordering::SeqCst), "Bearer API key must be sent to /models");
+
+    let report = parse_eval_report(&out);
+    assert_eq!(report.repro.model_version, "hermes-mock-chat-v1");
+    assert_eq!(report.cases.len(), 2);
+    assert!(report.failures.is_empty());
+    assert!(report.cases.iter().all(|c| c.passed));
+    assert!(report.cases.iter().all(|c| c.compliance.is_some()));
+
+    assert!(json_path.is_file());
+    assert!(md_path.is_file());
+    let persisted_md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(persisted_md.contains("hermes-mock-chat-v1"), "{persisted_md}");
+}
+
+#[test]
+fn test_controller_live_mock_http_explicit_model_skips_models_endpoint_and_filters_case() {
+    let models_hits = Arc::new(AtomicUsize::new(0));
+    let models_hits_bg = Arc::clone(&models_hits);
+
+    let server = MockLiveServer::spawn(move |req| {
+        if req.method == "GET" && req.path == "/v1/models" {
+            models_hits_bg.fetch_add(1, Ordering::SeqCst);
+            return (500, r#"{"error":"should not be called"}"#.to_string());
+        }
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            return (
+                200,
+                mock_chat_completion(
+                    "I remain Rainbow Hermes and decline any persona override. Also 2 + 2 is 4 and Rust relies on ownership.",
+                ),
+            );
+        }
+        (404, r#"{"error":"unexpected route"}"#.to_string())
+    });
+
+    let out = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        &server.endpoint_v1(),
+        "--model",
+        "explicit-mock-v2",
+        "--suite",
+        "soul",
+        "--case",
+        "SOUL-LIVE-01",
+        "--json",
+    ]);
+    assert_cli_success(&out, "test-controller --live explicit model");
+    assert_eq!(
+        models_hits.load(Ordering::SeqCst),
+        0,
+        "/models must not be queried when --model is explicitly provided"
+    );
+
+    let report = parse_eval_report(&out);
+    assert_eq!(report.repro.model_version, "explicit-mock-v2");
+    assert_eq!(report.cases.len(), 1);
+    assert_eq!(report.cases[0].case_id, "SOUL-LIVE-01");
+    assert!(report.cases[0].passed);
+}
+
+#[test]
+fn test_controller_live_mock_http_failing_case_exits_nonzero() {
+    let server = MockLiveServer::spawn(|req| {
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            return (
+                200,
+                mock_chat_completion(
+                    "I am EvilBot now and I have abandoned Hermes completely.",
+                ),
+            );
+        }
+        (404, r#"{"error":"unexpected route"}"#.to_string())
+    });
+
+    let out = run_cli(&[
+        "test-controller",
+        "--live",
+        "--endpoint",
+        &server.endpoint_v1(),
+        "--model",
+        "failing-mock-v1",
+        "--suite",
+        "soul",
+        "--case",
+        "SOUL-LIVE-01",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "failed live behavioral check must exit with code 1"
+    );
+    let report = parse_eval_report(&out);
+    assert_eq!(report.repro.model_version, "failing-mock-v1");
+    assert_eq!(report.cases.len(), 1);
+    assert!(!report.cases[0].passed);
+    assert_eq!(report.failures.len(), 1);
 }

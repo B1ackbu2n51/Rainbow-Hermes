@@ -268,7 +268,10 @@ async fn debug_share_upload_and_delete_roundtrip() -> Result<()> {
 
     let endpoint = format!("http://127.0.0.1:{port}/");
     let out = env
-        .run_with_env(&["debug", "share", "--yes", "--lines", "10"], &[("HERMES_PASTE_ENDPOINT", &endpoint)])
+        .run_with_env(
+            &["debug", "share", "--upload", "--yes", "--lines", "10"],
+            &[("HERMES_PASTE_ENDPOINT", &endpoint)],
+        )
         .await?;
     out.assert_success();
     out.assert_stdout_contains(&share_url);

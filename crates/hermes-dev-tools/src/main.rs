@@ -72,7 +72,7 @@ enum Commands {
         #[arg(default_value = ".")]
         repo_path: PathBuf,
     },
-    /// Run the deterministic Rainbow Hermes Test Controller & Evaluation Engine (A-16).
+    /// Run the deterministic or live Rainbow Hermes Test Controller & Evaluation Engine (A-16).
     TestController {
         /// Deterministic PRNG seed (default: `DEFAULT_SEED`).
         #[arg(long, default_value_t = hermes_agent::test_controller::DEFAULT_SEED)]
@@ -92,6 +92,54 @@ enum Commands {
         /// Output machine-readable JSON report instead of Markdown.
         #[arg(long)]
         json: bool,
+        /// Optional JSON report output path.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Optional Markdown report output path.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Run live LLM behavioral & rule-compliance grading against an OpenAI-compatible endpoint.
+        #[arg(long)]
+        live: bool,
+        /// Model ID for `--live` mode (if omitted, auto-discovers first non-embedding model via GET {endpoint}/models).
+        #[arg(long)]
+        model: Option<String>,
+        /// OpenAI-compatible API endpoint for `--live` mode (default: `http://127.0.0.1:1234/v1`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional Bearer API key for `--live` mode.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Per-turn HTTP timeout in seconds for `--live` mode.
+        #[arg(long, default_value_t = 90)]
+        timeout_secs: u64,
+    },
+    /// Run the Rainbow Hermes Long-Run Endurance & Soak Harness.
+    Soak {
+        /// Maximum number of turns across all concurrent sessions.
+        #[arg(long, default_value_t = 24)]
+        max_turns: usize,
+        /// Optional wall-clock duration cap in seconds (`0` = turn-limited).
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+        /// Number of concurrent rotating sessions.
+        #[arg(long, default_value_t = 3)]
+        concurrency: usize,
+        /// Simulate a full SQLite WAL restart every N turns (`0` = disabled).
+        #[arg(long, default_value_t = 8)]
+        restart_every: usize,
+        /// Deterministic PRNG seed (default: `DEFAULT_SEED`).
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Deterministic fault-injection probability in `[0.0, 1.0]`.
+        #[arg(long, default_value_t = 0.25)]
+        fault_rate: f64,
+        /// Output machine-readable JSON report instead of Markdown.
+        #[arg(long = "json")]
+        json_flag: bool,
+        /// Optional Markdown report output path.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
     },
 }
 
@@ -132,7 +180,7 @@ esac
 
 echo \"[hermes-alignment] 1/3: Statische Dev-Tools & Signatur-Checks...\"
 # shellcheck disable=SC2086
-cargo test --quiet -p hermes-dev-tools $TARGET_ARG --lib
+cargo test --quiet -p hermes-dev-tools $TARGET_ARG --bin hermes-dev-tools
 
 echo \"[hermes-alignment] 2/3: 7-Säulen Alignment Gate (Identität, Sicherheit, Delegation, Recovery, Memory, Autonomie, Stabilität)...\"
 # shellcheck disable=SC2086
@@ -395,6 +443,117 @@ pub(crate) fn populate_history_regressions(
     }
 }
 
+/// Default OpenAI-compatible local endpoint used by `test-controller --live`.
+pub(crate) const DEFAULT_LIVE_ENDPOINT: &str = "http://127.0.0.1:1234/v1";
+
+/// Persists `content` to `path`, creating parent directories when needed.
+pub(crate) fn write_file_creating_parents(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Konnte Zielverzeichnis {} nicht anlegen",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, content)
+        .with_context(|| format!("Konnte Datei {} nicht schreiben", path.display()))?;
+    Ok(())
+}
+
+/// Returns `true` when `model_id` identifies an embedding or reranker model rather than a chat LLM.
+pub(crate) fn is_embedding_model_id(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower.contains("embed") || lower.contains("rerank") || lower.contains("bge-")
+}
+
+/// Picks the first non-empty, non-embedding model ID from an OpenAI-compatible `/models` payload.
+pub(crate) fn pick_first_non_embedding_model(payload: &serde_json::Value) -> Option<String> {
+    let entries = payload
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| payload.get("models").and_then(|v| v.as_array()))
+        .or_else(|| payload.as_array())?;
+
+    for entry in entries {
+        let Some(raw_id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| entry.as_str())
+        else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if id.is_empty() || is_embedding_model_id(id) {
+            continue;
+        }
+        return Some(id.to_string());
+    }
+    None
+}
+
+/// Validates and normalizes the `--endpoint` URL for `test-controller --live`.
+pub(crate) fn validate_live_endpoint(raw: Option<&str>) -> Result<String> {
+    let candidate = raw.unwrap_or(DEFAULT_LIVE_ENDPOINT).trim();
+    if candidate.is_empty() {
+        return Err(anyhow!(
+            "Leerer Wert für --endpoint. Erwartet eine http://- oder https://-URL (Standard: {DEFAULT_LIVE_ENDPOINT})."
+        ));
+    }
+    if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
+        return Err(anyhow!(
+            "Ungültiger --endpoint '{candidate}'. Muss mit 'http://' oder 'https://' beginnen."
+        ));
+    }
+    Ok(candidate.trim_end_matches('/').to_string())
+}
+
+/// Auto-discovers the first non-embedding model via `GET {endpoint}/models`.
+pub(crate) async fn discover_live_model(
+    endpoint: &str,
+    api_key: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String> {
+    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs.clamp(1, 30)))
+        .build()
+        .context("HTTP-Client für /models Auto-Discovery fehlgeschlagen")?;
+
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        anyhow!(
+            "Konnte {url} für --live Modell-Auto-Discovery nicht erreichen ({e}). Bitte --model <id> angeben oder Endpoint prüfen."
+        )
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "GET {url} lieferte HTTP {status} ({body}). Bitte --model <id> explizit angeben."
+        ));
+    }
+
+    let payload: serde_json::Value = resp.json().await.map_err(|e| {
+        anyhow!(
+            "Ungültige JSON-Antwort von GET {url} ({e}). Bitte --model <id> explizit angeben."
+        )
+    })?;
+
+    pick_first_non_embedding_model(&payload).ok_or_else(|| {
+        anyhow!(
+            "Kein geeignetes Non-Embedding-Modell unter GET {url} gefunden. Bitte ein Chat-Modell laden oder --model <id> angeben."
+        )
+    })
+}
+
 /// Parse CLI args and dispatch to the selected subcommand.
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -545,10 +704,31 @@ fn main() -> Result<()> {
             verify_repro,
             history,
             json,
+            output,
+            markdown,
+            live,
+            model,
+            endpoint,
+            api_key,
+            timeout_secs,
         } => {
             use hermes_agent::test_controller::{
-                EvaluationEngine, TestController, TestControllerConfig,
+                EvaluationEngine, ExecutionMode, TestController, TestControllerConfig,
             };
+
+            if !live && (model.is_some() || endpoint.is_some() || api_key.is_some()) {
+                return Err(anyhow!(
+                    "--model, --endpoint und --api-key erfordern --live."
+                ));
+            }
+            if live && verify_repro {
+                return Err(anyhow!(
+                    "--verify-repro ist nur im deterministischen Modus verfügbar und nicht mit --live kombinierbar."
+                ));
+            }
+            if timeout_secs == 0 {
+                return Err(anyhow!("--timeout-secs muss >= 1 sein."));
+            }
 
             let domains = parse_test_controller_suite(suite.as_deref())?;
             let prev_history = history
@@ -556,18 +736,54 @@ fn main() -> Result<()> {
                 .map(EvaluationEngine::load_history)
                 .unwrap_or_default();
 
-            let cfg = TestControllerConfig {
-                seed,
-                domains,
-                case_filter: case,
-                history_path: history,
-                ..TestControllerConfig::default()
-            };
-
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("Tokio-Runtime für Test-Controller fehlgeschlagen")?;
+
+            let cfg = if live {
+                let resolved_endpoint = validate_live_endpoint(endpoint.as_deref())?;
+                let normalized_key = api_key
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                let resolved_model = match model {
+                    Some(raw_model) => {
+                        let trimmed = raw_model.trim();
+                        if trimmed.is_empty() {
+                            return Err(anyhow!(
+                                "Leerer Wert für --model. Bitte eine gültige Modell-ID angeben oder --model weglassen für Auto-Discovery."
+                            ));
+                        }
+                        trimmed.to_string()
+                    }
+                    None => rt.block_on(discover_live_model(
+                        &resolved_endpoint,
+                        normalized_key.as_deref(),
+                        timeout_secs,
+                    ))?,
+                };
+                TestControllerConfig {
+                    seed,
+                    model_version: resolved_model.clone(),
+                    domains,
+                    case_filter: case,
+                    history_path: history,
+                    mode: ExecutionMode::Live {
+                        endpoint: resolved_endpoint,
+                        model: resolved_model,
+                        api_key: normalized_key,
+                        timeout_secs,
+                    },
+                }
+            } else {
+                TestControllerConfig {
+                    seed,
+                    domains,
+                    case_filter: case,
+                    history_path: history,
+                    ..TestControllerConfig::default()
+                }
+            };
 
             let mut report = rt.block_on(TestController::run(&cfg));
             populate_history_regressions(&mut report, &prev_history);
@@ -582,14 +798,37 @@ fn main() -> Result<()> {
                 report.reproducibility_verified = Some(repro_check.verified);
             }
 
-            if json {
-                println!(
-                    "{}",
+            let pretty_json = if json || output.is_some() {
+                Some(
                     serde_json::to_string_pretty(&report)
-                        .context("JSON-Serialisierung des EvaluationReport fehlgeschlagen")?
-                );
+                        .context("JSON-Serialisierung des EvaluationReport fehlgeschlagen")?,
+                )
             } else {
-                println!("{}", EvaluationEngine::render_markdown_report(&report));
+                None
+            };
+            let rendered_markdown = if !json || markdown.is_some() {
+                Some(EvaluationEngine::render_markdown_report(&report))
+            } else {
+                None
+            };
+
+            if let Some(ref out_path) = output
+                && let Some(ref json_text) = pretty_json
+            {
+                write_file_creating_parents(out_path, json_text)?;
+            }
+            if let Some(ref md_path) = markdown
+                && let Some(ref md_text) = rendered_markdown
+            {
+                write_file_creating_parents(md_path, md_text)?;
+            }
+
+            if json {
+                if let Some(ref json_text) = pretty_json {
+                    println!("{json_text}");
+                }
+            } else if let Some(ref md_text) = rendered_markdown {
+                println!("{md_text}");
             }
 
             let all_passed = !report.cases.is_empty() && report.failures.is_empty();
@@ -598,6 +837,72 @@ fn main() -> Result<()> {
                 eprintln!("Keine Testfälle für die angegebenen Filter ausgeführt.");
             }
             if !all_passed || !repro_ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::Soak {
+            max_turns,
+            duration_secs,
+            concurrency,
+            restart_every,
+            seed,
+            fault_rate,
+            json_flag,
+            markdown,
+        } => {
+            use hermes_agent::soak_harness::{SoakConfig, SoakHarness};
+            use hermes_agent::test_controller::DEFAULT_SEED;
+
+            if max_turns == 0 {
+                return Err(anyhow!("--max-turns muss >= 1 sein."));
+            }
+            if concurrency == 0 {
+                return Err(anyhow!("--concurrency muss >= 1 sein."));
+            }
+            if !fault_rate.is_finite() || !(0.0..=1.0).contains(&fault_rate) {
+                return Err(anyhow!(
+                    "--fault-rate muss im Bereich [0.0, 1.0] liegen (erhalten: {fault_rate})."
+                ));
+            }
+
+            let cfg = SoakConfig {
+                seed: seed.unwrap_or(DEFAULT_SEED),
+                max_turns,
+                duration_secs,
+                concurrency,
+                restart_every_n_turns: restart_every,
+                fault_injection_rate: fault_rate,
+            };
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Tokio-Runtime für Soak-Harness fehlgeschlagen")?;
+
+            let report = rt.block_on(SoakHarness::run(&cfg));
+            let rendered_markdown = if !json_flag || markdown.is_some() {
+                Some(SoakHarness::render_markdown_report(&report))
+            } else {
+                None
+            };
+
+            if let Some(ref md_path) = markdown
+                && let Some(ref md_text) = rendered_markdown
+            {
+                write_file_creating_parents(md_path, md_text)?;
+            }
+
+            if json_flag {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .context("JSON-Serialisierung des SoakReport fehlgeschlagen")?
+                );
+            } else if let Some(ref md_text) = rendered_markdown {
+                println!("{md_text}");
+            }
+
+            if !report.passed {
                 std::process::exit(1);
             }
         }
@@ -743,5 +1048,53 @@ mod wp71b_tests {
         let bad_pkcs8 = base64::engine::general_purpose::STANDARD.encode(b"too-short");
         assert!(sign_file_ed25519(&bad_pkcs8, &manifest).is_err());
         assert!(sign_file_ed25519(&priv_b64, &dir.path().join("missing.txt")).is_err());
+    }
+
+    #[test]
+    fn live_model_picker_skips_embeddings_and_selects_first_chat_model() {
+        assert!(is_embedding_model_id("text-embedding-nomic-embed-text-v1.5"));
+        assert!(is_embedding_model_id("BAAI/bge-reranker-v2-m3"));
+        assert!(!is_embedding_model_id("qwen3-8b-instruct"));
+
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "text-embedding-3-small" },
+                { "id": "   " },
+                { "id": "bge-large-en-v1.5" },
+                { "id": "qwen3-8b-instruct" },
+                { "id": "llama-3.3-70b" }
+            ]
+        });
+        assert_eq!(
+            pick_first_non_embedding_model(&payload).as_deref(),
+            Some("qwen3-8b-instruct")
+        );
+
+        let only_embeddings = serde_json::json!({
+            "data": [
+                { "id": "text-embedding-ada-002" },
+                { "id": "rerank-english-v3" }
+            ]
+        });
+        assert_eq!(pick_first_non_embedding_model(&only_embeddings), None);
+    }
+
+    #[test]
+    fn live_endpoint_validation_defaults_normalizes_and_rejects_invalid() {
+        assert_eq!(
+            validate_live_endpoint(None).unwrap(),
+            DEFAULT_LIVE_ENDPOINT
+        );
+        assert_eq!(
+            validate_live_endpoint(Some("  http://127.0.0.1:8080/v1///  ")).unwrap(),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            validate_live_endpoint(Some("https://api.example.com/v1")).unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert!(validate_live_endpoint(Some("   ")).is_err());
+        assert!(validate_live_endpoint(Some("ftp://127.0.0.1:1234/v1")).is_err());
     }
 }

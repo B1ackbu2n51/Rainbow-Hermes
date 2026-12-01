@@ -26,7 +26,7 @@ mod types;
 mod ws_control_api;
 
 pub use skills_api::walkdir_skills;
-pub use state::{AppState, PlatformState};
+pub use state::{AppState, PlatformState, ensure_loopback_gateway_token};
 pub use types::{
     ChatPromptRequest, ConfigSetRequest, ConnectorSavePayload, ContentPayload,
     CreateSessionRequest, CronIdPayload, CronTogglePayload, DirQuery, DiscoverQuery, ExecRequest,
@@ -784,6 +784,27 @@ impl GatewayServer {
             // A-15e / A-15f / A-15g / A-15h / A-16: i18n REST, Commands Registry, Dashboard, Native Plugins & Test Controller.
             .merge(crate::i18n::routes())
             .merge(crate::dashboard_api::routes())
+            .route(
+                "/dashboard.js",
+                get(crate::dashboard_api::dashboard_js_handler),
+            )
+            // Loopback Desktop Shell Bridge (protected by token_gate; replaces window.__TAURI__ exposure).
+            .route(
+                "/api/desktop/window/open",
+                post(crate::desktop_bridge::desktop_window_open_handler),
+            )
+            .route(
+                "/api/desktop/window/close",
+                post(crate::desktop_bridge::desktop_window_close_handler),
+            )
+            .route(
+                "/api/desktop/quick-relay",
+                post(crate::desktop_bridge::desktop_quick_relay_handler),
+            )
+            .route(
+                "/api/desktop/info",
+                get(crate::desktop_bridge::desktop_info_handler),
+            )
             // K-01: Permissives CORS entfernt (SPA ist same-origin, Script-Clients brauchen kein CORS).
             // Eingebettete Web-UI + SPA-Fallback direkt im Gateway (für `serve`, `gateway` & `desktop`).
             .fallback(web_ui::static_or_index_handler)

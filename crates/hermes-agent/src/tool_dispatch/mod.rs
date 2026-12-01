@@ -27,6 +27,157 @@ use std::sync::Arc;
 mod helpers;
 pub use helpers::*;
 
+fn is_config_truthy(configs: &HashMap<String, String>, key: &str) -> bool {
+    configs
+        .get(key)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
+/// Pure security-boundary helper determining whether a tool call requires an elevated
+/// `"manual"` approval floor (ignoring `auto`/`smart`/`yolo` unless explicitly opted out
+/// via `security.allow_auto_computer_use` or `security.allow_auto_remote_exec`).
+pub fn requires_elevated_manual_floor(
+    tool_name: &str,
+    parsed_args: &Value,
+    configs: &HashMap<String, String>,
+) -> Option<&'static str> {
+    match tool_name {
+        "computer_use" => {
+            if is_config_truthy(configs, "security.allow_auto_computer_use") {
+                return None;
+            }
+            let action = parsed_args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "click"
+                | "double_click"
+                | "right_click"
+                | "middle_click"
+                | "type"
+                | "key"
+                | "hotkey"
+                | "scroll"
+                | "drag"
+                | "launch"
+                | "mouse_move"
+                | "move"
+                | "set_value" => Some("computer_use_mutating"),
+                _ => None,
+            }
+        }
+        "terminal_exec" | "terminal" | "process_manage" => {
+            if is_config_truthy(configs, "security.allow_auto_remote_exec") {
+                return None;
+            }
+            let remote_cfg =
+                hermes_tools::remote_env::RemoteExecConfig::from_configs(configs, None, 120);
+            let backend = remote_cfg.backend.trim().to_ascii_lowercase();
+            if matches!(backend.as_str(), "ssh" | "modal" | "daytona" | "vercel") {
+                Some("remote_execution_backend")
+            } else {
+                None
+            }
+        }
+        "browser_exec" => {
+            if is_config_truthy(configs, "security.allow_auto_remote_exec") {
+                return None;
+            }
+            let provider = configs
+                .get("browser.cloud_provider")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !provider.is_empty() && !matches!(provider.as_str(), "none" | "local" | "disabled") {
+                Some("cloud_browser_remote")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Defense-in-depth path validator rejecting Windows NTFS Alternate Data Streams (`::$DATA` / `:stream`)
+/// and reserved Windows device namespaces/names (`\\.\PhysicalDrive0`, `CON`, `NUL`, `AUX`, `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+pub fn validate_windows_unsafe_path(raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\") || lower.starts_with("//./") || lower.contains("physicaldrive") {
+        return Err(format!(
+            "Pfad ist gesperrt (Windows Device-Namespace blockiert): {trimmed}"
+        ));
+    }
+    // Check for Alternate Data Streams (`:` after optional drive letter like `C:`)
+    let after_drive = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        if rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+        {
+            &rest[2..]
+        } else {
+            return Err(format!(
+                "Pfad ist gesperrt (Windows Device-Namespace blockiert): {trimmed}"
+            ));
+        }
+    } else {
+        trimmed
+    };
+    if after_drive.contains(':') {
+        return Err(format!(
+            "Pfad ist gesperrt (Windows NTFS Alternate Data Stream blockiert): {trimmed}"
+        ));
+    }
+    // Check each path component for reserved DOS device names (e.g. CON, NUL, AUX, PRN, COM1..9, LPT1..9)
+    for seg in after_drive.split(['/', '\\']) {
+        let s = seg.trim().trim_end_matches('.');
+        if s.is_empty() {
+            continue;
+        }
+        let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(format!(
+                "Pfad ist gesperrt (Reservierter Windows-Gerätename '{stem}' blockiert): {trimmed}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_relative_against_project(
     raw_path: &str,
     guardrails: &hermes_tools::GuardrailConfig,
@@ -170,10 +321,28 @@ async fn execute_tool_guarded_inner(
         .flatten()
         .map(|v| v == "true" || v == "1")
         .unwrap_or(yolo);
-    let effective_yolo = if is_external_protocol_session {
+    let effective_yolo_base = if is_external_protocol_session {
         caller_mode == approval::ApprovalMode::Auto && raw_effective_yolo
     } else {
         raw_effective_yolo
+    };
+
+    // Wave 2A: Elevated Manual Approval Floor for mutating computer_use, remote terminal
+    // backends (ssh/modal/daytona/vercel), and cloud browser providers.
+    let all_configs = db.get_all_configs().unwrap_or_default();
+    let elevated_floor_reason = requires_elevated_manual_floor(name, &args, &all_configs);
+    let (parsed_mode, effective_yolo) = if let Some(reason) = elevated_floor_reason {
+        hermes_state::runtime_log::append_log(
+            "WARN",
+            "security.boundary",
+            &format!(
+                "Elevated manual approval floor enforced for tool '{}' (session='{}', reason='{}')",
+                name, session_id, reason
+            ),
+        );
+        (approval::ApprovalMode::Manual, false)
+    } else {
+        (parsed_mode, effective_yolo_base)
     };
 
     let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
@@ -210,11 +379,15 @@ async fn execute_tool_guarded_inner(
         }
     } else if matches!(name, "fs_write" | "patch") {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
-        if !path.is_empty()
-            && let Err(e) = guardrails.write_allowed(path)
-        {
-            audit_guardrail_block(db, session_id, name, "mutating", &e);
-            return (name.to_string(), e);
+        if !path.is_empty() {
+            if let Err(e) = validate_windows_unsafe_path(path) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            if let Err(e) = guardrails.write_allowed(path) {
+                audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (name.to_string(), e);
+            }
         }
     } else if matches!(name, "fs_read" | "fs_list" | "search_files" | "git_status") {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
@@ -223,11 +396,15 @@ async fn execute_tool_guarded_inner(
         } else {
             path
         };
-        if !check_target.is_empty()
-            && let Err(e) = guardrails.read_allowed(check_target)
-        {
-            audit_guardrail_block(db, session_id, name, "safe", &e);
-            return (name.to_string(), e);
+        if !check_target.is_empty() {
+            if let Err(e) = validate_windows_unsafe_path(check_target) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            if let Err(e) = guardrails.read_allowed(check_target) {
+                audit_guardrail_block(db, session_id, name, "safe", &e);
+                return (name.to_string(), e);
+            }
         }
     } else if name == "text_to_speech" {
         if let Some(p) = args["output_path"].as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -349,8 +526,14 @@ async fn execute_tool_guarded_inner(
     let approval_always = !effective_yolo && is_always_mode;
     if approval_always {
         // Single Source of Truth: alle als Mutating/Dangerous klassifizierten Tools (inkl. process_manage,
-        // send_session_message, browser_exec/cdp) werden im Manual-Modus konsistent gegated.
-        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        // send_session_message, browser_exec/cdp) sowie erhöhte Sicherheitsgrenzen (computer_use / Remote-Backends)
+        // werden im Manual-Modus konsistent gegated.
+        let raw_risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        let risk = if elevated_floor_reason.is_some() && raw_risk == approval::RiskLevel::Safe {
+            approval::RiskLevel::Mutating
+        } else {
+            raw_risk
+        };
         let mutating = risk != approval::RiskLevel::Safe;
         if mutating {
             if has_live_ui_hook {
@@ -368,7 +551,14 @@ async fn execute_tool_guarded_inner(
                     return (name.to_string(), msg);
                 }
             } else {
-                let msg = "Aktion blockiert: Freigabemodus 'immer' aktiv. Führe die Aktion manuell aus oder wechsle den Modus in Einstellungen > Sicherheit.".to_string();
+                let msg = if let Some(reason) = elevated_floor_reason {
+                    format!(
+                        "Aktion blockiert: Sicherheitsgrenze '{}' erfordert manuelle Freigabe (Modus 'manual'). Aktiviere explizit die passende security.allow_auto_*-Option oder bestätige interaktiv.",
+                        reason
+                    )
+                } else {
+                    "Aktion blockiert: Freigabemodus 'immer' aktiv. Führe die Aktion manuell aus oder wechsle den Modus in Einstellungen > Sicherheit.".to_string()
+                };
                 audit_guardrail_block(db, session_id, name, "manual", &msg);
                 return (name.to_string(), msg);
             }

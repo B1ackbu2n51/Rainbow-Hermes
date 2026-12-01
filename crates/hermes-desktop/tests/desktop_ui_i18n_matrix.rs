@@ -649,9 +649,9 @@ fn tauri_conf_frontend_dist_points_to_existing_ui_dir() {
 }
 
 #[test]
-fn tauri_conf_with_global_tauri_enabled() {
+fn tauri_conf_with_global_tauri_disabled() {
     let conf = parse_tauri_conf();
-    assert_eq!(conf["app"]["withGlobalTauri"].as_bool(), Some(true));
+    assert_eq!(conf["app"]["withGlobalTauri"].as_bool(), Some(false));
 }
 
 #[test]
@@ -710,6 +710,7 @@ fn tauri_conf_csp_script_src_blocks_unsafe_eval_and_remote_origins() {
     assert!(vals.iter().any(|v| v == "'self'"));
     for v in vals {
         assert_ne!(v, "'unsafe-eval'", "unsafe-eval must never be allowed in script-src");
+        assert_ne!(v, "'unsafe-inline'", "unsafe-inline must never be allowed in script-src");
         assert_ne!(v, "*", "wildcard * forbidden in script-src");
         assert!(
             !v.starts_with("https://"),
@@ -726,6 +727,29 @@ fn tauri_conf_csp_script_src_blocks_unsafe_eval_and_remote_origins() {
             );
         }
     }
+}
+
+#[test]
+fn tauri_conf_csp_script_src_forbids_unsafe_inline_while_style_src_keeps_inline() {
+    let directives = parse_csp_directives();
+    let script_vals = directives
+        .get("script-src")
+        .expect("script-src directive required");
+    assert!(
+        !script_vals.iter().any(|v| v == "'unsafe-inline'"),
+        "script-src must not contain 'unsafe-inline': {script_vals:?}"
+    );
+    assert!(script_vals.iter().any(|v| v == "'self'"));
+    assert!(script_vals.iter().any(|v| v == "http://127.0.0.1:*"));
+    assert!(script_vals.iter().any(|v| v == "http://localhost:*"));
+
+    let style_vals = directives
+        .get("style-src")
+        .expect("style-src directive required");
+    assert!(
+        style_vals.iter().any(|v| v == "'unsafe-inline'"),
+        "style-src should keep 'unsafe-inline' for dynamic theme variables"
+    );
 }
 
 #[test]

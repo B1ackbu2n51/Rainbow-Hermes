@@ -36,6 +36,11 @@ mod tests {
     /// routes() ist konstruierbar (Mount-Punkt /api/version vorhanden).
     #[test]
     fn routes_builds() {
-        let _ = routes();
+        let router = routes();
+        let debug_repr = format!("{router:?}");
+        assert!(
+            debug_repr.contains("Router"),
+            "routes() muss einen gültigen Axum-Router erzeugen: {debug_repr}"
+        );
     }
 }

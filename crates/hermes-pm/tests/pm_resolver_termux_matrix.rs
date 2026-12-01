@@ -193,45 +193,76 @@ fn current_target_is_valid_host_triple() {
 
 // ── 2. Resolver catalog × target coverage (48 tests) ────────────────────────
 
-macro_rules! package_all_targets_test {
-    ($test_name:ident, $pkg:expr, $ver:expr) => {
-        #[test]
-        fn $test_name() {
-            let map = resolve_all_targets_for_package($pkg, $ver, &ALL_TARGETS, None);
-            assert_eq!(
-                map.len(),
-                ALL_TARGETS.len(),
-                "expected all 9 targets for {}",
-                $pkg
-            );
-            for target in ALL_TARGETS {
-                let art = map.get(target).expect("target resolved");
-                assert_eq!(art.package, $pkg);
-                assert_eq!(art.version, $ver);
-                assert_eq!(art.target, target);
-                assert!(
-                    art.url.starts_with("https://"),
-                    "url must be https: {}",
-                    art.url
-                );
-                assert!(!art.archive_format.is_empty());
-            }
-        }
-    };
+fn assert_package_all_targets(pkg: &str, ver: &str) {
+    let map = resolve_all_targets_for_package(pkg, ver, &ALL_TARGETS, None);
+    assert_eq!(
+        map.len(),
+        ALL_TARGETS.len(),
+        "expected all 9 targets for {}",
+        pkg
+    );
+    for target in ALL_TARGETS {
+        let art = map.get(target).expect("target resolved");
+        assert_eq!(art.package, pkg);
+        assert_eq!(art.version, ver);
+        assert_eq!(art.target, target);
+        assert!(
+            art.url.starts_with("https://"),
+            "url must be https: {}",
+            art.url
+        );
+        assert!(!art.archive_format.is_empty());
+    }
 }
 
-package_all_targets_test!(resolve_catalog_gh_all_targets, "gh", "2.65.0");
-package_all_targets_test!(resolve_catalog_ripgrep_all_targets, "ripgrep", "14.1.1");
-package_all_targets_test!(resolve_catalog_fd_all_targets, "fd", "10.2.0");
-package_all_targets_test!(resolve_catalog_jq_all_targets, "jq", "1.7.1");
-package_all_targets_test!(resolve_catalog_uv_all_targets, "uv", "0.6.10");
-package_all_targets_test!(resolve_catalog_bws_all_targets, "bws", "1.0.0");
-package_all_targets_test!(resolve_catalog_ffmpeg_all_targets, "ffmpeg", "7.1");
-package_all_targets_test!(resolve_catalog_node_all_targets, "node", "22.14.0");
-package_all_targets_test!(resolve_catalog_llamacpp_all_targets, "llama.cpp", "b4950");
-package_all_targets_test!(resolve_catalog_cua_driver_all_targets, "cua-driver", "0.4.2");
-package_all_targets_test!(resolve_catalog_chromium_all_targets, "chromium", "1155");
-package_all_targets_test!(resolve_catalog_git_all_targets, "git", "2.48.1");
+#[test]
+fn resolve_catalog_gh_all_targets() {
+    assert_package_all_targets("gh", "2.65.0");
+}
+#[test]
+fn resolve_catalog_ripgrep_all_targets() {
+    assert_package_all_targets("ripgrep", "14.1.1");
+}
+#[test]
+fn resolve_catalog_fd_all_targets() {
+    assert_package_all_targets("fd", "10.2.0");
+}
+#[test]
+fn resolve_catalog_jq_all_targets() {
+    assert_package_all_targets("jq", "1.7.1");
+}
+#[test]
+fn resolve_catalog_uv_all_targets() {
+    assert_package_all_targets("uv", "0.6.10");
+}
+#[test]
+fn resolve_catalog_bws_all_targets() {
+    assert_package_all_targets("bws", "1.0.0");
+}
+#[test]
+fn resolve_catalog_ffmpeg_all_targets() {
+    assert_package_all_targets("ffmpeg", "7.1");
+}
+#[test]
+fn resolve_catalog_node_all_targets() {
+    assert_package_all_targets("node", "22.14.0");
+}
+#[test]
+fn resolve_catalog_llamacpp_all_targets() {
+    assert_package_all_targets("llama.cpp", "b4950");
+}
+#[test]
+fn resolve_catalog_cua_driver_all_targets() {
+    assert_package_all_targets("cua-driver", "0.4.2");
+}
+#[test]
+fn resolve_catalog_chromium_all_targets() {
+    assert_package_all_targets("chromium", "1155");
+}
+#[test]
+fn resolve_catalog_git_all_targets() {
+    assert_package_all_targets("git", "2.48.1");
+}
 
 #[test]
 fn resolver_catalog_constant_lists_all_12_packages() {

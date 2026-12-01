@@ -352,7 +352,14 @@ mod tests {
     #[test]
     fn response_for_unknown_id_is_harmless() {
         let mut s = TuiState::new();
-        s.handle_client_msg(Some(999), "response", &json!({})); // kein Panic
+        let initial_transcript_len = s.transcript.len();
+        let outgoing = s.handle_client_msg(Some(999), "response", &json!({}));
+        assert!(outgoing.is_empty());
+        assert!(matches!(s.mode, Mode::Chat));
+        assert!(s.pending.is_empty());
+        assert_eq!(s.transcript.len(), initial_transcript_len);
+        assert!(s.sessions.is_empty());
+        assert!(!s.status.turn_active);
     }
 
     #[test]

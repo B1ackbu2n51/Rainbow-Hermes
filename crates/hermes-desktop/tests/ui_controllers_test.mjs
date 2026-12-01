@@ -2976,4 +2976,124 @@ function loadController(ctx, filename) {
     assert.ok(!/"\s+onload\s*=\s*"/i.test(artPane.innerHTML), `must not break out of attribute into onload handler: ${artPane.innerHTML}`);
 }
 
+// ── Test 44: native-bridge.js loopback HTTP bridge when __TAURI__ is absent (withGlobalTauri: false) ──
+{
+    const fetchCalls = [];
+    const openedPopups = [];
+    const broadcastMsgs = [];
+    let closedWindowCount = 0;
+    let bridgeMode = 'native';
+
+    const ctx = createSandbox({
+        fetchImpl: async (url, init = {}) => {
+            fetchCalls.push({ url, method: init.method || 'GET', credentials: init.credentials, body: init.body || null });
+            if (bridgeMode === 'network-error') {
+                throw new Error('ECONNREFUSED');
+            }
+            if (bridgeMode === 'fallback') {
+                return { ok: true, status: 200, json: async () => ({ ok: false, fallback: true }) };
+            }
+            if (url === '/api/desktop/window/open') {
+                return { ok: true, status: 200, json: async () => ({ ok: true, kind: JSON.parse(init.body).kind }) };
+            }
+            if (url === '/api/desktop/window/close') {
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            }
+            if (url === '/api/desktop/quick-relay') {
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            }
+            if (url === '/api/desktop/info') {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        ok: true,
+                        native_shell: 'tauri-v2-http-bridge',
+                        with_global_tauri: false,
+                        platform: 'windows',
+                    }),
+                };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+    });
+    ctx.sandbox.URLSearchParams = URLSearchParams;
+    ctx.sandbox.location = { origin: 'http://127.0.0.1:8808', search: '' };
+    ctx.sandbox.navigator = { onLine: true, platform: 'Win32' };
+    ctx.sandbox.open = (url, name, feat) => openedPopups.push({ url, name, feat });
+    ctx.sandbox.close = () => { closedWindowCount += 1; };
+    ctx.sandbox.BroadcastChannel = class FakeBroadcastChannel {
+        constructor(name) { this.name = name; }
+        postMessage(msg) { broadcastMsgs.push(msg); }
+    };
+    ctx.sandbox.document.querySelector = () => null;
+    ctx.elements.get('desktop-pet-container').appendChild = (node) => node;
+
+    loadController(ctx, 'native-bridge.js');
+    const { HermesNative } = ctx.sandbox;
+
+    // 44a. Without __TAURI__, native HTTP bridge handles open/close/relay/info with credentials: 'same-origin'
+    assert.equal(HermesNative.isTauri(), false);
+
+    assert.equal(await HermesNative.openAuxWindow('quick-entry'), true);
+    assert.equal(openedPopups.length, 0, 'native HTTP bridge open must not spawn browser popup');
+    assert.equal(fetchCalls.at(-1).url, '/api/desktop/window/open');
+    assert.equal(fetchCalls.at(-1).method, 'POST');
+    assert.equal(fetchCalls.at(-1).credentials, 'same-origin');
+    assert.deepEqual(JSON.parse(fetchCalls.at(-1).body), { kind: 'quick-entry' });
+
+    assert.equal(await HermesNative.closeAuxWindow('quick-entry'), true);
+    assert.equal(closedWindowCount, 0, 'native HTTP bridge close must not call window.close()');
+    assert.equal(fetchCalls.at(-1).url, '/api/desktop/window/close');
+    assert.equal(fetchCalls.at(-1).method, 'POST');
+    assert.equal(fetchCalls.at(-1).credentials, 'same-origin');
+    assert.deepEqual(JSON.parse(fetchCalls.at(-1).body), { kind: 'quick-entry' });
+
+    assert.equal(await HermesNative.relayQuickPrompt('  Hallo Welt  ', 'new'), true);
+    assert.equal(fetchCalls.at(-1).url, '/api/desktop/quick-relay');
+    assert.equal(fetchCalls.at(-1).method, 'POST');
+    assert.equal(fetchCalls.at(-1).credentials, 'same-origin');
+    assert.deepEqual(JSON.parse(fetchCalls.at(-1).body), { prompt: 'Hallo Welt', target: 'new' });
+    assert.deepEqual({ ...broadcastMsgs.at(-1) }, { type: 'quick-submit', prompt: 'Hallo Welt', target: 'new' });
+
+    const info = await HermesNative.getDesktopInfo();
+    assert.equal(info.ok, true);
+    assert.equal(info.native_shell, 'tauri-v2-http-bridge');
+    assert.equal(info.with_global_tauri, false);
+    assert.equal(fetchCalls.at(-1).url, '/api/desktop/info');
+    assert.equal(fetchCalls.at(-1).method, 'GET');
+    assert.equal(fetchCalls.at(-1).credentials, 'same-origin');
+
+    // 44b. When bridge responds with fallback:true, openAuxWindow/closeAuxWindow fall back to window.open/window.close
+    bridgeMode = 'fallback';
+    assert.equal(await HermesNative.openAuxWindow('pet-overlay'), true);
+    assert.equal(openedPopups.length, 1);
+    assert.equal(openedPopups[0].url, 'http://127.0.0.1:8808/?win=overlay');
+    assert.equal(await HermesNative.closeAuxWindow('pet-overlay'), true);
+    assert.equal(closedWindowCount, 1);
+
+    // 44c. When bridge network fails, openAuxWindow & getDesktopInfo fall back gracefully
+    bridgeMode = 'network-error';
+    assert.equal(await HermesNative.openAuxWindow('lm-monitor'), true);
+    assert.equal(openedPopups.length, 2);
+    assert.equal(openedPopups[1].url, 'http://127.0.0.1:8808/?win=monitor');
+    const fbInfo = await HermesNative.getDesktopInfo();
+    assert.deepEqual({ ...fbInfo }, { ok: true, native_shell: 'browser-fallback', platform: 'Win32' });
+
+    // 44d. Legacy injected __TAURI__ fallback remains supported for unit tests
+    const invoked = [];
+    ctx.sandbox.__TAURI__ = {
+        core: {
+            invoke: async (cmd, args) => {
+                invoked.push({ cmd, args });
+                return { ok: true, cmd };
+            },
+        },
+    };
+    assert.equal(HermesNative.isTauri(), true);
+    await HermesNative.openAuxWindow('wake-indicator');
+    assert.equal(invoked.at(-1).cmd, 'hermes_open_aux_window');
+    assert.deepEqual({ ...invoked.at(-1).args }, { kind: 'wake-indicator' });
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

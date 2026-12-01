@@ -5,6 +5,7 @@
 //! - Deterministic Test Controller & Trend API (`POST /api/test-controller/run`, `GET /api/test-controller/trends`)
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use axum::extract::State;
@@ -15,11 +16,131 @@ use axum::{Json, Router};
 use hermes_agent::command_registry::CommandRegistry;
 use hermes_agent::native_plugins::{disk_cleanup, security_guidance};
 use hermes_agent::test_controller::{
-    DEFAULT_SEED, EvaluationEngine, TestController, TestControllerConfig, TestDomain, TrendAnalysis,
+    DEFAULT_SEED, EvaluationEngine, ExecutionMode, TestController, TestControllerConfig,
+    TestDomain, TrendAnalysis,
 };
 use serde_json::{Value, json};
 
 use crate::gateway_server::{AppState, GatewayServer};
+
+/// Validates a Live Test Controller OpenAI-compatible endpoint URL.
+/// Allows loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]` and public `https://` hosts;
+/// strictly blocks cloud metadata IPs/hostnames, private/link-local non-loopback IPs, and non-HTTP(S) schemes.
+pub fn validate_live_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Ungültige Live-Endpoint-URL (leer oder Steuerzeichen).".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Ungültige Live-Endpoint-URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Live-Endpoint-URL darf keine eingebetteten Zugangsdaten enthalten.".to_string());
+    }
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Live-Endpoint-Schema '{scheme}' nicht erlaubt (nur loopback http:// oder öffentliches https://)."
+        ));
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Live-Endpoint-URL benötigt einen Hostnamen.".to_string())?;
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+
+    if matches!(
+        host_clean.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+    ) || host_clean.ends_with(".metadata.google.internal")
+        || host_clean.ends_with(".internal")
+    {
+        return Err(format!(
+            "Cloud-Metadata-/interner Host '{host_clean}' ist für Live-Endpoints blockiert."
+        ));
+    }
+
+    let is_loopback_host = if host_clean == "localhost" || host_clean == "localhost." {
+        true
+    } else if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback() {
+                    true
+                } else {
+                    let oct = v4.octets();
+                    let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+                    if v4.is_link_local()
+                        || v4.is_private()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                        || is_cgnat
+                    {
+                        return Err(format!(
+                            "Private/Link-Local/Metadata-IP '{v4}' ist für Live-Endpoints blockiert."
+                        ));
+                    }
+                    false
+                }
+            }
+            IpAddr::V6(v6) => {
+                if v6.is_loopback() {
+                    true
+                } else if let Some(v4) = v6.to_ipv4_mapped() {
+                    if v4.is_loopback() {
+                        true
+                    } else {
+                        let oct = v4.octets();
+                        let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+                        if v4.is_link_local()
+                            || v4.is_private()
+                            || v4.is_unspecified()
+                            || v4.is_broadcast()
+                            || v4.is_multicast()
+                            || is_cgnat
+                        {
+                            return Err(format!(
+                                "IPv4-mapped private/metadata IP '{v6}' ist für Live-Endpoints blockiert."
+                            ));
+                        }
+                        false
+                    }
+                } else {
+                    let segs = v6.segments();
+                    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                    if v6.is_unspecified()
+                        || v6.is_multicast()
+                        || is_ula
+                        || is_link_local
+                    {
+                        return Err(format!(
+                            "Private/Link-Local/Metadata-IPv6 '{v6}' ist für Live-Endpoints blockiert."
+                        ));
+                    }
+                    false
+                }
+            }
+        }
+    } else {
+        false
+    };
+
+    if scheme == "http" && !is_loopback_host {
+        return Err(format!(
+            "Unverschlüsseltes http:// ist nur für Loopback (127.0.0.1/localhost) erlaubt, nicht für '{host_clean}'."
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
 
 /// Resolves `<hermes_home>` consistently across gateway modules.
 pub fn hermes_home() -> PathBuf {
@@ -154,13 +275,77 @@ pub async fn run_test_controller_from_params(params: &Value) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let model_version = params
+    let explicit_model_version = params
         .get("model_version")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("rainbow-hermes-{}", env!("CARGO_PKG_VERSION")));
+        .map(str::to_string);
+
+    let is_live = params
+        .get("live")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (mode, model_version) = if is_live {
+        let Some(raw_endpoint) = params
+            .get("endpoint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json!({
+                "ok": false,
+                "error": "live=true erfordert ein nicht-leeres 'endpoint'-Feld.",
+            });
+        };
+        let endpoint = match validate_live_endpoint_url(raw_endpoint) {
+            Ok(valid) => valid,
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "error": err,
+                });
+            }
+        };
+        let Some(model) = params
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return json!({
+                "ok": false,
+                "error": "live=true erfordert ein nicht-leeres 'model'-Feld.",
+            });
+        };
+        let api_key = params
+            .get("api_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let timeout_secs = params
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(5, 600);
+        let mv = explicit_model_version.unwrap_or_else(|| model.clone());
+        (
+            ExecutionMode::Live {
+                endpoint,
+                model,
+                api_key,
+                timeout_secs,
+            },
+            mv,
+        )
+    } else {
+        let mv = explicit_model_version
+            .unwrap_or_else(|| format!("rainbow-hermes-{}", env!("CARGO_PKG_VERSION")));
+        (ExecutionMode::Deterministic, mv)
+    };
 
     let domains: Vec<TestDomain> = match params.get("domains").and_then(|v| v.as_array()) {
         Some(arr) if !arr.is_empty() => {
@@ -198,6 +383,7 @@ pub async fn run_test_controller_from_params(params: &Value) -> Value {
         domains,
         case_filter,
         history_path: Some(history_path),
+        mode,
     };
 
     let mut report = TestController::run(&cfg).await;
@@ -340,7 +526,7 @@ pub async fn dashboard_overview_handler(State(state): State<AppState>) -> Json<V
     Json(build_dashboard_overview(&state))
 }
 
-/// `GET /dashboard` — self-contained UTF-8 HTML operational dashboard page.
+/// `GET /dashboard` — self-contained UTF-8 HTML operational dashboard page (strict CSP, zero inline scripts).
 pub async fn dashboard_html_handler() -> Response {
     (
         StatusCode::OK,
@@ -348,11 +534,27 @@ pub async fn dashboard_html_handler() -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         DASHBOARD_HTML,
+    )
+        .into_response()
+}
+
+/// `GET /dashboard.js` — externalized JavaScript bundle for `/dashboard` (enables strict `script-src 'self'`).
+pub async fn dashboard_js_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        DASHBOARD_JS,
     )
         .into_response()
 }
@@ -492,7 +694,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <a href="/">Zur vollständigen Web-App</a>
   </div>
 </header>
-<main>
+<main id="dashboard-root" data-overview-url="/api/dashboard/overview" data-trends-url="/api/test-controller/trends" data-tc-run-url="/api/test-controller/run" data-native-invoke-url="/api/plugins/native/invoke">
   <section class="grid" id="metrics">
     <div class="card"><div class="label">Systemzustand</div><div class="value ok" id="m-health">…</div></div>
     <div class="card"><div class="label">Version</div><div class="value" id="m-version">…</div></div>
@@ -522,9 +724,19 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <pre id="plugin-output">Bereit.</pre>
   </section>
 </main>
-<script>
+<script src="/dashboard.js"></script>
+</body>
+</html>
+"#;
+
+const DASHBOARD_JS: &str = r#"const root = document.getElementById('dashboard-root');
+const OVERVIEW_URL = (root && root.dataset.overviewUrl) || '/api/dashboard/overview';
+const TRENDS_URL = (root && root.dataset.trendsUrl) || '/api/test-controller/trends';
+const TC_RUN_URL = (root && root.dataset.tcRunUrl) || '/api/test-controller/run';
+const NATIVE_INVOKE_URL = (root && root.dataset.nativeInvokeUrl) || '/api/plugins/native/invoke';
+
 async function loadOverview() {
-  const res = await fetch('/api/dashboard/overview');
+  const res = await fetch(OVERVIEW_URL);
   const data = await res.json();
   document.getElementById('m-health').textContent = data.health || 'unknown';
   document.getElementById('m-version').textContent = data.version || '-';
@@ -532,7 +744,7 @@ async function loadOverview() {
   document.getElementById('m-commands').textContent = String(data.commands_count ?? 0);
   document.getElementById('m-plugins').textContent = String(data.plugins_count ?? 0);
   document.getElementById('m-mcp').textContent = String(data.mcp_servers_count ?? 0);
-  const tr = await (await fetch('/api/test-controller/trends')).json();
+  const tr = await (await fetch(TRENDS_URL)).json();
   document.getElementById('tc-summary').textContent =
     'Läufe: ' + (tr.total_runs ?? 0) + ' | Letzter Score: ' + ((tr.trend && tr.trend.latest_score != null) ? tr.trend.latest_score.toFixed(1) + '%' : '-');
   document.getElementById('tc-output').textContent = JSON.stringify(tr, null, 2);
@@ -541,14 +753,14 @@ async function runTestController() {
   const btn = document.getElementById('runTcBtn');
   btn.disabled = true;
   try {
-    const res = await fetch('/api/test-controller/run', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({}) });
+    const res = await fetch(TC_RUN_URL, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({}) });
     const data = await res.json();
     document.getElementById('tc-output').textContent = JSON.stringify(data, null, 2);
     await loadOverview();
   } finally { btn.disabled = false; }
 }
 async function invokeNative(plugin, action) {
-  const res = await fetch('/api/plugins/native/invoke', {
+  const res = await fetch(NATIVE_INVOKE_URL, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ plugin, action })
@@ -561,7 +773,4 @@ document.getElementById('runTcBtn').addEventListener('click', runTestController)
 document.getElementById('btnCleanup').addEventListener('click', () => invokeNative('disk-cleanup', 'status'));
 document.getElementById('btnSecRules').addEventListener('click', () => invokeNative('security-guidance', 'rules'));
 loadOverview().catch(err => { document.getElementById('tc-output').textContent = String(err); });
-</script>
-</body>
-</html>
 "#;

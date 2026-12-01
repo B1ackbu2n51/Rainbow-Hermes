@@ -462,7 +462,24 @@ mod tests {
             s.mode = mode;
             for (w, h) in [(0, 0), (1, 1), (10, 2), (80, 24)] {
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-                term.draw(|f| render(&s, f)).unwrap();
+                let completed = term.draw(|f| render(&s, f)).unwrap();
+                assert_eq!(completed.area.width, w);
+                assert_eq!(completed.area.height, h);
+                let buf = term.backend().buffer();
+                assert_eq!(buf.area.width, w);
+                assert_eq!(buf.area.height, h);
+                if w == 80 && h == 24 {
+                    let non_empty_cells = buf
+                        .content()
+                        .iter()
+                        .filter(|c| !c.symbol().trim().is_empty())
+                        .count();
+                    assert!(
+                        non_empty_cells > 0,
+                        "80x24 render must draw visible content for mode {:?}",
+                        s.mode
+                    );
+                }
             }
         }
     }

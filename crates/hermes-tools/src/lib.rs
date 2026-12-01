@@ -118,7 +118,7 @@ pub use discord::{
     check_discord_requirements, discord_admin_schema, discord_schema, run_discord_action,
 };
 // WP-1.3a: vision suite (upstream tools/vision_tools.py).
-pub use guardrails::{GuardrailConfig, is_destructive_command};
+pub use guardrails::{GuardrailConfig, is_credential_store_command, is_destructive_command};
 pub use vision::{
     VisionHistoryBudget, resolve_image_source, resolve_image_source_with_guardrails,
     run_vision_analyze, run_vision_analyze_with_guardrails, vision_analyze_schema,
@@ -503,6 +503,7 @@ impl ToolExecutor {
             }
         };
         sandbox::configure_unix_process_group(&mut process, &child_limits);
+        let _ = sandbox::configure_windows_sandbox_env(&mut process, &child_limits);
         let mut job_guard = sandbox::ChildJobGuard::new(&child_limits);
 
         let mut child = process

@@ -35,111 +35,355 @@ fn msg(role: Role, text: &str) -> Message {
 // Section 1: Sensitive config key classification (30 tests)
 // ============================================================================
 
-macro_rules! sensitive_key_tests {
-    ($($name:ident => $key:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(is_sensitive_config_key($key), $expected, "key={}", $key);
-            }
-        )*
-    };
+fn assert_sensitive_key(key: &str, expected: bool) {
+    assert_eq!(is_sensitive_config_key(key), expected, "key={}", key);
 }
 
-sensitive_key_tests! {
-    sens_webhooks_outbound => "webhooks.outbound", true;
-    sens_webhooks_outbound_upper => "WEBHOOKS.OUTBOUND", true;
-    sens_webhooks_outbound_targets => "webhooks.outbound.targets", true;
-    sens_webhook_outbound_singular => "webhook.outbound", true;
-    sens_webhook_inbound_secret => "webhooks.inbound.secret", true;
-    sens_webhook_signing_secret => "my_webhook_secret_key", true;
-    sens_webhook_routes => "webhook_routes", true;
-    sens_webaccess_pin => "webaccess.pin", true;
-    sens_openai_api_key => "OPENAI_API_KEY", true;
-    sens_anthropic_api_key => "ANTHROPIC_API_KEY", true;
-    sens_telegram_bot_token => "telegram.bot_token", true;
-    sens_slack_signing_secret => "slack.signing_secret", true;
-    sens_slack_app_token => "slack.app_token", true;
-    sens_oauth_access_token => "oauth.access_token", true;
-    sens_oauth_refresh_token => "oauth.refresh_token", true;
-    sens_oauth_client_secret => "oauth.client_secret", true;
-    sens_email_password => "email.password", true;
-    sens_ssh_passphrase => "ssh.passphrase", true;
-    sens_rsa_private_key => "tls.private_key", true;
-    sens_gateway_token => "gateway.token", true;
-    sens_connector_key => "connector.notion.key", true;
-    sens_connector_secret => "connector.github.secret", true;
-    sens_bare_api_key => "api_key", true;
-    sens_bare_private_key => "private_key", true;
-    nonsens_empty => "", false;
-    nonsens_permissions_redact => "permissions.redact_api_keys", false;
-    nonsens_permissions_webhook => "permissions.allow_webhook_secret_read", false;
-    nonsens_encrypt_flag => "security.encrypt_secrets", false;
-    nonsens_max_tokens => "agent.max_tokens", false;
-    nonsens_context_length => "model.context_length", false;
+#[test]
+fn sens_webhooks_outbound() {
+    assert_sensitive_key("webhooks.outbound", true);
+}
+
+#[test]
+fn sens_webhooks_outbound_upper() {
+    assert_sensitive_key("WEBHOOKS.OUTBOUND", true);
+}
+
+#[test]
+fn sens_webhooks_outbound_targets() {
+    assert_sensitive_key("webhooks.outbound.targets", true);
+}
+
+#[test]
+fn sens_webhook_outbound_singular() {
+    assert_sensitive_key("webhook.outbound", true);
+}
+
+#[test]
+fn sens_webhook_inbound_secret() {
+    assert_sensitive_key("webhooks.inbound.secret", true);
+}
+
+#[test]
+fn sens_webhook_signing_secret() {
+    assert_sensitive_key("my_webhook_secret_key", true);
+}
+
+#[test]
+fn sens_webhook_routes() {
+    assert_sensitive_key("webhook_routes", true);
+}
+
+#[test]
+fn sens_webaccess_pin() {
+    assert_sensitive_key("webaccess.pin", true);
+}
+
+#[test]
+fn sens_openai_api_key() {
+    assert_sensitive_key("OPENAI_API_KEY", true);
+}
+
+#[test]
+fn sens_anthropic_api_key() {
+    assert_sensitive_key("ANTHROPIC_API_KEY", true);
+}
+
+#[test]
+fn sens_telegram_bot_token() {
+    assert_sensitive_key("telegram.bot_token", true);
+}
+
+#[test]
+fn sens_slack_signing_secret() {
+    assert_sensitive_key("slack.signing_secret", true);
+}
+
+#[test]
+fn sens_slack_app_token() {
+    assert_sensitive_key("slack.app_token", true);
+}
+
+#[test]
+fn sens_oauth_access_token() {
+    assert_sensitive_key("oauth.access_token", true);
+}
+
+#[test]
+fn sens_oauth_refresh_token() {
+    assert_sensitive_key("oauth.refresh_token", true);
+}
+
+#[test]
+fn sens_oauth_client_secret() {
+    assert_sensitive_key("oauth.client_secret", true);
+}
+
+#[test]
+fn sens_email_password() {
+    assert_sensitive_key("email.password", true);
+}
+
+#[test]
+fn sens_ssh_passphrase() {
+    assert_sensitive_key("ssh.passphrase", true);
+}
+
+#[test]
+fn sens_rsa_private_key() {
+    assert_sensitive_key("tls.private_key", true);
+}
+
+#[test]
+fn sens_gateway_token() {
+    assert_sensitive_key("gateway.token", true);
+}
+
+#[test]
+fn sens_connector_key() {
+    assert_sensitive_key("connector.notion.key", true);
+}
+
+#[test]
+fn sens_connector_secret() {
+    assert_sensitive_key("connector.github.secret", true);
+}
+
+#[test]
+fn sens_bare_api_key() {
+    assert_sensitive_key("api_key", true);
+}
+
+#[test]
+fn sens_bare_private_key() {
+    assert_sensitive_key("private_key", true);
+}
+
+#[test]
+fn nonsens_empty() {
+    assert_sensitive_key("", false);
+}
+
+#[test]
+fn nonsens_permissions_redact() {
+    assert_sensitive_key("permissions.redact_api_keys", false);
+}
+
+#[test]
+fn nonsens_permissions_webhook() {
+    assert_sensitive_key("permissions.allow_webhook_secret_read", false);
+}
+
+#[test]
+fn nonsens_encrypt_flag() {
+    assert_sensitive_key("security.encrypt_secrets", false);
+}
+
+#[test]
+fn nonsens_max_tokens() {
+    assert_sensitive_key("agent.max_tokens", false);
+}
+
+#[test]
+fn nonsens_context_length() {
+    assert_sensitive_key("model.context_length", false);
 }
 
 // ============================================================================
 // Section 2: `redact_log_secrets` across 36+ credential formats (40 tests)
 // ============================================================================
 
-macro_rules! redact_must_hide_tests {
-    ($($name:ident => $input:expr, $secret:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let out = redact_log_secrets($input);
-                assert!(
-                    !out.contains($secret),
-                    "secret leaked in output: {out:?} (secret={:?})",
-                    $secret
-                );
-                assert!(
-                    out.contains("[REDACTED]"),
-                    "expected [REDACTED] marker in: {out:?}"
-                );
-            }
-        )*
-    };
+fn assert_redact_hides_secret(input: &str, secret: &str) {
+    let out = redact_log_secrets(input);
+    assert!(
+        !out.contains(secret),
+        "secret leaked in output: {out:?} (secret={:?})",
+        secret
+    );
+    assert!(
+        out.contains("[REDACTED]"),
+        "expected [REDACTED] marker in: {out:?}"
+    );
 }
 
-redact_must_hide_tests! {
-    redact_bearer_header => "Authorization: Bearer super_secret_jwt_token_999", "super_secret_jwt_token_999";
-    redact_bearer_lowercase => "authorization: bearer tok_lower_12345678", "tok_lower_12345678";
-    redact_bearer_standalone => "Using Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "eyJhbGciOiJIUzI1NiJ9";
-    redact_basic_auth_header => "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "dXNlcjpwYXNzd29yZDEyMw==";
-    redact_token_auth_header => "Authorization: Token my_raw_auth_tok_987", "my_raw_auth_tok_987";
-    redact_openai_sk => "Calling OpenAI with sk-1234567890abcdef12345678", "sk-1234567890abcdef12345678";
-    redact_openai_sk_proj => "key sk-proj-AbCdEf1234567890xyz failed", "sk-proj-AbCdEf1234567890xyz";
-    redact_stripe_sk_live => "stripe sk-live-998877665544332211", "sk-live-998877665544332211";
-    redact_anthropic_sk_ant => "anthropic sk-ant-api03-abcdef1234567890xyz", "sk-ant-api03-abcdef1234567890xyz";
-    redact_github_ghp => "git push ghp_1234567890abcdef1234567890abcdef1234", "ghp_1234567890abcdef1234567890abcdef1234";
-    redact_github_gho => "oauth gho_abcdef1234567890abcdef", "gho_abcdef1234567890abcdef";
-    redact_github_pat => "pat github_pat_11AAAAAA_bbbbbbbbbbbbbb", "github_pat_11AAAAAA_bbbbbbbbbbbbbb";
-    redact_slack_xoxb => "slack bot xoxb-1234567890-abcdef123456", "xoxb-1234567890-abcdef123456";
-    redact_slack_xoxp => "slack user xoxp-9988776655-abcdef123456", "xoxp-9988776655-abcdef123456";
-    redact_slack_xapp => "slack app xapp-1-A12345-999999-abcdef", "xapp-1-A12345-999999-abcdef";
-    redact_google_aiza => "gemini key AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe", "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe";
-    redact_huggingface_hf => "hf token hf_AbCdEfGhIjKlMnOpQrStUv", "hf_AbCdEfGhIjKlMnOpQrStUv";
-    redact_groq_gsk => "groq gsk_1234567890abcdef1234", "gsk_1234567890abcdef1234";
-    redact_perplexity_pplx => "pplx pplx-abcdef1234567890abcdef", "pplx-abcdef1234567890abcdef";
-    redact_aws_akia => "aws AKIAIOSFODNN7EXAMPLE leaked", "AKIAIOSFODNN7EXAMPLE";
-    redact_gitlab_glpat => "gitlab glpat-AbCdEf1234567890", "glpat-AbCdEf1234567890";
-    redact_webhook_whsec => "stripe whsec_abcdef1234567890", "whsec_abcdef1234567890";
-    redact_npm_token => "npm_1234567890abcdef123456", "npm_1234567890abcdef123456";
-    redact_jwt_standalone => "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
-    redact_pem_rsa_key => "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- done", "MIIEpAIBAAKCAQEA";
-    redact_pem_pkcs8_key => "-----BEGIN PRIVATE KEY-----\nSECRETKEYBYTES\n-----END PRIVATE KEY-----", "SECRETKEYBYTES";
-    redact_url_userinfo_https => "GET https://alice:SuperSecret99@api.example.com/v1", "SuperSecret99";
-    redact_url_userinfo_postgres => "db=postgres://admin:DbPass42!@db.internal:5432/app", "DbPass42!";
-    redact_kv_api_key_eq => "request api_key=my_api_secret_val&limit=10", "my_api_secret_val";
-    redact_kv_api_key_json => r#"{"api_key": "json_secret_key_77", "ok": true}"#, "json_secret_key_77";
-    redact_kv_token_eq => "auth token=tok_value_998877 failed", "tok_value_998877";
-    redact_kv_password_eq => "smtp password=hunter2_secret_pw timeout", "hunter2_secret_pw";
-    redact_kv_secret_eq => "webhook secret=wh_top_secret_42 invalid", "wh_top_secret_42";
-    redact_kv_client_secret_colon => "client_secret: oauth_client_sec_11", "oauth_client_sec_11";
-    redact_kv_x_api_key_header => "x-api-key: header_key_value_55", "header_key_value_55";
-    redact_kv_quoted_single => "password='single_quoted_pw!'", "single_quoted_pw!";
+#[test]
+fn redact_bearer_header() {
+    assert_redact_hides_secret("Authorization: Bearer super_secret_jwt_token_999", "super_secret_jwt_token_999");
+}
+
+#[test]
+fn redact_bearer_lowercase() {
+    assert_redact_hides_secret("authorization: bearer tok_lower_12345678", "tok_lower_12345678");
+}
+
+#[test]
+fn redact_bearer_standalone() {
+    assert_redact_hides_secret("Using Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "eyJhbGciOiJIUzI1NiJ9");
+}
+
+#[test]
+fn redact_basic_auth_header() {
+    assert_redact_hides_secret("Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "dXNlcjpwYXNzd29yZDEyMw==");
+}
+
+#[test]
+fn redact_token_auth_header() {
+    assert_redact_hides_secret("Authorization: Token my_raw_auth_tok_987", "my_raw_auth_tok_987");
+}
+
+#[test]
+fn redact_openai_sk() {
+    assert_redact_hides_secret("Calling OpenAI with sk-1234567890abcdef12345678", "sk-1234567890abcdef12345678");
+}
+
+#[test]
+fn redact_openai_sk_proj() {
+    assert_redact_hides_secret("key sk-proj-AbCdEf1234567890xyz failed", "sk-proj-AbCdEf1234567890xyz");
+}
+
+#[test]
+fn redact_stripe_sk_live() {
+    assert_redact_hides_secret("stripe sk-live-998877665544332211", "sk-live-998877665544332211");
+}
+
+#[test]
+fn redact_anthropic_sk_ant() {
+    assert_redact_hides_secret("anthropic sk-ant-api03-abcdef1234567890xyz", "sk-ant-api03-abcdef1234567890xyz");
+}
+
+#[test]
+fn redact_github_ghp() {
+    assert_redact_hides_secret("git push ghp_1234567890abcdef1234567890abcdef1234", "ghp_1234567890abcdef1234567890abcdef1234");
+}
+
+#[test]
+fn redact_github_gho() {
+    assert_redact_hides_secret("oauth gho_abcdef1234567890abcdef", "gho_abcdef1234567890abcdef");
+}
+
+#[test]
+fn redact_github_pat() {
+    assert_redact_hides_secret("pat github_pat_11AAAAAA_bbbbbbbbbbbbbb", "github_pat_11AAAAAA_bbbbbbbbbbbbbb");
+}
+
+#[test]
+fn redact_slack_xoxb() {
+    assert_redact_hides_secret("slack bot xoxb-1234567890-abcdef123456", "xoxb-1234567890-abcdef123456");
+}
+
+#[test]
+fn redact_slack_xoxp() {
+    assert_redact_hides_secret("slack user xoxp-9988776655-abcdef123456", "xoxp-9988776655-abcdef123456");
+}
+
+#[test]
+fn redact_slack_xapp() {
+    assert_redact_hides_secret("slack app xapp-1-A12345-999999-abcdef", "xapp-1-A12345-999999-abcdef");
+}
+
+#[test]
+fn redact_google_aiza() {
+    assert_redact_hides_secret("gemini key AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe", "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe");
+}
+
+#[test]
+fn redact_huggingface_hf() {
+    assert_redact_hides_secret("hf token hf_AbCdEfGhIjKlMnOpQrStUv", "hf_AbCdEfGhIjKlMnOpQrStUv");
+}
+
+#[test]
+fn redact_groq_gsk() {
+    assert_redact_hides_secret("groq gsk_1234567890abcdef1234", "gsk_1234567890abcdef1234");
+}
+
+#[test]
+fn redact_perplexity_pplx() {
+    assert_redact_hides_secret("pplx pplx-abcdef1234567890abcdef", "pplx-abcdef1234567890abcdef");
+}
+
+#[test]
+fn redact_aws_akia() {
+    assert_redact_hides_secret("aws AKIAIOSFODNN7EXAMPLE leaked", "AKIAIOSFODNN7EXAMPLE");
+}
+
+#[test]
+fn redact_gitlab_glpat() {
+    assert_redact_hides_secret("gitlab glpat-AbCdEf1234567890", "glpat-AbCdEf1234567890");
+}
+
+#[test]
+fn redact_webhook_whsec() {
+    assert_redact_hides_secret("stripe whsec_abcdef1234567890", "whsec_abcdef1234567890");
+}
+
+#[test]
+fn redact_npm_token() {
+    assert_redact_hides_secret("npm_1234567890abcdef123456", "npm_1234567890abcdef123456");
+}
+
+#[test]
+fn redact_jwt_standalone() {
+    assert_redact_hides_secret("jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+}
+
+#[test]
+fn redact_pem_rsa_key() {
+    assert_redact_hides_secret("key: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- done", "MIIEpAIBAAKCAQEA");
+}
+
+#[test]
+fn redact_pem_pkcs8_key() {
+    assert_redact_hides_secret("-----BEGIN PRIVATE KEY-----\nSECRETKEYBYTES\n-----END PRIVATE KEY-----", "SECRETKEYBYTES");
+}
+
+#[test]
+fn redact_url_userinfo_https() {
+    assert_redact_hides_secret("GET https://alice:SuperSecret99@api.example.com/v1", "SuperSecret99");
+}
+
+#[test]
+fn redact_url_userinfo_postgres() {
+    assert_redact_hides_secret("db=postgres://admin:DbPass42!@db.internal:5432/app", "DbPass42!");
+}
+
+#[test]
+fn redact_kv_api_key_eq() {
+    assert_redact_hides_secret("request api_key=my_api_secret_val&limit=10", "my_api_secret_val");
+}
+
+#[test]
+fn redact_kv_api_key_json() {
+    assert_redact_hides_secret(r#"{"api_key": "json_secret_key_77", "ok": true}"#, "json_secret_key_77");
+}
+
+#[test]
+fn redact_kv_token_eq() {
+    assert_redact_hides_secret("auth token=tok_value_998877 failed", "tok_value_998877");
+}
+
+#[test]
+fn redact_kv_password_eq() {
+    assert_redact_hides_secret("smtp password=hunter2_secret_pw timeout", "hunter2_secret_pw");
+}
+
+#[test]
+fn redact_kv_secret_eq() {
+    assert_redact_hides_secret("webhook secret=wh_top_secret_42 invalid", "wh_top_secret_42");
+}
+
+#[test]
+fn redact_kv_client_secret_colon() {
+    assert_redact_hides_secret("client_secret: oauth_client_sec_11", "oauth_client_sec_11");
+}
+
+#[test]
+fn redact_kv_x_api_key_header() {
+    assert_redact_hides_secret("x-api-key: header_key_value_55", "header_key_value_55");
+}
+
+#[test]
+fn redact_kv_quoted_single() {
+    assert_redact_hides_secret("password='single_quoted_pw!'", "single_quoted_pw!");
 }
 
 #[test]
@@ -183,41 +427,95 @@ fn append_log_redacts_secrets_in_ring_buffer() {
 // Section 3: FTS5 query sanitization, escaping & ranking (24 tests)
 // ============================================================================
 
-macro_rules! fts_sanitize_tests {
-    ($($name:ident => $raw:expr, $contains:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let sanitized = StateDb::sanitize_fts5_query_lenient($raw);
-                assert!(!sanitized.is_empty(), "sanitized query must not be empty for {:?}", $raw);
-                assert!(
-                    sanitized.contains($contains),
-                    "expected {:?} to contain {:?}",
-                    sanitized,
-                    $contains
-                );
-            }
-        )*
-    };
+fn assert_fts_sanitize(raw: &str, contains: &str) {
+    let sanitized = StateDb::sanitize_fts5_query_lenient(raw);
+    assert!(!sanitized.is_empty(), "sanitized query must not be empty for {:?}", raw);
+    assert!(
+        sanitized.contains(contains),
+        "expected {:?} to contain {:?}",
+        sanitized,
+        contains
+    );
 }
 
-fts_sanitize_tests! {
-    fts_san_plain_word => "docker", "docker";
-    fts_san_filename_dot => "tllicense.lic", "\"tllicense.lic\"";
-    fts_san_windows_path => r"C:\AI\Hermes_rust\Cargo.toml", "\"C:\\AI\\Hermes_rust\\Cargo.toml\"";
-    fts_san_unix_path => "/etc/nginx/nginx.conf", "\"/etc/nginx/nginx.conf\"";
-    fts_san_ip_address => "192.168.1.42", "\"192.168.1.42\"";
-    fts_san_hyphenated => "hermes-platforms", "\"hermes-platforms\"";
-    fts_san_binary_and => "docker AND compose", "AND";
-    fts_san_binary_or => "rust OR cargo", "OR";
-    fts_san_binary_not => "rust NOT python", "NOT";
-    fts_san_dangling_operator_quoted => "AND", "\"AND\"";
-    fts_san_trailing_operator_quoted => "rust OR", "\"OR\"";
-    fts_san_prefix_star => "hermes*", "hermes*";
-    fts_san_unbalanced_quote_lenient => "\"unclosed phrase", "\"unclosed\"";
-    fts_san_colon_column_attack => "content:secret", "\"content:secret\"";
-    fts_san_parens_attack => "(a OR b)", "\"(a\"";
-    fts_san_caret_attack => "^start", "\"^start\"";
+#[test]
+fn fts_san_plain_word() {
+    assert_fts_sanitize("docker", "docker");
+}
+
+#[test]
+fn fts_san_filename_dot() {
+    assert_fts_sanitize("tllicense.lic", "\"tllicense.lic\"");
+}
+
+#[test]
+fn fts_san_windows_path() {
+    assert_fts_sanitize(r"C:\AI\Hermes_rust\Cargo.toml", "\"C:\\AI\\Hermes_rust\\Cargo.toml\"");
+}
+
+#[test]
+fn fts_san_unix_path() {
+    assert_fts_sanitize("/etc/nginx/nginx.conf", "\"/etc/nginx/nginx.conf\"");
+}
+
+#[test]
+fn fts_san_ip_address() {
+    assert_fts_sanitize("192.168.1.42", "\"192.168.1.42\"");
+}
+
+#[test]
+fn fts_san_hyphenated() {
+    assert_fts_sanitize("hermes-platforms", "\"hermes-platforms\"");
+}
+
+#[test]
+fn fts_san_binary_and() {
+    assert_fts_sanitize("docker AND compose", "AND");
+}
+
+#[test]
+fn fts_san_binary_or() {
+    assert_fts_sanitize("rust OR cargo", "OR");
+}
+
+#[test]
+fn fts_san_binary_not() {
+    assert_fts_sanitize("rust NOT python", "NOT");
+}
+
+#[test]
+fn fts_san_dangling_operator_quoted() {
+    assert_fts_sanitize("AND", "\"AND\"");
+}
+
+#[test]
+fn fts_san_trailing_operator_quoted() {
+    assert_fts_sanitize("rust OR", "\"OR\"");
+}
+
+#[test]
+fn fts_san_prefix_star() {
+    assert_fts_sanitize("hermes*", "hermes*");
+}
+
+#[test]
+fn fts_san_unbalanced_quote_lenient() {
+    assert_fts_sanitize("\"unclosed phrase", "\"unclosed\"");
+}
+
+#[test]
+fn fts_san_colon_column_attack() {
+    assert_fts_sanitize("content:secret", "\"content:secret\"");
+}
+
+#[test]
+fn fts_san_parens_attack() {
+    assert_fts_sanitize("(a OR b)", "\"(a\"");
+}
+
+#[test]
+fn fts_san_caret_attack() {
+    assert_fts_sanitize("^start", "\"^start\"");
 }
 
 #[test]
@@ -1112,28 +1410,58 @@ fn seed_state_root_from_share_dir_skips_sidecars_and_existing() {
     assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "user-data");
 }
 
-macro_rules! sanitize_profile_tests {
-    ($($name:ident => $raw:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(StateDb::sanitize_profile_name($raw), $expected);
-            }
-        )*
-    };
+fn assert_sanitize_profile(raw: &str, expected: &str) {
+    assert_eq!(StateDb::sanitize_profile_name(raw), expected);
 }
 
-sanitize_profile_tests! {
-    prof_san_simple => "work", "work";
-    prof_san_dash_underscore => "dev-profile_01", "dev-profile_01";
-    prof_san_empty => "", "profile";
-    prof_san_whitespace => "   \t ", "profile";
-    prof_san_traversal => "../../etc/passwd", "______etc_passwd";
-    prof_san_windows_sep => r"..\secret\dir", "___secret_dir";
-    prof_san_spaces_and_bang => "My Profile!", "My_Profile_";
-    prof_san_null_byte => "abc\0def", "abc_def";
-    prof_san_utf8_umlauts => "büro_ü", "b_ro__";
-    prof_san_emoji => "🚀🔥", "__";
+#[test]
+fn prof_san_simple() {
+    assert_sanitize_profile("work", "work");
+}
+
+#[test]
+fn prof_san_dash_underscore() {
+    assert_sanitize_profile("dev-profile_01", "dev-profile_01");
+}
+
+#[test]
+fn prof_san_empty() {
+    assert_sanitize_profile("", "profile");
+}
+
+#[test]
+fn prof_san_whitespace() {
+    assert_sanitize_profile("   \t ", "profile");
+}
+
+#[test]
+fn prof_san_traversal() {
+    assert_sanitize_profile("../../etc/passwd", "______etc_passwd");
+}
+
+#[test]
+fn prof_san_windows_sep() {
+    assert_sanitize_profile(r"..\secret\dir", "___secret_dir");
+}
+
+#[test]
+fn prof_san_spaces_and_bang() {
+    assert_sanitize_profile("My Profile!", "My_Profile_");
+}
+
+#[test]
+fn prof_san_null_byte() {
+    assert_sanitize_profile("abc\0def", "abc_def");
+}
+
+#[test]
+fn prof_san_utf8_umlauts() {
+    assert_sanitize_profile("büro_ü", "b_ro__");
+}
+
+#[test]
+fn prof_san_emoji() {
+    assert_sanitize_profile("🚀🔥", "__");
 }
 
 #[test]

@@ -33,125 +33,408 @@ use serde_json::json;
 // Section 1: UTF-8 multi-byte safety & canonicalization (40 tests)
 // ============================================================================
 
-macro_rules! canon_tests {
-    ($($name:ident => $input:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(canonicalize_messaging_address($input), $expected);
-            }
-        )*
-    };
+fn assert_canon(input: &str, expected: &str) {
+    assert_eq!(canonicalize_messaging_address(input), expected);
 }
 
-canon_tests! {
-    canon_utf8_umlauts_8 => "ääääääää", "ääääääää";
-    canon_utf8_umlauts_1 => "ä", "ä";
-    canon_utf8_umlauts_2 => "ää", "ää";
-    canon_utf8_umlauts_3 => "äää", "äää";
-    canon_utf8_umlauts_4 => "ääää", "ääää";
-    canon_utf8_umlauts_5 => "äääää", "äääää";
-    canon_utf8_umlauts_6 => "ääääää", "ääääää";
-    canon_utf8_umlauts_7 => "äääääää", "äääääää";
-    canon_utf8_mixed_german => "öüäßÖÜÄ", "öüäßÖÜÄ";
-    canon_utf8_emoji_single => "🚀", "🚀";
-    canon_utf8_emoji_multi => "🚀🔥💻🎉✨", "🚀🔥💻🎉✨";
-    canon_utf8_emoji_zwj_family => "👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦";
-    canon_utf8_cjk => "中文用户标识符测试", "中文用户标识符测试";
-    canon_utf8_japanese => "日本語ユーザー名テスト", "日本語ユーザー名テスト";
-    canon_utf8_korean => "한국어사용자아이디", "한국어사용자아이디";
-    canon_utf8_cyrillic => "пользователь_тест", "пользователь_тест";
-    canon_utf8_arabic => "مستخدم_اختبار", "مستخدم_اختبار";
-    canon_utf8_combining_marks => "e\u{0301}a\u{0308}o\u{0308}u\u{0308}", "e\u{0301}a\u{0308}o\u{0308}u\u{0308}";
-    canon_utf8_ascii_prefix_plus_umlaut => "wääääääääääää", "wääääääääääää";
-    canon_utf8_signal_prefix_plus_umlaut => "signal:ääääääää", "ääääääää";
-    canon_utf8_whatsapp_prefix_plus_emoji => "whatsapp:🚀🔥🎉", "🚀🔥🎉";
-    canon_utf8_imessage_semi_utf8 => "iMessage;-;äää@example.com", "äää@example.com";
-    canon_prefix_whatsapp_upper => "WHATSAPP:+49 170 1234567", "+491701234567";
-    canon_prefix_whatsapp_cloud => "whatsapp_cloud:491701234567", "+491701234567";
-    canon_prefix_signal_mixed => "SiGnAl:+1 (555) 123-4567", "+15551234567";
-    canon_prefix_bluebubbles => "bluebubbles:+49-151-999888", "+49151999888";
-    canon_prefix_imessage => "iMessage:Alice@iCloud.COM", "alice@icloud.com";
-    canon_prefix_tel => "tel:+44 20 7946 0958", "+442079460958";
-    canon_prefix_nested => "whatsapp:tel:+49 170 555666", "+49170555666";
-    canon_imessage_semicolon_phone => "iMessage;-;+49 170 111-222", "+49170111222";
-    canon_wa_jid_s_whatsapp_net => "491701234567@s.whatsapp.net", "+491701234567";
-    canon_wa_jid_with_device => "491701234567:12@s.whatsapp.net", "+491701234567";
-    canon_wa_jid_c_us => "491701234567@c.us", "+491701234567";
-    canon_wa_jid_lid => "1234567890:3@lid", "1234567890@lid";
-    canon_signal_uuid_upper => "A1B2C3D4-E5F6-7890-ABCD-1234567890AB", "a1b2c3d4-e5f6-7890-abcd-1234567890ab";
-    canon_email_lowercase => "Alice.Smith@Example.ORG", "alice.smith@example.org";
-    canon_device_suffix_phone => "+491701234567:42", "+491701234567";
-    canon_short_digits_not_phone => "12345", "12345";
-    canon_empty_whitespace => "   ", "";
-    canon_non_digit_colon_preserved => "user:alpha", "user:alpha";
+#[test]
+fn canon_utf8_umlauts_8() {
+    assert_canon("ääääääää", "ääääääää");
+}
+
+#[test]
+fn canon_utf8_umlauts_1() {
+    assert_canon("ä", "ä");
+}
+
+#[test]
+fn canon_utf8_umlauts_2() {
+    assert_canon("ää", "ää");
+}
+
+#[test]
+fn canon_utf8_umlauts_3() {
+    assert_canon("äää", "äää");
+}
+
+#[test]
+fn canon_utf8_umlauts_4() {
+    assert_canon("ääää", "ääää");
+}
+
+#[test]
+fn canon_utf8_umlauts_5() {
+    assert_canon("äääää", "äääää");
+}
+
+#[test]
+fn canon_utf8_umlauts_6() {
+    assert_canon("ääääää", "ääääää");
+}
+
+#[test]
+fn canon_utf8_umlauts_7() {
+    assert_canon("äääääää", "äääääää");
+}
+
+#[test]
+fn canon_utf8_mixed_german() {
+    assert_canon("öüäßÖÜÄ", "öüäßÖÜÄ");
+}
+
+#[test]
+fn canon_utf8_emoji_single() {
+    assert_canon("🚀", "🚀");
+}
+
+#[test]
+fn canon_utf8_emoji_multi() {
+    assert_canon("🚀🔥💻🎉✨", "🚀🔥💻🎉✨");
+}
+
+#[test]
+fn canon_utf8_emoji_zwj_family() {
+    assert_canon("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦");
+}
+
+#[test]
+fn canon_utf8_cjk() {
+    assert_canon("中文用户标识符测试", "中文用户标识符测试");
+}
+
+#[test]
+fn canon_utf8_japanese() {
+    assert_canon("日本語ユーザー名テスト", "日本語ユーザー名テスト");
+}
+
+#[test]
+fn canon_utf8_korean() {
+    assert_canon("한국어사용자아이디", "한국어사용자아이디");
+}
+
+#[test]
+fn canon_utf8_cyrillic() {
+    assert_canon("пользователь_тест", "пользователь_тест");
+}
+
+#[test]
+fn canon_utf8_arabic() {
+    assert_canon("مستخدم_اختبار", "مستخدم_اختبار");
+}
+
+#[test]
+fn canon_utf8_combining_marks() {
+    assert_canon("e\u{0301}a\u{0308}o\u{0308}u\u{0308}", "e\u{0301}a\u{0308}o\u{0308}u\u{0308}");
+}
+
+#[test]
+fn canon_utf8_ascii_prefix_plus_umlaut() {
+    assert_canon("wääääääääääää", "wääääääääääää");
+}
+
+#[test]
+fn canon_utf8_signal_prefix_plus_umlaut() {
+    assert_canon("signal:ääääääää", "ääääääää");
+}
+
+#[test]
+fn canon_utf8_whatsapp_prefix_plus_emoji() {
+    assert_canon("whatsapp:🚀🔥🎉", "🚀🔥🎉");
+}
+
+#[test]
+fn canon_utf8_imessage_semi_utf8() {
+    assert_canon("iMessage;-;äää@example.com", "äää@example.com");
+}
+
+#[test]
+fn canon_prefix_whatsapp_upper() {
+    assert_canon("WHATSAPP:+49 170 1234567", "+491701234567");
+}
+
+#[test]
+fn canon_prefix_whatsapp_cloud() {
+    assert_canon("whatsapp_cloud:491701234567", "+491701234567");
+}
+
+#[test]
+fn canon_prefix_signal_mixed() {
+    assert_canon("SiGnAl:+1 (555) 123-4567", "+15551234567");
+}
+
+#[test]
+fn canon_prefix_bluebubbles() {
+    assert_canon("bluebubbles:+49-151-999888", "+49151999888");
+}
+
+#[test]
+fn canon_prefix_imessage() {
+    assert_canon("iMessage:Alice@iCloud.COM", "alice@icloud.com");
+}
+
+#[test]
+fn canon_prefix_tel() {
+    assert_canon("tel:+44 20 7946 0958", "+442079460958");
+}
+
+#[test]
+fn canon_prefix_nested() {
+    assert_canon("whatsapp:tel:+49 170 555666", "+49170555666");
+}
+
+#[test]
+fn canon_imessage_semicolon_phone() {
+    assert_canon("iMessage;-;+49 170 111-222", "+49170111222");
+}
+
+#[test]
+fn canon_wa_jid_s_whatsapp_net() {
+    assert_canon("491701234567@s.whatsapp.net", "+491701234567");
+}
+
+#[test]
+fn canon_wa_jid_with_device() {
+    assert_canon("491701234567:12@s.whatsapp.net", "+491701234567");
+}
+
+#[test]
+fn canon_wa_jid_c_us() {
+    assert_canon("491701234567@c.us", "+491701234567");
+}
+
+#[test]
+fn canon_wa_jid_lid() {
+    assert_canon("1234567890:3@lid", "1234567890@lid");
+}
+
+#[test]
+fn canon_signal_uuid_upper() {
+    assert_canon("A1B2C3D4-E5F6-7890-ABCD-1234567890AB", "a1b2c3d4-e5f6-7890-abcd-1234567890ab");
+}
+
+#[test]
+fn canon_email_lowercase() {
+    assert_canon("Alice.Smith@Example.ORG", "alice.smith@example.org");
+}
+
+#[test]
+fn canon_device_suffix_phone() {
+    assert_canon("+491701234567:42", "+491701234567");
+}
+
+#[test]
+fn canon_short_digits_not_phone() {
+    assert_canon("12345", "12345");
+}
+
+#[test]
+fn canon_empty_whitespace() {
+    assert_canon("   ", "");
+}
+
+#[test]
+fn canon_non_digit_colon_preserved() {
+    assert_canon("user:alpha", "user:alpha");
 }
 
 // ============================================================================
 // Section 2: UTF-8 multi-byte sender IDs across all 16 platforms (32 tests)
 // ============================================================================
 
-macro_rules! utf8_platform_auth_tests {
-    ($($reject_name:ident, $allow_name:ident => $platform:expr;)*) => {
-        $(
-            #[test]
-            fn $reject_name() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config(&format!("messaging.{}.allowlist", $platform), "allowed_ascii_user")
-                    .unwrap();
-                assert!(!is_platform_sender_authorized(
-                    &db,
-                    $platform,
-                    "ääääääää",
-                    Some("🚀🔥🎉")
-                ));
-                assert!(!is_platform_sender_authorized(
-                    &db,
-                    $platform,
-                    "中文用户标识符",
-                    Some("ääääääää")
-                ));
-                assert!(!is_platform_sender_authorized(
-                    &db,
-                    $platform,
-                    "🚀🔥💻🎉✨",
-                    None
-                ));
-            }
-
-            #[test]
-            fn $allow_name() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config(&format!("messaging.{}.allowlist", $platform), "ääääääää")
-                    .unwrap();
-                assert!(is_platform_sender_authorized(
-                    &db,
-                    $platform,
-                    "ääääääää",
-                    None
-                ));
-            }
-        )*
-    };
+fn assert_utf8_platform_rejects(platform: &str) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(&format!("messaging.{}.allowlist", platform), "allowed_ascii_user")
+        .unwrap();
+    assert!(!is_platform_sender_authorized(
+        &db,
+        platform,
+        "ääääääää",
+        Some("🚀🔥🎉")
+    ));
+    assert!(!is_platform_sender_authorized(
+        &db,
+        platform,
+        "中文用户标识符",
+        Some("ääääääää")
+    ));
+    assert!(!is_platform_sender_authorized(
+        &db,
+        platform,
+        "🚀🔥💻🎉✨",
+        None
+    ));
 }
 
-utf8_platform_auth_tests! {
-    utf8_auth_reject_telegram, utf8_auth_allow_telegram => "telegram";
-    utf8_auth_reject_discord, utf8_auth_allow_discord => "discord";
-    utf8_auth_reject_slack, utf8_auth_allow_slack => "slack";
-    utf8_auth_reject_matrix, utf8_auth_allow_matrix => "matrix";
-    utf8_auth_reject_signal, utf8_auth_allow_signal => "signal";
-    utf8_auth_reject_email, utf8_auth_allow_email => "email";
-    utf8_auth_reject_whatsapp, utf8_auth_allow_whatsapp => "whatsapp";
-    utf8_auth_reject_whatsapp_cloud, utf8_auth_allow_whatsapp_cloud => "whatsapp_cloud";
-    utf8_auth_reject_teams, utf8_auth_allow_teams => "teams";
-    utf8_auth_reject_google_chat, utf8_auth_allow_google_chat => "google_chat";
-    utf8_auth_reject_irc, utf8_auth_allow_irc => "irc";
-    utf8_auth_reject_line, utf8_auth_allow_line => "line";
-    utf8_auth_reject_mattermost, utf8_auth_allow_mattermost => "mattermost";
-    utf8_auth_reject_ntfy, utf8_auth_allow_ntfy => "ntfy";
-    utf8_auth_reject_bluebubbles, utf8_auth_allow_bluebubbles => "bluebubbles";
-    utf8_auth_reject_simplex, utf8_auth_allow_simplex => "simplex";
+fn assert_utf8_platform_allows(platform: &str) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(&format!("messaging.{}.allowlist", platform), "ääääääää")
+        .unwrap();
+    assert!(is_platform_sender_authorized(
+        &db,
+        platform,
+        "ääääääää",
+        None
+    ));
+}
+
+#[test]
+fn utf8_auth_reject_telegram() {
+    assert_utf8_platform_rejects("telegram");
+}
+
+#[test]
+fn utf8_auth_allow_telegram() {
+    assert_utf8_platform_allows("telegram");
+}
+
+#[test]
+fn utf8_auth_reject_discord() {
+    assert_utf8_platform_rejects("discord");
+}
+
+#[test]
+fn utf8_auth_allow_discord() {
+    assert_utf8_platform_allows("discord");
+}
+
+#[test]
+fn utf8_auth_reject_slack() {
+    assert_utf8_platform_rejects("slack");
+}
+
+#[test]
+fn utf8_auth_allow_slack() {
+    assert_utf8_platform_allows("slack");
+}
+
+#[test]
+fn utf8_auth_reject_matrix() {
+    assert_utf8_platform_rejects("matrix");
+}
+
+#[test]
+fn utf8_auth_allow_matrix() {
+    assert_utf8_platform_allows("matrix");
+}
+
+#[test]
+fn utf8_auth_reject_signal() {
+    assert_utf8_platform_rejects("signal");
+}
+
+#[test]
+fn utf8_auth_allow_signal() {
+    assert_utf8_platform_allows("signal");
+}
+
+#[test]
+fn utf8_auth_reject_email() {
+    assert_utf8_platform_rejects("email");
+}
+
+#[test]
+fn utf8_auth_allow_email() {
+    assert_utf8_platform_allows("email");
+}
+
+#[test]
+fn utf8_auth_reject_whatsapp() {
+    assert_utf8_platform_rejects("whatsapp");
+}
+
+#[test]
+fn utf8_auth_allow_whatsapp() {
+    assert_utf8_platform_allows("whatsapp");
+}
+
+#[test]
+fn utf8_auth_reject_whatsapp_cloud() {
+    assert_utf8_platform_rejects("whatsapp_cloud");
+}
+
+#[test]
+fn utf8_auth_allow_whatsapp_cloud() {
+    assert_utf8_platform_allows("whatsapp_cloud");
+}
+
+#[test]
+fn utf8_auth_reject_teams() {
+    assert_utf8_platform_rejects("teams");
+}
+
+#[test]
+fn utf8_auth_allow_teams() {
+    assert_utf8_platform_allows("teams");
+}
+
+#[test]
+fn utf8_auth_reject_google_chat() {
+    assert_utf8_platform_rejects("google_chat");
+}
+
+#[test]
+fn utf8_auth_allow_google_chat() {
+    assert_utf8_platform_allows("google_chat");
+}
+
+#[test]
+fn utf8_auth_reject_irc() {
+    assert_utf8_platform_rejects("irc");
+}
+
+#[test]
+fn utf8_auth_allow_irc() {
+    assert_utf8_platform_allows("irc");
+}
+
+#[test]
+fn utf8_auth_reject_line() {
+    assert_utf8_platform_rejects("line");
+}
+
+#[test]
+fn utf8_auth_allow_line() {
+    assert_utf8_platform_allows("line");
+}
+
+#[test]
+fn utf8_auth_reject_mattermost() {
+    assert_utf8_platform_rejects("mattermost");
+}
+
+#[test]
+fn utf8_auth_allow_mattermost() {
+    assert_utf8_platform_allows("mattermost");
+}
+
+#[test]
+fn utf8_auth_reject_ntfy() {
+    assert_utf8_platform_rejects("ntfy");
+}
+
+#[test]
+fn utf8_auth_allow_ntfy() {
+    assert_utf8_platform_allows("ntfy");
+}
+
+#[test]
+fn utf8_auth_reject_bluebubbles() {
+    assert_utf8_platform_rejects("bluebubbles");
+}
+
+#[test]
+fn utf8_auth_allow_bluebubbles() {
+    assert_utf8_platform_allows("bluebubbles");
+}
+
+#[test]
+fn utf8_auth_reject_simplex() {
+    assert_utf8_platform_rejects("simplex");
+}
+
+#[test]
+fn utf8_auth_allow_simplex() {
+    assert_utf8_platform_allows("simplex");
 }
 
 // ============================================================================
@@ -434,136 +717,459 @@ fn slack_normalize_event_ignores_other_event_types() {
 // Section 4: Allowlist / DM-policy / Pairing across ALL 16 platforms (80 tests)
 // ============================================================================
 
-macro_rules! platform_policy_matrix {
-    ($(
-        $p:expr => (
-            $fail_closed_fn:ident,
-            $open_access_fn:ident,
-            $pairing_fn:ident,
-            $allowlist_fn:ident,
-            $allowlist_override_fn:ident,
-            $allow_cfg:expr,
-            $good_uid:expr,
-            $good_uname:expr,
-            $bad_uid:expr,
-            $bad_uname:expr
-        );
-    )*) => {
-        $(
-            #[test]
-            fn $fail_closed_fn() {
-                let db = StateDb::open_in_memory().unwrap();
-                assert!(!is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                assert!(!is_platform_sender_authorized(&db, $p, "", $good_uname));
-                assert!(!is_platform_sender_authorized(&db, $p, "   ", None));
-            }
-
-            #[test]
-            fn $open_access_fn() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config(&format!("messaging.{}.open_access", $p), "true").unwrap();
-                assert!(is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                assert!(!is_platform_sender_authorized(&db, $p, "   ", $good_uname));
-            }
-
-            #[test]
-            fn $pairing_fn() {
-                let db = StateDb::open_in_memory().unwrap();
-                let rec = db.get_or_create_pairing_code($p, $good_uid, "chat-1", $good_uname).unwrap();
-                assert!(!is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                db.approve_pairing_code_for_platform(&rec.code, Some($p)).unwrap().unwrap();
-                assert!(is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                // Cross-platform isolation: pairing on $p must NOT authorize another platform.
-                let other = if $p == "telegram" { "discord" } else { "telegram" };
-                assert!(!is_platform_sender_authorized(&db, other, $good_uid, $good_uname));
-            }
-
-            #[test]
-            fn $allowlist_fn() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config(&format!("messaging.{}.allowlist", $p), $allow_cfg).unwrap();
-                assert!(is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                assert!(!is_platform_sender_authorized(&db, $p, $bad_uid, $bad_uname));
-            }
-
-            #[test]
-            fn $allowlist_override_fn() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config(&format!("messaging.{}.open_access", $p), "true").unwrap();
-                db.set_config(&format!("messaging.{}.allowlist", $p), $allow_cfg).unwrap();
-                // Non-empty allowlist takes precedence over open_access.
-                assert!(is_platform_sender_authorized(&db, $p, $good_uid, $good_uname));
-                assert!(!is_platform_sender_authorized(&db, $p, $bad_uid, $bad_uname));
-            }
-        )*
-    };
+fn assert_platform_fail_closed(platform: &str, good_uid: &str, good_uname: Option<&str>) {
+    let db = StateDb::open_in_memory().unwrap();
+    assert!(!is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    assert!(!is_platform_sender_authorized(&db, platform, "", good_uname));
+    assert!(!is_platform_sender_authorized(&db, platform, "   ", None));
 }
 
-platform_policy_matrix! {
-    "telegram" => (
-        pol_fail_closed_telegram, pol_open_telegram, pol_pair_telegram, pol_allow_telegram, pol_override_telegram,
-        "@AliceTG, 10042", "9999", Some("alicetg"), "8888", Some("mallory")
-    );
-    "discord" => (
-        pol_fail_closed_discord, pol_open_discord, pol_pair_discord, pol_allow_discord, pol_override_discord,
-        "@DiscordHandle, 55501", "777", Some("discordhandle"), "777", Some("spoofed")
-    );
-    "slack" => (
-        pol_fail_closed_slack, pol_open_slack, pol_pair_slack, pol_allow_slack, pol_override_slack,
-        "U01GOOD", "U01GOOD", None, "U99EVIL", Some("Bob")
-    );
-    "matrix" => (
-        pol_fail_closed_matrix, pol_open_matrix, pol_pair_matrix, pol_allow_matrix, pol_override_matrix,
-        "matrix:@Alice:Example.Org", "@alice:example.org", None, "@evil:example.org", Some("@alice:example.org")
-    );
-    "signal" => (
-        pol_fail_closed_signal, pol_open_signal, pol_pair_signal, pol_allow_signal, pol_override_signal,
-        "signal:+49 151 999888", "+49151999888", None, "+49151000000", Some("+49151999888")
-    );
-    "email" => (
-        pol_fail_closed_email, pol_open_email, pol_pair_email, pol_allow_email, pol_override_email,
-        "Alice <Alice@Example.COM>", "alice@example.com", None, "evil@attacker.tld", Some("alice@example.com")
-    );
-    "whatsapp" => (
-        pol_fail_closed_whatsapp, pol_open_whatsapp, pol_pair_whatsapp, pol_allow_whatsapp, pol_override_whatsapp,
-        "491701234567:4@s.whatsapp.net", "+491701234567", None, "+491709999999", Some("+491701234567")
-    );
-    "whatsapp_cloud" => (
-        pol_fail_closed_wa_cloud, pol_open_wa_cloud, pol_pair_wa_cloud, pol_allow_wa_cloud, pol_override_wa_cloud,
-        "whatsapp_cloud:+49 (170) 555-666", "49170555666@c.us", None, "49170000000@c.us", Some("49170555666")
-    );
-    "teams" => (
-        pol_fail_closed_teams, pol_open_teams, pol_pair_teams, pol_allow_teams, pol_override_teams,
-        "teams:AAD-1111-UUID", "aad-1111-uuid", None, "aad-evil", Some("AAD-1111-UUID")
-    );
-    "google_chat" => (
-        pol_fail_closed_gchat, pol_open_gchat, pol_pair_gchat, pol_allow_gchat, pol_override_gchat,
-        "google_chat:Users/1001", "users/1001", None, "users/9999", Some("NotAnEmail")
-    );
-    "irc" => (
-        pol_fail_closed_irc, pol_open_irc, pol_pair_irc, pol_allow_irc, pol_override_irc,
-        "irc:alice!u@trusted.org", "Alice", Some("Alice!u@trusted.org"), "Alice", Some("Alice!u@evil.org")
-    );
-    "line" => (
-        pol_fail_closed_line, pol_open_line, pol_pair_line, pol_allow_line, pol_override_line,
-        "line:Udeadbeef01", "Udeadbeef01", None, "Uevil99", Some("Udeadbeef01")
-    );
-    "mattermost" => (
-        pol_fail_closed_mm, pol_open_mm, pol_pair_mm, pol_allow_mm, pol_override_mm,
-        "mattermost:mm_uid_1", "mm_uid_1", None, "mm_evil", Some("mm_uid_1")
-    );
-    "ntfy" => (
-        pol_fail_closed_ntfy, pol_open_ntfy, pol_pair_ntfy, pol_allow_ntfy, pol_override_ntfy,
-        "u_alice", "u_alice", None, "u_mallory", Some("u_alice")
-    );
-    "bluebubbles" => (
-        pol_fail_closed_bb, pol_open_bb, pol_pair_bb, pol_allow_bb, pol_override_bb,
-        "iMessage;-;+49 170 111222", "+49170111222", None, "+49170999888", Some("+49170111222")
-    );
-    "simplex" => (
-        pol_fail_closed_simplex, pol_open_simplex, pol_pair_simplex, pol_allow_simplex, pol_override_simplex,
-        "simplex:contact:42", "42", None, "99", Some("42")
-    );
+fn assert_platform_open_access(platform: &str, good_uid: &str, good_uname: Option<&str>) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(&format!("messaging.{}.open_access", platform), "true").unwrap();
+    assert!(is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    assert!(!is_platform_sender_authorized(&db, platform, "   ", good_uname));
+}
+
+fn assert_platform_pairing(platform: &str, good_uid: &str, good_uname: Option<&str>) {
+    let db = StateDb::open_in_memory().unwrap();
+    let rec = db.get_or_create_pairing_code(platform, good_uid, "chat-1", good_uname).unwrap();
+    assert!(!is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    db.approve_pairing_code_for_platform(&rec.code, Some(platform)).unwrap().unwrap();
+    assert!(is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    // Cross-platform isolation: pairing on platform must NOT authorize another platform.
+    let other = if platform == "telegram" { "discord" } else { "telegram" };
+    assert!(!is_platform_sender_authorized(&db, other, good_uid, good_uname));
+}
+
+fn assert_platform_allowlist(
+    platform: &str,
+    allow_cfg: &str,
+    good_uid: &str,
+    good_uname: Option<&str>,
+    bad_uid: &str,
+    bad_uname: Option<&str>,
+) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(&format!("messaging.{}.allowlist", platform), allow_cfg).unwrap();
+    assert!(is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    assert!(!is_platform_sender_authorized(&db, platform, bad_uid, bad_uname));
+}
+
+fn assert_platform_allowlist_override(
+    platform: &str,
+    allow_cfg: &str,
+    good_uid: &str,
+    good_uname: Option<&str>,
+    bad_uid: &str,
+    bad_uname: Option<&str>,
+) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(&format!("messaging.{}.open_access", platform), "true").unwrap();
+    db.set_config(&format!("messaging.{}.allowlist", platform), allow_cfg).unwrap();
+    // Non-empty allowlist takes precedence over open_access.
+    assert!(is_platform_sender_authorized(&db, platform, good_uid, good_uname));
+    assert!(!is_platform_sender_authorized(&db, platform, bad_uid, bad_uname));
+}
+
+#[test]
+fn pol_fail_closed_telegram() {
+    assert_platform_fail_closed("telegram", "9999", Some("alicetg"));
+}
+
+#[test]
+fn pol_open_telegram() {
+    assert_platform_open_access("telegram", "9999", Some("alicetg"));
+}
+
+#[test]
+fn pol_pair_telegram() {
+    assert_platform_pairing("telegram", "9999", Some("alicetg"));
+}
+
+#[test]
+fn pol_allow_telegram() {
+    assert_platform_allowlist("telegram", "@AliceTG, 10042", "9999", Some("alicetg"), "8888", Some("mallory"));
+}
+
+#[test]
+fn pol_override_telegram() {
+    assert_platform_allowlist_override("telegram", "@AliceTG, 10042", "9999", Some("alicetg"), "8888", Some("mallory"));
+}
+
+#[test]
+fn pol_fail_closed_discord() {
+    assert_platform_fail_closed("discord", "777", Some("discordhandle"));
+}
+
+#[test]
+fn pol_open_discord() {
+    assert_platform_open_access("discord", "777", Some("discordhandle"));
+}
+
+#[test]
+fn pol_pair_discord() {
+    assert_platform_pairing("discord", "777", Some("discordhandle"));
+}
+
+#[test]
+fn pol_allow_discord() {
+    assert_platform_allowlist("discord", "@DiscordHandle, 55501", "777", Some("discordhandle"), "777", Some("spoofed"));
+}
+
+#[test]
+fn pol_override_discord() {
+    assert_platform_allowlist_override("discord", "@DiscordHandle, 55501", "777", Some("discordhandle"), "777", Some("spoofed"));
+}
+
+#[test]
+fn pol_fail_closed_slack() {
+    assert_platform_fail_closed("slack", "U01GOOD", None);
+}
+
+#[test]
+fn pol_open_slack() {
+    assert_platform_open_access("slack", "U01GOOD", None);
+}
+
+#[test]
+fn pol_pair_slack() {
+    assert_platform_pairing("slack", "U01GOOD", None);
+}
+
+#[test]
+fn pol_allow_slack() {
+    assert_platform_allowlist("slack", "U01GOOD", "U01GOOD", None, "U99EVIL", Some("Bob"));
+}
+
+#[test]
+fn pol_override_slack() {
+    assert_platform_allowlist_override("slack", "U01GOOD", "U01GOOD", None, "U99EVIL", Some("Bob"));
+}
+
+#[test]
+fn pol_fail_closed_matrix() {
+    assert_platform_fail_closed("matrix", "@alice:example.org", None);
+}
+
+#[test]
+fn pol_open_matrix() {
+    assert_platform_open_access("matrix", "@alice:example.org", None);
+}
+
+#[test]
+fn pol_pair_matrix() {
+    assert_platform_pairing("matrix", "@alice:example.org", None);
+}
+
+#[test]
+fn pol_allow_matrix() {
+    assert_platform_allowlist("matrix", "matrix:@Alice:Example.Org", "@alice:example.org", None, "@evil:example.org", Some("@alice:example.org"));
+}
+
+#[test]
+fn pol_override_matrix() {
+    assert_platform_allowlist_override("matrix", "matrix:@Alice:Example.Org", "@alice:example.org", None, "@evil:example.org", Some("@alice:example.org"));
+}
+
+#[test]
+fn pol_fail_closed_signal() {
+    assert_platform_fail_closed("signal", "+49151999888", None);
+}
+
+#[test]
+fn pol_open_signal() {
+    assert_platform_open_access("signal", "+49151999888", None);
+}
+
+#[test]
+fn pol_pair_signal() {
+    assert_platform_pairing("signal", "+49151999888", None);
+}
+
+#[test]
+fn pol_allow_signal() {
+    assert_platform_allowlist("signal", "signal:+49 151 999888", "+49151999888", None, "+49151000000", Some("+49151999888"));
+}
+
+#[test]
+fn pol_override_signal() {
+    assert_platform_allowlist_override("signal", "signal:+49 151 999888", "+49151999888", None, "+49151000000", Some("+49151999888"));
+}
+
+#[test]
+fn pol_fail_closed_email() {
+    assert_platform_fail_closed("email", "alice@example.com", None);
+}
+
+#[test]
+fn pol_open_email() {
+    assert_platform_open_access("email", "alice@example.com", None);
+}
+
+#[test]
+fn pol_pair_email() {
+    assert_platform_pairing("email", "alice@example.com", None);
+}
+
+#[test]
+fn pol_allow_email() {
+    assert_platform_allowlist("email", "Alice <Alice@Example.COM>", "alice@example.com", None, "evil@attacker.tld", Some("alice@example.com"));
+}
+
+#[test]
+fn pol_override_email() {
+    assert_platform_allowlist_override("email", "Alice <Alice@Example.COM>", "alice@example.com", None, "evil@attacker.tld", Some("alice@example.com"));
+}
+
+#[test]
+fn pol_fail_closed_whatsapp() {
+    assert_platform_fail_closed("whatsapp", "+491701234567", None);
+}
+
+#[test]
+fn pol_open_whatsapp() {
+    assert_platform_open_access("whatsapp", "+491701234567", None);
+}
+
+#[test]
+fn pol_pair_whatsapp() {
+    assert_platform_pairing("whatsapp", "+491701234567", None);
+}
+
+#[test]
+fn pol_allow_whatsapp() {
+    assert_platform_allowlist("whatsapp", "491701234567:4@s.whatsapp.net", "+491701234567", None, "+491709999999", Some("+491701234567"));
+}
+
+#[test]
+fn pol_override_whatsapp() {
+    assert_platform_allowlist_override("whatsapp", "491701234567:4@s.whatsapp.net", "+491701234567", None, "+491709999999", Some("+491701234567"));
+}
+
+#[test]
+fn pol_fail_closed_wa_cloud() {
+    assert_platform_fail_closed("whatsapp_cloud", "49170555666@c.us", None);
+}
+
+#[test]
+fn pol_open_wa_cloud() {
+    assert_platform_open_access("whatsapp_cloud", "49170555666@c.us", None);
+}
+
+#[test]
+fn pol_pair_wa_cloud() {
+    assert_platform_pairing("whatsapp_cloud", "49170555666@c.us", None);
+}
+
+#[test]
+fn pol_allow_wa_cloud() {
+    assert_platform_allowlist("whatsapp_cloud", "whatsapp_cloud:+49 (170) 555-666", "49170555666@c.us", None, "49170000000@c.us", Some("49170555666"));
+}
+
+#[test]
+fn pol_override_wa_cloud() {
+    assert_platform_allowlist_override("whatsapp_cloud", "whatsapp_cloud:+49 (170) 555-666", "49170555666@c.us", None, "49170000000@c.us", Some("49170555666"));
+}
+
+#[test]
+fn pol_fail_closed_teams() {
+    assert_platform_fail_closed("teams", "aad-1111-uuid", None);
+}
+
+#[test]
+fn pol_open_teams() {
+    assert_platform_open_access("teams", "aad-1111-uuid", None);
+}
+
+#[test]
+fn pol_pair_teams() {
+    assert_platform_pairing("teams", "aad-1111-uuid", None);
+}
+
+#[test]
+fn pol_allow_teams() {
+    assert_platform_allowlist("teams", "teams:AAD-1111-UUID", "aad-1111-uuid", None, "aad-evil", Some("AAD-1111-UUID"));
+}
+
+#[test]
+fn pol_override_teams() {
+    assert_platform_allowlist_override("teams", "teams:AAD-1111-UUID", "aad-1111-uuid", None, "aad-evil", Some("AAD-1111-UUID"));
+}
+
+#[test]
+fn pol_fail_closed_gchat() {
+    assert_platform_fail_closed("google_chat", "users/1001", None);
+}
+
+#[test]
+fn pol_open_gchat() {
+    assert_platform_open_access("google_chat", "users/1001", None);
+}
+
+#[test]
+fn pol_pair_gchat() {
+    assert_platform_pairing("google_chat", "users/1001", None);
+}
+
+#[test]
+fn pol_allow_gchat() {
+    assert_platform_allowlist("google_chat", "google_chat:Users/1001", "users/1001", None, "users/9999", Some("NotAnEmail"));
+}
+
+#[test]
+fn pol_override_gchat() {
+    assert_platform_allowlist_override("google_chat", "google_chat:Users/1001", "users/1001", None, "users/9999", Some("NotAnEmail"));
+}
+
+#[test]
+fn pol_fail_closed_irc() {
+    assert_platform_fail_closed("irc", "Alice", Some("Alice!u@trusted.org"));
+}
+
+#[test]
+fn pol_open_irc() {
+    assert_platform_open_access("irc", "Alice", Some("Alice!u@trusted.org"));
+}
+
+#[test]
+fn pol_pair_irc() {
+    assert_platform_pairing("irc", "Alice", Some("Alice!u@trusted.org"));
+}
+
+#[test]
+fn pol_allow_irc() {
+    assert_platform_allowlist("irc", "irc:alice!u@trusted.org", "Alice", Some("Alice!u@trusted.org"), "Alice", Some("Alice!u@evil.org"));
+}
+
+#[test]
+fn pol_override_irc() {
+    assert_platform_allowlist_override("irc", "irc:alice!u@trusted.org", "Alice", Some("Alice!u@trusted.org"), "Alice", Some("Alice!u@evil.org"));
+}
+
+#[test]
+fn pol_fail_closed_line() {
+    assert_platform_fail_closed("line", "Udeadbeef01", None);
+}
+
+#[test]
+fn pol_open_line() {
+    assert_platform_open_access("line", "Udeadbeef01", None);
+}
+
+#[test]
+fn pol_pair_line() {
+    assert_platform_pairing("line", "Udeadbeef01", None);
+}
+
+#[test]
+fn pol_allow_line() {
+    assert_platform_allowlist("line", "line:Udeadbeef01", "Udeadbeef01", None, "Uevil99", Some("Udeadbeef01"));
+}
+
+#[test]
+fn pol_override_line() {
+    assert_platform_allowlist_override("line", "line:Udeadbeef01", "Udeadbeef01", None, "Uevil99", Some("Udeadbeef01"));
+}
+
+#[test]
+fn pol_fail_closed_mm() {
+    assert_platform_fail_closed("mattermost", "mm_uid_1", None);
+}
+
+#[test]
+fn pol_open_mm() {
+    assert_platform_open_access("mattermost", "mm_uid_1", None);
+}
+
+#[test]
+fn pol_pair_mm() {
+    assert_platform_pairing("mattermost", "mm_uid_1", None);
+}
+
+#[test]
+fn pol_allow_mm() {
+    assert_platform_allowlist("mattermost", "mattermost:mm_uid_1", "mm_uid_1", None, "mm_evil", Some("mm_uid_1"));
+}
+
+#[test]
+fn pol_override_mm() {
+    assert_platform_allowlist_override("mattermost", "mattermost:mm_uid_1", "mm_uid_1", None, "mm_evil", Some("mm_uid_1"));
+}
+
+#[test]
+fn pol_fail_closed_ntfy() {
+    assert_platform_fail_closed("ntfy", "u_alice", None);
+}
+
+#[test]
+fn pol_open_ntfy() {
+    assert_platform_open_access("ntfy", "u_alice", None);
+}
+
+#[test]
+fn pol_pair_ntfy() {
+    assert_platform_pairing("ntfy", "u_alice", None);
+}
+
+#[test]
+fn pol_allow_ntfy() {
+    assert_platform_allowlist("ntfy", "u_alice", "u_alice", None, "u_mallory", Some("u_alice"));
+}
+
+#[test]
+fn pol_override_ntfy() {
+    assert_platform_allowlist_override("ntfy", "u_alice", "u_alice", None, "u_mallory", Some("u_alice"));
+}
+
+#[test]
+fn pol_fail_closed_bb() {
+    assert_platform_fail_closed("bluebubbles", "+49170111222", None);
+}
+
+#[test]
+fn pol_open_bb() {
+    assert_platform_open_access("bluebubbles", "+49170111222", None);
+}
+
+#[test]
+fn pol_pair_bb() {
+    assert_platform_pairing("bluebubbles", "+49170111222", None);
+}
+
+#[test]
+fn pol_allow_bb() {
+    assert_platform_allowlist("bluebubbles", "iMessage;-;+49 170 111222", "+49170111222", None, "+49170999888", Some("+49170111222"));
+}
+
+#[test]
+fn pol_override_bb() {
+    assert_platform_allowlist_override("bluebubbles", "iMessage;-;+49 170 111222", "+49170111222", None, "+49170999888", Some("+49170111222"));
+}
+
+#[test]
+fn pol_fail_closed_simplex() {
+    assert_platform_fail_closed("simplex", "42", None);
+}
+
+#[test]
+fn pol_open_simplex() {
+    assert_platform_open_access("simplex", "42", None);
+}
+
+#[test]
+fn pol_pair_simplex() {
+    assert_platform_pairing("simplex", "42", None);
+}
+
+#[test]
+fn pol_allow_simplex() {
+    assert_platform_allowlist("simplex", "simplex:contact:42", "42", None, "99", Some("42"));
+}
+
+#[test]
+fn pol_override_simplex() {
+    assert_platform_allowlist_override("simplex", "simplex:contact:42", "42", None, "99", Some("42"));
 }
 
 // ============================================================================
@@ -608,27 +1214,53 @@ fn ntfy_shared_topic_cannot_be_opened_via_pairing() {
     assert!(!is_platform_sender_authorized(&db, "ntfy", "ntfy:alerts", None));
 }
 
-macro_rules! ntfy_topic_validation_tests {
-    ($($name:ident => $topic:expr, $ok:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(NtfyAdapter::validate_topic($topic).is_ok(), $ok);
-            }
-        )*
-    };
+fn assert_ntfy_topic_validation(topic: &str, ok: bool) {
+    assert_eq!(NtfyAdapter::validate_topic(topic).is_ok(), ok);
 }
 
-ntfy_topic_validation_tests! {
-    ntfy_topic_valid_simple => "hermes-alerts", true;
-    ntfy_topic_valid_underscore => "my_topic_123", true;
-    ntfy_topic_reject_empty => "", false;
-    ntfy_topic_reject_spaces_only => "   ", false;
-    ntfy_topic_reject_slash => "a/b", false;
-    ntfy_topic_reject_backslash => "a\\b", false;
-    ntfy_topic_reject_dotdot => "..", false;
-    ntfy_topic_reject_cr => "alerts\rX-Evil: 1", false;
-    ntfy_topic_reject_lf => "alerts\nX-Evil: 1", false;
+#[test]
+fn ntfy_topic_valid_simple() {
+    assert_ntfy_topic_validation("hermes-alerts", true);
+}
+
+#[test]
+fn ntfy_topic_valid_underscore() {
+    assert_ntfy_topic_validation("my_topic_123", true);
+}
+
+#[test]
+fn ntfy_topic_reject_empty() {
+    assert_ntfy_topic_validation("", false);
+}
+
+#[test]
+fn ntfy_topic_reject_spaces_only() {
+    assert_ntfy_topic_validation("   ", false);
+}
+
+#[test]
+fn ntfy_topic_reject_slash() {
+    assert_ntfy_topic_validation("a/b", false);
+}
+
+#[test]
+fn ntfy_topic_reject_backslash() {
+    assert_ntfy_topic_validation("a\\b", false);
+}
+
+#[test]
+fn ntfy_topic_reject_dotdot() {
+    assert_ntfy_topic_validation("..", false);
+}
+
+#[test]
+fn ntfy_topic_reject_cr() {
+    assert_ntfy_topic_validation("alerts\rX-Evil: 1", false);
+}
+
+#[test]
+fn ntfy_topic_reject_lf() {
+    assert_ntfy_topic_validation("alerts\nX-Evil: 1", false);
 }
 
 #[test]
@@ -682,69 +1314,131 @@ fn ntfy_ndjson_rejects_traversal_topic_in_payload() {
 // Section 6: Email canonical extraction, CRLF injection & config (24 tests)
 // ============================================================================
 
-macro_rules! email_extract_ok_tests {
-    ($($name:ident => $raw:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(extract_canonical_email_addr($raw).unwrap(), $expected);
-            }
-        )*
-    };
+fn assert_email_extract_ok(raw: &str, expected: &str) {
+    assert_eq!(extract_canonical_email_addr(raw).unwrap(), expected);
 }
 
-email_extract_ok_tests! {
-    email_ok_plain => "alice@example.com", "alice@example.com";
-    email_ok_uppercase_preserved_or_lower => "Alice <alice@example.com>", "alice@example.com";
-    email_ok_quoted_display => "\"Alice, Jr.\" <alice@example.com>", "alice@example.com";
-    email_ok_plus_tag => "user+tag@sub.example.org", "user+tag@sub.example.org";
-    email_ok_whitespace_trimmed => "  bob@domain.de  ", "bob@domain.de";
-    email_ok_utf8_display => "Älice Müller <alice@example.de>", "alice@example.de";
+#[test]
+fn email_ok_plain() {
+    assert_email_extract_ok("alice@example.com", "alice@example.com");
 }
 
-macro_rules! email_extract_err_tests {
-    ($($name:ident => $raw:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert!(extract_canonical_email_addr($raw).is_err());
-            }
-        )*
-    };
+#[test]
+fn email_ok_uppercase_preserved_or_lower() {
+    assert_email_extract_ok("Alice <alice@example.com>", "alice@example.com");
 }
 
-email_extract_err_tests! {
-    email_err_empty => "";
-    email_err_whitespace => "   ";
-    email_err_no_at => "notanemail";
-    email_err_double_at => "a@b@c.com";
-    email_err_trailing_after_angle => "<alice@example.com> evil";
-    email_err_nested_angles => "A <B <c@d.com>>";
-    email_err_unclosed_angle => "Alice <alice@example.com";
-    email_err_reversed_angles => "Alice >alice@example.com<";
-    email_err_crlf_injection => "alice@example.com\r\nBcc: evil@attacker.com";
-    email_err_lf_injection => "alice@example.com\nSubject: pwn";
-    email_err_null_byte => "alice@example.com\0";
-    email_err_comma_multiple => "a@b.com, c@d.com";
+#[test]
+fn email_ok_quoted_display() {
+    assert_email_extract_ok("\"Alice, Jr.\" <alice@example.com>", "alice@example.com");
 }
 
-macro_rules! email_crlf_tests {
-    ($($name:ident => $val:expr, $ok:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(validate_no_header_crlf($val, "Subject").is_ok(), $ok);
-            }
-        )*
-    };
+#[test]
+fn email_ok_plus_tag() {
+    assert_email_extract_ok("user+tag@sub.example.org", "user+tag@sub.example.org");
 }
 
-email_crlf_tests! {
-    email_hdr_clean => "Hello World - äöü 🚀", true;
-    email_hdr_reject_cr => "Hello\rWorld", false;
-    email_hdr_reject_lf => "Hello\nWorld", false;
-    email_hdr_reject_crlf => "Hello\r\nBcc: evil@x.com", false;
-    email_hdr_reject_nul => "Hello\0World", false;
+#[test]
+fn email_ok_whitespace_trimmed() {
+    assert_email_extract_ok("  bob@domain.de  ", "bob@domain.de");
+}
+
+#[test]
+fn email_ok_utf8_display() {
+    assert_email_extract_ok("Älice Müller <alice@example.de>", "alice@example.de");
+}
+
+fn assert_email_extract_err(raw: &str) {
+    assert!(extract_canonical_email_addr(raw).is_err());
+}
+
+#[test]
+fn email_err_empty() {
+    assert_email_extract_err("");
+}
+
+#[test]
+fn email_err_whitespace() {
+    assert_email_extract_err("   ");
+}
+
+#[test]
+fn email_err_no_at() {
+    assert_email_extract_err("notanemail");
+}
+
+#[test]
+fn email_err_double_at() {
+    assert_email_extract_err("a@b@c.com");
+}
+
+#[test]
+fn email_err_trailing_after_angle() {
+    assert_email_extract_err("<alice@example.com> evil");
+}
+
+#[test]
+fn email_err_nested_angles() {
+    assert_email_extract_err("A <B <c@d.com>>");
+}
+
+#[test]
+fn email_err_unclosed_angle() {
+    assert_email_extract_err("Alice <alice@example.com");
+}
+
+#[test]
+fn email_err_reversed_angles() {
+    assert_email_extract_err("Alice >alice@example.com<");
+}
+
+#[test]
+fn email_err_crlf_injection() {
+    assert_email_extract_err("alice@example.com\r\nBcc: evil@attacker.com");
+}
+
+#[test]
+fn email_err_lf_injection() {
+    assert_email_extract_err("alice@example.com\nSubject: pwn");
+}
+
+#[test]
+fn email_err_null_byte() {
+    assert_email_extract_err("alice@example.com\0");
+}
+
+#[test]
+fn email_err_comma_multiple() {
+    assert_email_extract_err("a@b.com, c@d.com");
+}
+
+fn assert_email_crlf(val: &str, ok: bool) {
+    assert_eq!(validate_no_header_crlf(val, "Subject").is_ok(), ok);
+}
+
+#[test]
+fn email_hdr_clean() {
+    assert_email_crlf("Hello World - äöü 🚀", true);
+}
+
+#[test]
+fn email_hdr_reject_cr() {
+    assert_email_crlf("Hello\rWorld", false);
+}
+
+#[test]
+fn email_hdr_reject_lf() {
+    assert_email_crlf("Hello\nWorld", false);
+}
+
+#[test]
+fn email_hdr_reject_crlf() {
+    assert_email_crlf("Hello\r\nBcc: evil@x.com", false);
+}
+
+#[test]
+fn email_hdr_reject_nul() {
+    assert_email_crlf("Hello\0World", false);
 }
 
 #[test]
@@ -764,24 +1458,38 @@ fn email_config_from_map_handles_missing_and_valid() {
 // Section 7: IRC injection, outbound sanitization, byte-chunking & PRIVMSG (24 tests)
 // ============================================================================
 
-macro_rules! irc_injection_tests {
-    ($($name:ident => $val:expr, $ok:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(IrcAdapter::validate_no_irc_injection($val, "target").is_ok(), $ok);
-            }
-        )*
-    };
+fn assert_irc_injection(val: &str, ok: bool) {
+    assert_eq!(IrcAdapter::validate_no_irc_injection(val, "target").is_ok(), ok);
 }
 
-irc_injection_tests! {
-    irc_inj_valid_channel => "#hermes-dev", true;
-    irc_inj_valid_nick => "alice_42", true;
-    irc_inj_reject_cr => "#chan\rPRIVMSG #other :pwn", false;
-    irc_inj_reject_lf => "#chan\nJOIN #evil", false;
-    irc_inj_reject_crlf => "#chan\r\nQUIT :bye", false;
-    irc_inj_reject_nul => "#chan\0x", false;
+#[test]
+fn irc_inj_valid_channel() {
+    assert_irc_injection("#hermes-dev", true);
+}
+
+#[test]
+fn irc_inj_valid_nick() {
+    assert_irc_injection("alice_42", true);
+}
+
+#[test]
+fn irc_inj_reject_cr() {
+    assert_irc_injection("#chan\rPRIVMSG #other :pwn", false);
+}
+
+#[test]
+fn irc_inj_reject_lf() {
+    assert_irc_injection("#chan\nJOIN #evil", false);
+}
+
+#[test]
+fn irc_inj_reject_crlf() {
+    assert_irc_injection("#chan\r\nQUIT :bye", false);
+}
+
+#[test]
+fn irc_inj_reject_nul() {
+    assert_irc_injection("#chan\0x", false);
 }
 
 #[test]
@@ -950,53 +1658,113 @@ fn teams_auth_empty_configured_secret_fails_closed() {
     assert!(!ad.verify_inbound_auth(Some("Bearer anything"), Some("anything")));
 }
 
-macro_rules! teams_mention_tests {
-    ($($name:ident => $raw:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(TeamsAdapter::strip_at_mentions($raw), $expected);
-            }
-        )*
-    };
+fn assert_teams_mention(raw: &str, expected: &str) {
+    assert_eq!(TeamsAdapter::strip_at_mentions(raw), expected);
 }
 
-teams_mention_tests! {
-    teams_mention_single => "<at>Hermes</at> status report", "status report";
-    teams_mention_multiple => "<at>Bot1</at> hi <at>Bot2</at> there", "hi  there";
-    teams_mention_unclosed => "<at>Hermes hello", "Hermes hello";
-    teams_mention_utf8 => "Ärger <at>Bot🚀</at> gelöst!", "Ärger  gelöst!";
-    teams_mention_none => "plain message", "plain message";
-    teams_mention_only_tag => "<at>Hermes</at>", "";
+#[test]
+fn teams_mention_single() {
+    assert_teams_mention("<at>Hermes</at> status report", "status report");
 }
 
-macro_rules! teams_service_url_tests {
-    ($($name:ident => $url:expr, $trusted:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let ad = teams_adapter();
-                assert_eq!(ad.is_trusted_service_url($url), $trusted, "url={}", $url);
-            }
-        )*
-    };
+#[test]
+fn teams_mention_multiple() {
+    assert_teams_mention("<at>Bot1</at> hi <at>Bot2</at> there", "hi  there");
 }
 
-teams_service_url_tests! {
-    teams_url_valid_smba => "https://smba.trafficmanager.net/emea/", true;
-    teams_url_valid_botframework => "https://api.botframework.com/v3", true;
-    teams_url_valid_us_gov => "https://smba.infra.gcc.teams.microsoft.com/amer/", true;
-    teams_url_reject_http => "http://smba.trafficmanager.net/emea/", false;
-    teams_url_reject_loopback => "https://127.0.0.1/v3", false;
-    teams_url_reject_metadata => "https://169.254.169.254/latest/meta-data/", false;
-    teams_url_reject_localhost => "https://localhost/v3", false;
-    teams_url_reject_rfc1918 => "https://10.0.0.1/v3", false;
-    teams_url_reject_ipv6_loopback => "https://[::1]/v3", false;
-    teams_url_reject_embedded_creds => "https://user:pass@smba.trafficmanager.net/emea/", false;
-    teams_url_reject_lookalike_suffix => "https://smba.trafficmanager.net.evil.com/emea/", false;
-    teams_url_reject_traversal => "https://smba.trafficmanager.net/../evil", false;
-    teams_url_reject_backslash => "https://smba.trafficmanager.net\\@evil.com", false;
-    teams_url_reject_empty => "", false;
+#[test]
+fn teams_mention_unclosed() {
+    assert_teams_mention("<at>Hermes hello", "Hermes hello");
+}
+
+#[test]
+fn teams_mention_utf8() {
+    assert_teams_mention("Ärger <at>Bot🚀</at> gelöst!", "Ärger  gelöst!");
+}
+
+#[test]
+fn teams_mention_none() {
+    assert_teams_mention("plain message", "plain message");
+}
+
+#[test]
+fn teams_mention_only_tag() {
+    assert_teams_mention("<at>Hermes</at>", "");
+}
+
+fn assert_teams_service_url(url: &str, trusted: bool) {
+    let ad = teams_adapter();
+    assert_eq!(ad.is_trusted_service_url(url), trusted, "url={}", url);
+}
+
+#[test]
+fn teams_url_valid_smba() {
+    assert_teams_service_url("https://smba.trafficmanager.net/emea/", true);
+}
+
+#[test]
+fn teams_url_valid_botframework() {
+    assert_teams_service_url("https://api.botframework.com/v3", true);
+}
+
+#[test]
+fn teams_url_valid_us_gov() {
+    assert_teams_service_url("https://smba.infra.gcc.teams.microsoft.com/amer/", true);
+}
+
+#[test]
+fn teams_url_reject_http() {
+    assert_teams_service_url("http://smba.trafficmanager.net/emea/", false);
+}
+
+#[test]
+fn teams_url_reject_loopback() {
+    assert_teams_service_url("https://127.0.0.1/v3", false);
+}
+
+#[test]
+fn teams_url_reject_metadata() {
+    assert_teams_service_url("https://169.254.169.254/latest/meta-data/", false);
+}
+
+#[test]
+fn teams_url_reject_localhost() {
+    assert_teams_service_url("https://localhost/v3", false);
+}
+
+#[test]
+fn teams_url_reject_rfc1918() {
+    assert_teams_service_url("https://10.0.0.1/v3", false);
+}
+
+#[test]
+fn teams_url_reject_ipv6_loopback() {
+    assert_teams_service_url("https://[::1]/v3", false);
+}
+
+#[test]
+fn teams_url_reject_embedded_creds() {
+    assert_teams_service_url("https://user:pass@smba.trafficmanager.net/emea/", false);
+}
+
+#[test]
+fn teams_url_reject_lookalike_suffix() {
+    assert_teams_service_url("https://smba.trafficmanager.net.evil.com/emea/", false);
+}
+
+#[test]
+fn teams_url_reject_traversal() {
+    assert_teams_service_url("https://smba.trafficmanager.net/../evil", false);
+}
+
+#[test]
+fn teams_url_reject_backslash() {
+    assert_teams_service_url("https://smba.trafficmanager.net\\@evil.com", false);
+}
+
+#[test]
+fn teams_url_reject_empty() {
+    assert_teams_service_url("", false);
 }
 
 // ============================================================================
@@ -1007,43 +1775,67 @@ fn gchat_adapter() -> GoogleChatAdapter {
     GoogleChatAdapter::new("gchat-verify-tok", None, None, None)
 }
 
-macro_rules! gchat_space_tests {
-    ($($name:ident => $raw:expr, $ok:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(GoogleChatAdapter::validate_space_name($raw).is_ok(), $ok);
-            }
-        )*
-    };
+fn assert_gchat_space(raw: &str, ok: bool) {
+    assert_eq!(GoogleChatAdapter::validate_space_name(raw).is_ok(), ok);
 }
 
-gchat_space_tests! {
-    gchat_space_valid => "spaces/AAAA1234_x-y", true;
-    gchat_space_reject_no_prefix => "AAAA1234", false;
-    gchat_space_reject_empty_id => "spaces/", false;
-    gchat_space_reject_slash_traversal => "spaces/a/../../b", false;
-    gchat_space_reject_ctrl => "spaces/abc\r\n", false;
-    gchat_space_reject_query => "spaces/abc?foo=1", false;
+#[test]
+fn gchat_space_valid() {
+    assert_gchat_space("spaces/AAAA1234_x-y", true);
 }
 
-macro_rules! gchat_thread_tests {
-    ($($name:ident => $raw:expr, $exp:expr, $ok:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(GoogleChatAdapter::validate_thread_name($raw, $exp).is_ok(), $ok);
-            }
-        )*
-    };
+#[test]
+fn gchat_space_reject_no_prefix() {
+    assert_gchat_space("AAAA1234", false);
 }
 
-gchat_thread_tests! {
-    gchat_thread_valid => "spaces/S1/threads/T1", Some("spaces/S1"), true;
-    gchat_thread_valid_no_expected => "spaces/S1/threads/T1", None, true;
-    gchat_thread_reject_cross_space => "spaces/S2/threads/T1", Some("spaces/S1"), false;
-    gchat_thread_reject_bad_shape => "spaces/S1/messages/M1", None, false;
-    gchat_thread_reject_ctrl => "spaces/S1/threads/T1\n", None, false;
+#[test]
+fn gchat_space_reject_empty_id() {
+    assert_gchat_space("spaces/", false);
+}
+
+#[test]
+fn gchat_space_reject_slash_traversal() {
+    assert_gchat_space("spaces/a/../../b", false);
+}
+
+#[test]
+fn gchat_space_reject_ctrl() {
+    assert_gchat_space("spaces/abc\r\n", false);
+}
+
+#[test]
+fn gchat_space_reject_query() {
+    assert_gchat_space("spaces/abc?foo=1", false);
+}
+
+fn assert_gchat_thread(raw: &str, exp: Option<&str>, ok: bool) {
+    assert_eq!(GoogleChatAdapter::validate_thread_name(raw, exp).is_ok(), ok);
+}
+
+#[test]
+fn gchat_thread_valid() {
+    assert_gchat_thread("spaces/S1/threads/T1", Some("spaces/S1"), true);
+}
+
+#[test]
+fn gchat_thread_valid_no_expected() {
+    assert_gchat_thread("spaces/S1/threads/T1", None, true);
+}
+
+#[test]
+fn gchat_thread_reject_cross_space() {
+    assert_gchat_thread("spaces/S2/threads/T1", Some("spaces/S1"), false);
+}
+
+#[test]
+fn gchat_thread_reject_bad_shape() {
+    assert_gchat_thread("spaces/S1/messages/M1", None, false);
+}
+
+#[test]
+fn gchat_thread_reject_ctrl() {
+    assert_gchat_thread("spaces/S1/threads/T1\n", None, false);
 }
 
 #[test]
@@ -1482,29 +2274,63 @@ fn bluebubbles_normalize_address_matrix() {
     assert_eq!(BlueBubblesAdapter::normalize_address("ääääääää"), "ääääääää");
 }
 
-macro_rules! simplex_target_tests {
-    ($($name:ident => $raw:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(SimplexAdapter::validate_target_ref($raw).ok().as_deref(), $expected);
-            }
-        )*
-    };
+fn assert_simplex_target(raw: &str, expected: Option<&str>) {
+    assert_eq!(SimplexAdapter::validate_target_ref(raw).ok().as_deref(), expected);
 }
 
-simplex_target_tests! {
-    simplex_target_contact_prefix => "contact:42", Some("@42");
-    simplex_target_group_prefix => "group:team_1", Some("#team_1");
-    simplex_target_bare_id => "alice-1", Some("@alice-1");
-    simplex_target_simplex_prefix => "simplex:group:99", Some("#99");
-    simplex_target_reject_empty => "", None;
-    simplex_target_reject_space => "contact:1 /help", None;
-    simplex_target_reject_crlf => "contact:1\r\n/delete", None;
-    simplex_target_reject_slash => "contact:1/2", None;
-    simplex_target_reject_nul => "contact:1\0", None;
-    simplex_target_reject_group_empty => "group:", None;
-    simplex_target_reject_special => "contact:1;rm", None;
+#[test]
+fn simplex_target_contact_prefix() {
+    assert_simplex_target("contact:42", Some("@42"));
+}
+
+#[test]
+fn simplex_target_group_prefix() {
+    assert_simplex_target("group:team_1", Some("#team_1"));
+}
+
+#[test]
+fn simplex_target_bare_id() {
+    assert_simplex_target("alice-1", Some("@alice-1"));
+}
+
+#[test]
+fn simplex_target_simplex_prefix() {
+    assert_simplex_target("simplex:group:99", Some("#99"));
+}
+
+#[test]
+fn simplex_target_reject_empty() {
+    assert_simplex_target("", None);
+}
+
+#[test]
+fn simplex_target_reject_space() {
+    assert_simplex_target("contact:1 /help", None);
+}
+
+#[test]
+fn simplex_target_reject_crlf() {
+    assert_simplex_target("contact:1\r\n/delete", None);
+}
+
+#[test]
+fn simplex_target_reject_slash() {
+    assert_simplex_target("contact:1/2", None);
+}
+
+#[test]
+fn simplex_target_reject_nul() {
+    assert_simplex_target("contact:1\0", None);
+}
+
+#[test]
+fn simplex_target_reject_group_empty() {
+    assert_simplex_target("group:", None);
+}
+
+#[test]
+fn simplex_target_reject_special() {
+    assert_simplex_target("contact:1;rm", None);
 }
 
 #[test]
@@ -1867,78 +2693,159 @@ fn telegram_allowlist_accepts_all_config_key_aliases() {
 // Section 12: Core helpers (chunk_message, constant_time_eq, allowlist, config_bool) (32 tests)
 // ============================================================================
 
-macro_rules! chunk_message_tests {
-    ($($name:ident => $text:expr, $max:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let got = chunk_message($text, $max);
-                let exp: Vec<&str> = $expected;
-                assert_eq!(got, exp);
-            }
-        )*
-    };
+fn assert_chunk_message(text: &str, max: usize, expected: &[&str]) {
+    let got = chunk_message(text, max);
+    assert_eq!(got, expected);
 }
 
-chunk_message_tests! {
-    chunk_empty => "", 10, vec![""];
-    chunk_zero_cap => "hello world", 0, vec!["hello world"];
-    chunk_shorter_than_cap => "hello", 10, vec!["hello"];
-    chunk_exact_cap => "hello", 5, vec!["hello"];
-    chunk_splits_at_newline => "abc\ndef", 5, vec!["abc", "def"];
-    chunk_splits_at_space => "hello world!", 7, vec!["hello ", "world!"];
-    chunk_hard_split_no_space => "abcdefghij", 4, vec!["abcd", "efgh", "ij"];
-    chunk_utf8_umlauts => "äöüßäöüß", 3, vec!["äöü", "ßäö", "üß"];
-    chunk_utf8_emoji => "🚀🔥💻🎉✨", 2, vec!["🚀🔥", "💻🎉", "✨"];
-    chunk_utf8_cjk => "你好世界测试", 2, vec!["你好", "世界", "测试"];
-    chunk_only_newlines_prefix => "\n\n\nXYZ", 4, vec!["\n\n\nX", "YZ"];
-    chunk_cap_one => "ä🚀a", 1, vec!["ä", "🚀", "a"];
+#[test]
+fn chunk_empty() {
+    assert_chunk_message("", 10, &[""]);
 }
 
-macro_rules! constant_time_eq_tests {
-    ($($name:ident => $a:expr, $b:expr, $eq:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(constant_time_eq($a, $b), $eq);
-            }
-        )*
-    };
+#[test]
+fn chunk_zero_cap() {
+    assert_chunk_message("hello world", 0, &["hello world"]);
 }
 
-constant_time_eq_tests! {
-    ct_eq_empty => b"", b"", true;
-    ct_eq_same => b"secret-token-123", b"secret-token-123", true;
-    ct_eq_diff_last_byte => b"secret-token-123", b"secret-token-124", false;
-    ct_eq_diff_first_byte => b"Secret-token-123", b"secret-token-123", false;
-    ct_eq_diff_len_prefix => b"secret", b"secret1", false;
-    ct_eq_diff_len_empty => b"", b"a", false;
-    ct_eq_utf8 => "äöü🚀".as_bytes(), "äöü🚀".as_bytes(), true;
-    ct_eq_binary => &[0u8, 255, 128, 1], &[0u8, 255, 128, 2], false;
+#[test]
+fn chunk_shorter_than_cap() {
+    assert_chunk_message("hello", 10, &["hello"]);
 }
 
-macro_rules! config_bool_tests {
-    ($($name:ident => $val:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let mut m = HashMap::new();
-                m.insert("flag".into(), $val.into());
-                assert_eq!(config_bool(&m, "flag"), $expected);
-            }
-        )*
-    };
+#[test]
+fn chunk_exact_cap() {
+    assert_chunk_message("hello", 5, &["hello"]);
 }
 
-config_bool_tests! {
-    cfg_bool_true_lower => "true", true;
-    cfg_bool_true_upper => "TRUE", true;
-    cfg_bool_true_padded => "  True  ", true;
-    cfg_bool_one => "1", true;
-    cfg_bool_false => "false", false;
-    cfg_bool_zero => "0", false;
-    cfg_bool_yes_not_enabled => "yes", false;
-    cfg_bool_empty => "", false;
+#[test]
+fn chunk_splits_at_newline() {
+    assert_chunk_message("abc\ndef", 5, &["abc", "def"]);
+}
+
+#[test]
+fn chunk_splits_at_space() {
+    assert_chunk_message("hello world!", 7, &["hello ", "world!"]);
+}
+
+#[test]
+fn chunk_hard_split_no_space() {
+    assert_chunk_message("abcdefghij", 4, &["abcd", "efgh", "ij"]);
+}
+
+#[test]
+fn chunk_utf8_umlauts() {
+    assert_chunk_message("äöüßäöüß", 3, &["äöü", "ßäö", "üß"]);
+}
+
+#[test]
+fn chunk_utf8_emoji() {
+    assert_chunk_message("🚀🔥💻🎉✨", 2, &["🚀🔥", "💻🎉", "✨"]);
+}
+
+#[test]
+fn chunk_utf8_cjk() {
+    assert_chunk_message("你好世界测试", 2, &["你好", "世界", "测试"]);
+}
+
+#[test]
+fn chunk_only_newlines_prefix() {
+    assert_chunk_message("\n\n\nXYZ", 4, &["\n\n\nX", "YZ"]);
+}
+
+#[test]
+fn chunk_cap_one() {
+    assert_chunk_message("ä🚀a", 1, &["ä", "🚀", "a"]);
+}
+
+fn assert_constant_time_eq(a: &[u8], b: &[u8], eq: bool) {
+    assert_eq!(constant_time_eq(a, b), eq);
+}
+
+#[test]
+fn ct_eq_empty() {
+    assert_constant_time_eq(b"", b"", true);
+}
+
+#[test]
+fn ct_eq_same() {
+    assert_constant_time_eq(b"secret-token-123", b"secret-token-123", true);
+}
+
+#[test]
+fn ct_eq_diff_last_byte() {
+    assert_constant_time_eq(b"secret-token-123", b"secret-token-124", false);
+}
+
+#[test]
+fn ct_eq_diff_first_byte() {
+    assert_constant_time_eq(b"Secret-token-123", b"secret-token-123", false);
+}
+
+#[test]
+fn ct_eq_diff_len_prefix() {
+    assert_constant_time_eq(b"secret", b"secret1", false);
+}
+
+#[test]
+fn ct_eq_diff_len_empty() {
+    assert_constant_time_eq(b"", b"a", false);
+}
+
+#[test]
+fn ct_eq_utf8() {
+    assert_constant_time_eq("äöü🚀".as_bytes(), "äöü🚀".as_bytes(), true);
+}
+
+#[test]
+fn ct_eq_binary() {
+    assert_constant_time_eq(&[0u8, 255, 128, 1], &[0u8, 255, 128, 2], false);
+}
+
+fn assert_config_bool(val: &str, expected: bool) {
+    let mut m = HashMap::new();
+    m.insert("flag".into(), val.into());
+    assert_eq!(config_bool(&m, "flag"), expected);
+}
+
+#[test]
+fn cfg_bool_true_lower() {
+    assert_config_bool("true", true);
+}
+
+#[test]
+fn cfg_bool_true_upper() {
+    assert_config_bool("TRUE", true);
+}
+
+#[test]
+fn cfg_bool_true_padded() {
+    assert_config_bool("  True  ", true);
+}
+
+#[test]
+fn cfg_bool_one() {
+    assert_config_bool("1", true);
+}
+
+#[test]
+fn cfg_bool_false() {
+    assert_config_bool("false", false);
+}
+
+#[test]
+fn cfg_bool_zero() {
+    assert_config_bool("0", false);
+}
+
+#[test]
+fn cfg_bool_yes_not_enabled() {
+    assert_config_bool("yes", false);
+}
+
+#[test]
+fn cfg_bool_empty() {
+    assert_config_bool("", false);
 }
 
 #[test]
@@ -1981,106 +2888,342 @@ fn platform_message_session_id_format() {
 // Section 13: Additional cross-adapter security edge cases (64 tests)
 // ============================================================================
 
-macro_rules! extra_platform_session_id_tests {
-    ($($name:ident => $p:expr, $chat:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let pm = PlatformMessage {
-                    platform: $p.into(),
-                    chat_id: $chat.into(),
-                    user_id: "u".into(),
-                    username: None,
-                    text: "t".into(),
-                    reply_to_message_id: None,
-                    timestamp: 1.0,
-                };
-                assert_eq!(pm.session_id(), $expected);
-            }
-        )*
+fn assert_extra_platform_session_id(platform: &str, chat: &str, expected: &str) {
+    let pm = PlatformMessage {
+        platform: platform.into(),
+        chat_id: chat.into(),
+        user_id: "u".into(),
+        username: None,
+        text: "t".into(),
+        reply_to_message_id: None,
+        timestamp: 1.0,
     };
+    assert_eq!(pm.session_id(), expected);
 }
 
-extra_platform_session_id_tests! {
-    sess_id_telegram => "telegram", "12345", "telegram:12345";
-    sess_id_discord => "discord", "98765", "discord:98765";
-    sess_id_slack => "slack", "C01ABC", "slack:C01ABC";
-    sess_id_matrix => "matrix", "!room:org", "matrix:!room:org";
-    sess_id_signal => "signal", "+49151999", "signal:+49151999";
-    sess_id_email => "email", "a@b.com", "email:a@b.com";
-    sess_id_whatsapp => "whatsapp", "49170@c.us", "whatsapp:49170@c.us";
-    sess_id_whatsapp_cloud => "whatsapp_cloud", "+49170", "whatsapp_cloud:+49170";
-    sess_id_teams => "teams", "conv-1", "teams:conv-1";
-    sess_id_google_chat => "google_chat", "spaces/S1", "google_chat:spaces/S1";
-    sess_id_irc => "irc", "#rust", "irc:#rust";
-    sess_id_line => "line", "U123", "line:U123";
-    sess_id_mattermost => "mattermost", "ch1", "mattermost:ch1";
-    sess_id_ntfy => "ntfy", "alerts", "ntfy:alerts";
-    sess_id_bluebubbles => "bluebubbles", "iMessage;-;+1", "bluebubbles:iMessage;-;+1";
-    sess_id_simplex => "simplex", "contact:1", "simplex:contact:1";
+#[test]
+fn sess_id_telegram() {
+    assert_extra_platform_session_id("telegram", "12345", "telegram:12345");
 }
 
-macro_rules! extra_allowlist_alias_key_tests {
-    ($($name:ident => $p:expr, $key:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let db = StateDb::open_in_memory().unwrap();
-                db.set_config($key, "exact_uid_77").unwrap();
-                assert!(is_platform_sender_authorized(&db, $p, "exact_uid_77", None));
-                assert!(!is_platform_sender_authorized(&db, $p, "exact_uid_99", None));
-            }
-        )*
-    };
+#[test]
+fn sess_id_discord() {
+    assert_extra_platform_session_id("discord", "98765", "discord:98765");
 }
 
-extra_allowlist_alias_key_tests! {
-    alias_allowed_users_telegram => "telegram", "telegram.allowed_users";
-    alias_allowed_senders_telegram => "telegram", "telegram.allowed_senders";
-    alias_allow_from_telegram => "telegram", "telegram.allow_from";
-    alias_allowed_users_discord => "discord", "discord.allowed_users";
-    alias_allowed_senders_discord => "discord", "discord.allowed_senders";
-    alias_allow_from_discord => "discord", "discord.allow_from";
-    alias_allowed_users_slack => "slack", "slack.allowed_users";
-    alias_allowed_senders_slack => "slack", "slack.allowed_senders";
-    alias_allow_from_slack => "slack", "slack.allow_from";
-    alias_allowed_users_matrix => "matrix", "matrix.allowed_users";
-    alias_allowed_senders_matrix => "matrix", "matrix.allowed_senders";
-    alias_allow_from_matrix => "matrix", "matrix.allow_from";
-    alias_allowed_users_signal => "signal", "signal.allowed_users";
-    alias_allowed_senders_signal => "signal", "signal.allowed_senders";
-    alias_allow_from_signal => "signal", "signal.allow_from";
-    alias_allowed_users_email => "email", "email.allowed_users";
-    alias_allowed_senders_email => "email", "email.allowed_senders";
-    alias_allow_from_email => "email", "email.allow_from";
-    alias_allowed_users_whatsapp => "whatsapp", "whatsapp.allowed_users";
-    alias_allowed_senders_whatsapp => "whatsapp", "whatsapp.allowed_senders";
-    alias_allow_from_whatsapp => "whatsapp", "whatsapp.allow_from";
-    alias_allowed_users_wa_cloud => "whatsapp_cloud", "whatsapp_cloud.allowed_users";
-    alias_allowed_senders_wa_cloud => "whatsapp_cloud", "whatsapp_cloud.allowed_senders";
-    alias_allow_from_wa_cloud => "whatsapp_cloud", "whatsapp_cloud.allow_from";
-    alias_allowed_users_teams => "teams", "teams.allowed_users";
-    alias_allowed_senders_teams => "teams", "teams.allowed_senders";
-    alias_allow_from_teams => "teams", "teams.allow_from";
-    alias_allowed_users_gchat => "google_chat", "google_chat.allowed_users";
-    alias_allowed_senders_gchat => "google_chat", "google_chat.allowed_senders";
-    alias_allow_from_gchat => "google_chat", "google_chat.allow_from";
-    alias_allowed_users_irc => "irc", "irc.allowed_users";
-    alias_allowed_senders_irc => "irc", "irc.allowed_senders";
-    alias_allow_from_irc => "irc", "irc.allow_from";
-    alias_allowed_users_line => "line", "line.allowed_users";
-    alias_allowed_senders_line => "line", "line.allowed_senders";
-    alias_allow_from_line => "line", "line.allow_from";
-    alias_allowed_users_mm => "mattermost", "mattermost.allowed_users";
-    alias_allowed_senders_mm => "mattermost", "mattermost.allowed_senders";
-    alias_allow_from_mm => "mattermost", "mattermost.allow_from";
-    alias_allowed_users_ntfy => "ntfy", "ntfy.allowed_users";
-    alias_allowed_senders_ntfy => "ntfy", "ntfy.allowed_senders";
-    alias_allow_from_ntfy => "ntfy", "ntfy.allow_from";
-    alias_allowed_users_bb => "bluebubbles", "bluebubbles.allowed_users";
-    alias_allowed_senders_bb => "bluebubbles", "bluebubbles.allowed_senders";
-    alias_allow_from_bb => "bluebubbles", "bluebubbles.allow_from";
-    alias_allowed_users_simplex => "simplex", "simplex.allowed_users";
-    alias_allowed_senders_simplex => "simplex", "simplex.allowed_senders";
-    alias_allow_from_simplex => "simplex", "simplex.allow_from";
+#[test]
+fn sess_id_slack() {
+    assert_extra_platform_session_id("slack", "C01ABC", "slack:C01ABC");
+}
+
+#[test]
+fn sess_id_matrix() {
+    assert_extra_platform_session_id("matrix", "!room:org", "matrix:!room:org");
+}
+
+#[test]
+fn sess_id_signal() {
+    assert_extra_platform_session_id("signal", "+49151999", "signal:+49151999");
+}
+
+#[test]
+fn sess_id_email() {
+    assert_extra_platform_session_id("email", "a@b.com", "email:a@b.com");
+}
+
+#[test]
+fn sess_id_whatsapp() {
+    assert_extra_platform_session_id("whatsapp", "49170@c.us", "whatsapp:49170@c.us");
+}
+
+#[test]
+fn sess_id_whatsapp_cloud() {
+    assert_extra_platform_session_id("whatsapp_cloud", "+49170", "whatsapp_cloud:+49170");
+}
+
+#[test]
+fn sess_id_teams() {
+    assert_extra_platform_session_id("teams", "conv-1", "teams:conv-1");
+}
+
+#[test]
+fn sess_id_google_chat() {
+    assert_extra_platform_session_id("google_chat", "spaces/S1", "google_chat:spaces/S1");
+}
+
+#[test]
+fn sess_id_irc() {
+    assert_extra_platform_session_id("irc", "#rust", "irc:#rust");
+}
+
+#[test]
+fn sess_id_line() {
+    assert_extra_platform_session_id("line", "U123", "line:U123");
+}
+
+#[test]
+fn sess_id_mattermost() {
+    assert_extra_platform_session_id("mattermost", "ch1", "mattermost:ch1");
+}
+
+#[test]
+fn sess_id_ntfy() {
+    assert_extra_platform_session_id("ntfy", "alerts", "ntfy:alerts");
+}
+
+#[test]
+fn sess_id_bluebubbles() {
+    assert_extra_platform_session_id("bluebubbles", "iMessage;-;+1", "bluebubbles:iMessage;-;+1");
+}
+
+#[test]
+fn sess_id_simplex() {
+    assert_extra_platform_session_id("simplex", "contact:1", "simplex:contact:1");
+}
+
+fn assert_extra_allowlist_alias_key(platform: &str, key: &str) {
+    let db = StateDb::open_in_memory().unwrap();
+    db.set_config(key, "exact_uid_77").unwrap();
+    assert!(is_platform_sender_authorized(&db, platform, "exact_uid_77", None));
+    assert!(!is_platform_sender_authorized(&db, platform, "exact_uid_99", None));
+}
+
+#[test]
+fn alias_allowed_users_telegram() {
+    assert_extra_allowlist_alias_key("telegram", "telegram.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_telegram() {
+    assert_extra_allowlist_alias_key("telegram", "telegram.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_telegram() {
+    assert_extra_allowlist_alias_key("telegram", "telegram.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_discord() {
+    assert_extra_allowlist_alias_key("discord", "discord.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_discord() {
+    assert_extra_allowlist_alias_key("discord", "discord.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_discord() {
+    assert_extra_allowlist_alias_key("discord", "discord.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_slack() {
+    assert_extra_allowlist_alias_key("slack", "slack.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_slack() {
+    assert_extra_allowlist_alias_key("slack", "slack.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_slack() {
+    assert_extra_allowlist_alias_key("slack", "slack.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_matrix() {
+    assert_extra_allowlist_alias_key("matrix", "matrix.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_matrix() {
+    assert_extra_allowlist_alias_key("matrix", "matrix.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_matrix() {
+    assert_extra_allowlist_alias_key("matrix", "matrix.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_signal() {
+    assert_extra_allowlist_alias_key("signal", "signal.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_signal() {
+    assert_extra_allowlist_alias_key("signal", "signal.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_signal() {
+    assert_extra_allowlist_alias_key("signal", "signal.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_email() {
+    assert_extra_allowlist_alias_key("email", "email.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_email() {
+    assert_extra_allowlist_alias_key("email", "email.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_email() {
+    assert_extra_allowlist_alias_key("email", "email.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_whatsapp() {
+    assert_extra_allowlist_alias_key("whatsapp", "whatsapp.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_whatsapp() {
+    assert_extra_allowlist_alias_key("whatsapp", "whatsapp.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_whatsapp() {
+    assert_extra_allowlist_alias_key("whatsapp", "whatsapp.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_wa_cloud() {
+    assert_extra_allowlist_alias_key("whatsapp_cloud", "whatsapp_cloud.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_wa_cloud() {
+    assert_extra_allowlist_alias_key("whatsapp_cloud", "whatsapp_cloud.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_wa_cloud() {
+    assert_extra_allowlist_alias_key("whatsapp_cloud", "whatsapp_cloud.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_teams() {
+    assert_extra_allowlist_alias_key("teams", "teams.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_teams() {
+    assert_extra_allowlist_alias_key("teams", "teams.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_teams() {
+    assert_extra_allowlist_alias_key("teams", "teams.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_gchat() {
+    assert_extra_allowlist_alias_key("google_chat", "google_chat.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_gchat() {
+    assert_extra_allowlist_alias_key("google_chat", "google_chat.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_gchat() {
+    assert_extra_allowlist_alias_key("google_chat", "google_chat.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_irc() {
+    assert_extra_allowlist_alias_key("irc", "irc.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_irc() {
+    assert_extra_allowlist_alias_key("irc", "irc.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_irc() {
+    assert_extra_allowlist_alias_key("irc", "irc.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_line() {
+    assert_extra_allowlist_alias_key("line", "line.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_line() {
+    assert_extra_allowlist_alias_key("line", "line.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_line() {
+    assert_extra_allowlist_alias_key("line", "line.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_mm() {
+    assert_extra_allowlist_alias_key("mattermost", "mattermost.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_mm() {
+    assert_extra_allowlist_alias_key("mattermost", "mattermost.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_mm() {
+    assert_extra_allowlist_alias_key("mattermost", "mattermost.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_ntfy() {
+    assert_extra_allowlist_alias_key("ntfy", "ntfy.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_ntfy() {
+    assert_extra_allowlist_alias_key("ntfy", "ntfy.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_ntfy() {
+    assert_extra_allowlist_alias_key("ntfy", "ntfy.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_bb() {
+    assert_extra_allowlist_alias_key("bluebubbles", "bluebubbles.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_bb() {
+    assert_extra_allowlist_alias_key("bluebubbles", "bluebubbles.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_bb() {
+    assert_extra_allowlist_alias_key("bluebubbles", "bluebubbles.allow_from");
+}
+
+#[test]
+fn alias_allowed_users_simplex() {
+    assert_extra_allowlist_alias_key("simplex", "simplex.allowed_users");
+}
+
+#[test]
+fn alias_allowed_senders_simplex() {
+    assert_extra_allowlist_alias_key("simplex", "simplex.allowed_senders");
+}
+
+#[test]
+fn alias_allow_from_simplex() {
+    assert_extra_allowlist_alias_key("simplex", "simplex.allow_from");
 }

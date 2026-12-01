@@ -745,6 +745,30 @@ enum Commands {
         #[command(subcommand)]
         action: TestControllerAction,
     },
+    /// Langzeit-Endurance- & Soak-Harness (Multi-Profil-Konkurrenz, Fault-Injection, WAL-Restarts)
+    Soak {
+        /// Maximale Anzahl an Turns pro Soak-Lauf (Standard: 24)
+        #[arg(long, default_value_t = 24)]
+        max_turns: usize,
+        /// Maximale Wanduhrzeit in Sekunden (0 = turn-begrenzt)
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+        /// Anzahl paralleler Profile/Worker (Standard: 3)
+        #[arg(long, default_value_t = 3)]
+        concurrency: usize,
+        /// Simulierter SQLite-WAL-Restart alle N Turns (Standard: 8)
+        #[arg(long, default_value_t = 8)]
+        restart_every: usize,
+        /// Deterministischer PRNG-Seed (Standard: SoakConfig::default().seed)
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Fault-Injection-Rate zwischen 0.0 und 1.0 (Standard: 0.25)
+        #[arg(long, default_value_t = 0.25)]
+        fault_rate: f64,
+        /// Strukturierten Soak-Report als JSON ausgeben
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
     /// Veraltetes Alias-Kommando (hidden) — zeigt eine Deprecation-Meldung
     #[command(hide = true)]
     Login {
@@ -800,6 +824,21 @@ enum TestControllerAction {
         /// Strukturierten Report als JSON ausgeben
         #[arg(long = "json")]
         json_flag: bool,
+        /// Gegen einen echten OpenAI-kompatiblen Live-Endpunkt ausführen statt deterministischem Harness
+        #[arg(long)]
+        live: bool,
+        /// Modell-ID im `--live`-Modus (Standard: erstes Nicht-Embedding-Modell aus `GET {endpoint}/models`)
+        #[arg(long)]
+        model: Option<String>,
+        /// OpenAI-kompatible Basis-URL im `--live`-Modus (Standard: http://127.0.0.1:1234/v1)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optionaler API-Key für den `--live`-Endpunkt (Authorization: Bearer)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Request-Timeout pro Live-Case in Sekunden (Standard: 90)
+        #[arg(long, default_value_t = 90)]
+        timeout_secs: u64,
     },
     /// Historische Evaluation-Trends aus JSONL-Historie analysieren
     Trends {
@@ -1666,14 +1705,18 @@ pub(crate) async fn cmd_skills(db: &StateDb, action: SkillsAction) -> Result<()>
 
 /// F-06: Service-aware Gateway-Probe — HTTP GET /api/status statt rohem TCP-Connect
 /// (verifiziert, dass tatsächlich ein Hermes-Gateway/Host auf 127.0.0.1:8808 antwortet).
-async fn probe_gateway() -> bool {
+async fn probe_gateway(db: &StateDb) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(500))
         .build()
     else {
         return false;
     };
-    matches!(client.get("http://127.0.0.1:8808/api/status").send().await, Ok(resp) if resp.status().is_success())
+    let mut req = client.get("http://127.0.0.1:8808/api/status");
+    if let Some(tok) = system_cli::resolve_gateway_token(db) {
+        req = req.bearer_auth(tok);
+    }
+    matches!(req.send().await, Ok(resp) if resp.status().is_success())
 }
 
 pub(crate) async fn cmd_status(db: &StateDb) -> Result<()> {
@@ -1695,7 +1738,7 @@ pub(crate) async fn cmd_status(db: &StateDb) -> Result<()> {
     // F-06 + Stufe 2: Service-aware Probe über spawn-ledger.json + Port 8808.
     if let Some(rec) = GatewayServer::discover_active_gateway(Some(8808)).await {
         println!("Gateway/Host:  {} erreichbar ({}, {}, PID {})", "✔".green(), rec.dial_url(), rec.purpose, rec.pid);
-    } else if probe_gateway().await {
+    } else if probe_gateway(db).await {
         println!("Gateway/Host:  {} erreichbar (127.0.0.1:8808)", "✔".green());
     } else {
         println!("Gateway/Host:  {} nicht aktiv (127.0.0.1:8808)", "✖".red());
@@ -1721,7 +1764,7 @@ pub(crate) async fn cmd_doctor(db: &StateDb) -> Result<()> {
     // 3. Gateway-Port (F-06 + Stufe 2: spawn-ledger.json + Port 8808)
     if let Some(rec) = GatewayServer::discover_active_gateway(Some(8808)).await {
         println!("{} Gateway antwortet auf {} ({}, PID {})", "✔".green(), rec.dial_url(), rec.purpose, rec.pid);
-    } else if probe_gateway().await {
+    } else if probe_gateway(db).await {
         println!("{} Gateway-Port 8808 antwortet", "✔".green());
     } else {
         println!("ℹ Gateway-Port 8808 nicht belegt (kein aktiver Server)");
@@ -2355,6 +2398,22 @@ async fn main() -> Result<()> {
                     "{} Gateway bindet an ALLE Schnittstellen (API-Token aktiv).",
                     "ℹ".yellow()
                 );
+            } else {
+                let allow_unauth_loopback = db
+                    .get_config("gateway.allow_unauthenticated_loopback")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| {
+                        matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                    });
+                if !allow_unauth_loopback
+                    && hermes_gateway::ensure_loopback_gateway_token(&db)?.is_some()
+                {
+                    println!(
+                        "{} Loopback-Token-Authentifizierung aktiv (Token via HERMES_GATEWAY_TOKEN, StateDb `gateway.token` oder `<state_root>/loopback.token`).",
+                        "🔒".cyan()
+                    );
+                }
             }
             // M-10: Tatsächlicher Port wird in den AppState übernommen (LAN-URLs/Remote-Tokens)
             let _ledger_guard = hermes_state::ledger::LedgerGuard::register(actual_port, &host, "gateway", isolated);
@@ -2645,6 +2704,33 @@ async fn main() -> Result<()> {
         Some(Commands::TestController { action }) => {
             std::process::exit(cmd_test_controller(action).await?);
         }
+        Some(Commands::Soak {
+            max_turns,
+            duration_secs,
+            concurrency,
+            restart_every,
+            seed,
+            fault_rate,
+            json_flag,
+        }) => {
+            use hermes_agent::soak_harness::{SoakConfig, SoakHarness};
+            let mut cfg = SoakConfig::default();
+            if let Some(s) = seed {
+                cfg.seed = s;
+            }
+            cfg.max_turns = max_turns;
+            cfg.duration_secs = duration_secs;
+            cfg.concurrency = concurrency;
+            cfg.restart_every_n_turns = restart_every;
+            cfg.fault_injection_rate = fault_rate.clamp(0.0, 1.0);
+            let report = SoakHarness::run(&cfg).await;
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", SoakHarness::render_markdown_report(&report));
+            }
+            std::process::exit(if report.passed { 0 } else { 1 });
+        }
         Some(Commands::Login { provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure }) => {
             std::process::exit(platforms_cli::cmd_login(provider, portal_url, inference_url, client_id, scope, no_browser, timeout, ca_bundle, insecure)?)
         }
@@ -2667,7 +2753,8 @@ fn default_test_controller_history_path() -> std::path::PathBuf {
 /// A-16: `hermes test-controller run|trends`.
 async fn cmd_test_controller(action: TestControllerAction) -> Result<i32> {
     use hermes_agent::test_controller::{
-        DEFAULT_SEED, EvaluationEngine, TestController, TestControllerConfig, TestDomain,
+        DEFAULT_SEED, EvaluationEngine, ExecutionMode, TestController, TestControllerConfig,
+        TestDomain,
     };
 
     match action {
@@ -2678,6 +2765,11 @@ async fn cmd_test_controller(action: TestControllerAction) -> Result<i32> {
             verify_repro,
             history,
             json_flag,
+            live,
+            model,
+            endpoint,
+            api_key,
+            timeout_secs,
         } => {
             let trimmed_suite = suite.trim();
             let domains: Vec<TestDomain> = if trimmed_suite.is_empty()
@@ -2712,13 +2804,125 @@ async fn cmd_test_controller(action: TestControllerAction) -> Result<i32> {
                 }
             };
 
+            let (mode, model_version) = if live {
+                let raw_endpoint = endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("http://127.0.0.1:1234/v1")
+                    .trim_end_matches('/')
+                    .to_string();
+
+                let parsed_url = match reqwest::Url::parse(&raw_endpoint) {
+                    Ok(u)
+                        if matches!(u.scheme(), "http" | "https")
+                            && u.host_str().is_some_and(|h| !h.is_empty()) =>
+                    {
+                        u
+                    }
+                    _ => {
+                        eprintln!(
+                            "✗ Ungültiger --endpoint '{raw_endpoint}' — erwartet eine gültige http:// oder https:// URL (z. B. http://127.0.0.1:1234/v1)"
+                        );
+                        return Ok(2);
+                    }
+                };
+                let normalized_endpoint = parsed_url.as_str().trim_end_matches('/').to_string();
+
+                let resolved_model = if let Some(m) = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    m.to_string()
+                } else {
+                    let models_url = format!("{normalized_endpoint}/models");
+                    let probe_timeout = timeout_secs.clamp(5, 30);
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(probe_timeout))
+                        .build()?;
+                    let mut req = client.get(&models_url);
+                    if let Some(ref key) = api_key
+                        && !key.trim().is_empty()
+                    {
+                        req = req.bearer_auth(key.trim());
+                    }
+                    let resp = match req.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!(
+                                "✗ Konnte Modellliste von '{models_url}' nicht abrufen ({e}) — gib explizit `--model <id>` an oder starte den Live-Endpunkt."
+                            );
+                            return Ok(1);
+                        }
+                    };
+                    if !resp.status().is_success() {
+                        eprintln!(
+                            "✗ Endpunkt '{models_url}' antwortete mit HTTP {} — gib explizit `--model <id>` an.",
+                            resp.status().as_u16()
+                        );
+                        return Ok(1);
+                    }
+                    let body: serde_json::Value = match resp.json().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "✗ Ungültiges JSON von '{models_url}' ({e}) — gib explizit `--model <id>` an."
+                            );
+                            return Ok(1);
+                        }
+                    };
+                    let discovered = body
+                        .get("data")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|entry| {
+                                let id = entry.get("id")?.as_str()?.trim();
+                                if id.is_empty() || id.to_ascii_lowercase().contains("embed") {
+                                    None
+                                } else {
+                                    Some(id.to_string())
+                                }
+                            })
+                        });
+                    match discovered {
+                        Some(m) => m,
+                        None => {
+                            eprintln!(
+                                "✗ Kein Nicht-Embedding-Modell unter '{models_url}' gefunden — gib explizit `--model <id>` an."
+                            );
+                            return Ok(1);
+                        }
+                    }
+                };
+
+                let clean_key = api_key
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                (
+                    ExecutionMode::Live {
+                        endpoint: normalized_endpoint,
+                        model: resolved_model.clone(),
+                        api_key: clean_key,
+                        timeout_secs: timeout_secs.max(5),
+                    },
+                    resolved_model,
+                )
+            } else {
+                (
+                    ExecutionMode::Deterministic,
+                    "deterministic-harness-v1".to_string(),
+                )
+            };
+
             let history_path = history.unwrap_or_else(default_test_controller_history_path);
             let cfg = TestControllerConfig {
                 seed: seed.unwrap_or(DEFAULT_SEED),
-                model_version: "deterministic-harness-v1".to_string(),
+                model_version,
                 domains,
                 case_filter: case.clone(),
                 history_path: Some(history_path),
+                mode,
             };
 
             let mut report = TestController::run(&cfg).await;

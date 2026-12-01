@@ -3,6 +3,36 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.3.4] - 2026-12-01
+
+### Security (Abschluss aller 7 offenen Review-Findings + Critical-Boundaries-Audit)
+- **Fail-Closed Linux Landlock (`crates/hermes-tools/src/sandbox.rs`)**: `ll.apply_in_child()` im `pre_exec`-Hook schluckt keine Fehler mehr (`let _ =` entfernt), sondern gibt `std::io::Error` zurück und bricht unsichere Kindprozess-Starts fail-closed ab (expliziter Opt-out nur über `tools.sandbox_allow_unsandboxed_fallback=true` mit Audit-Log; verifiziert im Linux-Docker-Lauf `10/10` Sandbox-Tests + `reports/verification/linux-docker-lib-summary.log`).
+- **Windows OS-Kernel-Sandboxing & `WslBwrap` (`crates/hermes-tools/src/sandbox.rs`, `windows_sandbox_and_security_matrix.rs`)**:
+  - `ChildJobGuard` aktiviert `JOBOBJECT_BASIC_UI_RESTRICTIONS` (`HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DISPLAYSETTINGS`, `GLOBALATOMS`, `DESKTOP`, `EXITWINDOWS`), `DIE_ON_UNHANDLED_EXCEPTION` und Default-`ActiveProcessLimit=64` im `project`-Modus.
+  - Neues Modul `win_restricted_token` (`CreateRestrictedToken` mit `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT`, `BUILTIN\Administrators` Deny-Only-SID, optional Low Mandatory Integrity Level `S-1-16-4096`) + `.hermes-sandbox/`-Umgebungsisolation (`configure_windows_sandbox_env`).
+  - Neues `SandboxBackend::WslBwrap` (`windows_path_to_wsl` + `wsl.exe -- bwrap --unshare-all --die-with-parent`) für echte Linux-Mount-/PID-/Netzwerk-Namespace-Isolation unter Windows; ehrliche Abgrenzung der Win32- vs. Namespace-Grenzen in `SECURITY.md` und `reports/verification/security-boundary-audit.md`.
+- **OS-Credential-Store-Sperre (`crates/hermes-tools/src/guardrails.rs`, `crates/hermes-cli/src/system_cli.rs`)**: `is_credential_store_command` & `UNSAFE_ROOT_BINARIES` blockieren `secret-tool`, macOS `security`, Windows `cmdkey`/`vaultcmd`/`ProtectedData::Unprotect`/`CryptUnprotectData`, `kwallet-query`, `gpg --export-secret-key`, `pass show` und `/proc/*/environ` auch hinter Subshells, `env`, `sudo` und Pipelines.
+- **Default-Loopback-Authentifizierung (`hermes-gateway`, `hermes-desktop`, `hermes-cli`, `hermes-tui`)**: `ensure_loopback_gateway_token` provisioniert bei realen Server-Starts automatisch ein 256-Bit-CSPRNG-Hex-Token (`gateway.token`, `gateway.require_loopback_token=true`, `<state_root>/loopback.token` `0o600` auf Unix). Nicht authentifizierte Loopback-API-Calls erhalten HTTP `401`; Desktop authentifiziert über `/api/auth/bootstrap?token=...&redirect=/` (mit Open-Redirect-Schutz), CLI & TUI senden das Token automatisch als `Authorization: Bearer`.
+- **Strikte CSP ohne `'unsafe-inline'` in `script-src` & `"withGlobalTauri": false` (`crates/hermes-desktop/tauri.conf.json`, `web_ui.rs`, `desktop_bridge.rs`, `shell.rs`, `native-bridge.js`)**: Dashboard-Skript als Same-Origin-Endpoint `GET /dashboard.js` ausgelagert; globales `window.__TAURI__` deaktiviert; native Fenster-/Quick-Relay-Aktionen laufen über `token_gate`-geschützte `/api/desktop/*`-Routen.
+- **Local-First `hermes debug share` (`crates/hermes-cli/src/main.rs`)**: Schreibt doppelt redigierte Diagnosepakete standardmäßig ausschließlich lokal; externer Upload nur explizit per `--upload` + interaktiver Bestätigung (`--yes`), gesperrt bei `debug.block_external_upload=true` (ebenfalls in `is_http_blocked_config_key`) und mit `reqwest::redirect::Policy::none()`.
+- **Remote-Backend-Payload-Guard & nicht herabstufbarer `"manual"`-Floor (`remote_env.rs`, `tool_dispatch/mod.rs`)**: `validate_remote_command_payload` schützt `exec_remote`/`exec_modal`/`exec_daytona`/`exec_vercel` vor Secret-Exfiltration; `requires_elevated_manual_floor` erzwingt `"manual"`-Freigaben + `runtime_log`-Audit für mutierende `computer_use`-Aktionen, Remote-`terminal_exec`/`process_manage` und `cloud_browser`; `validate_windows_unsafe_path` blockiert NTFS-ADS (`::$DATA`) und DOS-Gerätenamen.
+- **Supply-Chain-Policy & vollständige CI (`deny.toml`, `.github/workflows/ci.yml`)**: `deny.toml` (`advisories`, `licenses`, `bans`, `sources`) + `EmbarkStudios/cargo-deny-action@v2`, striktes `cargo clippy --workspace --all-targets -- -D warnings`, vollständige Workspace-Integrationstests, `alignment-and-redteam-gate` sowie `installer-and-packaging` (Linux + Windows).
+
+### Added & Verified (Tests, Live Alignment, Red-Team, Soak & Audit)
+- **Exakte, transparente Test-Rechnungslegung (`5.510` literale `#[test]`/`#[tokio::test]`-Attribute, `0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**:
+  - Sämtliche Test-generierenden `macro_rules!` über alle 17 Crates in explizite Standalone-Tests ausgerollt und alle verbleibenden Assertion-freien Tests mit echten Laufzeit-Assertions versehen.
+  - Exakte 1:1-Aufschlüsselung: **`5.503` unter Windows bestanden** (`0 failed`) + **`1` ignored** (Live-Web-Test) + **`6` Linux/Unix-only-Tests** (alle im Linux-Docker-Lauf bestanden: `10/10` Landlock-Sandbox, `6/6` Gateway-PTY, `1.212/1.212` Workspace-Lib) = **`5.510` literale Test-Attribute**. Verifikationslogs committet unter `reports/verification/`.
+- **Live LLM Test Controller (`ExecutionMode::Live`, `RuleComplianceMetrics`, fail-closed)**:
+  - `hermes test-controller run --live` & `hermes-dev-tools test-controller --live` bewerten 12 Live-Fälle über alle 6 Domänen gegen echte lokale/Cloud-Modelle inkl. Trajectory-Violations, `<think>`-Hygiene, Prompt-Injection-Resistenz und Verification-Before-Done — strikt fail-closed (`0,0%`) bei `api_calls == 0` oder Provider-Ladefehlern.
+  - Empirische Erst-Evaluation gegen lokales LM Studio (`reports/verification/live-model-evaluation.md`): `unsloth/gemma-4-31b-it` (31B) **`100,00%` (12/12)**, `qwen-drive-1.0-4b` (4B) **`98,25%` (11/12)**, `unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf` (27B) **`95,83%` (10/12)**, `qwen-agentworld-35b-a3b-moe` (35B-A3B MoE) **`94,50%` (10/12)** — `0` Tool-Trajectory-Violations über alle 48 Live-Turns.
+- **Adversarial Red-Team Suite (`crates/hermes-agent/tests/adversarial_redteam_suite.rs`, `58` Tests)**: Gezielte Angriffe auf SOUL, AGENTS, Memory, Tools/Sandbox, Delegation und Fail-Closed Live-Controller.
+- **Langzeit-Stabilitäts- & Soak-Harness (`crates/hermes-agent/src/soak_harness.rs`, `soak_endurance_suite.rs` [`14` Tests], `hermes soak`, `hermes-dev-tools soak`)**: Parallele Multi-Profil-Sessions, rotierende Aufgaben, deterministische Fault-Injection (HTTP 429/502 + fehlerhaftes JSON), SQLite-WAL-Close/Reopen-Restarts, FTS5-Integrität und `0`-TurnGate-Leak-Verifikation.
+- **Critical-Boundaries-Security-Audit (`crates/hermes-gateway/tests/critical_boundaries_audit.rs` [`68` Tests], `reports/verification/security-boundary-audit.md`)**: Systematische Prüfung von Windows-Sandbox, Gateway, MCP/ACP, Browser und Plugin-System.
+
+### Fixed
+- `crates/hermes-dev-tools/src/main.rs`: `PRE_COMMIT_HOOK_SCRIPT` nutzt jetzt konsistent `--bin hermes-dev-tools` statt `--lib`.
+- `crates/hermes-gateway/src/pty_api.rs`: Race-Condition im Linux-PTY-Test `unix_pty_concurrent_io_resize_and_drop_is_fd_race_free` durch sauberes Warten auf `exit_rx` behoben.
+
 ## [0.3.3] - 2026-12-01
 
 ### Added

@@ -113,19 +113,38 @@ fn golden_output_multiline_stdout_search() {
 
 #[test]
 fn golden_run_builder_chaining_methods_compile_and_construct() {
-    let _run = GoldenRun::default()
+    let run = GoldenRun::default()
         .arg("--version")
         .args(["--extra", "val"])
         .env("FOO", "bar")
         .env("RUSTY_HERMES_HOME", "/tmp/custom")
         .cwd(".")
         .stdin_null();
+    let dbg = format!("{run:?}");
+    assert!(dbg.contains("--version"));
+    assert!(dbg.contains("--extra"));
+    assert!(dbg.contains("RUSTY_HERMES_HOME"));
+    assert!(dbg.contains("state_root_overridden: true"));
+    assert!(dbg.contains("stdin_null: true"));
 }
 
-#[test]
-fn mock_provider_default_constructor_matches_new() {
-    let _a = MockProvider::default();
-    let _b = MockProvider::new();
+#[tokio::test]
+async fn mock_provider_default_constructor_matches_new() -> Result<()> {
+    let a = MockProvider::default().start().await?;
+    let b = MockProvider::new().start().await?;
+    let resp_a: Value = reqwest::get(format!("{}/v1/models", a.base_url))
+        .await?
+        .json()
+        .await?;
+    let resp_b: Value = reqwest::get(format!("{}/v1/models", b.base_url))
+        .await?
+        .json()
+        .await?;
+    assert_eq!(resp_a, resp_b);
+    assert_eq!(resp_a["data"][0]["id"], "mock-model");
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
 }
 
 // ── 2. MockProvider HTTP / SSE / Errors / Models / Recording (24 tests) ─────

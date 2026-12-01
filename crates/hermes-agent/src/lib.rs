@@ -23,6 +23,8 @@ pub mod command_registry;
 pub mod native_plugins;
 /// A-16: Deterministischer Rainbow Hermes Test Controller & Evaluation Engine (6 Domänen, Reproduzierbarkeit, Trends).
 pub mod test_controller;
+/// Wave 2A: Long-Run Endurance & Soak Harness (multi-profile concurrency, fault injection, DB restart verification).
+pub mod soak_harness;
 /// RL-Umgebungen, ShareGPT-Trajektorien-Export & verlustsichere Kompression.
 pub mod rl_env;
 /// Phase 3: Platform-Sender-Registry für `send_message` / `react_to_message`.
@@ -74,7 +76,8 @@ pub use skills_runtime::{
 };
 pub use tool_dispatch::{
     closest_tool_names, execute_tool_guarded, is_known_tool_name, is_tool_error_output,
-    is_tool_failure, run_native_plugin_post_hooks, tool_batch_signature,
+    is_tool_failure, requires_elevated_manual_floor, run_native_plugin_post_hooks,
+    tool_batch_signature, validate_windows_unsafe_path,
 };
 pub use tool_schemas::infer_session_platform;
 pub use turn_loop::{

@@ -31,11 +31,14 @@ impl AppState {
                     | "artifacts.registered_paths"
                     | "python.executable"
                     | "platforms.python"
+                    | "debug.block_external_upload"
                     | "security.master_key"
                     | "security.yolo_mode"
                     | "security.yolo"
                     | "security.encrypt_secrets"
                     | "security.allow_private_urls"
+                    | "security.allow_auto_computer_use"
+                    | "security.allow_auto_remote_exec"
                     | "vault.locked"
                     | "vault.passphrase_hash"
                     | "plugins.roots"
@@ -44,8 +47,29 @@ impl AppState {
 }
 
 impl GatewayServer {
+    /// Sanitizes an optional `?redirect=` query parameter for `/api/auth/bootstrap`.
+    /// Accepts ONLY a single-leading-slash relative path (e.g. `"/"`, `"/?win=quick"`);
+    /// strictly rejects protocol-relative `"//..."`, schemes `"://"`, backslashes `\`,
+    /// or control characters — falling back to `"/"`.
+    pub fn sanitize_bootstrap_redirect(raw: Option<&str>) -> String {
+        let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "/".to_string();
+        };
+        if !candidate.starts_with('/')
+            || candidate.starts_with("//")
+            || candidate.starts_with("/\\")
+            || candidate.contains("://")
+            || candidate.contains('\\')
+            || candidate.chars().any(|c| c.is_control())
+        {
+            return "/".to_string();
+        }
+        candidate.to_string()
+    }
+
     /// Zero-Trust Desktop Bootstrap: tauscht `?token=` gegen ein `HttpOnly; SameSite=Strict`-Cookie ein
-    /// und leitet auf `/` weiter, sodass das Token nie im WebView-JS/localStorage liegen muss.
+    /// und leitet auf das validierte relative Ziel (`?redirect=...`, Default `/`) weiter,
+    /// sodass das Token nie im WebView-JS/localStorage liegen muss.
     pub(super) async fn auth_bootstrap_handler(
         State(state): State<AppState>,
         Query(q): Query<std::collections::HashMap<String, String>>,
@@ -61,10 +85,13 @@ impl GatewayServer {
             )
                 .into_response();
         }
+        let safe_redirect = Self::sanitize_bootstrap_redirect(q.get("redirect").map(String::as_str));
+        let location_val = HeaderValue::from_str(&safe_redirect)
+            .unwrap_or_else(|_| HeaderValue::from_static("/"));
         let effective = state.effective_api_token();
         let mut resp = axum::response::Response::builder()
             .status(StatusCode::FOUND)
-            .header(header::LOCATION, "/")
+            .header(header::LOCATION, location_val)
             .header(header::REFERRER_POLICY, "no-referrer")
             .body(axum::body::Body::empty())
             .unwrap_or_else(|_| StatusCode::FOUND.into_response());

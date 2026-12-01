@@ -37,9 +37,16 @@ pub fn build_parallel_task_failure(func_name: &str) -> (String, String) {
     )
 }
 
-/// A-08: Strips any residual `<tool_call>`/`<function_calls>`/`<tool_use>` tags from final assistant text.
+/// A-08: Strips any residual `<tool_call>`/`<function_calls>`/`<tool_use>` tags (case-insensitive) from final assistant text.
 pub fn sanitize_final_response_text(cleaned_content: &str) -> String {
-    hermes_tools::tool_call_parser::separate_text_and_calls(cleaned_content).0
+    let base = hermes_tools::tool_call_parser::separate_text_and_calls(cleaned_content).0;
+    static CI_TOOL_TAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?is)<(?:tool_call|function_calls|tool_use)\b[^>]*>.*?</(?:tool_call|function_calls|tool_use)>",
+        )
+        .expect("valid tool tag regex")
+    });
+    CI_TOOL_TAG_RE.replace_all(&base, "").trim().to_string()
 }
 
 /// Neutralisiert Prompt-Injection-Rahmenmarker in Out-of-Band-Steer- & Inter-Agent-Inbox-Texten

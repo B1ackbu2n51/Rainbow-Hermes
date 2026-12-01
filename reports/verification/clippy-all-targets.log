@@ -1,0 +1,24 @@
+﻿cargo.exe :     Checking hermes-types v0.3.4 (C:\AI\Hermes_rust\crates\hermes-types)
+In Zeile:56 Zeichen:11
++ $clippy = & cargo clippy --workspace --all-targets --target x86_64-pc ...
++           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking he...s\hermes-types):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Checking hermes-auth v0.3.4 (C:\AI\Hermes_rust\crates\hermes-auth)
+    Checking hermes-skills v0.3.4 (C:\AI\Hermes_rust\crates\hermes-skills)
+   Compiling hermes-gateway v0.3.4 (C:\AI\Hermes_rust\crates\hermes-gateway)
+   Compiling hermes-cli v0.3.4 (C:\AI\Hermes_rust\crates\hermes-cli)
+   Compiling hermes-installer v0.3.4 (C:\AI\Hermes_rust\crates\hermes-installer)
+   Compiling hermes-desktop v0.3.4 (C:\AI\Hermes_rust\crates\hermes-desktop)
+    Checking hermes-state v0.3.4 (C:\AI\Hermes_rust\crates\hermes-state)
+    Checking hermes-providers v0.3.4 (C:\AI\Hermes_rust\crates\hermes-providers)
+    Checking hermes-pm v0.3.4 (C:\AI\Hermes_rust\crates\hermes-pm)
+    Checking hermes-tools v0.3.4 (C:\AI\Hermes_rust\crates\hermes-tools)
+    Checking hermes-tui v0.3.4 (C:\AI\Hermes_rust\crates\hermes-tui)
+    Checking hermes-agent v0.3.4 (C:\AI\Hermes_rust\crates\hermes-agent)
+    Checking hermes-platforms v0.3.4 (C:\AI\Hermes_rust\crates\hermes-platforms)
+    Checking hermes-dev-tools v0.3.4 (C:\AI\Hermes_rust\crates\hermes-dev-tools)
+    Checking hermes-plugins v0.3.4 (C:\AI\Hermes_rust\crates\hermes-plugins)
+    Checking hermes-testkit v0.3.4 (C:\AI\Hermes_rust\crates\hermes-testkit)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 39.95s

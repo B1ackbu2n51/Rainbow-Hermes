@@ -56,32 +56,78 @@ fn cred(provider: &str, id: &str, label: &str, token: &str) -> PooledCredential 
 // Section 1: Borrowed credential source & fingerprint matrix (30 tests)
 // ============================================================================
 
-macro_rules! borrowed_source_tests {
-    ($($name:ident => $src:expr, $prov:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(is_borrowed_credential_source($src, $prov), $expected);
-            }
-        )*
-    };
+fn assert_borrowed_source(src: &str, prov: Option<&str>, expected: bool) {
+    assert_eq!(is_borrowed_credential_source(src, prov), expected);
 }
 
-borrowed_source_tests! {
-    src_empty_is_owned => "", Some("openai"), false;
-    src_manual_is_owned => "manual", Some("openai"), false;
-    src_manual_colon_is_owned => "manual:imported", None, false;
-    src_anthropic_pkce_is_owned => "hermes_pkce", Some("anthropic"), false;
-    src_minimax_oauth_is_owned => "oauth", Some("minimax-oauth"), false;
-    src_nous_device_code_is_owned => "device_code", Some("nous"), false;
-    src_codex_device_code_is_owned => "device_code", Some("openai-codex"), false;
-    src_xai_device_code_is_owned => "device_code", Some("xai-oauth"), false;
-    src_anthropic_device_code_is_borrowed => "device_code", Some("anthropic"), true;
-    src_openai_pkce_is_borrowed => "hermes_pkce", Some("openai"), true;
-    src_env_openai_is_borrowed => "env:OPENAI_API_KEY", Some("openai"), true;
-    src_env_nous_is_borrowed => "env:NOUS_API_KEY", Some("nous"), true;
-    src_foreign_oauth_is_borrowed => "foreign_oauth", Some("anthropic"), true;
-    src_device_code_no_provider_is_borrowed => "device_code", None, true;
+#[test]
+fn src_empty_is_owned() {
+    assert_borrowed_source("", Some("openai"), false);
+}
+
+#[test]
+fn src_manual_is_owned() {
+    assert_borrowed_source("manual", Some("openai"), false);
+}
+
+#[test]
+fn src_manual_colon_is_owned() {
+    assert_borrowed_source("manual:imported", None, false);
+}
+
+#[test]
+fn src_anthropic_pkce_is_owned() {
+    assert_borrowed_source("hermes_pkce", Some("anthropic"), false);
+}
+
+#[test]
+fn src_minimax_oauth_is_owned() {
+    assert_borrowed_source("oauth", Some("minimax-oauth"), false);
+}
+
+#[test]
+fn src_nous_device_code_is_owned() {
+    assert_borrowed_source("device_code", Some("nous"), false);
+}
+
+#[test]
+fn src_codex_device_code_is_owned() {
+    assert_borrowed_source("device_code", Some("openai-codex"), false);
+}
+
+#[test]
+fn src_xai_device_code_is_owned() {
+    assert_borrowed_source("device_code", Some("xai-oauth"), false);
+}
+
+#[test]
+fn src_anthropic_device_code_is_borrowed() {
+    assert_borrowed_source("device_code", Some("anthropic"), true);
+}
+
+#[test]
+fn src_openai_pkce_is_borrowed() {
+    assert_borrowed_source("hermes_pkce", Some("openai"), true);
+}
+
+#[test]
+fn src_env_openai_is_borrowed() {
+    assert_borrowed_source("env:OPENAI_API_KEY", Some("openai"), true);
+}
+
+#[test]
+fn src_env_nous_is_borrowed() {
+    assert_borrowed_source("env:NOUS_API_KEY", Some("nous"), true);
+}
+
+#[test]
+fn src_foreign_oauth_is_borrowed() {
+    assert_borrowed_source("foreign_oauth", Some("anthropic"), true);
+}
+
+#[test]
+fn src_device_code_no_provider_is_borrowed() {
+    assert_borrowed_source("device_code", None, true);
 }
 
 #[test]
@@ -121,42 +167,76 @@ fn fingerprint_handles_utf8_secrets() {
     assert_eq!(fp.len(), 23);
 }
 
-macro_rules! sanitize_strips_key_tests {
-    ($($name:ident => $key:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let mut map = json!({
-                    "source": "env:MY_VAR",
-                    $key: "super-secret-value-999",
-                    "scope": "read:all",
-                    "client_id": "pub-client-id"
-                })
-                .as_object()
-                .unwrap()
-                .clone();
-                sanitize_borrowed_credential_payload(&mut map, Some("openai"));
-                assert!(!map.contains_key($key), "key {} must be stripped", $key);
-                assert_eq!(map["scope"], "read:all");
-                assert_eq!(map["client_id"], "pub-client-id");
-                assert!(map["secret_fingerprint"].as_str().unwrap().starts_with("sha256:"));
-            }
-        )*
-    };
+fn assert_sanitize_strips_key(key: &str) {
+    let mut map = json!({
+        "source": "env:MY_VAR",
+        key: "super-secret-value-999",
+        "scope": "read:all",
+        "client_id": "pub-client-id"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    sanitize_borrowed_credential_payload(&mut map, Some("openai"));
+    assert!(!map.contains_key(key), "key {} must be stripped", key);
+    assert_eq!(map["scope"], "read:all");
+    assert_eq!(map["client_id"], "pub-client-id");
+    assert!(map["secret_fingerprint"].as_str().unwrap().starts_with("sha256:"));
 }
 
-sanitize_strips_key_tests! {
-    san_strip_access_token => "access_token";
-    san_strip_refresh_token => "refresh_token";
-    san_strip_agent_key => "agent_key";
-    san_strip_api_key => "api_key";
-    san_strip_camel_access_token => "accessToken";
-    san_strip_camel_client_secret => "clientSecret";
-    san_strip_dotted_api_key => "API.Key";
-    san_strip_dashed_auth_token => "auth-token";
-    san_strip_password => "password";
-    san_strip_private_key => "private_key";
-    san_strip_custom_suffix_secret => "webhook_signing_secret";
+#[test]
+fn san_strip_access_token() {
+    assert_sanitize_strips_key("access_token");
+}
+
+#[test]
+fn san_strip_refresh_token() {
+    assert_sanitize_strips_key("refresh_token");
+}
+
+#[test]
+fn san_strip_agent_key() {
+    assert_sanitize_strips_key("agent_key");
+}
+
+#[test]
+fn san_strip_api_key() {
+    assert_sanitize_strips_key("api_key");
+}
+
+#[test]
+fn san_strip_camel_access_token() {
+    assert_sanitize_strips_key("accessToken");
+}
+
+#[test]
+fn san_strip_camel_client_secret() {
+    assert_sanitize_strips_key("clientSecret");
+}
+
+#[test]
+fn san_strip_dotted_api_key() {
+    assert_sanitize_strips_key("API.Key");
+}
+
+#[test]
+fn san_strip_dashed_auth_token() {
+    assert_sanitize_strips_key("auth-token");
+}
+
+#[test]
+fn san_strip_password() {
+    assert_sanitize_strips_key("password");
+}
+
+#[test]
+fn san_strip_private_key() {
+    assert_sanitize_strips_key("private_key");
+}
+
+#[test]
+fn san_strip_custom_suffix_secret() {
+    assert_sanitize_strips_key("webhook_signing_secret");
 }
 
 #[test]
@@ -555,36 +635,50 @@ fn pool_keyless_entry_is_not_eligible() {
     assert!(pool.select(None).is_none());
 }
 
-macro_rules! terminal_error_tests {
-    ($($name:ident => $reason:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = TempDir::new("term");
-                let p = tmp.path().join("auth.json");
-                let c1 = cred("openai", "dead01", "a", "sk-1");
-                let c2 = cred("openai", "live02", "b", "sk-2");
-                write_credential_pool_at(&p, "openai", vec![c1, c2], &[]).unwrap();
-                let mut pool = load_pool_at(&p, "openai", None, None).unwrap();
-                let next = pool
-                    .mark_exhausted_and_rotate(401, Some($reason), None, Some("dead01"), None)
-                    .unwrap();
-                assert_eq!(next.id, "live02");
-                let dead = pool.entries().iter().find(|e| e.id == "dead01").unwrap();
-                assert_eq!(dead.last_status.as_deref(), Some("dead"));
-                assert_eq!(dead.last_error_reason.as_deref(), Some($reason));
-            }
-        )*
-    };
+fn assert_terminal_error(reason: &str) {
+    let tmp = TempDir::new("term");
+    let p = tmp.path().join("auth.json");
+    let c1 = cred("openai", "dead01", "a", "sk-1");
+    let c2 = cred("openai", "live02", "b", "sk-2");
+    write_credential_pool_at(&p, "openai", vec![c1, c2], &[]).unwrap();
+    let mut pool = load_pool_at(&p, "openai", None, None).unwrap();
+    let next = pool
+        .mark_exhausted_and_rotate(401, Some(reason), None, Some("dead01"), None)
+        .unwrap();
+    assert_eq!(next.id, "live02");
+    let dead = pool.entries().iter().find(|e| e.id == "dead01").unwrap();
+    assert_eq!(dead.last_status.as_deref(), Some("dead"));
+    assert_eq!(dead.last_error_reason.as_deref(), Some(reason));
 }
 
-terminal_error_tests! {
-    term_token_invalidated => "token_invalidated";
-    term_token_revoked => "token_revoked";
-    term_invalid_token => "invalid_token";
-    term_invalid_grant => "invalid_grant";
-    term_unauthorized_client => "unauthorized_client";
-    term_refresh_token_reused => "refresh_token_reused";
+#[test]
+fn term_token_invalidated() {
+    assert_terminal_error("token_invalidated");
+}
+
+#[test]
+fn term_token_revoked() {
+    assert_terminal_error("token_revoked");
+}
+
+#[test]
+fn term_invalid_token() {
+    assert_terminal_error("invalid_token");
+}
+
+#[test]
+fn term_invalid_grant() {
+    assert_terminal_error("invalid_grant");
+}
+
+#[test]
+fn term_unauthorized_client() {
+    assert_terminal_error("unauthorized_client");
+}
+
+#[test]
+fn term_refresh_token_reused() {
+    assert_terminal_error("refresh_token_reused");
 }
 
 #[test]
@@ -1043,30 +1137,44 @@ fn pool_entry_expires_at_and_last_refresh_roundtrip() {
 // Section 5: MCP-OAuth token storage & profile sanitization (14 tests)
 // ============================================================================
 
-macro_rules! mcp_token_filename_tests {
-    ($($name:ident => $server:expr, $expected_file:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                let tmp = TempDir::new("mcp");
-                let tok = json!({"access_token": "mcp-tok", "token_type": "Bearer"});
-                let path = save_mcp_tokens_in(tmp.path(), $server, &tok).unwrap();
-                assert_eq!(path.file_name().unwrap().to_str().unwrap(), $expected_file);
-                assert_eq!(path.parent().unwrap(), tmp.path());
-                let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-                assert_eq!(raw, tok);
-            }
-        )*
-    };
+fn assert_mcp_token_filename(server: &str, expected_file: &str) {
+    let tmp = TempDir::new("mcp");
+    let tok = json!({"access_token": "mcp-tok", "token_type": "Bearer"});
+    let path = save_mcp_tokens_in(tmp.path(), server, &tok).unwrap();
+    assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected_file);
+    assert_eq!(path.parent().unwrap(), tmp.path());
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(raw, tok);
 }
 
-mcp_token_filename_tests! {
-    mcp_save_simple => "github", "github.json";
-    mcp_save_traversal_neutralized => "../../etc/passwd", "______etc_passwd.json";
-    mcp_save_windows_backslash => r"..\secret\tok", "___secret_tok.json";
-    mcp_save_empty_fallback => "", "server.json";
-    mcp_save_spaces_and_symbols => "My MCP Server! #1", "My_MCP_Server___1.json";
-    mcp_save_utf8_server_name => "münchen-🚀", "m_nchen__.json";
+#[test]
+fn mcp_save_simple() {
+    assert_mcp_token_filename("github", "github.json");
+}
+
+#[test]
+fn mcp_save_traversal_neutralized() {
+    assert_mcp_token_filename("../../etc/passwd", "______etc_passwd.json");
+}
+
+#[test]
+fn mcp_save_windows_backslash() {
+    assert_mcp_token_filename(r"..\secret\tok", "___secret_tok.json");
+}
+
+#[test]
+fn mcp_save_empty_fallback() {
+    assert_mcp_token_filename("", "server.json");
+}
+
+#[test]
+fn mcp_save_spaces_and_symbols() {
+    assert_mcp_token_filename("My MCP Server! #1", "My_MCP_Server___1.json");
+}
+
+#[test]
+fn mcp_save_utf8_server_name() {
+    assert_mcp_token_filename("münchen-🚀", "m_nchen__.json");
 }
 
 #[test]
@@ -1085,24 +1193,38 @@ fn mcp_save_overwrites_atomically_without_tmp_leftovers() {
     assert!(temps.is_empty());
 }
 
-macro_rules! auth_profile_sanitize_tests {
-    ($($name:ident => $raw:expr, $expected:expr;)*) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(sanitize_profile_name($raw), $expected);
-            }
-        )*
-    };
+fn assert_auth_profile_sanitize(raw: &str, expected: &str) {
+    assert_eq!(sanitize_profile_name(raw), expected);
 }
 
-auth_profile_sanitize_tests! {
-    auth_prof_simple => "work", "work";
-    auth_prof_traversal => "../root", "___root";
-    auth_prof_empty => "", "profile";
-    auth_prof_spaces => "   ", "profile";
-    auth_prof_null => "a\0b", "a_b";
-    auth_prof_valid_chars => "team-01_prod", "team-01_prod";
+#[test]
+fn auth_prof_simple() {
+    assert_auth_profile_sanitize("work", "work");
+}
+
+#[test]
+fn auth_prof_traversal() {
+    assert_auth_profile_sanitize("../root", "___root");
+}
+
+#[test]
+fn auth_prof_empty() {
+    assert_auth_profile_sanitize("", "profile");
+}
+
+#[test]
+fn auth_prof_spaces() {
+    assert_auth_profile_sanitize("   ", "profile");
+}
+
+#[test]
+fn auth_prof_null() {
+    assert_auth_profile_sanitize("a\0b", "a_b");
+}
+
+#[test]
+fn auth_prof_valid_chars() {
+    assert_auth_profile_sanitize("team-01_prod", "team-01_prod");
 }
 
 #[test]

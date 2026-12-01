@@ -16,6 +16,38 @@
 
     const bc = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel(AUX_CHANNEL) : null;
 
+    async function postDesktopBridge(path, body) {
+        if (typeof fetch !== 'function') return { ok: false, fallback: true };
+        try {
+            const resp = await fetch(path, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body || {}),
+            });
+            if (!resp || !resp.ok) return { ok: false, fallback: true };
+            const data = await resp.json();
+            return (data && typeof data === 'object') ? data : { ok: false, fallback: true };
+        } catch (err) {
+            return { ok: false, fallback: true, error: String(err) };
+        }
+    }
+
+    async function getDesktopBridge(path) {
+        if (typeof fetch !== 'function') return null;
+        try {
+            const resp = await fetch(path, {
+                method: 'GET',
+                credentials: 'same-origin',
+            });
+            if (!resp || !resp.ok) return null;
+            const data = await resp.json();
+            return (data && typeof data === 'object') ? data : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
     async function invokeCmd(cmd, args) {
         const core = getTauriCore();
         if (!core) return { ok: false, fallback: true };
@@ -32,12 +64,23 @@
         if (core) {
             return await invokeCmd('hermes_open_aux_window', { kind });
         }
+        // Same-origin loopback HTTP bridge (normal runtime with withGlobalTauri: false)
+        const bridge = await postDesktopBridge('/api/desktop/window/open', { kind });
+        if (bridge && bridge.ok === true) {
+            return true;
+        }
+        if (bridge && bridge.fallback !== true) {
+            return false;
+        }
         // Browser-Fallback (--app Modus): eigenes kompaktes Popup-Fenster öffnen
         const qMap = { 'quick-entry': 'quick', 'pet-overlay': 'overlay', 'wake-indicator': 'wake', 'lm-monitor': 'monitor' };
         const q = qMap[kind] || kind;
         const sizeMap = { quick: 'width=640,height=260', overlay: 'width=270,height=280', wake: 'width=320,height=90', monitor: 'width=1120,height=780' };
-        const url = `${window.location.origin}/?win=${encodeURIComponent(q)}`;
-        window.open(url, `hermes_${q}`, `${sizeMap[q] || 'width=520,height=260'},resizable=yes`);
+        const origin = (global.location && global.location.origin) ? global.location.origin : '';
+        const url = `${origin}/?win=${encodeURIComponent(q)}`;
+        if (typeof global.open === 'function') {
+            global.open(url, `hermes_${q}`, `${sizeMap[q] || 'width=520,height=260'},resizable=yes`);
+        }
         return true;
     }
 
@@ -66,7 +109,13 @@
             } catch {}
             return false;
         }
-        try { window.close(); } catch {}
+        const bridge = await postDesktopBridge('/api/desktop/window/close', { kind });
+        if (bridge && bridge.ok === true) {
+            return true;
+        }
+        try {
+            if (typeof global.close === 'function') global.close();
+        } catch {}
         return true;
     }
 
@@ -77,18 +126,29 @@
         const core = getTauriCore();
         if (core) {
             await invokeCmd('hermes_relay_quick_prompt', payload);
-        } else if (bc) {
-            bc.postMessage({ type: 'quick-submit', ...payload });
+        } else {
+            await postDesktopBridge('/api/desktop/quick-relay', payload);
+            if (bc) {
+                bc.postMessage({ type: 'quick-submit', ...payload });
+            }
         }
         return true;
     }
 
     async function getDesktopInfo() {
         const core = getTauriCore();
-        if (!core) {
-            return { ok: true, native_shell: 'browser-fallback', platform: navigator.platform };
+        if (core) {
+            return await invokeCmd('hermes_get_desktop_info');
         }
-        return await invokeCmd('hermes_get_desktop_info');
+        const info = await getDesktopBridge('/api/desktop/info');
+        if (info && info.ok === true) {
+            return info;
+        }
+        return {
+            ok: true,
+            native_shell: 'browser-fallback',
+            platform: (global.navigator && global.navigator.platform) || '',
+        };
     }
 
     function escapeAux(s) {
@@ -154,7 +214,7 @@
             if (raw) {
                 applyAuxThemeSnapshot(JSON.parse(raw));
             } else {
-                fetch('/api/config').then(r => r.json()).then(cfg => {
+                fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json()).then(cfg => {
                     const mode = String((cfg && cfg['appearance.mode']) || 'Dark');
                     const sysLight = Boolean(global.matchMedia && global.matchMedia('(prefers-color-scheme: light)').matches);
                     const effLight = mode === 'Light' || (mode === 'System' && sysLight);
@@ -260,7 +320,7 @@
             speech.textContent = quotes[Math.floor(Math.random() * quotes.length)];
         };
         document.getElementById('aux-pet-close').onclick = () => closeAuxWindow('pet-overlay');
-        fetch('/api/config').then(r => r.json()).then(cfg => {
+        fetch('/api/config', { credentials: 'same-origin' }).then(r => r.json()).then(cfg => {
             const sp = cfg['pet.species'] || 'kira';
             const map = {
                 kira: ['🐈‍⬛', 'Kira'],
@@ -426,7 +486,10 @@
     }
 
     function boot() {
-        const winParam = new URLSearchParams(window.location.search).get('win');
+        const search = (global.location && global.location.search) || '';
+        const winParam = (typeof URLSearchParams === 'function')
+            ? new URLSearchParams(search).get('win')
+            : null;
         if (winParam === 'quick') return mountAuxQuickEntry();
         if (winParam === 'overlay') return mountAuxPetOverlay();
         if (winParam === 'wake') return mountAuxWakeIndicator();

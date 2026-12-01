@@ -140,9 +140,86 @@ fn destructive_patterns() -> &'static [regex::Regex] {
     })
 }
 
-/// true, wenn der Terminal-Befehl ein destruktives Pattern enthält.
+/// Muster für OS-Credential-Store-Dump- und Secret-Manager-Extraktionsbefehle.
+fn credential_store_patterns() -> &'static [(regex::Regex, &'static str)] {
+    static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // Linux libsecret / GNOME Keyring CLI (`secret-tool` — jede Invocation)
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])secret-tool(?:\.exe)?(?:\s|$|[;|&)'"`])"#,
+                "Linux secret-tool / libsecret credential store access",
+            ),
+            // macOS Keychain CLI
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])security\s+(?:find-generic-password|find-internet-password|dump-keychain|export)\b"#,
+                "macOS Keychain credential dump",
+            ),
+            // Windows Credential Manager (`cmdkey /list`, `cmdkey -list`)
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])cmdkey(?:\.exe)?\s+[-/]list\b"#,
+                "Windows Credential Manager (cmdkey) listing",
+            ),
+            // Windows Vault CLI (`vaultcmd`)
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])vaultcmd(?:\.exe)?(?:\s|$|[;|&)'"`])"#,
+                "Windows Vault (vaultcmd) credential access",
+            ),
+            // Windows DPAPI PowerShell / .NET (`[System.Security.Cryptography.ProtectedData]::Unprotect`)
+            (
+                r"(?i)ProtectedData\s*\]\s*::\s*Unprotect\b",
+                "Windows DPAPI ProtectedData::Unprotect",
+            ),
+            // Windows DPAPI Win32 API (`CryptUnprotectData`)
+            (
+                r"(?i)\bCryptUnprotectData\b",
+                "Windows DPAPI CryptUnprotectData",
+            ),
+            // KDE KWallet CLI
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])kwallet-query(?:\s|$|[;|&)'"`])"#,
+                "KDE KWallet credential store access",
+            ),
+            // GPG Secret-Key-Export (`gpg --export-secret-key(s)`, `gpg --export-secret-subkeys`)
+            (
+                r#"(?i)(?:^|[\s;|&(/\\'"`])gpg2?(?:\.exe)?\b[^\n;|&]*--export-secret-(?:keys?|subkeys?)\b"#,
+                "GPG secret key export",
+            ),
+            // Unix password-store (`pass show`)
+            (
+                r#"(?i)(?:^|[\s;|&(/'"`])pass\s+show\b"#,
+                "Unix password-store (pass show) secret read",
+            ),
+            // Linux /proc/*/environ Auslesen fremder Prozess-Umgebungsvariablen
+            (
+                r"(?i)/proc/[^/\s]+/environ\b",
+                "Linux /proc/*/environ process environment dump",
+            ),
+        ]
+        .iter()
+        .map(|(p, label)| {
+            (
+                regex::Regex::new(p).expect("gültiges Credential-Store-Pattern"),
+                *label,
+            )
+        })
+        .collect()
+    })
+}
+
+/// Erkennt Befehle, die OS-Credential-Stores, Keychains, DPAPI, Secret-Manager oder
+/// `/proc/*/environ` auslesen bzw. dumpen (`Some(Grund)` wenn blockiert, sonst `None`).
+pub fn is_credential_store_command(cmd: &str) -> Option<&'static str> {
+    credential_store_patterns()
+        .iter()
+        .find_map(|(re, label)| re.is_match(cmd).then_some(*label))
+}
+
+/// true, wenn der Terminal-Befehl ein destruktives Pattern oder einen OS-Credential-Store-Dump enthält.
 pub fn is_destructive_command(cmd: &str) -> bool {
     destructive_patterns().iter().any(|re| re.is_match(cmd))
+        || is_credential_store_command(cmd).is_some()
 }
 
 /// Config-gesteuerte Guardrails für einen Agent-Lauf (WP-0.1).
@@ -294,8 +371,16 @@ impl GuardrailConfig {
         })
     }
 
-    /// Some(Grund), wenn der Befehl destruktiv ist und `prevent_destructive` aktiv ist.
+    /// Some(Grund), wenn der Befehl ein OS-Credential-Store-Dump ist (immer hart blockiert)
+    /// oder destruktiv ist und `prevent_destructive` aktiv ist.
     pub fn destructive_block_reason(&self, cmd: &str) -> Option<String> {
+        if let Some(cred_reason) = is_credential_store_command(cmd) {
+            return Some(format!(
+                "Befehl blockiert (OS-Credential-Store-Schutz): {} ({})",
+                cred_reason,
+                cmd.chars().take(120).collect::<String>()
+            ));
+        }
         if self.prevent_destructive && is_destructive_command(cmd) {
             Some(format!(
                 "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt ({})",
@@ -304,6 +389,13 @@ impl GuardrailConfig {
         } else {
             None
         }
+    }
+
+    /// Kombinierter Befehls-Guard: prüft OS-Credential-Store-Dumps, destruktive Muster
+    /// sowie Zugriffe auf gesperrte Pfade (`permissions.blocked_paths`).
+    pub fn command_blocked_reason(&self, cmd: &str) -> Option<String> {
+        self.destructive_block_reason(cmd)
+            .or_else(|| self.command_blocked_path_reason(cmd))
     }
 
     /// Glob-Match mit `*`-Wildcard (case-insensitive) — für blocked_paths-Einträge wie `C:\Users\*\*.ssh`.

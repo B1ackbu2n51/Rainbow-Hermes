@@ -1343,6 +1343,20 @@ impl AppState {
             || path == "/api/auth/bootstrap"
     }
 
+    fn is_public_ui_asset_path(path: &str) -> bool {
+        matches!(
+            path,
+            "/" | "/index.html"
+                | "/dashboard"
+                | "/dashboard.js"
+                | "/favicon.ico"
+                | "/favicon.svg"
+        ) || path.starts_with("/css/")
+            || path.starts_with("/js/")
+            || path.starts_with("/vendor/")
+            || path.starts_with("/assets/")
+    }
+
     fn forbidden_json(msg: &str) -> axum::response::Response {
         axum::response::Response::builder()
             .status(403)
@@ -1553,6 +1567,25 @@ impl AppState {
                 || require_loopback_token
                 || auth_secret_corrupt;
             if auth_secret_corrupt || (mode_enforces_loopback && !has_valid_auth) {
+                let loopback_token_only_gate = require_loopback_token
+                    && !auth_secret_corrupt
+                    && expected_api_token.is_some()
+                    && !mcp_http_requires_auth
+                    && !matches!(auth_mode.as_str(), "basic" | "self_hosted");
+                if loopback_token_only_gate && req_method == axum::http::Method::GET {
+                    if req_path == "/api/status" {
+                        return axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({ "status": "healthy", "auth_required": true }).to_string(),
+                            ))
+                            .unwrap_or_default();
+                    }
+                    if Self::is_public_ui_asset_path(&req_path) {
+                        return next.run(req).await;
+                    }
+                }
                 let mut builder = axum::response::Response::builder()
                     .status(401)
                     .header("content-type", "application/json");
@@ -1637,6 +1670,73 @@ impl AppState {
         }
         diff == 0
     }
+}
+
+fn write_loopback_token_file(token: &str) {
+    let dir = hermes_state::StateDb::state_root_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("loopback.token");
+    if std::fs::write(&path, format!("{token}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+/// Ensures a cryptographically strong loopback gateway token is provisioned and enabled by default.
+///
+/// - If `gateway.allow_unauthenticated_loopback` is `"true"` or `"1"`, returns `Ok(None)`.
+/// - If `HERMES_GATEWAY_TOKEN` env var is non-empty, seeds `gateway.require_loopback_token = "true"`
+///   if absent and returns `Ok(Some(env_tok))`.
+/// - If `gateway.token` is already set and non-empty in `StateDb`, seeds
+///   `gateway.require_loopback_token = "true"` if absent, writes `<state_root>/loopback.token`
+///   (best-effort, `0o600` on Unix), and returns `Ok(Some(existing))`.
+/// - Otherwise generates 32 random bytes via `ring::rand::SystemRandom`, hex-encodes (64 chars),
+///   persists `gateway.token`, seeds `gateway.require_loopback_token = "true"` if absent,
+///   writes `<state_root>/loopback.token`, and returns `Ok(Some(tok))`.
+pub fn ensure_loopback_gateway_token(db: &hermes_state::StateDb) -> anyhow::Result<Option<String>> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+
+    let allow_unauth = db
+        .get_config("gateway.allow_unauthenticated_loopback")?
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    if allow_unauth {
+        return Ok(None);
+    }
+
+    if let Ok(env_tok) = std::env::var("HERMES_GATEWAY_TOKEN") {
+        let trimmed = env_tok.trim().to_string();
+        if !trimmed.is_empty() {
+            let _ = db.seed_config_if_absent("gateway.require_loopback_token", "true")?;
+            return Ok(Some(trimmed));
+        }
+    }
+
+    if let Some(existing) = db
+        .get_config("gateway.token")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let _ = db.seed_config_if_absent("gateway.require_loopback_token", "true")?;
+        write_loopback_token_file(&existing);
+        return Ok(Some(existing));
+    }
+
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("CSPRNG entropy unavailable for loopback gateway token"))?;
+    let mut tok = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tok, "{b:02x}");
+    }
+    db.set_config("gateway.token", &tok)?;
+    let _ = db.seed_config_if_absent("gateway.require_loopback_token", "true")?;
+    write_loopback_token_file(&tok);
+    Ok(Some(tok))
 }
 
 #[cfg(test)]

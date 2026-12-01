@@ -105,101 +105,281 @@ async fn start_capture_mock(
 // Section A: All 40 PROVIDER_CATALOG entries + aliases + metadata (55 tests)
 // ============================================================================
 
-macro_rules! catalog_entry_cases {
-    ($(($test_name:ident, $id:expr, $proto:expr, $local:expr, $req_key:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $test_name() {
-                let spec = lookup_provider($id).expect("catalog provider must be found");
-                assert_eq!(spec.id, $id);
-                assert_eq!(spec.protocol, $proto);
-                assert_eq!(spec.local, $local);
-                assert_eq!(spec.requires_api_key, $req_key);
-                assert!(!spec.display_name.is_empty());
-                assert!(!spec.env_keys.is_empty());
-                if $id != "custom" {
-                    assert!(
-                        spec.default_base_url.starts_with("http://")
-                            || spec.default_base_url.starts_with("https://"),
-                        "invalid default_base_url for {}: {}",
-                        $id,
-                        spec.default_base_url
-                    );
-                }
-                // Case-insensitive & whitespace lookup parity
-                let upper = format!("  {}  ", $id.to_ascii_uppercase());
-                assert_eq!(lookup_provider(&upper).unwrap().id, $id);
-            }
-        )*
-    };
+fn assert_catalog_entry(id: &str, proto: ProviderProtocol, local: bool, req_key: bool) {
+    let spec = lookup_provider(id).expect("catalog provider must be found");
+    assert_eq!(spec.id, id);
+    assert_eq!(spec.protocol, proto);
+    assert_eq!(spec.local, local);
+    assert_eq!(spec.requires_api_key, req_key);
+    assert!(!spec.display_name.is_empty());
+    assert!(!spec.env_keys.is_empty());
+    if id != "custom" {
+        assert!(
+            spec.default_base_url.starts_with("http://")
+                || spec.default_base_url.starts_with("https://"),
+            "invalid default_base_url for {}: {}",
+            id,
+            spec.default_base_url
+        );
+    }
+    // Case-insensitive & whitespace lookup parity
+    let upper = format!("  {}  ", id.to_ascii_uppercase());
+    assert_eq!(lookup_provider(&upper).unwrap().id, id);
 }
 
-catalog_entry_cases!(
-    (cat_01_openai, "openai", ProviderProtocol::OpenAiChat, false, true),
-    (cat_02_anthropic, "anthropic", ProviderProtocol::AnthropicMessages, false, true),
-    (cat_03_gemini, "gemini", ProviderProtocol::OpenAiChat, false, true),
-    (cat_04_openrouter, "openrouter", ProviderProtocol::OpenAiChat, false, true),
-    (cat_05_nous, "nous", ProviderProtocol::OpenAiChat, false, true),
-    (cat_06_xai, "xai", ProviderProtocol::OpenAiChat, false, true),
-    (cat_07_deepseek, "deepseek", ProviderProtocol::OpenAiChat, false, true),
-    (cat_08_mistral, "mistral", ProviderProtocol::OpenAiChat, false, true),
-    (cat_09_groq, "groq", ProviderProtocol::OpenAiChat, false, true),
-    (cat_10_together, "together", ProviderProtocol::OpenAiChat, false, true),
-    (cat_11_fireworks, "fireworks", ProviderProtocol::OpenAiChat, false, true),
-    (cat_12_perplexity, "perplexity", ProviderProtocol::OpenAiChat, false, true),
-    (cat_13_cohere, "cohere", ProviderProtocol::OpenAiChat, false, true),
-    (cat_14_cerebras, "cerebras", ProviderProtocol::OpenAiChat, false, true),
-    (cat_15_sambanova, "sambanova", ProviderProtocol::OpenAiChat, false, true),
-    (cat_16_bedrock, "bedrock", ProviderProtocol::BedrockConverse, false, true),
-    (cat_17_vertex, "vertex", ProviderProtocol::VertexAi, false, true),
-    (cat_18_azure_openai, "azure_openai", ProviderProtocol::OpenAiChat, false, true),
-    (cat_19_ollama, "ollama", ProviderProtocol::OpenAiChat, true, false),
-    (cat_20_lmstudio, "lmstudio", ProviderProtocol::OpenAiChat, true, false),
-    (cat_21_vllm, "vllm", ProviderProtocol::OpenAiChat, true, false),
-    (cat_22_llamacpp, "llamacpp", ProviderProtocol::OpenAiChat, true, false),
-    (cat_23_huggingface, "huggingface", ProviderProtocol::OpenAiChat, false, true),
-    (cat_24_deepinfra, "deepinfra", ProviderProtocol::OpenAiChat, false, true),
-    (cat_25_replicate, "replicate", ProviderProtocol::OpenAiChat, false, true),
-    (cat_26_nvidia_nim, "nvidia_nim", ProviderProtocol::OpenAiChat, false, true),
-    (cat_27_novita, "novita", ProviderProtocol::OpenAiChat, false, true),
-    (cat_28_siliconflow, "siliconflow", ProviderProtocol::OpenAiChat, false, true),
-    (cat_29_dashscope, "dashscope", ProviderProtocol::OpenAiChat, false, true),
-    (cat_30_zhipu, "zhipu", ProviderProtocol::OpenAiChat, false, true),
-    (cat_31_moonshot, "moonshot", ProviderProtocol::OpenAiChat, false, true),
-    (cat_32_minimax, "minimax", ProviderProtocol::OpenAiChat, false, true),
-    (cat_33_baichuan, "baichuan", ProviderProtocol::OpenAiChat, false, true),
-    (cat_34_stepfun, "stepfun", ProviderProtocol::OpenAiChat, false, true),
-    (cat_35_yi, "yi", ProviderProtocol::OpenAiChat, false, true),
-    (cat_36_ai21, "ai21", ProviderProtocol::OpenAiChat, false, true),
-    (cat_37_cloudflare_ai, "cloudflare_ai", ProviderProtocol::OpenAiChat, false, true),
-    (cat_38_github_models, "github_models", ProviderProtocol::OpenAiChat, false, true),
-    (cat_39_venice, "venice", ProviderProtocol::OpenAiChat, false, true),
-    (cat_40_custom, "custom", ProviderProtocol::OpenAiChat, false, false),
-);
-
-macro_rules! alias_cases {
-    ($(($test_name:ident, $alias:expr, $canonical:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $test_name() {
-                assert_eq!(lookup_provider($alias).unwrap().id, $canonical);
-            }
-        )*
-    };
+#[test]
+fn cat_01_openai() {
+    assert_catalog_entry("openai", ProviderProtocol::OpenAiChat, false, true);
 }
 
-alias_cases!(
-    (alias_local_to_lmstudio, "local", "lmstudio"),
-    (alias_zhipuai_to_zhipu, "zhipuai", "zhipu"),
-    (alias_glm_to_zhipu, "glm", "zhipu"),
-    (alias_kimi_to_moonshot, "kimi", "moonshot"),
-    (alias_vertex_ai_to_vertex, "vertex_ai", "vertex"),
-    (alias_google_vertex_to_vertex, "google_vertex", "vertex"),
-    (alias_aws_bedrock_to_bedrock, "aws_bedrock", "bedrock"),
-    (alias_azure_to_azure_openai, "azure", "azure_openai"),
-    (alias_hf_to_huggingface, "hf", "huggingface"),
-    (alias_cloudflare_to_cloudflare_ai, "cloudflare", "cloudflare_ai"),
-);
+#[test]
+fn cat_02_anthropic() {
+    assert_catalog_entry("anthropic", ProviderProtocol::AnthropicMessages, false, true);
+}
+
+#[test]
+fn cat_03_gemini() {
+    assert_catalog_entry("gemini", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_04_openrouter() {
+    assert_catalog_entry("openrouter", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_05_nous() {
+    assert_catalog_entry("nous", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_06_xai() {
+    assert_catalog_entry("xai", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_07_deepseek() {
+    assert_catalog_entry("deepseek", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_08_mistral() {
+    assert_catalog_entry("mistral", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_09_groq() {
+    assert_catalog_entry("groq", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_10_together() {
+    assert_catalog_entry("together", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_11_fireworks() {
+    assert_catalog_entry("fireworks", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_12_perplexity() {
+    assert_catalog_entry("perplexity", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_13_cohere() {
+    assert_catalog_entry("cohere", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_14_cerebras() {
+    assert_catalog_entry("cerebras", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_15_sambanova() {
+    assert_catalog_entry("sambanova", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_16_bedrock() {
+    assert_catalog_entry("bedrock", ProviderProtocol::BedrockConverse, false, true);
+}
+
+#[test]
+fn cat_17_vertex() {
+    assert_catalog_entry("vertex", ProviderProtocol::VertexAi, false, true);
+}
+
+#[test]
+fn cat_18_azure_openai() {
+    assert_catalog_entry("azure_openai", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_19_ollama() {
+    assert_catalog_entry("ollama", ProviderProtocol::OpenAiChat, true, false);
+}
+
+#[test]
+fn cat_20_lmstudio() {
+    assert_catalog_entry("lmstudio", ProviderProtocol::OpenAiChat, true, false);
+}
+
+#[test]
+fn cat_21_vllm() {
+    assert_catalog_entry("vllm", ProviderProtocol::OpenAiChat, true, false);
+}
+
+#[test]
+fn cat_22_llamacpp() {
+    assert_catalog_entry("llamacpp", ProviderProtocol::OpenAiChat, true, false);
+}
+
+#[test]
+fn cat_23_huggingface() {
+    assert_catalog_entry("huggingface", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_24_deepinfra() {
+    assert_catalog_entry("deepinfra", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_25_replicate() {
+    assert_catalog_entry("replicate", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_26_nvidia_nim() {
+    assert_catalog_entry("nvidia_nim", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_27_novita() {
+    assert_catalog_entry("novita", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_28_siliconflow() {
+    assert_catalog_entry("siliconflow", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_29_dashscope() {
+    assert_catalog_entry("dashscope", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_30_zhipu() {
+    assert_catalog_entry("zhipu", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_31_moonshot() {
+    assert_catalog_entry("moonshot", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_32_minimax() {
+    assert_catalog_entry("minimax", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_33_baichuan() {
+    assert_catalog_entry("baichuan", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_34_stepfun() {
+    assert_catalog_entry("stepfun", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_35_yi() {
+    assert_catalog_entry("yi", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_36_ai21() {
+    assert_catalog_entry("ai21", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_37_cloudflare_ai() {
+    assert_catalog_entry("cloudflare_ai", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_38_github_models() {
+    assert_catalog_entry("github_models", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_39_venice() {
+    assert_catalog_entry("venice", ProviderProtocol::OpenAiChat, false, true);
+}
+
+#[test]
+fn cat_40_custom() {
+    assert_catalog_entry("custom", ProviderProtocol::OpenAiChat, false, false);
+}
+
+fn assert_provider_alias(alias: &str, canonical: &str) {
+    assert_eq!(lookup_provider(alias).unwrap().id, canonical);
+}
+
+#[test]
+fn alias_local_to_lmstudio() {
+    assert_provider_alias("local", "lmstudio");
+}
+
+#[test]
+fn alias_zhipuai_to_zhipu() {
+    assert_provider_alias("zhipuai", "zhipu");
+}
+
+#[test]
+fn alias_glm_to_zhipu() {
+    assert_provider_alias("glm", "zhipu");
+}
+
+#[test]
+fn alias_kimi_to_moonshot() {
+    assert_provider_alias("kimi", "moonshot");
+}
+
+#[test]
+fn alias_vertex_ai_to_vertex() {
+    assert_provider_alias("vertex_ai", "vertex");
+}
+
+#[test]
+fn alias_google_vertex_to_vertex() {
+    assert_provider_alias("google_vertex", "vertex");
+}
+
+#[test]
+fn alias_aws_bedrock_to_bedrock() {
+    assert_provider_alias("aws_bedrock", "bedrock");
+}
+
+#[test]
+fn alias_azure_to_azure_openai() {
+    assert_provider_alias("azure", "azure_openai");
+}
+
+#[test]
+fn alias_hf_to_huggingface() {
+    assert_provider_alias("hf", "huggingface");
+}
+
+#[test]
+fn alias_cloudflare_to_cloudflare_ai() {
+    assert_provider_alias("cloudflare", "cloudflare_ai");
+}
 
 #[test]
 fn catalog_length_is_40_and_ids_unique() {
@@ -509,62 +689,94 @@ fn resolve_defaults_custom_empty_url_does_not_get_responses_fragment() {
 // Section C: schema_sanitizer & relax_json_schema matrix (50 tests)
 // ============================================================================
 
-macro_rules! top_level_forbidden_cases {
-    ($(($name:ident, $key:expr, $val:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let raw = json!({
-                    "type": "object",
-                    "properties": {"x": {"type": "string"}},
-                    $key: $val
-                });
-                let out = sanitize_tool_parameters(&raw);
-                assert!(out.get($key).is_none(), "top-level forbidden key {} must be removed", $key);
-                assert_eq!(out["type"], "object");
-                assert_eq!(out["properties"]["x"]["type"], "string");
-            }
-        )*
-    };
+fn assert_top_level_forbidden(key: &str, val: Value) {
+    let raw = json!({
+        "type": "object",
+        "properties": {"x": {"type": "string"}},
+        key: val
+    });
+    let out = sanitize_tool_parameters(&raw);
+    assert!(out.get(key).is_none(), "top-level forbidden key {} must be removed", key);
+    assert_eq!(out["type"], "object");
+    assert_eq!(out["properties"]["x"]["type"], "string");
 }
 
-top_level_forbidden_cases!(
-    (san_strip_top_allof, "allOf", json!([{"type": "object"}])),
-    (san_strip_top_oneof, "oneOf", json!([{"type": "object"}])),
-    (san_strip_top_anyof, "anyOf", json!([{"type": "object"}])),
-    (san_strip_top_enum, "enum", json!(["a", "b"])),
-    (san_strip_top_not, "not", json!({"type": "null"})),
-);
-
-macro_rules! nullable_type_union_cases {
-    ($(($name:ident, $types:expr, $expected_type:expr, $expected_nullable:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let raw = json!({
-                    "type": "object",
-                    "properties": {
-                        "field": { "type": $types }
-                    }
-                });
-                let out = sanitize_tool_parameters(&raw);
-                assert_eq!(out["properties"]["field"]["type"], $expected_type);
-                assert_eq!(out["properties"]["field"].get("nullable").and_then(Value::as_bool), $expected_nullable);
-            }
-        )*
-    };
+#[test]
+fn san_strip_top_allof() {
+    assert_top_level_forbidden("allOf", json!([{"type": "object"}]));
 }
 
-nullable_type_union_cases!(
-    (san_union_string_null, json!(["string", "null"]), "string", Some(true)),
-    (san_union_null_integer, json!(["null", "integer"]), "integer", Some(true)),
-    (san_union_boolean_null, json!(["boolean", "null"]), "boolean", Some(true)),
-    (san_union_number_null, json!(["number", "null"]), "number", Some(true)),
-    (san_union_array_null, json!(["array", "null"]), "array", Some(true)),
-    (san_union_object_null, json!(["object", "null"]), "object", Some(true)),
-    (san_union_string_integer_no_null, json!(["string", "integer"]), "string", None),
-    (san_union_three_with_null, json!(["null", "string", "number"]), "string", Some(true)),
-);
+#[test]
+fn san_strip_top_oneof() {
+    assert_top_level_forbidden("oneOf", json!([{"type": "object"}]));
+}
+
+#[test]
+fn san_strip_top_anyof() {
+    assert_top_level_forbidden("anyOf", json!([{"type": "object"}]));
+}
+
+#[test]
+fn san_strip_top_enum() {
+    assert_top_level_forbidden("enum", json!(["a", "b"]));
+}
+
+#[test]
+fn san_strip_top_not() {
+    assert_top_level_forbidden("not", json!({"type": "null"}));
+}
+
+fn assert_nullable_type_union(types: Value, expected_type: &str, expected_nullable: Option<bool>) {
+    let raw = json!({
+        "type": "object",
+        "properties": {
+            "field": { "type": types }
+        }
+    });
+    let out = sanitize_tool_parameters(&raw);
+    assert_eq!(out["properties"]["field"]["type"], expected_type);
+    assert_eq!(out["properties"]["field"].get("nullable").and_then(Value::as_bool), expected_nullable);
+}
+
+#[test]
+fn san_union_string_null() {
+    assert_nullable_type_union(json!(["string", "null"]), "string", Some(true));
+}
+
+#[test]
+fn san_union_null_integer() {
+    assert_nullable_type_union(json!(["null", "integer"]), "integer", Some(true));
+}
+
+#[test]
+fn san_union_boolean_null() {
+    assert_nullable_type_union(json!(["boolean", "null"]), "boolean", Some(true));
+}
+
+#[test]
+fn san_union_number_null() {
+    assert_nullable_type_union(json!(["number", "null"]), "number", Some(true));
+}
+
+#[test]
+fn san_union_array_null() {
+    assert_nullable_type_union(json!(["array", "null"]), "array", Some(true));
+}
+
+#[test]
+fn san_union_object_null() {
+    assert_nullable_type_union(json!(["object", "null"]), "object", Some(true));
+}
+
+#[test]
+fn san_union_string_integer_no_null() {
+    assert_nullable_type_union(json!(["string", "integer"]), "string", None);
+}
+
+#[test]
+fn san_union_three_with_null() {
+    assert_nullable_type_union(json!(["null", "string", "number"]), "string", Some(true));
+}
 
 #[test]
 fn san_object_without_properties_gets_empty_properties() {
@@ -867,35 +1079,45 @@ fn san_in_place_is_idempotent_on_complex_tools() {
     assert_eq!(tools, once);
 }
 
-macro_rules! relax_schema_cases {
-    ($(($name:ident, $max:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let raw = json!({
-                    "$schema": "http://json-schema.org/draft-07/schema#",
-                    "$ref": "#/defs/Foo",
-                    "type": "object",
-                    "properties": {
-                        "n": {"type": "integer", "maximum": $max}
-                    }
-                });
-                let relaxed = InferenceProvider::relax_json_schema(raw);
-                assert!(relaxed.get("$schema").is_none());
-                assert!(relaxed.get("$ref").is_none());
-                assert_eq!(relaxed["properties"]["n"]["maximum"], $expected);
-            }
-        )*
-    };
+fn assert_relax_schema(max: u64, expected: u64) {
+    let raw = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": "#/defs/Foo",
+        "type": "object",
+        "properties": {
+            "n": {"type": "integer", "maximum": max}
+        }
+    });
+    let relaxed = InferenceProvider::relax_json_schema(raw);
+    assert!(relaxed.get("$schema").is_none());
+    assert!(relaxed.get("$ref").is_none());
+    assert_eq!(relaxed["properties"]["n"]["maximum"], expected);
 }
 
-relax_schema_cases!(
-    (relax_max_500_unchanged, 500, 500),
-    (relax_max_1999_boundary_unchanged, 1999, 1999),
-    (relax_max_2000_clamped, 2000, 1999),
-    (relax_max_100000_clamped, 100000, 1999),
-    (relax_max_0_unchanged, 0, 0),
-);
+#[test]
+fn relax_max_500_unchanged() {
+    assert_relax_schema(500, 500);
+}
+
+#[test]
+fn relax_max_1999_boundary_unchanged() {
+    assert_relax_schema(1999, 1999);
+}
+
+#[test]
+fn relax_max_2000_clamped() {
+    assert_relax_schema(2000, 1999);
+}
+
+#[test]
+fn relax_max_100000_clamped() {
+    assert_relax_schema(100000, 1999);
+}
+
+#[test]
+fn relax_max_0_unchanged() {
+    assert_relax_schema(0, 0);
+}
 
 #[test]
 fn relax_then_sanitize_preserves_clamped_maximum_and_strips_pattern() {
@@ -1227,40 +1449,66 @@ async fn packed_aws_key_rejected_on_embeddings() {
     assert!(provider.embed_text("text-embedding-3-small", "hello").await.is_err());
 }
 
-macro_rules! http_status_wire_cases {
-    ($(($name:ident, $status_line:expr, $expected_kind:expr, $expected_code:expr)),* $(,)?) => {
-        $(
-            #[tokio::test]
-            async fn $name() {
-                let (port, _, _) = start_capture_mock(
-                    $status_line,
-                    "application/json",
-                    vec![r#"{"error":"boom"}"#.to_string()],
-                )
-                .await;
-                let provider = InferenceProvider::new(format!("http://127.0.0.1:{port}/v1"), None);
-                let err = provider
-                    .chat_completion_typed("m1", &[json!({"role":"user","content":"hi"})], None, None, None)
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.kind, $expected_kind);
-                assert_eq!(err.status, Some($expected_code));
-            }
-        )*
-    };
+async fn assert_http_status_wire(status_line: &'static str, expected_kind: ProviderErrorKind, expected_code: u16) {
+    let (port, _, _) = start_capture_mock(
+        status_line,
+        "application/json",
+        vec![r#"{"error":"boom"}"#.to_string()],
+    )
+    .await;
+    let provider = InferenceProvider::new(format!("http://127.0.0.1:{port}/v1"), None);
+    let err = provider
+        .chat_completion_typed("m1", &[json!({"role":"user","content":"hi"})], None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, expected_kind);
+    assert_eq!(err.status, Some(expected_code));
 }
 
-http_status_wire_cases!(
-    (wire_http_400_bad_request, "400 Bad Request", ProviderErrorKind::BadRequest, 400),
-    (wire_http_401_auth, "401 Unauthorized", ProviderErrorKind::Auth, 401),
-    (wire_http_403_auth, "403 Forbidden", ProviderErrorKind::Auth, 403),
-    (wire_http_404_bad_request, "404 Not Found", ProviderErrorKind::BadRequest, 404),
-    (wire_http_429_rate_limit, "429 Too Many Requests", ProviderErrorKind::RateLimit, 429),
-    (wire_http_500_unavailable, "500 Internal Server Error", ProviderErrorKind::Unavailable, 500),
-    (wire_http_502_unavailable, "502 Bad Gateway", ProviderErrorKind::Unavailable, 502),
-    (wire_http_503_unavailable, "503 Service Unavailable", ProviderErrorKind::Unavailable, 503),
-    (wire_http_529_overloaded, "529 Overloaded", ProviderErrorKind::Unavailable, 529),
-);
+#[tokio::test]
+async fn wire_http_400_bad_request() {
+    assert_http_status_wire("400 Bad Request", ProviderErrorKind::BadRequest, 400).await;
+}
+
+#[tokio::test]
+async fn wire_http_401_auth() {
+    assert_http_status_wire("401 Unauthorized", ProviderErrorKind::Auth, 401).await;
+}
+
+#[tokio::test]
+async fn wire_http_403_auth() {
+    assert_http_status_wire("403 Forbidden", ProviderErrorKind::Auth, 403).await;
+}
+
+#[tokio::test]
+async fn wire_http_404_bad_request() {
+    assert_http_status_wire("404 Not Found", ProviderErrorKind::BadRequest, 404).await;
+}
+
+#[tokio::test]
+async fn wire_http_429_rate_limit() {
+    assert_http_status_wire("429 Too Many Requests", ProviderErrorKind::RateLimit, 429).await;
+}
+
+#[tokio::test]
+async fn wire_http_500_unavailable() {
+    assert_http_status_wire("500 Internal Server Error", ProviderErrorKind::Unavailable, 500).await;
+}
+
+#[tokio::test]
+async fn wire_http_502_unavailable() {
+    assert_http_status_wire("502 Bad Gateway", ProviderErrorKind::Unavailable, 502).await;
+}
+
+#[tokio::test]
+async fn wire_http_503_unavailable() {
+    assert_http_status_wire("503 Service Unavailable", ProviderErrorKind::Unavailable, 503).await;
+}
+
+#[tokio::test]
+async fn wire_http_529_overloaded() {
+    assert_http_status_wire("529 Overloaded", ProviderErrorKind::Unavailable, 529).await;
+}
 
 #[tokio::test]
 async fn sse_stream_error_event_terminated_classifies_unavailable() {
@@ -1470,36 +1718,94 @@ async fn anthropic_sse_error_event_propagates_err() {
 // Section E: Protocol Detection, URL Builders, Payload Builders, Converters (50 tests)
 // ============================================================================
 
-macro_rules! detect_protocol_cases {
-    ($(($name:ident, $url:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(detect_protocol($url), $expected, "url: {}", $url);
-            }
-        )*
-    };
+fn assert_detect_protocol(url: &str, expected: ProviderProtocol) {
+    assert_eq!(detect_protocol(url), expected, "url: {}", url);
 }
 
-detect_protocol_cases!(
-    (proto_openai_default, "https://api.openai.com/v1", ProviderProtocol::OpenAiChat),
-    (proto_openai_responses_frag, "https://api.openai.com/v1#responses", ProviderProtocol::OpenAiResponses),
-    (proto_openai_responses_path, "https://api.openai.com/v1/responses", ProviderProtocol::OpenAiResponses),
-    (proto_anthropic_host, "https://api.anthropic.com/v1", ProviderProtocol::AnthropicMessages),
-    (proto_anthropic_frag, "http://127.0.0.1:9999/v1#anthropic", ProviderProtocol::AnthropicMessages),
-    (proto_anthropic_loopback_path, "http://127.0.0.1:8080/api.anthropic.com/v1", ProviderProtocol::AnthropicMessages),
-    (proto_bedrock_aws_host, "https://bedrock-runtime.us-east-1.amazonaws.com", ProviderProtocol::BedrockConverse),
-    (proto_bedrock_eu_host, "https://bedrock-runtime.eu-central-1.amazonaws.com", ProviderProtocol::BedrockConverse),
-    (proto_bedrock_frag, "https://proxy.corp/v1#bedrock", ProviderProtocol::BedrockConverse),
-    (proto_vertex_global_host, "https://aiplatform.googleapis.com/v1", ProviderProtocol::VertexAi),
-    (proto_vertex_regional_host, "https://us-central1-aiplatform.googleapis.com/v1", ProviderProtocol::VertexAi),
-    (proto_vertex_frag, "http://127.0.0.1:9000/v1#vertex", ProviderProtocol::VertexAi),
-    (proto_vertex_generate_path, "https://proxy.local/models/gemini:generateContent", ProviderProtocol::VertexAi),
-    (proto_vertex_stream_path, "https://proxy.local/models/gemini:streamGenerateContent", ProviderProtocol::VertexAi),
-    (proto_local_ollama, "http://127.0.0.1:11434/v1", ProviderProtocol::OpenAiChat),
-    (proto_local_lmstudio, "http://localhost:1234/v1", ProviderProtocol::OpenAiChat),
-    (proto_invalid_url_defaults_openai, "not a url", ProviderProtocol::OpenAiChat),
-);
+#[test]
+fn proto_openai_default() {
+    assert_detect_protocol("https://api.openai.com/v1", ProviderProtocol::OpenAiChat);
+}
+
+#[test]
+fn proto_openai_responses_frag() {
+    assert_detect_protocol("https://api.openai.com/v1#responses", ProviderProtocol::OpenAiResponses);
+}
+
+#[test]
+fn proto_openai_responses_path() {
+    assert_detect_protocol("https://api.openai.com/v1/responses", ProviderProtocol::OpenAiResponses);
+}
+
+#[test]
+fn proto_anthropic_host() {
+    assert_detect_protocol("https://api.anthropic.com/v1", ProviderProtocol::AnthropicMessages);
+}
+
+#[test]
+fn proto_anthropic_frag() {
+    assert_detect_protocol("http://127.0.0.1:9999/v1#anthropic", ProviderProtocol::AnthropicMessages);
+}
+
+#[test]
+fn proto_anthropic_loopback_path() {
+    assert_detect_protocol("http://127.0.0.1:8080/api.anthropic.com/v1", ProviderProtocol::AnthropicMessages);
+}
+
+#[test]
+fn proto_bedrock_aws_host() {
+    assert_detect_protocol("https://bedrock-runtime.us-east-1.amazonaws.com", ProviderProtocol::BedrockConverse);
+}
+
+#[test]
+fn proto_bedrock_eu_host() {
+    assert_detect_protocol("https://bedrock-runtime.eu-central-1.amazonaws.com", ProviderProtocol::BedrockConverse);
+}
+
+#[test]
+fn proto_bedrock_frag() {
+    assert_detect_protocol("https://proxy.corp/v1#bedrock", ProviderProtocol::BedrockConverse);
+}
+
+#[test]
+fn proto_vertex_global_host() {
+    assert_detect_protocol("https://aiplatform.googleapis.com/v1", ProviderProtocol::VertexAi);
+}
+
+#[test]
+fn proto_vertex_regional_host() {
+    assert_detect_protocol("https://us-central1-aiplatform.googleapis.com/v1", ProviderProtocol::VertexAi);
+}
+
+#[test]
+fn proto_vertex_frag() {
+    assert_detect_protocol("http://127.0.0.1:9000/v1#vertex", ProviderProtocol::VertexAi);
+}
+
+#[test]
+fn proto_vertex_generate_path() {
+    assert_detect_protocol("https://proxy.local/models/gemini:generateContent", ProviderProtocol::VertexAi);
+}
+
+#[test]
+fn proto_vertex_stream_path() {
+    assert_detect_protocol("https://proxy.local/models/gemini:streamGenerateContent", ProviderProtocol::VertexAi);
+}
+
+#[test]
+fn proto_local_ollama() {
+    assert_detect_protocol("http://127.0.0.1:11434/v1", ProviderProtocol::OpenAiChat);
+}
+
+#[test]
+fn proto_local_lmstudio() {
+    assert_detect_protocol("http://localhost:1234/v1", ProviderProtocol::OpenAiChat);
+}
+
+#[test]
+fn proto_invalid_url_defaults_openai() {
+    assert_detect_protocol("not a url", ProviderProtocol::OpenAiChat);
+}
 
 #[test]
 fn strip_protocol_fragment_trims_slashes_and_hash() {
@@ -1711,36 +2017,57 @@ fn vertex_response_to_openai_text_only_sets_stop() {
     assert!(out["choices"][0]["message"].get("tool_calls").is_none());
 }
 
-macro_rules! normalize_messages_cases {
-    ($(($name:ident, $input:expr, $expected_len:expr, $first_role:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let input: &[Value] = $input;
-                let out = normalize_openai_messages(input);
-                assert_eq!(out.len(), $expected_len);
-                if let Some(first) = out.first() {
-                    assert_eq!(first["role"], $first_role);
-                }
-                // No system message may ever appear at index > 0
-                for (i, m) in out.iter().enumerate().skip(1) {
-                    assert_ne!(m["role"], "system", "system message leaked at index {i}");
-                }
-            }
-        )*
-    };
+fn assert_normalize_messages(input: &[Value], expected_len: usize, first_role: &str) {
+    let out = normalize_openai_messages(input);
+    assert_eq!(out.len(), expected_len);
+    if let Some(first) = out.first() {
+        assert_eq!(first["role"], first_role);
+    }
+    // No system message may ever appear at index > 0
+    for (i, m) in out.iter().enumerate().skip(1) {
+        assert_ne!(m["role"], "system", "system message leaked at index {i}");
+    }
 }
 
-normalize_messages_cases!(
-    (norm_msg_empty, &[], 0, ""),
-    (norm_msg_single_user, &[json!({"role":"user","content":"hi"})], 1, "user"),
-    (norm_msg_single_system_and_user, &[json!({"role":"system","content":"s1"}), json!({"role":"user","content":"u1"})], 2, "system"),
-    (norm_msg_merges_two_leading_systems, &[json!({"role":"system","content":"s1"}), json!({"role":"system","content":"s2"}), json!({"role":"user","content":"u"})], 2, "system"),
-    (norm_msg_converts_mid_history_system_to_user, &[json!({"role":"system","content":"s0"}), json!({"role":"user","content":"u1"}), json!({"role":"system","content":"compaction note"})], 3, "system"),
-    (norm_msg_skips_empty_system_messages, &[json!({"role":"system","content":"   "}), json!({"role":"user","content":"u1"})], 1, "user"),
-    (norm_msg_mid_history_empty_system_dropped, &[json!({"role":"user","content":"u1"}), json!({"role":"system","content":""}), json!({"role":"assistant","content":"a1"})], 2, "user"),
-    (norm_msg_preserves_tool_messages, &[json!({"role":"user","content":"u"}), json!({"role":"tool","tool_call_id":"c1","content":"ok"})], 2, "user"),
-);
+#[test]
+fn norm_msg_empty() {
+    assert_normalize_messages(&[], 0, "");
+}
+
+#[test]
+fn norm_msg_single_user() {
+    assert_normalize_messages(&[json!({"role":"user","content":"hi"})], 1, "user");
+}
+
+#[test]
+fn norm_msg_single_system_and_user() {
+    assert_normalize_messages(&[json!({"role":"system","content":"s1"}), json!({"role":"user","content":"u1"})], 2, "system");
+}
+
+#[test]
+fn norm_msg_merges_two_leading_systems() {
+    assert_normalize_messages(&[json!({"role":"system","content":"s1"}), json!({"role":"system","content":"s2"}), json!({"role":"user","content":"u"})], 2, "system");
+}
+
+#[test]
+fn norm_msg_converts_mid_history_system_to_user() {
+    assert_normalize_messages(&[json!({"role":"system","content":"s0"}), json!({"role":"user","content":"u1"}), json!({"role":"system","content":"compaction note"})], 3, "system");
+}
+
+#[test]
+fn norm_msg_skips_empty_system_messages() {
+    assert_normalize_messages(&[json!({"role":"system","content":"   "}), json!({"role":"user","content":"u1"})], 1, "user");
+}
+
+#[test]
+fn norm_msg_mid_history_empty_system_dropped() {
+    assert_normalize_messages(&[json!({"role":"user","content":"u1"}), json!({"role":"system","content":""}), json!({"role":"assistant","content":"a1"})], 2, "user");
+}
+
+#[test]
+fn norm_msg_preserves_tool_messages() {
+    assert_normalize_messages(&[json!({"role":"user","content":"u"}), json!({"role":"tool","tool_call_id":"c1","content":"ok"})], 2, "user");
+}
 
 #[test]
 fn normalize_messages_concatenates_leading_system_with_blank_line() {
@@ -1869,76 +2196,220 @@ fn run_splitter(chunks: &[&str]) -> (String, String) {
     (content, reasoning)
 }
 
-macro_rules! splitter_cases {
-    ($(($name:ident, $chunks:expr, $exp_content:expr, $exp_reason:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let (c, r) = run_splitter($chunks);
-                assert_eq!(c, $exp_content, "content mismatch");
-                assert_eq!(r, $exp_reason, "reasoning mismatch");
-            }
-        )*
-    };
+fn assert_splitter(chunks: &[&str], exp_content: &str, exp_reason: &str) {
+    let (c, r) = run_splitter(chunks);
+    assert_eq!(c, exp_content, "content mismatch");
+    assert_eq!(r, exp_reason, "reasoning mismatch");
 }
 
-splitter_cases!(
-    (split_empty, &[], "", ""),
-    (split_empty_chunk, &[""], "", ""),
-    (split_plain_single, &["Hello world"], "Hello world", ""),
-    (split_plain_multi, &["Hello ", "world!"], "Hello world!", ""),
-    (split_whole_think_one_chunk, &["<think>plan</think>Answer"], "Answer", "plan"),
-    (split_prefix_think_suffix, &["Pre<think>mid</think>Post"], "PrePost", "mid"),
-    (split_uppercase_tags, &["<THINK>R</THINK>C"], "C", "R"),
-    (split_mixed_case_tags, &["<ThInK>R</tHiNk>C"], "C", "R"),
-    (split_char_by_char_open_tag, &["<", "t", "h", "i", "n", "k", ">", "x", "<", "/", "t", "h", "i", "n", "k", ">", "y"], "y", "x"),
-    (split_two_think_blocks, &["A<think>1</think>B<think>2</think>C"], "ABC", "12"),
-    (split_unclosed_think_routes_rest_to_reasoning, &["Hi<think>unfinished"], "Hi", "unfinished"),
-    (split_false_prefix_lt_t, &["a <t b"], "a <t b", ""),
-    (split_false_prefix_lt_thi_x, &["a <thi", "x> b"], "a <thix> b", ""),
-    (split_trailing_lt_flushed_on_finish, &["a <"], "a <", ""),
-    (split_trailing_lt_thi_flushed_on_finish, &["a <thi"], "a <thi", ""),
-    (split_lt_inside_think_preserved, &["<think>1 < 2 < 3</think>ok"], "ok", "1 < 2 < 3"),
-    (split_false_close_inside_think, &["<think>a </thi", "x> b</think>done"], "done", "a </thix> b"),
-    (split_utf8_emoji_across_chunks, &["🚀", "<thi", "nk>🧠äöü", "</th", "ink>✅"], "🚀✅", "🧠äöü"),
-    (split_cjk_inside_and_outside_think, &["前<think>思考中</think>後"], "前後", "思考中"),
-    (split_empty_think_block, &["A<think></think>B"], "AB", ""),
-    (split_only_think_block, &["<think>secret</think>"], "", "secret"),
-    (split_adjacent_think_blocks, &["<think>a</think><think>b</think>"], "", "ab"),
-    (split_angle_brackets_html_untouched, &["<div>hello</div>"], "<div>hello</div>", ""),
-    (split_tool_call_tags_stay_in_content, &["<think>plan</think><tool_call>{}</tool_call>"], "<tool_call>{}</tool_call>", "plan"),
-    (split_partial_close_at_eof_in_think, &["<think>abc</thi"], "", "abc</thi"),
-);
-
-macro_rules! reasoning_effort_cases {
-    ($(($name:ident, $raw:expr, $expected:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                assert_eq!(ReasoningEffort::from_config_str($raw), $expected);
-            }
-        )*
-    };
+#[test]
+fn split_empty() {
+    assert_splitter(&[], "", "");
 }
 
-reasoning_effort_cases!(
-    (re_none, "none", Some(ReasoningEffort::None)),
-    (re_false, "false", Some(ReasoningEffort::None)),
-    (re_disabled, "disabled", Some(ReasoningEffort::None)),
-    (re_off, "OFF", Some(ReasoningEffort::None)),
-    (re_minimal, "minimal", Some(ReasoningEffort::Minimal)),
-    (re_low, "low", Some(ReasoningEffort::Low)),
-    (re_niedrig, "niedrig", Some(ReasoningEffort::Low)),
-    (re_medium, "medium", Some(ReasoningEffort::Medium)),
-    (re_mittel, "MITTEL", Some(ReasoningEffort::Medium)),
-    (re_high, "high", Some(ReasoningEffort::High)),
-    (re_xhigh, "xhigh", Some(ReasoningEffort::High)),
-    (re_max, "max", Some(ReasoningEffort::High)),
-    (re_ultra, "ultra", Some(ReasoningEffort::High)),
-    (re_hoch, "hoch", Some(ReasoningEffort::High)),
-    (re_unknown, "invalid_level", None),
-    (re_empty, "", None),
-);
+#[test]
+fn split_empty_chunk() {
+    assert_splitter(&[""], "", "");
+}
+
+#[test]
+fn split_plain_single() {
+    assert_splitter(&["Hello world"], "Hello world", "");
+}
+
+#[test]
+fn split_plain_multi() {
+    assert_splitter(&["Hello ", "world!"], "Hello world!", "");
+}
+
+#[test]
+fn split_whole_think_one_chunk() {
+    assert_splitter(&["<think>plan</think>Answer"], "Answer", "plan");
+}
+
+#[test]
+fn split_prefix_think_suffix() {
+    assert_splitter(&["Pre<think>mid</think>Post"], "PrePost", "mid");
+}
+
+#[test]
+fn split_uppercase_tags() {
+    assert_splitter(&["<THINK>R</THINK>C"], "C", "R");
+}
+
+#[test]
+fn split_mixed_case_tags() {
+    assert_splitter(&["<ThInK>R</tHiNk>C"], "C", "R");
+}
+
+#[test]
+fn split_char_by_char_open_tag() {
+    assert_splitter(&["<", "t", "h", "i", "n", "k", ">", "x", "<", "/", "t", "h", "i", "n", "k", ">", "y"], "y", "x");
+}
+
+#[test]
+fn split_two_think_blocks() {
+    assert_splitter(&["A<think>1</think>B<think>2</think>C"], "ABC", "12");
+}
+
+#[test]
+fn split_unclosed_think_routes_rest_to_reasoning() {
+    assert_splitter(&["Hi<think>unfinished"], "Hi", "unfinished");
+}
+
+#[test]
+fn split_false_prefix_lt_t() {
+    assert_splitter(&["a <t b"], "a <t b", "");
+}
+
+#[test]
+fn split_false_prefix_lt_thi_x() {
+    assert_splitter(&["a <thi", "x> b"], "a <thix> b", "");
+}
+
+#[test]
+fn split_trailing_lt_flushed_on_finish() {
+    assert_splitter(&["a <"], "a <", "");
+}
+
+#[test]
+fn split_trailing_lt_thi_flushed_on_finish() {
+    assert_splitter(&["a <thi"], "a <thi", "");
+}
+
+#[test]
+fn split_lt_inside_think_preserved() {
+    assert_splitter(&["<think>1 < 2 < 3</think>ok"], "ok", "1 < 2 < 3");
+}
+
+#[test]
+fn split_false_close_inside_think() {
+    assert_splitter(&["<think>a </thi", "x> b</think>done"], "done", "a </thix> b");
+}
+
+#[test]
+fn split_utf8_emoji_across_chunks() {
+    assert_splitter(&["🚀", "<thi", "nk>🧠äöü", "</th", "ink>✅"], "🚀✅", "🧠äöü");
+}
+
+#[test]
+fn split_cjk_inside_and_outside_think() {
+    assert_splitter(&["前<think>思考中</think>後"], "前後", "思考中");
+}
+
+#[test]
+fn split_empty_think_block() {
+    assert_splitter(&["A<think></think>B"], "AB", "");
+}
+
+#[test]
+fn split_only_think_block() {
+    assert_splitter(&["<think>secret</think>"], "", "secret");
+}
+
+#[test]
+fn split_adjacent_think_blocks() {
+    assert_splitter(&["<think>a</think><think>b</think>"], "", "ab");
+}
+
+#[test]
+fn split_angle_brackets_html_untouched() {
+    assert_splitter(&["<div>hello</div>"], "<div>hello</div>", "");
+}
+
+#[test]
+fn split_tool_call_tags_stay_in_content() {
+    assert_splitter(&["<think>plan</think><tool_call>{}</tool_call>"], "<tool_call>{}</tool_call>", "plan");
+}
+
+#[test]
+fn split_partial_close_at_eof_in_think() {
+    assert_splitter(&["<think>abc</thi"], "", "abc</thi");
+}
+
+fn assert_reasoning_effort(raw: &str, expected: Option<ReasoningEffort>) {
+    assert_eq!(ReasoningEffort::from_config_str(raw), expected);
+}
+
+#[test]
+fn re_none() {
+    assert_reasoning_effort("none", Some(ReasoningEffort::None));
+}
+
+#[test]
+fn re_false() {
+    assert_reasoning_effort("false", Some(ReasoningEffort::None));
+}
+
+#[test]
+fn re_disabled() {
+    assert_reasoning_effort("disabled", Some(ReasoningEffort::None));
+}
+
+#[test]
+fn re_off() {
+    assert_reasoning_effort("OFF", Some(ReasoningEffort::None));
+}
+
+#[test]
+fn re_minimal() {
+    assert_reasoning_effort("minimal", Some(ReasoningEffort::Minimal));
+}
+
+#[test]
+fn re_low() {
+    assert_reasoning_effort("low", Some(ReasoningEffort::Low));
+}
+
+#[test]
+fn re_niedrig() {
+    assert_reasoning_effort("niedrig", Some(ReasoningEffort::Low));
+}
+
+#[test]
+fn re_medium() {
+    assert_reasoning_effort("medium", Some(ReasoningEffort::Medium));
+}
+
+#[test]
+fn re_mittel() {
+    assert_reasoning_effort("MITTEL", Some(ReasoningEffort::Medium));
+}
+
+#[test]
+fn re_high() {
+    assert_reasoning_effort("high", Some(ReasoningEffort::High));
+}
+
+#[test]
+fn re_xhigh() {
+    assert_reasoning_effort("xhigh", Some(ReasoningEffort::High));
+}
+
+#[test]
+fn re_max() {
+    assert_reasoning_effort("max", Some(ReasoningEffort::High));
+}
+
+#[test]
+fn re_ultra() {
+    assert_reasoning_effort("ultra", Some(ReasoningEffort::High));
+}
+
+#[test]
+fn re_hoch() {
+    assert_reasoning_effort("hoch", Some(ReasoningEffort::High));
+}
+
+#[test]
+fn re_unknown() {
+    assert_reasoning_effort("invalid_level", None);
+}
+
+#[test]
+fn re_empty() {
+    assert_reasoning_effort("", None);
+}
 
 #[test]
 fn reasoning_effort_as_openai_str_values() {
@@ -1949,59 +2420,127 @@ fn reasoning_effort_as_openai_str_values() {
     assert_eq!(ReasoningEffort::High.as_openai_str(), "high");
 }
 
-macro_rules! service_tier_cases {
-    ($(($name:ident, $raw:expr, $expected:expr, $api:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let parsed = ServiceTier::from_config_str($raw);
-                assert_eq!(parsed, $expected);
-                assert_eq!(parsed.and_then(|t| t.as_api_str()), $api);
-            }
-        )*
-    };
+fn assert_service_tier(raw: &str, expected: Option<ServiceTier>, api: Option<&str>) {
+    let parsed = ServiceTier::from_config_str(raw);
+    assert_eq!(parsed, expected);
+    assert_eq!(parsed.and_then(|t| t.as_api_str()), api);
 }
 
-service_tier_cases!(
-    (tier_auto, "auto", Some(ServiceTier::Auto), Some("auto")),
-    (tier_default, "default", Some(ServiceTier::Default), Some("default")),
-    (tier_flex, "flex", Some(ServiceTier::Flex), Some("flex")),
-    (tier_priority_alias, "PRIORITY", Some(ServiceTier::Flex), Some("flex")),
-    (tier_whitespace, "  auto  ", Some(ServiceTier::Auto), Some("auto")),
-    (tier_unknown, "turbo", None, None),
-    (tier_empty, "", None, None),
-);
-
-macro_rules! error_status_cases {
-    ($(($name:ident, $code:expr, $kind:expr, $label:expr)),* $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                let k = ProviderErrorKind::from_status($code);
-                assert_eq!(k, $kind);
-                assert_eq!(k.label(), $label);
-            }
-        )*
-    };
+#[test]
+fn tier_auto() {
+    assert_service_tier("auto", Some(ServiceTier::Auto), Some("auto"));
 }
 
-error_status_cases!(
-    (err_status_200, 200, ProviderErrorKind::Other, "other"),
-    (err_status_302, 302, ProviderErrorKind::Other, "other"),
-    (err_status_400, 400, ProviderErrorKind::BadRequest, "bad_request"),
-    (err_status_401, 401, ProviderErrorKind::Auth, "auth"),
-    (err_status_403, 403, ProviderErrorKind::Auth, "auth"),
-    (err_status_404, 404, ProviderErrorKind::BadRequest, "bad_request"),
-    (err_status_422, 422, ProviderErrorKind::BadRequest, "bad_request"),
-    (err_status_429, 429, ProviderErrorKind::RateLimit, "rate_limit"),
-    (err_status_500, 500, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_502, 502, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_503, 503, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_504, 504, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_529, 529, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_599, 599, ProviderErrorKind::Unavailable, "unavailable"),
-    (err_status_600, 600, ProviderErrorKind::Other, "other"),
-);
+#[test]
+fn tier_default() {
+    assert_service_tier("default", Some(ServiceTier::Default), Some("default"));
+}
+
+#[test]
+fn tier_flex() {
+    assert_service_tier("flex", Some(ServiceTier::Flex), Some("flex"));
+}
+
+#[test]
+fn tier_priority_alias() {
+    assert_service_tier("PRIORITY", Some(ServiceTier::Flex), Some("flex"));
+}
+
+#[test]
+fn tier_whitespace() {
+    assert_service_tier("  auto  ", Some(ServiceTier::Auto), Some("auto"));
+}
+
+#[test]
+fn tier_unknown() {
+    assert_service_tier("turbo", None, None);
+}
+
+#[test]
+fn tier_empty() {
+    assert_service_tier("", None, None);
+}
+
+fn assert_error_status(code: u16, kind: ProviderErrorKind, label: &str) {
+    let k = ProviderErrorKind::from_status(code);
+    assert_eq!(k, kind);
+    assert_eq!(k.label(), label);
+}
+
+#[test]
+fn err_status_200() {
+    assert_error_status(200, ProviderErrorKind::Other, "other");
+}
+
+#[test]
+fn err_status_302() {
+    assert_error_status(302, ProviderErrorKind::Other, "other");
+}
+
+#[test]
+fn err_status_400() {
+    assert_error_status(400, ProviderErrorKind::BadRequest, "bad_request");
+}
+
+#[test]
+fn err_status_401() {
+    assert_error_status(401, ProviderErrorKind::Auth, "auth");
+}
+
+#[test]
+fn err_status_403() {
+    assert_error_status(403, ProviderErrorKind::Auth, "auth");
+}
+
+#[test]
+fn err_status_404() {
+    assert_error_status(404, ProviderErrorKind::BadRequest, "bad_request");
+}
+
+#[test]
+fn err_status_422() {
+    assert_error_status(422, ProviderErrorKind::BadRequest, "bad_request");
+}
+
+#[test]
+fn err_status_429() {
+    assert_error_status(429, ProviderErrorKind::RateLimit, "rate_limit");
+}
+
+#[test]
+fn err_status_500() {
+    assert_error_status(500, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_502() {
+    assert_error_status(502, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_503() {
+    assert_error_status(503, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_504() {
+    assert_error_status(504, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_529() {
+    assert_error_status(529, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_599() {
+    assert_error_status(599, ProviderErrorKind::Unavailable, "unavailable");
+}
+
+#[test]
+fn err_status_600() {
+    assert_error_status(600, ProviderErrorKind::Other, "other");
+}
 
 #[test]
 fn provider_error_kind_timeout_label() {
