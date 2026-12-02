@@ -80,8 +80,8 @@ pub use skills_runtime::{
 };
 pub use tool_dispatch::{
     closest_tool_names, execute_tool_guarded, is_known_tool_name, is_tool_error_output,
-    is_tool_failure, requires_elevated_manual_floor, run_native_plugin_post_hooks,
-    tool_batch_signature, validate_windows_unsafe_path,
+    is_tool_failure, requires_elevated_manual_floor, requires_windows_os_shell_manual_floor,
+    run_native_plugin_post_hooks, tool_batch_signature, validate_windows_unsafe_path,
 };
 pub use tool_schemas::infer_session_platform;
 pub use untrusted_shield::{

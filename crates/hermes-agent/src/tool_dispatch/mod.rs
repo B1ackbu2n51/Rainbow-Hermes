@@ -34,9 +34,58 @@ fn is_config_truthy(configs: &HashMap<String, String>, key: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
 }
 
+/// RH-001: Plattform-agnostische Prüflogik, ob ein Shell-/Prozess-Aufruf unter dem Windows-`os`-Backend
+/// (ohne Dateisystem-/Netzwerk-Namespace-Isolation) den nicht-herabstufbaren `"manual"`-Approval-Floor
+/// erfordert. Reine Lese-Befehle (`AgentLoop::check_read_only`), isolierte Backends (`wsl_bwrap`/
+/// `bwrap`/`docker`/`podman`) sowie explizites CLI-Opt-out (`security.allow_auto_windows_os_shell=true`)
+/// sind ausgenommen.
+pub fn requires_windows_os_shell_manual_floor(
+    tool_name: &str,
+    parsed_args: &Value,
+    configs: &HashMap<String, String>,
+) -> Option<&'static str> {
+    if is_config_truthy(configs, "security.allow_auto_windows_os_shell") {
+        return None;
+    }
+    let sandbox_backend = hermes_tools::sandbox::SandboxBackend::from_configs(configs);
+    if !matches!(sandbox_backend, hermes_tools::sandbox::SandboxBackend::Os) {
+        return None;
+    }
+    match tool_name {
+        "terminal_exec" | "terminal" => {
+            let cmd = parsed_args
+                .get("cmd")
+                .or_else(|| parsed_args.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !cmd.is_empty() && !AgentLoop::check_read_only(cmd) {
+                Some("windows_os_unisolated_shell")
+            } else {
+                None
+            }
+        }
+        "process_manage" => {
+            let action = parsed_args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "" | "poll" | "log" | "wait" | "list") {
+                None
+            } else {
+                Some("windows_os_unisolated_shell")
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Pure security-boundary helper determining whether a tool call requires an elevated
 /// `"manual"` approval floor (ignoring `auto`/`smart`/`yolo` unless explicitly opted out
-/// via `security.allow_auto_computer_use` or `security.allow_auto_remote_exec`).
+/// via `security.allow_auto_computer_use`, `security.allow_auto_remote_exec`, or
+/// `security.allow_auto_windows_os_shell`).
 pub fn requires_elevated_manual_floor(
     tool_name: &str,
     parsed_args: &Value,
@@ -71,17 +120,18 @@ pub fn requires_elevated_manual_floor(
             }
         }
         "terminal_exec" | "terminal" | "process_manage" => {
-            if is_config_truthy(configs, "security.allow_auto_remote_exec") {
-                return None;
+            if !is_config_truthy(configs, "security.allow_auto_remote_exec") {
+                let remote_cfg =
+                    hermes_tools::remote_env::RemoteExecConfig::from_configs(configs, None, 120);
+                let backend = remote_cfg.backend.trim().to_ascii_lowercase();
+                if matches!(backend.as_str(), "ssh" | "modal" | "daytona" | "vercel") {
+                    return Some("remote_execution_backend");
+                }
             }
-            let remote_cfg =
-                hermes_tools::remote_env::RemoteExecConfig::from_configs(configs, None, 120);
-            let backend = remote_cfg.backend.trim().to_ascii_lowercase();
-            if matches!(backend.as_str(), "ssh" | "modal" | "daytona" | "vercel") {
-                Some("remote_execution_backend")
-            } else {
-                None
+            if cfg!(windows) {
+                return requires_windows_os_shell_manual_floor(tool_name, parsed_args, configs);
             }
+            None
         }
         "browser_exec" => {
             if is_config_truthy(configs, "security.allow_auto_remote_exec") {

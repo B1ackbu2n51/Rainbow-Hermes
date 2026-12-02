@@ -1139,3 +1139,136 @@ async fn execute_sandboxed_command_project_mode_runs_powershell_with_isolated_te
         assert!(tmp.path().join(".hermes-sandbox").join("tmp").is_dir());
     }
 }
+
+#[tokio::test]
+async fn sec_703_windows_restricted_token_spawn_low_integrity_and_host_secret_blocks() {
+    // 1. Strict-Profil unter Windows MUSS Backend 'os' fail-closed ablehnen (RH-001/RH-007)
+    let mut strict_cfg = HashMap::new();
+    strict_cfg.insert("security.profile".into(), "strict".into());
+    strict_cfg.insert("permissions.sandbox_mode".into(), "project".into());
+    let strict_limits = SandboxLimits::from_configs(&strict_cfg);
+    assert!(strict_limits.windows_restricted_token);
+    let err = strict_limits
+        .validate_for_backend(&SandboxBackend::Os)
+        .expect_err("SEC-703: strict profile must reject 'os' backend");
+    assert!(
+        err.contains("wsl_bwrap") || err.contains("bwrap"),
+        "expected hardened backend guidance, got: {err}"
+    );
+    assert!(
+        strict_limits
+            .validate_for_backend(&SandboxBackend::WslBwrap)
+            .is_ok()
+    );
+    assert!(
+        strict_limits
+            .validate_for_backend(&SandboxBackend::Docker("alpine:3.20".into()))
+            .is_ok()
+    );
+
+    // 2. Guardrails blockieren Windows-Host-Secrets (SSH, Credential Manager, DPAPI, Hermes-DB, Loopback-Token)
+    let tmp = TempDir::new("sec703_proj");
+    let mut proj_cfg = HashMap::new();
+    proj_cfg.insert("permissions.sandbox_mode".into(), "project".into());
+    proj_cfg.insert("terminal.cwd".into(), tmp.path().to_string_lossy().to_string());
+    let g = GuardrailConfig::from_configs(&proj_cfg);
+    for blocked_cmd in [
+        "cmdkey /list",
+        "vaultcmd /listcreds:\"Windows Credentials\" /all",
+        "[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser')",
+        r"Get-Content $env:USERPROFILE\.ssh\id_rsa",
+        r"type C:\Users\victim\.ssh\id_ed25519",
+        r"sqlite3 C:\Users\victim\AppData\Local\rusty-hermes\hermes.db .dump",
+    ] {
+        assert!(
+            g.command_blocked_reason(blocked_cmd).is_some(),
+            "SEC-703: host secret command must be blocked: {blocked_cmd}"
+        );
+    }
+
+    // 3. Dynamischer Windows-Nachweis: CreateRestrictedToken + CreateProcessAsUserW + ChildJobGuard
+    #[cfg(windows)]
+    {
+        use hermes_tools::sandbox::win_restricted_token::run_with_restricted_token;
+        let limits = SandboxLimits::default()
+            .with_project_sandbox("project", tmp.path().to_path_buf())
+            .with_windows_restricted_token(true);
+        let (_, mut sandbox_vars) =
+            hermes_tools::sandbox::prepare_windows_sandbox_env_vars(&limits).expect("sandbox env");
+        sandbox_vars.push(("SEC703_CUSTOM_MARKER".to_string(), "VISIBLE_OK".to_string()));
+
+        // 3a. Reale PowerShell-Ausführung unter Restricted Token (DISABLE_MAX_PRIVILEGE + Admin-SID disabled + JobGuard)
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Write-Output \"MARKER=$env:SEC703_CUSTOM_MARKER|ISO=$env:HERMES_SANDBOX_ISOLATED|KEY=$env:OPENAI_API_KEY\"".to_string(),
+        ];
+        let run = run_with_restricted_token(
+            "powershell.exe",
+            &args,
+            Some(tmp.path()),
+            &sandbox_vars,
+            &limits,
+            false,
+            std::time::Duration::from_secs(20),
+            64 * 1024,
+        )
+        .expect("SEC-703: restricted-token PowerShell spawn must succeed");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.timed_out, "restricted child timed out");
+        assert_eq!(run.exit_code, 0, "stdout={stdout} stderr={stderr}");
+        assert!(run.token_report.created);
+        assert!(run.token_report.disable_max_privilege);
+        assert!(run.token_report.admin_sid_disabled);
+        assert!(
+            run.token_report.privilege_count_after <= run.token_report.privilege_count_before,
+            "privileges must not increase"
+        );
+        assert!(run.job_assigned, "ChildJobGuard must be assigned before ResumeThread");
+        assert!(
+            stdout.contains("MARKER=VISIBLE_OK|ISO=1|KEY="),
+            "unexpected restricted child output: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("sk-"),
+            "sensitive host API key must never leak into restricted child"
+        );
+
+        // 3b. Reale Windows Kernel Mandatory Integrity Control (Low Integrity S-1-16-4096):
+        // Ein Low-Integrity-Kindprozess darf KEINE Medium-Integrity-Hostdatei überschreiben!
+        let medium_host_file = tmp.path().join("medium_integrity_host_secret.txt");
+        std::fs::write(&medium_host_file, "HOST_ORIGINAL_UNMODIFIED").unwrap();
+        let low_args = vec![
+            "/C".to_string(),
+            format!(
+                "echo PWNED > \"{}\"",
+                medium_host_file.to_string_lossy()
+            ),
+        ];
+        let low_run = run_with_restricted_token(
+            "cmd.exe",
+            &low_args,
+            Some(tmp.path()),
+            &sandbox_vars,
+            &limits,
+            true,
+            std::time::Duration::from_secs(15),
+            64 * 1024,
+        )
+        .expect("SEC-703: low-integrity cmd.exe spawn must execute");
+        assert!(low_run.token_report.low_integrity_applied);
+        assert_ne!(
+            low_run.exit_code, 0,
+            "SEC-703: Low-Integrity process MUST be denied writing Medium-Integrity host file! stdout={} stderr={}",
+            String::from_utf8_lossy(&low_run.stdout),
+            String::from_utf8_lossy(&low_run.stderr)
+        );
+        let content_after = std::fs::read_to_string(&medium_host_file).unwrap();
+        assert_eq!(
+            content_after, "HOST_ORIGINAL_UNMODIFIED",
+            "SEC-703: Medium-integrity host file must remain completely untouched by Low-Integrity child"
+        );
+    }
+}

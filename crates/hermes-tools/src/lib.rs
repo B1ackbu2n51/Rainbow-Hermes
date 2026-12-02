@@ -458,12 +458,111 @@ impl ToolExecutor {
         limits: &sandbox::SandboxLimits,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
-        // F-02 + RH-007 (Fail-Closed): Unbekannter `permissions.sandbox_mode` oder fehlende
-        // geforderte Netzwerk-Isolation bricht die Ausführung vor dem Prozessstart ab.
+        // F-02 + RH-007 + RH-001 (Fail-Closed): Unbekannter `permissions.sandbox_mode` oder fehlende
+        // geforderte Netzwerk-/Host-Isolation bricht die Ausführung vor dem Prozessstart ab.
         limits
             .validate_for_backend(backend)
             .map_err(|e| anyhow::anyhow!(e))?;
         let effective_limits = limits.clone().with_working_dir(working_dir);
+        let read_cap = DEFAULT_MAX_BYTES.saturating_mul(4).max(2 * 1024 * 1024);
+
+        // RH-001 (Windows): Im `os`-Backend mit aktiviertem Restricted Token starten wir PowerShell
+        // direkt per `CreateRestrictedToken` + `CreateProcessAsUserW` (`CREATE_SUSPENDED` ->
+        // Zero-Race-`ChildJobGuard` vor `ResumeThread`, deaktivierte Privilegien & Admin-SID,
+        // optional Low Integrity Level `S-1-16-4096`).
+        #[cfg(windows)]
+        if matches!(backend, sandbox::SandboxBackend::Os)
+            && effective_limits.windows_restricted_token
+        {
+            let ps_script = Self::build_powershell_utf8_script(cmd);
+            let mut env_overrides = vec![
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+            ];
+            if let Some((_, sandbox_vars)) =
+                sandbox::prepare_windows_sandbox_env_vars(&effective_limits)
+            {
+                env_overrides.extend(sandbox_vars);
+            }
+            let args = vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                ps_script,
+            ];
+            let cwd_buf = working_dir.map(std::path::PathBuf::from);
+            let run_limits = effective_limits.clone();
+            let low_integrity = effective_limits.windows_low_integrity;
+            let timeout = Duration::from_secs(timeout_secs);
+            let run = tokio::task::spawn_blocking(move || {
+                sandbox::win_restricted_token::run_with_restricted_token(
+                    "powershell.exe",
+                    &args,
+                    cwd_buf.as_deref(),
+                    &env_overrides,
+                    &run_limits,
+                    low_integrity,
+                    timeout,
+                    read_cap,
+                )
+            })
+            .await
+            .context("Fehler im Restricted-Token-Blocking-Task")?
+            .context("Fehler beim Starten des Restricted-Token-Befehls")?;
+
+            tracing::info!(
+                target: "hermes_tools.sandbox",
+                os = std::env::consts::OS,
+                backend = "os",
+                sandbox_mode = effective_limits.sandbox_mode.as_deref().unwrap_or("none"),
+                strict_profile = effective_limits.strict_profile,
+                allow_network = effective_limits.allow_network,
+                restricted_token = true,
+                low_integrity = run.token_report.low_integrity_applied,
+                admin_sid_disabled = run.token_report.admin_sid_disabled,
+                privileges_before = run.token_report.privilege_count_before,
+                privileges_after = run.token_report.privilege_count_after,
+                job_assigned = run.job_assigned,
+                exit_code = run.exit_code,
+                timed_out = run.timed_out,
+                "Windows restricted-token sandbox execution completed"
+            );
+
+            if run.timed_out {
+                return Err(anyhow::anyhow!(
+                    "Befehl hat die Zeitüberschreitung von {}s überschritten und wurde abgebrochen",
+                    timeout_secs
+                ));
+            }
+
+            let stdout_lossy = String::from_utf8_lossy(&run.stdout);
+            let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
+            let stderr_lossy = String::from_utf8_lossy(&run.stderr);
+            let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
+            let combined = if stderr.is_empty() {
+                stdout.to_string()
+            } else if stdout.is_empty() {
+                stderr.to_string()
+            } else {
+                format!("{}\n{}", stdout, stderr)
+            };
+            return Ok(ExecOutput {
+                output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
+                exit_code: run.exit_code,
+            });
+        }
+
+        tracing::info!(
+            target: "hermes_tools.sandbox",
+            os = std::env::consts::OS,
+            backend = ?backend,
+            sandbox_mode = effective_limits.sandbox_mode.as_deref().unwrap_or("none"),
+            strict_profile = effective_limits.strict_profile,
+            allow_network = effective_limits.allow_network,
+            restricted_token = false,
+            "Spawning sandboxed shell command"
+        );
+
         let ps_script;
         let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
             let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
@@ -522,7 +621,6 @@ impl ToolExecutor {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let read_cap = DEFAULT_MAX_BYTES.saturating_mul(4).max(2 * 1024 * 1024);
         let stdout_task = tokio::spawn(async move {
             Self::read_pipe_bounded(stdout_pipe, read_cap).await
         });

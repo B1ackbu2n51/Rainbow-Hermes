@@ -67,6 +67,14 @@ pub struct SandboxLimits {
     pub require_network_isolation: bool,
     /// Spiegelt strikte Sicherheitsprofile (`strict` | `high` | `paranoid` | `enterprise` | `secure`).
     pub strict_profile: bool,
+    /// RH-001 (Windows): Startet direkte Windows-`os`-Shell-Prozesse per `CreateRestrictedToken` +
+    /// `CreateProcessAsUserW` (deaktivierte Privilegien + deaktivierte Administrators-SID +
+    /// `CREATE_SUSPENDED` -> `ChildJobGuard` vor `ResumeThread`). Standardmäßig `true` im `project`-Modus.
+    pub windows_restricted_token: bool,
+    /// RH-001 (Windows): Setzt zusätzlich das Low Mandatory Integrity Level (`S-1-16-4096`)
+    /// auf dem Restricted Token (`permissions.windows_low_integrity=true`). Blockiert im Kernel
+    /// Schreibzugriffe auf Medium-/High-Integrity-Host-Objekte.
+    pub windows_low_integrity: bool,
 }
 
 impl Default for SandboxLimits {
@@ -79,6 +87,8 @@ impl Default for SandboxLimits {
             allow_network: true,
             require_network_isolation: false,
             strict_profile: false,
+            windows_restricted_token: false,
+            windows_low_integrity: false,
         }
     }
 }
@@ -126,6 +136,15 @@ impl SandboxLimits {
             .get("permissions.sandbox_require_network_isolation")
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(strict_profile);
+        let is_project_mode = sandbox_mode.as_deref() == Some("project");
+        let windows_restricted_token = configs
+            .get("permissions.windows_restricted_token")
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(is_project_mode);
+        let windows_low_integrity = configs
+            .get("permissions.windows_low_integrity")
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         Self {
             max_memory_mb,
             max_processes,
@@ -134,6 +153,8 @@ impl SandboxLimits {
             allow_network,
             require_network_isolation,
             strict_profile,
+            windows_restricted_token,
+            windows_low_integrity,
         }
     }
 
@@ -163,6 +184,12 @@ impl SandboxLimits {
                 | SandboxBackend::Docker(_)
                 | SandboxBackend::Podman(_)
         );
+        if cfg!(windows) && self.strict_profile && matches!(backend, SandboxBackend::Os) {
+            return Err(
+                "Fail-Closed (RH-001/RH-007): Windows-Standardmodus 'os' bietet im Strict-Profil (security.profile=strict) keine vollständige Dateisystem- und Netzwerk-Namespace-Isolation unter derselben Benutzer-SID. Bitte permissions.sandbox_backend auf wsl_bwrap oder docker setzen."
+                    .to_string(),
+            );
+        }
         if self.require_network_isolation && !backend_has_network_ns {
             let rec = if cfg!(windows) {
                 "wsl_bwrap oder docker"
@@ -191,6 +218,20 @@ impl SandboxLimits {
         if strict {
             self.allow_network = false;
             self.require_network_isolation = true;
+            self.windows_restricted_token = true;
+        }
+        self
+    }
+
+    pub fn with_windows_restricted_token(mut self, enabled: bool) -> Self {
+        self.windows_restricted_token = enabled;
+        self
+    }
+
+    pub fn with_windows_low_integrity(mut self, enabled: bool) -> Self {
+        self.windows_low_integrity = enabled;
+        if enabled {
+            self.windows_restricted_token = true;
         }
         self
     }
@@ -208,7 +249,12 @@ impl SandboxLimits {
     /// Aktiviert explizit `sandbox_mode` + `project_dir` (Builder für Tests & Aufrufer).
     pub fn with_project_sandbox(mut self, mode: &str, dir: PathBuf) -> Self {
         self.sandbox_mode = match parse_sandbox_mode(mode) {
-            Ok(norm) => Some(norm.to_string()),
+            Ok(norm) => {
+                if norm == "project" {
+                    self.windows_restricted_token = true;
+                }
+                Some(norm.to_string())
+            }
             Err(_) => Some(format!("invalid:{}", mode.trim())),
         };
         self.project_dir = Some(dir);
@@ -597,6 +643,15 @@ mod win_job {
             unsafe { CloseHandle(proc_h) };
             ok
         }
+
+        /// Weist ein bereits geöffnetes Win32-Prozess-Handle (z. B. aus `CreateProcessAsUserW`
+        /// im `CREATE_SUSPENDED`-Zustand) atomar und ohne Race-Window diesem Job Object zu.
+        pub fn assign_handle(&self, proc_handle: HANDLE) -> bool {
+            if proc_handle == 0 || proc_handle == -1 {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.handle, proc_handle) != 0 }
+        }
     }
 
     impl Drop for ChildJobGuard {
@@ -895,6 +950,324 @@ pub mod win_restricted_token {
         let _guard = OwnedTokenHandle::from_raw(raw_handle);
         Ok(report)
     }
+
+    const HANDLE_FLAG_INHERIT_MASK: u32 = 0x0000_0001;
+    const WAIT_TIMEOUT_CODE: u32 = 0x0000_0102;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut isize,
+            h_write_pipe: *mut isize,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CreateProcessAsUserW(
+            h_token: isize,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
+            lp_process_information: *mut windows_sys::Win32::System::Threading::PROCESS_INFORMATION,
+        ) -> i32;
+    }
+
+    /// Ergebnis eines realen Kindprozess-Laufs mit `CreateRestrictedToken` + `CreateProcessAsUserW`
+    /// + `ChildJobGuard` (ohne Race-Window dank `CREATE_SUSPENDED`).
+    #[derive(Debug, Clone)]
+    pub struct RestrictedRunOutput {
+        pub stdout: Vec<u8>,
+        pub stderr: Vec<u8>,
+        pub exit_code: i32,
+        pub timed_out: bool,
+        pub token_report: RestrictedTokenReport,
+        pub job_assigned: bool,
+    }
+
+    /// Quotiert ein einzelnes Windows-Argument gemäß Win32 `CommandLineToArgvW`-Regeln.
+    pub fn quote_windows_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"' | '\n' | '\r')) {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 4);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    /// Baut eine NUL-terminierte, modifizierbare UTF-16-Kommandozeile für `CreateProcessAsUserW`.
+    pub fn build_windows_command_line(program: &str, args: &[String]) -> Vec<u16> {
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(quote_windows_arg(program));
+        for a in args {
+            parts.push(quote_windows_arg(a));
+        }
+        parts
+            .join(" ")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Baut einen sortierten, doppelt-NUL-terminierten UTF-16-Environment-Block
+    /// (`CREATE_UNICODE_ENVIRONMENT`), entfernt sensible Host-Keys und wendet `overrides`
+    /// case-insensitiv an.
+    pub fn build_sanitized_env_block_with_overrides(overrides: &[(String, String)]) -> Vec<u16> {
+        let mut merged: std::collections::BTreeMap<String, (String, String)> =
+            std::collections::BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            if !crate::is_sensitive_child_env_key(&k) && !k.contains('\0') && !v.contains('\0') {
+                merged.insert(k.to_ascii_uppercase(), (k, v));
+            }
+        }
+        for (k, v) in overrides {
+            if !k.is_empty() && !k.contains('\0') && !v.contains('\0') {
+                merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+            }
+        }
+        let mut block: Vec<u16> = Vec::with_capacity(4096);
+        for (_, (k, v)) in merged {
+            block.extend(k.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn create_pipe_pair(read_inheritable: bool, write_inheritable: bool) -> std::io::Result<(OwnedTokenHandle, OwnedTokenHandle)> {
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let mut raw_read: isize = 0;
+        let mut raw_write: isize = 0;
+        let ok = unsafe { CreatePipe(&mut raw_read, &mut raw_write, &sa, 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let read_h = OwnedTokenHandle::from_raw(raw_read)
+            .ok_or_else(|| std::io::Error::other("CreatePipe returned invalid read handle"))?;
+        let write_h = OwnedTokenHandle::from_raw(raw_write)
+            .ok_or_else(|| std::io::Error::other("CreatePipe returned invalid write handle"))?;
+        if !read_inheritable {
+            let set_ok = unsafe { SetHandleInformation(read_h.raw(), HANDLE_FLAG_INHERIT_MASK, 0) };
+            if set_ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        if !write_inheritable {
+            let set_ok = unsafe { SetHandleInformation(write_h.raw(), HANDLE_FLAG_INHERIT_MASK, 0) };
+            if set_ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok((read_h, write_h))
+    }
+
+    fn spawn_pipe_reader(pipe_handle: OwnedTokenHandle, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+        let raw = pipe_handle.into_raw();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            use std::os::windows::io::FromRawHandle;
+            let mut file = unsafe { std::fs::File::from_raw_handle(raw as *mut c_void) };
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() < cap {
+                            let keep = (cap - out.len()).min(n);
+                            out.extend_from_slice(&buf[..keep]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            out
+        })
+    }
+
+    /// Führt einen Windows-Kindprozess mit echtem Restricted Token (`CreateRestrictedToken` +
+    /// `CreateProcessAsUserW`) und Zero-Race-`ChildJobGuard`-Zuweisung (`CREATE_SUSPENDED` vor
+    /// `ResumeThread`) aus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_restricted_token(
+        program: &str,
+        args: &[String],
+        working_dir: Option<&std::path::Path>,
+        env_overrides: &[(String, String)],
+        limits: &super::SandboxLimits,
+        low_integrity: bool,
+        timeout: std::time::Duration,
+        read_cap: usize,
+    ) -> std::io::Result<RestrictedRunOutput> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, GetExitCodeProcess,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
+        };
+
+        let (raw_token, token_report) = create_restricted_token(low_integrity)?;
+        let token_guard = OwnedTokenHandle::from_raw(raw_token)
+            .ok_or_else(|| std::io::Error::other("CreateRestrictedToken returned invalid handle"))?;
+
+        let job_guard = super::ChildJobGuard::new(limits);
+
+        let (stdout_read, stdout_write) = create_pipe_pair(false, true)?;
+        let (stderr_read, stderr_write) = create_pipe_pair(false, true)?;
+        let (stdin_read, stdin_write) = create_pipe_pair(true, false)?;
+        // Stdin-Schreibende vor dem Start schließen → Kindprozess liest sofort EOF statt zu blockieren.
+        drop(stdin_write);
+
+        let mut cmd_wide = build_windows_command_line(program, args);
+        let env_block = build_sanitized_env_block_with_overrides(env_overrides);
+        let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
+            let clean = super::strip_verbatim_prefix(p);
+            clean.encode_utf16().chain(std::iter::once(0)).collect()
+        });
+        let cwd_ptr = cwd_wide
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read.raw();
+        si.hStdOutput = stdout_write.raw();
+        si.hStdError = stderr_write.raw();
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token_guard.raw(),
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                creation_flags,
+                env_block.as_ptr().cast::<c_void>(),
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        };
+        // Eltern-Kopien der vererbten Pipe-Enden sofort schließen (sonst kein EOF beim Kind-Exit).
+        drop(stdout_write);
+        drop(stderr_write);
+        drop(stdin_read);
+
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let proc_guard = OwnedTokenHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| std::io::Error::other("CreateProcessAsUserW returned invalid process handle"))?;
+        let thread_guard = OwnedTokenHandle::from_raw(pi.hThread)
+            .ok_or_else(|| std::io::Error::other("CreateProcessAsUserW returned invalid thread handle"))?;
+
+        // Zero-Race: Prozess dem ChildJobGuard zuweisen, BEVOR der Hauptthread läuft.
+        let mut job_assigned = false;
+        if let Some(ref jg) = job_guard {
+            if !jg.assign_handle(proc_guard.raw()) {
+                unsafe {
+                    TerminateProcess(proc_guard.raw(), 1);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AssignProcessToJobObject failed on suspended restricted child (fail-closed)",
+                ));
+            }
+            job_assigned = true;
+        }
+
+        let resume_rc = unsafe { ResumeThread(thread_guard.raw()) };
+        if resume_rc == u32::MAX {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        drop(thread_guard);
+
+        let stdout_thread = spawn_pipe_reader(stdout_read, read_cap);
+        let stderr_thread = spawn_pipe_reader(stderr_read, read_cap);
+
+        let timeout_ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        let wait_rc = unsafe { WaitForSingleObject(proc_guard.raw(), timeout_ms) };
+        let (timed_out, exit_code) = if wait_rc == WAIT_TIMEOUT_CODE {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            drop(job_guard);
+            unsafe {
+                WaitForSingleObject(proc_guard.raw(), 2_000);
+            }
+            (true, -1)
+        } else {
+            let mut raw_code: u32 = 0;
+            let got = unsafe { GetExitCodeProcess(proc_guard.raw(), &mut raw_code) };
+            drop(job_guard);
+            (false, if got != 0 { raw_code as i32 } else { -1 })
+        };
+
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+
+        Ok(RestrictedRunOutput {
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+            token_report,
+            job_assigned,
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -931,14 +1304,12 @@ impl Drop for ChildJobGuard {
     }
 }
 
-/// Konfiguriert unter Windows im `project`-Sandbox-Modus ein isoliertes Arbeits-Temp-Verzeichnis
+/// Erzeugt unter Windows im `project`-Sandbox-Modus die isolierten Arbeitsverzeichnisse
 /// `<project_dir>\.hermes-sandbox\{tmp,home,appdata}` (nur sofern `project_dir` bereits existiert)
-/// und setzt `TEMP`, `TMP`, `HERMES_SANDBOX_HOME`, `HERMES_SANDBOX_APPDATA` sowie
-/// `HERMES_SANDBOX_ISOLATED=1` am Kindprozess (ohne `USERPROFILE`/`APPDATA` für PowerShell zu brechen).
-pub fn configure_windows_sandbox_env(
-    cmd: &mut tokio::process::Command,
+/// und liefert den Root-Pfad sowie die zugehörigen Env-Overrides zurück.
+pub fn prepare_windows_sandbox_env_vars(
     limits: &SandboxLimits,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Vec<(String, String)>)> {
     if !cfg!(windows) || limits.sandbox_mode.as_deref() != Some("project") {
         return None;
     }
@@ -953,11 +1324,31 @@ pub fn configure_windows_sandbox_env(
     std::fs::create_dir_all(&tmp_dir).ok()?;
     std::fs::create_dir_all(&home_dir).ok()?;
     std::fs::create_dir_all(&appdata_dir).ok()?;
-    cmd.env("TEMP", &tmp_dir)
-        .env("TMP", &tmp_dir)
-        .env("HERMES_SANDBOX_HOME", &home_dir)
-        .env("HERMES_SANDBOX_APPDATA", &appdata_dir)
-        .env("HERMES_SANDBOX_ISOLATED", "1");
+    let tmp_s = tmp_dir.to_string_lossy().to_string();
+    let home_s = home_dir.to_string_lossy().to_string();
+    let appdata_s = appdata_dir.to_string_lossy().to_string();
+    let vars = vec![
+        ("TEMP".to_string(), tmp_s.clone()),
+        ("TMP".to_string(), tmp_s),
+        ("HERMES_SANDBOX_HOME".to_string(), home_s),
+        ("HERMES_SANDBOX_APPDATA".to_string(), appdata_s),
+        ("HERMES_SANDBOX_ISOLATED".to_string(), "1".to_string()),
+    ];
+    Some((sandbox_root, vars))
+}
+
+/// Konfiguriert unter Windows im `project`-Sandbox-Modus ein isoliertes Arbeits-Temp-Verzeichnis
+/// `<project_dir>\.hermes-sandbox\{tmp,home,appdata}` (nur sofern `project_dir` bereits existiert)
+/// und setzt `TEMP`, `TMP`, `HERMES_SANDBOX_HOME`, `HERMES_SANDBOX_APPDATA` sowie
+/// `HERMES_SANDBOX_ISOLATED=1` am Kindprozess (ohne `USERPROFILE`/`APPDATA` für PowerShell zu brechen).
+pub fn configure_windows_sandbox_env(
+    cmd: &mut tokio::process::Command,
+    limits: &SandboxLimits,
+) -> Option<PathBuf> {
+    let (sandbox_root, vars) = prepare_windows_sandbox_env_vars(limits)?;
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
     Some(sandbox_root)
 }
 
@@ -1254,7 +1645,7 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
     let windows_standard_mode_warning: Option<&'static str> = if cfg!(windows) && normalized == "os"
     {
         Some(
-            "Windows-Standardmodus (os) bietet Job-Object-Limits und Env-Bereinigung, aber KEINE Dateisystem- oder Netzwerk-Namespace-Isolation unter derselben Windows-Benutzer-SID. Für autonome Shell-Ausführung mit Zugriff auf sensible Hostdaten bitte wsl_bwrap (WSL2 Bubblewrap) oder docker verwenden.",
+            "Windows-Standardmodus (os) nutzt Restricted Token (CreateRestrictedToken/CreateProcessAsUserW), Job-Object-Limits und Env-Bereinigung, bietet aber KEINE Dateisystem- oder Netzwerk-Namespace-Isolation unter derselben Windows-Benutzer-SID. Für autonome Shell-Ausführung mit Zugriff auf sensible Hostdaten bitte wsl_bwrap (WSL2 Bubblewrap) oder docker verwenden.",
         )
     } else {
         None
@@ -1271,6 +1662,7 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
         "network_namespace_isolated": network_namespace_isolated,
         "landlock_abi_version": landlock_abi,
         "landlock_tcp_network_supported": landlock_tcp_network_supported,
+        "windows_restricted_token_supported": cfg!(windows),
         "windows_standard_mode_warning": windows_standard_mode_warning,
         "recommended_backends": recommended_backends,
     })

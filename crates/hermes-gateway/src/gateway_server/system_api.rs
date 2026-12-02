@@ -17,6 +17,7 @@ impl AppState {
             || lower.starts_with("updates.")
             || lower.starts_with("mcp.server.")
             || lower.starts_with("mcp.security.")
+            || lower.starts_with("plugins.sandbox.")
             || lower.starts_with("tts.providers.")
             || lower.starts_with("stt.providers.")
             || lower.starts_with("shell_hooks")
@@ -31,6 +32,8 @@ impl AppState {
                     | "permissions.sandbox_image"
                     | "permissions.sandbox_allow_network"
                     | "permissions.sandbox_require_network_isolation"
+                    | "permissions.windows_restricted_token"
+                    | "permissions.windows_low_integrity"
                     | "browser.chrome_path"
                     | "browser.command"
                     | "terminal.ssh_command"
@@ -44,8 +47,10 @@ impl AppState {
                     | "security.yolo"
                     | "security.encrypt_secrets"
                     | "security.allow_private_urls"
+                    | "security.profile"
                     | "security.allow_auto_computer_use"
                     | "security.allow_auto_remote_exec"
+                    | "security.allow_auto_windows_os_shell"
                     | "security.untrusted_stage2"
                     | "security.prompt_guard"
                     | "vault.locked"
