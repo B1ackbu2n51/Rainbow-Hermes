@@ -288,4 +288,18 @@
   - `hermes-dev-tools security-report`: **ALL GATES PASSED** (`5.718` Tests, `0` inline `on*=`, `696` `data-on-*`, `0` mixed line endings, `AGENTS.md` `11.837 / 12.000`, `473` `unsafe`-Einträge inventarisiert)
   - `hermes-dev-tools alignment`: **19/19 PASS (`100.0%`, 7/7 Säulen)**
   - `hermes-dev-tools test-controller --verify-repro`: **36/36 PASS (`100.00%`, Reproducibility PASS)**
-- **Ergebnis:** Alle **7/7 Audit-Findings des zweiten Audits (`RH-A01`–`RH-A07`)** sowie beide UX-/Sicherheitsanforderungen (**`UX-1`**, **`UX-2`**) sind vollständig geschlossen, empirisch verifiziert und für das signierte Release **`v0.4.3`** bereit.
+- **Ergebnis:** Alle **7/7 Audit-Findings des zweiten Audits (`RH-A01`–`RH-A07`)** sowie beide UX-/Sicherheitsanforderungen (**`UX-1`**, **`UX-2`**) sind vollständig geschlossen, empirisch verifiziert und als signiertes Release **`v0.4.3`** (`51be29b589`) auf `origin/main` + Tag `v0.4.3` gepusht.
+
+---
+
+## 5. Dritter Audit-Zyklus (`v0.4.3` → `v0.4.4`) — `Rainbow-Hermes-Security-Audit-v0.4.3.md` (`RH43-01` – `RH43-04`)
+
+- **Drittes Referenz-Audit (unabhängiges Modell, Zweitprüfung auf `v0.4.3`):** [`Rainbow-Hermes-Security-Audit-v0.4.3.md`](./Rainbow-Hermes-Security-Audit-v0.4.3.md) (SHA-256 `FB8451D737ECC50D43672EF25F3F93EE88BF0EF992A90AD3BD82CB5BD9EB142F`)
+- **Zusammenfassung der Verifikation gegen `v0.4.3` (`51be29b589`):** Alle **4/4 Findings (`RH43-01`–`RH43-04`)** wurden zeilenweise im Code bestätigt — zusätzlich wurde derselbe `--ro-bind / /`-Pattern auch im Shell-`bwrap`/`wsl_bwrap`-Wrapper in `crates/hermes-tools/src/sandbox.rs:427,456` sowie pauschale `/run`/`/opt`-Freigaben im Linux-Landlock-RO-Set (`runtime.rs:1105`) identifiziert und direkt mit in den Scope aufgenommen.
+
+| ID | Prio | Schweregrad | Titel | Verifikation im Code (`v0.4.3`) | Status | Schritt / Commit |
+| :--- | :---: | :---: | :--- | :--- | :---: | :--- |
+| **RH43-01** | P0 | HIGH | Bwrap-Sandbox bindet gesamten Host-Dateibaum (`--ro-bind / /`) lesbar ein | **Bestätigt** (`sandbox.rs:427,456`, `mcp_security.rs:1017,1069`, `runtime.rs:656,710`) | Offen (Schritt 1) | — |
+| **RH43-03** | P0 | HIGH | Windows Job-Object-Zuweisung erfolgt in 4+ Spawn-Pfaden erst post-spawn (Race Window) | **Bestätigt** (`lib.rs:624-638`, `mcp.rs:1616-1635`, `process_registry.rs:216-229`, `code_kernel.rs:171-192`, `runtime.rs:1144-1156`) | Offen (Schritt 2) | — |
+| **RH43-02** | P0 | HIGH | MCP-Stdio `allow_network=false` im Linux-`os`-Backend blockiert nur TCP (Landlock v4), nicht UDP/DNS/IPv6 | **Bestätigt** (`mcp_security.rs:315-323`, `sandbox.rs:1623-1626`) | Offen (Schritt 3) | — |
+| **RH43-04** | P1 | HIGH | Plugin-Sandbox: Netzwerk-Capability & native Python-Erweiterungsladepfade im OS-Backend nicht plattformübergreifend OS-erzwungen + UI-Anzeige | **Bestätigt** (`runtime.rs:109-128,209-229,1096-1160`, `bridge_shim.py:111-131,325-416`, `plugins_api.rs:665`) | Offen (Schritt 4) | — |
