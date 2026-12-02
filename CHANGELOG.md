@@ -3,6 +3,33 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] - 2026-12-02
+
+### Security (Zweiter Audit-Zyklus: Vollständige Behebung aller 7 Audit-Findings `RH-A01` bis `RH-A07`)
+- **Referenz-Audit (unabhängiges Modell):** [`reports/verification/Rainbow-Hermes-Security-Audit-v0.4.2.md`](reports/verification/Rainbow-Hermes-Security-Audit-v0.4.2.md), Fortschritts- & Nachweis-Tracker in [`reports/verification/security_audit.md`](reports/verification/security_audit.md) sowie Agent-Übergabedokument [`reports/verification/security_audit_handoff.md`](reports/verification/security_audit_handoff.md). Alle Lücken wurden ausschließlich durch Code-Erweiterung und Härtung geschlossen (kein Feature-Abbau).
+- **P0 — `RH-A01` & `RH-A07` (MCP-HTTP vollständige DNS-SSRF-Validierung & atomares IP-Pinning):**
+  - `crates/hermes-tools/src/guardrails.rs` & `crates/hermes-gateway/src/{mcp.rs, mcp_security.rs, gateway_server/system_api.rs}`: Vollständige DNS-Auflösung & Validierung **aller** Ziel-IPs via `GuardrailConfig::validate_outbound_url_dns` (Loopback/RFC1918/ULA/CGNAT/NAT64 standardmäßig gesperrt, Cloud-Metadata auch bei Opt-in `mcp.allow_private_urls=true` strikt blockiert; Key HTTP-gesperrt). `build_pinned_mcp_http_client` pinnt validierte IP-Adressen per `.resolve()`/`.resolve_to_addrs()` mit `.redirect(Policy::none())` und beseitigt DNS-Rebinding-TOCTOU zwischen Probe und JSON-RPC-Request.
+- **P0 — `RH-A02` & `RH-A05` (Fail-Closed Windows `ChildJobGuard`, Unix `setpgid`/`RLIMIT_AS`/`RLIMIT_NPROC`, minimale Linux-Landlock-`/dev`-Knoten & `os.fork`-Audit):**
+  - `crates/hermes-tools/src/{sandbox.rs, lib.rs, code_kernel.rs, process_registry.rs}`, `crates/hermes-plugins/src/runtime.rs`, `crates/hermes-gateway/src/mcp.rs`: `ChildJobGuard::try_new() -> io::Result<Self>` fail-closed an allen 6 Windows-Spawn-Stellen inkl. sofortigem Prozess-Kill bei fehlgeschlagener `assign_pid`-Zuweisung.
+  - Unix `apply_unix_rlimits_in_child` prüft `setpgid(0, 0)`, `RLIMIT_AS` und `RLIMIT_NPROC` fail-closed; Linux-Landlock gewährt ausschließlich minimale Dateiregeln (`ACCESS_FS_FILE_RW`) auf `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random` statt pauschalem `/dev` (z. B. `/dev/shm`-Schreibzugriff im Kernel blockiert); `bridge_shim.py` blockiert zusätzlich `os.fork` und `os.forkpty`.
+- **P0 — `RH-A03` (Windows Restricted Token für Python-Plugins, `ctypes.dlopen`-Guard & ehrliche Isolation-Posture):**
+  - `crates/hermes-tools/src/sandbox.rs` & `crates/hermes-plugins/src/{manifest.rs, runtime.rs}`: Neuer `win_restricted_token::PipedRestrictedChild` + `spawn_piped_restricted_process()` startet Python-Plugins unter Windows mit `CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE | SANDBOX_INERT`, deaktivierte Admin-SID) + `CreateProcessAsUserW` (`CREATE_SUSPENDED` → Zero-Race `ChildJobGuard::try_new` + `assign_handle` → `ResumeThread` + Live-Stdin/Stdout-Pipes); ehrliche Meldung von `isolation_tier`, `restricted_token_applied` und `pep578_defense_in_depth: true`.
+  - `crates/hermes-plugins/python/bridge_shim.py`: `ctypes.dlopen`-Audit-Guard blockiert direkte FFI-/DLL-Aufrufe aus Plugin-Code ohne `native_ext`-Capability bei voller Kompatibilität mit CPython-Stdlib, Wheel-DLLs (`numpy`) und `hermes_dir_acl.py`.
+- **P0 — `RH-A04` (Durchsetzung von `mcp.sandbox_backend` & `mcp.allow_network` für Stdio-MCP):**
+  - `crates/hermes-gateway/src/{mcp_security.rs, mcp.rs, gateway_server/system_api.rs}`: `validate_stdio_sandbox()` & `wrap_mcp_stdio_command_for_backend()` setzen `bwrap`, `wsl_bwrap`, `docker`, `podman` und `os` verbindlich durch (inkl. ephemerem isoliertem Arbeitsverzeichnis, Linux Landlock FS + ABI v4+ TCP-Sperre bei `!allow_network`, Strict-Fail-Closed und HTTP-Sperre auf `mcp.sandbox_image`).
+- **P1 — `RH-A06` (MCP Command-Allowlist kanonische Pfad-, Trusted-Root- & SHA-256-Prüfung):**
+  - `crates/hermes-gateway/src/{mcp_security.rs, gateway_server/system_api.rs}`: `validate_command_allowlist` löst Symlinks kanonisch auf, lehnt relative/Traversal-Pfade (`./`, `../`), untrusted Temp-/Download-/Desktop-/Public-Pfade (auch via PATH-Hijack) ab und unterstützt optionales SHA-256-Binary-Pinning (`mcp.command_sha256.*`, HTTP-gesperrt).
+
+### Added & Fixed (UX & Geführte Sicherheits-Einrichtung)
+- **Deutsche Freigabe-Erklärungen & `rusty_hermes` CLI-Buttons (`UX-1` — `crates/hermes-agent/src/approval.rs`, `crates/hermes-desktop/ui/js/{app-events.js, backend-hub.js, app-panels.js, app-composer.js}`, `shell.rs`):**
+  - Freigabeanfragen zeigen jetzt eine verständliche deutsche Kurz-Erklärung (**„💡 Grob erklärt:“** + farbkodierte Impact-Badges + betroffene Ziele) für PowerShell-/POSIX-Shell-Befehle und alle Nicht-Shell-Tools, ohne lange Befehle doppelt anzuzeigen; native Desktop-Benachrichtigungen nutzen bevorzugt diese Erklärung.
+  - Alle CLI-Kopier-/Start-Buttons in der Desktop-UI wurden auf `rusty_hermes ...` korrigiert (kein fehlerhaftes `hermes ...` mehr) und um Schnell-Buttons für `Strict-Profil CLI` & `Audit CLI` ergänzt.
+- **Geführter Security-Setup-Wizard im Installer (`UX-2` — `crates/hermes-installer/src/{lib.rs, main.rs, gui.rs}`):**
+  - Win32-GUI-Installer und Windows/Linux-CLI prüfen automatisch Host-Readiness (WSL2/`bwrap`, Docker/Podman, Linux Landlock LSM, Prompt Guard 2) und führen zerstörungsfrei durch die Einrichtung von Sandbox-Backend (`project`-Modus + stärkstes Host-Backend), Prompt Guard Fail-Closed, Strict-Profil und optionaler WSL2-`bubblewrap`-Installation — inkl. Offline-/OS-Bricking-Schutz und klarem deutschen Sicherheits-Einrichtungsbericht (`--security-profile`, `--sandbox-backend`, `--prompt-guard-fail-closed`, `--setup-wsl-bwrap`, `--no-security-setup`).
+
+### Verified
+- **`5.718` literale Rust-Tests** (`0` Makros, `0` failed, `0` Clippy-Warnungen), native Linux-6.18-Docker-Kernel-Tests (Landlock ABI v7, `RUSTFLAGS="-D warnings"`: `hermes-tools` Sandbox + `hermes-plugins` `plugin_runtime` + `hermes-gateway` `rh_a04` + `hermes-installer` `ux2_*` PASS), `ui_controllers_test.mjs` PASS, `hermes-dev-tools security-report` (`ALL GATES PASSED`), `alignment` (`19/19`, `100.0%`), `test-controller --verify-repro` (`36/36`, `100.00%`).
+
 ## [0.4.2] - 2026-12-02
 
 ### Security (Vollständige Behebung aller 7 Audit-Findings `RH-001` bis `RH-007` + `SEC-701`–`SEC-710` & Angriffsketten A/B/C)
