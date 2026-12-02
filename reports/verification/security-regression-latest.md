@@ -1,10 +1,10 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.3` | **Git SHA:** `7771f500a9` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.4` | **Git SHA:** `6f4cd9c662` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5718`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5726`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -40,12 +40,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 312 |
+| Production `unsafe {` blocks | 333 |
 | Test `unsafe {` blocks | 116 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 13 |
-| `unsafe impl` blocks | 7 |
-| **Total `unsafe` items** | **473** |
+| `unsafe impl` blocks | 8 |
+| **Total `unsafe` items** | **495** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -59,7 +59,7 @@
 | `hermes-pm` | 6 |
 | `hermes-state` | 22 |
 | `hermes-testkit` | 9 |
-| `hermes-tools` | 108 |
+| `hermes-tools` | 130 |
 
 ## 5. Per-Crate Literal Test Breakdown
 
@@ -70,16 +70,16 @@
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 91 |
-| `hermes-gateway` | 1048 |
+| `hermes-gateway` | 1051 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 571 |
-| `hermes-plugins` | 178 |
+| `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
 | `hermes-providers` | 339 |
 | `hermes-skills` | 131 |
 | `hermes-state` | 240 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1050 |
+| `hermes-tools` | 1053 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 

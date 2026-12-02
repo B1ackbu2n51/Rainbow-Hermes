@@ -324,9 +324,9 @@ mod tests {
         let created: Value = resp.json().await.unwrap();
         let rid = created["id"].as_str().unwrap().to_string();
 
-        // Poll up to 4s until background run finishes
+        // Poll up to 12s until background run finishes (headroom for heavy parallel cargo test runs)
         let mut final_status = String::new();
-        for _ in 0..80 {
+        for _ in 0..240 {
             let r = client
                 .get(format!("{base}/api/runs/{rid}"))
                 .send()
