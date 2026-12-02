@@ -922,17 +922,26 @@ fn normalize_path_for_compare(p: &Path) -> String {
 /// so `--uninstall --dir <path>` can never damage system or unrelated user directories.
 pub fn is_safe_uninstall_dir(dir: &Path) -> bool {
     let clean = strip_windows_verbatim_prefix(dir.to_path_buf());
-    if clean.as_os_str().is_empty() {
+    let raw = clean.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let norm_components: Vec<String> = clean
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
-            _ => None,
-        })
+    // Split on BOTH '/' and '\\' so Windows paths are parsed identically on Linux & Windows hosts.
+    let without_drive = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    let norm_components: Vec<String> = without_drive
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(ToString::to_string)
         .collect();
-    if norm_components.len() < 2 {
+    if norm_components.len() < 2 || norm_components.iter().any(|c| c == "..") {
         return false;
     }
     let lowered: Vec<String> = norm_components

@@ -794,7 +794,10 @@ pub(crate) fn perform_uninstall(
                 && *self_c == t_c
             {
                 scheduled_self_delete = true;
-                self_exe_for_cleanup = Some(target);
+                #[cfg(windows)]
+                {
+                    self_exe_for_cleanup = Some(target);
+                }
                 continue;
             }
             if meta.is_file() && fs::remove_file(&target).is_ok() {
