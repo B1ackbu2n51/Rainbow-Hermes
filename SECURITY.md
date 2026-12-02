@@ -79,7 +79,7 @@ This document summarizes the active security boundaries, cryptographic verificat
 
 ## Critical Boundaries Audit & Security Reports
 
-- [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) (`security-regression-latest.json`): Automated `v0.4.1` single-source-of-truth security regression report, unified test counts (`5,687`), `unsafe` inventory, Prompt Guard defaults/fail-closed gate, and CSP/DOMPurify gates.
+- [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) (`security-regression-latest.json`): Automated `v0.4.2` single-source-of-truth security regression report, unified test counts (`5,703`), `unsafe` inventory, Prompt Guard defaults/fail-closed gate, and CSP/DOMPurify gates.
 - [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md): Complete `v0.4.0` `unsafe` audit inventory, 6 fixed HIGH/MEDIUM UB findings, and remaining external FFI audit scope.
 - [`reports/verification/external-audit-scope.md`](reports/verification/external-audit-scope.md): External Security Audit Readiness Scope covering Windows Sandbox, Gateway Auth, MCP, Plugins, Desktop CSP/Previews, Memory/Multi-Agent, and Prompt Guard 2 with one-command reproducible proofs (`scripts/verify-release-v0.4.0.ps1`).
 - [`reports/verification/soak-120turn-latest.md`](reports/verification/soak-120turn-latest.md): 120-turn 3-profile endurance & SQLite WAL restart soak verification report.

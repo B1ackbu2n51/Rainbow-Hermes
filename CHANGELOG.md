@@ -3,7 +3,7 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-02
 
 ### Security (Vollständige Behebung aller 7 Audit-Findings `RH-001` bis `RH-007` + `SEC-701`–`SEC-710` & Angriffsketten A/B/C)
 - **Referenz-Audit:** [`reports/verification/Rainbow-Hermes-Security-Audit.md`](reports/verification/Rainbow-Hermes-Security-Audit.md), detaillierter Fortschritts- & Nachweis-Tracker in [`reports/verification/security_audit.md`](reports/verification/security_audit.md) sowie Agent-Übergabedokument [`reports/verification/security_audit_handoff.md`](reports/verification/security_audit_handoff.md). Alle Lücken wurden ausschließlich durch Code-Erweiterung und Härtung geschlossen (kein Feature-Abbau).

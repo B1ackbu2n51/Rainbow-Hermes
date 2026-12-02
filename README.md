@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.1-blue?style=for-the-badge" alt="Version v0.4.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.2-blue?style=for-the-badge" alt="Version v0.4.2"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
@@ -52,22 +52,22 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.4.1.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.4.2.exe`** from the latest Release.
 2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --with-prompt-guard`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.4.1
-./hermes-installer-linux-x86_64-v0.4.1            # interactive CLI (offers Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.4.2
+./hermes-installer-linux-x86_64-v0.4.2            # interactive CLI (offers Prompt Guard 2 & optional tools)
 # or unattended with Prompt Guard 2 (86m | 22m | both):
-./hermes-installer-linux-x86_64-v0.4.1 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m
+./hermes-installer-linux-x86_64-v0.4.2 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.4.1_amd64.deb
+sudo apt install ./rusty-hermes_0.4.2_amd64.deb
 ```
 
 ### What the Installer Ships
@@ -90,7 +90,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.4.1.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.4.2.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -187,7 +187,7 @@ rusty_hermes alignment --live
 cargo run --release -p hermes-dev-tools -- sign-keygen
 $env:HERMES_SIGNING_KEY = "C:\path\to\ed25519-release.key"
 
-# Windows Release Build (Standard -> .\bin\hermes-installer-v0.4.1.exe + SHA256SUMS.txt[.sig])
+# Windows Release Build (Standard -> .\bin\hermes-installer-v0.4.2.exe + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard
 
 # Linux Release Build via Docker (outputs to .\bin\linux\ + SHA256SUMS.txt[.sig])
@@ -202,8 +202,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.1` / `v0.4.0` / `v0.3.8` / `v0.3.7` / `v0.3.6` / `v0.3.5` / `v0.3.4` / `v0.3.3` / `v0.3.2` / `v0.3.1` / `v0.3.0` / `v0.2.x` / `v0.1.0`) |
-| [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated `v0.4.1` Security Regression, `unsafe` Inventory &amp; Unified Test Counts (`5,687`, JSON + Markdown) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.2` / `v0.4.1` / `v0.4.0` / `v0.3.8` / `v0.3.7` / `v0.3.6` / `v0.3.5` / `v0.3.4` / `v0.3.3` / `v0.3.2` / `v0.3.1` / `v0.3.0` / `v0.2.x` / `v0.1.0`) |
+| [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated `v0.4.2` Security Regression, `unsafe` Inventory &amp; Unified Test Counts (`5,703`, JSON + Markdown) |
 | [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md) | `v0.4.0` `unsafe` Audit Inventory, 6 Fixed UB/Soundness Findings &amp; Remaining FFI Audit Scope |
 | [`reports/verification/external-audit-scope.md`](reports/verification/external-audit-scope.md) | External Security Audit Readiness Scope &amp; One-Command Reproducible Proofs (`scripts/verify-release-v0.4.0.ps1`) |
 | [`reports/verification/security-boundary-audit.md`](reports/verification/security-boundary-audit.md) | Critical-Boundaries Audit, strict CSP UI, Prompt Guard 2 + Stage-2 Shield &amp; honest Linux/Windows OS threat-model matrix |
