@@ -25,6 +25,50 @@
             .replace(/`/g, '&#96;');
     }
 
+    const stagedHtmlUrlCache = new Map();
+
+    // Stages artifact HTML via Gateway `/api/artifacts/preview-stage` so `<iframe sandbox="allow-scripts">`
+    // runs under its own isolated opaque-origin CSP (inline Canvas/Voxel-Cat/Chart scripts work while
+    // parent Desktop UI keeps strict `script-src 'self'` without `'unsafe-inline'`, and iframe stays
+    // opaque `null`-origin with `connect-src 'none'`).
+    async function mountSandboxedHtmlFrame(ifr, rawHtml) {
+        if (!ifr) return;
+        const html = String(rawHtml || '');
+        const key = `${html.length}:${html.slice(0, 96)}:${html.slice(-96)}`;
+        const cachedUrl = stagedHtmlUrlCache.get(key);
+        if (cachedUrl) {
+            ifr.removeAttribute('srcdoc');
+            ifr.src = cachedUrl;
+            return;
+        }
+        if (typeof fetch === 'function') {
+            try {
+                const base = typeof API_BASE === 'string' ? API_BASE : '';
+                const res = await fetch(`${base}/api/artifacts/preview-stage`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ content: html }),
+                });
+                if (res && res.ok) {
+                    const data = await res.json().catch(() => null);
+                    if (data && data.ok && data.url) {
+                        const finalUrl = `${base}${data.url}`;
+                        if (stagedHtmlUrlCache.size > 24) {
+                            const firstKey = stagedHtmlUrlCache.keys().next().value;
+                            if (firstKey !== undefined) stagedHtmlUrlCache.delete(firstKey);
+                        }
+                        stagedHtmlUrlCache.set(key, finalUrl);
+                        ifr.removeAttribute('srcdoc');
+                        ifr.src = finalUrl;
+                        return;
+                    }
+                }
+            } catch (_) {}
+        }
+        // Fallback for offline/unit-test environments without a live Gateway server
+        ifr.srcdoc = html;
+    }
+
     function detectKind(lang, code) {
         const l = (lang || '').toLowerCase().trim();
         const trimmed = (code || '').trim();
@@ -421,7 +465,7 @@
             bodyHtml = `<iframe id="artifact-sandbox-iframe" sandbox="allow-scripts" style="flex:1; min-height:360px; width:100%; border:1px solid var(--border); border-radius:6px; background:#ffffff;"></iframe>`;
         } else if (entry.kind === 'svg') {
             const safeSvg = (typeof DOMPurify !== 'undefined')
-                ? DOMPurify.sanitize(entry.code, { USE_PROFILES: { svg: true, svgFilters: true } })
+                ? DOMPurify.sanitize(entry.code, { USE_PROFILES: { svg: true, svgFilters: true }, ALLOW_DATA_ATTR: false })
                 : '<div style="color:#ef4444;">DOMPurify fehlt — SVG aus Sicherheitsgründen nicht gerendert.</div>';
             bodyHtml = `<div style="flex:1; overflow:auto; display:flex; align-items:center; justify-content:center; padding:1rem; background:var(--bg-card); border:1px solid var(--border); border-radius:6px;">${safeSvg}</div>`;
         } else if (entry.kind === 'markdown' && typeof renderMarkdown === 'function') {
@@ -471,7 +515,7 @@
 
         if (state.viewMode === 'rendered' && entry.kind === 'html') {
             const ifr = document.getElementById('artifact-sandbox-iframe');
-            if (ifr) ifr.srcdoc = entry.code;
+            if (ifr) void mountSandboxedHtmlFrame(ifr, injectThemeVarsIntoHtml(entry.code));
         }
         syncPreviewSnapshot({
             open: true,
@@ -497,11 +541,13 @@
     }
 
     function loadSampleSandbox() {
+        const sOpen = '<' + 'script>';
+        const sClose = '</' + 'script>';
         openRawInSidePreview({
             title: 'Live HTML Sandbox',
             kind: 'html',
             lang: 'html',
-            code: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert im Iframe (ohne Same-Origin-Zugriff).</p><button data-on-click="document.getElementById('out').innerText='Sandbox-JS aktiv!'">Interaktion testen</button><div id="out" style="margin-top:10px;color:#22c55e;"></div></body></html>`,
+            code: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert im Iframe (ohne Same-Origin-Zugriff).</p><button id="sb-demo-btn" type="button">Interaktion testen</button><div id="out" style="margin-top:10px;color:#22c55e;"></div>${sOpen}document.getElementById('sb-demo-btn').addEventListener('click',function(){document.getElementById('out').innerText='Sandbox-JS aktiv!';});${sClose}</body></html>`,
         });
     }
 
@@ -752,7 +798,7 @@
             let previewHtml = '';
             if (item.kind === 'images' && lowerName.endsWith('.svg') && !content.startsWith('data:')) {
                 const safeSvg = (typeof DOMPurify !== 'undefined')
-                    ? DOMPurify.sanitize(content, { USE_PROFILES: { svg: true, svgFilters: true } })
+                    ? DOMPurify.sanitize(content, { USE_PROFILES: { svg: true, svgFilters: true }, ALLOW_DATA_ATTR: false })
                     : '<div style="color:#ef4444;">DOMPurify fehlt — SVG blockiert.</div>';
                 previewHtml = `
                     <div style="text-align:center; padding:1rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; margin-bottom:0.75rem;">
@@ -814,7 +860,7 @@
             `;
 
             const ifr = document.getElementById('artifacts-html-frame');
-            if (ifr) ifr.srcdoc = content;
+            if (ifr) void mountSandboxedHtmlFrame(ifr, injectThemeVarsIntoHtml(content));
             const sessBtn = document.getElementById('art-sess-btn');
             if (sessBtn) sessBtn.onclick = () => jumpToSession(item.session_id);
             const browserBtn = document.getElementById('art-browser-btn');
@@ -917,6 +963,12 @@
         if (/<head[\s>]/i.test(src)) {
             return src.replace(/<head([^>]*)>/i, `<head$1>${styleTag}`);
         }
+        if (/<html[\s>]/i.test(src)) {
+            return src.replace(/<html([^>]*)>/i, `<html$1><head>${styleTag}</head>`);
+        }
+        if (/^<!doctype[^>]*>/i.test(src)) {
+            return src.replace(/^(<!doctype[^>]*>)/i, `$1${styleTag}`);
+        }
         return `${styleTag}${src}`;
     }
 
@@ -939,7 +991,7 @@
         } else if (cached && cached.status === 'ok') {
             if (isSvg && !cached.content.startsWith('data:')) {
                 const safeSvg = (typeof DOMPurify !== 'undefined')
-                    ? DOMPurify.sanitize(cached.content, { USE_PROFILES: { svg: true, svgFilters: true } })
+                    ? DOMPurify.sanitize(cached.content, { USE_PROFILES: { svg: true, svgFilters: true }, ALLOW_DATA_ATTR: false })
                     : esc(cached.content);
                 bodyHtml = `<div class="hermes-inline-preview-svg">${safeSvg}</div>`;
             } else if (isHtml) {
@@ -974,7 +1026,7 @@
 
         if (!collapsed && !isRemote && isHtml && cached && cached.status === 'ok') {
             const ifr = el.querySelector('.hermes-inline-preview-frame');
-            if (ifr) ifr.srcdoc = injectThemeVarsIntoHtml(cached.content);
+            if (ifr) void mountSandboxedHtmlFrame(ifr, injectThemeVarsIntoHtml(cached.content));
         }
 
         const sideBtn = el.querySelector('[data-inline-side]');

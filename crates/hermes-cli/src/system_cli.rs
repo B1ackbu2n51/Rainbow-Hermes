@@ -622,22 +622,34 @@ async fn cmd_security_prompt_guard(db: &StateDb, action: PromptGuardAction) -> R
             } else {
                 println!("{}", "Llama Prompt Guard 2 (86M / 22M) Status".cyan().bold());
                 println!(
-                    "  Modus: {} | Aktiv: {} | Variante: {} | Schwelle: {:.2} | Aktion: {}",
+                    "  Modus: {} | Aktiv: {} | Variante: {} | Schwelle: {:.2} | Aktion: {} | Fail-Closed: {}",
                     status.enabled_mode,
                     if status.active { "JA".green().to_string() } else { "NEIN".yellow().to_string() },
                     status.active_variant.as_deref().unwrap_or("-"),
                     status.threshold,
-                    status.action
+                    status.action,
+                    if status.fail_closed { "AKTIV".green().to_string() } else { "aus (Notice bei Chunk-Limit)".yellow().to_string() }
                 );
+                println!(
+                    "  Chunk-Limit: max {} × {} Tokens (Seq-Len {}, Strategie: {})",
+                    status.max_chunks,
+                    status.chunk_token_budget,
+                    status.max_seq_len,
+                    status.sampling_strategy
+                );
+                println!("  Lizenz: {} ({})", status.license, status.license_url);
+                println!("  Download-Quelle: {}", status.source_note);
                 for m in &status.models {
                     let mb = (m.weights_bytes as f64) / (1024.0 * 1024.0);
                     println!(
-                        "  - {} ({}): {} ({:.1} MB) [{}]",
+                        "  - {} ({}): {} ({:.1} MB) [{}] | HF: {} / Mirror: {}",
                         m.display_name,
                         m.variant,
                         if m.installed { "installiert".green().to_string() } else { "nicht installiert".dimmed().to_string() },
                         mb,
-                        m.path
+                        m.path,
+                        m.official_hf_repo,
+                        m.fallback_hf_repo
                     );
                 }
             }
@@ -729,12 +741,16 @@ async fn cmd_security_prompt_guard(db: &StateDb, action: PromptGuardAction) -> R
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Prompt Guard 2 ({}) | flagged={} | max_malicious={:.4} (threshold={:.2}) | chunks={} | latency={}ms",
+                    "Prompt Guard 2 ({}) | flagged={} | max_malicious={:.4} (threshold={:.2}) | chunks={}/{} (limit={}, truncated={}) | fail_closed={} | latency={}ms",
                     report.model_variant,
                     report.flagged,
                     report.max_malicious_score,
                     report.threshold,
                     report.chunks_evaluated,
+                    report.total_chunks,
+                    report.max_chunks_limit,
+                    report.truncated_chunks,
+                    report.fail_closed_active,
                     report.latency_ms
                 );
                 if report.flagged {

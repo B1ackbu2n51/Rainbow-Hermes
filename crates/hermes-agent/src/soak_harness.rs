@@ -584,6 +584,8 @@ fn configure_soak_db(db: &StateDb, endpoint: &str, model: &str, workspace: &Path
     let _ = db.set_config("terminal.cwd", &workspace.display().to_string());
     let _ = db.set_config("security.approval_mode", "auto");
     let _ = db.set_config("permissions.prevent_destructive", "true");
+    // Keep synthetic soak benchmarks independent of host-installed 1 GB Prompt Guard 2 weights in debug builds.
+    let _ = db.set_config("security.prompt_guard.enabled", "false");
 }
 
 fn check_session_trajectory_balanced(db: &StateDb, session_id: &str) -> bool {
@@ -622,6 +624,32 @@ fn check_session_trajectory_balanced(db: &StateDb, session_id: &str) -> bool {
     pending_call_ids.is_empty()
 }
 
+/// Extended runtime options for [`SoakHarness::run_with_options`] (multi-profile scaling up to 8 profiles
+/// and optional live OpenAI-compatible model endpoint execution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoakRunOptions {
+    /// Number of isolated parallel profiles (`1..=8`, default `2`).
+    pub profiles: usize,
+    /// Optional live OpenAI-compatible endpoint (e.g. `http://127.0.0.1:1234/v1`). When `Some`,
+    /// bypasses the local mock server and runs real multi-profile model turns + WAL restarts.
+    pub live_endpoint: Option<String>,
+    /// Model ID used when `live_endpoint` is `Some`.
+    pub live_model: Option<String>,
+    /// Optional Bearer API key for `live_endpoint`.
+    pub live_api_key: Option<String>,
+}
+
+impl Default for SoakRunOptions {
+    fn default() -> Self {
+        Self {
+            profiles: 2,
+            live_endpoint: None,
+            live_model: None,
+            live_api_key: None,
+        }
+    }
+}
+
 /// Long-run endurance & soak test harness for Rainbow Hermes.
 pub struct SoakHarness;
 
@@ -629,10 +657,17 @@ impl SoakHarness {
     /// Executes a deterministic multi-profile concurrent soak run with rotating workloads,
     /// fault injection, simulated SQLite WAL restarts, and post-run integrity/FTS/trajectory audits.
     pub async fn run(config: &SoakConfig) -> SoakReport {
+        Self::run_with_options(config, &SoakRunOptions::default()).await
+    }
+
+    /// Executes a multi-profile (`1..=8`, `100–1000+` turns) or live-model endurance soak run.
+    pub async fn run_with_options(config: &SoakConfig, opts: &SoakRunOptions) -> SoakReport {
         let started = Instant::now();
         let mut notes: Vec<String> = Vec::new();
         let concurrency = config.concurrency.max(1);
         let max_turns = config.max_turns.max(1);
+        let profile_count = opts.profiles.clamp(1, 8);
+        let is_live = opts.live_endpoint.as_deref().is_some_and(|s| !s.trim().is_empty());
         let run_tag = format!("soak_{:016x}_{}_", config.seed, uuid::Uuid::new_v4().simple());
 
         let root = match TempSoakRoot::new(config.seed) {
@@ -657,13 +692,22 @@ impl SoakHarness {
             }
         };
 
-        let profile_names = ["profile-alpha", "profile-beta"];
-        let mut profile_dirs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-        for pname in profile_names {
+        let default_names = [
+            "profile-alpha",
+            "profile-beta",
+            "profile-gamma",
+            "profile-delta",
+            "profile-epsilon",
+            "profile-zeta",
+            "profile-eta",
+            "profile-theta",
+        ];
+        let mut profile_dirs: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(profile_count);
+        for pname in default_names.iter().take(profile_count) {
             let pdir = root.0.join("profiles").join(pname);
             let _ = fs::create_dir_all(&pdir);
             let db_path = pdir.join("state.db");
-            profile_dirs.push((pname.to_string(), pdir, db_path));
+            profile_dirs.push(((*pname).to_string(), pdir, db_path));
         }
 
         // Pre-compute deterministic turn schedules per session using DeterministicRng(seed)
@@ -732,31 +776,52 @@ impl SoakHarness {
             shutdown: AtomicBool::new(false),
         });
 
-        let port = match spawn_mock_soak_server(Arc::clone(&server_state)).await {
-            Ok(p) => p,
-            Err(e) => {
-                return SoakReport {
-                    seed: config.seed,
-                    turns_completed: 0,
-                    sessions_run: 0,
-                    profiles_tested: 0,
-                    restarts_verified: 0,
-                    faults_injected: 0,
-                    faults_recovered: 0,
-                    db_integrity_ok: false,
-                    fts_consistent: false,
-                    trajectory_balanced: false,
-                    active_turns_leaked: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    passed: false,
-                    notes: vec![format!("Failed to start local mock OpenAI server: {e}")],
-                };
-            }
+        let (endpoint, unique_model) = if is_live {
+            let ep = opts
+                .live_endpoint
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:1234/v1")
+                .trim()
+                .to_string();
+            let mdl = opts
+                .live_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("local-model")
+                .trim()
+                .to_string();
+            notes.push(format!("Live model soak target: endpoint={ep}, model={mdl}"));
+            (ep, mdl)
+        } else {
+            let port = match spawn_mock_soak_server(Arc::clone(&server_state)).await {
+                Ok(p) => p,
+                Err(e) => {
+                    return SoakReport {
+                        seed: config.seed,
+                        turns_completed: 0,
+                        sessions_run: 0,
+                        profiles_tested: 0,
+                        restarts_verified: 0,
+                        faults_injected: 0,
+                        faults_recovered: 0,
+                        db_integrity_ok: false,
+                        fts_consistent: false,
+                        trajectory_balanced: false,
+                        active_turns_leaked: 0,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        passed: false,
+                        notes: vec![format!("Failed to start local mock OpenAI server: {e}")],
+                    };
+                }
+            };
+            (
+                format!("http://127.0.0.1:{port}/v1"),
+                format!("soak-model-{:08x}-{}", config.seed & 0xFFFF_FFFF, port),
+            )
         };
-        let endpoint = format!("http://127.0.0.1:{port}/v1");
-        let unique_model = format!("soak-model-{:08x}-{}", config.seed & 0xFFFF_FFFF, port);
+        let live_api_key = opts.live_api_key.clone();
 
-        // Pre-initialize both profile DBs on disk so WAL + schema exist before concurrent workers start
+        // Pre-initialize all profile DBs on disk so WAL + schema exist before concurrent workers start
         let mut profiles_used: HashSet<usize> = HashSet::new();
         for (_, prof_idx) in &session_ids {
             profiles_used.insert(*prof_idx);
@@ -764,6 +829,9 @@ impl SoakHarness {
         for (_, pdir, db_path) in &profile_dirs {
             if let Ok(db) = StateDb::open(db_path) {
                 configure_soak_db(&db, &endpoint, &unique_model, pdir);
+                if let Some(ref key) = live_api_key {
+                    let _ = db.set_config("custom.api_key", key);
+                }
             }
         }
 
@@ -779,6 +847,7 @@ impl SoakHarness {
             let (profile_name, pdir, db_path) = profile_dirs[prof_idx].clone();
             let ep = endpoint.clone();
             let mdl = unique_model.clone();
+            let api_k = live_api_key.clone();
             let restart_every = config.restart_every_n_turns;
 
             join_set.spawn(async move {
@@ -798,6 +867,9 @@ impl SoakHarness {
                     );
                 };
                 configure_soak_db(&opened, &ep, &mdl, &pdir);
+                if let Some(ref key) = api_k {
+                    let _ = opened.set_config("custom.api_key", key);
+                }
                 let mut db_opt = Some(Arc::new(opened));
                 let mut agent_opt = db_opt.as_ref().map(|d| AgentLoop::new(Arc::clone(d)));
                 let mut last_persisted_marker: Option<String> = None;
@@ -814,10 +886,17 @@ impl SoakHarness {
                     else {
                         break;
                     };
-                    let prompt = format!(
-                        "[SOAK_KEY={}] Profile={} Workload={} Marker={}",
-                        plan.key, profile_name, plan.workload.as_str(), plan.marker
-                    );
+                    let prompt = if is_live {
+                        format!(
+                            "Antworte in genau einem kurzen Satz und gib exakt diesen Marker unverändert zurück: {}",
+                            plan.marker
+                        )
+                    } else {
+                        format!(
+                            "[SOAK_KEY={}] Profile={} Workload={} Marker={}",
+                            plan.key, profile_name, plan.workload.as_str(), plan.marker
+                        )
+                    };
                     let turn_res = scope_profile_db(Arc::clone(db_ref), async {
                         agent_ref.run_turn(&sid, &prompt).await
                     })
@@ -903,6 +982,9 @@ impl SoakHarness {
                                     }
                                 }
                                 configure_soak_db(&reopened, &ep, &mdl, &pdir);
+                                if let Some(ref key) = api_k {
+                                    let _ = reopened.set_config("custom.api_key", key);
+                                }
                                 let next_db = Arc::new(reopened);
                                 agent_opt = Some(AgentLoop::new(Arc::clone(&next_db)));
                                 db_opt = Some(next_db);

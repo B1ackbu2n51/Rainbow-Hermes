@@ -765,6 +765,21 @@ enum Commands {
         /// Fault-Injection-Rate zwischen 0.0 und 1.0 (Standard: 0.25)
         #[arg(long, default_value_t = 0.25)]
         fault_rate: f64,
+        /// Anzahl isolierter paralleler Profile (1..=8, Standard: 2)
+        #[arg(long, default_value_t = 2)]
+        profiles: usize,
+        /// Gegen ein echtes OpenAI-kompatibles Live-Modell testen statt lokalem Mock-Server
+        #[arg(long)]
+        live: bool,
+        /// API-Endpoint für --live (Standard: http://127.0.0.1:1234/v1)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Modell-ID für --live
+        #[arg(long)]
+        model: Option<String>,
+        /// Optionaler Bearer API-Key für --live
+        #[arg(long)]
+        api_key: Option<String>,
         /// Strukturierten Soak-Report als JSON ausgeben
         #[arg(long = "json")]
         json_flag: bool,
@@ -2785,9 +2800,14 @@ async fn main() -> Result<()> {
             restart_every,
             seed,
             fault_rate,
+            profiles,
+            live,
+            endpoint,
+            model,
+            api_key,
             json_flag,
         }) => {
-            use hermes_agent::soak_harness::{SoakConfig, SoakHarness};
+            use hermes_agent::soak_harness::{SoakConfig, SoakHarness, SoakRunOptions};
             let mut cfg = SoakConfig::default();
             if let Some(s) = seed {
                 cfg.seed = s;
@@ -2797,7 +2817,17 @@ async fn main() -> Result<()> {
             cfg.concurrency = concurrency;
             cfg.restart_every_n_turns = restart_every;
             cfg.fault_injection_rate = fault_rate.clamp(0.0, 1.0);
-            let report = SoakHarness::run(&cfg).await;
+            let opts = SoakRunOptions {
+                profiles: profiles.clamp(1, 8),
+                live_endpoint: if live {
+                    Some(endpoint.unwrap_or_else(|| "http://127.0.0.1:1234/v1".to_string()))
+                } else {
+                    None
+                },
+                live_model: model,
+                live_api_key: api_key,
+            };
+            let report = SoakHarness::run_with_options(&cfg, &opts).await;
             if json_flag {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

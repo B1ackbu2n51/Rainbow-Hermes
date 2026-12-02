@@ -275,7 +275,11 @@ pub fn plan_compression(
                 .starts_with(COMPACTION_MARKER)
     });
 
-    let head_end = cfg.protect_first_n.min(messages.len());
+    let mut head_end = cfg.protect_first_n.min(messages.len());
+    // Tool-Call-Integrität am Kopf: niemals ein Assistant(tool_calls) von seinen folgenden Tool-Ergebnissen trennen!
+    while head_end < messages.len() && messages[head_end].role == Role::Tool {
+        head_end += 1;
+    }
 
     // Tail von hinten in Gruppen sammeln: eine Gruppe = (Assistant mit Tool-Calls + folgende
     // Tool-Antworten) oder eine einzelne Nachricht — Paare werden nie getrennt.
@@ -303,7 +307,7 @@ pub fn plan_compression(
     }
 
     // Mittelteil muss substanziell sein, sonst lohnt der LLM-Aufruf nicht.
-    if tail_start - head_end < 3 {
+    if tail_start.saturating_sub(head_end) < 3 {
         return None;
     }
     let middle_tokens: u64 = (head_end..tail_start)
@@ -346,11 +350,14 @@ pub fn plan_manual_compression(messages: &[Message]) -> Option<CompressionPlan> 
         tail_start = gstart;
     }
 
-    let head_end = if tail_start >= 4 && summary_index != Some(0) {
+    let mut head_end = if tail_start >= 4 && summary_index != Some(0) {
         1
     } else {
         0
     };
+    while head_end < tail_start && messages[head_end].role == Role::Tool {
+        head_end += 1;
+    }
     if tail_start <= head_end + 1 {
         return None;
     }
@@ -779,5 +786,46 @@ mod tests {
                 - estimate_api_messages_tokens(api_text.as_array().unwrap()),
             IMAGE_TOKEN_ESTIMATE as u64
         );
+    }
+
+    #[test]
+    fn plan_compression_never_splits_head_assistant_tool_call_from_tool_result() {
+        let mut msgs = Vec::new();
+        msgs.push(msg(Role::User, "Turn 1: read file"));
+        let mut asst_tc = msg(Role::Assistant, "");
+        asst_tc.tool_calls = Some(vec![hermes_types::ToolCall {
+            id: "call_head_1".into(),
+            call_type: "function".into(),
+            function: hermes_types::FunctionCall {
+                name: "fs_read".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+        }]);
+        msgs.push(asst_tc);
+        let mut tool_res = msg(Role::Tool, "file contents ok");
+        tool_res.tool_call_id = Some("call_head_1".into());
+        msgs.push(tool_res);
+        msgs.push(msg(Role::Assistant, "Done reading file."));
+        for i in 0..12 {
+            msgs.push(msg(Role::User, &format!("Turn {}: {}", i + 2, "x".repeat(400))));
+            msgs.push(msg(Role::Assistant, &format!("Reply {}: {}", i + 2, "y".repeat(400))));
+        }
+
+        let cfg = CompressionConfig {
+            enabled: true,
+            context_length: 2048,
+            threshold_percent: 0.30,
+            protect_first_n: 2,
+            protect_last_groups: 4,
+            tail_budget_tokens: 400,
+            summary_max_chars: 2000,
+        };
+        let plan = plan_compression(&msgs, "sys", &cfg).expect("expected compression plan");
+        assert!(
+            plan.head_end >= 3,
+            "head_end ({}) must extend past Tool result at index 2 to keep Assistant(tool_calls) paired",
+            plan.head_end
+        );
+        assert_ne!(msgs[plan.head_end].role, Role::Tool);
     }
 }

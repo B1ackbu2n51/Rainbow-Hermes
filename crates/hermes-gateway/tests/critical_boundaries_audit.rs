@@ -1919,3 +1919,114 @@ async fn gw_32_rpc_security_prompt_guard_status_and_scan_work() {
     assert_eq!(scan_v["result"]["report"]["flagged"], true);
     let _ = std::fs::remove_dir_all(&model_dir);
 }
+
+#[tokio::test]
+async fn gw_33_artifacts_preview_stage_requires_auth_and_renders_with_isolated_sandbox_csp() {
+    let (state, db) = make_state();
+    db.set_config("gateway.token", "preview-tok-33").unwrap();
+    db.set_config("gateway.require_loopback_token", "true").unwrap();
+    let (base, h) = spawn_loopback_gateway(state).await;
+
+    // 1. Unauthenticated POST /api/artifacts/preview-stage MUST fail closed with 401
+    let unauth = no_redirect_client()
+        .post(format!("{base}/api/artifacts/preview-stage"))
+        .json(&json!({ "content": "<html><body><script>window.__ok=1;</script></body></html>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated POST /api/artifacts/preview-stage succeeds and issues a 64-hex capability URL
+    let sample_html = "<!DOCTYPE html><html><head><title>Wetter Solingen</title></head><body><div id='hero'></div><script>const CAT='voxel';</script></body></html>";
+    let staged = no_redirect_client()
+        .post(format!("{base}/api/artifacts/preview-stage"))
+        .bearer_auth("preview-tok-33")
+        .json(&json!({ "content": sample_html }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staged.status(), StatusCode::OK);
+    let staged_body: Value = staged.json().await.unwrap();
+    assert_eq!(staged_body["ok"], true);
+    let token = staged_body["token"].as_str().unwrap();
+    let url = staged_body["url"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(url, format!("/api/artifacts/preview-render/{token}"));
+
+    // 3. GET /api/artifacts/preview-render/{token} works WITHOUT cookie/bearer (as inside <iframe sandbox="allow-scripts">)
+    //    and enforces isolated sandbox CSP (inline scripts allowed inside opaque null-origin frame, connect-src 'none', frame-ancestors 'self')
+    let rendered = no_redirect_client()
+        .get(format!("{base}{url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rendered.status(), StatusCode::OK);
+    let ct = rendered
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.contains("text/html"));
+    let csp = rendered
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("connect-src 'none'"), "CSP must block network exfiltration: {csp}");
+    assert!(csp.contains("frame-ancestors 'self'"), "CSP must restrict framing to self: {csp}");
+    assert!(csp.contains("script-src 'unsafe-inline'"), "Sandboxed artifact frame must allow self-contained inline scripts: {csp}");
+    assert_eq!(
+        rendered
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let html_out = rendered.text().await.unwrap();
+    assert_eq!(html_out, sample_html);
+
+    h.abort();
+}
+
+#[tokio::test]
+async fn gw_34_artifacts_preview_render_rejects_unknown_malformed_and_oversized_payloads() {
+    let (state, db) = make_state();
+    db.set_config("gateway.token", "preview-tok-34").unwrap();
+    db.set_config("gateway.require_loopback_token", "true").unwrap();
+    let (base, h) = spawn_loopback_gateway(state).await;
+
+    // Malformed short token must NOT bypass token_gate -> 401 without auth
+    let short_resp = no_redirect_client()
+        .get(format!("{base}/api/artifacts/preview-render/short"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Unknown 64-hex token returns 404 Not Found
+    let unknown_hex = "a".repeat(64);
+    let not_found = no_redirect_client()
+        .get(format!("{base}/api/artifacts/preview-render/{unknown_hex}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+    // Oversized > 4 MiB HTML payload rejected with 413 Payload Too Large
+    let huge = "x".repeat(4 * 1024 * 1024 + 64);
+    let too_big = no_redirect_client()
+        .post(format!("{base}/api/artifacts/preview-stage"))
+        .bearer_auth("preview-tok-34")
+        .json(&json!({ "content": huge }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    h.abort();
+}

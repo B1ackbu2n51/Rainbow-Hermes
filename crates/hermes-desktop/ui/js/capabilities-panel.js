@@ -67,7 +67,7 @@
             if (typeof window.sanitizeHermesMarkdownHtml === 'function') {
                 return window.sanitizeHermesMarkdownHtml(raw);
             }
-            return window.DOMPurify.sanitize(raw);
+            return window.DOMPurify.sanitize(raw, { ALLOW_DATA_ATTR: false });
         }
         return `<pre style="white-space:pre-wrap;">${esc(mdText || '')}</pre>`;
     }

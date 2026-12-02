@@ -144,6 +144,7 @@ jobs:
           cargo test -p hermes-agent --test adversarial_redteam_suite
           cargo test -p hermes-agent --test soak_endurance_suite
           cargo test -p hermes-gateway --test critical_boundaries_audit
+          cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
           cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md --output alignment-report.json
           cargo run -p hermes-dev-tools -- test-controller --verify-repro >> alignment-report.md
 
@@ -151,6 +152,9 @@ jobs:
         if: always()
         shell: bash
         run: |
+          if [ -f reports/verification/security-regression-latest.md ]; then
+            cat reports/verification/security-regression-latest.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ -f alignment-report.md ]; then
             cat alignment-report.md >> "$GITHUB_STEP_SUMMARY"
           fi

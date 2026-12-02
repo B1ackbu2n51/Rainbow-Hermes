@@ -1489,6 +1489,15 @@ impl AppState {
 
         // Externe HMAC-signierte Webhook-Ingress-Endpunkte (prüfen eigene kryptografische Signatur im Handler).
         let is_login_post = req_method == axum::http::Method::POST && req_path == "/api/auth/login";
+        // Sandboxed HTML-Artifact-Preview: 256-Bit-Capability-URL (64 Hex-Zeichen),
+        // ausschließlich durch authentifiziertes POST /api/artifacts/preview-stage erstellt.
+        // Nötig weil <iframe sandbox="allow-scripts"> ohne allow-same-origin kein SameSite=Strict-Cookie sendet.
+        let is_staged_preview_render = req_method == axum::http::Method::GET
+            && req_path
+                .strip_prefix("/api/artifacts/preview-render/")
+                .is_some_and(|tok| {
+                    tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit())
+                });
         let is_signed_external_ingress = (req_method == axum::http::Method::GET
             && req_path == "/api/platforms/whatsapp_cloud/webhook")
             || (req_method == axum::http::Method::POST
@@ -1534,7 +1543,7 @@ impl AppState {
                     return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
                 }
             }
-            if is_login_post || is_signed_external_ingress {
+            if is_login_post || is_signed_external_ingress || is_staged_preview_render {
                 return next.run(req).await;
             }
             let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
@@ -1608,7 +1617,7 @@ impl AppState {
             return resp;
         }
 
-        if is_signed_external_ingress || is_login_post {
+        if is_signed_external_ingress || is_login_post || is_staged_preview_render {
             return next.run(req).await;
         }
 

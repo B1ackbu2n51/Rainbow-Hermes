@@ -134,12 +134,42 @@ enum Commands {
         /// Deterministic fault-injection probability in `[0.0, 1.0]`.
         #[arg(long, default_value_t = 0.25)]
         fault_rate: f64,
+        /// Number of isolated parallel profiles (`1..=8`, default: `2`).
+        #[arg(long, default_value_t = 2)]
+        profiles: usize,
+        /// Run soak turns against a live OpenAI-compatible model endpoint instead of local mock server.
+        #[arg(long)]
+        live: bool,
+        /// OpenAI-compatible API endpoint for `--live` (default: `http://127.0.0.1:1234/v1`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Model ID for `--live` (auto-discovers first non-embedding model if omitted).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional Bearer API key for `--live`.
+        #[arg(long)]
+        api_key: Option<String>,
         /// Output machine-readable JSON report instead of Markdown.
         #[arg(long = "json")]
         json_flag: bool,
         /// Optional Markdown report output path.
         #[arg(long)]
         markdown: Option<PathBuf>,
+    },
+    /// Generate an automated, reproducible security regression & unified test-count report (JSON + Markdown).
+    SecurityReport {
+        /// Workspace root directory (default: `.`).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Optional machine-readable JSON output path.
+        #[arg(long = "json")]
+        json_out: Option<PathBuf>,
+        /// Optional Markdown report output path.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Print JSON to stdout instead of Markdown.
+        #[arg(long)]
+        stdout_json: bool,
     },
 }
 
@@ -847,10 +877,15 @@ fn main() -> Result<()> {
             restart_every,
             seed,
             fault_rate,
+            profiles,
+            live,
+            endpoint,
+            model,
+            api_key,
             json_flag,
             markdown,
         } => {
-            use hermes_agent::soak_harness::{SoakConfig, SoakHarness};
+            use hermes_agent::soak_harness::{SoakConfig, SoakHarness, SoakRunOptions};
             use hermes_agent::test_controller::DEFAULT_SEED;
 
             if max_turns == 0 {
@@ -879,7 +914,29 @@ fn main() -> Result<()> {
                 .build()
                 .context("Tokio-Runtime für Soak-Harness fehlgeschlagen")?;
 
-            let report = rt.block_on(SoakHarness::run(&cfg));
+            let opts = if live {
+                let resolved_ep = validate_live_endpoint(endpoint.as_deref())?;
+                let norm_key = api_key
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                let resolved_model = match model {
+                    Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+                    _ => rt.block_on(discover_live_model(&resolved_ep, norm_key.as_deref(), 30))?,
+                };
+                SoakRunOptions {
+                    profiles: profiles.clamp(1, 8),
+                    live_endpoint: Some(resolved_ep),
+                    live_model: Some(resolved_model),
+                    live_api_key: norm_key,
+                }
+            } else {
+                SoakRunOptions {
+                    profiles: profiles.clamp(1, 8),
+                    ..SoakRunOptions::default()
+                }
+            };
+
+            let report = rt.block_on(SoakHarness::run_with_options(&cfg, &opts));
             let rendered_markdown = if !json_flag || markdown.is_some() {
                 Some(SoakHarness::render_markdown_report(&report))
             } else {
@@ -906,9 +963,406 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::SecurityReport {
+            root,
+            json_out,
+            markdown,
+            stdout_json,
+        } => {
+            let report = build_security_regression_report(&root)?;
+            let pretty_json = serde_json::to_string_pretty(&report)
+                .context("JSON-Serialisierung des Security-Reports fehlgeschlagen")?;
+            let md = render_security_regression_markdown(&report);
+            if let Some(ref jp) = json_out {
+                write_file_creating_parents(jp, &pretty_json)?;
+            }
+            if let Some(ref mp) = markdown {
+                write_file_creating_parents(mp, &md)?;
+            }
+            if stdout_json {
+                println!("{pretty_json}");
+            } else {
+                println!("{md}");
+            }
+            let passed = report["all_gates_passed"].as_bool().unwrap_or(false);
+            if !passed {
+                std::process::exit(1);
+            }
+        }
     }
 
     Ok(())
+}
+
+/// Counts literal `#[test]` and `#[tokio::test]` attributes in a Rust source file (zero macro expansion).
+pub(crate) fn count_literal_rust_tests(src: &str) -> usize {
+    src.lines()
+        .filter(|line| {
+            let t = line.trim();
+            t == "#[test]"
+                || t.starts_with("#[test]")
+                || t == "#[tokio::test]"
+                || t.starts_with("#[tokio::test")
+        })
+        .count()
+}
+
+/// Detects whether a Rust source file defines a `macro_rules!` block that emits `#[test]` / `#[tokio::test]`.
+pub(crate) fn count_test_generating_macros(src: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_macro = false;
+    let mut brace_depth: i32 = 0;
+    let mut saw_test_attr = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if !in_macro && t.starts_with("macro_rules!") {
+            in_macro = true;
+            brace_depth = 0;
+            saw_test_attr = false;
+        }
+        if in_macro {
+            if t.contains("#[test]") || t.contains("#[tokio::test") {
+                saw_test_attr = true;
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if brace_depth <= 0 && line.contains('}') {
+                if saw_test_attr {
+                    count += 1;
+                }
+                in_macro = false;
+            }
+        }
+    }
+    count
+}
+
+/// Counts inline `on<event>="..."` attributes (excluding `data-on-*`) and `data-on-*` delegated handlers in UI files.
+pub(crate) fn scan_ui_csp_metrics(ui_dir: &Path) -> (usize, usize, usize, bool, bool) {
+    let evts = [
+        "onclick", "ondblclick", "onmousedown", "onmouseup", "onmouseover", "onmouseout",
+        "onmouseenter", "onmouseleave", "onchange", "oninput", "onkeydown", "onkeyup",
+        "onkeypress", "onsubmit", "onfocus", "onblur", "onerror", "onload", "oncontextmenu",
+        "ondragstart", "ondragover", "ondragleave", "ondrop",
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    let index_path = ui_dir.join("index.html");
+    if index_path.is_file() {
+        files.push(index_path);
+    }
+    let js_dir = ui_dir.join("js");
+    if let Ok(rd) = std::fs::read_dir(&js_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("js")
+                && p.file_name().and_then(|n| n.to_str()) != Some("csp-events.js")
+            {
+                files.push(p);
+            }
+        }
+    }
+
+    let mut inline_event_attrs = 0usize;
+    let mut delegated_handlers = 0usize;
+    let mut dompurify_missing_flag = 0usize;
+
+    for fp in &files {
+        let Ok(src) = std::fs::read_to_string(fp) else {
+            continue;
+        };
+        let lower = src.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        // Count data-on-<evt>=
+        let mut idx = 0;
+        while let Some(pos) = lower[idx..].find("data-on-") {
+            let abs = idx + pos;
+            if let Some(eq_off) = lower[abs..].find('=')
+                && eq_off <= 24
+            {
+                delegated_handlers += 1;
+            }
+            idx = abs + 8;
+        }
+        // Count forbidden inline on<evt>=["'] not preceded by identifier/dot/hyphen
+        for ev in &evts {
+            let mut s_idx = 0;
+            while let Some(pos) = lower[s_idx..].find(ev) {
+                let abs = s_idx + pos;
+                let prev_ok = abs == 0 || {
+                    let b = bytes[abs - 1];
+                    !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+                };
+                if prev_ok {
+                    let after = &lower[abs + ev.len()..];
+                    let trimmed = after.trim_start();
+                    if let Some(after_eq) = trimmed.strip_prefix('=') {
+                        let rhs = after_eq.trim_start();
+                        if rhs.starts_with('"') || rhs.starts_with('\'') {
+                            inline_event_attrs += 1;
+                        }
+                    }
+                }
+                s_idx = abs + ev.len();
+            }
+        }
+        // Check DOMPurify.sanitize(...) calls enforce ALLOW_DATA_ATTR: false
+        let mut dp_idx = 0;
+        while let Some(pos) = src[dp_idx..].find("DOMPurify.sanitize(") {
+            let abs = dp_idx + pos;
+            let end = (abs + 280).min(src.len());
+            let slice = &src[abs..end];
+            if !slice.contains("ALLOW_DATA_ATTR: false") && !slice.contains("ALLOW_DATA_ATTR:false") {
+                dompurify_missing_flag += 1;
+            }
+            dp_idx = abs + 19;
+        }
+    }
+
+    let csp_src = std::fs::read_to_string(js_dir.join("csp-events.js")).unwrap_or_default();
+    let csp_has_eval = csp_src.contains("eval(") || csp_src.contains("new Function");
+    let csp_hardened = csp_src.contains("validateHandlerAst")
+        && csp_src.contains("MAX_AST_DEPTH")
+        && csp_src.contains("BLOCKED_GLOBALS")
+        && csp_src.contains("ALLOWED_ASSIGN_PROPS");
+
+    (
+        inline_event_attrs,
+        delegated_handlers,
+        dompurify_missing_flag,
+        csp_has_eval,
+        csp_hardened,
+    )
+}
+
+/// Builds a machine-readable single-source-of-truth security regression & unified test count report.
+pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json::Value> {
+    let mut per_crate: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut total_literal_tests = 0usize;
+    let mut test_macro_definitions = 0usize;
+
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        for entry in WalkDir::new(&crates_dir)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_str().unwrap_or("");
+                name != "target" && name != "node_modules" && name != ".git"
+            })
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let rel = path.strip_prefix(&crates_dir).unwrap_or(path);
+            let crate_name = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let c = count_literal_rust_tests(&src);
+            total_literal_tests += c;
+            *per_crate.entry(crate_name).or_insert(0) += c;
+            test_macro_definitions += count_test_generating_macros(&src);
+        }
+    }
+
+    let count_file = |rel_path: &str| -> usize {
+        std::fs::read_to_string(root.join(rel_path))
+            .map(|s| count_literal_rust_tests(&s))
+            .unwrap_or(0)
+    };
+
+    let ui_dir = root.join("crates/hermes-desktop/ui");
+    let (
+        inline_event_attrs_found,
+        delegated_data_on_handlers,
+        dompurify_missing_allow_data_attr_false,
+        csp_eval_or_function_found,
+        csp_ast_validator_present,
+    ) = scan_ui_csp_metrics(&ui_dir);
+
+    let tauri_conf = std::fs::read_to_string(root.join("crates/hermes-desktop/tauri.conf.json"))
+        .unwrap_or_default();
+    let with_global_tauri_false = tauri_conf.contains("\"withGlobalTauri\": false");
+
+    let agents_md_chars = std::fs::read_to_string(root.join("AGENTS.md"))
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    let agents_md_under_ceiling = agents_md_chars > 0 && agents_md_chars <= AGENTS_MD_MAX_CHARS;
+
+    // Audit production source directories (`crates/*/src/` + `crates/hermes-desktop/ui/`) without
+    // scanning `.git/` or test fixture strings in `tests/`.
+    let mut mixed_line_endings = 0usize;
+    let mut hardcoded_paths = 0usize;
+    let mut checked_files = 0usize;
+    if crates_dir.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&crates_dir)
+    {
+        for ent in rd.flatten() {
+            let src_dir = ent.path().join("src");
+            if src_dir.is_dir() {
+                let a = run_audit(&src_dir);
+                checked_files += a.checked_files;
+                mixed_line_endings += a.mixed_line_endings.len();
+                hardcoded_paths += a.hardcoded_paths.len();
+            }
+        }
+    }
+    if ui_dir.is_dir() {
+        let a = run_audit(&ui_dir);
+        checked_files += a.checked_files;
+        mixed_line_endings += a.mixed_line_endings.len();
+        hardcoded_paths += a.hardcoded_paths.len();
+    }
+
+    let git_sha = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let all_gates_passed = inline_event_attrs_found == 0
+        && !csp_eval_or_function_found
+        && csp_ast_validator_present
+        && dompurify_missing_allow_data_attr_false == 0
+        && with_global_tauri_false
+        && test_macro_definitions == 0
+        && agents_md_under_ceiling
+        && mixed_line_endings == 0;
+
+    Ok(serde_json::json!({
+        "schema_version": "1.0",
+        "workspace_version": env!("CARGO_PKG_VERSION"),
+        "git_sha": git_sha,
+        "all_gates_passed": all_gates_passed,
+        "unified_tests": {
+            "total_literal_rust_tests": total_literal_tests,
+            "test_macro_definitions": test_macro_definitions,
+            "per_crate": per_crate,
+            "security_suites": {
+                "adversarial_redteam_suite": count_file("crates/hermes-agent/tests/adversarial_redteam_suite.rs"),
+                "critical_boundaries_audit": count_file("crates/hermes-gateway/tests/critical_boundaries_audit.rs"),
+                "soak_endurance_suite": count_file("crates/hermes-agent/tests/soak_endurance_suite.rs"),
+                "prompt_guard_unit": count_file("crates/hermes-agent/src/prompt_guard.rs"),
+                "untrusted_shield_unit": count_file("crates/hermes-agent/src/untrusted_shield.rs"),
+                "alignment_gate": count_file("crates/hermes-agent/tests/alignment_gate.rs")
+            }
+        },
+        "desktop_csp_gates": {
+            "inline_event_attrs_found": inline_event_attrs_found,
+            "delegated_data_on_handlers": delegated_data_on_handlers,
+            "csp_eval_or_function_found": csp_eval_or_function_found,
+            "csp_ast_validator_present": csp_ast_validator_present,
+            "dompurify_missing_allow_data_attr_false": dompurify_missing_allow_data_attr_false,
+            "with_global_tauri_false": with_global_tauri_false
+        },
+        "prompt_guard_2": {
+            "license": hermes_agent::prompt_guard::PROMPT_GUARD_LICENSE,
+            "license_url": hermes_agent::prompt_guard::PROMPT_GUARD_LICENSE_URL,
+            "default_max_chunks": hermes_agent::prompt_guard::DEFAULT_MAX_CHUNKS_PER_RETURN,
+            "chunk_token_budget": hermes_agent::prompt_guard::PROMPT_GUARD_CHUNK_TOKEN_BUDGET,
+            "max_seq_len": hermes_agent::prompt_guard::PROMPT_GUARD_MAX_SEQ_LEN,
+            "sampling_strategy": "head_tail_75_25"
+        },
+        "hygiene": {
+            "agents_md_chars": agents_md_chars,
+            "agents_md_ceiling": AGENTS_MD_MAX_CHARS,
+            "agents_md_under_ceiling": agents_md_under_ceiling,
+            "mixed_line_endings": mixed_line_endings,
+            "hardcoded_paths_prod_src": hardcoded_paths,
+            "checked_files": checked_files
+        }
+    }))
+}
+
+/// Renders a human-readable Markdown security regression report from `build_security_regression_report`.
+pub(crate) fn render_security_regression_markdown(r: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let passed = r["all_gates_passed"].as_bool().unwrap_or(false);
+    out.push_str("# Rainbow Hermes — Automated Security Regression Report\n\n");
+    out.push_str(&format!(
+        "- **Workspace Version:** `{}` | **Git SHA:** `{}` | **Overall Status:** {}\n\n",
+        r["workspace_version"].as_str().unwrap_or("-"),
+        r["git_sha"].as_str().unwrap_or("-"),
+        if passed { "✅ ALL GATES PASSED" } else { "❌ GATE FAILURE" }
+    ));
+
+    out.push_str("## 1. Unified Single-Source-of-Truth Test Counts\n\n");
+    out.push_str(&format!(
+        "- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `{}`\n",
+        r["unified_tests"]["total_literal_rust_tests"].as_u64().unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "- **Test-Generating Macros:** `{}` (Policy: `0`)\n\n",
+        r["unified_tests"]["test_macro_definitions"].as_u64().unwrap_or(0)
+    ));
+    out.push_str("| Security Suite / Module | Literal Tests |\n|---|---:|\n");
+    if let Some(obj) = r["unified_tests"]["security_suites"].as_object() {
+        for (k, v) in obj {
+            out.push_str(&format!("| `{k}` | {} |\n", v.as_u64().unwrap_or(0)));
+        }
+    }
+    out.push('\n');
+
+    out.push_str("## 2. Desktop UI, CSP Interpreter & DOMPurify Security Gates\n\n");
+    let csp = &r["desktop_csp_gates"];
+    out.push_str("| Gate | Observed | Requirement |\n|---|---|---|\n");
+    out.push_str(&format!("| Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `{}` | `0` |\n", csp["inline_event_attrs_found"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| Delegated `data-on-*` handlers | `{}` | Parsed & AST-validated |\n", csp["delegated_data_on_handlers"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| `csp-events.js` `eval()` / `new Function` | `{}` | `false` |\n", csp["csp_eval_or_function_found"].as_bool().unwrap_or(true)));
+    out.push_str(&format!("| `csp-events.js` AST Validator + DoS & Gadget Guardrails | `{}` | `true` |\n", csp["csp_ast_validator_present"].as_bool().unwrap_or(false)));
+    out.push_str(&format!("| `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `{}` | `0` |\n", csp["dompurify_missing_allow_data_attr_false"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| `tauri.conf.json` `withGlobalTauri: false` | `{}` | `true` |\n\n", csp["with_global_tauri_false"].as_bool().unwrap_or(false)));
+
+    out.push_str("## 3. Prompt Guard 2 Coverage & License Provenance\n\n");
+    let pg = &r["prompt_guard_2"];
+    out.push_str(&format!(
+        "- **Model License:** {} ({})\n",
+        pg["license"].as_str().unwrap_or("-"),
+        pg["license_url"].as_str().unwrap_or("-")
+    ));
+    out.push_str(&format!(
+        "- **Chunk Limit:** `{} × {} tokens` (`max_seq_len={}`, sampling: `{}` — Head 75% + Tail 25%)\n\n",
+        pg["default_max_chunks"].as_u64().unwrap_or(32),
+        pg["chunk_token_budget"].as_u64().unwrap_or(460),
+        pg["max_seq_len"].as_u64().unwrap_or(512),
+        pg["sampling_strategy"].as_str().unwrap_or("head_tail_75_25")
+    ));
+
+    out.push_str("## 4. Per-Crate Literal Test Breakdown\n\n| Crate | Literal Tests |\n|---|---:|\n");
+    if let Some(obj) = r["unified_tests"]["per_crate"].as_object() {
+        for (k, v) in obj {
+            out.push_str(&format!("| `{k}` | {} |\n", v.as_u64().unwrap_or(0)));
+        }
+    }
+    out.push('\n');
+
+    out.push_str("## 5. Workspace Hygiene\n\n");
+    let hyg = &r["hygiene"];
+    out.push_str(&format!(
+        "- **AGENTS.md Length:** `{}` / `{}` chars (`under_ceiling={}`)\n- **Mixed Line Endings (prod src + UI):** `{}` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `{}` | **Checked Files:** `{}`\n",
+        hyg["agents_md_chars"].as_u64().unwrap_or(0),
+        hyg["agents_md_ceiling"].as_u64().unwrap_or(12000),
+        hyg["agents_md_under_ceiling"].as_bool().unwrap_or(false),
+        hyg["mixed_line_endings"].as_u64().unwrap_or(0),
+        hyg["hardcoded_paths_prod_src"].as_u64().unwrap_or(0),
+        hyg["checked_files"].as_u64().unwrap_or(0)
+    ));
+    out
 }
 
 // ── WP-7.1b: unit tests for the extracted audit logic (tempdir-isolated) ──────────────────────
@@ -1096,5 +1550,50 @@ mod wp71b_tests {
         );
         assert!(validate_live_endpoint(Some("   ")).is_err());
         assert!(validate_live_endpoint(Some("ftp://127.0.0.1:1234/v1")).is_err());
+    }
+
+    #[test]
+    fn security_regression_report_detects_inline_events_and_missing_dompurify_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("crates/hermes-desktop/ui");
+        std::fs::create_dir_all(ui.join("js")).unwrap();
+        std::fs::write(ui.join("index.html"), r#"<button onclick="evil()">X</button>"#).unwrap();
+        std::fs::write(ui.join("js/app.js"), r#"const x = DOMPurify.sanitize(raw);"#).unwrap();
+        std::fs::write(ui.join("js/csp-events.js"), r#"// empty"#).unwrap();
+        std::fs::write(dir.path().join("crates/hermes-desktop/tauri.conf.json"), r#"{"withGlobalTauri": true}"#).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# Agents\n").unwrap();
+
+        let report = build_security_regression_report(dir.path()).unwrap();
+        assert_eq!(report["all_gates_passed"], false);
+        assert_eq!(report["desktop_csp_gates"]["inline_event_attrs_found"], 1);
+        assert_eq!(report["desktop_csp_gates"]["dompurify_missing_allow_data_attr_false"], 1);
+        assert_eq!(report["desktop_csp_gates"]["with_global_tauri_false"], false);
+    }
+
+    #[test]
+    fn security_regression_report_passes_clean_workspace_and_renders_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("crates/hermes-desktop/ui");
+        std::fs::create_dir_all(ui.join("js")).unwrap();
+        std::fs::write(ui.join("index.html"), r#"<button data-on-click="sendChatMessage()">Send</button>"#).unwrap();
+        std::fs::write(ui.join("js/app.js"), r#"const x = DOMPurify.sanitize(raw, { ALLOW_DATA_ATTR: false });"#).unwrap();
+        std::fs::write(
+            ui.join("js/csp-events.js"),
+            r#"const MAX_AST_DEPTH = 32; const BLOCKED_GLOBALS = new Set(); const ALLOWED_ASSIGN_PROPS = new Set(); function validateHandlerAst(){}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("crates/hermes-desktop/tauri.conf.json"), r#"{"withGlobalTauri": false}"#).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# Agents\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/demo/src")).unwrap();
+        std::fs::write(dir.path().join("crates/demo/src/lib.rs"), "#[test]\nfn ok() { assert_eq!(1, 1); }\n").unwrap();
+
+        let report = build_security_regression_report(dir.path()).unwrap();
+        assert_eq!(report["all_gates_passed"], true);
+        assert_eq!(report["unified_tests"]["total_literal_rust_tests"], 1);
+        assert_eq!(report["desktop_csp_gates"]["inline_event_attrs_found"], 0);
+        assert_eq!(report["desktop_csp_gates"]["delegated_data_on_handlers"], 1);
+        let md = render_security_regression_markdown(&report);
+        assert!(md.contains("ALL GATES PASSED"));
+        assert!(md.contains("Meta Llama 4 Community License"));
     }
 }

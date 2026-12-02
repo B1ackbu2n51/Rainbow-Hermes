@@ -13,6 +13,12 @@
     const ALL_EVENTS = BUBBLE_EVENTS.concat(CAPTURE_EVENTS);
     const EVENT_ATTR_SET = new Set(ALL_EVENTS.map((e) => 'on' + e));
 
+    // ── Security & DoS Limits ───────────────────────────────────────────────
+    const MAX_EXPR_LEN = 1024;
+    const MAX_TOKENS = 256;
+    const MAX_AST_DEPTH = 32;
+    const MAX_EVAL_STEPS = 512;
+
     // ── Tokenizer ───────────────────────────────────────────────────────────
     const MULTI_OPS = ['===', '!==', '==', '!=', '<=', '>=', '&&', '||', '?.'];
     const SINGLE_PUNCT = new Set(['(', ')', '{', '}', '[', ']', ',', ';', ':', '?', '.', '=', '!', '+', '-', '<', '>']);
@@ -21,8 +27,18 @@
     function tokenize(source) {
         const tokens = [];
         const src = String(source || '');
+        if (src.length > MAX_EXPR_LEN) {
+            throw new RangeError(`Handler expression exceeds max length (${MAX_EXPR_LEN})`);
+        }
         let i = 0;
         const len = src.length;
+
+        function pushTok(tok) {
+            if (tokens.length >= MAX_TOKENS) {
+                throw new RangeError(`Handler expression exceeds max token budget (${MAX_TOKENS})`);
+            }
+            tokens.push(tok);
+        }
 
         while (i < len) {
             const ch = src[i];
@@ -58,7 +74,7 @@
                 if (!closed) {
                     throw new SyntaxError('Unterminated string literal in handler: ' + src);
                 }
-                tokens.push({ type: 'string', value: val });
+                pushTok({ type: 'string', value: val });
                 continue;
             }
             // Number literal
@@ -78,7 +94,7 @@
                         break;
                     }
                 }
-                tokens.push({ type: 'number', value: Number(numStr) });
+                pushTok({ type: 'number', value: Number(numStr) });
                 continue;
             }
             // Multi-char operators
@@ -90,13 +106,13 @@
                 }
             }
             if (matchedOp) {
-                tokens.push({ type: 'op', value: matchedOp });
+                pushTok({ type: 'op', value: matchedOp });
                 i += matchedOp.length;
                 continue;
             }
             // Single-char punctuation / operators
             if (SINGLE_PUNCT.has(ch)) {
-                tokens.push({ type: 'op', value: ch });
+                pushTok({ type: 'op', value: ch });
                 i++;
                 continue;
             }
@@ -119,9 +135,9 @@
                     }
                 }
                 if (KEYWORDS.has(ident)) {
-                    tokens.push({ type: 'kw', value: ident });
+                    pushTok({ type: 'kw', value: ident });
                 } else {
-                    tokens.push({ type: 'ident', value: ident });
+                    pushTok({ type: 'ident', value: ident });
                 }
                 continue;
             }
@@ -136,10 +152,24 @@
 
     function parseHandler(source) {
         const key = String(source || '').trim();
+        if (key.length > MAX_EXPR_LEN) {
+            throw new RangeError(`Handler expression exceeds max length (${MAX_EXPR_LEN})`);
+        }
         if (AST_CACHE.has(key)) return AST_CACHE.get(key);
 
         const tokens = tokenize(key);
         let pos = 0;
+        let depth = 0;
+
+        function enterDepth() {
+            depth++;
+            if (depth > MAX_AST_DEPTH) {
+                throw new RangeError(`Handler nesting exceeds max depth (${MAX_AST_DEPTH})`);
+            }
+        }
+        function leaveDepth() {
+            depth--;
+        }
 
         function peek(offset) {
             return tokens[pos + (offset || 0)] || { type: 'eof', value: '' };
@@ -190,49 +220,59 @@
         }
 
         function parseStatement() {
-            if (isOp('{')) {
-                return parseBlock();
-            }
-            if (isKw('if')) {
-                next();
-                expectOp('(');
-                const test = parseExpression();
-                expectOp(')');
-                const consequent = parseStatement();
-                let alternate = null;
-                if (isKw('else')) {
+            enterDepth();
+            try {
+                if (isOp('{')) {
+                    return parseBlock();
+                }
+                if (isKw('if')) {
                     next();
-                    alternate = parseStatement();
+                    expectOp('(');
+                    const test = parseExpression();
+                    expectOp(')');
+                    const consequent = parseStatement();
+                    let alternate = null;
+                    if (isKw('else')) {
+                        next();
+                        alternate = parseStatement();
+                    }
+                    return { type: 'If', test, consequent, alternate };
                 }
-                return { type: 'If', test, consequent, alternate };
-            }
-            if (isKw('const') || isKw('let') || isKw('var')) {
-                next();
-                const id = next();
-                if (id.type !== 'ident') {
-                    throw new SyntaxError(`Expected identifier after const/let/var in handler: ${key}`);
+                if (isKw('const') || isKw('let') || isKw('var')) {
+                    next();
+                    const id = next();
+                    if (id.type !== 'ident') {
+                        throw new SyntaxError(`Expected identifier after const/let/var in handler: ${key}`);
+                    }
+                    expectOp('=');
+                    const init = parseExpression();
+                    if (isOp(';')) next();
+                    return { type: 'VarDecl', name: id.value, init };
                 }
-                expectOp('=');
-                const init = parseExpression();
+                if (isKw('return')) {
+                    next();
+                    let argument = null;
+                    if (!isOp(';') && !isOp('}') && peek().type !== 'eof') {
+                        argument = parseExpression();
+                    }
+                    if (isOp(';')) next();
+                    return { type: 'Return', argument };
+                }
+                const expr = parseExpression();
                 if (isOp(';')) next();
-                return { type: 'VarDecl', name: id.value, init };
+                return { type: 'ExprStmt', expr };
+            } finally {
+                leaveDepth();
             }
-            if (isKw('return')) {
-                next();
-                let argument = null;
-                if (!isOp(';') && !isOp('}') && peek().type !== 'eof') {
-                    argument = parseExpression();
-                }
-                if (isOp(';')) next();
-                return { type: 'Return', argument };
-            }
-            const expr = parseExpression();
-            if (isOp(';')) next();
-            return { type: 'ExprStmt', expr };
         }
 
         function parseExpression() {
-            return parseAssignment();
+            enterDepth();
+            try {
+                return parseAssignment();
+            } finally {
+                leaveDepth();
+            }
         }
 
         function parseAssignment() {
@@ -436,17 +476,158 @@
         return ast;
     }
 
-    // ── Eval-Free AST Interpreter ───────────────────────────────────────────
-    const BLOCKED_PROPS = new Set(['__proto__', 'constructor', 'prototype']);
+    // ── Eval-Free Hardened AST Interpreter ──────────────────────────────────
+    const BLOCKED_PROPS = new Set([
+        '__proto__', 'constructor', 'prototype', '__defineGetter__', '__defineSetter__',
+        '__lookupGetter__', '__lookupSetter__',
+        'innerHTML', 'outerHTML', 'srcdoc', 'cookie',
+        'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
+        'eval', 'Function', 'AsyncFunction', 'GeneratorFunction',
+        'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'sendBeacon', 'importScripts',
+        'localStorage', 'sessionStorage', 'indexedDB', 'caches',
+        'open', 'setTimeout', 'setInterval', 'setImmediate', 'execCommand',
+        'write', 'writeln', 'insertAdjacentHTML', 'createContextualFragment',
+        'setAttribute', 'setAttributeNS', 'appendChild', 'insertBefore', 'replaceChild', 'replaceChildren',
+        'assign', 'replace'
+    ]);
+
+    const BLOCKED_GLOBALS = new Set([
+        'eval', 'Function', 'AsyncFunction', 'GeneratorFunction',
+        'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'importScripts',
+        'open', 'alert', 'confirm', 'prompt', 'setTimeout', 'setInterval', 'setImmediate',
+        'localStorage', 'sessionStorage', 'indexedDB', 'caches',
+        'navigator', 'crypto', 'history', 'location',
+        'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
+        'Reflect', 'Proxy', 'WebAssembly', 'SharedArrayBuffer', 'Atomics'
+    ]);
+
+    const ALLOWED_DOC_PROPS = new Set(['getElementById']);
+    const ALLOWED_LOCATION_PROPS = new Set(['origin']);
+    const ALLOWED_ASSIGN_PROPS = new Set(['display', 'background', 'innerText', 'textContent', 'value', 'checked']);
 
     function isSafeProp(prop) {
         return !BLOCKED_PROPS.has(String(prop));
     }
 
+    function isSafeGlobal(name) {
+        return !BLOCKED_GLOBALS.has(String(name)) && isSafeProp(name);
+    }
+
+    // Static AST security audit: rejects forbidden globals, properties, writes, or dynamic computed gadget access.
+    function validateHandlerAst(ast) {
+        function walk(node, inAssignLeft) {
+            if (!node || typeof node !== 'object') return;
+            switch (node.type) {
+                case 'Program':
+                case 'Block':
+                    for (const s of node.body) walk(s, false);
+                    return;
+                case 'VarDecl':
+                    if (!isSafeGlobal(node.name)) {
+                        throw new Error(`Blocked local identifier: ${node.name}`);
+                    }
+                    walk(node.init, false);
+                    return;
+                case 'If':
+                    walk(node.test, false);
+                    walk(node.consequent, false);
+                    if (node.alternate) walk(node.alternate, false);
+                    return;
+                case 'Return':
+                    if (node.argument) walk(node.argument, false);
+                    return;
+                case 'ExprStmt':
+                    walk(node.expr, false);
+                    return;
+                case 'Ident':
+                    if (!isSafeGlobal(node.name)) {
+                        throw new Error(`Blocked global identifier: ${node.name}`);
+                    }
+                    return;
+                case 'ObjectExpr':
+                    for (const p of node.props) {
+                        if (!isSafeProp(p.key)) throw new Error(`Blocked object key: ${p.key}`);
+                        walk(p.value, false);
+                    }
+                    return;
+                case 'ArrayExpr':
+                    for (const it of node.items) walk(it, false);
+                    return;
+                case 'Typeof':
+                case 'Unary':
+                    walk(node.argument, false);
+                    return;
+                case 'Binary':
+                case 'Logical':
+                    walk(node.left, false);
+                    walk(node.right, false);
+                    return;
+                case 'Ternary':
+                    walk(node.test, false);
+                    walk(node.consequent, false);
+                    walk(node.alternate, false);
+                    return;
+                case 'Member': {
+                    walk(node.object, false);
+                    if (node.computed) {
+                        walk(node.property, false);
+                    } else {
+                        const prop = String(node.property);
+                        if (!isSafeProp(prop)) {
+                            throw new Error(`Blocked property access: ${prop}`);
+                        }
+                        if (node.object.type === 'Ident' && node.object.name === 'document' && !ALLOWED_DOC_PROPS.has(prop)) {
+                            throw new Error(`Blocked document property: document.${prop}`);
+                        }
+                        if (
+                            node.object.type === 'Member' &&
+                            node.object.object.type === 'Ident' &&
+                            node.object.object.name === 'window' &&
+                            node.object.property === 'location' &&
+                            !ALLOWED_LOCATION_PROPS.has(prop)
+                        ) {
+                            throw new Error(`Blocked location property: window.location.${prop}`);
+                        }
+                        if (inAssignLeft && !ALLOWED_ASSIGN_PROPS.has(prop)) {
+                            throw new Error(`Blocked property assignment: .${prop}`);
+                        }
+                    }
+                    return;
+                }
+                case 'Call':
+                    walk(node.callee, false);
+                    for (const a of node.args) walk(a, false);
+                    return;
+                case 'Assign':
+                    if (node.left.type !== 'Member' && node.left.type !== 'Ident') {
+                        throw new Error('Blocked invalid assignment target');
+                    }
+                    walk(node.left, true);
+                    walk(node.right, false);
+                    return;
+                default:
+                    return;
+            }
+        }
+        walk(ast, false);
+        return true;
+    }
+
     function evalAst(ast, ctx) {
         const ret = { returned: false, value: undefined };
+        let steps = 0;
+
+        function tick() {
+            steps++;
+            if (steps > MAX_EVAL_STEPS) {
+                throw new RangeError(`Handler execution exceeded step budget (${MAX_EVAL_STEPS})`);
+            }
+        }
 
         function resolveIdent(name) {
+            if (!isSafeGlobal(name)) {
+                throw new Error(`Blocked global access: ${name}`);
+            }
             if (name === 'this') return ctx.el;
             if (name === 'event') return ctx.event;
             if (name === 'window') return ctx.win;
@@ -465,19 +646,34 @@
         }
 
         function evalMemberRef(node) {
+            tick();
             const obj = evalExpr(node.object);
             if (obj == null) {
                 if (node.optional) return { obj: undefined, prop: undefined, val: undefined, shortCircuit: true };
                 throw new TypeError(`Cannot read property '${node.property}' of ${obj}`);
             }
             const prop = node.computed ? evalExpr(node.property) : node.property;
-            if (!isSafeProp(prop)) {
-                throw new Error(`Blocked property access: ${prop}`);
+            const propStr = String(prop);
+            if (!isSafeProp(propStr)) {
+                throw new Error(`Blocked property access: ${propStr}`);
             }
-            return { obj, prop, val: obj[prop], shortCircuit: false };
+            if (obj === ctx.doc && !ALLOWED_DOC_PROPS.has(propStr)) {
+                throw new Error(`Blocked document property access: ${propStr}`);
+            }
+            if (ctx.win && obj === ctx.win.location && !ALLOWED_LOCATION_PROPS.has(propStr)) {
+                throw new Error(`Blocked location property access: ${propStr}`);
+            }
+            if (obj === ctx.win && propStr === 'location') {
+                return { obj, prop: propStr, val: ctx.win.location, shortCircuit: false };
+            }
+            if (obj === ctx.win && !isSafeGlobal(propStr)) {
+                throw new Error(`Blocked window property access: ${propStr}`);
+            }
+            return { obj, prop: propStr, val: obj[propStr], shortCircuit: false };
         }
 
         function evalExpr(node) {
+            tick();
             if (!node) return undefined;
             switch (node.type) {
                 case 'Literal':
@@ -495,6 +691,7 @@
                     return node.items.map(evalExpr);
                 case 'Typeof': {
                     if (node.argument.type === 'Ident') {
+                        if (!isSafeGlobal(node.argument.name)) return 'undefined';
                         return typeof resolveIdent(node.argument.name);
                     }
                     try {
@@ -558,6 +755,10 @@
                         }
                         return undefined;
                     }
+                    // Block direct Function/eval invocation gadgets even if reached indirectly
+                    if (fn === Function || (typeof eval === 'function' && fn === eval)) {
+                        throw new Error('Blocked dynamic code execution gadget');
+                    }
                     const args = node.args.map(evalExpr);
                     return fn.apply(thisArg, args);
                 }
@@ -565,14 +766,20 @@
                     const val = evalExpr(node.right);
                     if (node.left.type === 'Member') {
                         const ref = evalMemberRef(node.left);
-                        if (!ref.shortCircuit && ref.obj != null && isSafeProp(ref.prop)) {
+                        if (!ref.shortCircuit && ref.obj != null) {
+                            if (!ALLOWED_ASSIGN_PROPS.has(String(ref.prop))) {
+                                throw new Error(`Blocked property assignment: ${ref.prop}`);
+                            }
+                            if (ref.obj === ctx.win || ref.obj === ctx.doc) {
+                                throw new Error(`Blocked global/document mutation: ${ref.prop}`);
+                            }
                             ref.obj[ref.prop] = val;
                         }
                     } else if (node.left.type === 'Ident') {
                         if (Object.prototype.hasOwnProperty.call(ctx.locals, node.left.name)) {
                             ctx.locals[node.left.name] = val;
-                        } else if (ctx.win && isSafeProp(node.left.name)) {
-                            ctx.win[node.left.name] = val;
+                        } else {
+                            throw new Error(`Blocked global variable assignment: ${node.left.name}`);
                         }
                     }
                     return val;
@@ -583,6 +790,7 @@
         }
 
         function evalStmt(stmt) {
+            tick();
             if (!stmt || ret.returned) return;
             switch (stmt.type) {
                 case 'Program':
@@ -622,6 +830,7 @@
         const win = winOverride || (typeof window !== 'undefined' ? window : global);
         const doc = (element && element.ownerDocument) || (win && win.document) || (typeof document !== 'undefined' ? document : null);
         const ast = parseHandler(trimmed);
+        validateHandlerAst(ast);
         return evalAst(ast, {
             el: element,
             event: event,
@@ -631,8 +840,8 @@
         });
     }
 
-    // ── DOM Migration Safety Net & Event Delegation ─────────────────────────
-    function migrateElement(el) {
+    // ── DOM Inline-Event Stripper (Defense-in-Depth — NEVER promotes on*= to data-on-*) ──
+    function stripInlineEventAttrsOnElement(el) {
         if (!el || el.nodeType !== 1 || !el.attributes) return 0;
         let count = 0;
         const toRemove = [];
@@ -641,11 +850,6 @@
             if (!attr) continue;
             const lower = attr.name.toLowerCase();
             if (EVENT_ATTR_SET.has(lower)) {
-                const evtName = lower.slice(2);
-                const dataAttr = 'data-on-' + evtName;
-                if (!el.hasAttribute(dataAttr)) {
-                    el.setAttribute(dataAttr, attr.value);
-                }
                 toRemove.push(attr.name);
                 count++;
             }
@@ -656,13 +860,13 @@
         return count;
     }
 
-    function migrateInlineAttributes(root) {
+    function stripInlineAttributes(root) {
         if (!root) return 0;
-        let count = migrateElement(root);
+        let count = stripInlineEventAttrsOnElement(root);
         if (typeof root.querySelectorAll === 'function') {
             const all = root.querySelectorAll('*');
             for (let i = 0; i < all.length; i++) {
-                count += migrateElement(all[i]);
+                count += stripInlineEventAttrsOnElement(all[i]);
             }
         }
         return count;
@@ -758,24 +962,24 @@
             }, true);
         }
 
-        const runMigration = () => {
-            if (doc.documentElement) migrateInlineAttributes(doc.documentElement);
+        const runStrip = () => {
+            if (doc.documentElement) stripInlineAttributes(doc.documentElement);
         };
         if (doc.readyState === 'loading') {
-            doc.addEventListener('DOMContentLoaded', runMigration, { once: true });
+            doc.addEventListener('DOMContentLoaded', runStrip, { once: true });
         } else {
-            runMigration();
+            runStrip();
         }
 
         if (typeof MutationObserver === 'function' && doc.documentElement) {
             const obs = new MutationObserver((mutations) => {
                 for (const m of mutations) {
                     if (m.type === 'attributes' && m.target) {
-                        migrateElement(m.target);
+                        stripInlineEventAttrsOnElement(m.target);
                     } else if (m.type === 'childList' && m.addedNodes) {
                         for (let i = 0; i < m.addedNodes.length; i++) {
                             const n = m.addedNodes[i];
-                            if (n && n.nodeType === 1) migrateInlineAttributes(n);
+                            if (n && n.nodeType === 1) stripInlineAttributes(n);
                         }
                     }
                 }
@@ -793,9 +997,17 @@
         BUBBLE_EVENTS,
         CAPTURE_EVENTS,
         ALL_EVENTS,
+        MAX_EXPR_LEN,
+        MAX_TOKENS,
+        MAX_AST_DEPTH,
+        MAX_EVAL_STEPS,
+        BLOCKED_PROPS,
+        BLOCKED_GLOBALS,
+        ALLOWED_ASSIGN_PROPS,
         parseHandler,
+        validateHandlerAst,
         executeHandler,
-        migrateInlineAttributes,
+        stripInlineAttributes,
         installDelegation
     };
 

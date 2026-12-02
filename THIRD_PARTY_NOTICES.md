@@ -49,7 +49,21 @@ Depending on selected installer options or user configuration, Rainbow Hermes in
 
 ---
 
-## 5. Rust Workspace Crates (`Cargo.lock`) License Audit
+## 5. Optional Neural Security Models — Llama Prompt Guard 2 (License & Download Sources)
+
+Rainbow Hermes does **not** bundle Prompt Guard 2 model weights inside its MIT-licensed source code or release archives. Model weights (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded on demand via `hermes security prompt-guard download`, the Desktop UI (`Einstellungen → Sicherheit → Prompt Guard 2`), or the installer (`--with-prompt-guard`).
+
+| Model | License | Primary Official Source (requires `HF_TOKEN` + Meta license acceptance) | Public Un-Gated Fallback Mirror (no token required) |
+|---|---|---|---|
+| **Llama-Prompt-Guard-2-86M** (mDeBERTa-v2, multilingual, ~1,063 MB F32 Safetensors) | **Meta Llama 4 Community License** ([LICENSE](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE)) | `https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M` | `https://huggingface.co/gravitee-io/Llama-Prompt-Guard-2-86M-onnx` |
+| **Llama-Prompt-Guard-2-22M** (DeBERTa-v2, lightweight, ~270 MB F32 Safetensors) | **Meta Llama 4 Community License** ([LICENSE](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-22M/blob/main/LICENSE)) | `https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-22M` | `https://huggingface.co/gravitee-io/Llama-Prompt-Guard-2-22M-onnx` |
+
+- **Download Priority:** When `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` is set in the environment, Rainbow Hermes downloads from Meta's official HuggingFace repository first (`meta-llama/Llama-Prompt-Guard-2-{22M,86M}`). Without a token (or if the official repo returns 401/403), it falls back to the public un-gated Safetensors mirror (`gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx`), which hosts the identical F32 DeBERTa-v2/mDeBERTa-v2 weights.
+- **Compliance Notice:** Regardless of which download mirror is used, the model weights remain subject to Meta's **Llama 4 Community License** (including attribution requirements and monthly active user thresholds for commercial deployments). Organizations requiring strict provenance controls should set `HF_TOKEN` after accepting Meta's license on HuggingFace and verify SHA-256 checksums of local `model.safetensors` files.
+
+---
+
+## 6. Rust Workspace Crates (`Cargo.lock`) License Audit
 
 Audited via `cargo metadata --format-version 1` across all workspace dependencies:
 

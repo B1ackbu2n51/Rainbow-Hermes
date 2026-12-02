@@ -268,3 +268,32 @@ async fn soak_14_full_24_turn_default_config_soak_endurance() {
     assert!(report.trajectory_balanced);
     assert_eq!(report.active_turns_leaked, 0);
 }
+
+#[tokio::test]
+async fn soak_15_100_turn_three_profile_endurance_with_restarts() {
+    use hermes_agent::soak_harness::SoakRunOptions;
+
+    let cfg = SoakConfig {
+        seed: 0x5EED_0000_0000_0100,
+        max_turns: 100,
+        duration_secs: 0,
+        concurrency: 3,
+        restart_every_n_turns: 10,
+        fault_injection_rate: 0.20,
+    };
+    let opts = SoakRunOptions {
+        profiles: 3,
+        ..SoakRunOptions::default()
+    };
+    let report = SoakHarness::run_with_options(&cfg, &opts).await;
+    assert!(report.passed, "100-turn 3-profile soak failed: {:?}", report.notes);
+    assert_eq!(report.turns_completed, 100);
+    assert_eq!(report.profiles_tested, 3);
+    assert!(report.restarts_verified >= 9, "Expected >= 9 WAL restarts, got {}", report.restarts_verified);
+    assert!(report.faults_injected >= 5);
+    assert!(report.faults_recovered >= report.faults_injected);
+    assert!(report.db_integrity_ok);
+    assert!(report.fts_consistent);
+    assert!(report.trajectory_balanced);
+    assert_eq!(report.active_turns_leaked, 0);
+}

@@ -1416,8 +1416,9 @@
                 if (voiceMaxTimer) { clearTimeout(voiceMaxTimer); voiceMaxTimer = null; }
                 stopVoiceCapture();
                 isRecording = false;
-                btn.style.color = "var(--text-primary)";
-                btn.style.borderColor = "var(--border)";
+                if (btn.classList) btn.classList.remove("is-recording");
+                btn.style.color = "";
+                btn.style.borderColor = "";
                 showButterbarNotice("🎙️ Transkribiere Aufnahme…");
             } else {
                 const started = await startVoiceCapture();
@@ -1425,8 +1426,9 @@
                 isRecording = true;
                 audioStartTime = Date.now();
                 voiceBaseLen = (document.getElementById("chat-input")?.value || "").length;
-                btn.style.color = "var(--danger)";
-                btn.style.borderColor = "var(--danger)";
+                if (btn.classList) btn.classList.add("is-recording");
+                btn.style.color = "";
+                btn.style.borderColor = "";
                 const maxSec = Math.max(5, parseInt((window.__configCache && window.__configCache['voice.max_recording_seconds']) || '60', 10) || 60);
                 if (voiceMaxTimer) clearTimeout(voiceMaxTimer);
                 voiceMaxTimer = setTimeout(() => {

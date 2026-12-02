@@ -545,8 +545,26 @@ function loadController(ctx, filename) {
 {
     const localDiskHtml = '<!doctype html><html><body><h1>Loaded From Disk</h1></body></html>';
     const inlineHtml = '<!doctype html><html><body><h1>Wetter</h1></body></html>';
+    const stagedPayloads = [];
+    let stageEnabled = false;
     const ctx = createSandbox({
-        fetchImpl: async (url) => {
+        fetchImpl: async (url, init) => {
+            if (String(url).endsWith('/api/artifacts/preview-stage')) {
+                const body = JSON.parse(init && init.body ? init.body : '{}');
+                stagedPayloads.push(body.content || '');
+                if (stageEnabled) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => ({
+                            ok: true,
+                            token: 'a'.repeat(64),
+                            url: `/api/artifacts/preview-render/${'a'.repeat(64)}`,
+                        }),
+                    };
+                }
+                return { ok: false, status: 404, json: async () => ({ ok: false }) };
+            }
             if (String(url).startsWith('/api/files/read')) {
                 if (decodeURIComponent(String(url)).includes('dash.html')) {
                     return { ok: true, status: 200, json: async () => ({ ok: true, content: localDiskHtml }) };
@@ -568,7 +586,9 @@ function loadController(ctx, filename) {
             id,
             style: { display: disp },
             innerHTML: '',
+            src: '',
             srcdoc: '',
+            removeAttribute(attr) { if (attr === 'srcdoc') this.srcdoc = ''; },
             textContent: '',
             children: [],
             querySelectorAll: () => [],
@@ -594,15 +614,22 @@ function loadController(ctx, filename) {
             content: inlineHtml,
         },
     });
+    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(ctx.elements.get('pane-side-tools').style.display, 'flex');
     assert.equal(ctx.elements.get('resizer-side-tools').style.display, 'block');
     assert.match(ctx.elements.get('side-tools-content').innerHTML, /Wetter Dashboard/);
     assert.match(ctx.elements.get('side-tools-content').innerHTML, /id="artifact-sandbox-iframe"/);
-    assert.equal(ctx.elements.get('artifact-sandbox-iframe').srcdoc, inlineHtml);
+    assert.ok(ctx.elements.get('artifact-sandbox-iframe').srcdoc.startsWith('<!doctype html>'));
+    assert.ok(ctx.elements.get('artifact-sandbox-iframe').srcdoc.includes('<h1>Wetter</h1>'));
 
+    // Primary path: gateway /api/artifacts/preview-stage returns isolated sandbox render URL (allows inline scripts + voxel cat)
+    stageEnabled = true;
     HermesArtifacts.navigateUrl('C:\\temp\\dash.html');
     await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(ctx.elements.get('artifact-sandbox-iframe').srcdoc, localDiskHtml);
+    assert.equal(ctx.elements.get('artifact-sandbox-iframe').src, `/api/artifacts/preview-render/${'a'.repeat(64)}`);
+    assert.equal(ctx.elements.get('artifact-sandbox-iframe').srcdoc, '');
+    assert.ok(stagedPayloads[stagedPayloads.length - 1].startsWith('<!doctype html>'));
+    assert.ok(stagedPayloads[stagedPayloads.length - 1].includes('<h1>Loaded From Disk</h1>'));
     assert.match(ctx.elements.get('side-tools-content').innerHTML, /dash\.html/);
     assert.match(ctx.elements.get('side-tools-content').innerHTML, /reloadActive\(\)/);
     if (HermesArtifacts.state.snapshotTimer) clearTimeout(HermesArtifacts.state.snapshotTimer);
@@ -3367,7 +3394,8 @@ function loadController(ctx, filename) {
                 .replace(/&#39;/g, "'");
             if (isJs) decoded = decoded.replace(/\\'/g, "'");
             const testExpr = decoded.replace(/\$\{[^}]+\}/g, '0');
-            csp.parseHandler(testExpr);
+            const ast = csp.parseHandler(testExpr);
+            csp.validateHandlerAst(ast);
             exprCount++;
         }
     }
@@ -3498,6 +3526,164 @@ function loadController(ctx, filename) {
     assert.match(qBody.innerHTML, /hermes soak/);
     assert.match(qBody.innerHTML, /hermes claw migrate/);
     assert.ok(hubFetches.length >= 20, `Expected >= 20 backend API calls verified, got ${hubFetches.length}`);
+}
+
+// --- Test 30 (v0.3.8): Hardened CSP Interpreter Fuzzing, Event-Attribute-Injection & Dynamic HTML Path Audit ---
+{
+    const cspCtx = createSandbox();
+    loadController(cspCtx, 'csp-events.js');
+    const csp = cspCtx.sandbox.HermesCspEvents;
+
+    // 30a. Parser Fuzzing (malformed, unterminated, deeply nested, oversized, unicode, operator storms)
+    const fuzzInputs = [
+        "'unterminated",
+        '"unterminated\\',
+        'foo(((',
+        'if (',
+        'const = 1',
+        'return ;;; {{{',
+        'a..b()',
+        'fn(1, 2,, 3)',
+        '(((1 + 2)',
+        '1 ===',
+        '{ a: }',
+        '[1, 2, 3',
+        'a ? b',
+        'foo(`template`)',
+        'foo(() => 1)',
+        'new Function("return 1")()',
+        'class X {}',
+        'while(true){}',
+        'for(;;){}',
+        'import("x")',
+        '\x00\x01\x02',
+        '/* comment */ fn()',
+        'a'.repeat(csp.MAX_EXPR_LEN + 10),
+        '('.repeat(csp.MAX_AST_DEPTH + 8) + '1' + ')'.repeat(csp.MAX_AST_DEPTH + 8),
+        'a+'.repeat(csp.MAX_TOKENS) + '1',
+        '{'.repeat(40) + '}'.repeat(40),
+    ];
+    for (let i = 0; i < 100; i++) {
+        // Deterministic pseudo-random token soup fuzzing
+        const alphabet = ['(', ')', '{', '}', '[', ']', '.', '?.', '===', '&&', '||', '?', ':', ';', "'x'", '"y', 'if', 'const', 'return', 'a', '=', '!', '9', '@', '`', '\\'];
+        let s = '';
+        let seed = (i + 1) * 2654435761;
+        for (let k = 0; k < 24; k++) {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            s += alphabet[seed % alphabet.length] + ' ';
+        }
+        fuzzInputs.push(s);
+    }
+    for (const payload of fuzzInputs) {
+        try {
+            const ast = csp.parseHandler(payload);
+            csp.validateHandlerAst(ast);
+        } catch (err) {
+            assert.ok(
+                err && typeof err.message === 'string' && /^(SyntaxError|RangeError|TypeError|Error)$/.test(err.name),
+                `Unexpected non-Error throw on fuzz input: ${payload}`
+            );
+        }
+    }
+    assert.throws(() => csp.parseHandler('a'.repeat(csp.MAX_EXPR_LEN + 1)), /max length/);
+    assert.throws(() => csp.parseHandler('('.repeat(csp.MAX_AST_DEPTH + 5) + '1' + ')'.repeat(csp.MAX_AST_DEPTH + 5)), /max depth/);
+    assert.throws(() => csp.parseHandler('a+'.repeat(csp.MAX_TOKENS) + '1'), /max token budget/);
+
+    // 30b. Execution Sandbox Blocks Dangerous Globals, Gadgets & Property Writes
+    const fakeEl = { dataset: {}, style: {}, innerHTML: '', textContent: '' };
+    const fakeEvt = { target: fakeEl, preventDefault() {}, stopPropagation() {} };
+    const attackPayloads = [
+        "fetch('/api/secrets')",
+        "window.fetch('/api/secrets')",
+        "eval('1+1')",
+        "Function('return 1')()",
+        "open('https://evil.example')",
+        "window.open('https://evil.example')",
+        "setTimeout('alert(1)', 0)",
+        "alert(1)",
+        "localStorage.getItem('token')",
+        "document.cookie",
+        "document.write('<h1>pwn</h1>')",
+        "document.querySelector('body')",
+        "this.innerHTML = '<img src=x>'",
+        "this.outerHTML = 'x'",
+        "this.srcdoc = '<script>alert(1)</script>'",
+        "this.__proto__.polluted = 1",
+        "this.constructor.constructor('return 1')()",
+        "window.location.assign('https://evil.example')",
+        "window.location.href = 'https://evil.example'",
+        "globalThis.fetch('/api/status')",
+        "pwnedGlobal = 123",
+    ];
+    for (const atk of attackPayloads) {
+        assert.throws(
+            () => csp.executeHandler(atk, fakeEl, fakeEvt, cspCtx.sandbox),
+            `Security boundary failed to block attack payload: ${atk}`
+        );
+    }
+    // Verify safe read-only window.location.origin still works (used by copyToClipboard)
+    let copied = null;
+    cspCtx.sandbox.API_BASE = '';
+    cspCtx.sandbox.location = { origin: 'http://127.0.0.1:8787', href: 'http://127.0.0.1:8787/' };
+    cspCtx.sandbox.copyToClipboard = (v) => { copied = v; };
+    csp.executeHandler("copyToClipboard((API_BASE || window.location.origin) + '/api/chat')", fakeEl, fakeEvt, cspCtx.sandbox);
+    assert.equal(copied, 'http://127.0.0.1:8787/api/chat');
+
+    // 30c. Strip inline on*= without EVER promoting them to data-on-*
+    const attrs = [{ name: 'onclick', value: 'alert(1)' }, { name: 'class', value: 'btn' }];
+    const hostileEl = {
+        nodeType: 1,
+        attributes: attrs,
+        removed: [],
+        added: [],
+        removeAttribute(n) { this.removed.push(n); },
+        setAttribute(n, v) { this.added.push([n, v]); },
+        hasAttribute() { return false; },
+    };
+    assert.equal(csp.stripInlineAttributes(hostileEl), 1);
+    assert.deepEqual(hostileEl.removed, ['onclick']);
+    assert.deepEqual(hostileEl.added, [], 'stripInlineAttributes must NEVER promote on*= to data-on-*');
+
+    // 30d. DOMPurify Event-Attribute-Injection Protection across ALL DOMPurify call sites
+    const allUiJs = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+    for (const f of allUiJs) {
+        const src = fs.readFileSync(path.join(jsDir, f), 'utf8');
+        const matches = src.matchAll(/DOMPurify\.sanitize\s*\(([^;\n]+)/g);
+        for (const m of matches) {
+            const idx = m.index;
+            const snippet = src.slice(idx, idx + 280);
+            assert.match(snippet, /ALLOW_DATA_ATTR\s*:\s*false/, `${f} DOMPurify.sanitize call MUST pass ALLOW_DATA_ATTR: false`);
+        }
+    }
+
+    // Verify sanitizeHermesMarkdownHtml strips data-on-click / data-on-error / onclick even when DOMPurify is bypassed
+    const coreCtx = createSandbox();
+    coreCtx.sandbox.DOMPurify = {
+        sanitize(html, opts) {
+            assert.equal(opts.ALLOW_DATA_ATTR, false, 'sanitizeHermesMarkdownHtml must disable data-* by default');
+            return html;
+        }
+    };
+    const appCoreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const fnStart = appCoreSrc.indexOf('function isAllowedMarkdownMediaUrl(');
+    const fnEnd = appCoreSrc.indexOf('window.sanitizeHermesMarkdownHtml = sanitizeHermesMarkdownHtml;');
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    vm.runInContext(appCoreSrc.slice(fnStart, fnEnd + 63), coreCtx.sandbox);
+    const sanitized = coreCtx.sandbox.sanitizeHermesMarkdownHtml(
+        '<div data-on-click="sendChatMessage()" data-on-error="alert(1)" onclick="evil()" data-preview-target="a.html">Hi</div>'
+    );
+    assert.doesNotMatch(sanitized, /data-on-click/i);
+    assert.doesNotMatch(sanitized, /data-on-error/i);
+    assert.doesNotMatch(sanitized, /onclick/i);
+    assert.match(sanitized, /data-preview-target="a\.html"/);
+
+    // 30e. Composer buttons compact & unambiguous check
+    const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    assert.match(indexSrc, /id="btn-steer-turn"[^>]*>[\s\S]*?Lenken/);
+    assert.match(indexSrc, /id="btn-interrupt-steer"[^>]*>[\s\S]*?Umleiten/);
+    assert.match(indexSrc, /id="btn-stop-turn"[^>]*>[\s\S]*?Stopp/);
+    assert.match(indexSrc, /id="btn-rewind-turn"[^>]*>[\s\S]*?Zurück/);
+    assert.match(indexSrc, /id="btn-send-msg"[^>]*>[\s\S]*?Senden/);
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

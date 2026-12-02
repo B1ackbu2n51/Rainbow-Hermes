@@ -1935,7 +1935,7 @@ fn setup_prompt_guard_optional(
     let should_download = cfg.with_prompt_guard
         || (cfg.interactive_extras
             && ask_yes_no(
-                "Optional: Llama Prompt Guard 2 (86M Web-/Dokument-Schutz, ~1,06 GB Safetensors) jetzt herunterladen?",
+                "Optional: Llama Prompt Guard 2 (86M Web-/Dokument-Schutz, ~1,06 GB Safetensors, Meta Llama 4 Community License, Quelle: HuggingFace meta-llama / gravitee-io Mirror) jetzt herunterladen?",
             ));
     if !should_download {
         on_progress(94, "• Llama Prompt Guard 2 übersprungen (später via UI oder `hermes security prompt-guard download`).");
@@ -1963,7 +1963,7 @@ fn setup_prompt_guard_optional(
         }
         on_progress(
             93,
-            &format!("⏳ Lade Llama Prompt Guard 2 ({v}) Safetensors (Web-/Dokument-Schutz)…"),
+            &format!("⏳ Lade Llama Prompt Guard 2 ({v}) Safetensors (Meta Llama 4 Community License · HF meta-llama / gravitee-io Mirror)…"),
         );
         #[cfg(windows)]
         let mut cmd = spawn_silent_command(hermes_bin.to_string_lossy().as_ref());

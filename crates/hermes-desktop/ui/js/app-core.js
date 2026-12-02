@@ -822,7 +822,9 @@
             }
             const ifr = document.getElementById("artifact-sandbox-iframe");
             if (ifr) {
-                ifr.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert gerendertes Artefakt.</p><button data-on-click="alert('JavaScript in Sandbox aktiv!')">Interaktion testen</button></body></html>`;
+                const sOpen = '<' + 'script>';
+                const sClose = '</' + 'script>';
+                ifr.srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:1.5rem;text-align:center;background:#0f172a;color:#f8fafc;}h2{color:#38bdf8;}button{background:#38bdf8;border:none;padding:8px 16px;border-radius:6px;color:#041019;font-weight:bold;cursor:pointer;margin-top:10px;}</style></head><body><h2>🎨 Live HTML Sandbox</h2><p>Vollständig isoliert gerendertes Artefakt.</p><button id="demo-btn" type="button">Interaktion testen</button><div id="demo-out" style="margin-top:10px;color:#38bdf8;"></div>${sOpen}document.getElementById('demo-btn').addEventListener('click',function(){document.getElementById('demo-out').textContent='JavaScript in Sandbox aktiv!';});${sClose}</body></html>`;
             }
         }
 
@@ -2084,11 +2086,18 @@
         function sanitizeHermesMarkdownHtml(rawHtml) {
             const clean = (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function')
                 ? window.DOMPurify.sanitize(String(rawHtml || ''), {
+                    ALLOW_DATA_ATTR: false,
                     ADD_ATTR: ['target', 'data-preview-target', 'data-preview-title', 'data-preview-height', 'data-preview-kind', 'data-media-target']
                 })
                 : String(rawHtml || '');
+            // Defense-in-depth: strip any data-on-* delegated CSP event attributes and inline on*= handlers
+            // even if DOMPurify is mocked or disabled, preventing Event-Attribute-Injection into csp-events.js.
+            const noEventAttrs = clean.replace(
+                /\s+(?:data-on-[a-z0-9_-]+|on[a-z]+)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+                ''
+            );
             // Strip external media attributes on img/source/video/audio/image tags (defense-in-depth beyond CSP).
-            return clean.replace(/<(img|source|video|audio|image)\b([^>]*)>/gi, (full, tag, attrs) => {
+            return noEventAttrs.replace(/<(img|source|video|audio|image)\b([^>]*)>/gi, (full, tag, attrs) => {
                 let blocked = false;
                 const safeAttrs = attrs.replace(
                     /\s+(src|srcset|poster|xlink:href|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,

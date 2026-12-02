@@ -372,24 +372,26 @@
                                         <span style="font-size:0.65rem;">▼</span>
                                     </div>
                                 </div>
-                                <button class="btn-send" id="btn-steer-turn" style="display:none; background:#0284c7;" data-on-click="sendLiveSteer(false)" title="Nachricht als Live-Kurskorrektur in den laufenden Turn einspeisen (/steer)">
-                                    <span>🧭</span>
-                                </button>
-                                <button class="btn-send" id="btn-interrupt-steer" style="display:none; background:#f59e0b;" data-on-click="sendLiveSteer(true)" title="Laufendes Streaming sofort unterbrechen und umlenken (/steer!)">
-                                    <span>⚡</span>
-                                </button>
-                                <button class="btn-send" id="btn-stop-turn" style="display:none; background:#ef4444;" data-on-click="stopCurrentTurn()" title="Generierung stoppen (Stop)">
-                                    <span>⏹</span>
-                                </button>
-                                <button class="btn-send" id="btn-rewind-turn" style="background:#6366f1;" data-on-click="performRewindFromButton()" title="Zurück zum vorherigen User-Turn (Rewind)">
-                                    <span>⏪</span>
-                                </button>
-                                <button class="btn-send" id="btn-mic" style="background:#10b981;" data-on-click="toggleAudioRecording()" title="Sprachaufnahme (Mikrofon)">
-                                    <span>🎙️</span>
-                                </button>
-                                <button class="btn-send" data-on-click="sendChatMessage()" title="Nachricht senden (Enter)">
-                                    <span>➔</span>
-                                </button>
+                                <div class="composer-action-group">
+                                    <button type="button" class="composer-act-btn composer-act-sky" id="btn-steer-turn" style="display:none;" data-on-click="sendLiveSteer(false)" title="Nachricht als Live-Kurskorrektur in den laufenden Turn einspeisen (/steer)">
+                                        <span class="act-ico">↪</span><span>Lenken</span>
+                                    </button>
+                                    <button type="button" class="composer-act-btn composer-act-amber" id="btn-interrupt-steer" style="display:none;" data-on-click="sendLiveSteer(true)" title="Laufendes Streaming sofort unterbrechen und umlenken (/steer!)">
+                                        <span class="act-ico">⚡</span><span>Umleiten</span>
+                                    </button>
+                                    <button type="button" class="composer-act-btn composer-act-danger" id="btn-stop-turn" style="display:none;" data-on-click="stopCurrentTurn()" title="Generierung sofort stoppen (Stop)">
+                                        <span class="act-ico">■</span><span>Stopp</span>
+                                    </button>
+                                    <button type="button" class="composer-act-btn composer-act-muted" id="btn-rewind-turn" data-on-click="performRewindFromButton()" title="Zurück zum vorherigen User-Turn (Rewind)">
+                                        <span class="act-ico">↺</span><span>Zurück</span>
+                                    </button>
+                                    <button type="button" class="composer-act-btn composer-act-mic" id="btn-mic" data-on-click="toggleAudioRecording()" title="Sprachaufnahme starten/stoppen (Mikrofon)" aria-label="Sprachaufnahme">
+                                        <span class="act-ico">🎙</span>
+                                    </button>
+                                    <button type="button" class="composer-act-btn composer-act-primary" id="btn-send-msg" data-on-click="sendChatMessage()" title="Nachricht senden (Enter)">
+                                        <span>Senden</span><span class="act-ico">↵</span>
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     </div>

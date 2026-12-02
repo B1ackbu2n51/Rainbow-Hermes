@@ -5,10 +5,56 @@ use axum::{
     response::Json,
 };
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use super::types::{
     ContentPayload, CronIdPayload, CronTogglePayload, FileQuery, PathPayload, SaveArtifactPayload,
     emit_bus_json,
 };
+
+struct StagedPreviewEntry {
+    html: String,
+    created_at: Instant,
+}
+
+static SANDBOXED_PREVIEW_STORE: LazyLock<Mutex<HashMap<String, StagedPreviewEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const SANDBOXED_PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
+const SANDBOXED_PREVIEW_MAX_ENTRIES: usize = 32;
+
+pub(crate) fn stage_sandboxed_preview_html(html: String) -> String {
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let now = Instant::now();
+    if let Ok(mut map) = SANDBOXED_PREVIEW_STORE.lock() {
+        map.retain(|_, v| now.duration_since(v.created_at) < SANDBOXED_PREVIEW_TTL);
+        while map.len() >= SANDBOXED_PREVIEW_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(token.clone(), StagedPreviewEntry { html, created_at: now });
+    }
+    token
+}
+
+pub(crate) fn lookup_sandboxed_preview_html(token: &str) -> Option<String> {
+    let clean = token.trim();
+    if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let now = Instant::now();
+    let mut map = SANDBOXED_PREVIEW_STORE.lock().ok()?;
+    map.retain(|_, v| now.duration_since(v.created_at) < SANDBOXED_PREVIEW_TTL);
+    map.get(clean).map(|e| e.html.clone())
+}
 
 impl GatewayServer {
     /// Liefert das Ergebnis eines Cron-Laufs optional an einen konfigurierten Plattform-Kanal (`<platform>:<chat_id>`).
@@ -187,6 +233,74 @@ impl GatewayServer {
             }
             Err(e) => Json(json!({ "success": false, "error": e })),
         }
+    }
+
+    /// Sandboxed HTML Artifact Preview Staging (`POST /api/artifacts/preview-stage`):
+    /// Stores up to 4 MiB of generated HTML in a bounded in-memory TTL store (max 32 entries, 15 min)
+    /// and returns a capability URL `/api/artifacts/preview-render/<token>` so `<iframe sandbox="allow-scripts">`
+    /// receives its own isolated opaque-origin CSP instead of inheriting the parent UI's strict `script-src 'self'`.
+    pub(super) async fn artifacts_preview_stage_handler(
+        Json(p): Json<ContentPayload>,
+    ) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        const MAX_STAGED_HTML_BYTES: usize = 4 * 1024 * 1024;
+        if p.content.len() > MAX_STAGED_HTML_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "ok": false,
+                    "error": "HTML-Vorschau überschreitet das 4-MiB-Limit."
+                })),
+            )
+                .into_response();
+        }
+        let token = stage_sandboxed_preview_html(p.content);
+        Json(json!({
+            "ok": true,
+            "token": token,
+            "url": format!("/api/artifacts/preview-render/{token}")
+        }))
+        .into_response()
+    }
+
+    /// Serves staged artifact HTML (`GET /api/artifacts/preview-render/{token}`) with an isolated
+    /// sandbox CSP (`connect-src 'none'`, `frame-ancestors 'self'`, `script-src 'unsafe-inline' 'unsafe-eval' blob: data:`)
+    /// meant exclusively for `<iframe sandbox="allow-scripts">` (opaque `null` origin, no `allow-same-origin`).
+    pub(super) async fn artifacts_preview_render_handler(
+        axum::extract::Path(token): axum::extract::Path<String>,
+    ) -> axum::response::Response {
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+
+        let Some(html) = lookup_sandboxed_preview_html(&token) else {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "Vorschau abgelaufen oder nicht gefunden — bitte neu laden.",
+            )
+                .into_response();
+        };
+        const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+        let mut resp = axum::response::Response::new(axum::body::Body::from(html));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
+        );
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(ARTIFACT_PREVIEW_CSP),
+        );
+        resp
     }
 
     pub(super) async fn artifacts_delete_handler(

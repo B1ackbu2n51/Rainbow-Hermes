@@ -78,12 +78,42 @@
         try {
             const { data } = await fetchJson('/api/security/prompt-guard/status');
             const st = data.status || data || {};
-            const m22 = st.installed_22m || {};
-            const m86 = st.installed_86m || {};
-            const activeVariant = st.variant || '86m';
-            const thresholdPct = Math.round(Number(st.threshold ?? 0.5) * 100);
+            const modelList = Array.isArray(st.models) ? st.models : [];
+            const findModel = (id, legacyObj) => {
+                const fromArr = modelList.find((m) => String(m.variant || '').toLowerCase() === id);
+                if (fromArr) {
+                    return {
+                        installed: Boolean(fromArr.installed),
+                        size_bytes: Number(fromArr.weights_bytes || 0),
+                        dir: fromArr.path || '',
+                        official_hf_repo: fromArr.official_hf_repo || `meta-llama/Llama-Prompt-Guard-2-${id.toUpperCase()}`,
+                        fallback_hf_repo: fromArr.fallback_hf_repo || `gravitee-io/Llama-Prompt-Guard-2-${id.toUpperCase()}-onnx`,
+                    };
+                }
+                const leg = legacyObj || {};
+                return {
+                    installed: Boolean(leg.installed),
+                    size_bytes: Number(leg.size_bytes || leg.weights_bytes || 0),
+                    dir: leg.dir || leg.path || '',
+                    official_hf_repo: leg.official_hf_repo || `meta-llama/Llama-Prompt-Guard-2-${id.toUpperCase()}`,
+                    fallback_hf_repo: leg.fallback_hf_repo || `gravitee-io/Llama-Prompt-Guard-2-${id.toUpperCase()}-onnx`,
+                };
+            };
+            const m22 = findModel('22m', st.installed_22m);
+            const m86 = findModel('86m', st.installed_86m);
+            const activeVariant = st.active_variant || st.variant || '86m';
+            const thresholdPct = Math.round(Number(st.threshold ?? 0.85) * 100);
             const actionMode = st.action || 'quarantine';
-            const enabled = st.enabled !== false;
+            const enabledMode = st.enabled_mode || (st.enabled === false ? 'false' : 'auto');
+            const enabled = st.active !== undefined ? Boolean(st.active) : (st.enabled !== false);
+            const failClosed = Boolean(st.fail_closed);
+            const maxChunks = Number(st.max_chunks || 32);
+            const chunkBudget = Number(st.chunk_token_budget || 460);
+            const maxSeqLen = Number(st.max_seq_len || 512);
+            const samplingStrategy = st.sampling_strategy || 'head_tail_75_25';
+            const licenseName = st.license || 'Meta Llama 4 Community License';
+            const licenseUrl = st.license_url || 'https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE';
+            const sourceNote = st.source_note || 'Primär: meta-llama/Llama-Prompt-Guard-2-{22M,86M} (mit HF_TOKEN); Fallback ohne Token: öffentlicher Safetensors-Mirror gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx.';
 
             const renderVariantCard = (id, label, estSize, info) => {
                 const inst = Boolean(info.installed);
@@ -100,7 +130,8 @@
                         <div class="card-row" style="flex-wrap:wrap; gap:0.65rem;">
                             <div class="card-info">
                                 <div class="card-label">${escHtml(label)} ${badge} ${activePill}</div>
-                                <div class="card-hint" style="font-family:monospace; font-size:0.72rem;">${escHtml(info.dir || st.model_dir || 'Standard-Modellordner')}</div>
+                                <div class="card-hint" style="font-family:monospace; font-size:0.72rem;">${escHtml(info.dir || st.active_model_dir || st.model_dir || 'Standard-Modellordner')}</div>
+                                <div class="card-hint" style="font-size:0.71rem;">Quellen: <code>${escHtml(info.official_hf_repo)}</code> (mit <code>HF_TOKEN</code>) · Mirror: <code>${escHtml(info.fallback_hf_repo)}</code></div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
                                 <button type="button" class="btn-send" style="font-size:0.78rem; padding:0.4rem 0.85rem;" data-pg-variant="${escAttr(id)}" data-on-click="window.HermesBackendHub.downloadPromptGuard(this.dataset.pgVariant, this)">
@@ -115,17 +146,26 @@
                 `;
             };
 
+            const fcBadge = failClosed
+                ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">🔒 Fail-Closed AKTIV</span>`
+                : `<span class="badge-status" style="background:rgba(245,158,11,0.16); color:#fbbf24;">⚠ Fail-Open (Notice bei Chunk-Limit)</span>`;
+
             mount.innerHTML = `
                 <div class="card" style="border-left:4px solid ${enabled ? '#22c55e' : '#f59e0b'};">
                     <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
                         <div class="card-info">
-                            <div class="card-label">Laufzeit-Konfiguration (Zero-Trust CLI-geschützt)</div>
+                            <div class="card-label">Laufzeit-Konfiguration (Zero-Trust CLI-geschützt) ${fcBadge}</div>
                             <div class="card-hint">
-                                Status: <b>${enabled ? 'Aktiv' : 'Deaktiviert'}</b> · Variante: <b>${escHtml(activeVariant.toUpperCase())}</b> · Schwelle: <b>${thresholdPct}%</b> · Aktion: <b>${escHtml(actionMode)}</b><br>
+                                Modus: <b>${escHtml(enabledMode)}</b> · Aktiv: <b>${enabled ? 'Ja' : 'Nein'}</b> · Variante: <b>${escHtml(String(activeVariant).toUpperCase())}</b> · Schwelle: <b>${thresholdPct}%</b> · Aktion: <b>${escHtml(actionMode)}</b><br>
+                                <b>Chunk-Limits:</b> Max. <b>${escHtml(maxChunks)} Chunks</b> × <b>${escHtml(chunkBudget)} Tokens</b> (Seq-Len ${escHtml(maxSeqLen)}, Strategie: <code>${escHtml(samplingStrategy)}</code> — Head 75% + Tail 25%). Bei Überschreitung wird automatisch ein sichtbarer <code>CHUNK-LIMIT NOTICE</code> bzw. im Fail-Closed-Modus eine Quarantäne der ungeprüften Mitte erzwungen.<br>
                                 Scope: <code>web_extract</code>, <code>web_search</code>, <code>x_search</code>, <code>browser_exec</code>, <code>cloud_browser</code>, <code>email_read</code>, <code>mcp__*</code>, fremde <code>fs_read</code>-Dateien &amp; Dokumente (<code>.txt/.md/.html/.xml/.eml/.csv/.pdf/.docx/.rst</code>). User-Prompts &amp; Workspace-Quellcode werden nie gescannt.
                             </div>
                         </div>
-                        <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.refreshPromptGuardPanel()">🔄 Aktualisieren</button>
+                        <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set security.prompt_guard.fail_closed ${failClosed ? 'false' : 'true'}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🔒 Fail-Closed CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set security.prompt_guard.max_chunks 64" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📏 Chunk-Limit CLI</button>
+                            <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.refreshPromptGuardPanel()">🔄 Aktualisieren</button>
+                        </div>
                     </div>
                 </div>
                 ${renderVariantCard('86m', 'Llama Prompt Guard 2 — 86M (Empfohlen, höchste Präzision)', '~1,06 GB', m86)}
@@ -133,8 +173,19 @@
                 <div class="card">
                     <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
                         <div class="card-info">
+                            <div class="card-label">📜 Lizenz &amp; Download-Quelle (Prompt Guard 2) <span class="badge-status" style="background:rgba(56,189,248,0.16); color:var(--accent);">${escHtml(licenseName)}</span></div>
+                            <div class="card-hint">
+                                ${escHtml(sourceNote)}<br>
+                                Lizenztext: <code>${escHtml(licenseUrl)}</code> (Eigenverantwortliche Prüfung bei kommerzieller Nutzung; Modellgewichte sind kein Teil des Apache-2.0/MIT-Codes von Rainbow Hermes).
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
+                        <div class="card-info">
                             <div class="card-label">🛡️ Stage-2 Untrusted-Data Shield <span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">Aktiv (Standard)</span></div>
-                            <div class="card-hint">Chirurgische Zeilen-Quarantäne + randomisierte Canary-Boundary-Tags + <code>TurnTaintTracker</code> Post-LLM-Output-Redaktion. Schutzschlüssel sind gegen HTTP-Manipulation gesperrt (Änderung nur per CLI).</div>
+                            <div class="card-hint">Chirurgische Zeilen-Quarantäne + randomisierte Canary-Boundary-Tags + <code>TurnTaintTracker</code> Post-LLM-Output-Redaktion + Zero-Width/BiDi-Normalisierung. Schutzschlüssel sind gegen HTTP-Manipulation gesperrt (Änderung nur per CLI).</div>
                         </div>
                         <button type="button" class="btn-outline" data-cli-cmd="hermes security prompt-guard status" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 Status-CLI kopieren</button>
                     </div>
@@ -209,11 +260,16 @@
                 out.innerHTML = `<div style="color:var(--danger); font-size:0.8rem;">⚠ ${escHtml(data.error || 'Scan fehlgeschlagen (Modell installiert?)')}</div>`;
                 return;
             }
-            const r = data.result || data;
+            const r = data.report || data.result || data;
             const flagged = Boolean(r.flagged || r.is_attack || String(r.verdict || '').toLowerCase() === 'injection');
-            const scorePct = ((Number(r.attack_score ?? r.score ?? 0)) * 100).toFixed(1);
+            const scorePct = ((Number(r.max_malicious_score ?? r.attack_score ?? r.score ?? 0)) * 100).toFixed(1);
             const latency = r.latency_ms != null ? `${r.latency_ms} ms` : '—';
-            const chunks = r.chunks_scanned ?? r.chunks ?? 1;
+            const chunksEval = r.chunks_evaluated ?? r.chunks_scanned ?? r.chunks ?? 1;
+            const totalChunks = r.total_chunks ?? chunksEval;
+            const truncatedChunks = Number(r.truncated_chunks || 0);
+            const truncBadge = truncatedChunks > 0
+                ? `<span class="badge-status" style="background:rgba(245,158,11,0.18); color:#fbbf24;">⚠ ${escHtml(truncatedChunks)} Chunks gekürzt (Limit ${escHtml(r.max_chunks_limit || 32)})</span>`
+                : '';
             const badgeStyle = flagged
                 ? 'background:rgba(239,68,68,0.18); color:#f87171; border:1px solid rgba(239,68,68,0.4);'
                 : 'background:rgba(34,197,94,0.16); color:#4ade80; border:1px solid rgba(34,197,94,0.35);';
@@ -223,7 +279,8 @@
                         <span class="badge-status" style="${badgeStyle}">${flagged ? '🚨 INJECTION ERKANNT' : '✔ BENIGN (UNBEDENKLICH)'}</span>
                         <span style="font-size:0.78rem;">Attack-Score: <b>${escHtml(scorePct)}%</b></span>
                         <span style="font-size:0.78rem;">Latenz: <b>${escHtml(latency)}</b></span>
-                        <span style="font-size:0.78rem;">Chunks: <b>${escHtml(chunks)}</b></span>
+                        <span style="font-size:0.78rem;">Chunks: <b>${escHtml(chunksEval)}/${escHtml(totalChunks)}</b></span>
+                        ${truncBadge}
                     </div>
                     ${r.sanitized_text ? `<pre style="margin:0.4rem 0 0; font-size:0.73rem; white-space:pre-wrap; max-height:150px; overflow:auto;">${escHtml(r.sanitized_text)}</pre>` : ''}
                 </div>

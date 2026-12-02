@@ -281,6 +281,14 @@ impl GatewayServer {
                 post(Self::artifacts_open_html_handler),
             )
             .route(
+                "/api/artifacts/preview-stage",
+                post(Self::artifacts_preview_stage_handler),
+            )
+            .route(
+                "/api/artifacts/preview-render/{token}",
+                get(Self::artifacts_preview_render_handler),
+            )
+            .route(
                 "/api/artifacts/delete",
                 post(Self::artifacts_delete_handler),
             )
