@@ -102,7 +102,46 @@ pub enum McpAllowlistMode {
     Strict,
 }
 
-/// Active security policy for stdio & HTTP MCP server entries (RH-003, RH-A01, RH-A04, RH-A06).
+/// RH43-02: Netzwerk-Isolationsstufe bei `mcp.allow_network = false`.
+/// Unterscheidet sauber zwischen echter vollständiger Netzwerk-Namespace-Isolation (`bwrap --unshare-all`,
+/// `wsl_bwrap`, `docker/podman --network=none`), Linux-Kernel-`seccomp-bpf`-Socket-Sperre (TCP+UDP+DNS+IPv6+RAW)
+/// und reiner Landlock-ABI-v4-TCP-Sperre (sperrt explizit KEIN UDP!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpNetworkIsolationMode {
+    /// Standard (Fail-Closed): verlangt echtes Netzwerk-Namespace- oder Container-Backend
+    /// (`bwrap`/`wsl_bwrap`/`docker`/`podman`); lehnt das `os`-Backend auch auf Linux ab.
+    #[default]
+    FullNamespace,
+    /// Explizites Non-Strict-Opt-in auf Linux: sperrt `AF_INET`/`AF_INET6`/`AF_PACKET`/`AF_VSOCK`
+    /// via Kernel-`seccomp-bpf` (TCP + UDP + DNS + IPv6 + RAW → `-EACCES`) plus Landlock ABI v4.
+    KernelSocketFilter,
+    /// Explizites Non-Strict-Opt-in auf Linux: reine Landlock-ABI-v4-TCP-Sperre
+    /// (ACHTUNG: blockiert ausdrücklich NUR TCP, kein UDP/DNS/RAW!).
+    TcpOnly,
+}
+
+impl McpNetworkIsolationMode {
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "full_namespace" | "namespace" | "full" => Ok(Self::FullNamespace),
+            "kernel_filter" | "seccomp" | "kernel_socket_filter" => Ok(Self::KernelSocketFilter),
+            "tcp_only" | "landlock_tcp_only" => Ok(Self::TcpOnly),
+            other => Err(format!(
+                "Fail-Closed (RH43-02): Unbekannter Wert für mcp.network_isolation '{other}' — erlaubt sind: full_namespace, kernel_filter, tcp_only"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullNamespace => "full_namespace",
+            Self::KernelSocketFilter => "kernel_filter",
+            Self::TcpOnly => "tcp_only",
+        }
+    }
+}
+
+/// Active security policy for stdio & HTTP MCP server entries (RH-003, RH-A01, RH-A04, RH-A06, RH43-02).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpSecurityPolicy {
     pub mode: McpAllowlistMode,
@@ -113,6 +152,10 @@ pub struct McpSecurityPolicy {
     /// RH-A04: Optional container image for `mcp.sandbox_backend = docker|podman`.
     pub sandbox_image: Option<String>,
     pub allow_network: bool,
+    /// RH43-02: Geforderte Isolationsstufe bei `allow_network = false` (Default: `FullNamespace`).
+    pub network_isolation: McpNetworkIsolationMode,
+    /// RH43-02: Raw-Wert falls ungültig konfiguriert, damit `validate_stdio_sandbox()` fail-closed abbrechen kann.
+    pub invalid_network_isolation: Option<String>,
     /// RH-A01: Explicit opt-in for loopback/RFC1918/private HTTP MCP endpoints
     /// (`mcp.allow_private_urls=true` / `HERMES_MCP_ALLOW_PRIVATE_URLS=1`).
     /// Cloud-Metadata hosts/IPs remain unconditionally blocked even when `true`.
@@ -134,6 +177,8 @@ impl McpSecurityPolicy {
             sandbox_backend: None,
             sandbox_image: None,
             allow_network: true,
+            network_isolation: McpNetworkIsolationMode::FullNamespace,
+            invalid_network_isolation: None,
             allow_private_urls: false,
         }
     }
@@ -155,6 +200,8 @@ impl McpSecurityPolicy {
             sandbox_backend: None,
             sandbox_image: None,
             allow_network: false,
+            network_isolation: McpNetworkIsolationMode::FullNamespace,
+            invalid_network_isolation: None,
             allow_private_urls: false,
         }
     }
@@ -230,6 +277,23 @@ impl McpSecurityPolicy {
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(!is_strict_profile);
 
+        let raw_net_iso = std::env::var("HERMES_MCP_NETWORK_ISOLATION")
+            .ok()
+            .or_else(|| configs.get("mcp.network_isolation").cloned())
+            .unwrap_or_default();
+        let (network_isolation, invalid_network_isolation) = if mode == McpAllowlistMode::Strict {
+            // RH43-02: Im Strict-Profil gilt immer `FullNamespace`, niemals `tcp_only` oder `kernel_filter`.
+            (McpNetworkIsolationMode::FullNamespace, None)
+        } else {
+            match McpNetworkIsolationMode::parse_strict(&raw_net_iso) {
+                Ok(m) => (m, None),
+                Err(_) => (
+                    McpNetworkIsolationMode::FullNamespace,
+                    Some(raw_net_iso.trim().to_string()),
+                ),
+            }
+        };
+
         let allow_private_urls = std::env::var("HERMES_MCP_ALLOW_PRIVATE_URLS")
             .ok()
             .or_else(|| configs.get("mcp.allow_private_urls").cloned())
@@ -263,6 +327,8 @@ impl McpSecurityPolicy {
             sandbox_backend,
             sandbox_image,
             allow_network,
+            network_isolation,
+            invalid_network_isolation,
             allow_private_urls,
         }
     }
@@ -302,10 +368,22 @@ impl McpSecurityPolicy {
         }
     }
 
-    /// RH-A04 (Fail-Closed): Prüft, ob das konfigurierte `mcp.sandbox_backend` die geforderte
-    /// Isolations- & Netzwerk-Policy (`mode=Strict`, `allow_network=false`) tatsächlich durchsetzen kann.
+    /// RH-A04 + RH43-02 (Fail-Closed): Prüft, ob das konfigurierte `mcp.sandbox_backend` die geforderte
+    /// Isolations- & Netzwerk-Policy (`mode=Strict`, `allow_network=false`, `network_isolation`)
+    /// tatsächlich durchsetzen kann.
+    ///
+    /// Wichtig (RH43-02): Linux Landlock ABI v4 sperrt ausschließlich TCP, aber KEIN UDP/DNS/RAW/IPv6.
+    /// Daher lehnt `FullNamespace` (Standard) das `os`-Backend bei `allow_network=false` auch unter Linux
+    /// fail-closed ab und verlangt ein echtes Netzwerk-Namespace-/Container-Backend (`bwrap`, `wsl_bwrap`,
+    /// `docker`, `podman`) — oder ein explizites Non-Strict-Opt-in auf `mcp.network_isolation=kernel_filter`
+    /// (Linux `seccomp-bpf` `AF_INET`/`AF_INET6`/`AF_PACKET`/`AF_VSOCK`-Sperre + Landlock) bzw. `tcp_only`.
     pub fn validate_stdio_sandbox(&self) -> Result<hermes_tools::sandbox::SandboxBackend, String> {
         use hermes_tools::sandbox::SandboxBackend;
+        if let Some(bad) = &self.invalid_network_isolation {
+            return Err(format!(
+                "Fail-Closed (RH43-02): Unbekannter Wert für mcp.network_isolation '{bad}' — erlaubt sind: full_namespace, kernel_filter, tcp_only"
+            ));
+        }
         let backend = self.resolved_sandbox_backend()?;
         if matches!(backend, SandboxBackend::Os) {
             let rec = if cfg!(windows) {
@@ -321,10 +399,28 @@ impl McpSecurityPolicy {
             if !self.allow_network {
                 let linux_landlock_v4 = cfg!(target_os = "linux")
                     && hermes_tools::sandbox::linux_landlock_abi_version().is_some_and(|v| v >= 4);
-                if !linux_landlock_v4 {
-                    return Err(format!(
-                        "Fail-Closed (RH-A04): mcp.allow_network=false kann im OS-Standardbackend auf diesem Host nicht erzwungen werden — bitte mcp.sandbox_backend auf {rec} setzen."
-                    ));
+                let linux_seccomp_net = cfg!(target_os = "linux")
+                    && hermes_tools::sandbox::linux_seccomp_net_filter_supported();
+                match self.network_isolation {
+                    McpNetworkIsolationMode::FullNamespace => {
+                        return Err(format!(
+                            "Fail-Closed (RH-A04 / RH43-02): mcp.allow_network=false im Modus 'full_namespace' (Standard) erfordert echte Netzwerk-Namespace-Isolation ({rec}) — das OS-Backend (inkl. Linux Landlock ABI v4, das nur TCP und kein UDP/DNS sperrt) reicht dafür nicht aus. Bitte mcp.sandbox_backend auf {rec} setzen (oder unter Linux non-strict explizit mcp.network_isolation=kernel_filter für seccomp-bpf TCP/UDP/DNS/IPv6-Sperre wählen)."
+                        ));
+                    }
+                    McpNetworkIsolationMode::KernelSocketFilter => {
+                        if !(linux_seccomp_net && linux_landlock_v4) {
+                            return Err(format!(
+                                "Fail-Closed (RH-A04 / RH43-02): mcp.network_isolation=kernel_filter erfordert Linux seccomp-bpf + Landlock ABI v4+ — auf diesem Host nicht verfügbar; bitte mcp.sandbox_backend auf {rec} setzen."
+                            ));
+                        }
+                    }
+                    McpNetworkIsolationMode::TcpOnly => {
+                        if !linux_landlock_v4 {
+                            return Err(format!(
+                                "Fail-Closed (RH-A04 / RH43-02): mcp.network_isolation=tcp_only erfordert Linux Landlock ABI v4+ (TCP-only, kein UDP-Schutz) — bitte mcp.sandbox_backend auf {rec} setzen."
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1556,5 +1652,68 @@ mod tests {
                 "RH43-01: MCP wsl_bwrap must NEVER bind host root `/`: {wargs:?}"
             );
         }
+    }
+
+    #[test]
+    fn rh43_02_mcp_network_isolation_separates_namespace_kernel_filter_and_tcp_only() {
+        use hermes_tools::sandbox::SandboxBackend;
+
+        // 1. Default `network_isolation` is `FullNamespace`: `allow_network=false` on `Os` MUST fail
+        //    closed on EVERY OS (including Linux with Landlock ABI v4+!), because Landlock v4 is TCP-only.
+        let mut pol = McpSecurityPolicy::standard_default();
+        pol.allow_network = false;
+        assert_eq!(pol.network_isolation, McpNetworkIsolationMode::FullNamespace);
+        let err = pol
+            .validate_stdio_sandbox()
+            .expect_err("RH43-02: FullNamespace default must reject Os backend when allow_network=false");
+        assert!(err.contains("RH43-02"), "{err}");
+
+        // 2. Unknown `mcp.network_isolation` value fails closed (never silent downgrade).
+        let mut bad_cfg = HashMap::new();
+        bad_cfg.insert("mcp.allow_network".into(), "false".into());
+        bad_cfg.insert("mcp.network_isolation".into(), "bogus_mode".into());
+        let bad_pol = McpSecurityPolicy::from_configs_and_env(&bad_cfg);
+        let bad_err = bad_pol
+            .validate_stdio_sandbox()
+            .expect_err("RH43-02: unknown network_isolation value must fail closed");
+        assert!(bad_err.contains("RH43-02"), "{bad_err}");
+
+        // 3. Strict profile ignores weaker `mcp.network_isolation` opt-ins and keeps FullNamespace.
+        let mut strict_cfg = HashMap::new();
+        strict_cfg.insert("security.profile".into(), "strict".into());
+        strict_cfg.insert("mcp.network_isolation".into(), "tcp_only".into());
+        let strict_pol = McpSecurityPolicy::from_configs_and_env(&strict_cfg);
+        assert_eq!(strict_pol.mode, McpAllowlistMode::Strict);
+        assert_eq!(strict_pol.network_isolation, McpNetworkIsolationMode::FullNamespace);
+        assert!(strict_pol.validate_stdio_sandbox().is_err());
+
+        // 4. Namespace backends (`bwrap` / `docker`) ALWAYS satisfy `FullNamespace` + `allow_network=false`.
+        let mut bwrap_pol = pol.clone();
+        bwrap_pol.sandbox_backend = Some("bwrap".into());
+        assert_eq!(bwrap_pol.validate_stdio_sandbox().unwrap(), SandboxBackend::Bwrap);
+
+        // 5. Explicit `kernel_filter` & `tcp_only` parse cleanly and validate according to host kernel support.
+        let mut kf_cfg = HashMap::new();
+        kf_cfg.insert("mcp.allow_network".into(), "false".into());
+        kf_cfg.insert("mcp.network_isolation".into(), "kernel_filter".into());
+        let kf_pol = McpSecurityPolicy::from_configs_and_env(&kf_cfg);
+        assert_eq!(kf_pol.network_isolation, McpNetworkIsolationMode::KernelSocketFilter);
+        assert_eq!(kf_pol.network_isolation.as_str(), "kernel_filter");
+
+        let mut tcp_cfg = HashMap::new();
+        tcp_cfg.insert("mcp.allow_network".into(), "false".into());
+        tcp_cfg.insert("mcp.network_isolation".into(), "tcp_only".into());
+        let tcp_pol = McpSecurityPolicy::from_configs_and_env(&tcp_cfg);
+        assert_eq!(tcp_pol.network_isolation, McpNetworkIsolationMode::TcpOnly);
+        assert_eq!(tcp_pol.network_isolation.as_str(), "tcp_only");
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(kf_pol.validate_stdio_sandbox().is_err());
+            assert!(tcp_pol.validate_stdio_sandbox().is_err());
+        }
+
+        // 6. `mcp.network_isolation` is locked against HTTP/RPC mutation.
+        assert!(crate::AppState::is_http_blocked_config_key("mcp.network_isolation"));
     }
 }

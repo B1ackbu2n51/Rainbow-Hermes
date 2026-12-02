@@ -62,6 +62,7 @@ impl AppState {
                     | "mcp.sandbox_backend"
                     | "mcp.sandbox_image"
                     | "mcp.allow_network"
+                    | "mcp.network_isolation"
                     | "mcp.allow_private_urls"
             )
     }

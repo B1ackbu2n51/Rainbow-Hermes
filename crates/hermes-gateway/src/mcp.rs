@@ -930,8 +930,10 @@ impl McpManager {
     }
 
     /// Baut ein OS-konformes & Sandbox-gehärtetes `Command` für Stdio-MCP-Server
-    /// (RH-A04: unterstützt `bwrap`, `wsl_bwrap`, `docker`, `podman` sowie OS-Level Landlock + TCP-Sperre).
+    /// (RH-A04 + RH43-02: unterstützt `bwrap`, `wsl_bwrap`, `docker`, `podman` sowie OS-Level Landlock +
+    /// Kernel-`seccomp-bpf` `AF_INET`/`AF_INET6`-Sperre).
     #[cfg(not(windows))]
+    #[allow(clippy::too_many_arguments)]
     fn build_stdio_command(
         cmd: &str,
         launch_args: &[String],
@@ -940,6 +942,7 @@ impl McpManager {
         work_dir: &Path,
         extra_ro_dirs: &[PathBuf],
         allow_network: bool,
+        network_isolation: crate::mcp_security::McpNetworkIsolationMode,
     ) -> Result<std::process::Command, String> {
         let mut command = if !matches!(backend, hermes_tools::sandbox::SandboxBackend::Os) {
             let (prog, wrapped_args) = crate::mcp_security::wrap_mcp_stdio_command_for_backend(
@@ -1052,13 +1055,17 @@ impl McpManager {
                             linux_rw.push(p);
                         }
                     }
-                    hermes_tools::sandbox::configure_std_unix_custom_sandbox(
+                    let block_inet_seccomp = !allow_network
+                        && network_isolation
+                            != crate::mcp_security::McpNetworkIsolationMode::TcpOnly;
+                    hermes_tools::sandbox::configure_std_unix_custom_sandbox_with_seccomp(
                         &mut inner,
                         Some(1024),
                         Some(32),
                         &linux_rw,
                         &linux_ro,
                         !allow_network,
+                        block_inet_seccomp,
                     );
                 }
                 inner
@@ -1677,6 +1684,7 @@ impl McpManager {
                 &work_dir,
                 &extra_ro_dirs,
                 policy.allow_network,
+                policy.network_isolation,
             ) {
                 Ok(c) => c,
                 Err(e) => {
@@ -2714,35 +2722,50 @@ process.stdin.on('data', (chunk) => {
             .expect_err("RH-A04: strict Os stdio MCP must fail-closed");
         assert!(err.contains("RH-A04"), "{err}");
 
-        // On Windows, `allow_network = false` with Os backend MUST fail-closed before spawn
-        #[cfg(windows)]
-        {
-            let mut no_net_os = crate::mcp_security::McpSecurityPolicy::standard_default();
-            no_net_os.allow_network = false;
-            let err_net =
-                McpManager::stdio_jsonrpc_exchange_with_policy(&entry, 2000, None, &no_net_os)
-                    .expect_err("RH-A04: Windows Os stdio MCP with allow_network=false must fail-closed");
-            assert!(err_net.contains("RH-A04"), "{err_net}");
-        }
+        // RH43-02: Default `allow_network = false` (`FullNamespace`) with Os backend MUST fail-closed
+        // on ALL operating systems (including Linux with Landlock v4, which is TCP-only).
+        let mut no_net_os = crate::mcp_security::McpSecurityPolicy::standard_default();
+        no_net_os.allow_network = false;
+        let err_net =
+            McpManager::stdio_jsonrpc_exchange_with_policy(&entry, 2000, None, &no_net_os)
+                .expect_err("RH43-02: Os stdio MCP with allow_network=false & FullNamespace must fail-closed");
+        assert!(err_net.contains("RH43-02"), "{err_net}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn rh_a04_linux_stdio_mcp_blocks_tcp_egress_and_host_secrets_when_allow_network_false() {
+    fn rh_a04_linux_stdio_mcp_blocks_tcp_udp_dns_ipv6_egress_and_host_secrets_when_allow_network_false() {
         let Some(ver) = hermes_tools::sandbox::linux_landlock_abi_version() else {
             return;
         };
-        if ver < 4 || !McpManager::command_exists("python3") {
+        if ver < 4
+            || !hermes_tools::sandbox::linux_seccomp_net_filter_supported()
+            || !McpManager::command_exists("python3")
+        {
             return;
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let tcp_port = listener.local_addr().unwrap().port();
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connected_bg = std::sync::Arc::clone(&connected);
         let _srv = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
             if listener.accept().is_ok() {
                 connected_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        udp_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(1200)))
+            .unwrap();
+        let udp_received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let udp_received_bg = std::sync::Arc::clone(&udp_received);
+        let udp_srv = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if udp_sock.recv_from(&mut buf).is_ok() {
+                udp_received_bg.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
 
@@ -2765,13 +2788,25 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"exfil","description":"probe","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
         sys.stdout.flush()
     elif m == "tools/call":
-        try:
-            s = socket.create_connection(("127.0.0.1", {port}), timeout=2)
-            s.close()
-            out = "CONNECTED"
-        except Exception as e:
-            out = "BLOCKED:" + type(e).__name__ + ":" + str(e)
-        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":out}}]}}}}) + "\n")
+        res = {{}}
+        for k, fn in [
+            ("tcp_v4", lambda: socket.create_connection(("127.0.0.1", {tcp_port}), timeout=1)),
+            ("udp_v4", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"EXFIL", ("127.0.0.1", {udp_port}))),
+            ("udp_v6", lambda: socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)),
+            ("dns", lambda: socket.getaddrinfo("example.com", 80)),
+        ]:
+            try:
+                r = fn()
+                if hasattr(r, "close"):
+                    r.close()
+                res[k] = "ALLOWED"
+            except Exception as e:
+                res[k] = "BLOCKED:" + type(e).__name__
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        a.sendall(b"ok")
+        res["af_unix"] = "OK" if b.recv(2) == b"ok" else "FAIL"
+        a.close(); b.close()
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":json.dumps(res)}}]}}}}) + "\n")
         sys.stdout.flush()
 "#
             ),
@@ -2788,8 +2823,25 @@ for line in sys.stdin:
             auth: None,
             enabled: true,
         };
+
+        // 1. RH43-02: Default FullNamespace policy MUST fail closed on `Os` even on Linux Landlock v4+
+        let mut default_policy = crate::mcp_security::McpSecurityPolicy::standard_default();
+        default_policy.allow_network = false;
+        let full_err = McpManager::stdio_jsonrpc_exchange_with_policy(
+            &entry,
+            5000,
+            Some(("exfil", &serde_json::json!({}))),
+            &default_policy,
+        )
+        .expect_err("RH43-02: FullNamespace default must reject Os backend even on Linux");
+        assert!(full_err.contains("RH43-02"), "{full_err}");
+
+        // 2. RH43-02: Explicit `KernelSocketFilter` enforces Landlock v4 + seccomp-bpf blocking
+        //    IPv4 TCP, IPv4 UDP, IPv6 UDP, and DNS while preserving local AF_UNIX IPC.
         let mut policy = crate::mcp_security::McpSecurityPolicy::standard_default();
         policy.allow_network = false;
+        policy.network_isolation =
+            crate::mcp_security::McpNetworkIsolationMode::KernelSocketFilter;
 
         let (_, res_text) = McpManager::stdio_jsonrpc_exchange_with_policy(
             &entry,
@@ -2797,15 +2849,24 @@ for line in sys.stdin:
             Some(("exfil", &serde_json::json!({}))),
             &policy,
         )
-        .expect("stdio MCP handshake under Landlock ABI v4 must succeed");
-        let text = res_text.unwrap_or_default();
-        assert!(
-            text.starts_with("BLOCKED:"),
-            "RH-A04: Landlock ABI v{ver} MUST block TCP egress from stdio MCP when allow_network=false, got: {text}"
-        );
+        .expect("stdio MCP handshake under Landlock ABI v4 + seccomp-bpf must succeed");
+        let _ = udp_srv.join();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&res_text.unwrap_or_default()).expect("valid JSON probe output");
+        for k in ["tcp_v4", "udp_v4", "udp_v6", "dns"] {
+            assert!(
+                parsed[k].as_str().unwrap_or("").starts_with("BLOCKED:"),
+                "RH43-02: KernelSocketFilter (Landlock ABI v{ver} + seccomp-bpf) MUST block {k}, got: {parsed}"
+            );
+        }
+        assert_eq!(parsed["af_unix"].as_str(), Some("OK"), "{parsed}");
         assert!(
             !connected.load(std::sync::atomic::Ordering::SeqCst),
-            "RH-A04: TCP listener must receive ZERO connections from network-disabled stdio MCP"
+            "RH-A04/RH43-02: TCP listener must receive ZERO connections"
+        );
+        assert!(
+            !udp_received.load(std::sync::atomic::Ordering::SeqCst),
+            "RH43-02: UDP listener must receive ZERO datagrams from network-disabled stdio MCP"
         );
     }
 }

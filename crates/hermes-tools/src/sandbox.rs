@@ -2343,6 +2343,160 @@ mod linux_landlock {
     }
 }
 
+/// RH43-02 / RH43-04: Linux-Kernel-`seccomp-bpf`-Netzwerksperre (x86_64 & aarch64).
+/// Sperrt im Gegensatz zu Landlock ABI v4 (TCP-only) sämtliche Netzwerk-Sockets direkt beim
+/// `socket()`-Syscall mit `-EACCES`: `AF_INET` (IPv4 TCP/UDP/DNS/RAW), `AF_INET6` (IPv6 TCP/UDP/DNS/RAW),
+/// `AF_PACKET` (Raw Ethernet) und `AF_VSOCK` (Hypervisor-Sockets) sowie fremde Compat-ABIs (`int 0x80`),
+/// während `AF_UNIX` für lokale Pipes/IPC erlaubt bleibt. Strikt async-signal-safe (`pre_exec`).
+#[cfg(target_os = "linux")]
+mod linux_seccomp {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const BPF_LD_W_ABS: u16 = 0x20;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const BPF_RET_K: u16 = 0x06;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const SECCOMP_RET_ERRNO_EACCES: u32 = 0x0005_0000 | (libc::EACCES as u32);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    /// `SYS_io_uring_setup` is 425 on both x86_64 and aarch64; blocked so a sandboxed child cannot
+    /// bypass `SYS_socket` filtering via `IORING_OP_SOCKET`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const SYS_IO_URING_SETUP_NR: u32 = 425;
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH_CURRENT: u32 = 0xC000_003E;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SOCKET_NR: u32 = 41;
+
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH_CURRENT: u32 = 0xC000_00B7;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SOCKET_NR: u32 = 198;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const AF_INET_U32: u32 = libc::AF_INET as u32;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const AF_INET6_U32: u32 = libc::AF_INET6 as u32;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const AF_PACKET_U32: u32 = 17;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const AF_BLUETOOTH_U32: u32 = 31;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const AF_VSOCK_U32: u32 = 40;
+
+    /// Prüft, ob dieser Linux-Kernel `SECCOMP_MODE_FILTER` auf einer unterstützten Architektur bietet.
+    pub fn is_supported() -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) >= 0 }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    /// Installiert den 15-Instruktionen-BPF-Filter im Kindprozess (`pre_exec`, ohne Heap-Allokation).
+    pub fn apply_network_block_in_child() -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            const OFF_NR: u32 = 0;
+            const OFF_ARCH: u32 = 4;
+            const OFF_ARG0: u32 = 16;
+
+            let filter: [SockFilter; 15] = [
+                // 0: load seccomp_data.arch
+                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARCH },
+                // 1: if arch == CURRENT -> 3 else -> 2 (block foreign/32-bit compat ABI!)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_CURRENT },
+                // 2: deny foreign ABI with EACCES
+                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EACCES },
+                // 3: load seccomp_data.nr
+                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_NR },
+                // 4: if nr >= X32_SYSCALL_BIT -> 13 (deny x32 compat ABI!) else -> 5
+                SockFilter { code: BPF_JMP_JGE_K, jt: 8, jf: 0, k: X32_SYSCALL_BIT },
+                // 5: if nr == SYS_io_uring_setup -> 13 (block IORING_OP_SOCKET bypass!) else -> 6
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 7, jf: 0, k: SYS_IO_URING_SETUP_NR },
+                // 6: if nr == SYS_socket -> 7 else -> 14 (ALLOW)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 7, k: SYS_SOCKET_NR },
+                // 7: load socket() arg0 (domain)
+                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG0 },
+                // 8: if AF_INET (IPv4 TCP/UDP/DNS/RAW) -> 13 (DENY)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 4, jf: 0, k: AF_INET_U32 },
+                // 9: if AF_INET6 (IPv6 TCP/UDP/DNS/RAW) -> 13 (DENY)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 3, jf: 0, k: AF_INET6_U32 },
+                // 10: if AF_PACKET (raw Ethernet) -> 13 (DENY)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 2, jf: 0, k: AF_PACKET_U32 },
+                // 11: if AF_VSOCK -> 13 (DENY)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AF_VSOCK_U32 },
+                // 12: if AF_BLUETOOTH -> 13 (DENY) else -> 14 (ALLOW AF_UNIX etc.)
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: AF_BLUETOOTH_U32 },
+                // 13: return -EACCES
+                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EACCES },
+                // 14: allow
+                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+            ];
+            let prog = SockFprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr(),
+            };
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                return false;
+            }
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                    0,
+                    0,
+                ) == 0
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+}
+
+/// RH43-02 / RH43-04: Liefert `true`, wenn Linux Kernel `seccomp-bpf` Netzwerk-Socket-Filterung
+/// (`AF_INET`/`AF_INET6`/`AF_PACKET`/`AF_VSOCK` → `-EACCES`, deckt TCP+UDP+DNS+IPv6+RAW ab) verfügbar ist.
+pub fn linux_seccomp_net_filter_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_seccomp::is_supported()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Plattformunabhängiger Prüf-Helper für F-03: verifiziert, dass jeder einzelne
 /// `LANDLOCK_ADD_RULE`-Rückgabewert `0` ist (bei jedem Fehler `false` → Sandbox-Abbruch).
 pub fn landlock_add_rule_results_ok(results: &[i64]) -> bool {
@@ -2420,6 +2574,8 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
     let max_processes = limits.max_processes.filter(|&p| p > 0);
     #[cfg(target_os = "linux")]
     let prepared_landlock = linux_landlock::PreparedLandlock::from_limits(limits);
+    #[cfg(target_os = "linux")]
+    let block_inet_seccomp = !limits.allow_network && linux_seccomp::is_supported();
     unsafe {
         cmd.pre_exec(move || {
             apply_unix_rlimits_in_child(mem_bytes, max_processes)?;
@@ -2430,6 +2586,13 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Landlock LSM restriction failed in child pre_exec (fail-closed)",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if block_inet_seccomp && !linux_seccomp::apply_network_block_in_child() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Linux seccomp-bpf AF_INET/AF_INET6 network block failed in child pre_exec (fail-closed)",
                 ));
             }
             Ok(())
@@ -2454,6 +2617,7 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
     let is_linux = cfg!(target_os = "linux");
     let landlock_abi = linux_landlock_abi_version();
     let landlock_tcp_network_supported = is_linux && landlock_abi.is_some_and(|v| v >= 4);
+    let seccomp_af_inet_block_supported = linux_seccomp_net_filter_supported();
     let filesystem_namespace_isolated = is_container_or_ns || (normalized == "os" && is_linux);
     let network_namespace_isolated = is_container_or_ns;
     let windows_standard_mode_warning: Option<&'static str> = if cfg!(windows) && normalized == "os"
@@ -2476,6 +2640,12 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
         "network_namespace_isolated": network_namespace_isolated,
         "landlock_abi_version": landlock_abi,
         "landlock_tcp_network_supported": landlock_tcp_network_supported,
+        "landlock_tcp_only_note": if landlock_tcp_network_supported {
+            Some("Landlock ABI v4+ sperrt ausschließlich TCP; vollständige Netzwerk-Namespace-Isolation erfordert bwrap/docker oder seccomp-bpf AF_INET/AF_INET6-Filterung")
+        } else {
+            None::<&str>
+        },
+        "seccomp_af_inet_block_supported": seccomp_af_inet_block_supported,
         "windows_restricted_token_supported": cfg!(windows),
         "windows_standard_mode_warning": windows_standard_mode_warning,
         "recommended_backends": recommended_backends,
@@ -2572,6 +2742,8 @@ pub fn configure_unix_custom_sandbox_with_limits(
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let block_inet_seccomp = block_tcp_network && linux_seccomp::is_supported();
     #[cfg(not(target_os = "linux"))]
     let _ = (rw_dirs, ro_dirs, block_tcp_network);
     unsafe {
@@ -2586,13 +2758,21 @@ pub fn configure_unix_custom_sandbox_with_limits(
                     "Landlock LSM restriction failed in custom child pre_exec (fail-closed)",
                 ));
             }
+            #[cfg(target_os = "linux")]
+            if block_inet_seccomp && !linux_seccomp::apply_network_block_in_child() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Linux seccomp-bpf AF_INET/AF_INET6 network block failed in custom child pre_exec (fail-closed)",
+                ));
+            }
             Ok(())
         });
     }
 }
 
-/// RH-A04 / RH-A05: Synchrones Pendant für `std::process::Command` (z. B. Stdio-MCP-Server):
-/// fail-closed `setpgid`, `RLIMIT_AS`, `RLIMIT_NPROC` sowie Linux Landlock FS + ABI v4 TCP-Sperre.
+/// RH-A04 / RH-A05 / RH43-02: Synchrones Pendant für `std::process::Command` (z. B. Stdio-MCP-Server):
+/// fail-closed `setpgid`, `RLIMIT_AS`, `RLIMIT_NPROC`, Linux Landlock FS + ABI v4 TCP-Sperre sowie
+/// Linux `seccomp-bpf` `AF_INET`/`AF_INET6`/`AF_PACKET`/`AF_VSOCK`-Sperre (TCP+UDP+DNS+IPv6+RAW).
 #[cfg(unix)]
 pub fn configure_std_unix_custom_sandbox(
     cmd: &mut std::process::Command,
@@ -2602,13 +2782,40 @@ pub fn configure_std_unix_custom_sandbox(
     ro_dirs: &[PathBuf],
     block_tcp_network: bool,
 ) {
+    configure_std_unix_custom_sandbox_with_seccomp(
+        cmd,
+        max_memory_mb,
+        max_processes,
+        rw_dirs,
+        ro_dirs,
+        block_tcp_network,
+        block_tcp_network,
+    );
+}
+
+/// RH43-02: Feingranulare Variante für `std::process::Command` mit getrennter Steuerung von
+/// Landlock ABI v4 TCP-Sperre (`block_tcp_network`) und Kernel-`seccomp-bpf` `AF_INET`/`AF_INET6`-Sperre
+/// (`block_inet_seccomp` — deckt TCP, UDP, DNS, IPv6 und RAW-Sockets direkt im Kernel ab).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn configure_std_unix_custom_sandbox_with_seccomp(
+    cmd: &mut std::process::Command,
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+    rw_dirs: &[PathBuf],
+    ro_dirs: &[PathBuf],
+    block_tcp_network: bool,
+    block_inet_seccomp: bool,
+) {
     use std::os::unix::process::CommandExt;
     let mem_bytes = max_memory_mb
         .filter(|&m| m > 0)
         .map(|m| m.saturating_mul(1024 * 1024));
     let max_procs = max_processes.filter(|&p| p > 0);
     #[cfg(target_os = "linux")]
-    let prepared_landlock = if linux_landlock::abi_version().is_some() && (!rw_dirs.is_empty() || !ro_dirs.is_empty()) {
+    let prepared_landlock = if linux_landlock::abi_version().is_some()
+        && (!rw_dirs.is_empty() || !ro_dirs.is_empty())
+    {
         let rw_refs: Vec<&Path> = rw_dirs.iter().map(PathBuf::as_path).collect();
         let ro_refs: Vec<&Path> = ro_dirs.iter().map(PathBuf::as_path).collect();
         Some(linux_landlock::PreparedLandlock::from_slices_with_net(
@@ -2619,8 +2826,10 @@ pub fn configure_std_unix_custom_sandbox(
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let apply_seccomp = block_inet_seccomp && linux_seccomp::is_supported();
     #[cfg(not(target_os = "linux"))]
-    let _ = (rw_dirs, ro_dirs, block_tcp_network);
+    let _ = (rw_dirs, ro_dirs, block_tcp_network, block_inet_seccomp);
     unsafe {
         cmd.pre_exec(move || {
             apply_unix_rlimits_in_child(mem_bytes, max_procs)?;
@@ -2631,6 +2840,13 @@ pub fn configure_std_unix_custom_sandbox(
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Landlock LSM restriction failed in std child pre_exec (fail-closed)",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if apply_seccomp && !linux_seccomp::apply_network_block_in_child() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Linux seccomp-bpf AF_INET/AF_INET6 network block failed in std child pre_exec (fail-closed)",
                 ));
             }
             Ok(())
@@ -3403,5 +3619,116 @@ mod tests {
         assert!(out.job_assigned);
         assert_eq!(out.exit_code, 0);
         assert!(String::from_utf8_lossy(&out.stdout).contains("RH43_03_OK"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rh43_02_linux_seccomp_blocks_tcp_udp_dns_and_ipv6_egress() {
+        if !linux_seccomp_net_filter_supported() {
+            return;
+        }
+        let has_py = std::process::Command::new("python3")
+            .arg("--version")
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_py {
+            return;
+        }
+
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let tcp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tcp_hit_bg = std::sync::Arc::clone(&tcp_hit);
+        let _tcp_srv = std::thread::spawn(move || {
+            let _ = tcp_listener.set_nonblocking(false);
+            if tcp_listener.accept().is_ok() {
+                tcp_hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        udp_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(1200)))
+            .unwrap();
+        let udp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let udp_hit_bg = std::sync::Arc::clone(&udp_hit);
+        let udp_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if udp_sock.recv_from(&mut buf).is_ok() {
+                udp_hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let probe_py = format!(
+            r#"import errno, json, socket
+res = {{}}
+for name, fn in [
+    ("tcp_v4", lambda: socket.create_connection(("127.0.0.1", {tcp_port}), timeout=1)),
+    ("udp_v4", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"EXFIL", ("127.0.0.1", {udp_port}))),
+    ("udp_v6", lambda: socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)),
+    ("tcp_v6", lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM)),
+    ("dns", lambda: socket.getaddrinfo("example.com", 80)),
+]:
+    try:
+        r = fn()
+        if hasattr(r, "close"):
+            r.close()
+        res[name] = "ALLOWED"
+    except OSError as e:
+        res[name] = f"BLOCKED:{{e.errno}}"
+    except Exception as e:
+        res[name] = f"BLOCKED:{{type(e).__name__}}"
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.sendall(b"ok")
+res["af_unix"] = "OK" if b.recv(2) == b"ok" else "FAIL"
+a.close(); b.close()
+print(json.dumps(res))
+"#
+        );
+
+        let proj = std::env::temp_dir().join(format!("hermes_rh43_02_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.arg("-c").arg(&probe_py);
+        let limits = SandboxLimits {
+            sandbox_mode: Some("project".to_string()),
+            project_dir: Some(proj.clone()),
+            allow_network: false,
+            ..Default::default()
+        };
+        configure_unix_process_group(&mut cmd, &limits);
+        let out = cmd.output().await.expect("spawn sandboxed python3 probe");
+        let _ = udp_thread.join();
+        let _ = std::fs::remove_dir_all(&proj);
+
+        assert!(
+            out.status.success(),
+            "RH43-02 probe exited non-zero: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid json from seccomp probe");
+        for key in ["tcp_v4", "udp_v4", "udp_v6", "tcp_v6", "dns"] {
+            let val = parsed[key].as_str().unwrap_or("");
+            assert!(
+                val.starts_with("BLOCKED:"),
+                "RH43-02: seccomp-bpf MUST block {key}, got {parsed}"
+            );
+        }
+        assert_eq!(
+            parsed["af_unix"].as_str(),
+            Some("OK"),
+            "RH43-02: local AF_UNIX IPC must remain functional under seccomp-bpf: {parsed}"
+        );
+        assert!(
+            !tcp_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "RH43-02: TCP listener must receive ZERO connections"
+        );
+        assert!(
+            !udp_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "RH43-02: UDP listener must receive ZERO datagrams (closes Landlock v4 TCP-only gap!)"
+        );
     }
 }
