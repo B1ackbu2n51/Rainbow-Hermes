@@ -883,8 +883,8 @@ impl ShimClient {
                 .env("HERMES_PLUGIN_SANDBOX_DENIED_ROOTS", join_path_list(&denied_roots));
         }
 
-        // Apply OS-level sandbox before spawn (Unix: setpgid + RLIMIT_AS + Linux Landlock FS + ABI v4 TCP;
-        // Windows: ChildJobGuard with RAM + PID + UI limits + KILL_ON_JOB_CLOSE).
+        // Apply OS-level sandbox before spawn (Unix: setpgid + RLIMIT_AS + RLIMIT_NPROC + Linux
+        // Landlock FS with minimal /dev nodes + ABI v4 TCP; Windows: fail-closed ChildJobGuard).
         let mut job_guard = None;
         if policy.enabled && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) {
             #[cfg(unix)]
@@ -899,14 +899,19 @@ impl ShimClient {
                         linux_ro.push(p);
                     }
                 }
+                // RH-A05: Nur minimale Geräteknoten (/dev/null, /dev/zero, /dev/urandom, /dev/random)
+                // statt pauschaler Freigabe von `/dev`.
                 let mut linux_rw = rw_dirs.clone();
-                let dev = PathBuf::from("/dev");
-                if dev.is_dir() && !linux_rw.contains(&dev) {
-                    linux_rw.push(dev);
+                for dev_file in hermes_tools::sandbox::MINIMAL_LINUX_RW_DEV_FILES {
+                    let p = PathBuf::from(dev_file);
+                    if p.exists() && !linux_rw.contains(&p) {
+                        linux_rw.push(p);
+                    }
                 }
-                hermes_tools::sandbox::configure_unix_custom_sandbox(
+                hermes_tools::sandbox::configure_unix_custom_sandbox_with_limits(
                     &mut cmd,
                     policy.max_memory_mb,
+                    policy.max_processes,
                     &linux_rw,
                     &linux_ro,
                     !policy.allow_network,
@@ -920,13 +925,26 @@ impl ShimClient {
                 allow_network: policy.allow_network,
                 ..Default::default()
             };
-            job_guard = hermes_tools::sandbox::ChildJobGuard::new(&limits);
+            job_guard = Some(
+                hermes_tools::sandbox::ChildJobGuard::try_new(&limits)
+                    .context("Fail-Closed (RH-A02): Plugin ChildJobGuard konnte nicht erstellt werden")?,
+            );
         }
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn Python bridge: {}", interpreter.display()))?;
         let child_pid = child.id();
+        #[cfg(windows)]
+        if let (Some(g), Some(pid)) = (job_guard.as_ref(), child_pid)
+            && !g.assign_pid(pid)
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            bail!("Fail-Closed (RH-A02): Plugin ChildJobGuard::assign_pid fehlgeschlagen für PID {pid}");
+        }
+        #[cfg(not(windows))]
         if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
             let _ = g.assign_pid(pid);
         }

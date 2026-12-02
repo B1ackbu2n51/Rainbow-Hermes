@@ -204,12 +204,30 @@ impl ProcessRegistry {
             effective_limits.sandbox_mode = None;
         }
         crate::sandbox::configure_unix_process_group(&mut c, &effective_limits);
-        let mut job_guard = crate::sandbox::ChildJobGuard::new(&effective_limits);
+        #[cfg(windows)]
+        let job_guard = Some(crate::sandbox::ChildJobGuard::try_new(&effective_limits).map_err(
+            |e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"),
+        )?);
+        #[cfg(not(windows))]
+        let mut job_guard = Some(crate::sandbox::ChildJobGuard::try_new(&effective_limits).map_err(
+            |e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"),
+        )?);
 
         let mut child = c
             .spawn()
             .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
         let pid = child.id();
+        #[cfg(windows)]
+        if let (Some(g), Some(p)) = (job_guard.as_ref(), pid)
+            && !g.assign_pid(p)
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.start_kill();
+            anyhow::bail!(
+                "Fail-Closed (RH-A02): ChildJobGuard::assign_pid für Hintergrundprozess PID {p} fehlgeschlagen"
+            );
+        }
+        #[cfg(not(windows))]
         if let (Some(g), Some(p)) = (job_guard.as_mut(), pid) {
             let _ = g.assign_pid(p);
         }

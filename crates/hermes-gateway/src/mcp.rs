@@ -970,20 +970,15 @@ impl McpManager {
             let mut c = std::process::Command::new(cmd);
             #[cfg(unix)]
             {
-                use std::os::unix::process::CommandExt;
-                // RH-003: Place stdio MCP servers in their own process group with a 1 GiB RLIMIT_AS cap.
-                let mem_bytes: u64 = 1024 * 1024 * 1024;
-                unsafe {
-                    c.pre_exec(move || {
-                        libc::setpgid(0, 0);
-                        let lim = libc::rlimit {
-                            rlim_cur: mem_bytes as libc::rlim_t,
-                            rlim_max: mem_bytes as libc::rlim_t,
-                        };
-                        let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
-                        Ok(())
-                    });
-                }
+                // RH-003 + RH-A05: Fail-closed process group + 1 GiB RLIMIT_AS + RLIMIT_NPROC.
+                hermes_tools::sandbox::configure_std_unix_custom_sandbox(
+                    &mut c,
+                    Some(1024),
+                    Some(32),
+                    &[],
+                    &[],
+                    false,
+                );
             }
             c
         };
@@ -1472,9 +1467,6 @@ impl McpManager {
             return Err(format!("Binary nicht gefunden: {}", cmd));
         }
 
-        let spawned = Self::build_stdio_command(&cmd, &launch_args, &entry.env)
-            .spawn()
-            .map_err(|e| format!("Start fehlgeschlagen: {}", e))?;
         #[cfg(windows)]
         let job_guard = {
             let limits = hermes_tools::sandbox::SandboxLimits {
@@ -1484,12 +1476,26 @@ impl McpManager {
                 project_dir: None,
                 ..Default::default()
             };
-            let g = hermes_tools::sandbox::ChildJobGuard::new(&limits);
-            if let Some(ref guard) = g {
-                let _ = guard.assign_pid(spawned.id());
-            }
-            g
+            Some(
+                hermes_tools::sandbox::ChildJobGuard::try_new(&limits)
+                    .map_err(|e| format!("Fail-Closed (RH-A02): MCP ChildJobGuard fehlgeschlagen: {e}"))?,
+            )
         };
+        let mut spawned = Self::build_stdio_command(&cmd, &launch_args, &entry.env)
+            .spawn()
+            .map_err(|e| format!("Start fehlgeschlagen: {}", e))?;
+        #[cfg(windows)]
+        if let Some(ref guard) = job_guard
+            && !guard.assign_pid(spawned.id())
+            && !matches!(spawned.try_wait(), Ok(Some(_)))
+        {
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+            return Err(format!(
+                "Fail-Closed (RH-A02): MCP ChildJobGuard::assign_pid fehlgeschlagen für PID {}",
+                spawned.id()
+            ));
+        }
         let mut child_guard = ChildKillGuard {
             child: spawned,
             #[cfg(windows)]

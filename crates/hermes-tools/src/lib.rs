@@ -609,12 +609,34 @@ impl ToolExecutor {
         };
         sandbox::configure_unix_process_group(&mut process, &child_limits);
         let _ = sandbox::configure_windows_sandbox_env(&mut process, &child_limits);
-        let mut job_guard = sandbox::ChildJobGuard::new(&child_limits);
+        // RH-A02 (Fail-Closed): Job Object MUSS vor dem Spawn erzeugt werden.
+        #[cfg(windows)]
+        let job_guard = Some(
+            sandbox::ChildJobGuard::try_new(&child_limits)
+                .context("Fail-Closed (RH-A02): ChildJobGuard konnte nicht erstellt werden")?,
+        );
+        #[cfg(not(windows))]
+        let mut job_guard = Some(
+            sandbox::ChildJobGuard::try_new(&child_limits)
+                .context("Fail-Closed (RH-A02): ChildJobGuard konnte nicht erstellt werden")?,
+        );
 
         let mut child = process
             .spawn()
             .context("Fehler beim Starten des Befehls")?;
         let child_pid = child.id();
+        #[cfg(windows)]
+        if let (Some(g), Some(pid)) = (job_guard.as_ref(), child_pid)
+            && !g.assign_pid(pid)
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            anyhow::bail!(
+                "Fail-Closed (RH-A02): ChildJobGuard::assign_pid fehlgeschlagen für PID {pid} — Kindprozess abgebrochen"
+            );
+        }
+        #[cfg(not(windows))]
         if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
             let _ = g.assign_pid(pid);
         }

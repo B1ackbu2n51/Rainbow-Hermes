@@ -153,7 +153,16 @@ fn start_kernel_with_limits(
         .env("PYTHONIOENCODING", "utf-8");
     crate::sanitize_child_env(&mut cmd);
     crate::sandbox::configure_unix_process_group(&mut cmd, limits);
-    let mut job_guard = crate::sandbox::ChildJobGuard::new(limits);
+    #[cfg(windows)]
+    let job_guard = Some(
+        crate::sandbox::ChildJobGuard::try_new(limits)
+            .map_err(|e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"))?,
+    );
+    #[cfg(not(windows))]
+    let mut job_guard = Some(
+        crate::sandbox::ChildJobGuard::try_new(limits)
+            .map_err(|e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"))?,
+    );
     if let Some(ref pdir) = limits.project_dir
         && std::path::Path::new(pdir).is_dir()
     {
@@ -171,6 +180,17 @@ fn start_kernel_with_limits(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("Python-Kernel-Start fehlgeschlagen: {}", e))?;
+    #[cfg(windows)]
+    if let (Some(g), Some(pid)) = (job_guard.as_ref(), child.id())
+        && !g.assign_pid(pid)
+        && !matches!(child.try_wait(), Ok(Some(_)))
+    {
+        let _ = child.start_kill();
+        anyhow::bail!(
+            "Fail-Closed (RH-A02): ChildJobGuard::assign_pid für Python-Kernel PID {pid} fehlgeschlagen"
+        );
+    }
+    #[cfg(not(windows))]
     if let (Some(g), Some(pid)) = (job_guard.as_mut(), child.id()) {
         let _ = g.assign_pid(pid);
     }

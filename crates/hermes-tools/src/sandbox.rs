@@ -564,10 +564,13 @@ mod win_job {
     unsafe impl Sync for ChildJobGuard {}
 
     impl ChildJobGuard {
-        pub fn new(limits: &SandboxLimits) -> Option<Self> {
+        /// RH-A02 (Fail-Closed): Erstellt und konfiguriert ein Windows Job Object verbindlich.
+        /// Scheitert `CreateJobObjectW` oder `SetInformationJobObject`, wird ein `Err` geliefert,
+        /// sodass kein ungesandboxter Kindprozess gestartet wird.
+        pub fn try_new(limits: &SandboxLimits) -> std::io::Result<Self> {
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle == 0 || handle == -1 {
-                return None;
+                return Err(std::io::Error::last_os_error());
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -597,8 +600,9 @@ mod win_job {
                 )
             };
             if ok == 0 {
+                let err = std::io::Error::last_os_error();
                 unsafe { CloseHandle(handle) };
-                return None;
+                return Err(err);
             }
 
             let ui_info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
@@ -619,11 +623,15 @@ mod win_job {
                 )
             } != 0;
 
-            Some(Self {
+            Ok(Self {
                 handle,
                 ui_restrictions_applied,
                 active_process_limit: effective_max_procs,
             })
+        }
+
+        pub fn new(limits: &SandboxLimits) -> Option<Self> {
+            Self::try_new(limits).ok()
         }
 
         pub fn ui_restrictions_applied(&self) -> bool {
@@ -1155,7 +1163,13 @@ pub mod win_restricted_token {
         let token_guard = OwnedTokenHandle::from_raw(raw_token)
             .ok_or_else(|| std::io::Error::other("CreateRestrictedToken returned invalid handle"))?;
 
-        let job_guard = super::ChildJobGuard::new(limits);
+        // RH-A02 (Fail-Closed): Job Object MUSS erstellt werden, sonst wird kein Kindprozess gestartet.
+        let job_guard = super::ChildJobGuard::try_new(limits).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Fail-Closed (RH-A02): ChildJobGuard creation failed: {e}"),
+            )
+        })?;
 
         let (stdout_read, stdout_write) = create_pipe_pair(false, true)?;
         let (stderr_read, stderr_write) = create_pipe_pair(false, true)?;
@@ -1211,20 +1225,18 @@ pub mod win_restricted_token {
         let thread_guard = OwnedTokenHandle::from_raw(pi.hThread)
             .ok_or_else(|| std::io::Error::other("CreateProcessAsUserW returned invalid thread handle"))?;
 
-        // Zero-Race: Prozess dem ChildJobGuard zuweisen, BEVOR der Hauptthread läuft.
-        let mut job_assigned = false;
-        if let Some(ref jg) = job_guard {
-            if !jg.assign_handle(proc_guard.raw()) {
-                unsafe {
-                    TerminateProcess(proc_guard.raw(), 1);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "AssignProcessToJobObject failed on suspended restricted child (fail-closed)",
-                ));
+        // Zero-Race + RH-A02 (Fail-Closed): Prozess MUSS dem ChildJobGuard zugewiesen werden,
+        // BEVOR der Hauptthread läuft.
+        if !job_guard.assign_handle(proc_guard.raw()) {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
             }
-            job_assigned = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Fail-Closed (RH-A02): AssignProcessToJobObject failed on suspended restricted child",
+            ));
         }
+        let job_assigned = true;
 
         let resume_rc = unsafe { ResumeThread(thread_guard.raw()) };
         if resume_rc == u32::MAX {
@@ -1277,8 +1289,12 @@ pub struct ChildJobGuard {
 
 #[cfg(not(windows))]
 impl ChildJobGuard {
-    pub fn new(_limits: &SandboxLimits) -> Option<Self> {
-        Some(Self { pid: None })
+    pub fn try_new(_limits: &SandboxLimits) -> std::io::Result<Self> {
+        Ok(Self { pid: None })
+    }
+
+    pub fn new(limits: &SandboxLimits) -> Option<Self> {
+        Self::try_new(limits).ok()
     }
 
     pub fn ui_restrictions_applied(&self) -> bool {
@@ -1352,9 +1368,17 @@ pub fn configure_windows_sandbox_env(
     Some(sandbox_root)
 }
 
+/// RH-A05: Minimale Linux-Gerätedateien für Landlock-Sandboxes (niemals pauschales RW auf `/dev`).
+pub const MINIMAL_LINUX_RW_DEV_FILES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/urandom",
+    "/dev/random",
+];
+
 #[cfg(target_os = "linux")]
 mod linux_landlock {
-    use super::SandboxLimits;
+    use super::{MINIMAL_LINUX_RW_DEV_FILES, SandboxLimits};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -1381,6 +1405,9 @@ mod linux_landlock {
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     // EXECUTE (1<<0) | READ_FILE (1<<2) | READ_DIR (1<<3) — benötigt, um /bin/bash & Shared-Libs auszuführen.
     const ACCESS_FS_RX: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+    // RH-A05: Reine Datei-/Device-RW-Rechte (WRITE_FILE 1<<1 | READ_FILE 1<<2 — keine Directory-Bits,
+    // sonst lehnt der Linux-Kernel Charaktergeräte wie /dev/null mit EINVAL ab).
+    const ACCESS_FS_FILE_RW: u64 = (1 << 1) | (1 << 2);
     // Alle 13 Landlock ABI v1 Dateisystem-Rechte (Bits 0..=12), kompatibel mit Kernel >= 5.13.
     const ACCESS_FS_RW_V1: u64 = (1 << 13) - 1;
     // Landlock ABI v4 Netzwerk-Rechte (Kernel >= 6.7): BIND_TCP (1<<0) | CONNECT_TCP (1<<1).
@@ -1409,27 +1436,38 @@ mod linux_landlock {
     pub struct PreparedLandlock {
         ro_cstrs: Vec<CString>,
         rw_cstrs: Vec<CString>,
+        rw_file_cstrs: Vec<CString>,
         block_tcp_network: bool,
     }
 
     impl PreparedLandlock {
         pub fn from_slices_with_net(
-            rw_dirs: &[&Path],
+            rw_paths: &[&Path],
             ro_dirs: &[&Path],
             block_tcp_network: bool,
         ) -> Self {
-            let to_cstrs = |dirs: &[&Path]| -> Vec<CString> {
-                let mut out = Vec::with_capacity(dirs.len());
-                for p in dirs {
-                    if let Ok(cs) = CString::new(p.as_os_str().as_bytes()) {
-                        out.push(cs);
-                    }
+            let mut ro_cstrs = Vec::with_capacity(ro_dirs.len());
+            for p in ro_dirs {
+                if let Ok(cs) = CString::new(p.as_os_str().as_bytes()) {
+                    ro_cstrs.push(cs);
                 }
-                out
-            };
+            }
+            let mut rw_cstrs = Vec::with_capacity(rw_paths.len());
+            let mut rw_file_cstrs = Vec::new();
+            for p in rw_paths {
+                let Ok(cs) = CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                if p.is_dir() {
+                    rw_cstrs.push(cs);
+                } else if p.exists() {
+                    rw_file_cstrs.push(cs);
+                }
+            }
             Self {
-                ro_cstrs: to_cstrs(ro_dirs),
-                rw_cstrs: to_cstrs(rw_dirs),
+                ro_cstrs,
+                rw_cstrs,
+                rw_file_cstrs,
                 block_tcp_network,
             }
         }
@@ -1459,12 +1497,13 @@ mod linux_landlock {
                     ro_cstrs.push(cs);
                 }
             }
-            // Projektverzeichnis + temporäre/Device-Pfade lesend+schreibend.
+            // Projektverzeichnis + temporäre Pfade lesend+schreibend; RH-A05: nur minimale /dev-Knoten
+            // (statt vollständigem `/dev`), damit kein Zugriff auf /dev/shm, /dev/mem o. Ä. entsteht.
             let mut rw_cstrs = Vec::new();
             if let Ok(cs) = CString::new(canon_proj.as_os_str().as_bytes()) {
                 rw_cstrs.push(cs);
             }
-            for rw_dir in ["/tmp", "/var/tmp", "/dev"] {
+            for rw_dir in ["/tmp", "/var/tmp"] {
                 let p = Path::new(rw_dir);
                 if p.is_dir()
                     && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
@@ -1472,9 +1511,19 @@ mod linux_landlock {
                     rw_cstrs.push(cs);
                 }
             }
+            let mut rw_file_cstrs = Vec::new();
+            for dev_file in MINIMAL_LINUX_RW_DEV_FILES {
+                let p = Path::new(dev_file);
+                if p.exists()
+                    && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
+                {
+                    rw_file_cstrs.push(cs);
+                }
+            }
             Some(Self {
                 ro_cstrs,
                 rw_cstrs,
+                rw_file_cstrs,
                 block_tcp_network: !limits.allow_network,
             })
         }
@@ -1554,7 +1603,10 @@ mod linux_landlock {
                 true
             };
 
-            if !add_list(&self.ro_cstrs, ACCESS_FS_RX) || !add_list(&self.rw_cstrs, ACCESS_FS_RW_V1) {
+            if !add_list(&self.ro_cstrs, ACCESS_FS_RX)
+                || !add_list(&self.rw_cstrs, ACCESS_FS_RW_V1)
+                || !add_list(&self.rw_file_cstrs, ACCESS_FS_FILE_RW)
+            {
                 unsafe { libc::close(ruleset_fd) };
                 return false;
             }
@@ -1589,26 +1641,68 @@ pub fn linux_landlock_abi_version() -> Option<i32> {
     }
 }
 
+/// RH-A05 (Fail-Closed): Wendet `setpgid(0, 0)`, optionales `RLIMIT_AS` und optionales `RLIMIT_NPROC`
+/// im Kindprozess (`pre_exec`) an und prüft JEDEN Rückgabewert strikt auf Fehler.
+#[cfg(unix)]
+fn apply_unix_rlimits_in_child(
+    mem_bytes: Option<u64>,
+    max_processes: Option<u32>,
+) -> std::io::Result<()> {
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if let Some(bytes) = mem_bytes {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = (bytes as libc::rlim_t).min(cur.rlim_max);
+        let lim = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: target,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if let Some(procs) = max_processes.filter(|&p| p > 0) {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut cur) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = (procs as libc::rlim_t).min(cur.rlim_max);
+        let lim = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: target,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Konfiguriert Unix-Kindprozesse in einer eigenen Process-Group (`setpgid(0, 0)`),
-/// setzt optionales `RLIMIT_AS` und wendet unter Linux im Modus `project` Landlock LSM in `pre_exec` an.
+/// setzt optionales `RLIMIT_AS` & `RLIMIT_NPROC` fail-closed und wendet unter Linux im Modus
+/// `project` Landlock LSM (mit minimalen `/dev`-Geräteknoten) in `pre_exec` an.
 #[cfg(unix)]
 pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &SandboxLimits) {
     let mem_bytes = limits
         .max_memory_mb
         .filter(|&m| m > 0)
         .map(|m| m.saturating_mul(1024 * 1024));
+    let max_processes = limits.max_processes.filter(|&p| p > 0);
     #[cfg(target_os = "linux")]
     let prepared_landlock = linux_landlock::PreparedLandlock::from_limits(limits);
     unsafe {
         cmd.pre_exec(move || {
-            libc::setpgid(0, 0);
-            if let Some(bytes) = mem_bytes {
-                let lim = libc::rlimit {
-                    rlim_cur: bytes as libc::rlim_t,
-                    rlim_max: bytes as libc::rlim_t,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
-            }
+            apply_unix_rlimits_in_child(mem_bytes, max_processes)?;
             #[cfg(target_os = "linux")]
             if let Some(ref ll) = prepared_landlock
                 && !ll.apply_in_child()
@@ -1711,7 +1805,7 @@ pub fn apply_linux_landlock_with_net(
 }
 
 /// Konfiguriert einen Unix-Kindprozess (z. B. Plugin-Subprozess für RH-002) mit eigener
-/// Process-Group (`setpgid`), `RLIMIT_AS` sowie benutzerdefinierten Linux-Landlock-Pfaden
+/// Process-Group (`setpgid`), fail-closed `RLIMIT_AS` sowie benutzerdefinierten Linux-Landlock-Pfaden
 /// (`ro_dirs`, `rw_dirs`) und optionaler ABI-v4-TCP-Netzwerksperre (`block_tcp_network`).
 #[cfg(unix)]
 pub fn configure_unix_custom_sandbox(
@@ -1721,9 +1815,31 @@ pub fn configure_unix_custom_sandbox(
     ro_dirs: &[PathBuf],
     block_tcp_network: bool,
 ) {
+    configure_unix_custom_sandbox_with_limits(
+        cmd,
+        max_memory_mb,
+        None,
+        rw_dirs,
+        ro_dirs,
+        block_tcp_network,
+    );
+}
+
+/// RH-A05: Erweiterte Variante von [`configure_unix_custom_sandbox`] mit zusätzlichem fail-closed
+/// `RLIMIT_NPROC` (`max_processes`).
+#[cfg(unix)]
+pub fn configure_unix_custom_sandbox_with_limits(
+    cmd: &mut tokio::process::Command,
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+    rw_dirs: &[PathBuf],
+    ro_dirs: &[PathBuf],
+    block_tcp_network: bool,
+) {
     let mem_bytes = max_memory_mb
         .filter(|&m| m > 0)
         .map(|m| m.saturating_mul(1024 * 1024));
+    let max_procs = max_processes.filter(|&p| p > 0);
     #[cfg(target_os = "linux")]
     let prepared_landlock = if linux_landlock::abi_version().is_some() {
         let rw_refs: Vec<&Path> = rw_dirs.iter().map(PathBuf::as_path).collect();
@@ -1740,14 +1856,7 @@ pub fn configure_unix_custom_sandbox(
     let _ = (rw_dirs, ro_dirs, block_tcp_network);
     unsafe {
         cmd.pre_exec(move || {
-            libc::setpgid(0, 0);
-            if let Some(bytes) = mem_bytes {
-                let lim = libc::rlimit {
-                    rlim_cur: bytes as libc::rlim_t,
-                    rlim_max: bytes as libc::rlim_t,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
-            }
+            apply_unix_rlimits_in_child(mem_bytes, max_procs)?;
             #[cfg(target_os = "linux")]
             if let Some(ref ll) = prepared_landlock
                 && !ll.apply_in_child()
@@ -1762,10 +1871,79 @@ pub fn configure_unix_custom_sandbox(
     }
 }
 
+/// RH-A04 / RH-A05: Synchrones Pendant für `std::process::Command` (z. B. Stdio-MCP-Server):
+/// fail-closed `setpgid`, `RLIMIT_AS`, `RLIMIT_NPROC` sowie Linux Landlock FS + ABI v4 TCP-Sperre.
+#[cfg(unix)]
+pub fn configure_std_unix_custom_sandbox(
+    cmd: &mut std::process::Command,
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+    rw_dirs: &[PathBuf],
+    ro_dirs: &[PathBuf],
+    block_tcp_network: bool,
+) {
+    use std::os::unix::process::CommandExt;
+    let mem_bytes = max_memory_mb
+        .filter(|&m| m > 0)
+        .map(|m| m.saturating_mul(1024 * 1024));
+    let max_procs = max_processes.filter(|&p| p > 0);
+    #[cfg(target_os = "linux")]
+    let prepared_landlock = if linux_landlock::abi_version().is_some() && (!rw_dirs.is_empty() || !ro_dirs.is_empty()) {
+        let rw_refs: Vec<&Path> = rw_dirs.iter().map(PathBuf::as_path).collect();
+        let ro_refs: Vec<&Path> = ro_dirs.iter().map(PathBuf::as_path).collect();
+        Some(linux_landlock::PreparedLandlock::from_slices_with_net(
+            &rw_refs,
+            &ro_refs,
+            block_tcp_network,
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (rw_dirs, ro_dirs, block_tcp_network);
+    unsafe {
+        cmd.pre_exec(move || {
+            apply_unix_rlimits_in_child(mem_bytes, max_procs)?;
+            #[cfg(target_os = "linux")]
+            if let Some(ref ll) = prepared_landlock
+                && !ll.apply_in_child()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Landlock LSM restriction failed in std child pre_exec (fail-closed)",
+                ));
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(not(unix))]
 pub fn configure_unix_custom_sandbox(
     _cmd: &mut tokio::process::Command,
     _max_memory_mb: Option<u64>,
+    _rw_dirs: &[PathBuf],
+    _ro_dirs: &[PathBuf],
+    _block_tcp_network: bool,
+) {
+}
+
+#[cfg(not(unix))]
+pub fn configure_unix_custom_sandbox_with_limits(
+    _cmd: &mut tokio::process::Command,
+    _max_memory_mb: Option<u64>,
+    _max_processes: Option<u32>,
+    _rw_dirs: &[PathBuf],
+    _ro_dirs: &[PathBuf],
+    _block_tcp_network: bool,
+) {
+}
+
+#[cfg(not(unix))]
+pub fn configure_std_unix_custom_sandbox(
+    _cmd: &mut std::process::Command,
+    _max_memory_mb: Option<u64>,
+    _max_processes: Option<u32>,
     _rw_dirs: &[PathBuf],
     _ro_dirs: &[PathBuf],
     _block_tcp_network: bool,
@@ -2248,5 +2426,92 @@ mod tests {
             let _ = std::fs::remove_file(&outside_secret_path);
             let _ = std::fs::remove_dir_all(&proj_fs);
         }
+    }
+
+    #[test]
+    fn rh_a02_child_job_guard_try_new_is_fail_closed_and_enforces_limits() {
+        let limits = SandboxLimits {
+            max_memory_mb: Some(512),
+            max_processes: Some(16),
+            sandbox_mode: Some("project".to_string()),
+            ..Default::default()
+        };
+        let guard = ChildJobGuard::try_new(&limits)
+            .expect("RH-A02: ChildJobGuard::try_new must succeed on host");
+        #[cfg(windows)]
+        {
+            assert!(guard.ui_restrictions_applied());
+            assert_eq!(guard.active_process_limit(), Some(16));
+            assert!(
+                !guard.assign_pid(u32::MAX),
+                "RH-A02: invalid PID must return false so callers fail-closed"
+            );
+        }
+        drop(guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rh_a05_linux_landlock_grants_minimal_dev_nodes_and_enforces_rlimit_nproc() {
+        let proj = std::env::temp_dir().join(format!(
+            "hermes-rha05-ll-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+
+        let mut limits = SandboxLimits::default()
+            .with_project_sandbox("project", proj.clone())
+            .with_network_allowed(false);
+        limits.max_processes = Some(64);
+        limits.max_memory_mb = Some(512);
+
+        // 1. Minimal /dev nodes (/dev/null, /dev/urandom) MUST still work AND ulimit -u MUST reflect max_processes.
+        let ok_res = crate::ToolExecutor::execute_sandboxed_command(
+            "echo ok > /dev/null && head -c 4 /dev/urandom | wc -c && ulimit -u",
+            Some(&proj_str),
+            &SandboxBackend::Os,
+            &limits,
+            10,
+        )
+        .await
+        .expect("sandboxed child with minimal /dev & RLIMIT_NPROC must run");
+        assert_eq!(
+            ok_res.exit_code, 0,
+            "RH-A05: minimal /dev nodes & RLIMIT_NPROC child failed: {}",
+            ok_res.output
+        );
+        let lines: Vec<&str> = ok_res.output.lines().map(str::trim).collect();
+        assert!(
+            lines.iter().any(|l| *l == "4"),
+            "expected 4 bytes from /dev/urandom: {:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|l| l.parse::<u32>().is_ok_and(|n| n <= 64)),
+            "RH-A05: expected RLIMIT_NPROC (ulimit -u) <= 64, got: {:?}",
+            lines
+        );
+
+        // 2. Writing to /dev/shm (which is NOT in MINIMAL_LINUX_RW_DEV_FILES) MUST be denied by Landlock.
+        if linux_landlock_abi_version().is_some() && Path::new("/dev/shm").is_dir() {
+            let shm_probe = format!("/dev/shm/hermes-rha05-{}.tmp", uuid::Uuid::new_v4());
+            let shm_res = crate::ToolExecutor::execute_sandboxed_command(
+                &format!("echo denied > '{shm_probe}'"),
+                Some(&proj_str),
+                &SandboxBackend::Os,
+                &limits,
+                10,
+            )
+            .await
+            .expect("child should execute and be denied writing /dev/shm");
+            let _ = std::fs::remove_file(&shm_probe);
+            assert_ne!(
+                shm_res.exit_code, 0,
+                "RH-A05: Landlock must deny /dev/shm write when only minimal /dev nodes are granted: {}",
+                shm_res.output
+            );
+        }
+        let _ = std::fs::remove_dir_all(&proj);
     }
 }

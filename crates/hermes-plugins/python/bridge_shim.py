@@ -126,6 +126,8 @@ _SUBPROCESS_AUDIT_EVENTS = frozenset({
     "os.posix_spawn",
     "os.spawn",
     "os.exec",
+    "os.fork",
+    "os.forkpty",
 })
 
 _FS_WRITE_EVENTS = frozenset({
