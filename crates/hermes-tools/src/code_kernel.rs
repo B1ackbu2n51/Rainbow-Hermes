@@ -203,6 +203,8 @@ async fn ensure_kernel_for_session_with_limits(
     python: &str,
     limits: &crate::sandbox::SandboxLimits,
 ) -> anyhow::Result<()> {
+    // F-02 (Fail-Closed): Unbekannter `permissions.sandbox_mode` lehnt den Kernel-Start ab.
+    limits.validate().map_err(|e| anyhow::anyhow!(e))?;
     let k_lock = session_kernel_mutex(session_id).await;
     let mut guard = k_lock.lock().await;
     let alive = if let Some(s) = guard.as_mut() {
@@ -315,6 +317,7 @@ pub async fn execute_code_with_limits(
     timeout_secs: u64,
     limits: &crate::sandbox::SandboxLimits,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    limits.validate().map_err(|e| anyhow::anyhow!(e))?;
     let python = find_python().ok_or_else(|| {
         anyhow::anyhow!("Kein Python-Interpreter gefunden (python/python3 nicht auf PATH)")
     })?;
@@ -497,5 +500,28 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
 
         reset_kernel_for_session("sess-iso-a").await;
         reset_kernel_for_session("sess-iso-b").await;
+    }
+
+    #[tokio::test]
+    async fn test_kernel_rejects_unknown_sandbox_mode_fail_closed() {
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.sandbox_mode".into(), "projct".into());
+        let limits = crate::sandbox::SandboxLimits::from_configs(&cfg);
+
+        let err_ensure = ensure_kernel_for_session_with_limits("sess-f02-bad", "python", &limits)
+            .await
+            .expect_err("unknown sandbox_mode must fail closed in ensure_kernel_for_session_with_limits");
+        assert!(
+            err_ensure.to_string().contains("projct"),
+            "error should mention invalid mode: {err_ensure}"
+        );
+
+        let err_exec = execute_code_with_limits("sess-f02-bad", "print(1)", false, 5, &limits)
+            .await
+            .expect_err("unknown sandbox_mode must fail closed in execute_code_with_limits");
+        assert!(
+            err_exec.to_string().contains("projct"),
+            "error should mention invalid mode: {err_exec}"
+        );
     }
 }

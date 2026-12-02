@@ -108,7 +108,9 @@
                         { key: 'approvals.timeout', label: 'Approval Timeout', hint: 'Wartezeit für manuelle Freigaben in Sekunden.', type: 'number', def: '120' },
                         { key: 'command_allowlist', label: 'Command Allowlist', hint: 'Kommaseparierte Liste immer erlaubter Befehle.', type: 'text', def: 'git status, cargo test, dir, ls' }
                     ]},
-                    { id: 'privacy', title: 'Datenschutz & Privatsphäre', fields: [
+                    { id: 'privacy', title: 'Datenschutz & Privatsphäre', keywords: 'security profile strict standard prompt guard fail_closed fail-closed schutz', fields: [
+                        { key: 'security.profile', label: 'Sicherheitsprofil (Prompt Guard Fail-Closed)', hint: 'Wähle "strict", um strikten Fail-Closed-Schutz für Prompt Guard 2 direkt in den Einstellungen zu aktivieren (blockiert/quarantäniert unvertrauenswürdige Tool-Ausgaben bei fehlendem Modell oder Chunk-Überlauf), oder "standard" für ausgewogenen Alltagsschutz.', type: 'select', options: ['standard', 'strict'], def: 'standard' },
+                        { key: 'security.prompt_guard.fail_closed', label: 'Prompt Guard Fail-Closed (Effektiver Status & CLI-Override)', hint: 'Im Sicherheitsprofil "strict" ist Fail-Closed automatisch aktiv. Das explizite Einzel-Flag ist Zero-Trust CLI-geschützt — nutze das Sicherheitsprofil oben für die bequeme Aktivierung über die Einstellungen.', type: 'boolean', def: false, cliOnly: true },
                         { key: 'security.redact_secrets', label: 'Redact Secrets', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
                         { key: 'security.allow_private_urls', label: 'Allow Private URLs', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
                         { key: 'security.encrypt_secrets', label: 'At-Rest Schlüssel-Verschlüsselung (DPAPI / AEAD + OS-Keyring)', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
@@ -354,8 +356,57 @@
         ];
     }
 
+    function resolveFailClosedStatus(cfg) {
+        const map = (cfg && typeof cfg === 'object') ? cfg : {};
+        const rawProfile = String(map['security.profile'] || 'standard').trim().toLowerCase();
+        const profile = rawProfile === 'strict' ? 'strict' : 'standard';
+        const rawExplicit = map['security.prompt_guard.fail_closed'];
+        const explicitFailClosed = rawExplicit === true
+            || String(rawExplicit || '').trim().toLowerCase() === 'true'
+            || String(rawExplicit || '').trim() === '1';
+        const effectiveFailClosed = profile === 'strict' || explicitFailClosed;
+        const reason = explicitFailClosed && profile === 'strict'
+            ? 'Profil "strict" + CLI-Override'
+            : profile === 'strict'
+                ? 'Sicherheitsprofil "strict"'
+                : explicitFailClosed
+                    ? 'CLI-Override (security.prompt_guard.fail_closed=true)'
+                    : 'Standardprofil (Fail-Open)';
+        return {
+            profile,
+            explicitFailClosed,
+            effectiveFailClosed,
+            reason,
+        };
+    }
+
+    function formatFailClosedBadge(cfg) {
+        const st = resolveFailClosedStatus(cfg);
+        return st.effectiveFailClosed
+            ? {
+                active: true,
+                text: `🔒 Effektiv: Fail-Closed AKTIV (${st.reason})`,
+                bg: 'rgba(34,197,94,0.16)',
+                color: '#4ade80',
+                status: st,
+            }
+            : {
+                active: false,
+                text: `⚠ Effektiv: Fail-Open (${st.reason})`,
+                bg: 'rgba(245,158,11,0.14)',
+                color: '#fbbf24',
+                status: st,
+            };
+    }
+
+    const securitySettingsApi = {
+        resolveFailClosedStatus,
+        formatFailClosedBadge,
+    };
+
     global.createSettingsSections = createSettingsSections;
+    global.HermesSecuritySettings = securitySettingsApi;
     if (typeof module !== 'undefined' && module.exports) {
-        module.exports = { createSettingsSections };
+        module.exports = { createSettingsSections, HermesSecuritySettings: securitySettingsApi };
     }
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -2378,8 +2378,16 @@ fn cmd_auth(action: AuthAction) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .thread_name("hermes-cli-rt")
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     hermes_state::runtime_log::init_tracing_subscriber();
     // Clap's ~52-subcommand tree exceeds Windows GNU's 2 MiB debug stack; parse on a 16 MiB stack.
     let cli = std::thread::Builder::new()

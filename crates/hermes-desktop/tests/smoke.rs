@@ -155,6 +155,41 @@ fn desktop_starts_and_serves_on_configured_port() {
     assert_eq!(msgs_code, 200, "GET /api/sessions/{{id}}/messages: {msgs_body}");
     assert!(msgs_body.contains("\"messages\""), "missing messages field: {msgs_body}");
 
+    // Regression for v0.4.0 0xc00000fd crash: requests with `X-Hermes-Profile: default`
+    // scope the default profile DB and invoke `profile_file` (memory API + chat/stream).
+    let (mem_code, mem_body) = http_request_with_headers(
+        port,
+        "GET",
+        "/api/memory/get?file=SOUL.md",
+        None,
+        tok,
+        &[("X-Hermes-Profile", "default")],
+    );
+    assert_eq!(mem_code, 200, "GET /api/memory/get with X-Hermes-Profile: default failed: {mem_body}");
+    assert!(mem_body.contains("\"ok\":true"), "memory/get body: {mem_body}");
+
+    let stream_payload = serde_json::json!({
+        "message": "ping",
+        "attachments": []
+    })
+    .to_string();
+    let (stream_code, stream_body) = http_request_with_headers(
+        port,
+        "POST",
+        "/api/sessions/smoke-default-prof/chat/stream",
+        Some(&stream_payload),
+        tok,
+        &[("X-Hermes-Profile", "default")],
+    );
+    assert_eq!(stream_code, 200, "POST /chat/stream with X-Hermes-Profile: default failed: {stream_body}");
+    assert!(
+        stream_body.contains("event: turn_started"),
+        "expected turn_started SSE frame: {stream_body}"
+    );
+    // Process must remain alive and responsive after the scoped default-profile chat turn.
+    let (after_code, after_body) = http_request(port, "GET", "/api/status", None, tok);
+    assert_eq!(after_code, 200, "gateway unresponsive after default-profile chat submit: {after_body}");
+
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -166,19 +201,34 @@ fn http_request(
     body: Option<&str>,
     bearer_token: Option<&str>,
 ) -> (u16, String) {
+    http_request_with_headers(port, method, path, body, bearer_token, &[])
+}
+
+fn http_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to gateway");
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let payload = body.unwrap_or("");
     let auth_header = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
+    let mut extras = String::new();
+    for (k, v) in extra_headers {
+        extras.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}{extras}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Connection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}{extras}Connection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).expect("send HTTP request");
     let mut raw = String::new();

@@ -13,6 +13,30 @@ use tokio::sync::broadcast;
 pub type DesktopBridgeFn = Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
 
 static DESKTOP_SHELL_BRIDGE: RwLock<Option<DesktopBridgeFn>> = RwLock::new(None);
+static DESKTOP_EVENT_TX: RwLock<Option<broadcast::Sender<String>>> = RwLock::new(None);
+
+/// Emits a typed `desktop_ui` event onto the authenticated gateway event bus (used by
+/// `hermes-desktop` for native menu actions and deep-link delivery without `WebviewWindow::eval`).
+pub fn emit_shell_event(event: &str, payload: &Value) -> bool {
+    let tx = DESKTOP_EVENT_TX
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(tx) = tx else {
+        return false;
+    };
+    tx.send(
+        json!({
+            "type": "desktop_ui",
+            "event": event,
+            "sid": "desktop-shell",
+            "payload": payload,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+        .to_string(),
+    )
+    .is_ok()
+}
 
 /// Registers the native desktop shell bridge callback for `/api/desktop/*` routes.
 pub fn register_desktop_bridge(handler: DesktopBridgeFn) {
@@ -56,10 +80,21 @@ fn map_bridge_result(res: Option<Result<Value, String>>, fallback: Value) -> Jso
     }
 }
 
+async fn invoke_desktop_bridge_async(
+    action: &'static str,
+    payload: Value,
+) -> Option<Result<Value, String>> {
+    // Offload native shell calls (e.g. WebView2 window creation) onto Tokio's blocking pool
+    // so HTTP bridge requests never stall Tokio's async worker threads.
+    tokio::task::spawn_blocking(move || invoke_desktop_bridge(action, payload))
+        .await
+        .unwrap_or_else(|e| Some(Err(format!("Desktop-Bridge-Task fehlgeschlagen: {e}"))))
+}
+
 /// `POST /api/desktop/window/open` — requests opening a native auxiliary desktop window.
 pub async fn desktop_window_open_handler(Json(body): Json<Value>) -> Json<Value> {
     map_bridge_result(
-        invoke_desktop_bridge("open_aux_window", body),
+        invoke_desktop_bridge_async("open_aux_window", body).await,
         json!({ "ok": false, "fallback": true }),
     )
 }
@@ -67,7 +102,7 @@ pub async fn desktop_window_open_handler(Json(body): Json<Value>) -> Json<Value>
 /// `POST /api/desktop/window/close` — requests closing a native auxiliary desktop window.
 pub async fn desktop_window_close_handler(Json(body): Json<Value>) -> Json<Value> {
     map_bridge_result(
-        invoke_desktop_bridge("close_aux_window", body),
+        invoke_desktop_bridge_async("close_aux_window", body).await,
         json!({ "ok": false, "fallback": true }),
     )
 }
@@ -75,7 +110,7 @@ pub async fn desktop_window_close_handler(Json(body): Json<Value>) -> Json<Value
 /// `POST /api/desktop/quick-relay` — relays a quick-prompt payload to the native desktop shell.
 pub async fn desktop_quick_relay_handler(Json(body): Json<Value>) -> Json<Value> {
     map_bridge_result(
-        invoke_desktop_bridge("relay_quick_prompt", body),
+        invoke_desktop_bridge_async("relay_quick_prompt", body).await,
         json!({ "ok": false, "fallback": true }),
     )
 }
@@ -83,7 +118,7 @@ pub async fn desktop_quick_relay_handler(Json(body): Json<Value>) -> Json<Value>
 /// `GET /api/desktop/info` — reports native shell metadata (or headless gateway-http fallback).
 pub async fn desktop_info_handler() -> Json<Value> {
     map_bridge_result(
-        invoke_desktop_bridge("get_desktop_info", json!({})),
+        invoke_desktop_bridge_async("get_desktop_info", json!({})).await,
         json!({ "ok": true, "native_shell": "gateway-http" }),
     )
 }
@@ -218,6 +253,9 @@ impl GatewayDesktopBridge {
     }
 
     pub fn install(state: Arc<GatewayDesktopState>, tx: broadcast::Sender<String>) {
+        *DESKTOP_EVENT_TX
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let emitter_state = Arc::clone(&state);
         let emitter_tx = tx.clone();
         hermes_tools::desktop_ui::set_desktop_emitter(Some(Arc::new(

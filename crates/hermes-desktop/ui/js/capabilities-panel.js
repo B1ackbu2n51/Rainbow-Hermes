@@ -467,7 +467,7 @@
 
     async function deleteSkill(skillName, archive) {
         const label = archive ? 'archivieren' : 'endgültig löschen';
-        if (!window.confirm(`Skill '${skillName}' wirklich ${label}?`)) return;
+        if (typeof global.hermesConfirm !== 'function' || !(await global.hermesConfirm(`Skill '${skillName}' wirklich ${label}?`, { title: archive ? 'Skill archivieren' : 'Skill löschen', okLabel: archive ? 'Archivieren' : 'Löschen', danger: !archive }))) return;
         try {
             const res = await fetch(`${base()}/api/skills/delete`, {
                 method: 'POST',
@@ -731,7 +731,7 @@
     }
 
     async function uninstallHubSkill(name) {
-        if (!window.confirm(`Hub-Skill '${name}' deinstallieren?`)) return;
+        if (typeof global.hermesConfirm !== 'function' || !(await global.hermesConfirm(`Hub-Skill '${name}' deinstallieren?`, { title: 'Hub-Skill deinstallieren', okLabel: 'Deinstallieren', danger: true }))) return;
         try {
             const res = await fetch(`${base()}/api/skills/hub/uninstall`, {
                 method: 'POST',
@@ -1358,7 +1358,7 @@
     }
 
     async function removeMcpServer(id) {
-        if (!window.confirm(`MCP-Server '${id}' wirklich entfernen?`)) return;
+        if (typeof global.hermesConfirm !== 'function' || !(await global.hermesConfirm(`MCP-Server '${id}' wirklich entfernen?`, { title: 'MCP-Server entfernen', okLabel: 'Entfernen', danger: true }))) return;
         await fetch(`${base()}/api/mcp/remove`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1866,7 +1866,7 @@
     }
 
     async function uninstallPlugin(id) {
-        if (!window.confirm(`Plugin '${id}' wirklich deinstallieren?`)) return;
+        if (typeof global.hermesConfirm !== 'function' || !(await global.hermesConfirm(`Plugin '${id}' wirklich deinstallieren?`, { title: 'Plugin deinstallieren', okLabel: 'Deinstallieren', danger: true }))) return;
         const res = await fetch(`${base()}/api/plugins/uninstall`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

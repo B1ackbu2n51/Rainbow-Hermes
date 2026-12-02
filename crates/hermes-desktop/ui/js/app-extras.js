@@ -1160,7 +1160,7 @@ window.createGoalFromPanel = createGoalFromPanel;
 
 async function goalAction(goalId, action) {
     if (!goalId) return;
-    if (action === 'delete' && !confirm(`Ziel '${goalId}' wirklich löschen?`)) return;
+    if (action === 'delete' && (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Ziel '${goalId}' wirklich löschen?`, { title: 'Ziel löschen', okLabel: 'Löschen', danger: true })))) return;
     try {
         const isDelete = action === 'delete';
         const url = isDelete
@@ -1352,10 +1352,10 @@ function initHudDrag() {
         const p = JSON.parse(localStorage.getItem('hermes_hud_pos') || 'null');
         if (p && typeof p.x === 'number' && typeof p.y === 'number') { hud.style.left = p.x + 'px'; hud.style.top = p.y + 'px'; hud.style.transform = 'none'; }
     } catch {}
-    let sx, sy, ox, oy, dragging = false;
+    let sx, sy, ox, oy, dragging = false, activePointerId = null;
     handle.addEventListener('pointerdown', e => {
         if (e.target && e.target.closest && e.target.closest('button, a, input, textarea, select')) return;
-        dragging = true; sx = e.clientX; sy = e.clientY;
+        dragging = true; activePointerId = e.pointerId; sx = e.clientX; sy = e.clientY;
         const r = hud.getBoundingClientRect(); ox = r.left; oy = r.top;
         hud.style.transform = 'none';
         try { handle.setPointerCapture(e.pointerId); } catch {}
@@ -1367,10 +1367,19 @@ function initHudDrag() {
         const ny = Math.max(0, Math.min(window.innerHeight - 60, oy + (e.clientY - sy)));
         hud.style.left = nx + 'px'; hud.style.top = ny + 'px';
     });
-    handle.addEventListener('pointerup', () => {
-        if (!dragging) return; dragging = false;
+    const finishHudDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        const pid = activePointerId;
+        activePointerId = null;
+        if (pid !== null && typeof handle.releasePointerCapture === 'function') {
+            try { handle.releasePointerCapture(pid); } catch {}
+        }
         try { localStorage.setItem('hermes_hud_pos', JSON.stringify({ x: parseFloat(hud.style.left) || 0, y: parseFloat(hud.style.top) || 0 })); } catch {}
-    });
+    };
+    handle.addEventListener('pointerup', finishHudDrag);
+    handle.addEventListener('pointercancel', finishHudDrag);
+    handle.addEventListener('lostpointercapture', finishHudDrag);
 }
 
 // ── WP-8.3a: Wake-Indicator (in-Fenster-Badge auf turn_started; ehrliche Seam: kein OS-Overlay — das ist WP-8.3b) ──
@@ -1626,7 +1635,7 @@ async function resetProviderHealth() {
                 }
             }, true);
             const markPointerActive = e => {
-                if (e.target && e.target.closest && e.target.closest('button, summary, a, input, select, textarea, [onclick], [role="button"]')) {
+                if (e.target && e.target.closest && e.target.closest('button, summary, a, input, select, textarea, [onclick], [data-on-click], [role="button"]')) {
                     window.__chatPointerActiveUntil = Date.now() + 550;
                 }
             };

@@ -282,6 +282,7 @@
             el.addEventListener('pointermove', onPointerMove);
             el.addEventListener('pointerup', finishDrag);
             el.addEventListener('pointercancel', finishDrag);
+            el.addEventListener('lostpointercapture', finishDrag);
             el.addEventListener('click', (e) => {
                 if (suppressNextClick) {
                     suppressNextClick = false;

@@ -101,7 +101,7 @@ impl StateDb {
 
     /// Liest alle aktiven Nachrichten einer Session in chronologischer Reihenfolge
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<Message>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             // COALESCE: Legacy-Zeilen ohne message_uid (vor der Spalte eingefügt) → Rowid als Fallback
             r#"SELECT COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp
@@ -162,7 +162,7 @@ impl StateDb {
 
     /// Liefert die Nachrichten einer Session mit ihren Integer-IDs (für Scroll-/Anker-Operationen).
     pub fn get_messages_with_ids(&self, session_id: &str) -> Result<Vec<(i64, Message)>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             // COALESCE: Legacy-Zeilen ohne message_uid (vor der Spalte eingefügt) → Rowid als Fallback
             r#"SELECT id, COALESCE(message_uid, CAST(id AS TEXT)), role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp
@@ -239,7 +239,7 @@ impl StateDb {
         &self,
         session_id: &str,
     ) -> Result<std::collections::HashMap<i64, MessageMeta>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, model, prompt_tokens, completion_tokens, tps
              FROM messages
@@ -310,7 +310,7 @@ impl StateDb {
 
     /// Phase 2.3: Listet die Checkpoints einer Session (neueste zuerst).
     pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<Checkpoint>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, label, last_message_rowid, message_count, created_at FROM checkpoints WHERE session_id = ?1 ORDER BY id DESC",
         )?;
@@ -437,7 +437,7 @@ impl StateDb {
 
     /// Liest eine Delegation aus (None = unbekannt).
     pub fn get_delegation(&self, id: &str) -> Result<Option<Delegation>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row = conn
             .query_row(
                 r#"SELECT id, parent_session_id, child_session_id, goal, context, status, result_summary, error, created_at, finished_at
@@ -464,7 +464,7 @@ impl StateDb {
 
     /// Alle Delegationen einer Parent-Session (neueste zuerst).
     pub fn list_delegations(&self, parent_session_id: &str) -> Result<Vec<Delegation>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             r#"SELECT id, parent_session_id, child_session_id, goal, context, status, result_summary, error, created_at, finished_at
                FROM async_delegations WHERE parent_session_id = ?1 ORDER BY created_at DESC"#,
@@ -531,7 +531,7 @@ impl StateDb {
 
     /// Liest einen Ledger-Eintrag aus (None = unbekannt).
     pub fn get_platform_delivery(&self, id: &str) -> Result<Option<PlatformDelivery>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row = conn
             .query_row(
                 r#"SELECT id, platform, chat_id, user_id, content, status, error, created_at, delivered_at
@@ -562,7 +562,7 @@ impl StateDb {
         chat_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<PlatformDelivery>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let limit = limit.clamp(1, 200);
         let mut out = Vec::new();
         if let Some(chat) = chat_id {
@@ -615,7 +615,7 @@ impl StateDb {
 
     /// Liefert die gespeicherte Antwort zu einem Idempotency-Key (falls vorhanden).
     pub fn get_idempotent_response(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt =
             conn.prepare("SELECT response_json FROM idempotency_keys WHERE idempotency_key = ?1")?;
         let mut rows = stmt.query_map(params![key], |row| row.get::<_, String>(0))?;

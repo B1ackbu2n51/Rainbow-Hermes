@@ -1670,7 +1670,7 @@ async fn pg2_01_turn_loop_quarantines_foreign_fs_read_injection_and_preserves_fa
     let _ = db.set_config("custom.endpoint.url", &format!("http://{addr}/v1"));
     let _ = db.set_config("model", "mock-pg2");
     let _ = db.set_config("terminal.cwd", &tmp_ws.0.display().to_string());
-    let _ = db.set_config("permissions.sandbox_mode", "off");
+    let _ = db.set_config("permissions.sandbox_mode", "unrestricted");
     let _ = db.set_config("security.approval_mode", "auto");
     let _ = db.set_config("security.prompt_guard.enabled", "true");
     let _ = db.set_config("security.prompt_guard.variant", "86m");

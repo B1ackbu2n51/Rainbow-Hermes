@@ -530,6 +530,22 @@ impl AgentLoop {
         config_overrides: &std::collections::HashMap<String, String>,
         attachments: &[hermes_types::Attachment],
     ) -> Result<TurnOutput> {
+        Box::pin(self.run_turn_with_overrides_and_attachments_inner(
+            session_id,
+            user_prompt,
+            config_overrides,
+            attachments,
+        ))
+        .await
+    }
+
+    async fn run_turn_with_overrides_and_attachments_inner(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        config_overrides: &std::collections::HashMap<String, String>,
+        attachments: &[hermes_types::Attachment],
+    ) -> Result<TurnOutput> {
         // Phase 2.4: Aktiven Turn registrieren (Stop/Steering);
         // Drop-Reihenfolge: `turn_guard` trägt den Turn zuerst aus, danach sichert `steer_drain_guard`
         // alle bis dahin ungelesenen Live-Steer-Nachrichten zurück in `session_inbox`.

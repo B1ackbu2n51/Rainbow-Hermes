@@ -695,11 +695,15 @@ fn removal_blocked(tree: &Path) -> Option<String> {
     None
 }
 
-/// Verzeichnisgröße in MB (best-effort, mit Eintrags-Cap).
+/// Verzeichnisgröße in MB (best-effort, mit Eintrags- & Tiefen-Cap, ohne Symlink-Verfolgung).
 fn dir_size_mb(dir: &Path) -> Option<u64> {
+    const MAX_DEPTH: usize = 32;
     let mut total = 0u64;
     let mut entries = 0u32;
-    fn walk(dir: &Path, total: &mut u64, entries: &mut u32) -> bool {
+    fn walk(dir: &Path, depth: usize, total: &mut u64, entries: &mut u32) -> bool {
+        if depth >= MAX_DEPTH {
+            return true;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else { return true };
         for e in rd.flatten() {
             *entries += 1;
@@ -707,15 +711,23 @@ fn dir_size_mb(dir: &Path) -> Option<u64> {
                 return false; // Cap → None ("?")
             }
             let p = e.path();
-            if p.is_dir() {
-                walk(&p, total, entries);
-            } else if let Ok(md) = e.metadata() {
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                continue;
+            }
+            if md.is_dir() {
+                if !walk(&p, depth + 1, total, entries) {
+                    return false;
+                }
+            } else if md.is_file() {
                 *total += md.len();
             }
         }
         true
     }
-    if !walk(dir, &mut total, &mut entries) {
+    if !walk(dir, 0, &mut total, &mut entries) {
         return None;
     }
     Some(total / (1024 * 1024))
@@ -995,21 +1007,24 @@ fn archive_root() -> PathBuf {
     hermes_home().join("worktree-archive")
 }
 
-/// Untracked-Dateien eines Trees in ein Verzeichnis kopieren.
+/// Untracked-Dateien eines Trees in ein Verzeichnis kopieren (überspringt Symlinks).
 fn copy_untracked(tree: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     for rel in untracked_files(tree) {
         let src = tree.join(&rel);
-        if !src.exists() {
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
         let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if src.is_dir() {
+        if meta.is_dir() {
             copy_dir_recursive(&src, &target)?;
-        } else {
+        } else if meta.is_file() {
             std::fs::copy(&src, &target)?;
         }
     }
@@ -1017,12 +1032,26 @@ fn copy_untracked(tree: &Path, dest: &Path) -> Result<()> {
 }
 
 fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
+    copy_dir_recursive_inner(src, dest, 0)
+}
+
+fn copy_dir_recursive_inner(src: &Path, dest: &Path, depth: usize) -> Result<()> {
+    const MAX_DEPTH: usize = 32;
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
     std::fs::create_dir_all(dest)?;
     for e in std::fs::read_dir(src)?.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            copy_dir_recursive(&p, &dest.join(e.file_name()))?;
-        } else {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive_inner(&p, &dest.join(e.file_name()), depth + 1)?;
+        } else if meta.is_file() {
             std::fs::copy(&p, dest.join(e.file_name()))?;
         }
     }

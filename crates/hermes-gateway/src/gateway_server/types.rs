@@ -12,6 +12,14 @@ pub(super) struct ClarifyAnswerRequest {
 pub(super) struct ApprovalAnswerRequest {
     /// approve | deny | approve_pattern
     pub(super) decision: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ApprovalPendingQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 // Phase 2.7: Delegationen (Subagents) — Query & Control-Payloads

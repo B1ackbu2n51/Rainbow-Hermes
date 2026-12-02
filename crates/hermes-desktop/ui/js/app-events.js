@@ -634,6 +634,19 @@
                 }
             }
 
+            const activeApprovalIds = new Set();
+            const approvalSessionById = (window.__approvalSessionById = window.__approvalSessionById || {});
+            for (const a of approvals) {
+                if (a && a.id) {
+                    const aidKey = String(a.id);
+                    activeApprovalIds.add(aidKey);
+                    if (a.session_id) approvalSessionById[aidKey] = String(a.session_id);
+                }
+            }
+            for (const aidKey of Object.keys(approvalSessionById)) {
+                if (!activeApprovalIds.has(aidKey)) delete approvalSessionById[aidKey];
+            }
+
             const activeSessionApprovals = [];
             const otherApprovals = [];
             for (const a of approvals) {
@@ -677,7 +690,8 @@
                         const riskBadge = formatApprovalRiskBadge(a.risk_level);
                         const dangerCls = a.risk_level === "dangerous" ? " risk-dangerous" : "";
                         const aid = escapeHtml(String(a.id || ""));
-                        return `<div class="inline-approval-card${dangerCls}">
+                        const asid = escapeHtml(String(a.session_id || curSid || ""));
+                        return `<div class="inline-approval-card${dangerCls}" data-approval-id="${aid}" data-approval-session="${asid}">
                             <div class="inline-approval-header">
                                 <span>🔐 <strong>Freigabe erforderlich</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
                                 ${riskBadge}
@@ -685,9 +699,9 @@
                             <div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
                             ${renderApprovalDiffHtml(a.details)}
                             <div class="pending-actions">
-                                <button class="btn-approve" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
-                                <button class="btn-secondary" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
-                                <button class="btn-danger" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                                <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>
+                                <button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>
+                                <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                             </div>
                         </div>`;
                     }).join("");
@@ -716,16 +730,17 @@
                 for (const a of otherApprovals) {
                     const risk = formatApprovalRiskBadge(a.risk_level);
                     const aid = escapeHtml(String(a.id || ""));
-                    const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${escapeHtml(String(a.session_id))})</span>` : "";
-                    html += `<div class="pending-card">
+                    const asid = escapeHtml(String(a.session_id || ""));
+                    const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${asid})</span>` : "";
+                    html += `<div class="pending-card" data-approval-id="${aid}" data-approval-session="${asid}">
                         <div class="pending-card-title">🔐 Freigabe erforderlich ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
                         <div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
                         ${renderApprovalDiffHtml(a.details)}
                         <div class="pending-actions">
-                            <button class="btn-approve" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve')">✔ Freigeben</button>
-                            <button class="btn-secondary" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern')">🔁 Immer für dieses Pattern</button>
-                            <button class="btn-danger" data-approval-id="${aid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny')">✖ Ablehnen</button>
+                            <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>
+                            <button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>
+                            <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                         </div></div>`;
                 }
                 list.innerHTML = html;
@@ -779,11 +794,21 @@
             }
         }
 
-        async function answerApproval(id, decision) {
+        async function answerApproval(id, decision, sessionId) {
+            const aidKey = String(id || "");
+            const cachedSession = (window.__approvalSessionById && window.__approvalSessionById[aidKey]) || "";
+            const activeTab = (typeof chatTabs !== "undefined" && Array.isArray(chatTabs) && typeof activeChatTabIndex === "number" && activeChatTabIndex >= 0)
+                ? chatTabs[activeChatTabIndex]
+                : null;
+            const resolvedSessionId = (typeof sessionId === "string" && sessionId.trim())
+                ? sessionId.trim()
+                : (cachedSession
+                    || (activeTab && activeTab.sessionId ? String(activeTab.sessionId) : "")
+                    || (typeof window !== "undefined" && window.__activeSessionId ? String(window.__activeSessionId) : ""));
             try {
-                await fetch(`${API_BASE}/api/approvals/${id}/answer`, {
+                await fetch(`${API_BASE}/api/approvals/${encodeURIComponent(aidKey)}/answer`, {
                     method: "POST", headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ decision })
+                    body: JSON.stringify({ decision, session_id: resolvedSessionId })
                 });
             } catch (e) {}
             refreshPendingRequests();
@@ -1424,8 +1449,10 @@
                         document.getElementById("modal-skill-details-path").innerText = data.path;
                         document.getElementById("modal-skill-details-content").innerText = data.content;
                         modal.classList.add("open");
+                    } else if (typeof window.hermesNotice === 'function') {
+                        window.hermesNotice(`Skill ${data.name} (${data.path}): ${String(data.content || '').slice(0, 240)}`, 'info');
                     } else {
-                        alert(`--- ${data.name} ---\n\nPfad: ${data.path}\n\n${data.content.slice(0, 1000)}...`);
+                        showButterbarNotice(`Skill ${data.name} (${data.path})`);
                     }
                 } else {
                     showButterbarNotice("Skill-Details konnten nicht geladen werden.");
@@ -2415,7 +2442,7 @@
             closeSessionContextMenu();
             if (!target) return;
             const title = getSessionDisplayTitle(target.sid);
-            if (!window.confirm(`Session "${title}" wirklich dauerhaft löschen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Session "${title}" wirklich dauerhaft löschen?`, { title: 'Session löschen', okLabel: 'Löschen', danger: true }))) return;
             const targetTab = chatTabs.find(t => t.sessionId === target.sid);
             if (targetTab && targetTab.ephemeral && !allDbSessions.some(s => s.id === target.sid)) {
                 removeSessionTabsAndSync(target.sid);

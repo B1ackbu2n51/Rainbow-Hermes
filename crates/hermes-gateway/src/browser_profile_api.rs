@@ -69,7 +69,7 @@ pub fn snapshot_path(browser: &str) -> PathBuf {
 /// Cache-/Temp-Dirs, die beim Snapshot-Kopieren übersprungen werden (groß, regenerierbar).
 const SKIP_DIRS: &[&str] = &["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "ShaderCache", "Crashpad", "Session Storage"];
 
-/// Kopiert `src` nach `dst` (rekursiv, Cache-Dirs übersprungen). Liefert (Dateien, Bytes).
+/// Kopiert `src` nach `dst` (rekursiv, Cache-Dirs & Symlinks übersprungen, max. Tiefe 32). Liefert (Dateien, Bytes).
 pub fn copy_snapshot(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     if !src.is_dir() {
         return Err(format!("Quell-Profil {} existiert nicht", src.display()));
@@ -77,28 +77,45 @@ pub fn copy_snapshot(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("Snapshot-Dir: {e}"))?;
     let mut files = 0usize;
     let mut bytes = 0u64;
-    copy_dir(src, dst, &mut files, &mut bytes)?;
+    copy_dir(src, dst, &mut files, &mut bytes, 0)?;
     Ok((files, bytes))
 }
 
-fn copy_dir(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+fn copy_dir(
+    src: &Path,
+    dst: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+    depth: usize,
+) -> Result<(), String> {
+    const MAX_DEPTH: usize = 32;
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let from = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&from) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue; // Symlinks/Junctions überspringen (Schutz vor Symlink-Zyklen).
+        }
         let to = dst.join(&name);
-        if from.is_dir() {
+        if ft.is_dir() {
             if SKIP_DIRS.contains(&name.as_str()) {
                 continue; // Cache → überspringen (Snapshot bleibt klein & schnell).
             }
             std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-            copy_dir(&from, &to, files, bytes)?;
-        } else if from.is_file() {
-            let len = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
+            copy_dir(&from, &to, files, bytes, depth + 1)?;
+        } else if ft.is_file() {
             // Lock-Dateien (Browser läuft) überspringen — ehrlich statt Fehler.
             if name.endswith_lockfile() {
                 continue;
             }
+            let len = meta.len();
             std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
             *files += 1;
             *bytes += len;
@@ -392,5 +409,24 @@ mod tests {
                 assert!(err.contains("Kein unterstütztes Browser-Profil"), "got: {err}");
             });
         });
+    }
+
+    #[test]
+    fn copy_snapshot_caps_recursion_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("deep_src");
+        let mut cur = src.clone();
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("top.txt"), b"ok").unwrap();
+        for i in 0..35 {
+            cur = cur.join(format!("d{i}"));
+            std::fs::create_dir_all(&cur).unwrap();
+        }
+        std::fs::write(cur.join("too_deep.txt"), b"skip").unwrap();
+
+        let dst = tmp.path().join("deep_dst");
+        let (files, _) = copy_snapshot(&src, &dst).expect("copy should cap depth cleanly");
+        assert_eq!(files, 1, "only top.txt within MAX_DEPTH should be copied");
+        assert!(dst.join("top.txt").is_file());
     }
 }

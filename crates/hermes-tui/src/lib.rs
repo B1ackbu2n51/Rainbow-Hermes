@@ -109,7 +109,7 @@ mod tests {
         s.handle_client_msg(
             None,
             "approval_pending",
-            &json!({ "id": "p1", "tool_name": "terminal_exec" }),
+            &json!({ "id": "p1", "session_id": "sess-tui-1", "tool_name": "terminal_exec" }),
         );
         let (outgoing, quit) = s.handle_key(Key::Char('2'));
         assert!(!quit);
@@ -117,6 +117,7 @@ mod tests {
         assert_eq!(outgoing[0].method, "approval.answer");
         assert_eq!(outgoing[0].params["id"], "p1");
         assert_eq!(outgoing[0].params["decision"], "deny");
+        assert_eq!(outgoing[0].params["session_id"], "sess-tui-1");
         assert!(matches!(s.mode, Mode::Chat));
     }
 

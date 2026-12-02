@@ -893,4 +893,235 @@ mod tests {
         .unwrap();
         assert_eq!(ok_unlock_pw["result"]["locked"], false);
     }
+
+    async fn wait_for_pending_approval_id(session_id: &str) -> String {
+        for _ in 0..50 {
+            let list = hermes_agent::approval::pending_approvals_for_session(session_id);
+            if let Some(id) = list.first().and_then(|v| v["id"].as_str()) {
+                return id.to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timeout waiting for pending approval in session '{session_id}'");
+    }
+
+    #[tokio::test]
+    async fn f05_approval_answer_requires_session_id_and_blocks_cross_session() {
+        let state = test_state();
+        let sid_a = format!("f05-rpc-ans-a-{}", uuid::Uuid::new_v4());
+        let sid_b = format!("f05-rpc-ans-b-{}", uuid::Uuid::new_v4());
+
+        let sid_a_bg = sid_a.clone();
+        let task_a = tokio::spawn(async move {
+            hermes_agent::approval::request_approval(
+                &sid_a_bg,
+                "terminal_exec",
+                "rm -rf /tmp/f05-ans",
+                hermes_agent::approval::RiskLevel::Dangerous,
+                5,
+            )
+            .await
+        });
+        let approval_id = wait_for_pending_approval_id(&sid_a).await;
+
+        // 1. Without session_id and unattached connection -> fail-closed (-32602).
+        let no_sid: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                901,
+                &json!({
+                    "id": 901,
+                    "method": "approval.answer",
+                    "params": { "id": approval_id, "decision": "approve" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(no_sid["error"]["code"], -32602, "missing session_id must fail-closed: {no_sid}");
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1,
+            "approval must remain pending after missing session_id"
+        );
+
+        // 2. Attached to multiple sessions without explicit session_id -> ambiguous -> fail-closed (-32602).
+        state.rpc_hub.attach(902, &sid_a);
+        state.rpc_hub.attach(902, &sid_b);
+        let multi_att: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                902,
+                &json!({
+                    "id": 902,
+                    "method": "approval.answer",
+                    "params": { "id": approval_id, "decision": "approve" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            multi_att["error"]["code"], -32602,
+            "multi-attached conn without explicit session_id must fail-closed: {multi_att}"
+        );
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1
+        );
+
+        // 3. Wrong session_id -> ok: false and pending approval remains intact.
+        let wrong_sid: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                903,
+                &json!({
+                    "id": 903,
+                    "method": "approval.answer",
+                    "params": { "id": approval_id, "session_id": sid_b, "decision": "approve" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(wrong_sid["result"]["ok"], false, "wrong session_id must return ok:false: {wrong_sid}");
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1,
+            "approval for session A must remain intact after session B attempt"
+        );
+
+        // 4. Connection attached to exactly 1 session (sid_a) resolves without explicit session_id.
+        state.rpc_hub.attach(904, &sid_a);
+        let single_att: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                904,
+                &json!({
+                    "id": 904,
+                    "method": "approval.answer",
+                    "params": { "id": approval_id, "decision": "approve" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(single_att["result"]["ok"], true, "{single_att}");
+        assert_eq!(
+            task_a.await.unwrap(),
+            Some(hermes_agent::approval::ApprovalDecision::Approve)
+        );
+    }
+
+    #[tokio::test]
+    async fn f05_approval_respond_and_pending_enforce_session_binding() {
+        let state = test_state();
+        let sid_a = format!("f05-rpc-resp-a-{}", uuid::Uuid::new_v4());
+        let sid_b = format!("f05-rpc-resp-b-{}", uuid::Uuid::new_v4());
+
+        // 1. approval.pending & approval.respond without session_id (unattached) -> fail-closed (-32602).
+        let pending_no_sid: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                910,
+                &json!({ "id": 910, "method": "approval.pending", "params": {} }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(pending_no_sid["error"]["code"], -32602, "{pending_no_sid}");
+
+        let respond_no_sid: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                910,
+                &json!({ "id": 911, "method": "approval.respond", "params": { "choice": "once" } }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(respond_no_sid["error"]["code"], -32602, "{respond_no_sid}");
+
+        let sid_a_bg = sid_a.clone();
+        let task_a = tokio::spawn(async move {
+            hermes_agent::approval::request_approval(
+                &sid_a_bg,
+                "terminal_exec",
+                "git push --force",
+                hermes_agent::approval::RiskLevel::Dangerous,
+                5,
+            )
+            .await
+        });
+        let req_id = wait_for_pending_approval_id(&sid_a).await;
+
+        // 2. approval.respond with valid request_id from Session A called with Session B -> resolved: 0, intact!
+        let cross_resp: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                912,
+                &json!({
+                    "id": 912,
+                    "method": "approval.respond",
+                    "params": { "session_id": sid_b, "request_id": req_id, "choice": "once" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(cross_resp["result"]["resolved"], 0, "{cross_resp}");
+        assert_eq!(cross_resp["result"]["ok"], false, "{cross_resp}");
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1,
+            "Session A approval must remain intact after cross-session approval.respond"
+        );
+
+        // 3. approval.respond with matching Session A -> resolved: 1!
+        let ok_resp: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                913,
+                &json!({
+                    "id": 913,
+                    "method": "approval.respond",
+                    "params": { "session_id": sid_a, "request_id": req_id, "choice": "once" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ok_resp["result"]["resolved"], 1, "{ok_resp}");
+        assert_eq!(ok_resp["result"]["ok"], true, "{ok_resp}");
+        assert_eq!(
+            task_a.await.unwrap(),
+            Some(hermes_agent::approval::ApprovalDecision::Approve)
+        );
+    }
+
+    #[tokio::test]
+    async fn f02_rpc_config_set_rejects_invalid_sandbox_mode() {
+        let state = test_state();
+        let resp: Value = serde_json::from_str(
+            &dispatch_rpc(
+                &state,
+                920,
+                &json!({
+                    "id": 920,
+                    "method": "config.set",
+                    "params": { "key": "permissions.sandbox_mode", "value": "projct" }
+                }),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("projct")),
+            "error message should mention invalid value: {resp}"
+        );
+        assert!(state.db.get_config("permissions.sandbox_mode").unwrap().is_none());
+    }
 }

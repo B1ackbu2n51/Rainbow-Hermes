@@ -861,6 +861,55 @@ use hermes_types::{Message, Role, ToolCall};
         assert_eq!(sw.get_config("marker").unwrap().as_deref(), Some("default"));
     }
 
+    #[tokio::test]
+    async fn default_profile_scoped_profile_file_and_active_profile_file_never_recurse() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let default_db_path = tmp.path().join("hermes.db");
+        let work_db_path = tmp.path().join("profiles").join("work").join("hermes.db");
+        std::fs::create_dir_all(work_db_path.parent().unwrap())?;
+
+        let db_default_file = Arc::new(StateDb::open(&default_db_path)?);
+        let db_default_mem = Arc::new(StateDb::open_in_memory()?);
+        let db_work = Arc::new(StateDb::open_for_profile("work", &work_db_path)?);
+
+        // Regression for v0.4.0 stack overflow (0xc00000fd): scoping the default profile DB
+        // (profile_name == "default", not under profiles/<name>/) and calling `profile_file` /
+        // `active_profile_file` / `state_root_dir` must return cleanly without mutual recursion.
+        let file_res = scope_profile_db(Arc::clone(&db_default_file), async {
+            let pf = db_default_file.profile_file("SOUL.md");
+            let apf = StateDb::active_profile_file("SOUL.md");
+            let root = StateDb::state_root_dir();
+            (pf, apf, root)
+        })
+        .await;
+        assert_eq!(file_res.0, None);
+        assert_eq!(file_res.1, None);
+        assert_eq!(file_res.2, tmp.path().to_path_buf());
+
+        let mem_res = sync_scope_profile_db(Arc::clone(&db_default_mem), || {
+            (
+                db_default_mem.profile_file("MEMORY.md"),
+                StateDb::active_profile_file("MEMORY.md"),
+            )
+        });
+        assert_eq!(mem_res.0, None);
+        assert_eq!(mem_res.1, None);
+
+        // Named profile DB under profiles/work/ must still resolve inside its profile directory.
+        let work_res = scope_profile_db(Arc::clone(&db_work), async {
+            let pf = db_work.profile_file("SOUL.md");
+            let apf = StateDb::active_profile_file("SOUL.md");
+            let root = StateDb::state_root_dir();
+            (pf, apf, root)
+        })
+        .await;
+        let expected_work_dir = tmp.path().join("profiles").join("work");
+        assert_eq!(work_res.0, Some(expected_work_dir.join("SOUL.md")));
+        assert_eq!(work_res.1, Some(expected_work_dir.join("SOUL.md")));
+        assert_eq!(work_res.2, expected_work_dir);
+        Ok(())
+    }
+
     #[test]
     fn message_meta_roundtrip_persists_tokens_model_and_tps() -> Result<()> {
         let db = StateDb::open_in_memory()?;
@@ -1467,6 +1516,198 @@ use hermes_types::{Message, Role, ToolCall};
         assert!(!state.join("state.db").exists());
         assert!(!state.join("profiles").join("P1").join("hermes.db-shm").exists());
         assert!(!state.join("profiles").join("P1").join("hermes.db-wal").exists());
+        Ok(())
+    }
+
+    /// F-04: Legacy pre-v1 DB (ohne neuere Spalten, mit fehlender oder auf 0 gesetzter
+    /// `schema_version`) migriert sauber beim `StateDb::open`, bewahrt bestehende Zeilen
+    /// und setzt `schema_version == CURRENT_SCHEMA_VERSION`.
+    #[test]
+    fn f04_legacy_pre_v1_migration_adds_columns_preserves_rows_and_sets_schema_version() -> Result<()> {
+        for seed_zero_version in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(if seed_zero_version {
+                "legacy_v0.db"
+            } else {
+                "legacy_no_ver.db"
+            });
+
+            {
+                let conn = Connection::open(&path)?;
+                conn.execute_batch(
+                    r#"
+                    CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        source TEXT NOT NULL,
+                        model TEXT,
+                        parent_session_id TEXT,
+                        started_at REAL NOT NULL,
+                        message_count INTEGER DEFAULT 0,
+                        title TEXT,
+                        last_activity_at REAL,
+                        archived INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL,
+                        content TEXT,
+                        tool_call_id TEXT,
+                        tool_calls TEXT,
+                        tool_name TEXT,
+                        timestamp REAL NOT NULL,
+                        token_count INTEGER,
+                        active INTEGER NOT NULL DEFAULT 1,
+                        message_uid TEXT
+                    );
+                    INSERT INTO sessions (id, source, model, started_at, message_count, title, last_activity_at, archived)
+                    VALUES ('legacy_s1', 'cli', 'legacy-model', 1700000000.0, 2, 'Legacy Chat', 1700000010.0, 0);
+                    INSERT INTO messages (session_id, role, content, timestamp, active, message_uid)
+                    VALUES ('legacy_s1', 'user', 'Hallo aus Legacy pre-v1', 1700000001.0, 1, 'legacy_m1'),
+                           ('legacy_s1', 'assistant', 'Antwort aus Legacy pre-v1', 1700000005.0, 1, 'legacy_m2');
+                    "#,
+                )?;
+                if seed_zero_version {
+                    conn.execute_batch(
+                        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                         INSERT INTO schema_version (version) VALUES (0);",
+                    )?;
+                }
+                // Vorbedingungen: neue Spalten fehlen noch in der Legacy-DB.
+                assert!(!table_has_column(&conn, "sessions", "pinned")?);
+                assert!(!table_has_column(&conn, "sessions", "last_prompt_tokens")?);
+                assert!(!table_has_column(&conn, "messages", "reasoning")?);
+                assert!(!table_has_column(&conn, "messages", "attachments")?);
+                assert!(!table_has_column(&conn, "messages", "model")?);
+                assert!(!table_has_column(&conn, "messages", "prompt_tokens")?);
+                assert!(!table_has_column(&conn, "messages", "completion_tokens")?);
+                assert!(!table_has_column(&conn, "messages", "tps")?);
+            }
+
+            let db = StateDb::open(&path)?;
+
+            // Alle migrierten Spalten sind vorhanden und schema_version == CURRENT_SCHEMA_VERSION.
+            {
+                let conn = db.conn.lock();
+                for col in ["pinned", "last_prompt_tokens"] {
+                    assert!(
+                        table_has_column(&conn, "sessions", col)?,
+                        "sessions.{col} fehlt nach Migration"
+                    );
+                }
+                for col in [
+                    "reasoning",
+                    "attachments",
+                    "model",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "tps",
+                ] {
+                    assert!(
+                        table_has_column(&conn, "messages", col)?,
+                        "messages.{col} fehlt nach Migration"
+                    );
+                }
+                let ver: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+            }
+
+            // Beispielzeilen blieben vollständig intakt (inkl. FTS-Backfill).
+            let sessions = db.list_sessions()?;
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, "legacy_s1");
+            assert_eq!(sessions[0].title.as_deref(), Some("Legacy Chat"));
+            assert!(!sessions[0].pinned);
+            assert_eq!(sessions[0].message_count, 2);
+
+            let msgs = db.get_messages("legacy_s1")?;
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0].id, "legacy_m1");
+            assert_eq!(msgs[0].role, Role::User);
+            assert_eq!(msgs[0].content.as_deref(), Some("Hallo aus Legacy pre-v1"));
+            assert_eq!(msgs[1].id, "legacy_m2");
+            assert_eq!(msgs[1].role, Role::Assistant);
+            assert_eq!(msgs[1].content.as_deref(), Some("Antwort aus Legacy pre-v1"));
+
+            // Idempotentes Reopen bleibt sauber.
+            drop(db);
+            let reopened = StateDb::open(&path)?;
+            assert_eq!(reopened.get_messages("legacy_s1")?.len(), 2);
+        }
+        Ok(())
+    }
+
+    /// F-04: Schlägt eine Schema-Migration mittendrin fehl (z. B. `messages` ist eine VIEW statt
+    /// einer Tabelle), wird die gesamte Transaktion inkl. bereits ausgeführter `ALTER TABLE`-Schritte
+    /// zurückgerollt und `schema_version` bleibt unverändert auf `0`.
+    #[test]
+    fn f04_migration_rolls_back_atomically_on_error_without_bumping_schema_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broken_migration.db");
+
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_version (version INTEGER NOT NULL);
+                INSERT INTO schema_version (version) VALUES (0);
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    model TEXT,
+                    started_at REAL NOT NULL,
+                    last_activity_at REAL,
+                    archived INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE VIEW messages AS
+                    SELECT 1 AS id,
+                           's1' AS session_id,
+                           'user' AS role,
+                           'malformed view' AS content,
+                           1700000000.0 AS timestamp;
+                "#,
+            )?;
+            assert!(!table_has_column(&conn, "sessions", "pinned")?);
+        }
+
+        // 1) StateDb::open muss mit Fehler abbrechen (Step 1 `sessions.pinned` klappt innerhalb der TX,
+        //    Step 2 `ALTER TABLE messages ADD COLUMN reasoning` schlägt auf der VIEW fehl → ROLLBACK).
+        assert!(
+            StateDb::open(&path).is_err(),
+            "StateDb::open muss bei fehlerhafter Migration Err liefern"
+        );
+
+        // 2) Verifizieren: schema_version blieb 0 UND Step 1 (`sessions.pinned`) wurde zurückgerollt.
+        let conn = Connection::open(&path)?;
+        let ver_after_open: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            ver_after_open, 0,
+            "schema_version darf nach fehlgeschlagener Migration nicht auf {CURRENT_SCHEMA_VERSION} erhöht werden"
+        );
+        assert!(
+            !table_has_column(&conn, "sessions", "pinned")?,
+            "vorheriges ALTER TABLE sessions ADD COLUMN pinned muss durch ROLLBACK rückgängig gemacht worden sein"
+        );
+
+        // 3) Direkter Aufruf von run_migrations liefert ebenfalls Err, rollt sauber zurück und
+        //    hinterlässt keine offene Transaktion auf der Connection.
+        assert!(run_migrations(&conn).is_err());
+        let ver_after_direct: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(ver_after_direct, 0);
+        assert!(!table_has_column(&conn, "sessions", "pinned")?);
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
         Ok(())
     }
 }

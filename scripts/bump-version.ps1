@@ -50,16 +50,18 @@ if ($DryRun) {
     exit 0
 }
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
 # 1. Cargo.toml ([workspace.package] version)
 $verGroup = $wsMatch.Groups['ver']
 $updatedCargo = $cargoRaw.Substring(0, $verGroup.Index) + $nextVer + $cargoRaw.Substring($verGroup.Index + $verGroup.Length)
-Set-Content -Path $cargoTomlPath -Value $updatedCargo -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($cargoTomlPath, $updatedCargo, $utf8NoBom)
 Write-Host "  [OK] Cargo.toml -> $nextVer" -ForegroundColor Green
 
 # 2. crates/hermes-desktop/tauri.conf.json ("version")
 $tauriRaw = Get-Content -Path $tauriConfPath -Raw -Encoding UTF8
 $updatedTauri = [regex]::Replace($tauriRaw, '("version"\s*:\s*")\d+\.\d+\.\d+(")', "`${1}$nextVer`${2}", 1)
-Set-Content -Path $tauriConfPath -Value $updatedTauri -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($tauriConfPath, $updatedTauri, $utf8NoBom)
 Write-Host "  [OK] tauri.conf.json -> $nextVer" -ForegroundColor Green
 
 # 3. CHANGELOG.md
@@ -69,7 +71,7 @@ if (-not $NoChangelog -and (Test-Path $changelogPath)) {
         $today = Get-Date -Format "yyyy-MM-dd"
         $entry = "## [$nextVer] - $today`r`n`r`n### Added`r`n- ...`r`n`r`n### Changed`r`n- ...`r`n`r`n### Fixed`r`n- ...`r`n`r`n"
         $clUpdated = [regex]::Replace($clRaw, '(?m)^(?=## \[)', $entry, 1)
-        Set-Content -Path $changelogPath -Value $clUpdated -NoNewline -Encoding UTF8
+        [System.IO.File]::WriteAllText($changelogPath, $clUpdated, $utf8NoBom)
         Write-Host "  [OK] CHANGELOG.md -> Abschnitt [$nextVer] vorbereitet" -ForegroundColor Green
     }
 }

@@ -5,8 +5,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use super::types::{
-    ApprovalAnswerRequest, ClarifyAnswerRequest, DelegationSteerRequest, DelegationsQuery,
-    PlatformDeliveriesQuery,
+    ApprovalAnswerRequest, ApprovalPendingQuery, ClarifyAnswerRequest, DelegationSteerRequest,
+    DelegationsQuery, PlatformDeliveriesQuery,
 };
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 
@@ -85,39 +85,78 @@ impl GatewayServer {
         }
     }
 
-    // ── Phase 2.6: Approval-Handler (Approval-Tiefe) ────────────────────────
-    /// Alle ausstehenden Approval-Anfragen für die UI.
-    pub(super) async fn approvals_pending_handler() -> Json<serde_json::Value> {
-        let pending = hermes_agent::approval::pending_approvals();
+    // ── Phase 2.6: Approval-Handler (Approval-Tiefe, F-05 session-gebunden) ──
+    /// Ausstehende Approval-Anfragen: bei `?session_id=...` strikt auf diese Session gefiltert,
+    /// ansonsten (authentifizierter Desktop-UI-Poll) globale UI-Liste.
+    pub(super) async fn approvals_pending_handler(
+        Query(q): Query<ApprovalPendingQuery>,
+    ) -> Json<serde_json::Value> {
+        let pending = match q
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => hermes_agent::approval::pending_approvals_for_session(sid),
+            None => hermes_agent::approval::pending_approvals_for_authenticated_ui(),
+        };
         Json(json!({ "ok": true, "pending": pending }))
     }
 
-    /// Nimmt die Nutzer-Entscheidung entgegen und löst den wartenden Tool-Call auf.
+    /// Nimmt die Nutzer-Entscheidung entgegen und löst den wartenden Tool-Call auf (F-05: strikt session-gebunden).
     pub(super) async fn approval_answer_handler(
         State(state): State<AppState>,
         Path(id): Path<String>,
         Json(req): Json<ApprovalAnswerRequest>,
-    ) -> Json<serde_json::Value> {
-        match hermes_agent::approval::ApprovalDecision::parse(&req.decision) {
-            Some(decision) if hermes_agent::approval::answer_approval(&id, decision) => {
-                let _ = state.db.record_audit_event(
-                    None,
-                    "approval",
-                    &req.decision,
-                    None,
-                    None,
-                    &format!("Approval {} via UI beantwortet", id),
-                );
-                hermes_state::runtime_log::append_log(
-                    "INFO",
-                    "approval",
-                    &format!("UI Entscheidung für {}: {}", id, req.decision),
-                );
-                Json(json!({ "ok": true }))
-            }
-            _ => Json(
-                json!({ "ok": false, "error": "Unbekannte Entscheidung oder Approval-Anfrage abgelaufen" }),
-            ),
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+
+        let Some(sid) = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "session_id ist erforderlich (Session-gebundene Approval-Prüfung)."
+                })),
+            );
+        };
+        let Some(decision) = hermes_agent::approval::ApprovalDecision::parse(&req.decision) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Unbekannte Entscheidung (erlaubt: approve|deny|approve_pattern)."
+                })),
+            );
+        };
+        if hermes_agent::approval::answer_approval_for_session(&id, sid, decision) {
+            let _ = state.db.record_audit_event(
+                Some(sid),
+                "approval",
+                &req.decision,
+                None,
+                None,
+                &format!("Approval {} via UI beantwortet", id),
+            );
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "approval",
+                &format!("UI Entscheidung für {} (Session {}): {}", id, sid, req.decision),
+            );
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "error": "Approval nicht gefunden, abgelaufen oder gehört zu einer anderen Session."
+                })),
+            )
         }
     }
 
@@ -874,4 +913,156 @@ impl GatewayServer {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn f05_http_approval_answer_enforces_session_binding() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = AppState::new(agent, db, remote, port);
+        let tok = "f05-http-approval-test-token";
+        state.api_token = Some(tok.to_string());
+        let router = GatewayServer::create_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let sid_a = format!("f05-http-sess-a-{}", uuid::Uuid::new_v4());
+        let sid_b = format!("f05-http-sess-b-{}", uuid::Uuid::new_v4());
+        let sid_a_bg = sid_a.clone();
+        let task_a = tokio::spawn(async move {
+            hermes_agent::approval::request_approval(
+                &sid_a_bg,
+                "terminal_exec",
+                "rm -rf /tmp/f05-http",
+                hermes_agent::approval::RiskLevel::Dangerous,
+                5,
+            )
+            .await
+        });
+
+        let mut approval_id = String::new();
+        for _ in 0..50 {
+            let list = hermes_agent::approval::pending_approvals_for_session(&sid_a);
+            if let Some(id) = list.first().and_then(|v| v["id"].as_str()) {
+                approval_id = id.to_string();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!approval_id.is_empty(), "pending approval must be registered");
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // GET /api/approvals/pending?session_id=sid_a returns it; sid_b does not; unscoped UI poll includes it.
+        let pend_a: Value = client
+            .get(format!("{base}/api/approvals/pending?session_id={sid_a}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            pend_a["pending"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|item| item["id"] == approval_id)),
+            "{pend_a}"
+        );
+
+        let pend_b: Value = client
+            .get(format!("{base}/api/approvals/pending?session_id={sid_b}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            pend_b["pending"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|item| item["id"] != approval_id)),
+            "{pend_b}"
+        );
+
+        let pend_ui: Value = client
+            .get(format!("{base}/api/approvals/pending"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            pend_ui["pending"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|item| item["id"] == approval_id)),
+            "{pend_ui}"
+        );
+
+        // 1. POST without session_id -> HTTP 400, ok: false, approval still pending.
+        let missing_resp = client
+            .post(format!("{base}/api/approvals/{approval_id}/answer"))
+            .bearer_auth(tok)
+            .json(&json!({ "decision": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let missing_body: Value = missing_resp.json().await.unwrap();
+        assert_eq!(missing_body["ok"], false, "{missing_body}");
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1
+        );
+
+        // 2. POST with wrong session_id -> HTTP 404, ok: false, approval still pending.
+        let wrong_resp = client
+            .post(format!("{base}/api/approvals/{approval_id}/answer"))
+            .bearer_auth(tok)
+            .json(&json!({ "decision": "approve", "session_id": sid_b }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let wrong_body: Value = wrong_resp.json().await.unwrap();
+        assert_eq!(wrong_body["ok"], false, "{wrong_body}");
+        assert_eq!(
+            hermes_agent::approval::pending_approvals_for_session(&sid_a).len(),
+            1
+        );
+
+        // 3. POST with matching session_id -> HTTP 200, ok: true, approval resolved!
+        let ok_resp = client
+            .post(format!("{base}/api/approvals/{approval_id}/answer"))
+            .bearer_auth(tok)
+            .json(&json!({ "decision": "approve", "session_id": sid_a }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let ok_body: Value = ok_resp.json().await.unwrap();
+        assert_eq!(ok_body["ok"], true, "{ok_body}");
+        assert_eq!(
+            task_a.await.unwrap(),
+            Some(hermes_agent::approval::ApprovalDecision::Approve)
+        );
+
+        handle.abort();
+    }
 }

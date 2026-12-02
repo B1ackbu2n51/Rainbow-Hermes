@@ -130,7 +130,7 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 /// state, not package bytes).
 pub fn tree_digest(root: &Path) -> std::io::Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    walk_tree(root, root, &mut files)?;
+    walk_tree(root, root, 0, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut digest = Sha256::new();
@@ -158,7 +158,17 @@ pub fn tree_digest(root: &Path) -> std::io::Result<String> {
     Ok(hex::encode(digest.finalize()))
 }
 
-fn walk_tree(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+const MAX_DEPTH: usize = 32;
+
+fn walk_tree(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    files: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
     let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -177,7 +187,7 @@ fn walk_tree(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> std
         } else if meta.is_dir() {
             let name = entry.file_name();
             if name.to_string_lossy() != "__pycache__" {
-                walk_tree(root, &path, files)?;
+                walk_tree(root, &path, depth + 1, files)?;
             }
         } else {
             files.push((rel, path));

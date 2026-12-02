@@ -33,34 +33,116 @@ pub use types::*;
 const CURRENT_SCHEMA_VERSION: i64 = 2;
 const READ_POOL_SIZE: usize = 4;
 
-fn run_migrations(conn: &Connection) -> Result<()> {
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    // Allowlist prevents SQL interpolation of arbitrary identifiers.
+    let pragma_sql = match table {
+        "sessions" => "PRAGMA table_info(sessions)",
+        "messages" => "PRAGMA table_info(messages)",
+        _ => anyhow::bail!("Unbekannte Migrationstabelle: {table}"),
+    };
+    let mut stmt = conn.prepare(pragma_sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Result<()> {
+    if !table_has_column(conn, table, column)? {
+        conn.execute(alter_sql, [])
+            .with_context(|| format!("Schema-Migration fehlgeschlagen ({table}.{column})"))?;
+    }
+    Ok(())
+}
+
+/// F-04: Führt Schema-Migrationen strikt transaktional ohne Fehlerverschlucken aus.
+/// `schema_version` wird ausschließlich nach vollständig erfolgreichem Abschluss innerhalb derselben
+/// Transaktion aktualisiert; jeder Fehler löst ein vollständiges Rollback aus.
+pub(crate) fn run_migrations(conn: &Connection) -> Result<()> {
     let ver: i64 = conn
         .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
-        .unwrap_or(0);
-    if ver < 1 {
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT;", []);
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0;",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN model TEXT;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN prompt_tokens INTEGER;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN completion_tokens INTEGER;", []);
-        let _ = conn.execute("ALTER TABLE messages ADD COLUMN tps REAL;", []);
+        .context("Konnte schema_version vor Migration nicht lesen")?;
+    if ver >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
     }
-    if ver < CURRENT_SCHEMA_VERSION {
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .context("Konnte Migrationstransaktion nicht starten")?;
+
+    let migration_result: Result<()> = (|| {
+        if ver < 1 {
+            ensure_column(
+                conn,
+                "sessions",
+                "pinned",
+                "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "reasoning",
+                "ALTER TABLE messages ADD COLUMN reasoning TEXT;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "attachments",
+                "ALTER TABLE messages ADD COLUMN attachments TEXT;",
+            )?;
+            ensure_column(
+                conn,
+                "sessions",
+                "last_prompt_tokens",
+                "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "model",
+                "ALTER TABLE messages ADD COLUMN model TEXT;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "prompt_tokens",
+                "ALTER TABLE messages ADD COLUMN prompt_tokens INTEGER;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "completion_tokens",
+                "ALTER TABLE messages ADD COLUMN completion_tokens INTEGER;",
+            )?;
+            ensure_column(
+                conn,
+                "messages",
+                "tps",
+                "ALTER TABLE messages ADD COLUMN tps REAL;",
+            )?;
+        }
         conn.execute("DELETE FROM schema_version", [])?;
         conn.execute(
             "INSERT INTO schema_version (version) VALUES (?1)",
             [CURRENT_SCHEMA_VERSION],
         )?;
+        Ok(())
+    })();
+
+    match migration_result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .context("Konnte Migrationstransaktion nicht committen")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 type ConfigCache = Arc<parking_lot::RwLock<Option<Arc<std::collections::HashMap<String, String>>>>>;
@@ -96,6 +178,25 @@ impl StateDb {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -16000)?;
+
+        // F-04: Bei Legacy-Datenbanken (sessions + messages existieren bereits, evtl. ohne neuere
+        // Spalten wie `sessions.pinned`, auf denen `SCHEMA_SQL` Indizes anlegt) zuerst die
+        // transaktionale Migration ausführen, bevor `SCHEMA_SQL` Indizes/Tabellen ergänzt.
+        let has_legacy_core_tables = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name IN ('sessions', 'messages')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            == 2;
+        if has_legacy_core_tables {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);",
+            )
+            .context("Fehler beim Initialisieren von schema_version")?;
+            run_migrations(&conn)?;
+        }
 
         conn.execute_batch(SCHEMA_SQL)
             .context("Fehler beim Initialisieren des Hermes SQLite Schemas")?;
@@ -357,7 +458,12 @@ impl StateDb {
                 || rel.starts_with("backups/")
         }
 
-        fn walk_seed(root: &Path, base: &Path, dir: &Path, copied: &mut usize) {
+        const MAX_DEPTH: usize = 32;
+
+        fn walk_seed(root: &Path, base: &Path, dir: &Path, depth: usize, copied: &mut usize) {
+            if depth >= MAX_DEPTH {
+                return;
+            }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
             };
@@ -370,7 +476,7 @@ impl StateDb {
                     continue;
                 }
                 if meta.is_dir() {
-                    walk_seed(root, base, &path, copied);
+                    walk_seed(root, base, &path, depth + 1, copied);
                 } else if meta.is_file()
                     && let Ok(rel) = path.strip_prefix(base)
                 {
@@ -402,7 +508,7 @@ impl StateDb {
         }
         let _ = std::fs::create_dir_all(state_root);
         let mut copied = 0usize;
-        walk_seed(state_root, share_dir, share_dir, &mut copied);
+        walk_seed(state_root, share_dir, share_dir, 0, &mut copied);
         copied
     }
 

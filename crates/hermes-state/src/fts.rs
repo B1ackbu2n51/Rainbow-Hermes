@@ -59,9 +59,9 @@ impl StateDb {
         }
     }
 
-    /// Datei des aktiven Profils (profiles/<active>/<fname>) — None, wenn kein benanntes Profil aktiv ist.
-    /// Datei dieser konkreten Profil-DB (`profiles/<active>/<fname>`); Fallback über `RUSTY_HERMES_PROFILE`.
-    pub fn profile_file(&self, fname: &str) -> Option<std::path::PathBuf> {
+    /// Löst eine profilspezifische Datei ausschließlich für diese `StateDb`-Instanz auf
+    /// (ohne Rückgriff auf `active_profile_file` — verhindert jede wechselseitige Rekursion).
+    fn own_profile_file(&self, fname: &str) -> Option<std::path::PathBuf> {
         {
             let conn = self.read_conn();
             if let Some(raw_path) = conn.path()
@@ -80,13 +80,11 @@ impl StateDb {
                     .join(fname),
             );
         }
-        Self::active_profile_file(fname)
+        None
     }
 
-    pub fn active_profile_file(fname: &str) -> Option<std::path::PathBuf> {
-        if let Some(scoped) = current_scoped_profile_db() {
-            return scoped.profile_file(fname);
-        }
+    /// Fallback-Auflösung über `RUSTY_HERMES_PROFILE` (nur wenn kein task-lokaler DB-Scope aktiv ist).
+    fn env_profile_file(fname: &str) -> Option<std::path::PathBuf> {
         let profile = std::env::var("RUSTY_HERMES_PROFILE").ok()?;
         if profile.trim().is_empty() || profile.eq_ignore_ascii_case("default") {
             return None;
@@ -96,6 +94,26 @@ impl StateDb {
                 .join(Self::sanitize_profile_name(&profile))
                 .join(fname),
         )
+    }
+
+    /// Datei dieser konkreten Profil-DB (`profiles/<active>/<fname>`); respektiert einen aktiven
+    /// task-lokalen Profil-DB-Scope vor `RUSTY_HERMES_PROFILE` ohne wechselseitige Rekursion.
+    pub fn profile_file(&self, fname: &str) -> Option<std::path::PathBuf> {
+        if let Some(own) = self.own_profile_file(fname) {
+            return Some(own);
+        }
+        if let Some(scoped) = current_scoped_profile_db() {
+            return scoped.own_profile_file(fname);
+        }
+        Self::env_profile_file(fname)
+    }
+
+    /// Datei des aktuell aktiven Profils (`profiles/<active>/<fname>`) — `None` für Default-Profil.
+    pub fn active_profile_file(fname: &str) -> Option<std::path::PathBuf> {
+        if let Some(scoped) = current_scoped_profile_db() {
+            return scoped.own_profile_file(fname);
+        }
+        Self::env_profile_file(fname)
     }
 
     pub fn reindex_messages_fts(&self) -> Result<()> {
@@ -380,12 +398,33 @@ impl StateDb {
                 return Self::profiles_root()
                     .join(Self::sanitize_profile_name(&scoped.profile_name));
             }
-            if let Some(parent) = db_parent
-                && let Some(profiles_parent) = parent.parent()
-                && profiles_parent.file_name().and_then(|s| s.to_str()) == Some("profiles")
-            {
+            if let Some(parent) = db_parent {
+                if let Some(profiles_parent) = parent.parent()
+                    && profiles_parent.file_name().and_then(|s| s.to_str()) == Some("profiles")
+                {
+                    return parent;
+                }
+                // Scoped default-profile file-backed DB: stay anchored to its own directory
+                // instead of leaking a process-global `RUSTY_HERMES_PROFILE` env override.
                 return parent;
             }
+            // Scoped in-memory default profile: fall back to global home root (skipping env profile).
+            if let Ok(explicit_home) = std::env::var("RUSTY_HERMES_HOME")
+                && !explicit_home.trim().is_empty()
+            {
+                return std::path::PathBuf::from(explicit_home.trim());
+            }
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let mut p = std::path::PathBuf::from(local_app_data);
+                p.push("rusty-hermes");
+                return p;
+            }
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let mut p = std::path::PathBuf::from(home);
+                p.push(".hermes");
+                return p;
+            }
+            return std::path::PathBuf::from(".");
         }
         let profile_name = std::env::var("RUSTY_HERMES_PROFILE")
             .map(|v| v.trim().to_string())
@@ -1014,9 +1053,15 @@ mod fts_anchored_tests {
             .execute("UPDATE messages SET active = 0 WHERE id = ?1", params![inactive_id])
             .unwrap();
 
-        let hits = db.search_messages("unique_branch_canary", 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, active_id);
+        let active_hits = db
+            .search_active_messages_with_roles("unique_branch_canary", None, 10)
+            .unwrap();
+        assert_eq!(active_hits.len(), 1);
+        assert_eq!(active_hits[0].id, active_id);
+
+        // Full audit search (`search_messages`) retains soft-deactivated checkpoint history.
+        let audit_hits = db.search_messages("unique_branch_canary", 10).unwrap();
+        assert_eq!(audit_hits.len(), 2);
 
         // Scoped named profile DB returns its profile directory from state_root_dir().
         let tmp = tempfile::tempdir().unwrap();

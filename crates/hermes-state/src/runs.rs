@@ -50,7 +50,7 @@ impl StateDb {
     }
 
     pub fn get_run(&self, id: &str) -> Result<Option<RunRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let rec = conn
             .query_row(
                 "SELECT id, session_id, prompt, status, result, error, created_at, updated_at
@@ -63,7 +63,7 @@ impl StateDb {
     }
 
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, prompt, status, result, error, created_at, updated_at
              FROM runs ORDER BY created_at DESC LIMIT ?1",

@@ -3684,6 +3684,348 @@ function loadController(ctx, filename) {
     assert.match(indexSrc, /id="btn-stop-turn"[^>]*>[\s\S]*?Stopp/);
     assert.match(indexSrc, /id="btn-rewind-turn"[^>]*>[\s\S]*?Zurück/);
     assert.match(indexSrc, /id="btn-send-msg"[^>]*>[\s\S]*?Senden/);
+
+    // 30f. Streaming UI Responsiveness, Clickability & Pointer-Capture Hardening
+    assert.doesNotMatch(
+        indexSrc,
+        /\bon(click|mousedown|pointerdown|keydown|change|input|submit)\s*=/i,
+        'index.html must not contain inline on*= event attributes'
+    );
+    const cspSrc = fs.readFileSync(path.join(jsDir, 'csp-events.js'), 'utf8');
+    assert.match(
+        cspSrc,
+        /attributeFilter\s*:\s*eventAttrFilter/,
+        'csp-events MutationObserver must scope attributes with attributeFilter to avoid streaming DOM storms'
+    );
+    const extrasSrc = fs.readFileSync(path.join(jsDir, 'app-extras.js'), 'utf8');
+    assert.match(
+        extrasSrc,
+        /\[data-on-click\]/,
+        'markPointerActive must cover [data-on-click] so clicks inside #chat-messages survive streaming updates'
+    );
+    assert.match(
+        extrasSrc,
+        /lostpointercapture/,
+        'HUD drag must clean up on lostpointercapture'
+    );
+    const composerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    assert.match(
+        composerSrc,
+        /lostpointercapture/,
+        'Composer resizer must clean up on lostpointercapture'
+    );
+    assert.match(
+        composerSrc,
+        /decorateCodeBlocks\(mdEl,\s*\{\s*streaming:\s*Boolean\(m\.streaming\)\s*\}\)/,
+        'updateStreamingBubble must pass streaming flag to decorateCodeBlocks'
+    );
+
+    // Live TPS delta updates must NOT trigger responsive header layout thrashing on every token
+    const metricsCtx = createSandbox();
+    let headerLayoutCalls = 0;
+    metricsCtx.sandbox.updateHeaderResponsiveLayout = () => { headerLayoutCalls += 1; };
+    const statusMetricsSrc = fs.readFileSync(path.join(jsDir, 'status-metrics.js'), 'utf8');
+    vm.runInContext(statusMetricsSrc, metricsCtx.sandbox);
+    const fakeDoc = {
+        getElementById(id) {
+            if (id === 'sb-tps' || id === 'header-tokens-badge') return { textContent: '' };
+            return null;
+        }
+    };
+    metricsCtx.sandbox.HermesStatusMetrics.updateTpsDisplay(42.5, true, fakeDoc);
+    assert.equal(headerLayoutCalls, 0, 'live TPS updates must not force header layout reflow');
+    metricsCtx.sandbox.HermesStatusMetrics.updateTpsDisplay(42.5, false, fakeDoc);
+    assert.equal(headerLayoutCalls, 1, 'final turn TPS update should refresh header layout once');
+}
+
+// --- Test 31: Zero Blocking Dialogs, In-DOM Confirm Modal, Runtime Fixes, F-05, F-01, CSP Dedup & Native Relay ---
+{
+    const uiRoot = path.resolve(__dirname, '../ui');
+    const indexSrc = fs.readFileSync(path.join(uiRoot, 'index.html'), 'utf8');
+    const appCoreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const appComposerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const appEventsSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const shellRsSrc = fs.readFileSync(path.resolve(__dirname, '../src/shell.rs'), 'utf8');
+
+    // 31a. Zero blocking native window.alert / window.confirm / bare alert( / confirm( across all non-vendor ui/js/*.js
+    const walkJsFiles = (dir) => {
+        const out = [];
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, ent.name);
+            if (ent.isDirectory()) {
+                if (ent.name.toLowerCase() === 'vendor') continue;
+                out.push(...walkJsFiles(full));
+            } else if (ent.isFile() && ent.name.endsWith('.js')) {
+                out.push(full);
+            }
+        }
+        return out;
+    };
+    const uiJsFiles = walkJsFiles(jsDir);
+    assert.ok(uiJsFiles.length >= 10, `Expected >= 10 UI JS files, got ${uiJsFiles.length}`);
+    for (const fullPath of uiJsFiles) {
+        const src = fs.readFileSync(fullPath, 'utf8');
+        const rel = path.relative(jsDir, fullPath);
+        assert.doesNotMatch(
+            src,
+            /\b(?:window\.)?(?:alert|confirm)\s*\(/,
+            `${rel} must not contain blocking native alert() or confirm() calls`
+        );
+    }
+
+    // 31b. #modal-hermes-confirm exists in index.html with zero inline on*= attributes
+    const confirmModalStart = indexSrc.indexOf('id="modal-hermes-confirm"');
+    assert.ok(confirmModalStart > 0, 'index.html must define #modal-hermes-confirm');
+    const confirmModalBlock = indexSrc.slice(Math.max(0, confirmModalStart - 80), confirmModalStart + 1400);
+    assert.match(confirmModalBlock, /id="hermes-confirm-title"/);
+    assert.match(confirmModalBlock, /id="hermes-confirm-message"/);
+    assert.match(confirmModalBlock, /id="hermes-confirm-ok-btn"/);
+    assert.match(confirmModalBlock, /id="hermes-confirm-cancel-btn"/);
+    assert.match(confirmModalBlock, /id="hermes-confirm-close-btn"/);
+    assert.doesNotMatch(
+        confirmModalBlock,
+        /\bon[a-z]+\s*=/i,
+        '#modal-hermes-confirm must have zero inline on*= attributes'
+    );
+
+    // 31c. Runtime bug fixes: app-composer.js `let text` for /skill & app-core.js `renderWorkspaceFilePreview(content, ...)`
+    const sendFnStart = appComposerSrc.indexOf('async function sendChatMessage(');
+    assert.ok(sendFnStart > 0, 'sendChatMessage must exist in app-composer.js');
+    const sendFnHeader = appComposerSrc.slice(sendFnStart, sendFnStart + 450);
+    assert.match(sendFnHeader, /\blet\s+text\s*=/, 'sendChatMessage must declare `let text` so /skill reassignment does not throw TypeError');
+    assert.doesNotMatch(sendFnHeader, /\bconst\s+text\s*=/, 'sendChatMessage must not declare `const text`');
+    assert.match(
+        appCoreSrc,
+        /window\.HermesArtifacts\.renderWorkspaceFilePreview\(\s*content\s*,\s*path\s*,\s*data\s*\)/,
+        'previewFile must pass DOM element `content` (not string `fileContent`) to renderWorkspaceFilePreview'
+    );
+    assert.doesNotMatch(
+        appCoreSrc,
+        /renderWorkspaceFilePreview\(\s*fileContent\b/,
+        'renderWorkspaceFilePreview must not be called with fileContent string'
+    );
+
+    // 31d. F-05: Both approval renderers attach data-approval-session and answerApproval includes session_id
+    const approvalSessionAttrMatches = appEventsSrc.match(/data-approval-session=/g) || [];
+    assert.ok(
+        approvalSessionAttrMatches.length >= 6,
+        `Expected data-approval-session on both inline and overlay approval cards/buttons, got ${approvalSessionAttrMatches.length}`
+    );
+    assert.match(appEventsSrc, /answerApproval\(this\.dataset\.approvalId,\s*'approve',\s*this\.dataset\.approvalSession\)/);
+    assert.match(appEventsSrc, /answerApproval\(this\.dataset\.approvalId,\s*'approve_pattern',\s*this\.dataset\.approvalSession\)/);
+    assert.match(appEventsSrc, /answerApproval\(this\.dataset\.approvalId,\s*'deny',\s*this\.dataset\.approvalSession\)/);
+
+    const apCalls = [];
+    const apCtx = createSandbox({
+        fetchImpl: async (url, init) => {
+            apCalls.push({ url: String(url), body: init && init.body ? JSON.parse(init.body) : null });
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    apCtx.sandbox.chatTabs = [{ sessionId: 'sess-active-fallback' }];
+    apCtx.sandbox.activeChatTabIndex = 0;
+    apCtx.sandbox.refreshPendingRequests = () => {};
+    const ansStart = appEventsSrc.indexOf('async function answerApproval(');
+    const ansEnd = appEventsSrc.indexOf('// Phase 2.6: Fallback-Polling', ansStart);
+    assert.ok(ansStart > 0 && ansEnd > ansStart, 'answerApproval function must exist in app-events.js');
+    vm.runInContext(appEventsSrc.slice(ansStart, ansEnd), apCtx.sandbox);
+
+    await apCtx.sandbox.answerApproval('ap-101', 'approve', 'sess-card-99');
+    await apCtx.sandbox.answerApproval('ap-102', 'deny');
+    assert.equal(apCalls.length, 2);
+    assert.equal(apCalls[0].url, '/api/approvals/ap-101/answer');
+    assert.deepEqual(apCalls[0].body, { decision: 'approve', session_id: 'sess-card-99' });
+    assert.equal(apCalls[1].url, '/api/approvals/ap-102/answer');
+    assert.deepEqual(apCalls[1].body, { decision: 'deny', session_id: 'sess-active-fallback' });
+
+    // 31e. Functional verification of window.hermesConfirm (click, cancel, backdrop, Escape, Enter, queue, missing DOM) & hermesNotice
+    const makeInteractiveEl = (id) => {
+        const listeners = new Map();
+        const el = {
+            id,
+            style: {},
+            classList: createClassList([]),
+            textContent: '',
+            focused: false,
+            focus() { this.focused = true; },
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, new Set());
+                listeners.get(type).add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (listeners.has(type)) listeners.get(type).delete(fn);
+            },
+            listenerCount(type) {
+                return listeners.has(type) ? listeners.get(type).size : 0;
+            },
+            fire(type, evt = {}) {
+                const e = Object.assign({ target: el, preventDefault() {}, stopPropagation() {} }, evt);
+                for (const fn of Array.from(listeners.get(type) || [])) fn(e);
+            },
+        };
+        return el;
+    };
+
+    const docKeyListeners = new Set();
+    const modalEl = makeInteractiveEl('modal-hermes-confirm');
+    const titleEl = makeInteractiveEl('hermes-confirm-title');
+    const msgEl = makeInteractiveEl('hermes-confirm-message');
+    const okBtn = makeInteractiveEl('hermes-confirm-ok-btn');
+    const cancelBtn = makeInteractiveEl('hermes-confirm-cancel-btn');
+    const closeBtn = makeInteractiveEl('hermes-confirm-close-btn');
+    const confirmDom = new Map([
+        ['modal-hermes-confirm', modalEl],
+        ['hermes-confirm-title', titleEl],
+        ['hermes-confirm-message', msgEl],
+        ['hermes-confirm-ok-btn', okBtn],
+        ['hermes-confirm-cancel-btn', cancelBtn],
+        ['hermes-confirm-close-btn', closeBtn],
+    ]);
+
+    const toasts = [];
+    const navCalls = [];
+    const deepLinkCalls = [];
+    let reloadCount = 0;
+    const confirmCtx = createSandbox();
+    confirmCtx.sandbox.document = {
+        activeElement: null,
+        getElementById: (id) => confirmDom.get(id) || null,
+        addEventListener: (type, fn) => { if (type === 'keydown') docKeyListeners.add(fn); },
+        removeEventListener: (type, fn) => { if (type === 'keydown') docKeyListeners.delete(fn); },
+    };
+    confirmCtx.sandbox.showToast = (m) => toasts.push(m);
+    confirmCtx.sandbox.switchNav = (v) => navCalls.push(v);
+    confirmCtx.sandbox.applyHermesDeepLink = (r, q) => deepLinkCalls.push({ r, q });
+    confirmCtx.sandbox.location = { origin: 'http://127.0.0.1:8808', reload: () => { reloadCount += 1; } };
+    confirmCtx.sandbox.CustomEvent = function CustomEvent(type, init) {
+        this.type = type;
+        this.detail = init ? init.detail : undefined;
+    };
+    confirmCtx.sandbox.dispatchEvent = (ev) => {
+        for (const fn of confirmCtx.windowListeners.get(ev.type) || []) fn(ev);
+    };
+
+    const helperStart = appCoreSrc.indexOf('function hermesNotice(');
+    const dockBannerIdx = appCoreSrc.indexOf('2. DOCKVIEW VARIABLE UI', helperStart);
+    const helperEnd = dockBannerIdx > helperStart ? appCoreSrc.lastIndexOf('/*', dockBannerIdx) : -1;
+    assert.ok(helperStart > 0 && helperEnd > helperStart, 'hermesNotice/hermesConfirm/relay block must exist in app-core.js');
+    vm.runInContext(appCoreSrc.slice(helperStart, helperEnd), confirmCtx.sandbox);
+
+    // Notice updates butterbar & toast
+    confirmCtx.sandbox.hermesNotice('Achtung Test', 'warn');
+    assert.equal(confirmCtx.notices.at(-1), '⚠ Achtung Test');
+    assert.equal(toasts.at(-1), '⚠ Achtung Test');
+
+    // Confirm OK click -> true + cleanup
+    const pOk = confirmCtx.sandbox.hermesConfirm('Löschen?', { title: 'Titel', danger: true });
+    assert.equal(modalEl.classList.contains('open'), true);
+    assert.equal(titleEl.textContent, 'Titel');
+    assert.equal(msgEl.textContent, 'Löschen?');
+    assert.equal(okBtn.style.background, '#ef4444');
+    okBtn.fire('click');
+    assert.equal(await pOk, true);
+    assert.equal(modalEl.classList.contains('open'), false);
+    assert.equal(okBtn.listenerCount('click'), 0);
+    assert.equal(docKeyListeners.size, 0);
+
+    // Concurrent queued confirms serialize cleanly (Escape -> false, Enter -> true)
+    const p1 = confirmCtx.sandbox.hermesConfirm('Erste Frage');
+    const p2 = confirmCtx.sandbox.hermesConfirm('Zweite Frage');
+    assert.equal(msgEl.textContent, 'Erste Frage');
+    for (const fn of Array.from(docKeyListeners)) fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(await p1, false);
+    assert.equal(modalEl.classList.contains('open'), true);
+    assert.equal(msgEl.textContent, 'Zweite Frage');
+    for (const fn of Array.from(docKeyListeners)) fn({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+    assert.equal(await p2, true);
+    assert.equal(modalEl.classList.contains('open'), false);
+    assert.equal(docKeyListeners.size, 0);
+
+    // Backdrop click resolves false
+    const pBg = confirmCtx.sandbox.hermesConfirm('Backdrop?');
+    modalEl.fire('click', { target: modalEl });
+    assert.equal(await pBg, false);
+
+    // Missing modal DOM resolves false safely
+    confirmDom.delete('modal-hermes-confirm');
+    assert.equal(await confirmCtx.sandbox.hermesConfirm('Ohne Modal'), false);
+
+    // 31f. Native menu & deep-link relay in app-core.js + shell.rs
+    confirmCtx.sandbox.dispatchEvent(new confirmCtx.sandbox.CustomEvent('hermes:native-menu', { detail: 'about' }));
+    assert.deepEqual(navCalls, ['about']);
+    confirmCtx.sandbox.dispatchEvent(new confirmCtx.sandbox.CustomEvent('hermes:native-menu', { detail: 'reload' }));
+    assert.equal(reloadCount, 1);
+    confirmCtx.sandbox.dispatchEvent(new confirmCtx.sandbox.CustomEvent('hermes:deep-link', { detail: { route: 'chat', query: 'session=s42' } }));
+    confirmCtx.sandbox.dispatchEvent(new confirmCtx.sandbox.CustomEvent('hermes:deep-link', { detail: 'rusty-hermes://settings?tab=safety' }));
+    assert.deepEqual(deepLinkCalls, [
+        { r: 'chat', q: 'session=s42' },
+        { r: 'settings', q: 'tab=safety' },
+    ]);
+
+    // Verify shell.rs relays native menu & deep-link events via desktop_bridge (zero .eval())
+    assert.ok(!shellRsSrc.includes('.eval('), 'shell.rs must never use .eval()');
+    assert.match(shellRsSrc, /emit_shell_event\(\s*"shell\.menu"/);
+    assert.match(shellRsSrc, /emit_shell_event\(\s*"shell\.deep_link"/);
+    const artifactsPreviewSrc = fs.readFileSync(path.join(uiRoot, 'js', 'artifacts-preview.js'), 'utf8');
+    assert.match(artifactsPreviewSrc, /ev === 'shell\.menu'[\s\S]*hermes:native-menu/);
+    assert.match(artifactsPreviewSrc, /ev === 'shell\.deep_link'[\s\S]*hermes:deep-link/);
+
+    // 31g. F-01: settings-panel.js exposes security.profile (standard/strict) & effective fail_closed status
+    const secCtx = createSandbox();
+    loadController(secCtx, 'settings-panel.js');
+    const sections = secCtx.sandbox.createSettingsSections(22);
+    const privacySub = sections.find((s) => s.id === 'safety').subpages.find((p) => p.id === 'privacy');
+    const profileField = privacySub.fields.find((f) => f.key === 'security.profile');
+    const fcField = privacySub.fields.find((f) => f.key === 'security.prompt_guard.fail_closed');
+    assert.ok(profileField, 'safety -> privacy must expose security.profile');
+    assert.equal(profileField.type, 'select');
+    assert.deepEqual([...profileField.options], ['standard', 'strict']);
+    assert.equal(profileField.cliOnly, undefined, 'security.profile must be editable directly in Settings');
+    assert.ok(fcField, 'safety -> privacy must expose security.prompt_guard.fail_closed');
+    assert.equal(fcField.cliOnly, true);
+
+    const { HermesSecuritySettings } = secCtx.sandbox;
+    assert.equal(HermesSecuritySettings.resolveFailClosedStatus({}).effectiveFailClosed, false);
+    assert.equal(HermesSecuritySettings.resolveFailClosedStatus({ 'security.profile': 'strict' }).effectiveFailClosed, true);
+    assert.equal(HermesSecuritySettings.resolveFailClosedStatus({ 'security.profile': 'standard', 'security.prompt_guard.fail_closed': 'true' }).effectiveFailClosed, true);
+    assert.equal(HermesSecuritySettings.formatFailClosedBadge({ 'security.profile': 'strict' }).active, true);
+
+    // 31h. csp-events.js MutationObserver batch deduplication skips duplicate nodes and nested descendants
+    const dedupCtx = createSandbox();
+    loadController(dedupCtx, 'csp-events.js');
+    const cspApi = dedupCtx.sandbox.HermesCspEvents;
+    let parentQueryCalls = 0;
+    let childQueryCalls = 0;
+    const makeDomEl = (parentNode, attrs, onQuery) => ({
+        nodeType: 1,
+        parentNode,
+        attributes: attrs.slice(),
+        removed: [],
+        removeAttribute(name) {
+            this.removed.push(name);
+            this.attributes = this.attributes.filter((a) => a.name !== name);
+        },
+        querySelectorAll() {
+            onQuery();
+            return this._descendants || [];
+        },
+    });
+    const parentEl = makeDomEl(null, [{ name: 'onclick', value: 'evil()' }], () => { parentQueryCalls += 1; });
+    const childEl = makeDomEl(parentEl, [{ name: 'onmouseover', value: 'evil2()' }], () => { childQueryCalls += 1; });
+    const grandChildEl = makeDomEl(childEl, [{ name: 'onerror', value: 'evil3()' }], () => { childQueryCalls += 1; });
+    parentEl._descendants = [childEl, grandChildEl];
+
+    const strippedCount = cspApi.processMutationBatch([
+        { type: 'childList', addedNodes: [parentEl, childEl, parentEl] },
+        { type: 'childList', addedNodes: [grandChildEl] },
+        { type: 'attributes', target: childEl },
+    ]);
+    assert.equal(strippedCount, 3, 'all 3 inline event attrs in subtree must be stripped');
+    assert.equal(parentQueryCalls, 1, 'parent subtree must be scanned exactly once');
+    assert.equal(childQueryCalls, 0, 'descendant nodes whose ancestor is in the same batch must not be re-scanned');
+    assert.deepEqual(parentEl.removed, ['onclick']);
+    assert.deepEqual(childEl.removed, ['onmouseover']);
+    assert.deepEqual(grandChildEl.removed, ['onerror']);
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

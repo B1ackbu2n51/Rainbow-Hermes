@@ -198,6 +198,194 @@
             applyHermesDeepLink(d.route, d.query);
         })();
 
+        /* ── Non-blocking Notice & In-DOM Confirm Modal (zero blocking Win32 native dialogs) ── */
+        function hermesNotice(message, level) {
+            const text = String(message ?? '').trim();
+            if (!text) return;
+            const lvl = String(level || 'info').toLowerCase();
+            const prefix = (lvl === 'error' && !/^[⚠✖❌]/.test(text))
+                ? '✖ '
+                : (lvl === 'warn' && !/^[⚠]/.test(text))
+                    ? '⚠ '
+                    : '';
+            const full = prefix + text;
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(full);
+            } else {
+                const bb = document.getElementById('butterbar');
+                const lbl = document.getElementById('butterbar-text');
+                if (bb && lbl) {
+                    lbl.textContent = full;
+                    bb.style.display = 'flex';
+                }
+            }
+            if (typeof showToast === 'function') {
+                showToast(full);
+            }
+        }
+        window.hermesNotice = hermesNotice;
+
+        const __hermesConfirmQueue = [];
+        let __hermesConfirmActive = false;
+
+        function __pumpHermesConfirmQueue() {
+            if (__hermesConfirmActive || __hermesConfirmQueue.length === 0) return;
+            const item = __hermesConfirmQueue.shift();
+            if (!item) return;
+
+            const modal = document.getElementById('modal-hermes-confirm');
+            const titleEl = document.getElementById('hermes-confirm-title');
+            const msgEl = document.getElementById('hermes-confirm-message');
+            const okBtn = document.getElementById('hermes-confirm-ok-btn');
+            const cancelBtn = document.getElementById('hermes-confirm-cancel-btn');
+            const closeBtn = document.getElementById('hermes-confirm-close-btn');
+
+            if (!modal || !msgEl || !okBtn) {
+                item.resolve(false);
+                __pumpHermesConfirmQueue();
+                return;
+            }
+
+            __hermesConfirmActive = true;
+            const opts = (item.opts && typeof item.opts === 'object') ? item.opts : {};
+            const prevFocus = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+
+            if (titleEl) {
+                titleEl.textContent = String(opts.title || 'Bestätigung erforderlich');
+            }
+            msgEl.textContent = String(item.message ?? '');
+            okBtn.textContent = String(opts.okLabel || opts.confirmLabel || 'Bestätigen');
+            if (opts.danger) {
+                okBtn.style.background = '#ef4444';
+                okBtn.style.color = '#ffffff';
+            } else {
+                okBtn.style.background = '#38bdf8';
+                okBtn.style.color = '#041019';
+            }
+            if (cancelBtn) {
+                cancelBtn.textContent = String(opts.cancelLabel || 'Abbrechen');
+                cancelBtn.style.display = opts.hideCancel ? 'none' : '';
+            }
+
+            let settled = false;
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                modal.classList.remove('open');
+                okBtn.removeEventListener('click', onOk);
+                if (cancelBtn) cancelBtn.removeEventListener('click', onCancel);
+                if (closeBtn) closeBtn.removeEventListener('click', onCancel);
+                modal.removeEventListener('click', onBackdrop);
+                document.removeEventListener('keydown', onKeydown, true);
+                __hermesConfirmActive = false;
+                if (prevFocus && typeof prevFocus.focus === 'function') {
+                    try { prevFocus.focus(); } catch (_) {}
+                }
+                item.resolve(Boolean(result));
+                __pumpHermesConfirmQueue();
+            };
+
+            const onOk = (e) => {
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                finish(true);
+            };
+            const onCancel = (e) => {
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                finish(false);
+            };
+            const onBackdrop = (e) => {
+                if (e && e.target === modal) finish(false);
+            };
+            const onKeydown = (e) => {
+                if (!e) return;
+                if (e.key === 'Escape') {
+                    if (typeof e.preventDefault === 'function') e.preventDefault();
+                    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+                    finish(false);
+                } else if (e.key === 'Enter') {
+                    if (typeof e.preventDefault === 'function') e.preventDefault();
+                    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+                    const active = document.activeElement;
+                    if (active && (active === cancelBtn || active === closeBtn)) {
+                        finish(false);
+                    } else {
+                        finish(true);
+                    }
+                }
+            };
+
+            okBtn.addEventListener('click', onOk);
+            if (cancelBtn) cancelBtn.addEventListener('click', onCancel);
+            if (closeBtn) closeBtn.addEventListener('click', onCancel);
+            modal.addEventListener('click', onBackdrop);
+            document.addEventListener('keydown', onKeydown, true);
+
+            modal.classList.add('open');
+            const initialFocus = (opts.danger && cancelBtn && !opts.hideCancel) ? cancelBtn : okBtn;
+            if (initialFocus && typeof initialFocus.focus === 'function') {
+                try { initialFocus.focus(); } catch (_) {}
+            }
+        }
+
+        function hermesConfirm(message, opts) {
+            return new Promise((resolve) => {
+                const modal = document.getElementById('modal-hermes-confirm');
+                const msgEl = document.getElementById('hermes-confirm-message');
+                const okBtn = document.getElementById('hermes-confirm-ok-btn');
+                if (!modal || !msgEl || !okBtn) {
+                    resolve(false);
+                    return;
+                }
+                __hermesConfirmQueue.push({ message, opts, resolve });
+                __pumpHermesConfirmQueue();
+            });
+        }
+        window.hermesConfirm = hermesConfirm;
+
+        /* ── Native Tauri Menu & Deep-Link Relay (works with withGlobalTauri: false via WebviewWindow::eval) ── */
+        window.__hermesDeepLinkEventReady = true;
+        window.addEventListener('hermes:native-menu', function (ev) {
+            const detail = ev && ev.detail;
+            const action = (typeof detail === 'string')
+                ? detail
+                : (detail && detail.action ? String(detail.action) : '');
+            if (action === 'reload') {
+                if (window.location && typeof window.location.reload === 'function') {
+                    window.location.reload();
+                }
+            } else if (action === 'about') {
+                if (typeof switchNav === 'function') switchNav('about');
+                const gwUrl = (detail && detail.gatewayUrl)
+                    ? String(detail.gatewayUrl)
+                    : ((window.location && window.location.origin) || '');
+                hermesNotice(`Rainbow Hermes Desktop (Rust/Tauri) • Gateway: ${gwUrl}`, 'info');
+            }
+        });
+        window.addEventListener('hermes:deep-link', function (ev) {
+            const detail = ev && ev.detail;
+            if (!detail) return;
+            const parseUrl = (urlStr) => {
+                const raw = String(urlStr || '').replace(/^rusty[-_]hermes:\/\//i, '');
+                const sepIdx = raw.search(/[?/]/);
+                const route = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+                const query = sepIdx >= 0 ? raw.slice(sepIdx).replace(/^\?/, '') : '';
+                return { route, query };
+            };
+            if (typeof detail === 'string') {
+                const parsed = parseUrl(detail);
+                if (parsed.route) applyHermesDeepLink(parsed.route, parsed.query);
+            } else if (typeof detail === 'object') {
+                const route = String(detail.route || '');
+                const query = String(detail.query || '');
+                if (route) {
+                    applyHermesDeepLink(route, query);
+                } else if (typeof detail.url === 'string' && detail.url) {
+                    const parsed = parseUrl(detail.url);
+                    if (parsed.route) applyHermesDeepLink(parsed.route, parsed.query);
+                }
+            }
+        });
+
         /* ==========================================================================
            2. DOCKVIEW VARIABLE UI & SPLITTER RESIZING ENGINE
            ========================================================================== */
@@ -612,7 +800,8 @@
         }
 
         let _headerLayoutRaf = null;
-        function updateHeaderResponsiveLayout() {
+        let _headerLayoutLastWidth = -1;
+        function updateHeaderResponsiveLayout(force) {
             if (_headerLayoutRaf) cancelAnimationFrame(_headerLayoutRaf);
             _headerLayoutRaf = requestAnimationFrame(() => {
                 _headerLayoutRaf = null;
@@ -621,13 +810,15 @@
                 const moreWrap = document.getElementById('header-more-wrap');
                 if (!bar || !actions) return;
 
+                const barW = bar.clientWidth;
+                if (!barW) return;
+                if (!force && barW === _headerLayoutLastWidth) return;
+                _headerLayoutLastWidth = barW;
+
                 bar.classList.remove('header-compact-labels');
                 const candidates = Array.from(actions.querySelectorAll('.hdr-collapse-cand'));
                 candidates.forEach(el => el.classList.remove('hdr-overflow-hidden'));
                 if (moreWrap) moreWrap.style.display = 'none';
-
-                const barW = bar.clientWidth;
-                if (!barW) return;
                 const gapReserve = 24;
                 const leftComfortFull = 445;
                 if (actions.scrollWidth + leftComfortFull + gapReserve > barW) {
@@ -945,7 +1136,7 @@
 
                 const fileContent = data.content || "";
                 if (window.HermesArtifacts) {
-                    window.HermesArtifacts.renderWorkspaceFilePreview(fileContent, path, data);
+                    window.HermesArtifacts.renderWorkspaceFilePreview(content, path, data);
                     return;
                 }
                 const lines = fileContent.split('\n');
@@ -2146,17 +2337,20 @@
             return escapeHtml(String(text)).replace(/\n/g, '<br>');
         }
 
-        function decorateCodeBlocks(container) {
+        function decorateCodeBlocks(container, opts) {
             if (!container) return;
+            const isStreaming = Boolean(opts && opts.streaming);
             if (window.hljs) container.querySelectorAll('pre > code').forEach(codeEl => {
                 const pre = codeEl.parentElement;
                 if (pre.closest('.codeblock-wrap')) return; // bereits dekoriert
                 let lang = '';
                 const m = (codeEl.className || '').match(/language-([\w+#.-]+)/);
                 if (m) lang = m[1];
-                try {
-                    if (hljs.getLanguage(lang)) hljs.highlightElement(codeEl);
-                } catch (e) { /* unbekanntes Language-Tag → ohne Highlighting */ }
+                if (!isStreaming) {
+                    try {
+                        if (hljs.getLanguage(lang)) hljs.highlightElement(codeEl);
+                    } catch (e) { /* unbekanntes Language-Tag → ohne Highlighting */ }
+                }
                 const wrap = document.createElement('div');
                 wrap.className = 'codeblock-wrap';
                 pre.parentNode.insertBefore(wrap, pre);
@@ -2179,7 +2373,9 @@
                 wrap.appendChild(bar);
                 wrap.appendChild(pre);
             });
-            if (window.HermesArtifacts) {
+            // Skip artifact persistence & inline-preview hydration while still streaming — avoids
+            // firing POST /api/artifacts/save on every 60-80ms streaming frame for incomplete blocks.
+            if (!isStreaming && window.HermesArtifacts) {
                 window.HermesArtifacts.decorateMessageCodeBlocks(container);
                 if (typeof window.HermesArtifacts.decorateInlinePreviews === 'function') {
                     window.HermesArtifacts.decorateInlinePreviews(container);

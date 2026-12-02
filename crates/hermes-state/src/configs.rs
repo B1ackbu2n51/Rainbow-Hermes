@@ -43,18 +43,21 @@ impl StateDb {
 
     /// Setzt einen persistenten Konfigurationswert
     pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        let should_encrypt = secrets::dpapi_supported()
+            && secrets::is_sensitive_config_key(key)
+            && !value.is_empty()
+            && !secrets::is_encrypted_value(value)
+            && {
+                let conn = self.read_conn();
+                Self::is_encrypt_secrets_enabled_locked(&conn)
+            };
+        let stored_value = if should_encrypt {
+            secrets::protect_secret(value)?
+        } else {
+            value.to_string()
+        };
         {
             let conn = self.conn.lock();
-            let stored_value = if secrets::dpapi_supported()
-                && secrets::is_sensitive_config_key(key)
-                && !value.is_empty()
-                && !secrets::is_encrypted_value(value)
-                && Self::is_encrypt_secrets_enabled_locked(&conn)
-            {
-                secrets::protect_secret(value)?
-            } else {
-                value.to_string()
-            };
             conn.execute(
                 r#"INSERT INTO configs (key, value) VALUES (?1, ?2)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
@@ -68,28 +71,33 @@ impl StateDb {
     /// Ergänzt einen Default-Konfigurationswert ausschließlich dann, wenn `key` noch nicht existiert
     /// (`INSERT OR IGNORE`), sodass bestehende Nutzereinstellungen bei Upgrades erhalten bleiben.
     pub fn seed_config_if_absent(&self, key: &str, value: &str) -> Result<bool> {
-        let inserted = {
-            let conn = self.conn.lock();
-            let exists: bool = conn
+        let (exists, encrypt_enabled) = {
+            let conn = self.read_conn();
+            let exists = conn
                 .query_row(
                     "SELECT 1 FROM configs WHERE key = ?1 LIMIT 1",
                     params![key],
                     |_| Ok(()),
                 )
                 .is_ok();
-            if exists {
-                return Ok(false);
-            }
-            let stored_value = if secrets::dpapi_supported()
-                && secrets::is_sensitive_config_key(key)
-                && !value.is_empty()
-                && !secrets::is_encrypted_value(value)
-                && Self::is_encrypt_secrets_enabled_locked(&conn)
-            {
-                secrets::protect_secret(value)?
-            } else {
-                value.to_string()
-            };
+            let encrypt_enabled = !exists && Self::is_encrypt_secrets_enabled_locked(&conn);
+            (exists, encrypt_enabled)
+        };
+        if exists {
+            return Ok(false);
+        }
+        let stored_value = if secrets::dpapi_supported()
+            && secrets::is_sensitive_config_key(key)
+            && !value.is_empty()
+            && !secrets::is_encrypted_value(value)
+            && encrypt_enabled
+        {
+            secrets::protect_secret(value)?
+        } else {
+            value.to_string()
+        };
+        let inserted = {
+            let conn = self.conn.lock();
             conn.execute(
                 "INSERT OR IGNORE INTO configs (key, value) VALUES (?1, ?2)",
                 params![key, stored_value],
@@ -101,17 +109,19 @@ impl StateDb {
         Ok(inserted > 0)
     }
 
-    /// Liest einen Konfigurationswert
+    /// Liest einen Konfigurationswert (nutzt WAL-Read-Pool, damit Lese-Aufrufe nicht hinter Schreib-Transaktionen blockieren).
     pub fn get_config(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT value FROM configs WHERE key = ?1")?;
-        let mut rows = stmt.query(params![key])?;
-        if let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            Ok(Some(Self::decrypt_if_needed(raw)))
-        } else {
-            Ok(None)
-        }
+        let raw_opt: Option<String> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare("SELECT value FROM configs WHERE key = ?1")?;
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                Some(row.get(0)?)
+            } else {
+                None
+            }
+        };
+        Ok(raw_opt.map(Self::decrypt_if_needed))
     }
 
     /// Prüft, ob für `key` ein verschlüsselter Secret-Wert (`enc:...`) gespeichert ist, dessen
@@ -119,14 +129,15 @@ impl StateDb {
     /// Ermöglicht Fail-Closed-Checks im Gateway, damit ein nicht entschlüsselbares `gateway.token`
     /// niemals als „kein Token konfiguriert“ (offener Zugriff) fehlinterpretiert wird.
     pub fn is_config_undecryptable(&self, key: &str) -> bool {
-        let conn = self.conn.lock();
-        let raw: Option<String> = conn
-            .query_row(
+        let raw: Option<String> = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT value FROM configs WHERE key = ?1",
                 params![key],
                 |row| row.get(0),
             )
-            .ok();
+            .ok()
+        };
         match raw {
             Some(r) if secrets::is_encrypted_value(&r) => secrets::unprotect_secret(&r).is_err(),
             _ => false,
@@ -149,24 +160,24 @@ impl StateDb {
             return Ok(Arc::clone(cached));
         }
         let gen_before = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let map = {
-            let conn = self.conn.lock();
+        let raw_pairs: Vec<(String, String)> = {
+            let conn = self.read_conn();
             let mut stmt = conn.prepare("SELECT key, value FROM configs")?;
             let rows = stmt.query_map([], |row| {
-                let k: String = row.get(0)?;
-                let v: String = row.get(1)?;
-                Ok((k, Self::decrypt_if_needed(v)))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
-
-            let mut map = std::collections::HashMap::new();
+            let mut pairs = Vec::new();
             for r in rows {
-                let (k, v) = r?;
-                map.insert(k, v);
+                pairs.push(r?);
             }
-            // WP-0.1: kanonische Zwillinge für UI-Alias-Keys ergänzen (Roh-Keys bleiben erhalten)
-            Self::apply_config_aliases(&mut map);
-            map
+            pairs
         };
+        let mut map = std::collections::HashMap::with_capacity(raw_pairs.len());
+        for (k, v) in raw_pairs {
+            map.insert(k, Self::decrypt_if_needed(v));
+        }
+        // WP-0.1: kanonische Zwillinge für UI-Alias-Keys ergänzen (Roh-Keys bleiben erhalten)
+        Self::apply_config_aliases(&mut map);
         let arc = Arc::new(map);
         if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
             *self.config_cache.write() = Some(Arc::clone(&arc));
@@ -275,7 +286,7 @@ impl StateDb {
 
     /// Gibt die Gesamtzahl der Sessions zurück
     pub fn session_count(&self) -> Result<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
         Ok(count)
     }
@@ -405,7 +416,7 @@ impl StateDb {
 
     /// Listet alle Todos einer Session (offene zuerst).
     pub fn todo_list(&self, session_id: &str) -> Result<Vec<TodoItem>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, text, done FROM todos WHERE session_id = ?1 ORDER BY done ASC, id ASC",
         )?;

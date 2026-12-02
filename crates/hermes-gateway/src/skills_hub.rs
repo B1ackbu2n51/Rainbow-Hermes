@@ -104,6 +104,12 @@ fn guard_findings_to_wire(findings: &[GuardFinding]) -> Vec<types::ScanFinding> 
     findings.iter().map(GuardFinding::to_scan_finding).collect()
 }
 
+/// Klont den `SkillsHubState` (nur drei `Arc`-Handles) und gibt den äußeren `skills_hub`-Mutex
+/// sofort wieder frei, bevor Netzwerk-/Async-Operationen `.await`et werden.
+async fn snapshot_hub_state(app_state: &AppState) -> SkillsHubState {
+    app_state.skills_hub.lock().await.clone()
+}
+
 // ─────────────── Hub routes ───────────────
 
 /// POST /api/skills/hub/install — install a skill from a configured source.
@@ -112,7 +118,7 @@ pub async fn hub_install(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillInstallRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let identifier = req.identifier.trim();
     if identifier.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -196,7 +202,7 @@ pub async fn hub_uninstall(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillUninstallRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -224,7 +230,7 @@ pub async fn hub_update(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillsUpdateRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let sources = state.sources.clone();
     let installed = match state.store.lock().unwrap_or_else(|e| e.into_inner()).list_skills() {
         Ok(s) => s,
@@ -289,7 +295,7 @@ pub async fn hub_update(
 pub async fn hub_official(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let sources = state.sources.clone();
     let installed_names: std::collections::HashSet<String> = state
         .store
@@ -345,7 +351,7 @@ pub async fn hub_official(
 pub async fn hub_sources(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let installed: Vec<String> = state
         .store
         .lock()
@@ -372,7 +378,7 @@ pub async fn hub_search(
     State(app_state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let query = params.get("q").map(|s| s.as_str()).unwrap_or("");
     let limit: usize = params
         .get("limit")
@@ -423,7 +429,7 @@ pub async fn hub_preview(
     State(app_state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let identifier = params.get("identifier").map(|s| s.as_str()).unwrap_or("");
 
     if identifier.is_empty() {
@@ -467,7 +473,7 @@ pub async fn hub_scan(
     State(app_state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let identifier = params.get("identifier").map(|s| s.as_str()).unwrap_or("");
 
     if identifier.is_empty() {
@@ -527,7 +533,7 @@ pub async fn local_list(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
     let configs = app_state.db.get_all_configs().unwrap_or_default();
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     match store.list_skills() {
         Ok(mut skills) => {
@@ -554,7 +560,7 @@ pub async fn local_toggle(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillToggleRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -568,7 +574,6 @@ pub async fn local_toggle(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store.get_skill_content(name).map(|o| o.is_some()).unwrap_or(false)
     };
-    drop(state);
 
     if !exists_in_store && crate::find_skill_dir_in_roots(name).is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({
@@ -599,7 +604,7 @@ pub async fn local_content(
     State(app_state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
 
     if name.is_empty() {
@@ -632,7 +637,7 @@ pub async fn local_create(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillCreateRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -671,7 +676,7 @@ pub async fn local_update_content(
     State(app_state): State<AppState>,
     Json(req): Json<types::SkillContentUpdateRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -717,7 +722,7 @@ pub async fn local_update_content(
 pub async fn curator_status(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let curator = state.curator.lock().unwrap_or_else(|e| e.into_inner());
     let status = curator.get_status();
 
@@ -734,7 +739,7 @@ pub async fn curator_status(
 pub async fn curator_review(
     State(app_state): State<AppState>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let skills = match store.list_skills() {
         Ok(s) => s,
@@ -782,7 +787,7 @@ pub async fn curator_archive(
     State(app_state): State<AppState>,
     Json(req): Json<types::ArchiveRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({
@@ -810,7 +815,7 @@ pub async fn curator_restore(
     State(app_state): State<AppState>,
     Json(req): Json<types::RestoreRequest>,
 ) -> axum::response::Response {
-    let state = app_state.skills_hub.lock().await;
+    let state = snapshot_hub_state(&app_state).await;
     let name = req.name.trim();
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({

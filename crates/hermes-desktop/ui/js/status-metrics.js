@@ -171,8 +171,10 @@
         if (badge) {
             badge.textContent = `⚡ ${isLive ? '~' : ''}${Math.round(num)} tok/s`;
         }
-        if (typeof global.updateHeaderResponsiveLayout === 'function') {
-            global.updateHeaderResponsiveLayout();
+        // Only recompute responsive header layout on final (non-live) updates — triggering
+        // full layout reflow on every streaming token causes heavy UI jank.
+        if (!isLive && typeof global.updateHeaderResponsiveLayout === 'function') {
+            global.updateHeaderResponsiveLayout(true);
         }
     }
 
@@ -181,6 +183,7 @@
         streamStats.set(key, {
             startTs: Date.now(),
             firstTokenTs: null,
+            lastDisplayTs: 0,
             phaseChars: 0,
             samples: [],
             emaTps: null,
@@ -203,7 +206,7 @@
         const now = Date.now();
         let st = streamStats.get(key);
         if (!st) {
-            st = { startTs: now, firstTokenTs: null, phaseChars: 0, samples: [], emaTps: null };
+            st = { startTs: now, firstTokenTs: null, lastDisplayTs: 0, phaseChars: 0, samples: [], emaTps: null };
             streamStats.set(key, st);
         }
         if (st.firstTokenTs === null) {
@@ -229,7 +232,10 @@
                 instant = (st.phaseChars / 4) / phaseElapsed;
             }
             st.emaTps = st.emaTps === null ? instant : 0.35 * instant + 0.65 * st.emaTps;
-            updateTpsDisplay(st.emaTps, true, doc);
+            if (!st.lastDisplayTs || (now - st.lastDisplayTs) >= 200) {
+                st.lastDisplayTs = now;
+                updateTpsDisplay(st.emaTps, true, doc);
+            }
         }
     }
 

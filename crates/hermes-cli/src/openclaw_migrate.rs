@@ -353,6 +353,19 @@ fn normalize_openclaw_key(raw_key: &str) -> String {
 }
 
 fn flatten_json_object(prefix: &str, val: &Value, out: &mut BTreeMap<String, String>) {
+    flatten_json_object_inner(prefix, val, out, 0);
+}
+
+fn flatten_json_object_inner(
+    prefix: &str,
+    val: &Value,
+    out: &mut BTreeMap<String, String>,
+    depth: usize,
+) {
+    const MAX_DEPTH: usize = 64;
+    if depth >= MAX_DEPTH {
+        return;
+    }
     match val {
         Value::Object(map) => {
             for (k, v) in map {
@@ -361,7 +374,7 @@ fn flatten_json_object(prefix: &str, val: &Value, out: &mut BTreeMap<String, Str
                 } else {
                     format!("{prefix}.{k}")
                 };
-                flatten_json_object(&next, v, out);
+                flatten_json_object_inner(&next, v, out, depth + 1);
             }
         }
         Value::Array(arr) => {

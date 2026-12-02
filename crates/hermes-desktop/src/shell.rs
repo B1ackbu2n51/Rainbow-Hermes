@@ -181,12 +181,16 @@ fn hermes_take_pending_deep_link(state: tauri::State<'_, DesktopShellState>) -> 
 }
 
 #[tauri::command]
-fn hermes_open_aux_window(
+async fn hermes_open_aux_window(
     app: tauri::AppHandle,
     state: tauri::State<'_, DesktopShellState>,
     kind: String,
 ) -> Result<bool, String> {
-    open_aux_window_inner(&app, &state.gateway_url, &kind)
+    // Async command: WebView2 window creation MUST NOT block Tauri's main GUI thread on Windows.
+    let gateway_url = state.gateway_url.clone();
+    tauri::async_runtime::spawn_blocking(move || open_aux_window_inner(&app, &gateway_url, &kind))
+        .await
+        .map_err(|e| format!("Fenster-Task abgebrochen: {e}"))?
 }
 
 fn close_aux_window_inner(app: &tauri::AppHandle, kind: &str) -> Result<bool, String> {
@@ -219,8 +223,10 @@ fn close_aux_window_inner(app: &tauri::AppHandle, kind: &str) -> Result<bool, St
 }
 
 #[tauri::command]
-fn hermes_close_aux_window(app: tauri::AppHandle, kind: String) -> Result<bool, String> {
-    close_aux_window_inner(&app, &kind)
+async fn hermes_close_aux_window(app: tauri::AppHandle, kind: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || close_aux_window_inner(&app, &kind))
+        .await
+        .map_err(|e| format!("Fenster-Close-Task abgebrochen: {e}"))?
 }
 
 #[tauri::command]
@@ -733,8 +739,9 @@ fn take_pending_deep_link() -> Option<String> {
     None
 }
 
-/// Deliver a staged deep link into the SPA via Tauri IPC + Event (zero `window.eval`):
-/// stage in `DesktopShellState` for cold-start pickup and emit `hermes:deep-link` to `main`.
+/// Deliver a staged deep link into the SPA via Tauri IPC events + authenticated gateway event bus
+/// (works with `withGlobalTauri: false` and never invokes `WebviewWindow::eval`), while staging
+/// the link in `DesktopShellState` for cold-start pickup.
 fn deliver_deep_link(handle: &tauri::AppHandle, link: &str) {
     let Some((route, query)) = parse_deep_link(link) else {
         eprintln!("⚠ Unbekanntes Deep-Link-Format (ignoriert): {link}");
@@ -743,15 +750,14 @@ fn deliver_deep_link(handle: &tauri::AppHandle, link: &str) {
     if let Some(state) = handle.try_state::<DesktopShellState>() {
         state.stage_link(route.clone(), query.clone());
     }
-    if handle.get_webview_window("main").is_some() {
-        let payload = serde_json::json!({ "route": route, "query": query });
-        match handle.emit_to("main", "hermes:deep-link", payload) {
-            Ok(()) => println!("🔗 Deep-Link an SPA geliefert: {link}"),
-            Err(e) => {
-                eprintln!("⚠ Deep-Link-Lieferung fehlgeschlagen: {e}");
-                stage_deep_link(link); // retry on the next watcher tick
-            }
-        }
+    if let Some(main_win) = handle.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+        let payload = serde_json::json!({ "url": link, "route": route, "query": query });
+        let _ = handle.emit_to("main", "hermes:deep-link", payload.clone());
+        let _ = hermes_gateway::desktop_bridge::emit_shell_event("shell.deep_link", &payload);
+        println!("🔗 Deep-Link an SPA geliefert: {link}");
     } else {
         stage_deep_link(link); // window not (re)created yet — retry shortly
     }
@@ -1233,7 +1239,7 @@ pub fn run_native_window(
                                 .to_string();
                             let _ = bridge_handle.emit_to(
                                 "main",
-                                "hermes-quick-submit",
+                                "hermes:quick-entry:submit",
                                 serde_json::json!({ "prompt": prompt, "target": target }),
                             );
                             if let Some(main_win) = bridge_handle.get_webview_window("main") {
@@ -1268,11 +1274,14 @@ pub fn run_native_window(
                 spawn_focus_watcher(
                     event,
                     move || {
-                        if let Some(window) = watcher_handle.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        let h = watcher_handle.clone();
+                        let _ = watcher_handle.run_on_main_thread(move || {
+                            if let Some(window) = h.get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                            }
+                        });
                     },
                     move || {
                         // No-op on non-Windows (take_pending_deep_link returns None there).
@@ -1342,34 +1351,43 @@ pub fn run_native_window(
                     let menu_url = gateway_base_owned.clone();
                     handle.on_menu_event(move |app_handle, event| {
                         match event.id().as_ref() {
-                            "quick-entry" => {
-                                if let Err(e) = open_aux_window_inner(app_handle, &menu_url, "quick-entry") {
-                                    eprintln!("⚠ Quick Entry konnte nicht geöffnet werden: {e}");
-                                }
-                            }
-                            "pet-overlay" => {
-                                if let Err(e) = open_aux_window_inner(app_handle, &menu_url, "pet-overlay") {
-                                    eprintln!("⚠ Begleiter-Fenster konnte nicht geöffnet werden: {e}");
-                                }
-                            }
-                            "lm-monitor" => {
-                                if let Err(e) = open_aux_window_inner(app_handle, &menu_url, "lm-monitor") {
-                                    eprintln!("⚠ LM Monitor Fenster konnte nicht geöffnet werden: {e}");
-                                }
+                            "quick-entry" | "pet-overlay" | "lm-monitor" => {
+                                // Offload WebView2 creation from the Win32 menu callback on the main thread
+                                // to avoid Tauri v2/WebView2 main-thread re-entrancy deadlocks on Windows.
+                                let kind = event.id().as_ref().to_string();
+                                let app_bg = app_handle.clone();
+                                let url_bg = menu_url.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name(format!("hermes-aux-{kind}"))
+                                    .spawn(move || {
+                                        if let Err(e) = open_aux_window_inner(&app_bg, &url_bg, &kind) {
+                                            eprintln!("⚠ Auxiliary-Fenster '{kind}' konnte nicht geöffnet werden: {e}");
+                                        }
+                                    });
                             }
                             "reload" => {
-                                let _ = app_handle.emit_to(
-                                    "main",
-                                    "hermes:menu-action",
-                                    serde_json::json!({ "action": "reload" }),
+                                if let Some(main_win) = app_handle.get_webview_window("main") {
+                                    let _ = main_win.reload();
+                                }
+                                let payload = serde_json::json!({ "action": "reload" });
+                                let _ = hermes_gateway::desktop_bridge::emit_shell_event(
+                                    "shell.menu",
+                                    &payload,
                                 );
+                                let _ = app_handle.emit_to("main", "hermes:menu-action", payload);
                             }
                             "about" => {
-                                let _ = app_handle.emit_to(
-                                    "main",
-                                    "hermes:menu-action",
-                                    serde_json::json!({ "action": "about", "gatewayUrl": &menu_url }),
+                                if let Some(main_win) = app_handle.get_webview_window("main") {
+                                    let _ = main_win.show();
+                                    let _ = main_win.unminimize();
+                                    let _ = main_win.set_focus();
+                                }
+                                let payload = serde_json::json!({ "action": "about", "gatewayUrl": &menu_url });
+                                let _ = hermes_gateway::desktop_bridge::emit_shell_event(
+                                    "shell.menu",
+                                    &payload,
                                 );
+                                let _ = app_handle.emit_to("main", "hermes:menu-action", payload);
                             }
                             "quit" => app_handle.exit(0),
                             _ => {}
@@ -1412,7 +1430,9 @@ pub fn run_native_window(
                                                     "id": notif.id,
                                                 }),
                                             );
-                                            flash_window(hwnd);
+                                            let _ = notify_app.run_on_main_thread(move || {
+                                                flash_window(hwnd);
+                                            });
                                             let focused = notify_app
                                                 .get_webview_window("main")
                                                 .and_then(|w| w.is_focused().ok())

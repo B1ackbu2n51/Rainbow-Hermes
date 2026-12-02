@@ -25,7 +25,7 @@
             streamRenderTimer = null;
             pendingRenderTask = null;
             if (typeof fn === 'function') fn();
-        }, 60);
+        }, 80);
     }
 
     function parseSseFrame(frameText) {

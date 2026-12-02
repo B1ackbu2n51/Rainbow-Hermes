@@ -947,6 +947,47 @@
         }
     }
 
+    function processMutationBatch(mutations) {
+        if (!mutations || !mutations.length) return 0;
+        const addedSet = new Set();
+        const attrTargets = new Set();
+        for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            if (!m) continue;
+            if (m.type === 'attributes' && m.target && m.target.nodeType === 1) {
+                attrTargets.add(m.target);
+            } else if (m.type === 'childList' && m.addedNodes) {
+                for (let j = 0; j < m.addedNodes.length; j++) {
+                    const n = m.addedNodes[j];
+                    if (n && n.nodeType === 1) {
+                        addedSet.add(n);
+                    }
+                }
+            }
+        }
+        const hasAddedAncestor = (node) => {
+            let p = node && (node.parentNode || node.parentElement);
+            let depth = 0;
+            while (p && depth++ < 512) {
+                if (addedSet.has(p)) return true;
+                p = p.parentNode || p.parentElement;
+            }
+            return false;
+        };
+        let stripped = 0;
+        for (const node of addedSet) {
+            if (!hasAddedAncestor(node)) {
+                stripped += stripInlineAttributes(node);
+            }
+        }
+        for (const el of attrTargets) {
+            if (!addedSet.has(el) && !hasAddedAncestor(el)) {
+                stripped += stripInlineEventAttrsOnElement(el);
+            }
+        }
+        return stripped;
+    }
+
     function installDelegation(doc) {
         if (!doc || doc.__hermesCspDelegationInstalled) return;
         doc.__hermesCspDelegationInstalled = true;
@@ -972,22 +1013,15 @@
         }
 
         if (typeof MutationObserver === 'function' && doc.documentElement) {
+            const eventAttrFilter = Array.from(EVENT_ATTR_SET);
             const obs = new MutationObserver((mutations) => {
-                for (const m of mutations) {
-                    if (m.type === 'attributes' && m.target) {
-                        stripInlineEventAttrsOnElement(m.target);
-                    } else if (m.type === 'childList' && m.addedNodes) {
-                        for (let i = 0; i < m.addedNodes.length; i++) {
-                            const n = m.addedNodes[i];
-                            if (n && n.nodeType === 1) stripInlineAttributes(n);
-                        }
-                    }
-                }
+                processMutationBatch(mutations);
             });
             obs.observe(doc.documentElement, {
                 childList: true,
                 subtree: true,
-                attributes: true
+                attributes: true,
+                attributeFilter: eventAttrFilter
             });
             doc.__hermesCspObserver = obs;
         }
@@ -1008,6 +1042,7 @@
         validateHandlerAst,
         executeHandler,
         stripInlineAttributes,
+        processMutationBatch,
         installDelegation
     };
 

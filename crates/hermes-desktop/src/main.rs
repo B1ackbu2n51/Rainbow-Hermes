@@ -148,12 +148,61 @@ fn decide_ui_mode() -> UiMode {
 }
 
 /// Hermes Desktop Host:
-/// 1. Startet den nativen Backend-Server (REST API + JSON-RPC)
+/// 1. Startet den nativen Backend-Server (REST API + JSON-RPC) auf einer Tokio-Runtime mit 8-MiB-Worker-Stacks
 /// 2. Liefert die eingebettete Desktop-Benutzeroberfläche aus
-/// 3. WP-8.1: Öffnet ein natives WebView2-Fenster (Tauri v2); ohne WebView2-Runtime fällt es auf
-///    das eigenständige Browser-App-Fenster zurück
-#[tokio::main]
-async fn main() -> Result<()> {
+/// 3. WP-8.1: Öffnet ein natives WebView2-Fenster (Tauri v2) direkt auf dem OS-Hauptthread (außerhalb von
+///    `rt.block_on`, sodass der Win32-Event-Loop komplett frei von Tokio-Kontext läuft); ohne WebView2-Runtime
+///    fällt es auf das eigenständige Browser-App-Fenster zurück
+enum DesktopLaunchPlan {
+    AlreadyDone,
+    RunNative {
+        gateway_base_url: String,
+        bootstrap_url: String,
+        single_instance: Option<shell::SingleInstanceGuard>,
+        notify_rx: Option<std::sync::mpsc::Receiver<String>>,
+        serve: Option<tokio::task::JoinHandle<Result<()>>>,
+    },
+}
+
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .thread_name("hermes-desktop-rt")
+        .build()?;
+
+    let plan = rt.block_on(async_startup())?;
+    if let DesktopLaunchPlan::RunNative {
+        gateway_base_url,
+        bootstrap_url,
+        single_instance,
+        notify_rx,
+        serve,
+    } = plan
+    {
+        // Der Tauri-Event-Loop läuft direkt auf dem sauberen OS-Hauptthread (außerhalb von `rt.block_on`),
+        // während das Gateway auf den Tokio-Worker-Threads weiterläuft.
+        let normal_exit = shell::run_native_window(
+            &gateway_base_url,
+            &bootstrap_url,
+            single_instance.as_ref(),
+            notify_rx,
+        );
+        if !normal_exit
+            && let Some(serve_handle) = serve
+        {
+            // Browser-Fallback aktiv: Gateway im Vordergrund weiterlaufen lassen.
+            rt.block_on(async move { serve_handle.await? })?;
+        } else {
+            // Nach dem Schließen des Fensters darf ein hängender Blocking-Task (z. B. Inference/Subprozess)
+            // das Prozessende nicht unbegrenzt verzögern.
+            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+    Ok(())
+}
+
+async fn async_startup() -> Result<DesktopLaunchPlan> {
     hermes_state::runtime_log::init_tracing_subscriber();
     println!("==========================================");
     println!("   ☤ Rusty Hermes Desktop App gestartet   ");
@@ -251,10 +300,16 @@ async fn main() -> Result<()> {
             let url_clone = attach_url.clone();
             let _ = tokio::task::spawn_blocking(move || shell::launch_standalone_window(&url_clone))
                 .await;
+            return Ok(DesktopLaunchPlan::AlreadyDone);
         } else {
-            shell::run_native_window(&attach_base_url, &attach_url, single_instance.as_ref(), None);
+            return Ok(DesktopLaunchPlan::RunNative {
+                gateway_base_url: attach_base_url,
+                bootstrap_url: attach_url,
+                single_instance,
+                notify_rx: None,
+                serve: None,
+            });
         }
-        return Ok(());
     }
 
     let agent = Arc::new(AgentLoop::new(db.clone()));
@@ -388,6 +443,7 @@ async fn main() -> Result<()> {
         UiMode::Headless => {
             println!("ℹ App-Fenster übersprungen (RUSTY_HERMES_NO_BROWSER=1).");
             GatewayServer::serve_with_listener(listener, app).await?;
+            Ok(DesktopLaunchPlan::AlreadyDone)
         }
         UiMode::Window if !shell::webview2_runtime_installed() => {
             // WebView2-Runtime fehlt → Browser-Fallback, damit die App trotzdem nutzbar ist.
@@ -405,28 +461,24 @@ https://go.microsoft.com/fwlink/p/?LinkId=2124703"
                     .await;
             });
             GatewayServer::serve_with_listener(listener, app).await?;
+            Ok(DesktopLaunchPlan::AlreadyDone)
         }
         UiMode::Window => {
-            // Das Gateway läuft weiter auf der tokio-Runtime, während der Tauri-Event-Loop den
-            // Hauptthread blockiert — HTTP bleibt während des Fensters erreichbar.
-            let serve =
-                tokio::spawn(
-                    async move { GatewayServer::serve_with_listener(listener, app).await },
-                );
-            let normal_exit = shell::run_native_window(
-                &url,
-                &launch_url,
-                single_instance.as_ref(),
-                Some(notify_rx),
-            );
-            if !normal_exit {
-                // Browser-Fallback aktiv: Gateway im Vordergrund weiterlaufen lassen.
-                serve.await??;
-            }
+            // Das Gateway läuft auf der tokio-Runtime weiter; der Tauri-Event-Loop startet
+            // direkt auf dem OS-Hauptthread nach Rückkehr aus `rt.block_on`.
+            let serve = tokio::spawn(async move {
+                let _keep_ledger = _ledger_guard;
+                GatewayServer::serve_with_listener(listener, app).await
+            });
+            Ok(DesktopLaunchPlan::RunNative {
+                gateway_base_url: url,
+                bootstrap_url: launch_url,
+                single_instance,
+                notify_rx: Some(notify_rx),
+                serve: Some(serve),
+            })
         }
     }
-
-    Ok(())
 }
 
 // ── WP-7.1b: unit tests for the extracted pure logic ──────────────────────────────────────────

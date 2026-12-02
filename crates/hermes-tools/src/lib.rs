@@ -458,6 +458,9 @@ impl ToolExecutor {
         limits: &sandbox::SandboxLimits,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
+        // F-02 (Fail-Closed): Unbekannter `permissions.sandbox_mode` bricht die Ausführung ab,
+        // statt still auf `unrestricted` zurückzufallen.
+        limits.validate().map_err(|e| anyhow::anyhow!(e))?;
         let effective_limits = limits.clone().with_working_dir(working_dir);
         let ps_script;
         let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {

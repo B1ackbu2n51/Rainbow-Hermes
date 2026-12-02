@@ -1453,7 +1453,7 @@ fn collect_skills_index() -> SkillsIndex {
         if !dir.is_dir() {
             continue;
         }
-        walk_skills(dir, &mut seen);
+        walk_skills(dir, &mut seen, 0);
     }
     let total_bytes: u64 = seen.values().sum();
     let mut entries: Vec<(String, u64)> = seen.into_iter().collect();
@@ -1461,20 +1461,34 @@ fn collect_skills_index() -> SkillsIndex {
     SkillsIndex { count: entries.len(), total_bytes, entries }
 }
 
-fn walk_skills(dir: &Path, seen: &mut BTreeMap<String, u64>) {
+fn walk_skills(dir: &Path, seen: &mut BTreeMap<String, u64>, depth: usize) {
+    const MAX_DEPTH: usize = 32;
+    if depth >= MAX_DEPTH {
+        return;
+    }
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(_) => return,
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            walk_skills(&p, seen);
-        } else if p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
-            && let Ok(meta) = std::fs::metadata(&p) {
-                let name = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("?").to_string();
-                seen.entry(name).or_insert(meta.len());
-            }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_skills(&p, seen, depth + 1);
+        } else if meta.is_file() && p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
+            let name = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("?")
+                .to_string();
+            seen.entry(name).or_insert(meta.len());
+        }
     }
 }
 

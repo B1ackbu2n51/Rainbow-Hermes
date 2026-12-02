@@ -310,7 +310,17 @@ pub mod disk_cleanup {
         None
     }
 
+    /// Maximum recursion depth for directory size calculation and empty-dir pruning.
+    const MAX_DEPTH: usize = 32;
+
     fn path_size_bytes(path: &Path) -> u64 {
+        path_size_bytes_bounded(path, 0)
+    }
+
+    fn path_size_bytes_bounded(path: &Path, depth: usize) -> u64 {
+        if depth > MAX_DEPTH {
+            return 0;
+        }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return 0;
         };
@@ -321,12 +331,22 @@ pub mod disk_cleanup {
             return meta.len();
         }
         if meta.is_dir() {
+            if depth >= MAX_DEPTH {
+                return 0;
+            }
             let Ok(rd) = fs::read_dir(path) else {
                 return 0;
             };
             let mut total = 0u64;
             for entry in rd.flatten() {
-                total = total.saturating_add(path_size_bytes(&entry.path()));
+                let child = entry.path();
+                let Ok(child_meta) = fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                total = total.saturating_add(path_size_bytes_bounded(&child, depth + 1));
             }
             return total;
         }
@@ -354,14 +374,33 @@ pub mod disk_cleanup {
     }
 
     fn prune_empty_subdirs(root: &Path, hermes_home: &Path) -> usize {
+        prune_empty_subdirs_bounded(root, hermes_home, 0)
+    }
+
+    fn prune_empty_subdirs_bounded(root: &Path, hermes_home: &Path, depth: usize) -> usize {
+        if depth >= MAX_DEPTH {
+            return 0;
+        }
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return 0;
+        }
         let Ok(rd) = fs::read_dir(root) else {
             return 0;
         };
         let mut removed = 0;
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() && !is_symlink_path(&p) && is_safe_cleanup_path(&p, hermes_home) {
-                removed += prune_empty_subdirs(&p, hermes_home);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if is_safe_cleanup_path(&p, hermes_home) {
+                removed += prune_empty_subdirs_bounded(&p, hermes_home, depth + 1);
                 if fs::read_dir(&p).is_ok_and(|mut it| it.next().is_none())
                     && fs::remove_dir(&p).is_ok()
                 {
@@ -564,7 +603,7 @@ pub mod disk_cleanup {
             let mut empty_dirs_removed = 0usize;
             for subdir in ["tmp", "scratch", "disk-cleanup"] {
                 let root = self.hermes_home.join(subdir);
-                if root.is_dir() {
+                if !is_symlink_path(&root) && root.is_dir() {
                     empty_dirs_removed += prune_empty_subdirs(&root, &self.hermes_home);
                 }
             }
@@ -644,6 +683,61 @@ pub mod disk_cleanup {
             other => format!(
                 "unknown disk-cleanup subcommand '{other}'. Available: status, dry-run, quick, deep, track, forget"
             ),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn recursive_walkers_enforce_max_depth_cap() {
+            let full_id = uuid::Uuid::new_v4().simple().to_string();
+            let home = std::env::temp_dir().join(format!("np_{}", &full_id[..8]));
+            let tmp = home.join("tmp");
+            fs::create_dir_all(&tmp).unwrap();
+            let _cleanup = CleanupDir(home.clone());
+
+            // Shallow file at depth 1 (counted) vs deep file beyond MAX_DEPTH=32 (skipped).
+            fs::write(tmp.join("shallow.bin"), b"1234567").unwrap();
+            let mut deep_file_dir = tmp.clone();
+            for _ in 0..(MAX_DEPTH + 2) {
+                deep_file_dir.push("d");
+            }
+            fs::create_dir_all(&deep_file_dir).unwrap();
+            fs::write(deep_file_dir.join("leaf.bin"), vec![b'x'; 100]).unwrap();
+            assert_eq!(
+                path_size_bytes(&tmp),
+                7,
+                "path_size_bytes must stop recursion at MAX_DEPTH={MAX_DEPTH}"
+            );
+
+            // Shallow empty tree (pruned) vs deep empty tree exceeding MAX_DEPTH (bounded).
+            let shallow_empty = tmp.join("ok").join("sub");
+            fs::create_dir_all(&shallow_empty).unwrap();
+            let mut deep_empty = tmp.clone();
+            for _ in 0..(MAX_DEPTH + 2) {
+                deep_empty.push("e");
+            }
+            fs::create_dir_all(&deep_empty).unwrap();
+
+            let pruned = prune_empty_subdirs(&tmp, &home);
+            assert_eq!(
+                pruned, 2,
+                "only shallow empty dirs within MAX_DEPTH should be pruned"
+            );
+            assert!(!tmp.join("ok").exists());
+            assert!(
+                deep_empty.exists(),
+                "dirs past MAX_DEPTH must not be recursively descended"
+            );
         }
     }
 }

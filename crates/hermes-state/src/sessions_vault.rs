@@ -9,7 +9,7 @@ impl StateDb {
 
     /// Listet alle gespeicherten Sessions auf
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id
                FROM sessions 
@@ -47,7 +47,7 @@ impl StateDb {
 
     /// Stage A (RPC): Einzelne Session nach ID laden (für `session.resume`/`session.status`).
     pub fn get_session_summary(&self, session_id: &str) -> Result<Option<SessionSummary>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id
                FROM sessions 
@@ -182,7 +182,7 @@ impl StateDb {
 
     /// Liest das gespeicherte Arbeitsverzeichnis (`cwd`) einer Session.
     pub fn get_session_cwd(&self, session_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT cwd FROM sessions WHERE id = ?1 LIMIT 1")?;
         let mut rows = stmt.query(params![session_id])?;
         if let Some(row) = rows.next()? {
@@ -403,7 +403,7 @@ impl StateDb {
 
     /// Returns cumulative `(cache_read_tokens, cache_write_tokens)` for a session.
     pub fn get_session_cache_tokens(&self, session_id: &str) -> (i64, i64) {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0) FROM sessions WHERE id = ?1",
             params![session_id],
@@ -420,7 +420,7 @@ impl StateDb {
 
     /// Returns `(input_tokens, output_tokens, last_prompt_tokens, api_calls)` for a session.
     pub fn get_session_token_details(&self, session_id: &str) -> Result<(i64, i64, i64, i64)> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let (inp, outp, last_pt): (i64, i64, i64) = conn
             .query_row(
                 "SELECT COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(last_prompt_tokens, 0) FROM sessions WHERE id = ?1",
@@ -467,7 +467,7 @@ impl StateDb {
 
     /// Stage B: Alle Delegationen (optional gefiltert nach Parent-Session) — `subagent.list`, `delegation.status`.
     pub fn list_all_delegations(&self, parent_session_id: Option<&str>) -> Result<Vec<Delegation>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         const COLS: &str = "id, parent_session_id, child_session_id, goal, context, status, result_summary, error, created_at, finished_at";
         match parent_session_id {
             Some(pid) => {
@@ -525,16 +525,19 @@ impl StateDb {
         source: Option<&str>,
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis() as f64;
-        let conn = self.conn.lock();
-        let stored_value = if secrets::dpapi_supported()
+        let should_encrypt = secrets::dpapi_supported()
             && !value.is_empty()
             && !secrets::is_encrypted_value(value)
-            && Self::is_encrypt_secrets_enabled_locked(&conn)
-        {
+            && {
+                let conn = self.read_conn();
+                Self::is_encrypt_secrets_enabled_locked(&conn)
+            };
+        let stored_value = if should_encrypt {
             secrets::protect_secret(value)?
         } else {
             value.to_string()
         };
+        let conn = self.conn.lock();
         conn.execute(
             r#"INSERT INTO vault_items (key, value, owner, source, created_at, updated_at)
                VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -547,24 +550,36 @@ impl StateDb {
 
     /// Stage B: Vault-Liste (`vault.list`). `include_values=false` maskiert die Werte.
     pub fn vault_list(&self, include_values: bool) -> Result<Vec<VaultItem>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT key, value, owner, source, updated_at FROM vault_items ORDER BY key",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(VaultItem {
-                key: r.get(0)?,
-                value: if include_values {
-                    Some(Self::decrypt_if_needed(r.get::<_, String>(1)?))
-                } else {
-                    None
-                },
-                owner: r.get(2)?,
-                source: r.get(3)?,
-                updated_at: r.get(4)?,
+        let raw_items: Vec<VaultItem> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare(
+                "SELECT key, value, owner, source, updated_at FROM vault_items ORDER BY key",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(VaultItem {
+                    key: r.get(0)?,
+                    value: if include_values {
+                        Some(r.get::<_, String>(1)?)
+                    } else {
+                        None
+                    },
+                    owner: r.get(2)?,
+                    source: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if !include_values {
+            return Ok(raw_items);
+        }
+        Ok(raw_items
+            .into_iter()
+            .map(|mut item| {
+                item.value = item.value.map(Self::decrypt_if_needed);
+                item
             })
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            .collect())
     }
 
     /// Stage B: Vault-Eintrag entfernen (`vault.remove`). Liefert true, wenn etwas entfernt wurde.
@@ -624,7 +639,7 @@ impl StateDb {
     ) -> Result<Vec<SecurityAuditEntry>> {
         let cap = limit.clamp(1, 500) as i64;
         let cat = category.map(str::trim).filter(|s| !s.is_empty());
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SecurityAuditEntry> {
             Ok(SecurityAuditEntry {
                 id: r.get(0)?,
@@ -682,7 +697,7 @@ impl StateDb {
         session_id: Option<&str>,
     ) -> Result<Vec<ApprovedPatternRecord>> {
         let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ApprovedPatternRecord> {
             Ok(ApprovedPatternRecord {
                 id: r.get(0)?,
@@ -712,7 +727,7 @@ impl StateDb {
 
     /// Paket 2: Prüft, ob ein Approval-Pattern dauerhaft in SQLite hinterlegt wurde.
     pub fn is_approved_pattern(&self, session_id: &str, pattern_key: &str) -> Result<bool> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM approved_patterns WHERE (session_id = ?1 OR session_id = '*') AND pattern_key = ?2)",
             params![session_id, pattern_key],
@@ -760,7 +775,7 @@ impl StateDb {
 
     /// Paket 2: Ermittelt den aktuellen Verschlüsselungsstatus über `configs` und `vault_items`.
     pub fn secrets_encryption_status(&self) -> Result<SecretsEncryptionStatus> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut status = SecretsEncryptionStatus {
             supported: secrets::dpapi_supported(),
             enabled: Self::is_encrypt_secrets_enabled_locked(&conn),
@@ -805,71 +820,94 @@ impl StateDb {
         if encrypt && !secrets::dpapi_supported() {
             anyhow::bail!("Windows DPAPI wird auf dieser Plattform nicht unterstützt");
         }
-        let mut conn = self.conn.lock();
-        let mut cfg_updates: Vec<(String, String)> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT key, value FROM configs")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let k: String = row.get(0)?;
-                let v: String = row.get(1)?;
-                if !secrets::is_sensitive_config_key(&k) || v.is_empty() {
-                    continue;
-                }
-                if encrypt && !secrets::is_encrypted_value(&v) {
-                    cfg_updates.push((k, secrets::protect_secret(&v)?));
-                } else if !encrypt && secrets::is_encrypted_value(&v) {
-                    cfg_updates.push((k, secrets::unprotect_secret(&v)?));
-                }
-            }
-        }
-
-        let mut vault_updates: Vec<(String, String)> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT key, value FROM vault_items")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let k: String = row.get(0)?;
-                let v: String = row.get(1)?;
-                if v.is_empty() {
-                    continue;
-                }
-                if encrypt && !secrets::is_encrypted_value(&v) {
-                    vault_updates.push((k, secrets::protect_secret(&v)?));
-                } else if !encrypt && secrets::is_encrypted_value(&v) {
-                    vault_updates.push((k, secrets::unprotect_secret(&v)?));
+        // Phase 1: Rohwerte ohne Writer-Lock einlesen (kein DPAPI-Aufruf unter SQLite-Mutex).
+        let (cfg_candidates, vault_candidates) = {
+            let conn = self.read_conn();
+            let mut cfgs: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare("SELECT key, value FROM configs")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let k: String = row.get(0)?;
+                    let v: String = row.get(1)?;
+                    if !secrets::is_sensitive_config_key(&k) || v.is_empty() {
+                        continue;
+                    }
+                    if encrypt != secrets::is_encrypted_value(&v) {
+                        cfgs.push((k, v));
+                    }
                 }
             }
+            let mut vaults: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare("SELECT key, value FROM vault_items")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let k: String = row.get(0)?;
+                    let v: String = row.get(1)?;
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if encrypt != secrets::is_encrypted_value(&v) {
+                        vaults.push((k, v));
+                    }
+                }
+            }
+            (cfgs, vaults)
+        };
+
+        // Phase 2: DPAPI-/Crypto-Transformationen außerhalb jedes SQLite-Locks ausführen.
+        let mut cfg_updates: Vec<(String, String, String)> = Vec::with_capacity(cfg_candidates.len());
+        for (k, v) in cfg_candidates {
+            let next = if encrypt {
+                secrets::protect_secret(&v)?
+            } else {
+                secrets::unprotect_secret(&v)?
+            };
+            cfg_updates.push((k, v, next));
+        }
+        let mut vault_updates: Vec<(String, String, String)> =
+            Vec::with_capacity(vault_candidates.len());
+        for (k, v) in vault_candidates {
+            let next = if encrypt {
+                secrets::protect_secret(&v)?
+            } else {
+                secrets::unprotect_secret(&v)?
+            };
+            vault_updates.push((k, v, next));
         }
 
-        let migrated = cfg_updates.len() + vault_updates.len();
-        let tx = conn.transaction()?;
-        tx.execute(
-            r#"INSERT INTO configs (key, value) VALUES ('security.encrypt_secrets', ?1)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
-            params![if encrypt { "true" } else { "false" }],
-        )?;
-        for (k, v) in cfg_updates {
+        // Phase 3: Migrierte Werte atomar in einer Transaktion unter dem Writer-Lock schreiben.
+        let mut migrated = 0usize;
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
             tx.execute(
-                "UPDATE configs SET value = ?2 WHERE key = ?1",
-                params![k, v],
+                r#"INSERT INTO configs (key, value) VALUES ('security.encrypt_secrets', ?1)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                params![if encrypt { "true" } else { "false" }],
             )?;
+            for (k, old_v, new_v) in cfg_updates {
+                migrated += tx.execute(
+                    "UPDATE configs SET value = ?2 WHERE key = ?1 AND value = ?3",
+                    params![k, new_v, old_v],
+                )?;
+            }
+            for (k, old_v, new_v) in vault_updates {
+                migrated += tx.execute(
+                    "UPDATE vault_items SET value = ?2 WHERE key = ?1 AND value = ?3",
+                    params![k, new_v, old_v],
+                )?;
+            }
+            tx.commit()?;
         }
-        for (k, v) in vault_updates {
-            tx.execute(
-                "UPDATE vault_items SET value = ?2 WHERE key = ?1",
-                params![k, v],
-            )?;
-        }
-        tx.commit()?;
-        drop(conn);
         self.invalidate_config_cache();
         Ok(migrated)
     }
 
     /// Ermittelt Nutzungsanalysen (Sessions, API-Aufrufe, Token In/Aus, Top-Modelle, Top-Skills, Tagesverlauf)
     pub fn get_usage_analytics(&self, days: i64) -> Result<serde_json::Value> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let now_sec = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         let window_start = if days > 0 {
             now_sec - (days as f64 * 86400.0)
@@ -1037,7 +1075,7 @@ impl StateDb {
 
     /// Führt eine PRAGMA integrity_check Überprüfung durch
     pub fn check_integrity(&self) -> Result<String> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let result: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
         Ok(result)
     }
@@ -1057,14 +1095,14 @@ impl StateDb {
 
     /// Paket 4: Liefert den Dateipfad der aktuell verbundenen SQLite-Hauptdatenbank (oder `None` bei `:memory:`).
     pub fn db_file_path(&self) -> Option<std::path::PathBuf> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         Self::db_file_path_locked(&conn)
     }
 
     /// Paket 4: Sammelt Diagnose- & Größen-Metriken über Datenbank, WAL und Tabellen.
     pub fn maintenance_stats(&self) -> Result<DbMaintenanceStats> {
         let (path_opt, integrity, session_count, message_count, audit_count, approved_pattern_count) = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let path_opt = Self::db_file_path_locked(&conn);
             let integrity: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
             let session_count: i64 =

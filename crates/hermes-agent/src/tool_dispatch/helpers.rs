@@ -270,7 +270,7 @@ pub async fn execute_tool_guarded(
         .filter(|n| *n > 0)
         .unwrap_or(approval_timeout_secs);
 
-    let (raw_summary, raw_output) = execute_tool_guarded_inner(
+    let (raw_summary, raw_output) = Box::pin(execute_tool_guarded_inner(
         name,
         args_str,
         allowed_tools,
@@ -281,7 +281,7 @@ pub async fn execute_tool_guarded(
         yolo,
         effective_timeout_secs,
         &effective_guardrails,
-    )
+    ))
     .await;
 
     let mut post_output = effective_guardrails.post_process(&raw_output);

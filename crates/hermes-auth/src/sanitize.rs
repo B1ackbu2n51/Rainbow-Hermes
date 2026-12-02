@@ -204,14 +204,20 @@ pub fn sanitize_borrowed_credential_payload(
     }
 
     // Remove all secret-payload keys recursively (including nested objects/arrays).
-    strip_secrets_in_map(payload);
+    strip_secrets_in_map(payload, 0);
 
     if let Some(fp) = fingerprint {
         payload.insert("secret_fingerprint".to_string(), Value::String(fp));
     }
 }
 
-fn strip_secrets_in_map(map: &mut Map<String, Value>) {
+const MAX_DEPTH: usize = 64;
+
+fn strip_secrets_in_map(map: &mut Map<String, Value>, depth: usize) {
+    if depth >= MAX_DEPTH {
+        map.clear();
+        return;
+    }
     let to_remove: Vec<String> = map
         .keys()
         .filter(|k| is_secret_payload_key(k))
@@ -221,16 +227,20 @@ fn strip_secrets_in_map(map: &mut Map<String, Value>) {
         map.remove(&k);
     }
     for v in map.values_mut() {
-        strip_secrets_in_value(v);
+        strip_secrets_in_value(v, depth + 1);
     }
 }
 
-fn strip_secrets_in_value(val: &mut Value) {
+fn strip_secrets_in_value(val: &mut Value, depth: usize) {
+    if depth >= MAX_DEPTH {
+        *val = Value::Null;
+        return;
+    }
     match val {
-        Value::Object(m) => strip_secrets_in_map(m),
+        Value::Object(m) => strip_secrets_in_map(m, depth),
         Value::Array(arr) => {
             for item in arr {
-                strip_secrets_in_value(item);
+                strip_secrets_in_value(item, depth + 1);
             }
         }
         _ => {}

@@ -310,7 +310,16 @@ pub mod disk_cleanup {
         None
     }
 
+    const MAX_DEPTH: usize = 32;
+
     fn path_size_bytes(path: &Path) -> u64 {
+        path_size_bytes_inner(path, 0)
+    }
+
+    fn path_size_bytes_inner(path: &Path, depth: usize) -> u64 {
+        if depth >= MAX_DEPTH {
+            return 0;
+        }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return 0;
         };
@@ -326,7 +335,7 @@ pub mod disk_cleanup {
             };
             let mut total = 0u64;
             for entry in rd.flatten() {
-                total = total.saturating_add(path_size_bytes(&entry.path()));
+                total = total.saturating_add(path_size_bytes_inner(&entry.path(), depth + 1));
             }
             return total;
         }
@@ -354,14 +363,27 @@ pub mod disk_cleanup {
     }
 
     fn prune_empty_subdirs(root: &Path, hermes_home: &Path) -> usize {
+        prune_empty_subdirs_inner(root, hermes_home, 0)
+    }
+
+    fn prune_empty_subdirs_inner(root: &Path, hermes_home: &Path, depth: usize) -> usize {
+        if depth >= MAX_DEPTH {
+            return 0;
+        }
         let Ok(rd) = fs::read_dir(root) else {
             return 0;
         };
         let mut removed = 0;
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() && !is_symlink_path(&p) && is_safe_cleanup_path(&p, hermes_home) {
-                removed += prune_empty_subdirs(&p, hermes_home);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if is_safe_cleanup_path(&p, hermes_home) {
+                removed += prune_empty_subdirs_inner(&p, hermes_home, depth + 1);
                 if fs::read_dir(&p).is_ok_and(|mut it| it.next().is_none())
                     && fs::remove_dir(&p).is_ok()
                 {

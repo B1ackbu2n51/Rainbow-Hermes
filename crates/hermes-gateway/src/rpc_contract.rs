@@ -361,6 +361,26 @@ async fn current_skills_list(state: &AppState) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// F-05: Löst die gebundene `session_id` für Approval-RPCs strikt auf:
+/// explizites `params.session_id` ODER — falls die Verbindung eindeutig an genau eine Session
+/// angehängt ist — diese eine Session; sonst `None` (fail-closed).
+fn resolve_bound_session_id(state: &AppState, conn_id: u64, params: &Value) -> Option<String> {
+    if let Some(sid) = params
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_string());
+    }
+    let attached = state.rpc_hub.attached_sessions_for_conn(conn_id);
+    if attached.len() == 1 {
+        attached.into_iter().next()
+    } else {
+        None
+    }
+}
+
 /// Dispatches alle OpenRPC-Contract-Methoden; liefert `None`, wenn die Methode nicht zu diesem Modul gehört.
 pub async fn dispatch_contract_rpc(
     state: &AppState,
@@ -370,19 +390,33 @@ pub async fn dispatch_contract_rpc(
     params: &Value,
 ) -> Option<String> {
     let out = match method {
-        // ── Approval ─────────────────────────────────────────────────────────
+        // ── Approval (F-05: strikt session-gebunden) ─────────────────────────
         "approval.pending" => {
-            let sid = param_str(params, "session_id");
+            let Some(sid) = resolve_bound_session_id(state, conn_id, params) else {
+                return Some(rpc_error(
+                    id.clone(),
+                    -32602,
+                    "session_id required for approval.pending",
+                ));
+            };
             let approvals = hermes_agent::approval::pending_approvals_for_session(&sid);
             rpc_result(id.clone(), json!({ "ok": true, "approvals": approvals }))
         }
         "approval.received" => rpc_result(id.clone(), json!({ "ok": true })),
         "approval.respond" => {
-            let sid = param_str(params, "session_id");
+            let Some(sid) = resolve_bound_session_id(state, conn_id, params) else {
+                return Some(rpc_error(
+                    id.clone(),
+                    -32602,
+                    "session_id required for approval.respond",
+                ));
+            };
             let req_id = params
                 .get("request_id")
                 .or_else(|| params.get("id"))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let choice = params
                 .get("choice")
@@ -397,8 +431,8 @@ pub async fn dispatch_contract_rpc(
                     "approval.respond: ungültige choice (once|session|always|deny|approve|approve_pattern)",
                 ));
             };
-            let resolved = hermes_agent::approval::respond_approvals(
-                (!sid.is_empty()).then_some(sid.as_str()),
+            let resolved = hermes_agent::approval::respond_approvals_for_session(
+                &sid,
                 req_id.as_deref(),
                 decision,
                 all,

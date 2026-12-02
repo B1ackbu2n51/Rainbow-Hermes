@@ -327,7 +327,9 @@ impl GatewayServer {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| json!({ "error": "Snapshot gesperrt" }));
-        let sys = lm_monitor::sample_system_metrics();
+        let sys = tokio::task::spawn_blocking(lm_monitor::sample_system_metrics)
+            .await
+            .unwrap_or_else(|_| json!({}));
         if let Some(obj) = snap.as_object_mut() {
             obj.insert("system".to_string(), sys.clone());
         }
@@ -480,7 +482,9 @@ impl GatewayServer {
 
     /// GET /api/system/metrics — CPU/RAM, aktueller tok/s-Durchsatz & aktives Profil für Statusbar.
     pub(super) async fn system_metrics_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-        let sys = lm_monitor::sample_system_metrics();
+        let sys = tokio::task::spawn_blocking(lm_monitor::sample_system_metrics)
+            .await
+            .unwrap_or_else(|_| json!({}));
         let (current_tps, server_online, gpu) = state
             .lm_monitor
             .snapshot
@@ -534,29 +538,60 @@ impl GatewayServer {
     pub(super) async fn config_set_handler(
         State(state): State<AppState>,
         Json(req): Json<ConfigSetRequest>,
-    ) -> Json<serde_json::Value> {
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+
+        // F-02: Fail-closed Validierung für `permissions.sandbox_mode` — ungültige Werte
+        // (z. B. Tippfehler wie `"projct"`) werden mit HTTP 400 abgelehnt und nie in die DB geschrieben.
+        if req.key.trim().eq_ignore_ascii_case("permissions.sandbox_mode")
+            && !req.value.trim().is_empty()
+            && let Err(msg) = hermes_tools::sandbox::parse_sandbox_mode(req.value.trim())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": msg })),
+            );
+        }
         if Self::is_http_blocked_config_key(&req.key) {
-            return Json(json!({
-                "ok": false,
-                "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", req.key)
-            }));
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", req.key)
+                })),
+            );
         }
         if hermes_state::secrets::is_sensitive_config_key(&req.key)
             && (crate::env_api::is_redacted_preview(&req.value) || Self::is_masked_secret(&req.value))
         {
-            return Json(json!({ "ok": true, "skipped_redacted": true }));
+            return (StatusCode::OK, Json(json!({ "ok": true, "skipped_redacted": true })));
         }
         // WP-0.1: kanonische Zwillinge für UI-Alias-Keys persistieren (approvals.* → security.*, toolsets → toolset.*)
         let pairs = hermes_state::StateDb::config_write_pairs(&req.key, &req.value);
         for (k, v) in &pairs {
+            if k.trim().eq_ignore_ascii_case("permissions.sandbox_mode")
+                && !v.trim().is_empty()
+                && let Err(msg) = hermes_tools::sandbox::parse_sandbox_mode(v.trim())
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": msg })),
+                );
+            }
             if Self::is_http_blocked_config_key(k) {
-                return Json(json!({
-                    "ok": false,
-                    "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", k)
-                }));
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("Schlüssel '{}' kann aus Sicherheitsgründen nicht über HTTP geändert werden.", k)
+                    })),
+                );
             }
             if let Err(e) = state.db.set_config(k, v) {
-                return Json(json!({ "ok": false, "error": e.to_string() }));
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                );
             }
         }
         let trimmed_val = req.value.trim();
@@ -567,24 +602,30 @@ impl GatewayServer {
                 let _ = state.db.set_config("model", trimmed_val);
             }
         }
-        Json(json!({ "ok": true }))
+        (StatusCode::OK, Json(json!({ "ok": true })))
     }
 
     pub(super) async fn system_repair_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-        match state.db.check_integrity() {
+        let db = state.db.current();
+        match db.check_integrity() {
             Ok(integrity) => {
-                let opt = state
-                    .db
-                    .optimize_database()
-                    .unwrap_or_else(|e| format!("Optimierung übersprungen: {e}"));
-                let fts = match state.db.reindex_messages_fts() {
+                // F-02 / Async-Hygiene: SQLite VACUUM (`optimize_database`) auf den Blocking-Pool
+                // auslagern, damit Tokio-Async-Worker-Threads niemals blockieren.
+                let db_opt = std::sync::Arc::clone(&db);
+                let opt = match tokio::task::spawn_blocking(move || db_opt.optimize_database()).await
+                {
+                    Ok(Ok(summary)) => summary,
+                    Ok(Err(e)) => format!("Optimierung übersprungen: {e}"),
+                    Err(e) => format!("Optimierungs-Task abgebrochen: {e}"),
+                };
+                let fts = match db.reindex_messages_fts() {
                     Ok(()) => "FTS5-Index neu aufgebaut.".to_string(),
                     Err(e) => format!("FTS5-Warnung: {e}"),
                 };
                 let msg = format!(
                     "SQLite Integrität: {integrity} · {opt} · {fts}"
                 );
-                let _ = state.db.record_audit_event(
+                let _ = db.record_audit_event(
                     None,
                     "maintenance",
                     "repair",
@@ -978,4 +1019,67 @@ impl GatewayServer {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn f02_config_save_rejects_unknown_sandbox_mode_and_repair_offloads_vacuum() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = AppState::new(agent, std::sync::Arc::clone(&db), remote, port);
+        let tok = "f02-http-config-test-token";
+        state.api_token = Some(tok.to_string());
+        let router = GatewayServer::create_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Invalid permissions.sandbox_mode ("projct") -> HTTP 400 + ok: false + NOT written to DB.
+        let resp = client
+            .post(format!("{base}/api/config"))
+            .bearer_auth(tok)
+            .json(&json!({ "key": "permissions.sandbox_mode", "value": "projct" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], false, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("projct")),
+            "error should explain invalid sandbox mode: {body}"
+        );
+        assert!(
+            db.get_config("permissions.sandbox_mode").unwrap().is_none(),
+            "invalid permissions.sandbox_mode must never be persisted"
+        );
+
+        // POST /api/system/repair runs optimize_database via spawn_blocking without blocking Tokio workers.
+        let repair_resp = client
+            .post(format!("{base}/api/system/repair"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(repair_resp.status(), reqwest::StatusCode::OK);
+        let repair_body: serde_json::Value = repair_resp.json().await.unwrap();
+        assert_eq!(repair_body["ok"], true, "{repair_body}");
+
+        handle.abort();
+    }
 }

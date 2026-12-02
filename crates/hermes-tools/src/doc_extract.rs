@@ -339,11 +339,13 @@ fn read_zip_entry(zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option
     Some(buf)
 }
 
+const MAX_DEPTH: usize = 64;
+
 /// Paragraph-Text: w:t → Text, w:tab/w:br/w:cr → Trenner; Ruby-Guides (w:rt) werden übersprungen.
-fn collect_para_text(el: &Node, out: &mut String) {
-    if local_name(el) == "rt" {
+fn collect_para_text(el: &Node, out: &mut String, depth: usize) {
+    if depth >= MAX_DEPTH || local_name(el) == "rt" {
         return;
-    } // phonetische Annotation, kein Text
+    } // Tiefe begrenzt / phonetische Annotation, kein Text
     match local_name(el) {
         "t" => out.push_str(el.text().unwrap_or("")),
         "tab" => out.push('\t'),
@@ -351,7 +353,7 @@ fn collect_para_text(el: &Node, out: &mut String) {
         _ => {}
     }
     for child in el.children() {
-        collect_para_text(&child, out);
+        collect_para_text(&child, out, depth + 1);
     }
 }
 
@@ -365,7 +367,7 @@ fn extract_docx(path: &str) -> Result<String, String> {
     let mut lines: Vec<String> = vec![];
     for para in xml.descendants().filter(|e| local_name(e) == "p") {
         let mut text = String::new();
-        collect_para_text(&para, &mut text);
+        collect_para_text(&para, &mut text, 0);
         for line in text.split('\n') {
             lines.push(line.to_string());
         }

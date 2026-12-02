@@ -147,7 +147,7 @@
         }
 
         async function browserSnapshotAction(action) {
-            if (action === 'reset' && !confirm('Snapshot-Sandbox wirklich löschen?')) return;
+            if (action === 'reset' && (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm('Snapshot-Sandbox wirklich löschen?', { title: 'Snapshot zurücksetzen', okLabel: 'Löschen', danger: true })))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/browser/profile/snapshot`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
                 const data = await res.json();
@@ -160,9 +160,53 @@
             loadBrowserProfilePanel();
         }
 
+        function syncSecurityFailClosedBadges() {
+            if (!window.HermesSecuritySettings) return;
+            const cfg = window.__configCache || {};
+            const badge = window.HermesSecuritySettings.formatFailClosedBadge(cfg);
+            const prof = badge.status.profile;
+            const badges = [
+                document.getElementById('settings-effective-fail-closed-badge'),
+                document.getElementById('pg-effective-fail-closed-badge'),
+            ];
+            for (const el of badges) {
+                if (!el) continue;
+                el.textContent = badge.text;
+                el.style.background = badge.bg;
+                el.style.color = badge.color;
+            }
+            const sel = document.getElementById('pg-security-profile-select');
+            if (sel && sel.value !== prof) sel.value = prof;
+        }
+
         function renderCustomSettingsPage(type, sec, sub, container) {
             if (type === 'promptGuardPanel' && window.HermesBackendHub) {
-                window.HermesBackendHub.renderPromptGuardPanel(container);
+                const badge = window.HermesSecuritySettings
+                    ? window.HermesSecuritySettings.formatFailClosedBadge(window.__configCache || {})
+                    : { text: 'Standardprofil', bg: 'rgba(245,158,11,0.14)', color: '#fbbf24', status: { profile: 'standard' } };
+                const activeProfile = badge.status ? badge.status.profile : 'standard';
+                container.innerHTML = `
+                    <div id="pg-security-profile-card" class="card" style="margin-bottom:0.85rem; border-left:4px solid ${badge.active ? '#22c55e' : '#38bdf8'};">
+                        <div class="card-row" style="flex-wrap:wrap; gap:0.75rem; align-items:center;">
+                            <div class="card-info" style="flex:1; min-width:240px;">
+                                <div class="card-label">
+                                    🛡️ Sicherheitsprofil &amp; Fail-Closed-Schutz
+                                    <span class="badge-status" id="pg-effective-fail-closed-badge" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem; margin-left:0.35rem;">${escapeHtml(badge.text)}</span>
+                                </div>
+                                <div class="card-hint">
+                                    Im Profil <b>strict</b> ist Prompt Guard Fail-Closed direkt über die Einstellungen aktiv (ohne manuelles Bearbeiten von Konfigurationsdateien oder CLI). Im Profil <b>standard</b> greift der reguläre Schutz mit Hinweis bei Chunk-Limit.
+                                </div>
+                            </div>
+                            <select class="input-select" id="pg-security-profile-select" data-config-key="security.profile" data-on-change="saveConfigField('security.profile', this.value)">
+                                <option value="standard" ${activeProfile === 'standard' ? 'selected' : ''}>standard</option>
+                                <option value="strict" ${activeProfile === 'strict' ? 'selected' : ''}>strict (Fail-Closed)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="pg-hub-inner-mount"></div>
+                `;
+                const inner = document.getElementById('pg-hub-inner-mount') || container;
+                window.HermesBackendHub.renderPromptGuardPanel(inner);
                 return;
             }
             if (type === 'localModelsManagerPanel' && window.HermesBackendHub) {
@@ -711,6 +755,16 @@
                     const hidden = raw === 'false' || raw.toLowerCase() === 'aus' || raw.toLowerCase() === 'hidden';
                     gwEl.style.display = hidden ? 'none' : '';
                     if (raw && !hidden && raw !== 'true') gwEl.title = raw;
+                }
+            } else if (key === 'security.profile' || key === 'security.prompt_guard.fail_closed') {
+                window.__configCache = window.__configCache || {};
+                window.__configCache[key] = val;
+                syncSecurityFailClosedBadges();
+                if (key === 'security.profile') {
+                    const isStrict = String(val || '').trim().toLowerCase() === 'strict';
+                    showButterbarNotice(isStrict
+                        ? '🔒 Sicherheitsprofil "strict" aktiv — Prompt Guard Fail-Closed ist eingeschaltet.'
+                        : '🛡️ Sicherheitsprofil "standard" aktiv.');
                 }
             }
         }
@@ -1390,7 +1444,7 @@
         }
 
         async function removeMcpServer(id) {
-            if (!confirm(`MCP-Server "${id}" wirklich entfernen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`MCP-Server "${id}" wirklich entfernen?`, { title: 'MCP-Server entfernen', okLabel: 'Entfernen', danger: true }))) return;
             try {
                 await fetch(`${API_BASE}/api/mcp/remove`, {
                     method: 'POST',
@@ -1422,7 +1476,8 @@
             const url = document.getElementById("mcp-add-url").value.trim();
 
             if (!id) {
-                alert("Bitte eine Server-ID eingeben.");
+                if (typeof window.hermesNotice === 'function') window.hermesNotice("Bitte eine Server-ID eingeben.", "warn");
+                else showButterbarNotice("⚠ Bitte eine Server-ID eingeben.");
                 return;
             }
 
@@ -1443,7 +1498,8 @@
                 showButterbarNotice(`✔ MCP-Server ${id} registriert`);
                 loadMcpServers();
             } catch (err) {
-                alert(`Fehler: ${err.message}`);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(`Fehler: ${err.message}`, "error");
+                else showButterbarNotice(`✖ Fehler: ${err.message}`);
             }
         }
 
@@ -1471,7 +1527,8 @@
                 const parsed = JSON.parse(ta.value);
                 ta.value = JSON.stringify(parsed, null, 2);
             } catch (e) {
-                alert(`JSON-Syntaxfehler: ${e.message}`);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(`JSON-Syntaxfehler: ${e.message}`, "error");
+                else showButterbarNotice(`✖ JSON-Syntaxfehler: ${e.message}`);
             }
         }
 
@@ -1481,7 +1538,8 @@
             try {
                 JSON.parse(content);
             } catch (e) {
-                alert(`Ungültiges JSON-Format: ${e.message}`);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(`Ungültiges JSON-Format: ${e.message}`, "error");
+                else showButterbarNotice(`✖ Ungültiges JSON-Format: ${e.message}`);
                 return;
             }
 
@@ -1498,7 +1556,8 @@
                     showButterbarNotice("✔ mcp.json erfolgreich gespeichert!");
                     loadMcpServers();
                 } else {
-                    alert(`Fehler beim Speichern: ${data.error}`);
+                    if (typeof window.hermesNotice === 'function') window.hermesNotice(`Fehler beim Speichern: ${data.error}`, "error");
+                    else showButterbarNotice(`✖ Fehler beim Speichern: ${data.error}`);
                 }
             } catch (err) {
                 showButterbarNotice(`Netzwerkfehler`);
@@ -2186,7 +2245,7 @@
         }
 
         async function revokePairing(platform, userId) {
-            if (!confirm(`Nutzer ${userId} (${platform}) wirklich entziehen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Nutzer ${userId} (${platform}) wirklich entziehen?`, { title: 'Freigabe entziehen', okLabel: 'Entziehen', danger: true }))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/pairing/revoke`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ platform, user_id: userId }) });
                 const data = await res.json();
@@ -2330,7 +2389,7 @@
         }
 
         async function deleteWebhookRoute(name) {
-            if (!window.confirm(`Webhook-Route "${name}" wirklich löschen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Webhook-Route "${name}" wirklich löschen?`, { title: 'Webhook-Route löschen', okLabel: 'Löschen', danger: true }))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/webhooks/routes/${encodeURIComponent(name)}`, { method: 'DELETE' });
                 const data = await res.json();
@@ -2598,7 +2657,7 @@
 
         async function deleteArtifactItem(path) {
             if (!path) return;
-            if (!confirm(`Artefakt wirklich löschen?\n${path}`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Artefakt wirklich löschen?\n${path}`, { title: 'Artefakt löschen', okLabel: 'Löschen', danger: true }))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/artifacts/delete`, {
                     method: 'POST',
@@ -2621,7 +2680,7 @@
         }
 
         async function clearAllArtifacts() {
-            if (!confirm("Möchten Sie wirklich alle gespeicherten Artefakte und Vorschauen löschen?")) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm("Möchten Sie wirklich alle gespeicherten Artefakte und Vorschauen löschen?", { title: 'Alle Artefakte löschen', okLabel: 'Alle löschen', danger: true }))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/artifacts/clear`, {
                     method: 'POST',
@@ -2874,7 +2933,7 @@
         }
 
         async function deleteCronJob(id) {
-            if (!confirm(`Cron-Job "${id}" wirklich löschen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Cron-Job "${id}" wirklich löschen?`, { title: 'Cron-Job löschen', okLabel: 'Löschen', danger: true }))) return;
             try {
                 await fetch(`${API_BASE}/api/cron/delete`, {
                     method: 'POST',
@@ -2938,7 +2997,8 @@
             const enabled = document.getElementById("cron-enabled-input").value === 'true';
 
             if (!title || !prompt || !schedule) {
-                alert("Bitte Titel, Zeitplan und Prompt ausfüllen.");
+                if (typeof window.hermesNotice === 'function') window.hermesNotice("Bitte Titel, Zeitplan und Prompt ausfüllen.", "warn");
+                else showButterbarNotice("⚠ Bitte Titel, Zeitplan und Prompt ausfüllen.");
                 return;
             }
 
@@ -3075,7 +3135,7 @@
         }
 
         async function recoveryActionClearChatHistory() {
-            if (!confirm("Möchten Sie wirklich den gesamten Chatverlauf (alle Sessions und Nachrichten) im aktiven Profil unwiderruflich löschen?\n\nIhre Einstellungen, Modelle, Skills und Plugins bleiben vollständig erhalten.")) {
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm("Möchten Sie wirklich den gesamten Chatverlauf (alle Sessions und Nachrichten) im aktiven Profil unwiderruflich löschen?\n\nIhre Einstellungen, Modelle, Skills und Plugins bleiben vollständig erhalten.", { title: 'Gesamten Chatverlauf löschen', okLabel: 'Unwiderruflich löschen', danger: true }))) {
                 return;
             }
             showButterbarNotice("Lösche gesamten Chatverlauf...");
@@ -3134,9 +3194,15 @@
                 const res = await fetch(`${API_BASE}/api/system/logs`);
                 const data = await res.json();
                 const logLines = (data.logs || []).join('\n');
-                alert(`--- HERMES SYSTEMPROTOKOLLE ---\n\n${logLines || 'Keine aktuellen Protokolle vorhanden.'}`);
+                const body = logLines || 'Keine aktuellen Protokolle vorhanden.';
+                if (typeof window.hermesConfirm === 'function') {
+                    await window.hermesConfirm(body, { title: 'Hermes Systemprotokolle', okLabel: 'Schließen', hideCancel: true });
+                } else if (typeof window.hermesNotice === 'function') {
+                    window.hermesNotice(`Systemprotokolle: ${body.slice(0, 240)}`, 'info');
+                }
             } catch (e) {
-                alert(`Fehler beim Abrufen der Protokolle: ${e.message}`);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(`Fehler beim Abrufen der Protokolle: ${e.message}`, 'error');
+                else showButterbarNotice(`✖ Fehler beim Abrufen der Protokolle: ${e.message}`);
             }
         }
 
@@ -3166,7 +3232,8 @@
                 showButterbarNotice("✔ In die Zwischenablage kopiert!");
             } catch (e) {
                 console.error("Kopieren fehlgeschlagen:", e);
-                alert("Kopieren nicht möglich: " + text);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice("Kopieren nicht möglich: " + text, "warn");
+                else showButterbarNotice("⚠ Kopieren nicht möglich.");
             }
             document.body.removeChild(ta);
         }
@@ -3254,7 +3321,8 @@
 
         function downloadRemoteInstaller() {
             if (!currentRemoteToken) {
-                alert("Bitte zuerst einen Einmal-Token generieren.");
+                if (typeof window.hermesNotice === 'function') window.hermesNotice("Bitte zuerst einen Einmal-Token generieren.", "warn");
+                else showButterbarNotice("⚠ Bitte zuerst einen Einmal-Token generieren.");
                 return;
             }
             const sel = document.getElementById("remote-server-select");
@@ -3346,8 +3414,13 @@
         function copyRemoteCommand() {
             const cmdEl = document.getElementById("remote-quick-command");
             if (!cmdEl) return;
-            navigator.clipboard.writeText(cmdEl.value);
-            alert("Befehl für den Zielrechner in Zwischenablage kopiert!");
+            if (typeof window.copyToClipboard === 'function') {
+                window.copyToClipboard(cmdEl.value);
+            } else if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(cmdEl.value).catch(() => {});
+            }
+            if (typeof window.hermesNotice === 'function') window.hermesNotice("✔ Befehl für den Zielrechner in Zwischenablage kopiert!", "info");
+            else showButterbarNotice("✔ Befehl für den Zielrechner in Zwischenablage kopiert!");
         }
 
         async function grantRemoteConsent(approved) {
@@ -3372,7 +3445,7 @@
 
         async function abortRemoteSessionImmediate() {
             if (!currentRemoteToken) return;
-            if (!confirm("Möchten Sie die Fernunterstützung wirklich SOFORT trennen? Jegliche laufende Aktion wird augenblicklich abgewürgt.")) {
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm("Möchten Sie die Fernunterstützung wirklich SOFORT trennen? Jegliche laufende Aktion wird augenblicklich abgewürgt.", { title: 'Fernunterstützung sofort trennen', okLabel: 'Sofort trennen', danger: true }))) {
                 return;
             }
 
@@ -3578,7 +3651,7 @@
         }
 
         async function vaultDelete(key) {
-            if (!confirm(`Env-Var '${key}' wirklich aus dem Tresor löschen?`)) return;
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(`Env-Var '${key}' wirklich aus dem Tresor löschen?`, { title: 'Eintrag löschen', okLabel: 'Löschen', danger: true }))) return;
             try {
                 const res = await fetch(`${API_BASE}/api/env`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, value: null }) });
                 if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -3707,7 +3780,7 @@
             const btnLaunch = document.getElementById("update-btn-launch");
             const info = window.__stagedUpdateInfo || {};
             const summary = `Geprüften Installer jetzt starten?\n\nDatei: ${info.asset_name || 'Installer'}\nVersion: v${info.from || '?'} → v${info.to || '?'}\nSHA-256: ${String(info.sha256 || '').slice(0, 24)}…\nEd25519-Signatur: ${info.signature_verified ? 'verifiziert' : 'deaktiviert'}`;
-            if (typeof window.confirm === 'function' && !window.confirm(summary)) {
+            if (typeof window.hermesConfirm !== 'function' || !(await window.hermesConfirm(summary, { title: 'Update-Installer starten', okLabel: 'Jetzt starten' }))) {
                 return;
             }
             if (btnLaunch) { btnLaunch.disabled = true; btnLaunch.style.opacity = '0.5'; }
@@ -3937,10 +4010,13 @@
                     if (typeof refreshGitStatusBar === "function") refreshGitStatusBar();
                     if (typeof loadGitReviewView === "function") loadGitReviewView();
                 } else {
-                    alert(`Fehler beim Wechseln des Verzeichnisses:\n\n${data.error || 'Verzeichnis existiert nicht.'}`);
+                    const msg = `Fehler beim Wechseln des Verzeichnisses: ${data.error || 'Verzeichnis existiert nicht.'}`;
+                    if (typeof window.hermesNotice === 'function') window.hermesNotice(msg, 'error');
+                    else showButterbarNotice(`✖ ${msg}`);
                 }
             } catch (e) {
-                alert(`Netzwerkfehler: ${e.message}`);
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(`Netzwerkfehler: ${e.message}`, 'error');
+                else showButterbarNotice(`✖ Netzwerkfehler: ${e.message}`);
             }
         }
 

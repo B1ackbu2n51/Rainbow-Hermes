@@ -1177,6 +1177,10 @@
                 }
             });
             if (typeof showButterbarNotice === 'function') showButterbarNotice('🎨 Desktop-Theme aktualisiert');
+        } else if (ev === 'shell.menu') {
+            window.dispatchEvent(new CustomEvent('hermes:native-menu', { detail: payload.action || '' }));
+        } else if (ev === 'shell.deep_link') {
+            window.dispatchEvent(new CustomEvent('hermes:deep-link', { detail: payload }));
         }
     }
 

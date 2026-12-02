@@ -141,9 +141,10 @@
             const inp = document.getElementById('chat-input');
             if (!handle || !box || !inp || handle.dataset.bound) return;
             handle.dataset.bound = '1';
-            let dragging = false, startY = 0, startH = 76;
+            let dragging = false, activePointerId = null, startY = 0, startH = 76;
             handle.addEventListener('pointerdown', e => {
                 dragging = true;
+                activePointerId = e.pointerId;
                 startY = e.clientY;
                 startH = inp.getBoundingClientRect().height || 76;
                 box.classList.add('resizing');
@@ -160,10 +161,16 @@
             const stopDrag = () => {
                 if (!dragging) return;
                 dragging = false;
+                const pid = activePointerId;
+                activePointerId = null;
                 box.classList.remove('resizing');
+                if (pid !== null && typeof handle.releasePointerCapture === 'function') {
+                    try { handle.releasePointerCapture(pid); } catch {}
+                }
             };
             handle.addEventListener('pointerup', stopDrag);
             handle.addEventListener('pointercancel', stopDrag);
+            handle.addEventListener('lostpointercapture', stopDrag);
             handle.addEventListener('dblclick', () => resizeComposerInput({ resetManual: true }));
         }
 
@@ -422,7 +429,7 @@
             const inp = document.getElementById("chat-input");
             const isFromQueue = !!(opts && opts.fromQueue);
             const isFromSplit = !!(opts && opts.fromSplitPane);
-            const text = (typeof overrideText === 'string' && (isFromQueue || isFromSplit))
+            let text = (typeof overrideText === 'string' && (isFromQueue || isFromSplit))
                 ? overrideText.trim()
                 : (inp ? inp.value.trim() : '');
             const slashWrap = document.getElementById("chat-slash-suggestions");
@@ -953,7 +960,7 @@
                 if (mdEl) {
                     mdEl.className = 'md-content' + (m.streaming ? ' streaming-cursor' : '');
                     mdEl.innerHTML = renderMarkdown(answerText);
-                    decorateCodeBlocks(mdEl);
+                    decorateCodeBlocks(mdEl, { streaming: Boolean(m.streaming) });
                 }
                 if (m.reasoning) {
                     const rSegs = useTimeline ? m.timeline.filter(s => s && s.type === 'reasoning' && s.text) : [];
@@ -1042,7 +1049,7 @@
             });
             bubble.replaceWith(newBubble);
             newBubble.style.animation = 'none';
-            decorateCodeBlocks(newBubble);
+            decorateCodeBlocks(newBubble, { streaming: Boolean(m.streaming) });
             if (window.HermesSubagents && typeof window.HermesSubagents.syncTodosFromMessages === 'function') {
                 window.HermesSubagents.syncTodosFromMessages(streamTab.sessionId, streamTab.messages);
             }
@@ -3523,12 +3530,27 @@
                     if (f.cliOnly) {
                         const displayVal = f.type === 'boolean' ? (f.def ? 'aktiv (true)' : 'inaktiv (false)') : String(f.def ?? '');
                         const cliCmd = `hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
-                        control = `
-                            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
-                                <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">🔒 CLI-geschützt (${escapeHtml(displayVal)})</span>
-                                <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
-                            </div>
-                        `;
+                        if (f.key === 'security.prompt_guard.fail_closed' && window.HermesSecuritySettings) {
+                            const cfgSnapshot = Object.assign({}, window.__configCache || {}, {
+                                'security.prompt_guard.fail_closed': (window.__configCache && window.__configCache['security.prompt_guard.fail_closed'] !== undefined)
+                                    ? window.__configCache['security.prompt_guard.fail_closed']
+                                    : f.def,
+                            });
+                            const badge = window.HermesSecuritySettings.formatFailClosedBadge(cfgSnapshot);
+                            control = `
+                                <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                                    <span class="badge-status" id="settings-effective-fail-closed-badge" data-cli-only="true" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem;">${escapeHtml(badge.text)}</span>
+                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+                                </div>
+                            `;
+                        } else {
+                            control = `
+                                <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                                    <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">🔒 CLI-geschützt (${escapeHtml(displayVal)})</span>
+                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+                                </div>
+                            `;
+                        }
                     } else if (f.type === 'boolean') {
                         control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} data-on-change="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
                     } else if (f.type === 'select') {

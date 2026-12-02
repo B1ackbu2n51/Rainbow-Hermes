@@ -432,7 +432,7 @@ mod tests {
 
         let mut req_id = None;
         for _ in 0..50 {
-            let list = hermes_agent::approval::pending_approvals();
+            let list = hermes_agent::approval::pending_approvals_for_session("telegram:chat-auth");
             if let Some(item) = list
                 .iter()
                 .find(|v| v["session_id"].as_str() == Some("telegram:chat-auth"))
@@ -468,7 +468,7 @@ mod tests {
         let (_, ack1) = adapter.process_approval_callback(&cb_mallory).unwrap();
         assert!(ack1.contains("Nicht autorisiert"), "{ack1}");
         assert!(
-            hermes_agent::approval::pending_approvals()
+            hermes_agent::approval::pending_approvals_for_session("telegram:chat-auth")
                 .iter()
                 .any(|v| v["id"].as_str() == Some(req_id.as_str())),
             "unauthorized callback must not consume pending approval"

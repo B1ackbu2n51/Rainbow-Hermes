@@ -317,6 +317,20 @@ impl RpcHub {
             .push(conn_id);
     }
 
+    /// Alle Session-IDs, an die `conn_id` aktuell angehängt ist (F-05: Session-gebundene Approval-Prüfung).
+    pub fn attached_sessions_for_conn(&self, conn_id: u64) -> Vec<String> {
+        let mut sessions: Vec<String> = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, conns)| conns.contains(&conn_id))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        sessions.sort();
+        sessions
+    }
+
     /// Event fuer eine Session stempeln (seq + Ring) und an alle attacheden Verbindungen senden.
     pub fn publish_event(&self, session_id: &str, payload: Value) -> Option<String> {
         let (canonical_type, canonical_payload) =
@@ -570,7 +584,9 @@ pub fn spawn_turn(state: AppState, job: TurnJob) {
                     );
                 }
             }
-            // Queue-on-Busy: nächsten eingereihten Prompt der Session starten.
+            // Queue-on-Busy: nächsten eingereihten Prompt bzw. BG-Job-Watcher innerhalb desselben
+            // `scope_profile_db`-Scopes starten, damit Folge-Turns das richtige Profil behalten.
+            gate_guard.finish_and_drain();
             drop(state);
         };
         if let Some(db) = scoped_db {
@@ -578,7 +594,6 @@ pub fn spawn_turn(state: AppState, job: TurnJob) {
         } else {
             work.await;
         }
-        gate_guard.finish_and_drain();
     });
 }
 

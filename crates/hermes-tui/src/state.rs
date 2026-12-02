@@ -382,6 +382,14 @@ impl TuiState {
                     .or_else(|| payload["summary"].as_str())
                     .unwrap_or("")
                     .to_string();
+                if self.status.session_id.is_empty()
+                    && let Some(sid) = payload["session_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.status.session_id = sid.to_string();
+                }
                 self.push_transcript(TranscriptItem::System(format!(
                     "Approval nötig: {tool} — {summary}"
                 )));
@@ -659,7 +667,11 @@ impl TuiState {
                             (
                                 vec![Outgoing::new(
                                     "approval.answer",
-                                    json!({ "id": pid, "decision": decision }),
+                                    json!({
+                                        "id": pid,
+                                        "decision": decision,
+                                        "session_id": self.status.session_id,
+                                    }),
                                 )],
                                 false,
                             )

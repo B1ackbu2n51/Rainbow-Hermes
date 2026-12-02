@@ -9,6 +9,7 @@
 use serde_json::{Map, Value};
 
 const TOP_LEVEL_FORBIDDEN_KEYS: &[&str] = &["allOf", "oneOf", "anyOf", "enum", "not"];
+const MAX_DEPTH: usize = 64;
 
 pub fn sanitize_tool_schemas(tools: Option<&Value>) -> Option<Value> {
     let mut out = tools?.clone();
@@ -24,13 +25,13 @@ pub fn sanitize_tool_parameters(params: &Value) -> Value {
         Value::String(kind) => schema_for_type(kind),
         _ => default_object_schema(),
     };
-    sanitize_schema_node(&mut root, true);
+    sanitize_schema_node(&mut root, true, 0);
     root
 }
 
 pub fn normalize_schema_definitions_refs(schema: &Value) -> Value {
     let mut normalized = schema.clone();
-    normalize_schema_definitions_refs_node(&mut normalized);
+    normalize_schema_definitions_refs_node(&mut normalized, 0);
     normalized
 }
 
@@ -40,7 +41,7 @@ pub fn strip_pattern_and_format(tools: Option<&mut Value>) -> usize {
     };
     let mut stripped = 0;
     for_each_tool_parameters_mut(tools, false, |params| {
-        stripped += strip_schema_keywords(params, &["pattern", "format"]);
+        stripped += strip_schema_keywords(params, &["pattern", "format"], 0);
     });
     stripped
 }
@@ -51,7 +52,7 @@ pub fn strip_slash_enum(tools: Option<&mut Value>) -> usize {
     };
     let mut stripped = 0;
     for_each_tool_parameters_mut(tools, false, |params| {
-        stripped += strip_slash_enum_in_schema(params);
+        stripped += strip_slash_enum_in_schema(params, 0);
     });
     stripped
 }
@@ -91,7 +92,10 @@ pub fn sanitize_tool_schemas_in_place(tools: &mut Vec<Value>) {
     };
 }
 
-fn normalize_schema_definitions_refs_node(node: &mut Value) {
+fn normalize_schema_definitions_refs_node(node: &mut Value, depth: usize) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
     match node {
         Value::Object(obj) => {
             if let Some(Value::String(reference)) = obj.get_mut("$ref")
@@ -117,12 +121,12 @@ fn normalize_schema_definitions_refs_node(node: &mut Value) {
             }
 
             for value in obj.values_mut() {
-                normalize_schema_definitions_refs_node(value);
+                normalize_schema_definitions_refs_node(value, depth + 1);
             }
         }
         Value::Array(items) => {
             for item in items {
-                normalize_schema_definitions_refs_node(item);
+                normalize_schema_definitions_refs_node(item, depth + 1);
             }
         }
         _ => {}
@@ -170,7 +174,10 @@ where
     }
 }
 
-fn sanitize_schema_node(node: &mut Value, top_level: bool) {
+fn sanitize_schema_node(node: &mut Value, top_level: bool, depth: usize) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
     match node {
         Value::String(kind) => {
             *node = schema_for_type(kind);
@@ -197,31 +204,31 @@ fn sanitize_schema_node(node: &mut Value, top_level: bool) {
 
     if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
         for value in props.values_mut() {
-            sanitize_schema_node(value, false);
+            sanitize_schema_node(value, false, depth + 1);
         }
     }
 
     if let Some(items) = obj.get_mut("items") {
-        sanitize_schema_node(items, false);
+        sanitize_schema_node(items, false, depth + 1);
     }
 
     if let Some(additional) = obj.get_mut("additionalProperties")
         && (additional.is_object() || additional.is_string())
     {
-        sanitize_schema_node(additional, false);
+        sanitize_schema_node(additional, false, depth + 1);
     }
 
     for key in ["anyOf"] {
         if let Some(branches) = obj.get_mut(key).and_then(Value::as_array_mut) {
             for branch in branches {
-                sanitize_schema_node(branch, false);
+                sanitize_schema_node(branch, false, depth + 1);
             }
         }
     }
 
     if let Some(defs) = obj.get_mut("$defs").and_then(Value::as_object_mut) {
         for value in defs.values_mut() {
-            sanitize_schema_node(value, false);
+            sanitize_schema_node(value, false, depth + 1);
         }
     }
 
@@ -287,7 +294,10 @@ fn prune_required(obj: &mut Map<String, Value>) {
     }
 }
 
-fn strip_schema_keywords(node: &mut Value, keywords: &[&str]) -> usize {
+fn strip_schema_keywords(node: &mut Value, keywords: &[&str], depth: usize) -> usize {
+    if depth >= MAX_DEPTH {
+        return 0;
+    }
     let Some(obj) = node.as_object_mut() else {
         return 0;
     };
@@ -297,11 +307,16 @@ fn strip_schema_keywords(node: &mut Value, keywords: &[&str]) -> usize {
             stripped += 1;
         }
     }
-    stripped += recurse_schema_children(obj, |child| strip_schema_keywords(child, keywords));
+    stripped += recurse_schema_children(obj, |child| {
+        strip_schema_keywords(child, keywords, depth + 1)
+    });
     stripped
 }
 
-fn strip_slash_enum_in_schema(node: &mut Value) -> usize {
+fn strip_slash_enum_in_schema(node: &mut Value, depth: usize) -> usize {
+    if depth >= MAX_DEPTH {
+        return 0;
+    }
     let Some(obj) = node.as_object_mut() else {
         return 0;
     };
@@ -318,7 +333,7 @@ fn strip_slash_enum_in_schema(node: &mut Value) -> usize {
         obj.remove("enum");
         stripped += 1;
     }
-    stripped += recurse_schema_children(obj, strip_slash_enum_in_schema);
+    stripped += recurse_schema_children(obj, |child| strip_slash_enum_in_schema(child, depth + 1));
     stripped
 }
 

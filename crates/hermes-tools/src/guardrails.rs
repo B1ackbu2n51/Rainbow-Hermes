@@ -286,21 +286,16 @@ impl GuardrailConfig {
                 .unwrap_or(default)
         };
 
-        // sandbox_mode: UI-Labels (Deutsch) oder Kurzform mappen; fehlend = UI-Default ("project")
+        // F-02 (Fail-Closed): sandbox_mode strikt über `sandbox::parse_sandbox_mode` parsen;
+        // fehlend = UI-Default ("project"), unbekannte Werte → "invalid:<raw>" (niemals "unrestricted").
         let raw_sandbox = configs
             .get("permissions.sandbox_mode")
             .cloned()
             .unwrap_or_default();
         let trimmed_sandbox = raw_sandbox.trim();
-        let sandbox_mode = if trimmed_sandbox.is_empty()
-            || trimmed_sandbox.contains("Projektordner")
-            || trimmed_sandbox == "project"
-        {
-            "project".to_string()
-        } else if trimmed_sandbox.contains("Benutzerprofil") || trimmed_sandbox == "home" {
-            "home".to_string()
-        } else {
-            "unrestricted".to_string()
+        let sandbox_mode = match crate::sandbox::parse_sandbox_mode(trimmed_sandbox) {
+            Ok(mode) => mode.to_string(),
+            Err(_) => format!("invalid:{trimmed_sandbox}"),
         };
 
         let redact_secrets = match (
@@ -834,8 +829,26 @@ impl GuardrailConfig {
                     "{verb} außerhalb des Benutzerprofils blockiert (permissions.sandbox_mode=home)"
                 ))
             }
-            _ => Ok(()),
+            "unrestricted" => Ok(()),
+            other => {
+                let display = other.strip_prefix("invalid:").unwrap_or(other);
+                Err(format!(
+                    "{verb} blockiert (Fail-Closed): unbekannter permissions.sandbox_mode '{}' — erlaubt sind: project, home, unrestricted",
+                    display
+                ))
+            }
         }
+    }
+
+    /// F-02: Prüft fail-closed, ob `permissions.sandbox_mode` gültig konfiguriert ist.
+    pub fn validate_sandbox_mode(&self) -> Result<(), String> {
+        if let Some(raw) = self.sandbox_mode.strip_prefix("invalid:") {
+            return Err(format!(
+                "Ungültiger permissions.sandbox_mode '{}' — erlaubt sind: project, home, unrestricted (Fail-Closed)",
+                raw
+            ));
+        }
+        crate::sandbox::parse_sandbox_mode(&self.sandbox_mode).map(|_| ())
     }
 
     /// Sandbox-Check für Lese-/Kontextoperationen (z. B. `@file:` & Terminal-CWD): verhindert
@@ -2132,5 +2145,66 @@ mod tests {
                 .any(|p| p == "custom-secret.txt"),
             "merge_live must preserve existing custom blocked_paths when permissions.blocked_paths is not overwritten"
         );
+    }
+
+    #[test]
+    fn f02_unknown_sandbox_mode_fails_closed_validation_and_containment() {
+        let cwd = std::env::current_dir().unwrap();
+        let in_project = cwd.join("README.md").to_string_lossy().into_owned();
+        let in_tmp = std::env::temp_dir()
+            .join("hermes_f02_probe.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        for valid in ["project", "home", "unrestricted"] {
+            let mut c = HashMap::new();
+            c.insert("permissions.sandbox_mode".into(), valid.into());
+            let g = GuardrailConfig::from_configs(&c);
+            assert!(
+                g.validate_sandbox_mode().is_ok(),
+                "valid mode '{valid}' must pass validate_sandbox_mode()"
+            );
+        }
+
+        for bad in ["projct", "strict_typo", "none", "admin"] {
+            let mut c = HashMap::new();
+            c.insert("permissions.sandbox_mode".into(), bad.into());
+            c.insert("terminal.cwd".into(), cwd.to_string_lossy().into_owned());
+            let g = GuardrailConfig::from_configs(&c);
+
+            assert_ne!(
+                g.sandbox_mode, "unrestricted",
+                "unknown sandbox_mode '{bad}' must NEVER fall back to unrestricted"
+            );
+            let Err(val_err) = g.validate_sandbox_mode() else {
+                panic!("validate_sandbox_mode must fail for '{bad}'");
+            };
+            assert!(val_err.contains(bad), "unexpected error: {val_err}");
+
+            let Err(w_proj) = g.write_allowed(&in_project) else {
+                panic!("write_allowed must fail closed for unknown mode '{bad}'");
+            };
+            assert!(w_proj.contains("Fail-Closed") && w_proj.contains(bad), "{w_proj}");
+
+            let Err(r_proj) = g.read_allowed(&in_project) else {
+                panic!("read_allowed must fail closed for unknown mode '{bad}'");
+            };
+            assert!(r_proj.contains("Fail-Closed") && r_proj.contains(bad), "{r_proj}");
+
+            assert!(
+                g.write_allowed(&in_tmp).is_err(),
+                "even temp dir writes must fail closed for unknown mode '{bad}'"
+            );
+            assert!(
+                g.read_allowed(&in_tmp).is_err(),
+                "even temp dir reads must fail closed for unknown mode '{bad}'"
+            );
+        }
+
+        // Direct struct construction with an unprefixed unknown mode also fails closed.
+        let manual_bad = cfg_f02("bogus_mode", Some(&cwd.to_string_lossy()), &[]);
+        assert!(manual_bad.validate_sandbox_mode().is_err());
+        assert!(manual_bad.read_allowed(&in_project).is_err());
+        assert!(manual_bad.write_allowed(&in_project).is_err());
     }
 }

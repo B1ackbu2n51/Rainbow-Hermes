@@ -431,6 +431,20 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 ("", _) | (_, None) => {
                     rpc_error(id, -32602, "config.set: key und value erforderlich")
                 }
+                (k, Some(v))
+                    if k.trim().eq_ignore_ascii_case("permissions.sandbox_mode")
+                        && !v.trim().is_empty() =>
+                {
+                    if let Err(msg) = hermes_tools::sandbox::parse_sandbox_mode(v.trim()) {
+                        rpc_error(id, -32602, &msg)
+                    } else {
+                        rpc_error(
+                            id,
+                            -32602,
+                            &format!("config.set: Schlüssel '{k}' ist über RPC gesperrt"),
+                        )
+                    }
+                }
                 (k, Some(_)) if crate::AppState::is_http_blocked_config_key(k) => rpc_error(
                     id,
                     -32602,
@@ -640,20 +654,36 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             rpc_result(id, json!({ "ok": true, "steered": steered, "interrupt": interrupt }))
         }
 
-        // ── Approval (TUI/Client-Answer für den Approval-Flow) ────────────────
+        // ── Approval (TUI/Client-Answer für den Approval-Flow, F-05 session-gebunden) ──
         "approval.answer" => {
-            let approval_id = param_str(&params, "id");
+            let session_id = match params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                Some(sid) => sid,
+                None => match state.rpc_hub.attached_sessions_for_conn(conn_id).as_slice() {
+                    [only] => only.clone(),
+                    _ => return rpc_error(id, -32602, "session_id required for approval.answer"),
+                },
+            };
+            let approval_id = param_str(&params, "id").trim().to_string();
             let decision = param_str(&params, "decision");
-            match hermes_agent::approval::ApprovalDecision::parse(&decision) {
-                Some(d) if !approval_id.is_empty() && hermes_agent::approval::answer_approval(&approval_id, d) => {
-                    rpc_result(id, json!({ "ok": true }))
-                }
-                _ => rpc_error(
+            if approval_id.is_empty() {
+                return rpc_error(id, -32602, "approval.answer: id erforderlich");
+            }
+            let Some(d) = hermes_agent::approval::ApprovalDecision::parse(&decision) else {
+                return rpc_error(
                     id,
                     -32602,
-                    "approval.answer: id und gültige decision (approve|deny|approve_pattern) erforderlich",
-                ),
-            }
+                    "approval.answer: gültige decision (approve|deny|approve_pattern) erforderlich",
+                );
+            };
+            let ok =
+                hermes_agent::approval::answer_approval_for_session(&approval_id, &session_id, d);
+            rpc_result(id, json!({ "ok": ok }))
         }
 
         // ── Stage B: Parität zum Original-tui_gateway (Methodengruppen) ───────

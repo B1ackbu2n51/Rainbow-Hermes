@@ -10,12 +10,50 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Parst `permissions.sandbox_mode` strikt und fail-closed.
+///
+/// Erlaubte Werte:
+/// - leer / fehlend / `"project"` / UI-Label mit `"Projektordner"` → `Ok("project")`
+/// - `"home"` / UI-Label mit `"Benutzerprofil"` → `Ok("home")`
+/// - `"unrestricted"` / UI-Label mit `"Uneingeschränkt"` oder `"Unbeschränkt"` → `Ok("unrestricted")`
+/// - Jeder unbekannte Wert (z. B. Tippfehler `"projct"`) → `Err(...)` (NIEMALS stiller Fallback auf `"unrestricted"`!).
+pub fn parse_sandbox_mode(raw: &str) -> Result<&'static str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("project")
+        || trimmed.to_ascii_lowercase().contains("projektordner")
+    {
+        return Ok("project");
+    }
+    if trimmed.eq_ignore_ascii_case("home")
+        || trimmed.to_ascii_lowercase().contains("benutzerprofil")
+    {
+        return Ok("home");
+    }
+    if trimmed.eq_ignore_ascii_case("unrestricted")
+        || trimmed.contains("Uneingeschränkt")
+        || trimmed.contains("uneingeschränkt")
+        || trimmed.contains("Unbeschränkt")
+        || trimmed.contains("unbeschränkt")
+        || trimmed.to_ascii_lowercase().contains("uneingeschraenkt")
+        || trimmed.to_ascii_lowercase().contains("unbeschraenkt")
+    {
+        return Ok("unrestricted");
+    }
+    Err(format!(
+        "Ungültiger permissions.sandbox_mode '{}' — erlaubt sind: project, home, unrestricted (Fail-Closed: Ausführung abgelehnt)",
+        trimmed
+    ))
+}
+
 /// Optionale Ressourcen-Limits & OS-Sandbox-Konfiguration für Kindprozesse.
 #[derive(Debug, Clone, Default)]
 pub struct SandboxLimits {
     pub max_memory_mb: Option<u64>,
     pub max_processes: Option<u32>,
     /// `"project"` | `"home"` | `"unrestricted"` — steuert Linux Landlock LSM in `pre_exec`.
+    /// Ein unbekannter Konfigurationswert wird als `"invalid:<wert>"` gespeichert und von
+    /// `validate()` / `execute_sandboxed_command()` fail-closed abgelehnt (niemals `"unrestricted"`).
     pub sandbox_mode: Option<String>,
     /// Projektverzeichnis für `sandbox_mode == "project"`.
     pub project_dir: Option<PathBuf>,
@@ -35,16 +73,9 @@ impl SandboxLimits {
             .get("permissions.sandbox_mode")
             .map(|s| s.trim())
             .unwrap_or("");
-        let sandbox_mode = if raw_sandbox.is_empty()
-            || raw_sandbox.contains("Projektordner")
-            || raw_sandbox.eq_ignore_ascii_case("project")
-        {
-            Some("project".to_string())
-        } else if raw_sandbox.contains("Benutzerprofil") || raw_sandbox.eq_ignore_ascii_case("home")
-        {
-            Some("home".to_string())
-        } else {
-            Some("unrestricted".to_string())
+        let sandbox_mode = match parse_sandbox_mode(raw_sandbox) {
+            Ok(mode) => Some(mode.to_string()),
+            Err(_) => Some(format!("invalid:{raw_sandbox}")),
         };
         let project_dir = configs
             .get("terminal.cwd")
@@ -59,6 +90,21 @@ impl SandboxLimits {
         }
     }
 
+    /// Prüft fail-closed, ob der konfigurierte `sandbox_mode` gültig ist.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref mode) = self.sandbox_mode {
+            let raw = mode.strip_prefix("invalid:").unwrap_or(mode.as_str());
+            if mode.starts_with("invalid:") {
+                return Err(format!(
+                    "Ungültiger permissions.sandbox_mode '{}' — erlaubt sind: project, home, unrestricted (Fail-Closed: Ausführung abgelehnt)",
+                    raw
+                ));
+            }
+            parse_sandbox_mode(mode)?;
+        }
+        Ok(())
+    }
+
     /// Ergänzt/überschreibt das effektive Arbeitsverzeichnis (für Landlock `project`-Modus).
     pub fn with_working_dir(mut self, dir: Option<&str>) -> Self {
         if let Some(d) = dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -71,7 +117,10 @@ impl SandboxLimits {
 
     /// Aktiviert explizit `sandbox_mode` + `project_dir` (Builder für Tests & Aufrufer).
     pub fn with_project_sandbox(mut self, mode: &str, dir: PathBuf) -> Self {
-        self.sandbox_mode = Some(mode.to_string());
+        self.sandbox_mode = match parse_sandbox_mode(mode) {
+            Ok(norm) => Some(norm.to_string()),
+            Err(_) => Some(format!("invalid:{}", mode.trim())),
+        };
         self.project_dir = Some(dir);
         self
     }
@@ -906,7 +955,7 @@ mod linux_landlock {
                 "/run",
             ] {
                 let p = Path::new(sys_dir);
-                if p.exists()
+                if p.is_dir()
                     && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
                 {
                     ro_cstrs.push(cs);
@@ -919,7 +968,7 @@ mod linux_landlock {
             }
             for rw_dir in ["/tmp", "/var/tmp", "/dev"] {
                 let p = Path::new(rw_dir);
-                if p.exists()
+                if p.is_dir()
                     && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
                 {
                     rw_cstrs.push(cs);
@@ -929,6 +978,9 @@ mod linux_landlock {
         }
 
         /// Aktiviert Landlock mit reinen Syscalls (keine Heap-Allokation — sicher in `pre_exec`).
+        /// F-03 (Fail-Closed): Jede einzelne `open`- und `SYS_LANDLOCK_ADD_RULE`-Operation wird
+        /// geprüft — bei JEDEM Fehler bricht die Sandbox-Aktivierung komplett ab (`false`),
+        /// sodass niemals ein unvollständiges Ruleset aktiviert wird.
         pub fn apply_in_child(&self) -> bool {
             let ver = unsafe {
                 libc::syscall(
@@ -956,31 +1008,37 @@ mod linux_landlock {
                 return false;
             }
 
-            let add_list = |list: &[CString], access: u64| {
+            let add_list = |list: &[CString], access: u64| -> bool {
                 for cstr in list {
                     let fd = unsafe { libc::open(cstr.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
                     if fd < 0 {
-                        continue;
+                        return false;
                     }
                     let rule = LandlockPathBeneathAttr {
                         allowed_access: access,
                         parent_fd: fd,
                     };
-                    unsafe {
+                    let rc = unsafe {
                         libc::syscall(
                             SYS_LANDLOCK_ADD_RULE,
                             ruleset_fd,
                             LANDLOCK_RULE_PATH_BENEATH,
                             &rule as *const LandlockPathBeneathAttr,
                             0u32,
-                        );
-                        libc::close(fd);
+                        )
+                    };
+                    unsafe { libc::close(fd) };
+                    if rc != 0 {
+                        return false;
                     }
                 }
+                true
             };
 
-            add_list(&self.ro_cstrs, ACCESS_FS_RX);
-            add_list(&self.rw_cstrs, ACCESS_FS_RW_V1);
+            if !add_list(&self.ro_cstrs, ACCESS_FS_RX) || !add_list(&self.rw_cstrs, ACCESS_FS_RW_V1) {
+                unsafe { libc::close(ruleset_fd) };
+                return false;
+            }
 
             let no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if no_new_privs != 0 {
@@ -992,6 +1050,12 @@ mod linux_landlock {
             restricted == 0
         }
     }
+}
+
+/// Plattformunabhängiger Prüf-Helper für F-03: verifiziert, dass jeder einzelne
+/// `LANDLOCK_ADD_RULE`-Rückgabewert `0` ist (bei jedem Fehler `false` → Sandbox-Abbruch).
+pub fn landlock_add_rule_results_ok(results: &[i64]) -> bool {
+    results.iter().all(|&rc| rc == 0)
 }
 
 /// Liefert die Linux-Landlock-ABI-Version (`Some(v)` ab Kernel 5.13, sonst `None`).
@@ -1310,5 +1374,102 @@ mod tests {
 
         assert!(!kill_process_group(0));
         assert!(!kill_process_group(u32::MAX));
+    }
+
+    #[test]
+    fn f02_parse_sandbox_mode_accepts_canonical_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("", "project"),
+            ("   ", "project"),
+            ("project", "project"),
+            ("PROJECT", "project"),
+            ("Projektordner & Unterverzeichnisse (Sicher)", "project"),
+            ("home", "home"),
+            ("HOME", "home"),
+            ("Benutzerprofil (~)", "home"),
+            ("unrestricted", "unrestricted"),
+            ("UNRESTRICTED", "unrestricted"),
+            ("Uneingeschränkt (Lokaler Admin)", "unrestricted"),
+            ("Unbeschränkt", "unrestricted"),
+        ] {
+            assert_eq!(
+                parse_sandbox_mode(raw).unwrap(),
+                expected,
+                "canonical mode '{raw}' must normalize to '{expected}'"
+            );
+        }
+
+        for unknown in ["projct", "strict_typo", "none", "admin", "strict", "read_only"] {
+            let Err(err) = parse_sandbox_mode(unknown) else {
+                panic!(
+                    "unknown sandbox_mode '{unknown}' must fail closed, never fall back to unrestricted"
+                );
+            };
+            assert!(
+                err.contains(unknown),
+                "error should report rejected value '{unknown}': {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f02_sandbox_limits_unknown_mode_fails_validate_and_exec_closed() {
+        for valid in ["", "project", "home", "unrestricted"] {
+            let mut cfg = HashMap::new();
+            if !valid.is_empty() {
+                cfg.insert("permissions.sandbox_mode".into(), valid.into());
+            }
+            let limits = SandboxLimits::from_configs(&cfg);
+            assert!(
+                limits.validate().is_ok(),
+                "valid sandbox_mode '{valid}' must pass validate()"
+            );
+        }
+
+        for bad in ["projct", "strict_typo", "none", "admin"] {
+            let mut cfg = HashMap::new();
+            cfg.insert("permissions.sandbox_mode".into(), bad.into());
+            let limits = SandboxLimits::from_configs(&cfg);
+            assert_ne!(
+                limits.sandbox_mode.as_deref(),
+                Some("unrestricted"),
+                "unknown sandbox_mode '{bad}' must NEVER become unrestricted"
+            );
+            assert!(
+                limits.validate().is_err(),
+                "unknown sandbox_mode '{bad}' must fail limits.validate()"
+            );
+
+            let Err(exec_err) = crate::ToolExecutor::execute_sandboxed_command(
+                "echo should_not_execute",
+                None,
+                &SandboxBackend::Os,
+                &limits,
+                5,
+            )
+            .await
+            else {
+                panic!(
+                    "execute_sandboxed_command must fail closed for unknown sandbox_mode '{bad}'"
+                );
+            };
+            assert!(
+                exec_err.to_string().contains(bad),
+                "error should mention invalid sandbox_mode '{bad}': {exec_err}"
+            );
+        }
+
+        let builder_bad = SandboxLimits::default()
+            .with_project_sandbox("projct", std::env::temp_dir());
+        assert!(builder_bad.validate().is_err());
+    }
+
+    #[test]
+    fn f03_landlock_add_rule_results_ok_checks_every_syscall_result() {
+        assert!(landlock_add_rule_results_ok(&[]));
+        assert!(landlock_add_rule_results_ok(&[0, 0]));
+        assert!(!landlock_add_rule_results_ok(&[0, -1]));
+        assert!(!landlock_add_rule_results_ok(&[-13, 0]));
+        assert!(!landlock_add_rule_results_ok(&[-1]));
     }
 }

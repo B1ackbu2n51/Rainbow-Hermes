@@ -36,7 +36,8 @@ pub fn set_clarify_event_hook(hook: Option<Arc<dyn Fn(Value) + Send + Sync>>) {
 }
 
 pub(crate) fn emit_clarify_event(payload: &Value) {
-    if let Some(h) = clarify_lock(&CLARIFY_EVENT_HOOK).as_ref() {
+    let hook = clarify_lock(&CLARIFY_EVENT_HOOK).clone();
+    if let Some(h) = hook {
         h(payload.clone());
     }
 }
