@@ -11,13 +11,13 @@
 
 | ID | Prio | Schweregrad | Titel (lt. Audit) | Verifikation im Code (`v0.4.1`) | Status | Schritt / Commit |
 | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
-| **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`850242b17d`) |
-| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 (`486dd19c58`) |
-| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 (`c5a385cfc9`) |
-| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 (`baa80c2c9f`) |
-| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | **Behoben & verifiziert** | Schritt 5 (`3b2f97b2c2`) |
-| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | **Behoben & verifiziert** | Schritt 6 (`25efa0b400`) |
-| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | **Behoben & verifiziert** | Schritt 7 (`00c5ffc1b2`) |
+| **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`61e4f22650`) |
+| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 (`0cc84e4bf3`) |
+| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 (`9d4b96871e`) |
+| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 (`5cc5eb8bab`) |
+| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | **Behoben & verifiziert** | Schritt 5 (`b6ecb15011`) |
+| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | **Behoben & verifiziert** | Schritt 6 (`afc9a6dc42`) |
+| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | **Behoben & verifiziert** | Schritt 7 (`9771d6f840`) |
 
 ---
 
