@@ -1099,6 +1099,18 @@ pub mod win_restricted_token {
             dw_flags_and_attributes: u32,
             h_template_file: isize,
         ) -> isize;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
+            lp_process_information: *mut windows_sys::Win32::System::Threading::PROCESS_INFORMATION,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1594,6 +1606,377 @@ pub mod win_restricted_token {
             stdout: Some(stdout_file),
             job_guard,
             token_report,
+        })
+    }
+
+    /// RH43-03: Stderr-Konfiguration für den allgemeinen Zero-Race-`CREATE_SUSPENDED`-Job-Spawner.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StderrMode {
+        Piped,
+        Null,
+        Inherit,
+    }
+
+    /// RH43-03: Laufender Windows-Kindprozess, der garantiert per `CREATE_SUSPENDED` erstellt,
+    /// VOR `ResumeThread` fail-closed über den rohen Prozess-Handle (`assign_handle`) an ein
+    /// `ChildJobGuard` gebunden und erst danach gestartet wurde (Zero-Race-Job-Object-Isolation).
+    pub struct SuspendedJobChild {
+        process: OwnedTokenHandle,
+        pub pid: u32,
+        pub stdin: Option<std::fs::File>,
+        pub stdout: Option<std::fs::File>,
+        pub stderr: Option<std::fs::File>,
+        pub job_guard: super::ChildJobGuard,
+        pub restricted_token_report: Option<RestrictedTokenReport>,
+    }
+
+    unsafe impl Send for SuspendedJobChild {}
+
+    impl SuspendedJobChild {
+        /// Fragt nicht-blockierend den Exit-Code des Kindprozesses ab (`None` wenn noch aktiv).
+        pub fn try_exit_code(&self) -> Option<i32> {
+            use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+            let mut raw: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut raw) };
+            if ok == 0 || raw == STILL_ACTIVE_CODE {
+                None
+            } else {
+                Some(raw as i32)
+            }
+        }
+
+        /// Wartet bis zu `timeout_ms` auf Prozessende und liefert den Exit-Code (falls beendet).
+        pub fn wait_exit_code(&self, timeout_ms: u32) -> Option<i32> {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let _ = unsafe { WaitForSingleObject(self.process.raw(), timeout_ms) };
+            self.try_exit_code()
+        }
+
+        /// Beendet den Kindprozess sofort; der anschließende Drop des `job_guard` räumt den gesamten Prozessbaum ab.
+        pub fn terminate(&self) {
+            use windows_sys::Win32::System::Threading::TerminateProcess;
+            unsafe {
+                TerminateProcess(self.process.raw(), 1);
+            }
+        }
+    }
+
+    impl Drop for SuspendedJobChild {
+        fn drop(&mut self) {
+            self.stdin = None;
+            self.stdout = None;
+            self.stderr = None;
+            self.terminate();
+            // `job_guard` schließt beim Drop das Job Object (`KILL_ON_JOB_CLOSE`) für den gesamten Prozessbaum.
+        }
+    }
+
+    /// Löst `.cmd`/`.bat`-Programme (z. B. `npx.cmd`) für `CreateProcessW` sauber über `cmd.exe /d /c` auf,
+    /// während echte `.exe`/`.com`-Binaries direkt ohne Shell-Zwischenschicht gestartet werden.
+    fn resolve_windows_program_and_args(program: &str, args: &[String]) -> (String, Vec<String>) {
+        let lower = program.to_ascii_lowercase();
+        let is_batch_explicit = lower.ends_with(".cmd") || lower.ends_with(".bat");
+        if is_batch_explicit {
+            let mut wrapped = Vec::with_capacity(args.len() + 3);
+            wrapped.push("/d".to_string());
+            wrapped.push("/c".to_string());
+            wrapped.push(program.to_string());
+            wrapped.extend(args.iter().cloned());
+            return ("cmd.exe".to_string(), wrapped);
+        }
+        // Bare command without extension: check PATH in .exe/.com before .cmd/.bat order.
+        if !program.contains(['\\', '/']) && std::path::Path::new(program).extension().is_none()
+            && let Some(path_var) = std::env::var_os("PATH")
+        {
+            for dir in std::env::split_paths(&path_var) {
+                for ext in [".exe", ".com"] {
+                    let cand = dir.join(format!("{program}{ext}"));
+                    if cand.is_file() {
+                        return (program.to_string(), args.to_vec());
+                    }
+                }
+                for ext in [".cmd", ".bat"] {
+                    let cand = dir.join(format!("{program}{ext}"));
+                    if cand.is_file() {
+                        let mut wrapped = Vec::with_capacity(args.len() + 3);
+                        wrapped.push("/d".to_string());
+                        wrapped.push("/c".to_string());
+                        wrapped.push(cand.to_string_lossy().to_string());
+                        wrapped.extend(args.iter().cloned());
+                        return ("cmd.exe".to_string(), wrapped);
+                    }
+                }
+            }
+        }
+        (program.to_string(), args.to_vec())
+    }
+
+    fn open_inheritable_nul_write() -> std::io::Result<OwnedTokenHandle> {
+        let nul_w: Vec<u16> = "NUL".encode_utf16().chain(std::iter::once(0)).collect();
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let h = unsafe {
+            CreateFileW(
+                nul_w.as_ptr(),
+                GENERIC_WRITE_ACCESS,
+                FILE_SHARE_RW,
+                &sa,
+                OPEN_EXISTING_DISP,
+                0,
+                0,
+            )
+        };
+        OwnedTokenHandle::from_raw(h).ok_or_else(std::io::Error::last_os_error)
+    }
+
+    /// RH43-03: Allgemeiner Zero-Race-Windows-Prozessstarter (`CREATE_SUSPENDED` →
+    /// `ChildJobGuard::try_new` → `assign_handle(pi.hProcess)` → `ResumeThread`).
+    /// Eliminates every post-spawn `assign_pid()` race window across Shell, MCP-Stdio,
+    /// Background-Jobs (`process_registry`), Python Code-Kernel, and Plugin runtimes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_in_job_suspended(
+        program: &str,
+        args: &[String],
+        working_dir: Option<&std::path::Path>,
+        env_overrides: &[(String, String)],
+        pipe_stdin: bool,
+        stderr_mode: StderrMode,
+        limits: &super::SandboxLimits,
+        use_restricted_token: bool,
+        low_integrity: bool,
+    ) -> std::io::Result<SuspendedJobChild> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+        };
+
+        let token_pair = if use_restricted_token {
+            let (raw_token, report) = create_restricted_token(low_integrity)?;
+            let guard = OwnedTokenHandle::from_raw(raw_token).ok_or_else(|| {
+                std::io::Error::other("CreateRestrictedToken returned invalid handle")
+            })?;
+            Some((guard, report))
+        } else {
+            None
+        };
+
+        let job_guard = super::ChildJobGuard::try_new(limits).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Fail-Closed (RH-A02/RH43-03): ChildJobGuard creation failed: {e}"),
+            )
+        })?;
+
+        let (stdin_read, stdin_write) = create_pipe_pair(true, false)?;
+        let stdin_write = if pipe_stdin {
+            Some(stdin_write)
+        } else {
+            drop(stdin_write);
+            None
+        };
+        let (stdout_read, stdout_write) = create_pipe_pair(false, true)?;
+        let (stderr_read, stderr_write_guard, stderr_handle) = match stderr_mode {
+            StderrMode::Piped => {
+                let (r, w) = create_pipe_pair(false, true)?;
+                let raw = w.raw();
+                (Some(r), Some(w), raw)
+            }
+            StderrMode::Null => {
+                let nul = open_inheritable_nul_write()?;
+                let raw = nul.raw();
+                (None, Some(nul), raw)
+            }
+            StderrMode::Inherit => (None, None, unsafe { GetStdHandle(STD_ERROR_HANDLE_ID) }),
+        };
+
+        let (resolved_prog, resolved_args) = resolve_windows_program_and_args(program, args);
+        let mut cmd_wide = build_windows_command_line(&resolved_prog, &resolved_args);
+        let env_block = build_sanitized_env_block_with_overrides(env_overrides);
+        let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
+            let clean = super::strip_verbatim_prefix(p);
+            clean.encode_utf16().chain(std::iter::once(0)).collect()
+        });
+        let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read.raw();
+        si.hStdOutput = stdout_write.raw();
+        si.hStdError = stderr_handle;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        let ok = if let Some((ref tok, _)) = token_pair {
+            unsafe {
+                CreateProcessAsUserW(
+                    tok.raw(),
+                    std::ptr::null(),
+                    cmd_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    creation_flags,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_ptr,
+                    &si,
+                    &mut pi,
+                )
+            }
+        } else {
+            unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    cmd_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    creation_flags,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_ptr,
+                    &si,
+                    &mut pi,
+                )
+            }
+        };
+        drop(stdin_read);
+        drop(stdout_write);
+        drop(stderr_write_guard);
+
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let proc_guard = OwnedTokenHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| std::io::Error::other("CreateProcess returned invalid process handle"))?;
+        let thread_guard = OwnedTokenHandle::from_raw(pi.hThread)
+            .ok_or_else(|| std::io::Error::other("CreateProcess returned invalid thread handle"))?;
+
+        // RH43-03 Zero-Race: Job Object assignment happens strictly BEFORE ResumeThread!
+        if !job_guard.assign_handle(proc_guard.raw()) {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Fail-Closed (RH43-03): AssignProcessToJobObject failed on suspended child process",
+            ));
+        }
+
+        let resume_rc = unsafe { ResumeThread(thread_guard.raw()) };
+        if resume_rc == u32::MAX {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        drop(thread_guard);
+
+        let stdin_file = stdin_write
+            .map(|h| unsafe { std::fs::File::from_raw_handle(h.into_raw() as *mut c_void) });
+        let stdout_file =
+            unsafe { std::fs::File::from_raw_handle(stdout_read.into_raw() as *mut c_void) };
+        let stderr_file = stderr_read
+            .map(|h| unsafe { std::fs::File::from_raw_handle(h.into_raw() as *mut c_void) });
+
+        Ok(SuspendedJobChild {
+            process: proc_guard,
+            pid: pi.dwProcessId,
+            stdin: stdin_file,
+            stdout: Some(stdout_file),
+            stderr: stderr_file,
+            job_guard,
+            restricted_token_report: token_pair.map(|(_, r)| r),
+        })
+    }
+
+    /// RH43-03: Blockierender Zero-Race-Lauf eines Windows-Kindprozesses per `CREATE_SUSPENDED` +
+    /// `ChildJobGuard::assign_handle` + `ResumeThread` (ohne Restricted Token, z. B. für
+    /// `wsl_bwrap`/`docker`/`podman`-Wrapper oder wenn `windows_restricted_token=false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_in_job_suspended(
+        program: &str,
+        args: &[String],
+        working_dir: Option<&std::path::Path>,
+        env_overrides: &[(String, String)],
+        limits: &super::SandboxLimits,
+        timeout: std::time::Duration,
+        read_cap: usize,
+    ) -> std::io::Result<RestrictedRunOutput> {
+        use std::io::Read;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let mut child = spawn_in_job_suspended(
+            program,
+            args,
+            working_dir,
+            env_overrides,
+            false,
+            StderrMode::Piped,
+            limits,
+            false,
+            false,
+        )?;
+        let stdout_file = child.stdout.take();
+        let stderr_file = child.stderr.take();
+        let spawn_reader = |file_opt: Option<std::fs::File>| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                if let Some(mut f) = file_opt {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if out.len() < read_cap {
+                                    let keep = (read_cap - out.len()).min(n);
+                                    out.extend_from_slice(&buf[..keep]);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                out
+            })
+        };
+        let stdout_thread = spawn_reader(stdout_file);
+        let stderr_thread = spawn_reader(stderr_file);
+
+        let timeout_ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        let wait_rc = unsafe { WaitForSingleObject(child.process.raw(), timeout_ms) };
+        let (timed_out, exit_code) = if wait_rc == WAIT_TIMEOUT_CODE {
+            child.terminate();
+            let _ = unsafe { WaitForSingleObject(child.process.raw(), 2_000) };
+            (true, -1)
+        } else {
+            let mut raw_code: u32 = 0;
+            let got = unsafe { GetExitCodeProcess(child.process.raw(), &mut raw_code) };
+            (false, if got != 0 { raw_code as i32 } else { -1 })
+        };
+        drop(child);
+
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+
+        Ok(RestrictedRunOutput {
+            stdout,
+            stderr,
+            exit_code,
+            timed_out,
+            token_report: RestrictedTokenReport {
+                created: false,
+                disable_max_privilege: false,
+                admin_sid_disabled: false,
+                low_integrity_applied: false,
+                privilege_count_before: 0,
+                privilege_count_after: 0,
+            },
+            job_assigned: true,
         })
     }
 }
@@ -2959,5 +3342,66 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rh43_03_windows_suspended_job_spawner_prevents_immediate_subchild_escape() {
+        use std::io::Read;
+        // 1. With ActiveProcessLimit = 1, a child created via `spawn_in_job_suspended` MUST already
+        //    be inside the Job Object before its very first instruction runs, so an immediate
+        //    attempt to spawn a child process (e.g. `cmd /c echo escaped`) is blocked by the OS kernel!
+        let strict_limits = SandboxLimits {
+            max_processes: Some(1),
+            max_memory_mb: Some(512),
+            sandbox_mode: Some("project".to_string()),
+            ..Default::default()
+        };
+        let mut child = win_restricted_token::spawn_in_job_suspended(
+            "cmd.exe",
+            &[
+                "/d".to_string(),
+                "/c".to_string(),
+                "cmd.exe /d /c echo RH43_03_ESCAPED".to_string(),
+            ],
+            None,
+            &[],
+            false,
+            win_restricted_token::StderrMode::Piped,
+            &strict_limits,
+            false,
+            false,
+        )
+        .expect("spawn_in_job_suspended must start cmd.exe cleanly");
+        let _ = child.wait_exit_code(5_000);
+        let mut stdout = String::new();
+        if let Some(mut f) = child.stdout.take() {
+            let _ = f.read_to_string(&mut stdout);
+        }
+        assert!(
+            !stdout.contains("RH43_03_ESCAPED"),
+            "RH43-03: Zero-race Job Object (ActiveProcessLimit=1) must block immediate sub-process creation before ResumeThread! stdout={stdout:?}"
+        );
+
+        // 2. Normal execution via `run_in_job_suspended` succeeds with `job_assigned == true`.
+        let normal_limits = SandboxLimits {
+            max_processes: Some(16),
+            max_memory_mb: Some(512),
+            sandbox_mode: Some("project".to_string()),
+            ..Default::default()
+        };
+        let out = win_restricted_token::run_in_job_suspended(
+            "cmd.exe",
+            &["/d".to_string(), "/c".to_string(), "echo RH43_03_OK".to_string()],
+            None,
+            &[],
+            &normal_limits,
+            std::time::Duration::from_secs(10),
+            65536,
+        )
+        .expect("run_in_job_suspended must succeed");
+        assert!(out.job_assigned);
+        assert_eq!(out.exit_code, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("RH43_03_OK"));
     }
 }

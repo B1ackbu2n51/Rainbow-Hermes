@@ -931,6 +931,7 @@ impl McpManager {
 
     /// Baut ein OS-konformes & Sandbox-gehärtetes `Command` für Stdio-MCP-Server
     /// (RH-A04: unterstützt `bwrap`, `wsl_bwrap`, `docker`, `podman` sowie OS-Level Landlock + TCP-Sperre).
+    #[cfg(not(windows))]
     fn build_stdio_command(
         cmd: &str,
         launch_args: &[String],
@@ -1534,20 +1535,31 @@ impl McpManager {
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
         use std::io::BufRead;
 
+        #[cfg(windows)]
+        struct ChildKillGuard {
+            child: hermes_tools::sandbox::win_restricted_token::SuspendedJobChild,
+            ephemeral_work_dir: PathBuf,
+        }
+        #[cfg(not(windows))]
         struct ChildKillGuard {
             child: std::process::Child,
-            #[cfg(windows)]
-            _job_guard: Option<hermes_tools::sandbox::ChildJobGuard>,
             ephemeral_work_dir: PathBuf,
         }
         impl Drop for ChildKillGuard {
             fn drop(&mut self) {
+                #[cfg(windows)]
+                {
+                    self.child.terminate();
+                }
                 #[cfg(unix)]
                 {
                     let _ = hermes_tools::sandbox::kill_process_group(self.child.id());
                 }
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                #[cfg(not(windows))]
+                {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
                 let _ = std::fs::remove_dir_all(&self.ephemeral_work_dir);
             }
         }
@@ -1586,61 +1598,103 @@ impl McpManager {
         }
 
         #[cfg(windows)]
-        let job_guard = {
+        let mut child_guard = {
+            // RH43-03 (Windows): Zero-Race `CREATE_SUSPENDED` → `ChildJobGuard::try_new` →
+            // `assign_handle(pi.hProcess)` → `ResumeThread` für alle Stdio-MCP-Prozesse.
             let limits = hermes_tools::sandbox::SandboxLimits {
                 max_memory_mb: Some(1024),
                 max_processes: Some(32),
-                sandbox_mode: Some("project".to_string()),
+                sandbox_mode: if matches!(backend, hermes_tools::sandbox::SandboxBackend::Os) {
+                    Some("project".to_string())
+                } else {
+                    None
+                },
                 project_dir: Some(work_dir.clone()),
                 allow_network: policy.allow_network,
                 ..Default::default()
             };
-            Some(
-                hermes_tools::sandbox::ChildJobGuard::try_new(&limits)
-                    .map_err(|e| format!("Fail-Closed (RH-A02): MCP ChildJobGuard fehlgeschlagen: {e}"))?,
-            )
-        };
-        let mut command = match Self::build_stdio_command(
-            &cmd,
-            &launch_args,
-            &entry.env,
-            &backend,
-            &work_dir,
-            &extra_ro_dirs,
-            policy.allow_network,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&work_dir);
-                return Err(e);
+            let (prog, spawn_args) =
+                match crate::mcp_security::wrap_mcp_stdio_command_for_backend(
+                    &backend,
+                    &cmd,
+                    &launch_args,
+                    &work_dir,
+                    &extra_ro_dirs,
+                    policy.allow_network,
+                ) {
+                    Ok(Some((wprog, wargs))) => (wprog, wargs),
+                    Ok(None) => (cmd.clone(), launch_args.clone()),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        return Err(e);
+                    }
+                };
+            let work_s = work_dir.to_string_lossy().to_string();
+            let mut env_overrides = vec![
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+                ("HERMES_HOME".to_string(), work_s.clone()),
+                ("HOME".to_string(), work_s.clone()),
+                ("USERPROFILE".to_string(), work_s.clone()),
+                ("TMP".to_string(), work_s.clone()),
+                ("TEMP".to_string(), work_s),
+            ];
+            for (k, v) in &entry.env {
+                if !crate::mcp_security::is_blocked_mcp_env_key(k) {
+                    env_overrides.push((k.clone(), v.clone()));
+                }
+            }
+            let spawned = match hermes_tools::sandbox::win_restricted_token::spawn_in_job_suspended(
+                &prog,
+                &spawn_args,
+                Some(&work_dir),
+                &env_overrides,
+                true,
+                hermes_tools::sandbox::win_restricted_token::StderrMode::Null,
+                &limits,
+                false,
+                false,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return Err(format!("Start fehlgeschlagen: {}", e));
+                }
+            };
+            ChildKillGuard {
+                child: spawned,
+                ephemeral_work_dir: work_dir,
             }
         };
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut spawned = match command.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&work_dir);
-                return Err(format!("Start fehlgeschlagen: {}", e));
+
+        #[cfg(not(windows))]
+        let mut child_guard = {
+            let mut command = match Self::build_stdio_command(
+                &cmd,
+                &launch_args,
+                &entry.env,
+                &backend,
+                &work_dir,
+                &extra_ro_dirs,
+                policy.allow_network,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return Err(e);
+                }
+            };
+            let spawned = match command.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return Err(format!("Start fehlgeschlagen: {}", e));
+                }
+            };
+            ChildKillGuard {
+                child: spawned,
+                ephemeral_work_dir: work_dir,
             }
-        };
-        #[cfg(windows)]
-        if let Some(ref guard) = job_guard
-            && !guard.assign_pid(spawned.id())
-            && !matches!(spawned.try_wait(), Ok(Some(_)))
-        {
-            let _ = spawned.kill();
-            let _ = spawned.wait();
-            let _ = std::fs::remove_dir_all(&work_dir);
-            return Err(format!(
-                "Fail-Closed (RH-A02): MCP ChildJobGuard::assign_pid fehlgeschlagen für PID {}",
-                spawned.id()
-            ));
-        }
-        let mut child_guard = ChildKillGuard {
-            child: spawned,
-            #[cfg(windows)]
-            _job_guard: job_guard,
-            ephemeral_work_dir: work_dir,
         };
 
         let stdout = child_guard

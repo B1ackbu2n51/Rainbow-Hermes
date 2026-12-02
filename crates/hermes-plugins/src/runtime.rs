@@ -421,7 +421,7 @@ impl tokio::io::AsyncRead for ShimStdout {
 pub struct ShimClient {
     child: Option<Child>,
     #[cfg(windows)]
-    restricted_child: Option<hermes_tools::sandbox::win_restricted_token::PipedRestrictedChild>,
+    suspended_child: Option<hermes_tools::sandbox::win_restricted_token::SuspendedJobChild>,
     child_pid: Option<u32>,
     stdin: Option<ShimStdin>,
     reader: tokio::io::BufReader<ShimStdout>,
@@ -963,58 +963,108 @@ impl ShimClient {
             ]);
         }
 
-        // RH-A03 (Windows): Spawn Python plugins under a real Win32 Restricted Token
-        // (`CreateRestrictedToken` + `CreateProcessAsUserW` + Zero-Race `ChildJobGuard`).
+        // RH-A03 + RH43-03 (Windows): Spawn ALL sandboxed Python plugins strictly zero-race via
+        // `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle` → `ResumeThread`
+        // (under `Os` + `use_windows_restricted_token=true` with a real Win32 Restricted Token).
         #[cfg(windows)]
-        if policy.enabled
-            && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
-            && policy.use_windows_restricted_token
-        {
+        if policy.enabled {
+            let use_restricted =
+                matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
+                    && policy.use_windows_restricted_token;
+            let (prog, spawn_args) =
+                if !matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) {
+                    let Some((wprog, wargs)) = wrap_plugin_command_for_backend(
+                        &policy.backend,
+                        interpreter,
+                        &shim,
+                        plugin_dir,
+                        &work_dir,
+                        &allowed_ro,
+                        policy.allow_network,
+                        policy.max_memory_mb,
+                        policy.max_processes,
+                    ) else {
+                        bail!(
+                            "Fail-Closed (RH-002): Plugin-Sandbox-Backend {:?} konnte nicht konfiguriert werden",
+                            policy.backend
+                        );
+                    };
+                    (wprog, wargs)
+                } else {
+                    (
+                        interpreter.to_string_lossy().to_string(),
+                        vec![shim.to_string_lossy().to_string()],
+                    )
+                };
             let limits = hermes_tools::sandbox::SandboxLimits {
                 max_memory_mb: policy.max_memory_mb,
                 max_processes: policy.max_processes,
-                sandbox_mode: Some("project".to_string()),
+                sandbox_mode: if matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
+                {
+                    Some("project".to_string())
+                } else {
+                    None
+                },
                 project_dir: Some(work_dir.clone()),
                 allow_network: policy.allow_network,
-                windows_restricted_token: true,
+                windows_restricted_token: use_restricted,
                 ..Default::default()
             };
-            let mut rchild = hermes_tools::sandbox::win_restricted_token::spawn_piped_restricted_process(
-                &interpreter.to_string_lossy(),
-                &[shim.to_string_lossy().to_string()],
+            let stderr_mode = if debug_stderr {
+                hermes_tools::sandbox::win_restricted_token::StderrMode::Inherit
+            } else {
+                hermes_tools::sandbox::win_restricted_token::StderrMode::Null
+            };
+            let mut schild = hermes_tools::sandbox::win_restricted_token::spawn_in_job_suspended(
+                &prog,
+                &spawn_args,
                 Some(&work_dir),
                 &env_pairs,
-                debug_stderr,
+                true,
+                stderr_mode,
                 &limits,
+                use_restricted,
                 false,
             )
             .with_context(|| {
                 format!(
-                    "Fail-Closed (RH-A03): failed to spawn restricted-token Python bridge: {}",
+                    "Fail-Closed (RH-A03/RH43-03): failed to spawn suspended Python bridge: {}",
                     interpreter.display()
                 )
             })?;
-            let child_pid = Some(rchild.pid);
-            let stdin_std = rchild.stdin.take().context("restricted bridge stdin missing")?;
-            let stdout_std = rchild.stdout.take().context("restricted bridge stdout missing")?;
+            let child_pid = Some(schild.pid);
+            let stdin_std = schild.stdin.take().context("suspended bridge stdin missing")?;
+            let stdout_std = schild.stdout.take().context("suspended bridge stdout missing")?;
+            let admin_sid_disabled = schild
+                .restricted_token_report
+                .as_ref()
+                .is_some_and(|r| r.admin_sid_disabled);
+            let privileges_before = schild
+                .restricted_token_report
+                .as_ref()
+                .map_or(0, |r| r.privilege_count_before);
+            let privileges_after = schild
+                .restricted_token_report
+                .as_ref()
+                .map_or(0, |r| r.privilege_count_after);
             tracing::info!(
                 target: "hermes_plugins.sandbox",
                 pid = ?child_pid,
                 backend = ?policy.backend,
                 isolation_tier,
-                restricted_token = true,
-                admin_sid_disabled = rchild.token_report.admin_sid_disabled,
-                privileges_before = rchild.token_report.privilege_count_before,
-                privileges_after = rchild.token_report.privilege_count_after,
+                restricted_token = use_restricted,
+                admin_sid_disabled,
+                privileges_before,
+                privileges_after,
                 allow_network = policy.allow_network,
                 allow_subprocess = policy.allow_subprocess,
                 allow_native_ext = policy.allow_native_ext,
                 work_dir = %work_dir.display(),
-                "Spawned Windows restricted-token Python plugin bridge"
+                "Spawned Windows zero-race suspended Python plugin bridge"
             );
             return Ok(Self {
                 child: None,
-                restricted_child: Some(rchild),
+                suspended_child: Some(schild),
                 child_pid,
                 stdin: Some(ShimStdin::RestrictedPipe(tokio::fs::File::from_std(stdin_std))),
                 reader: tokio::io::BufReader::new(ShimStdout::RestrictedPipe(
@@ -1126,15 +1176,6 @@ impl ShimClient {
             .spawn()
             .with_context(|| format!("failed to spawn Python bridge: {}", interpreter.display()))?;
         let child_pid = child.id();
-        #[cfg(windows)]
-        if let (Some(g), Some(pid)) = (job_guard.as_ref(), child_pid)
-            && !g.assign_pid(pid)
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            bail!("Fail-Closed (RH-A02): Plugin ChildJobGuard::assign_pid fehlgeschlagen für PID {pid}");
-        }
         #[cfg(not(windows))]
         if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
             let _ = g.assign_pid(pid);
@@ -1160,7 +1201,7 @@ impl ShimClient {
         Ok(Self {
             child: Some(child),
             #[cfg(windows)]
-            restricted_child: None,
+            suspended_child: None,
             child_pid,
             stdin: Some(ShimStdin::Child(stdin)),
             reader: tokio::io::BufReader::new(ShimStdout::Child(stdout)),
@@ -1271,7 +1312,7 @@ impl ShimClient {
                         };
                     }
                     #[cfg(windows)]
-                    if let Some(ref rchild) = self.restricted_child
+                    if let Some(ref rchild) = self.suspended_child
                         && let Some(code) = rchild.wait_exit_code(2000)
                     {
                         detail = format!("exit status {code}");
@@ -1327,7 +1368,7 @@ impl ShimClient {
         }
         #[cfg(windows)]
         {
-            if let Some(rchild) = self.restricted_child.take() {
+            if let Some(rchild) = self.suspended_child.take() {
                 rchild.terminate();
                 drop(rchild);
             }
@@ -1347,7 +1388,7 @@ impl Drop for ShimClient {
         }
         #[cfg(windows)]
         {
-            if let Some(rchild) = self.restricted_child.take() {
+            if let Some(rchild) = self.suspended_child.take() {
                 rchild.terminate();
                 drop(rchild);
             }

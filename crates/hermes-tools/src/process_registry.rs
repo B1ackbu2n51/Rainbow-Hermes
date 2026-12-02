@@ -7,10 +7,12 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::io::AsyncReadExt;
+#[cfg(not(windows))]
 use tokio::process::Command;
 
 /// Ring-Buffer-Grenze pro Job (Bytes).
@@ -82,11 +84,31 @@ struct ManagedJob {
     output: Vec<u8>,
     /// Cursor für `poll()`: neue Ausgabe seit letztem Abruf.
     read_pos: usize,
+    #[cfg(windows)]
+    child: Option<crate::sandbox::win_restricted_token::SuspendedJobChild>,
+    #[cfg(not(windows))]
     child: Option<tokio::process::Child>,
+    #[cfg(not(windows))]
     _job_guard: Option<crate::sandbox::ChildJobGuard>,
     pgid: Option<u32>,
     open_readers: Arc<AtomicUsize>,
     readers_done: Arc<tokio::sync::Notify>,
+}
+
+impl ManagedJob {
+    fn poll_exit_code(&mut self) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref().and_then(|c| c.try_exit_code())
+        }
+        #[cfg(not(windows))]
+        {
+            self.child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+                .map(|s| s.code().unwrap_or(-1))
+        }
+    }
 }
 
 pub struct ProcessRegistry {
@@ -167,75 +189,11 @@ impl ProcessRegistry {
         backend: &crate::sandbox::SandboxBackend,
         limits: &crate::sandbox::SandboxLimits,
     ) -> anyhow::Result<JobInfo> {
-        let ps_script;
-        let mut c = if let Some((prog, args)) =
-            crate::sandbox::wrap_command_for_backend(backend, cmd, working_dir)
-        {
-            let mut c = Command::new(prog);
-            c.args(args);
-            c
-        } else if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
-            anyhow::bail!(
-                "Sandbox-Backend {:?} konnte Hintergrund-Befehl nicht kapseln (Fail-Closed, Arbeitsverzeichnis ungültig?)",
-                backend
-            );
-        } else if cfg!(target_os = "windows") {
-            ps_script = crate::ToolExecutor::build_powershell_utf8_script(cmd);
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
-            c
-        } else {
-            let mut c = Command::new("bash");
-            c.args(["-c", cmd]);
-            c
-        };
-        if matches!(backend, crate::sandbox::SandboxBackend::Os)
-            && let Some(dir) = working_dir
-        {
-            c.current_dir(dir);
-        }
-        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-        crate::sanitize_child_env(&mut c);
-        c.stdout(Stdio::piped()).stderr(Stdio::piped());
-        c.kill_on_drop(true);
         let mut effective_limits = limits.clone().with_working_dir(working_dir);
         if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
             // Landlock würde Container-Launcher (bwrap/docker/podman) selbst einschränken.
             effective_limits.sandbox_mode = None;
         }
-        crate::sandbox::configure_unix_process_group(&mut c, &effective_limits);
-        #[cfg(windows)]
-        let job_guard = Some(crate::sandbox::ChildJobGuard::try_new(&effective_limits).map_err(
-            |e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"),
-        )?);
-        #[cfg(not(windows))]
-        let mut job_guard = Some(crate::sandbox::ChildJobGuard::try_new(&effective_limits).map_err(
-            |e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"),
-        )?);
-
-        let mut child = c
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
-        let pid = child.id();
-        #[cfg(windows)]
-        if let (Some(g), Some(p)) = (job_guard.as_ref(), pid)
-            && !g.assign_pid(p)
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.start_kill();
-            anyhow::bail!(
-                "Fail-Closed (RH-A02): ChildJobGuard::assign_pid für Hintergrundprozess PID {p} fehlgeschlagen"
-            );
-        }
-        #[cfg(not(windows))]
-        if let (Some(g), Some(p)) = (job_guard.as_mut(), pid) {
-            let _ = g.assign_pid(p);
-        }
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
-        let open_readers = Arc::new(AtomicUsize::new(reader_count));
-        let readers_done = Arc::new(tokio::sync::Notify::new());
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -245,7 +203,6 @@ impl ProcessRegistry {
             "job_{:08x}",
             JOB_COUNTER.fetch_add(1, Ordering::Relaxed) ^ (now as u64).wrapping_mul(2654435761)
         );
-
         let info = JobInfo {
             id: id.clone(),
             cmd: cmd.to_string(),
@@ -254,33 +211,165 @@ impl ProcessRegistry {
             owner_session: owner_session.map(str::to_string),
         };
 
-        PROCESS_REGISTRY.jobs.lock().insert(
-            id.clone(),
-            ManagedJob {
-                info: info.clone(),
-                output: Vec::new(),
-                read_pos: 0,
-                child: Some(child),
-                _job_guard: job_guard,
-                pgid: pid,
-                open_readers: Arc::clone(&open_readers),
-                readers_done: Arc::clone(&readers_done),
-            },
-        );
+        #[cfg(windows)]
+        {
+            // RH43-03: Zero-Race `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle` → `ResumeThread`.
+            let (prog, args) = if let Some((prog, args)) =
+                crate::sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+            {
+                (prog, args)
+            } else if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
+                anyhow::bail!(
+                    "Sandbox-Backend {:?} konnte Hintergrund-Befehl nicht kapseln (Fail-Closed, Arbeitsverzeichnis ungültig?)",
+                    backend
+                );
+            } else {
+                let ps_script = crate::ToolExecutor::build_powershell_utf8_script(cmd);
+                (
+                    "powershell.exe".to_string(),
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        ps_script,
+                    ],
+                )
+            };
+            let mut env_overrides = vec![
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+            ];
+            if matches!(backend, crate::sandbox::SandboxBackend::Os)
+                && let Some((_, sandbox_vars)) =
+                    crate::sandbox::prepare_windows_sandbox_env_vars(&effective_limits)
+            {
+                env_overrides.extend(sandbox_vars);
+            }
+            let cwd = if matches!(backend, crate::sandbox::SandboxBackend::Os) {
+                working_dir.map(std::path::Path::new)
+            } else {
+                None
+            };
+            let mut child = crate::sandbox::win_restricted_token::spawn_in_job_suspended(
+                &prog,
+                &args,
+                cwd,
+                &env_overrides,
+                false,
+                crate::sandbox::win_restricted_token::StderrMode::Piped,
+                &effective_limits,
+                false,
+                false,
+            )
+            .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
+            let pid = Some(child.pid);
+            let stdout_pipe = child.stdout.take().map(tokio::fs::File::from_std);
+            let stderr_pipe = child.stderr.take().map(tokio::fs::File::from_std);
+            let reader_count =
+                usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+            let open_readers = Arc::new(AtomicUsize::new(reader_count));
+            let readers_done = Arc::new(tokio::sync::Notify::new());
 
-        // Output-Capture (stdout + stderr → Ring-Buffer)
-        if let Some(pipe) = stdout_pipe {
-            Self::spawn_reader(
+            PROCESS_REGISTRY.jobs.lock().insert(
                 id.clone(),
-                pipe,
-                Arc::clone(&open_readers),
-                Arc::clone(&readers_done),
+                ManagedJob {
+                    info: info.clone(),
+                    output: Vec::new(),
+                    read_pos: 0,
+                    child: Some(child),
+                    pgid: pid,
+                    open_readers: Arc::clone(&open_readers),
+                    readers_done: Arc::clone(&readers_done),
+                },
             );
+            if let Some(pipe) = stdout_pipe {
+                Self::spawn_reader(
+                    id.clone(),
+                    pipe,
+                    Arc::clone(&open_readers),
+                    Arc::clone(&readers_done),
+                );
+            }
+            if let Some(pipe) = stderr_pipe {
+                Self::spawn_reader(id, pipe, open_readers, readers_done);
+            }
+            Ok(info)
         }
-        if let Some(pipe) = stderr_pipe {
-            Self::spawn_reader(id, pipe, open_readers, readers_done);
+
+        #[cfg(not(windows))]
+        {
+            let mut c = if let Some((prog, args)) =
+                crate::sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+            {
+                let mut c = Command::new(prog);
+                c.args(args);
+                c
+            } else if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
+                anyhow::bail!(
+                    "Sandbox-Backend {:?} konnte Hintergrund-Befehl nicht kapseln (Fail-Closed, Arbeitsverzeichnis ungültig?)",
+                    backend
+                );
+            } else {
+                let mut c = Command::new("bash");
+                c.args(["-c", cmd]);
+                c
+            };
+            if matches!(backend, crate::sandbox::SandboxBackend::Os)
+                && let Some(dir) = working_dir
+            {
+                c.current_dir(dir);
+            }
+            c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+            crate::sanitize_child_env(&mut c);
+            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.kill_on_drop(true);
+            crate::sandbox::configure_unix_process_group(&mut c, &effective_limits);
+            let mut job_guard = Some(crate::sandbox::ChildJobGuard::try_new(&effective_limits).map_err(
+                |e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"),
+            )?);
+
+            let mut child = c
+                .spawn()
+                .map_err(|e| anyhow::anyhow!("Start fehlgeschlagen: {}", e))?;
+            let pid = child.id();
+            if let (Some(g), Some(p)) = (job_guard.as_mut(), pid) {
+                let _ = g.assign_pid(p);
+            }
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let reader_count =
+                usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+            let open_readers = Arc::new(AtomicUsize::new(reader_count));
+            let readers_done = Arc::new(tokio::sync::Notify::new());
+
+            PROCESS_REGISTRY.jobs.lock().insert(
+                id.clone(),
+                ManagedJob {
+                    info: info.clone(),
+                    output: Vec::new(),
+                    read_pos: 0,
+                    child: Some(child),
+                    _job_guard: job_guard,
+                    pgid: pid,
+                    open_readers: Arc::clone(&open_readers),
+                    readers_done: Arc::clone(&readers_done),
+                },
+            );
+
+            // Output-Capture (stdout + stderr → Ring-Buffer)
+            if let Some(pipe) = stdout_pipe {
+                Self::spawn_reader(
+                    id.clone(),
+                    pipe,
+                    Arc::clone(&open_readers),
+                    Arc::clone(&readers_done),
+                );
+            }
+            if let Some(pipe) = stderr_pipe {
+                Self::spawn_reader(id, pipe, open_readers, readers_done);
+            }
+            Ok(info)
         }
-        Ok(info)
     }
 
     /// Startet einen Reader-Task, der Pipe-Ausgabe in den Ring-Buffer schreibt (stdout + stderr).
@@ -343,10 +432,8 @@ impl ProcessRegistry {
     fn refresh(&self, id: &str) -> Option<JobInfo> {
         let mut jobs = self.jobs.lock();
         let job = jobs.get_mut(id)?;
-        if let Some(child) = job.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+        if let Some(code) = job.poll_exit_code() {
+            job.info.status = JobStatus::Exited(code);
             job.pgid = None;
             job.child = None;
         }
@@ -357,10 +444,8 @@ impl ProcessRegistry {
     pub fn list(&self) -> Vec<JobInfo> {
         let mut jobs = self.jobs.lock();
         for job in jobs.values_mut() {
-            if let Some(child) = job.child.as_mut()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+            if let Some(code) = job.poll_exit_code() {
+                job.info.status = JobStatus::Exited(code);
                 job.pgid = None;
                 job.child = None;
             }
@@ -395,10 +480,8 @@ impl ProcessRegistry {
     pub fn poll(&self, id: &str) -> Option<(JobInfo, String)> {
         let mut jobs = self.jobs.lock();
         let job = jobs.get_mut(id)?;
-        if let Some(child) = job.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+        if let Some(code) = job.poll_exit_code() {
+            job.info.status = JobStatus::Exited(code);
             job.pgid = None;
             job.child = None;
         }
@@ -418,10 +501,8 @@ impl ProcessRegistry {
             let (info, drain_handles) = {
                 let mut jobs = self.jobs.lock();
                 let job = jobs.get_mut(id)?;
-                if let Some(child) = job.child.as_mut()
-                    && let Ok(Some(status)) = child.try_wait()
-                {
-                    job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+                if let Some(code) = job.poll_exit_code() {
+                    job.info.status = JobStatus::Exited(code);
                     job.pgid = None;
                     job.child = None;
                 }
@@ -449,40 +530,76 @@ impl ProcessRegistry {
     /// Tötet einen laufenden Job. Liefert true nur wenn der Prozess tatsächlich beendet wurde
     /// (nie false-positive für bereits beendete Prozesse und kein SIGKILL auf recycelte PIDs).
     pub async fn kill(&self, id: &str) -> bool {
-        let (child, pgid, guard) = {
-            let mut jobs = self.jobs.lock();
-            let Some(j) = jobs.get_mut(id) else {
-                return false;
-            };
-            if j.info.status.is_finished() {
-                j.pgid = None;
-                j.child = None;
-                return false;
-            }
-            if let Some(ch) = j.child.as_mut()
-                && let Ok(Some(status)) = ch.try_wait()
-            {
-                j.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
-                j.pgid = None;
-                j.child = None;
-                return false;
-            }
-            (j.child.take(), j.pgid.take(), j._job_guard.take())
-        };
-        let mut child_ok = false;
-        if let Some(mut child) = child {
-            child_ok = child.kill().await.is_ok();
-            let _ = child.wait().await;
-        }
-        let pg_ok = pgid.is_some_and(crate::sandbox::kill_process_group);
-        drop(guard);
-        let killed = child_ok || pg_ok;
-        if killed
-            && let Some(job) = self.jobs.lock().get_mut(id)
+        #[cfg(windows)]
         {
-            job.info.status = JobStatus::Killed;
+            let child = {
+                let mut jobs = self.jobs.lock();
+                let Some(j) = jobs.get_mut(id) else {
+                    return false;
+                };
+                if j.info.status.is_finished() {
+                    j.pgid = None;
+                    j.child = None;
+                    return false;
+                }
+                if let Some(code) = j.poll_exit_code() {
+                    j.info.status = JobStatus::Exited(code);
+                    j.pgid = None;
+                    j.child = None;
+                    return false;
+                }
+                j.pgid = None;
+                j.child.take()
+            };
+            let killed = if let Some(child) = child {
+                child.terminate();
+                drop(child); // Drop closes Job Object (`KILL_ON_JOB_CLOSE`) for entire process tree.
+                true
+            } else {
+                false
+            };
+            if killed
+                && let Some(job) = self.jobs.lock().get_mut(id)
+            {
+                job.info.status = JobStatus::Killed;
+            }
+            killed
         }
-        killed
+        #[cfg(not(windows))]
+        {
+            let (child, pgid, guard) = {
+                let mut jobs = self.jobs.lock();
+                let Some(j) = jobs.get_mut(id) else {
+                    return false;
+                };
+                if j.info.status.is_finished() {
+                    j.pgid = None;
+                    j.child = None;
+                    return false;
+                }
+                if let Some(code) = j.poll_exit_code() {
+                    j.info.status = JobStatus::Exited(code);
+                    j.pgid = None;
+                    j.child = None;
+                    return false;
+                }
+                (j.child.take(), j.pgid.take(), j._job_guard.take())
+            };
+            let mut child_ok = false;
+            if let Some(mut child) = child {
+                child_ok = child.kill().await.is_ok();
+                let _ = child.wait().await;
+            }
+            let pg_ok = pgid.is_some_and(crate::sandbox::kill_process_group);
+            drop(guard);
+            let killed = child_ok || pg_ok;
+            if killed
+                && let Some(job) = self.jobs.lock().get_mut(id)
+            {
+                job.info.status = JobStatus::Killed;
+            }
+            killed
+        }
     }
 
     /// Kompletter Output-Buffer des Jobs (lossy UTF-8).

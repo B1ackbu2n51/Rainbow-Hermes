@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -466,58 +467,93 @@ impl ToolExecutor {
         let effective_limits = limits.clone().with_working_dir(working_dir);
         let read_cap = DEFAULT_MAX_BYTES.saturating_mul(4).max(2 * 1024 * 1024);
 
-        // RH-001 (Windows): Im `os`-Backend mit aktiviertem Restricted Token starten wir PowerShell
-        // direkt per `CreateRestrictedToken` + `CreateProcessAsUserW` (`CREATE_SUSPENDED` ->
-        // Zero-Race-`ChildJobGuard` vor `ResumeThread`, deaktivierte Privilegien & Admin-SID,
-        // optional Low Integrity Level `S-1-16-4096`).
+        // RH-001 + RH43-03 (Windows): ALLE Windows-Shell-Ausführungen laufen strikt race-frei per
+        // `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle(pi.hProcess)` → `ResumeThread`
+        // (bei `os` + `windows_restricted_token=true` zusätzlich mit echtem Win32 Restricted Token).
         #[cfg(windows)]
-        if matches!(backend, sandbox::SandboxBackend::Os)
-            && effective_limits.windows_restricted_token
         {
-            let ps_script = Self::build_powershell_utf8_script(cmd);
+            let use_restricted =
+                matches!(backend, sandbox::SandboxBackend::Os) && effective_limits.windows_restricted_token;
+            let (prog, args, cwd_buf, run_limits) = if !matches!(backend, sandbox::SandboxBackend::Os) {
+                let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+                else {
+                    anyhow::bail!(
+                        "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",
+                        backend
+                    );
+                };
+                let wrapper_limits = sandbox::SandboxLimits {
+                    max_memory_mb: effective_limits.max_memory_mb,
+                    max_processes: effective_limits.max_processes,
+                    sandbox_mode: None,
+                    project_dir: None,
+                    ..Default::default()
+                };
+                (prog, args, working_dir.map(std::path::PathBuf::from), wrapper_limits)
+            } else {
+                let ps_script = Self::build_powershell_utf8_script(cmd);
+                let args = vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    ps_script,
+                ];
+                (
+                    "powershell.exe".to_string(),
+                    args,
+                    working_dir.map(std::path::PathBuf::from),
+                    effective_limits.clone(),
+                )
+            };
+
             let mut env_overrides = vec![
                 ("PYTHONUTF8".to_string(), "1".to_string()),
                 ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
             ];
-            if let Some((_, sandbox_vars)) =
-                sandbox::prepare_windows_sandbox_env_vars(&effective_limits)
+            if matches!(backend, sandbox::SandboxBackend::Os)
+                && let Some((_, sandbox_vars)) =
+                    sandbox::prepare_windows_sandbox_env_vars(&effective_limits)
             {
                 env_overrides.extend(sandbox_vars);
             }
-            let args = vec![
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-Command".to_string(),
-                ps_script,
-            ];
-            let cwd_buf = working_dir.map(std::path::PathBuf::from);
-            let run_limits = effective_limits.clone();
             let low_integrity = effective_limits.windows_low_integrity;
             let timeout = Duration::from_secs(timeout_secs);
             let run = tokio::task::spawn_blocking(move || {
-                sandbox::win_restricted_token::run_with_restricted_token(
-                    "powershell.exe",
-                    &args,
-                    cwd_buf.as_deref(),
-                    &env_overrides,
-                    &run_limits,
-                    low_integrity,
-                    timeout,
-                    read_cap,
-                )
+                if use_restricted {
+                    sandbox::win_restricted_token::run_with_restricted_token(
+                        &prog,
+                        &args,
+                        cwd_buf.as_deref(),
+                        &env_overrides,
+                        &run_limits,
+                        low_integrity,
+                        timeout,
+                        read_cap,
+                    )
+                } else {
+                    sandbox::win_restricted_token::run_in_job_suspended(
+                        &prog,
+                        &args,
+                        cwd_buf.as_deref(),
+                        &env_overrides,
+                        &run_limits,
+                        timeout,
+                        read_cap,
+                    )
+                }
             })
             .await
-            .context("Fehler im Restricted-Token-Blocking-Task")?
-            .context("Fehler beim Starten des Restricted-Token-Befehls")?;
+            .context("Fehler im Windows-Sandbox-Blocking-Task")?
+            .context("Fehler beim Starten des Befehls")?;
 
             tracing::info!(
                 target: "hermes_tools.sandbox",
                 os = std::env::consts::OS,
-                backend = "os",
+                backend = ?backend,
                 sandbox_mode = effective_limits.sandbox_mode.as_deref().unwrap_or("none"),
                 strict_profile = effective_limits.strict_profile,
                 allow_network = effective_limits.allow_network,
-                restricted_token = true,
+                restricted_token = use_restricted,
                 low_integrity = run.token_report.low_integrity_applied,
                 admin_sid_disabled = run.token_report.admin_sid_disabled,
                 privileges_before = run.token_report.privilege_count_before,
@@ -525,7 +561,7 @@ impl ToolExecutor {
                 job_assigned = run.job_assigned,
                 exit_code = run.exit_code,
                 timed_out = run.timed_out,
-                "Windows restricted-token sandbox execution completed"
+                "Windows zero-race suspended sandbox execution completed"
             );
 
             if run.timed_out {
@@ -546,152 +582,131 @@ impl ToolExecutor {
             } else {
                 format!("{}\n{}", stdout, stderr)
             };
-            return Ok(ExecOutput {
+            Ok(ExecOutput {
                 output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
                 exit_code: run.exit_code,
-            });
+            })
         }
 
-        tracing::info!(
-            target: "hermes_tools.sandbox",
-            os = std::env::consts::OS,
-            backend = ?backend,
-            sandbox_mode = effective_limits.sandbox_mode.as_deref().unwrap_or("none"),
-            strict_profile = effective_limits.strict_profile,
-            allow_network = effective_limits.allow_network,
-            restricted_token = false,
-            "Spawning sandboxed shell command"
-        );
-
-        let ps_script;
-        let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
-            let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
-            else {
-                anyhow::bail!(
-                    "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",
-                    backend
-                );
-            };
-            let mut c = Command::new(prog);
-            c.args(args);
-            c
-        } else if cfg!(target_os = "windows") {
-            ps_script = Self::build_powershell_utf8_script(cmd);
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
-            c
-        } else {
-            let mut c = Command::new("bash");
-            c.args(["-c", cmd]);
-            c
-        };
-
-        process.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-        sanitize_child_env(&mut process);
-
-        if let Some(dir) = working_dir {
-            process.current_dir(dir);
-        }
-
-        process.stdout(Stdio::piped()).stderr(Stdio::piped());
-        process.kill_on_drop(true);
-        // Landlock gilt für direkte OS-Kindprozesse (Container-CLI wie docker/bwrap braucht Docker-Socket/Mount-Rechte).
-        let child_limits = if matches!(backend, sandbox::SandboxBackend::Os) {
-            effective_limits
-        } else {
-            sandbox::SandboxLimits {
-                max_memory_mb: effective_limits.max_memory_mb,
-                max_processes: effective_limits.max_processes,
-                sandbox_mode: None,
-                project_dir: None,
-                ..Default::default()
-            }
-        };
-        sandbox::configure_unix_process_group(&mut process, &child_limits);
-        let _ = sandbox::configure_windows_sandbox_env(&mut process, &child_limits);
-        // RH-A02 (Fail-Closed): Job Object MUSS vor dem Spawn erzeugt werden.
-        #[cfg(windows)]
-        let job_guard = Some(
-            sandbox::ChildJobGuard::try_new(&child_limits)
-                .context("Fail-Closed (RH-A02): ChildJobGuard konnte nicht erstellt werden")?,
-        );
         #[cfg(not(windows))]
-        let mut job_guard = Some(
-            sandbox::ChildJobGuard::try_new(&child_limits)
-                .context("Fail-Closed (RH-A02): ChildJobGuard konnte nicht erstellt werden")?,
-        );
-
-        let mut child = process
-            .spawn()
-            .context("Fehler beim Starten des Befehls")?;
-        let child_pid = child.id();
-        #[cfg(windows)]
-        if let (Some(g), Some(pid)) = (job_guard.as_ref(), child_pid)
-            && !g.assign_pid(pid)
-            && !matches!(child.try_wait(), Ok(Some(_)))
         {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            anyhow::bail!(
-                "Fail-Closed (RH-A02): ChildJobGuard::assign_pid fehlgeschlagen für PID {pid} — Kindprozess abgebrochen"
+            tracing::info!(
+                target: "hermes_tools.sandbox",
+                os = std::env::consts::OS,
+                backend = ?backend,
+                sandbox_mode = effective_limits.sandbox_mode.as_deref().unwrap_or("none"),
+                strict_profile = effective_limits.strict_profile,
+                allow_network = effective_limits.allow_network,
+                restricted_token = false,
+                "Spawning sandboxed shell command"
             );
-        }
-        #[cfg(not(windows))]
-        if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
-            let _ = g.assign_pid(pid);
-        }
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
 
-        let stdout_task = tokio::spawn(async move {
-            Self::read_pipe_bounded(stdout_pipe, read_cap).await
-        });
-        let stderr_task = tokio::spawn(async move {
-            Self::read_pipe_bounded(stderr_pipe, read_cap).await
-        });
+            let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
+                let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+                else {
+                    anyhow::bail!(
+                        "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",
+                        backend
+                    );
+                };
+                let mut c = Command::new(prog);
+                c.args(args);
+                c
+            } else {
+                let mut c = Command::new("bash");
+                c.args(["-c", cmd]);
+                c
+            };
 
-        // M-02: Hard timeout, damit hängende Befehle den Agenten nicht blockieren.
-        let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
-        {
-            Ok(res) => res.context("Fehler beim Warten auf den Befehl")?,
-            Err(_) => {
-                if let Some(pid) = child_pid {
-                    let _ = sandbox::kill_process_group(pid);
-                }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
-                return Err(anyhow::anyhow!(
-                    "Befehl hat die Zeitüberschreitung von {}s überschritten und wurde abgebrochen",
-                    timeout_secs
-                ));
+            process.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+            sanitize_child_env(&mut process);
+
+            if let Some(dir) = working_dir {
+                process.current_dir(dir);
             }
-        };
 
-        let stdout_bytes = stdout_task.await.unwrap_or_default();
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
-        let stdout_lossy = String::from_utf8_lossy(&stdout_bytes);
-        let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
-        let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
-        let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
+            process.stdout(Stdio::piped()).stderr(Stdio::piped());
+            process.kill_on_drop(true);
+            // Landlock gilt für direkte OS-Kindprozesse (Container-CLI wie docker/bwrap braucht Docker-Socket/Mount-Rechte).
+            let child_limits = if matches!(backend, sandbox::SandboxBackend::Os) {
+                effective_limits
+            } else {
+                sandbox::SandboxLimits {
+                    max_memory_mb: effective_limits.max_memory_mb,
+                    max_processes: effective_limits.max_processes,
+                    sandbox_mode: None,
+                    project_dir: None,
+                    ..Default::default()
+                }
+            };
+            sandbox::configure_unix_process_group(&mut process, &child_limits);
+            // RH-A02 (Fail-Closed): Job Object MUSS vor dem Spawn erzeugt werden.
+            let mut job_guard = Some(
+                sandbox::ChildJobGuard::try_new(&child_limits)
+                    .context("Fail-Closed (RH-A02): ChildJobGuard konnte nicht erstellt werden")?,
+            );
 
-        let combined = if stderr.is_empty() {
-            stdout.to_string()
-        } else if stdout.is_empty() {
-            stderr.to_string()
-        } else {
-            format!("{}\n{}", stdout, stderr)
-        };
+            let mut child = process
+                .spawn()
+                .context("Fehler beim Starten des Befehls")?;
+            let child_pid = child.id();
+            if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
+                let _ = g.assign_pid(pid);
+            }
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
-        Ok(ExecOutput {
-            output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
-            exit_code: status.code().unwrap_or(-1),
-        })
+            let stdout_task = tokio::spawn(async move {
+                Self::read_pipe_bounded(stdout_pipe, read_cap).await
+            });
+            let stderr_task = tokio::spawn(async move {
+                Self::read_pipe_bounded(stderr_pipe, read_cap).await
+            });
+
+            // M-02: Hard timeout, damit hängende Befehle den Agenten nicht blockieren.
+            let status =
+                match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+                    Ok(res) => res.context("Fehler beim Warten auf den Befehl")?,
+                    Err(_) => {
+                        if let Some(pid) = child_pid {
+                            let _ = sandbox::kill_process_group(pid);
+                        }
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        stdout_task.abort();
+                        stderr_task.abort();
+                        return Err(anyhow::anyhow!(
+                            "Befehl hat die Zeitüberschreitung von {}s überschritten und wurde abgebrochen",
+                            timeout_secs
+                        ));
+                    }
+                };
+
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let stdout_lossy = String::from_utf8_lossy(&stdout_bytes);
+            let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
+            let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
+            let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
+
+            let combined = if stderr.is_empty() {
+                stdout.to_string()
+            } else if stdout.is_empty() {
+                stderr.to_string()
+            } else {
+                format!("{}\n{}", stdout, stderr)
+            };
+
+            Ok(ExecOutput {
+                output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
+                exit_code: status.code().unwrap_or(-1),
+            })
+        }
     }
 
     /// Reads up to `cap` bytes from an async child pipe while draining any excess bytes
     /// without storing them in RAM so the child process cannot deadlock on a full pipe.
+    #[cfg(not(windows))]
     async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
         mut pipe: Option<R>,
         cap: usize,

@@ -532,7 +532,9 @@ fn wrap_wsl_bwrap_invokes_wsl_exe_with_hardened_bwrap_flags() {
     assert!(args.contains(&"--unshare-all".to_string()));
     assert!(args.contains(&"--die-with-parent".to_string()));
     assert!(args.contains(&"--new-session".to_string()));
-    assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+    // RH43-01: Must NEVER bind host root `/`; only minimal read-only runtime mounts are permitted.
+    assert!(!args.windows(3).any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"));
+    assert!(args.windows(3).any(|w| w == ["--ro-bind-try", "/usr", "/usr"]));
     assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
     assert!(args.windows(2).any(|w| w == ["--proc", "/proc"]));
     assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));

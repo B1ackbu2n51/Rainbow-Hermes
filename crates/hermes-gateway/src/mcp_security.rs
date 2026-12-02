@@ -84,6 +84,12 @@ const DANGEROUS_MCP_ENV_KEYS: &[&str] = &[
     "IFS",
 ];
 
+/// Returns `true` if `key` is a dangerous loader/code-injection environment variable blocked for MCP servers.
+pub fn is_blocked_mcp_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    DANGEROUS_MCP_ENV_KEYS.contains(&up.as_str())
+}
+
 /// Enforcement mode for MCP stdio server command allowlisting (RH-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAllowlistMode {

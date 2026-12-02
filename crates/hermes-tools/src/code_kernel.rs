@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::io::AsyncWriteExt;
+#[cfg(not(windows))]
 use tokio::process::Command;
 use tokio::time::Duration;
 
@@ -48,12 +49,35 @@ for line in sys.stdin:
 "#;
 
 struct KernelState {
+    #[cfg(windows)]
+    child: crate::sandbox::win_restricted_token::SuspendedJobChild,
+    #[cfg(windows)]
+    stdin: tokio::fs::File,
+    #[cfg(windows)]
+    stdout: tokio::fs::File,
+    #[cfg(not(windows))]
     child: tokio::process::Child,
+    #[cfg(not(windows))]
     stdin: tokio::process::ChildStdin,
+    #[cfg(not(windows))]
     stdout: tokio::process::ChildStdout,
     /// Rest-Bytes zwischen JSON-Zeilen (Antwort kann in mehreren Chunks ankommen).
     stdout_buf: Vec<u8>,
+    #[cfg(not(windows))]
     _job_guard: Option<crate::sandbox::ChildJobGuard>,
+}
+
+impl KernelState {
+    async fn kill(&mut self) {
+        #[cfg(windows)]
+        {
+            self.child.terminate();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill().await;
+        }
+    }
 }
 
 const MAX_SESSION_KERNELS: usize = 8;
@@ -116,7 +140,7 @@ async fn session_kernel_mutex(
     if let Some(old_lock) = evicted.1 {
         let mut guard = old_lock.lock().await;
         if let Some(state) = guard.as_mut() {
-            let _ = state.child.kill().await;
+            state.kill().await;
         }
         *guard = None;
     }
@@ -143,78 +167,121 @@ pub fn find_python() -> Option<&'static str> {
         .map(|s| s.as_str())
 }
 
-/// Startet (neu) den Kernel-Prozess (mit bereinigtem Environment & OS-Sandbox-Limits).
+/// Startet (neu) den Kernel-Prozess (mit bereinigtem Environment & Zero-Race OS-Sandbox-Limits).
 fn start_kernel_with_limits(
     python: &str,
     limits: &crate::sandbox::SandboxLimits,
 ) -> anyhow::Result<KernelState> {
-    let mut cmd = Command::new(python);
-    cmd.env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8");
-    crate::sanitize_child_env(&mut cmd);
-    crate::sandbox::configure_unix_process_group(&mut cmd, limits);
     #[cfg(windows)]
-    let job_guard = Some(
-        crate::sandbox::ChildJobGuard::try_new(limits)
-            .map_err(|e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"))?,
-    );
-    #[cfg(not(windows))]
-    let mut job_guard = Some(
-        crate::sandbox::ChildJobGuard::try_new(limits)
-            .map_err(|e| anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}"))?,
-    );
-    if let Some(ref pdir) = limits.project_dir
-        && std::path::Path::new(pdir).is_dir()
     {
-        cmd.current_dir(pdir);
-    }
-    let mut child = cmd
-        .arg("-X")
-        .arg("utf8")
-        .arg("-u")
-        .arg("-c")
-        .arg(BRIDGE_SCRIPT)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        // RH43-03: Zero-Race `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle` → `ResumeThread`.
+        let mut env_overrides = vec![
+            ("PYTHONUTF8".to_string(), "1".to_string()),
+            ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+        ];
+        if let Some((_, sandbox_vars)) = crate::sandbox::prepare_windows_sandbox_env_vars(limits) {
+            env_overrides.extend(sandbox_vars);
+        }
+        let cwd = limits
+            .project_dir
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let args = vec![
+            "-X".to_string(),
+            "utf8".to_string(),
+            "-u".to_string(),
+            "-c".to_string(),
+            BRIDGE_SCRIPT.to_string(),
+        ];
+        let mut child = crate::sandbox::win_restricted_token::spawn_in_job_suspended(
+            python,
+            &args,
+            cwd,
+            &env_overrides,
+            true,
+            crate::sandbox::win_restricted_token::StderrMode::Null,
+            limits,
+            false,
+            false,
+        )
         .map_err(|e| anyhow::anyhow!("Python-Kernel-Start fehlgeschlagen: {}", e))?;
-    #[cfg(windows)]
-    if let (Some(g), Some(pid)) = (job_guard.as_ref(), child.id())
-        && !g.assign_pid(pid)
-        && !matches!(child.try_wait(), Ok(Some(_)))
-    {
-        let _ = child.start_kill();
-        anyhow::bail!(
-            "Fail-Closed (RH-A02): ChildJobGuard::assign_pid für Python-Kernel PID {pid} fehlgeschlagen"
-        );
-    }
-    #[cfg(not(windows))]
-    if let (Some(g), Some(pid)) = (job_guard.as_mut(), child.id()) {
-        let _ = g.assign_pid(pid);
+        let stdin_std = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdin"))?;
+        let stdout_std = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdout"))?;
+        Ok(KernelState {
+            child,
+            stdin: tokio::fs::File::from_std(stdin_std),
+            stdout: tokio::fs::File::from_std(stdout_std),
+            stdout_buf: Vec::new(),
+        })
     }
 
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdout"))?;
-    Ok(KernelState {
-        child,
-        stdin,
-        stdout,
-        stdout_buf: Vec::new(),
-        _job_guard: job_guard,
-    })
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(python);
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+        crate::sanitize_child_env(&mut cmd);
+        crate::sandbox::configure_unix_process_group(&mut cmd, limits);
+        let mut job_guard = Some(
+            crate::sandbox::ChildJobGuard::try_new(limits).map_err(|e| {
+                anyhow::anyhow!("Fail-Closed (RH-A02): ChildJobGuard fehlgeschlagen: {e}")
+            })?,
+        );
+        if let Some(ref pdir) = limits.project_dir
+            && std::path::Path::new(pdir).is_dir()
+        {
+            cmd.current_dir(pdir);
+        }
+        let mut child = cmd
+            .arg("-X")
+            .arg("utf8")
+            .arg("-u")
+            .arg("-c")
+            .arg(BRIDGE_SCRIPT)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Python-Kernel-Start fehlgeschlagen: {}", e))?;
+        if let (Some(g), Some(pid)) = (job_guard.as_mut(), child.id()) {
+            let _ = g.assign_pid(pid);
+        }
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Kein Kernel-stdout"))?;
+        Ok(KernelState {
+            child,
+            stdin,
+            stdout,
+            stdout_buf: Vec::new(),
+            _job_guard: job_guard,
+        })
+    }
 }
 
 /// Prüft, ob der Kernel-Prozess noch läuft.
 fn kernel_alive(state: &mut KernelState) -> bool {
-    state.child.try_wait().map(|s| s.is_none()).unwrap_or(false)
+    #[cfg(windows)]
+    {
+        state.child.try_exit_code().is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        state.child.try_wait().map(|s| s.is_none()).unwrap_or(false)
+    }
 }
 
 /// Startet den Kernel für `session_id`, falls nicht vorhanden oder tot.
@@ -248,7 +315,7 @@ pub async fn reset_kernel_for_session(session_id: &str) {
     let k_lock = session_kernel_mutex(session_id).await;
     let mut guard = k_lock.lock().await;
     if let Some(state) = guard.as_mut() {
-        let _ = state.child.kill().await;
+        state.kill().await;
     }
     *guard = None;
 }
@@ -376,11 +443,7 @@ pub async fn execute_code_with_limits(
             Err(e) => {
                 // Kernel gestorben oder Reactor-Handle veraltet? → neu starten und einmal erneut versuchen
                 let mut guard = k_lock.lock().await;
-                let dead = guard
-                    .as_mut()
-                    .and_then(|s| s.child.try_wait().ok())
-                    .flatten()
-                    .is_some();
+                let dead = !guard.as_mut().is_some_and(kernel_alive);
                 drop(guard);
                 if (dead || stdin_broken) && attempts < 2 {
                     reset_kernel_for_session(session_id).await;
