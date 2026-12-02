@@ -13,11 +13,11 @@
 | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
 | **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`850242b17d`) |
 | **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 (`486dd19c58`) |
-| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 |
-| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | In Arbeit (Schritt 4) | — |
-| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (Schritt 5) | — |
-| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | Geplant (Schritt 6) | — |
-| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | Geplant (Schritt 7) | — |
+| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 (`c5a385cfc9`) |
+| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 |
+| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (nach RH-007/RH-001 Sandbox-Engine) | — |
+| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | In Arbeit (Schritt 5) | — |
+| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | Geplant (Schritt 6) | — |
 
 ---
 
@@ -133,7 +133,7 @@
 | `SEC-706` | MCP `prompts/get` mit Secret in Skill-Datei → Secret redigiert | RH-004 | **PASS** (`sec_706_mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read`) |
 | `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | **PASS** (`sec_707_mcp_default_config_blocks_mutating_tools_and_enforces_client_scoping`) |
 | `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | **PASS** (`sec_708_mcp_resources_require_auth_and_hide_private_data_by_default_without_cross_profile_leak`) |
-| `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | Offen |
+| `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | **PASS** (`sec_709_untrusted_and_manipulated_mcp_commands_blocked_in_standard_and_strict_modes` + `sec_709_mcp_manager_blocks_untrusted_command_at_save_and_hand_edited_probe`) |
 | `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | Offen |
 
 ---
@@ -160,3 +160,9 @@
   - `crates/hermes-gateway/src/gateway_server/state.rs`: `token_gate` setzt `mcp_http_requires_auth = req_path == "/api/mcp/serve"` — **jeder** HTTP-MCP-Aufruf (inkl. Read-Only & Ressourcen) erfordert jetzt Authentifizierung (`401` ohne gültige Credentials).
   - `crates/hermes-gateway/src/mcp_server.rs`: `mcp_serve_http_handler` lehnt unkonfigurierte Auth für **alle** Requests mit `403 FORBIDDEN` ab (Defense-in-Depth), liest `X-Hermes-Mcp-Client` für Client-Identität, und führt die getrennte Ressourcen-Berechtigung `expose_private_resources: bool` (Default `false`) ein — `MEMORY.md`, `USER.md`, `hermes://sessions` und `hermes://sessions/<id>` werden nur bei explizitem Opt-in (`mcp.server.expose_private_resources=true` / CLI `--expose-private-resources`) gelistet/gelesen; zusätzlich den Cross-Profile-Fallback auf `root/MEMORY.md` für benannte Profile behoben.
   - Verifiziert: `cargo clippy -p hermes-gateway -p hermes-cli --all-targets -- -D warnings` (0 Warnungen), `mcp_server` 17/17 PASS inkl. `SEC-708`, `token_gate` 5/5 PASS, `critical_boundaries_audit` 14/14 MCP-Tests PASS.
+- **2026-12-02 — Schritt 4 (RH-003 + `SEC-709` — ABGESCHLOSSEN):**
+  - `crates/hermes-gateway/src/mcp_security.rs`: Neue `McpSecurityPolicy` (`McpAllowlistMode::Standard` mit kuratierter Runtime-Allowlist `DEFAULT_ALLOWED_MCP_COMMANDS` vs. `McpAllowlistMode::Strict` im `security.profile=strict` / `mcp.allowlist_mode=strict` ohne implizite Interpreter-Freigaben), erweiterter Inline-Code-Scanner für `python`/`node`/`deno`/`bun`/`ruby`/`perl` (`-c`/`-e`/`--eval` auf Egress/Subprocess/Persistenz/Hermes-State) sowie Blockierung von Loader-/Code-Injection-Env-Vars (`LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV` u. a.).
+  - `crates/hermes-gateway/src/mcp.rs`: Alle 5 Validierungspfade (`save_raw_json`, `add_or_update_server`, `probe_server`, Tool-Cache, `call_agent_tool`) plus Pre-Spawn-Gate in `stdio_jsonrpc_exchange` erzwingen `validate_mcp_server_entry_active`; Stdio-MCP-Prozesse erhalten OS-Sandbox-Härtung (Windows `ChildJobGuard` mit 1 GiB RAM / 32-PIDs / UI-Limits + `KILL_ON_JOB_CLOSE`, Unix `setpgid` + 1 GiB `RLIMIT_AS` + Process-Group-Kill).
+  - `crates/hermes-gateway/src/gateway_server/system_api.rs`: `mcp.security.*`, `mcp.command_allowlist`, `mcp.allowlist_mode`, `mcp.sandbox_backend` und `mcp.allow_network` gegen HTTP/WS-Manipulation gesperrt (`is_http_blocked_config_key`).
+  - Verifiziert: `cargo clippy -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), `mcp_security` 8/8 PASS, `mcp::tests` 11/11 PASS inkl. `SEC-709`.
+  - *Reihenfolge-Optimierung:* `RH-007` (Landlock ABI v4 Netzwerk-Isolation) und `RH-001` (Windows Restricted Token Spawn) werden vor `RH-002` (Plugin-Sandbox) in `hermes-tools::sandbox` umgesetzt, damit die Plugin-Runtime direkt dieselbe zentrale Sandbox-Engine ohne doppelte `unsafe`-FFI nutzt.

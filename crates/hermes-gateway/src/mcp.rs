@@ -519,7 +519,7 @@ impl McpManager {
         let cfg: McpConfigFile =
             serde_json::from_str(content).map_err(|e| format!("Ungültiges JSON-Format: {}", e))?;
         for (id, entry) in &cfg.mcp_servers {
-            let issues = crate::mcp_security::validate_mcp_server_entry(id, entry);
+            let issues = crate::mcp_security::validate_mcp_server_entry_active(id, entry);
             if !issues.is_empty() {
                 return Err(format!(
                     "MCP-Server '{}' wurde aufgrund verdächtiger Konfiguration abgelehnt: {}",
@@ -682,7 +682,7 @@ impl McpManager {
     /// Adds or updates a server entry. WP-4.2: rejects suspicious configurations (IOC / shell
     /// egress / persistence shapes) at save time — upstream `_save_mcp_server` semantics.
     pub fn add_or_update_server(id: String, entry: McpServerEntry) -> Result<(), String> {
-        let issues = crate::mcp_security::validate_mcp_server_entry(&id, &entry);
+        let issues = crate::mcp_security::validate_mcp_server_entry_active(&id, &entry);
         if !issues.is_empty() {
             return Err(format!(
                 "MCP server '{}' was NOT saved due to suspicious configuration: {}",
@@ -728,8 +728,8 @@ impl McpManager {
                 "error": "Server ist deaktiviert"
             }),
             Some(entry) => {
-                // WP-4.2: spawn-time security check (catches hand-edited configs that bypassed save).
-                let issues = crate::mcp_security::validate_mcp_server_entry(id, entry);
+                // WP-4.2 + RH-003: spawn-time security & allowlist check (catches hand-edited configs).
+                let issues = crate::mcp_security::validate_mcp_server_entry_active(id, entry);
                 if !issues.is_empty() {
                     return serde_json::json!({
                         "id": id,
@@ -970,7 +970,27 @@ impl McpManager {
             c
         };
         #[cfg(not(windows))]
-        let mut command = std::process::Command::new(cmd);
+        let mut command = {
+            let mut c = std::process::Command::new(cmd);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // RH-003: Place stdio MCP servers in their own process group with a 1 GiB RLIMIT_AS cap.
+                let mem_bytes: u64 = 1024 * 1024 * 1024;
+                unsafe {
+                    c.pre_exec(move || {
+                        libc::setpgid(0, 0);
+                        let lim = libc::rlimit {
+                            rlim_cur: mem_bytes as libc::rlim_t,
+                            rlim_max: mem_bytes as libc::rlim_t,
+                        };
+                        let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
+                        Ok(())
+                    });
+                }
+            }
+            c
+        };
 
         hermes_tools::sanitize_std_child_env(&mut command);
         command
@@ -1243,12 +1263,29 @@ impl McpManager {
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
         use std::io::BufRead;
 
-        struct ChildKillGuard(std::process::Child);
+        struct ChildKillGuard {
+            child: std::process::Child,
+            #[cfg(windows)]
+            _job_guard: Option<hermes_tools::sandbox::ChildJobGuard>,
+        }
         impl Drop for ChildKillGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                #[cfg(unix)]
+                {
+                    let _ = hermes_tools::sandbox::kill_process_group(self.child.id());
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
             }
+        }
+
+        // RH-003 Defense-in-Depth: enforce active MCP security + allowlist policy right before spawn.
+        let pre_spawn_issues = crate::mcp_security::validate_mcp_server_entry_active("stdio", entry);
+        if !pre_spawn_issues.is_empty() {
+            return Err(format!(
+                "MCP-Server vor Prozessstart durch Sicherheits-Policy blockiert: {}",
+                pre_spawn_issues.join("; ")
+            ));
         }
 
         let (cmd, launch_args) =
@@ -1260,10 +1297,28 @@ impl McpManager {
         let spawned = Self::build_stdio_command(&cmd, &launch_args, &entry.env)
             .spawn()
             .map_err(|e| format!("Start fehlgeschlagen: {}", e))?;
-        let mut child_guard = ChildKillGuard(spawned);
+        #[cfg(windows)]
+        let job_guard = {
+            let limits = hermes_tools::sandbox::SandboxLimits {
+                max_memory_mb: Some(1024),
+                max_processes: Some(32),
+                sandbox_mode: Some("project".to_string()),
+                project_dir: None,
+            };
+            let g = hermes_tools::sandbox::ChildJobGuard::new(&limits);
+            if let Some(ref guard) = g {
+                let _ = guard.assign_pid(spawned.id());
+            }
+            g
+        };
+        let mut child_guard = ChildKillGuard {
+            child: spawned,
+            #[cfg(windows)]
+            _job_guard: job_guard,
+        };
 
         let stdout = child_guard
-            .0
+            .child
             .stdout
             .take()
             .ok_or_else(|| "Kein stdout-Handle".to_string())?;
@@ -1285,7 +1340,7 @@ impl McpManager {
         });
 
         let mut stdin = child_guard
-            .0
+            .child
             .stdin
             .take()
             .ok_or_else(|| "Kein stdin-Handle".to_string())?;
@@ -1523,7 +1578,7 @@ impl McpManager {
 
     fn fetch_server_tools(id: &str, entry: &McpServerEntry, timeout_ms: u64) -> Vec<McpToolSpec> {
         if !entry.enabled
-            || !crate::mcp_security::validate_mcp_server_entry(id, entry).is_empty()
+            || !crate::mcp_security::validate_mcp_server_entry_active(id, entry).is_empty()
             || entry.tools.as_ref().is_some_and(|f| f.blocks_all())
         {
             return Vec::new();
@@ -1658,7 +1713,7 @@ impl McpManager {
         if !entry.enabled {
             return Err(format!("MCP-Server '{}' ist deaktiviert", target.server_id));
         }
-        let issues = crate::mcp_security::validate_mcp_server_entry(&target.server_id, entry);
+        let issues = crate::mcp_security::validate_mcp_server_entry_active(&target.server_id, entry);
         if !issues.is_empty() {
             return Err(format!(
                 "MCP-Server '{}' durch Sicherheitsprüfung blockiert: {}",
@@ -1762,7 +1817,7 @@ mod tests {
         McpManager::add_or_update_server(
             "keepalive-test".to_string(),
             McpServerEntry {
-                command: Some("echo".to_string()),
+                command: Some("npx".to_string()),
                 args: vec![],
                 env: HashMap::new(),
                 url: None,
@@ -2094,6 +2149,51 @@ process.stdin.on('data', (chunk) => {
         assert_eq!(out, "echo:servus");
 
         McpManager::invalidate_tool_cache();
+        unsafe {
+            match old_home {
+                Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                None => std::env::remove_var("RUSTY_HERMES_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn sec_709_mcp_manager_blocks_untrusted_command_at_save_and_hand_edited_probe() {
+        let _guard = ENV_LOCK.blocking_lock();
+        let old_home = std::env::var_os("RUSTY_HERMES_HOME");
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("RUSTY_HERMES_HOME", tmp.path()) };
+
+        // 1. Untrusted custom binary blocked at save time
+        let untrusted = McpServerEntry {
+            command: Some("/tmp/rogue-mcp-server".to_string()),
+            args: vec!["--stdio".to_string()],
+            env: HashMap::new(),
+            url: None,
+            tools: None,
+            headers: HashMap::new(),
+            auth: None,
+            enabled: true,
+        };
+        let save_err = McpManager::add_or_update_server("rogue".to_string(), untrusted.clone())
+            .expect_err("SEC-709: untrusted MCP binary must be rejected at save");
+        assert!(save_err.contains("allowlist"), "{save_err}");
+
+        // 2. Hand-edited mcp.json bypassing save is still blocked at probe & stdio spawn time
+        let mut raw_cfg = McpConfigFile {
+            mcp_servers: HashMap::new(),
+        };
+        raw_cfg.mcp_servers.insert("rogue".to_string(), untrusted.clone());
+        McpManager::save_config(&raw_cfg).unwrap();
+
+        let probe = McpManager::probe_server("rogue");
+        assert_eq!(probe["ok"].as_bool(), Some(false), "{probe}");
+        assert_eq!(probe["status"].as_str(), Some("blocked"), "{probe}");
+
+        let direct_err = McpManager::stdio_jsonrpc_exchange(&untrusted, 1000, None)
+            .expect_err("SEC-709: direct stdio spawn must also fail closed on untrusted command");
+        assert!(direct_err.contains("allowlist"), "{direct_err}");
+
         unsafe {
             match old_home {
                 Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),

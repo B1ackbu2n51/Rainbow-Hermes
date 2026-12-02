@@ -16,6 +16,7 @@ impl AppState {
             || lower.starts_with("update.")
             || lower.starts_with("updates.")
             || lower.starts_with("mcp.server.")
+            || lower.starts_with("mcp.security.")
             || lower.starts_with("tts.providers.")
             || lower.starts_with("stt.providers.")
             || lower.starts_with("shell_hooks")
@@ -48,6 +49,10 @@ impl AppState {
                     | "vault.locked"
                     | "vault.passphrase_hash"
                     | "plugins.roots"
+                    | "mcp.command_allowlist"
+                    | "mcp.allowlist_mode"
+                    | "mcp.sandbox_backend"
+                    | "mcp.allow_network"
             )
     }
 }
