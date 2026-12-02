@@ -1304,6 +1304,7 @@ impl McpManager {
                 max_processes: Some(32),
                 sandbox_mode: Some("project".to_string()),
                 project_dir: None,
+                ..Default::default()
             };
             let g = hermes_tools::sandbox::ChildJobGuard::new(&limits);
             if let Some(ref guard) = g {

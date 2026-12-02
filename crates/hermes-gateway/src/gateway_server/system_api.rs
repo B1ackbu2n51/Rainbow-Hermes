@@ -29,6 +29,8 @@ impl AppState {
                     | "permissions.sandbox_backend"
                     | "permissions.sandbox_mode"
                     | "permissions.sandbox_image"
+                    | "permissions.sandbox_allow_network"
+                    | "permissions.sandbox_require_network_isolation"
                     | "browser.chrome_path"
                     | "browser.command"
                     | "terminal.ssh_command"

@@ -132,6 +132,7 @@ fn job_guard_with_memory_and_process_limits_applies_ui_restrictions() {
         max_processes: Some(32),
         sandbox_mode: Some("project".to_string()),
         project_dir: None,
+        ..Default::default()
     };
     let guard = ChildJobGuard::new(&limits).expect("ChildJobGuard must construct with limits");
     #[cfg(windows)]

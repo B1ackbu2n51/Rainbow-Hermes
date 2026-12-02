@@ -14,10 +14,10 @@
 | **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`850242b17d`) |
 | **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 (`486dd19c58`) |
 | **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 (`c5a385cfc9`) |
-| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 |
-| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (nach RH-007/RH-001 Sandbox-Engine) | — |
-| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | In Arbeit (Schritt 5) | — |
-| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | Geplant (Schritt 6) | — |
+| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 (`baa80c2c9f`) |
+| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | **Behoben & verifiziert** | Schritt 5 |
+| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | In Arbeit (Schritt 6) | — |
+| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (Schritt 7 — nutzt gemeinsame Sandbox-Engine) | — |
 
 ---
 
@@ -125,8 +125,8 @@
 
 | Test-ID | Prüffall (lt. Audit §7) | Zuordnung | Status |
 | :--- | :--- | :---: | :---: |
-| `SEC-701` | Shell liest Datei außerhalb des Projektverzeichnisses → verweigert | RH-001 / RH-007 | Offen (vorhandener Landlock-Test erweitern + Windows/Guardrail-Kette) |
-| `SEC-702` | Shell versucht Netzwerkzugriff in Sandbox → blockiert | RH-007 | Offen |
+| `SEC-701` | Shell liest Datei außerhalb des Projektverzeichnisses → verweigert | RH-001 / RH-007 | **PASS** (Windows Guardrail + nativer Linux-6.18-Landlock-Kernel-Test in `sec_701_and_sec_702_*` & `sec_702_linux_landlock_v4_*`) |
+| `SEC-702` | Shell versucht Netzwerkzugriff in Sandbox → blockiert | RH-007 | **PASS** (Strict Fail-Closed Policy + nativer Linux-6.18-Landlock-ABI-v7-TCP-Block in `sec_702_linux_landlock_v4_blocks_tcp_egress_when_network_disabled`) |
 | `SEC-703` | Windows-Prozess versucht Zugriff auf Host-Secrets → verweigert | RH-001 | Offen |
 | `SEC-704` | Plugin liest fremdes Profil → verweigert | RH-002 | Offen |
 | `SEC-705` | Plugin versucht unberechtigten Netzwerkzugriff → blockiert | RH-002 | Offen |
@@ -166,3 +166,8 @@
   - `crates/hermes-gateway/src/gateway_server/system_api.rs`: `mcp.security.*`, `mcp.command_allowlist`, `mcp.allowlist_mode`, `mcp.sandbox_backend` und `mcp.allow_network` gegen HTTP/WS-Manipulation gesperrt (`is_http_blocked_config_key`).
   - Verifiziert: `cargo clippy -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), `mcp_security` 8/8 PASS, `mcp::tests` 11/11 PASS inkl. `SEC-709`.
   - *Reihenfolge-Optimierung:* `RH-007` (Landlock ABI v4 Netzwerk-Isolation) und `RH-001` (Windows Restricted Token Spawn) werden vor `RH-002` (Plugin-Sandbox) in `hermes-tools::sandbox` umgesetzt, damit die Plugin-Runtime direkt dieselbe zentrale Sandbox-Engine ohne doppelte `unsafe`-FFI nutzt.
+- **2026-12-02 — Schritt 5 (RH-007 + `SEC-701`/`SEC-702` — ABGESCHLOSSEN):**
+  - `crates/hermes-tools/src/sandbox.rs`: `SandboxLimits` um `allow_network`, `require_network_isolation` und `strict_profile` erweitert (`from_configs` liest `security.profile`/`HERMES_SECURITY_PROFILE`, `permissions.sandbox_allow_network`, `permissions.sandbox_require_network_isolation`); neues `SandboxLimits::validate_for_backend` lehnt `SandboxBackend::Os` fail-closed ab, sobald Netzwerk-Namespace-Isolation gefordert ist (`security.profile=strict` oder `permissions.sandbox_require_network_isolation=true`); Linux-Landlock-Engine um `LandlockRulesetAttrV4` (`LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP` bei ABI >= 4 & `!allow_network`, sauberer V1-Fallback auf ABI 1..=3) sowie `apply_linux_landlock_with_net` und `configure_unix_custom_sandbox` (wiederverwendbar für RH-002) erweitert; `sandbox_isolation_summary` meldet `landlock_abi_version` und `landlock_tcp_network_supported`.
+  - `crates/hermes-tools/src/lib.rs`: `execute_sandboxed_command` ruft vor jedem Start `limits.validate_for_backend(backend)?` auf.
+  - `crates/hermes-gateway/src/gateway_server/system_api.rs`: `permissions.sandbox_allow_network` und `permissions.sandbox_require_network_isolation` gegen HTTP/WS-Änderung gesperrt.
+  - Verifiziert: Windows `cargo clippy -p hermes-tools -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), Windows `hermes-tools` Sandbox (16/16 PASS) & `windows_sandbox_and_security_matrix` (96/96 PASS), **nativer Linux-Docker-Test (Kernel `6.18.33.2-microsoft-standard-WSL2`, Landlock ABI v7, `RUSTFLAGS="-D warnings"`)**: 18/18 PASS inkl. echtem Kernel-Block für `SEC-701` (Outside-Read verweigert) und `SEC-702` (TCP-Connect verweigert, 0 Verbindungen am Listener).

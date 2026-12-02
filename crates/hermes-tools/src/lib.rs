@@ -458,9 +458,11 @@ impl ToolExecutor {
         limits: &sandbox::SandboxLimits,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
-        // F-02 (Fail-Closed): Unbekannter `permissions.sandbox_mode` bricht die Ausführung ab,
-        // statt still auf `unrestricted` zurückzufallen.
-        limits.validate().map_err(|e| anyhow::anyhow!(e))?;
+        // F-02 + RH-007 (Fail-Closed): Unbekannter `permissions.sandbox_mode` oder fehlende
+        // geforderte Netzwerk-Isolation bricht die Ausführung vor dem Prozessstart ab.
+        limits
+            .validate_for_backend(backend)
+            .map_err(|e| anyhow::anyhow!(e))?;
         let effective_limits = limits.clone().with_working_dir(working_dir);
         let ps_script;
         let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
@@ -503,6 +505,7 @@ impl ToolExecutor {
                 max_processes: effective_limits.max_processes,
                 sandbox_mode: None,
                 project_dir: None,
+                ..Default::default()
             }
         };
         sandbox::configure_unix_process_group(&mut process, &child_limits);

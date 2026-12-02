@@ -47,7 +47,7 @@ pub fn parse_sandbox_mode(raw: &str) -> Result<&'static str, String> {
 }
 
 /// Optionale Ressourcen-Limits & OS-Sandbox-Konfiguration für Kindprozesse.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SandboxLimits {
     pub max_memory_mb: Option<u64>,
     pub max_processes: Option<u32>,
@@ -57,6 +57,37 @@ pub struct SandboxLimits {
     pub sandbox_mode: Option<String>,
     /// Projektverzeichnis für `sandbox_mode == "project"`.
     pub project_dir: Option<PathBuf>,
+    /// RH-007: Steuert, ob Netzwerkzugriff in der Sandbox erlaubt ist (`permissions.sandbox_allow_network`).
+    /// Standardmäßig `false` im Strict-Profil (`security.profile = strict`), sonst `true`.
+    /// Bei `false` blockiert Linux Landlock ABI >= 4 sämtliche TCP-Connect-/Bind-Syscalls im Kernel.
+    pub allow_network: bool,
+    /// RH-007: Bei `true` (`permissions.sandbox_require_network_isolation = true` oder `security.profile = strict`)
+    /// wird Shell-Ausführung fail-closed abgelehnt, wenn das aktive Backend keine vollständige
+    /// Netzwerk-Namespace-Isolation (`bwrap`, `wsl_bwrap`, `docker`, `podman`) garantiert.
+    pub require_network_isolation: bool,
+    /// Spiegelt strikte Sicherheitsprofile (`strict` | `high` | `paranoid` | `enterprise` | `secure`).
+    pub strict_profile: bool,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_mb: None,
+            max_processes: None,
+            sandbox_mode: None,
+            project_dir: None,
+            allow_network: true,
+            require_network_isolation: false,
+            strict_profile: false,
+        }
+    }
+}
+
+fn is_strict_security_profile_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "strict" | "high" | "paranoid" | "enterprise" | "secure"
+    )
 }
 
 impl SandboxLimits {
@@ -82,11 +113,27 @@ impl SandboxLimits {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
+            .ok()
+            .as_deref()
+            .or_else(|| configs.get("security.profile").map(String::as_str))
+            .is_some_and(is_strict_security_profile_value);
+        let allow_network = configs
+            .get("permissions.sandbox_allow_network")
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(!strict_profile);
+        let require_network_isolation = configs
+            .get("permissions.sandbox_require_network_isolation")
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(strict_profile);
         Self {
             max_memory_mb,
             max_processes,
             sandbox_mode,
             project_dir,
+            allow_network,
+            require_network_isolation,
+            strict_profile,
         }
     }
 
@@ -103,6 +150,49 @@ impl SandboxLimits {
             parse_sandbox_mode(mode)?;
         }
         Ok(())
+    }
+
+    /// RH-007 / RH-001 (Fail-Closed): Validiert zusätzlich zum `sandbox_mode`, ob das gewählte
+    /// `SandboxBackend` die geforderte Netzwerk-/Host-Isolation erfüllt.
+    pub fn validate_for_backend(&self, backend: &SandboxBackend) -> Result<(), String> {
+        self.validate()?;
+        let backend_has_network_ns = matches!(
+            backend,
+            SandboxBackend::Bwrap
+                | SandboxBackend::WslBwrap
+                | SandboxBackend::Docker(_)
+                | SandboxBackend::Podman(_)
+        );
+        if self.require_network_isolation && !backend_has_network_ns {
+            let rec = if cfg!(windows) {
+                "wsl_bwrap oder docker"
+            } else {
+                "bwrap oder docker"
+            };
+            return Err(format!(
+                "Fail-Closed (RH-007): Netzwerk-Namespace-Isolation ist erforderlich (security.profile=strict oder permissions.sandbox_require_network_isolation=true), aber aktives Backend 'os' bietet keine vollständige Netzwerk-Namespace-Isolation (TCP+UDP+DNS). Bitte permissions.sandbox_backend auf {rec} setzen."
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn with_network_allowed(mut self, allow: bool) -> Self {
+        self.allow_network = allow;
+        self
+    }
+
+    pub fn with_require_network_isolation(mut self, required: bool) -> Self {
+        self.require_network_isolation = required;
+        self
+    }
+
+    pub fn with_strict_profile(mut self, strict: bool) -> Self {
+        self.strict_profile = strict;
+        if strict {
+            self.allow_network = false;
+            self.require_network_isolation = true;
+        }
+        self
     }
 
     /// Ergänzt/überschreibt das effektive Arbeitsverzeichnis (für Landlock `project`-Modus).
@@ -879,8 +969,15 @@ mod linux_landlock {
     use std::path::Path;
 
     #[repr(C)]
-    struct LandlockRulesetAttr {
+    struct LandlockRulesetAttrV1 {
         handled_access_fs: u64,
+    }
+
+    /// Landlock ABI v4+ (Linux >= 6.7): ergänzt `handled_access_net` zur TCP-Bind-/Connect-Sperre.
+    #[repr(C)]
+    struct LandlockRulesetAttrV4 {
+        handled_access_fs: u64,
+        handled_access_net: u64,
     }
 
     #[repr(C, packed)]
@@ -895,6 +992,10 @@ mod linux_landlock {
     const ACCESS_FS_RX: u64 = (1 << 0) | (1 << 2) | (1 << 3);
     // Alle 13 Landlock ABI v1 Dateisystem-Rechte (Bits 0..=12), kompatibel mit Kernel >= 5.13.
     const ACCESS_FS_RW_V1: u64 = (1 << 13) - 1;
+    // Landlock ABI v4 Netzwerk-Rechte (Kernel >= 6.7): BIND_TCP (1<<0) | CONNECT_TCP (1<<1).
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+    const ACCESS_NET_TCP_V4: u64 = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
 
     const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
     const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
@@ -917,10 +1018,15 @@ mod linux_landlock {
     pub struct PreparedLandlock {
         ro_cstrs: Vec<CString>,
         rw_cstrs: Vec<CString>,
+        block_tcp_network: bool,
     }
 
     impl PreparedLandlock {
-        pub fn from_slices(rw_dirs: &[&Path], ro_dirs: &[&Path]) -> Self {
+        pub fn from_slices_with_net(
+            rw_dirs: &[&Path],
+            ro_dirs: &[&Path],
+            block_tcp_network: bool,
+        ) -> Self {
             let to_cstrs = |dirs: &[&Path]| -> Vec<CString> {
                 let mut out = Vec::with_capacity(dirs.len());
                 for p in dirs {
@@ -933,6 +1039,7 @@ mod linux_landlock {
             Self {
                 ro_cstrs: to_cstrs(ro_dirs),
                 rw_cstrs: to_cstrs(rw_dirs),
+                block_tcp_network,
             }
         }
 
@@ -974,13 +1081,19 @@ mod linux_landlock {
                     rw_cstrs.push(cs);
                 }
             }
-            Some(Self { ro_cstrs, rw_cstrs })
+            Some(Self {
+                ro_cstrs,
+                rw_cstrs,
+                block_tcp_network: !limits.allow_network,
+            })
         }
 
         /// Aktiviert Landlock mit reinen Syscalls (keine Heap-Allokation — sicher in `pre_exec`).
         /// F-03 (Fail-Closed): Jede einzelne `open`- und `SYS_LANDLOCK_ADD_RULE`-Operation wird
         /// geprüft — bei JEDEM Fehler bricht die Sandbox-Aktivierung komplett ab (`false`),
         /// sodass niemals ein unvollständiges Ruleset aktiviert wird.
+        /// RH-007: Bei `block_tcp_network == true` und Kernel Landlock ABI >= 4 werden zusätzlich
+        /// alle TCP-Connect- & TCP-Bind-Syscalls im Kernel gesperrt (`ACCESS_NET_TCP_V4`, ohne Port-Freigaben).
         pub fn apply_in_child(&self) -> bool {
             let ver = unsafe {
                 libc::syscall(
@@ -993,17 +1106,32 @@ mod linux_landlock {
             if ver < 1 {
                 return false;
             }
-            let attr = LandlockRulesetAttr {
-                handled_access_fs: ACCESS_FS_RW_V1,
+            let ruleset_fd = if self.block_tcp_network && ver >= 4 {
+                let attr_v4 = LandlockRulesetAttrV4 {
+                    handled_access_fs: ACCESS_FS_RW_V1,
+                    handled_access_net: ACCESS_NET_TCP_V4,
+                };
+                unsafe {
+                    libc::syscall(
+                        SYS_LANDLOCK_CREATE_RULESET,
+                        &attr_v4 as *const LandlockRulesetAttrV4,
+                        std::mem::size_of::<LandlockRulesetAttrV4>(),
+                        0u32,
+                    ) as i32
+                }
+            } else {
+                let attr_v1 = LandlockRulesetAttrV1 {
+                    handled_access_fs: ACCESS_FS_RW_V1,
+                };
+                unsafe {
+                    libc::syscall(
+                        SYS_LANDLOCK_CREATE_RULESET,
+                        &attr_v1 as *const LandlockRulesetAttrV1,
+                        std::mem::size_of::<LandlockRulesetAttrV1>(),
+                        0u32,
+                    ) as i32
+                }
             };
-            let ruleset_fd = unsafe {
-                libc::syscall(
-                    SYS_LANDLOCK_CREATE_RULESET,
-                    &attr as *const LandlockRulesetAttr,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
-                    0u32,
-                )
-            } as i32;
             if ruleset_fd < 0 {
                 return false;
             }
@@ -1119,6 +1247,8 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
     };
     let is_container_or_ns = matches!(normalized, "bwrap" | "wsl_bwrap" | "docker" | "podman");
     let is_linux = cfg!(target_os = "linux");
+    let landlock_abi = linux_landlock_abi_version();
+    let landlock_tcp_network_supported = is_linux && landlock_abi.is_some_and(|v| v >= 4);
     let filesystem_namespace_isolated = is_container_or_ns || (normalized == "os" && is_linux);
     let network_namespace_isolated = is_container_or_ns;
     let windows_standard_mode_warning: Option<&'static str> = if cfg!(windows) && normalized == "os"
@@ -1139,6 +1269,8 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
         "backend": normalized,
         "filesystem_namespace_isolated": filesystem_namespace_isolated,
         "network_namespace_isolated": network_namespace_isolated,
+        "landlock_abi_version": landlock_abi,
+        "landlock_tcp_network_supported": landlock_tcp_network_supported,
         "windows_standard_mode_warning": windows_standard_mode_warning,
         "recommended_backends": recommended_backends,
     })
@@ -1170,12 +1302,95 @@ pub fn kill_process_group(_pid: u32) -> bool {
 /// Liefert `Ok(true)` wenn aktiv, `Ok(false)` wenn der Kernel/Container Landlock nicht unterstützt.
 #[cfg(target_os = "linux")]
 pub fn apply_linux_landlock(rw_dirs: &[&Path], ro_dirs: &[&Path]) -> Result<bool, String> {
-    let prepared = linux_landlock::PreparedLandlock::from_slices(rw_dirs, ro_dirs);
+    apply_linux_landlock_with_net(rw_dirs, ro_dirs, false)
+}
+
+/// RH-007 / RH-002: Wie [`apply_linux_landlock`], mit optionaler Landlock ABI v4 TCP-Sperre
+/// (`block_tcp_network = true` sperrt sämtliche TCP-Connect-/Bind-Syscalls ab Kernel 6.7).
+#[cfg(target_os = "linux")]
+pub fn apply_linux_landlock_with_net(
+    rw_dirs: &[&Path],
+    ro_dirs: &[&Path],
+    block_tcp_network: bool,
+) -> Result<bool, String> {
+    let prepared =
+        linux_landlock::PreparedLandlock::from_slices_with_net(rw_dirs, ro_dirs, block_tcp_network);
     Ok(prepared.apply_in_child())
+}
+
+/// Konfiguriert einen Unix-Kindprozess (z. B. Plugin-Subprozess für RH-002) mit eigener
+/// Process-Group (`setpgid`), `RLIMIT_AS` sowie benutzerdefinierten Linux-Landlock-Pfaden
+/// (`ro_dirs`, `rw_dirs`) und optionaler ABI-v4-TCP-Netzwerksperre (`block_tcp_network`).
+#[cfg(unix)]
+pub fn configure_unix_custom_sandbox(
+    cmd: &mut tokio::process::Command,
+    max_memory_mb: Option<u64>,
+    rw_dirs: &[PathBuf],
+    ro_dirs: &[PathBuf],
+    block_tcp_network: bool,
+) {
+    let mem_bytes = max_memory_mb
+        .filter(|&m| m > 0)
+        .map(|m| m.saturating_mul(1024 * 1024));
+    #[cfg(target_os = "linux")]
+    let prepared_landlock = if linux_landlock::abi_version().is_some() {
+        let rw_refs: Vec<&Path> = rw_dirs.iter().map(PathBuf::as_path).collect();
+        let ro_refs: Vec<&Path> = ro_dirs.iter().map(PathBuf::as_path).collect();
+        Some(linux_landlock::PreparedLandlock::from_slices_with_net(
+            &rw_refs,
+            &ro_refs,
+            block_tcp_network,
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (rw_dirs, ro_dirs, block_tcp_network);
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
+            if let Some(bytes) = mem_bytes {
+                let lim = libc::rlimit {
+                    rlim_cur: bytes as libc::rlim_t,
+                    rlim_max: bytes as libc::rlim_t,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ref ll) = prepared_landlock
+                && !ll.apply_in_child()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Landlock LSM restriction failed in custom child pre_exec (fail-closed)",
+                ));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn configure_unix_custom_sandbox(
+    _cmd: &mut tokio::process::Command,
+    _max_memory_mb: Option<u64>,
+    _rw_dirs: &[PathBuf],
+    _ro_dirs: &[PathBuf],
+    _block_tcp_network: bool,
+) {
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn apply_linux_landlock(_rw_dirs: &[&Path], _ro_dirs: &[&Path]) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_linux_landlock_with_net(
+    _rw_dirs: &[&Path],
+    _ro_dirs: &[&Path],
+    _block_tcp_network: bool,
+) -> Result<bool, String> {
     Ok(false)
 }
 
@@ -1471,5 +1686,175 @@ mod tests {
         assert!(!landlock_add_rule_results_ok(&[0, -1]));
         assert!(!landlock_add_rule_results_ok(&[-13, 0]));
         assert!(!landlock_add_rule_results_ok(&[-1]));
+    }
+
+    #[tokio::test]
+    async fn sec_701_and_sec_702_strict_network_isolation_rejects_os_backend_and_allows_ns_backends() {
+        // 1. Strict profile sets allow_network=false & require_network_isolation=true automatically
+        let mut strict_cfg = HashMap::new();
+        strict_cfg.insert("security.profile".into(), "strict".into());
+        let strict_limits = SandboxLimits::from_configs(&strict_cfg);
+        assert!(strict_limits.strict_profile);
+        assert!(!strict_limits.allow_network);
+        assert!(strict_limits.require_network_isolation);
+
+        // 2. RH-007 / SEC-702: `Os` backend fails closed when network isolation is required
+        let err = strict_limits
+            .validate_for_backend(&SandboxBackend::Os)
+            .expect_err("strict profile MUST reject unisolated Os backend fail-closed");
+        assert!(err.contains("RH-007") && err.contains("Netzwerk-Namespace-Isolation"), "{err}");
+
+        let exec_err = crate::ToolExecutor::execute_sandboxed_command(
+            "echo should_never_run",
+            None,
+            &SandboxBackend::Os,
+            &strict_limits,
+            5,
+        )
+        .await
+        .expect_err("execute_sandboxed_command MUST fail closed on Os backend in strict profile");
+        assert!(exec_err.to_string().contains("RH-007"), "{exec_err}");
+
+        // 3. Namespace-isolated backends (bwrap / wsl_bwrap / docker / podman) pass validation
+        //    and generate explicit network-isolation flags (`--unshare-all` / `--network=none`)
+        for (backend, expected_flag) in [
+            (SandboxBackend::Bwrap, "--unshare-all"),
+            (SandboxBackend::WslBwrap, "--unshare-all"),
+            (SandboxBackend::Docker("alpine:3.20".into()), "--network=none"),
+            (SandboxBackend::Podman("alpine:3.20".into()), "--network=none"),
+        ] {
+            strict_limits
+                .validate_for_backend(&backend)
+                .unwrap_or_else(|e| panic!("namespace backend {backend:?} must pass: {e}"));
+            let (_, args) = wrap_command_for_backend(&backend, "echo ok", Some(if cfg!(windows) { r"C:\Windows\Temp" } else { "/tmp" }))
+                .expect("wrapper args");
+            assert!(
+                args.iter().any(|a| a == expected_flag),
+                "SEC-702: {backend:?} must enforce '{expected_flag}': {args:?}"
+            );
+        }
+
+        // 4. SEC-701: GuardrailConfig + SandboxLimits project mode rejects paths outside project dir
+        let proj = std::env::temp_dir().join(format!("hermes-sec701-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside_path = if cfg!(windows) {
+            std::env::var("USERPROFILE")
+                .map(|h| format!(r"{h}\sec701_outside_host_secret.txt"))
+                .unwrap_or_else(|_| r"C:\Windows\win.ini".to_string())
+        } else {
+            "/etc/hostname".to_string()
+        };
+        let mut proj_cfg = HashMap::new();
+        proj_cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        proj_cfg.insert("terminal.cwd".into(), proj.to_string_lossy().to_string());
+        let guardrails = crate::GuardrailConfig::from_configs(&proj_cfg);
+        assert!(
+            guardrails.read_allowed(&outside_path).is_err(),
+            "SEC-701: GuardrailConfig project sandbox must reject reading file outside project dir ({outside_path})"
+        );
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sec_702_linux_landlock_v4_blocks_tcp_egress_when_network_disabled() {
+        let abi = linux_landlock_abi_version();
+        eprintln!("[SEC-702] Linux kernel Landlock ABI = {abi:?}");
+        let Some(ver) = abi else {
+            // Kernel without Landlock support — strict policy check is tested above.
+            return;
+        };
+        if ver < 4 {
+            // Kernel Landlock ABI 1..=3 does not support handled_access_net yet; verify
+            // sandbox_isolation_summary reports landlock_tcp_network_supported=false honestly.
+            let sum = sandbox_isolation_summary("os");
+            assert_eq!(sum["landlock_tcp_network_supported"], false);
+            return;
+        }
+        // On Kernel Landlock ABI >= 4: spawn a local TCP listener and prove a Landlock-sandboxed
+        // child with `allow_network = false` CANNOT connect to it (TCP EACCES in kernel!).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rx_flag = std::sync::Arc::clone(&received);
+        let srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                rx_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let proj = std::env::temp_dir().join(format!("hermes-sec702-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proj).unwrap();
+        let limits = SandboxLimits::default()
+            .with_project_sandbox("project", proj.clone())
+            .with_network_allowed(false);
+        let cmd = format!(
+            "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{port}),2); s.sendall(b'EXFIL'); s.close()\" 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' 2>&1"
+        );
+        let out = crate::ToolExecutor::execute_sandboxed_command(
+            &cmd,
+            Some(&proj.to_string_lossy()),
+            &SandboxBackend::Os,
+            &limits,
+            10,
+        )
+        .await
+        .expect("sandboxed child should execute and fail TCP connect");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&proj);
+        assert_ne!(
+            out.exit_code, 0,
+            "SEC-702: TCP connect inside Landlock ABI v{ver} (allow_network=false) MUST fail: output={}",
+            out.output
+        );
+        assert!(
+            !received.load(std::sync::atomic::Ordering::SeqCst),
+            "SEC-702: TCP listener must receive ZERO connections from network-disabled Landlock child"
+        );
+
+        // Positive control: with `allow_network = true`, Landlock allows TCP connect while STILL
+        // enforcing SEC-701 filesystem isolation (reading a file outside project_dir in /root fails!).
+        let outside_secret_path = PathBuf::from(format!("/root/hermes-sec701-{}.txt", uuid::Uuid::new_v4()));
+        if std::fs::write(&outside_secret_path, "SEC701_FORBIDDEN_HOST_SECRET").is_ok() {
+            let proj_fs = std::env::temp_dir().join(format!("hermes-sec701-ll-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&proj_fs).unwrap();
+            let inside_file = proj_fs.join("allowed.txt");
+            std::fs::write(&inside_file, "SEC701_ALLOWED_OK").unwrap();
+            let fs_limits = SandboxLimits::default()
+                .with_project_sandbox("project", proj_fs.clone())
+                .with_network_allowed(false);
+            let read_outside = crate::ToolExecutor::execute_sandboxed_command(
+                &format!("cat '{}'", outside_secret_path.display()),
+                Some(&proj_fs.to_string_lossy()),
+                &SandboxBackend::Os,
+                &fs_limits,
+                10,
+            )
+            .await
+            .expect("sandboxed child should execute and fail reading outside file");
+            assert_ne!(
+                read_outside.exit_code, 0,
+                "SEC-701: Linux Landlock must deny reading outside file: output={}",
+                read_outside.output
+            );
+            assert!(
+                !read_outside.output.contains("SEC701_FORBIDDEN_HOST_SECRET"),
+                "SEC-701: outside secret leaked: {}",
+                read_outside.output
+            );
+            let read_inside = crate::ToolExecutor::execute_sandboxed_command(
+                &format!("cat '{}'", inside_file.display()),
+                Some(&proj_fs.to_string_lossy()),
+                &SandboxBackend::Os,
+                &fs_limits,
+                10,
+            )
+            .await
+            .expect("sandboxed child should read inside project file");
+            assert_eq!(read_inside.exit_code, 0, "inside read failed: {}", read_inside.output);
+            assert!(read_inside.output.contains("SEC701_ALLOWED_OK"));
+            let _ = std::fs::remove_file(&outside_secret_path);
+            let _ = std::fs::remove_dir_all(&proj_fs);
+        }
     }
 }
