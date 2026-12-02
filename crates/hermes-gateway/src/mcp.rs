@@ -1010,16 +1010,19 @@ impl McpManager {
                 let mut inner = std::process::Command::new(cmd);
                 #[cfg(unix)]
                 {
-                    // RH-003 + RH-A04 + RH-A05: Fail-closed process group, 1 GiB RLIMIT_AS,
-                    // RLIMIT_NPROC, minimal Linux Landlock FS (never /home or /root) + ABI v4 TCP block.
+                    // RH-003 + RH-A04 + RH-A05 + RH43-01: Fail-closed process group, 1 GiB RLIMIT_AS,
+                    // RLIMIT_NPROC, minimal Linux Landlock FS (never /home, /root, /run, /opt, /mnt) + ABI v4 TCP block.
                     let mut linux_ro: Vec<PathBuf> = Vec::new();
-                    for sys_dir in [
-                        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc",
-                        "/sys", "/run", "/opt",
-                    ] {
-                        let p = PathBuf::from(sys_dir);
-                        if p.is_dir() {
+                    for sys_path in hermes_tools::sandbox::MINIMAL_LINUX_LANDLOCK_RO_PATHS {
+                        let p = PathBuf::from(sys_path);
+                        if p.exists() {
                             linux_ro.push(p);
+                        }
+                    }
+                    if allow_network {
+                        let resolv = PathBuf::from("/etc/resolv.conf");
+                        if resolv.exists() {
+                            linux_ro.push(resolv);
                         }
                     }
                     for ro in extra_ro_dirs {

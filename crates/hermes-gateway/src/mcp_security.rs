@@ -1000,34 +1000,13 @@ pub fn wrap_mcp_stdio_command_for_backend(
         SandboxBackend::Os => Ok(None),
         SandboxBackend::Bwrap => {
             let mut args = Vec::new();
-            if allow_network {
-                args.extend([
-                    "--unshare-user".to_string(),
-                    "--unshare-pid".to_string(),
-                    "--unshare-ipc".to_string(),
-                    "--unshare-uts".to_string(),
-                    "--unshare-cgroup".to_string(),
-                ]);
-            } else {
-                args.push("--unshare-all".to_string());
+            hermes_tools::sandbox::append_minimal_bwrap_fs_args(&mut args, allow_network);
+            if let Some(rt_root) = hermes_tools::sandbox::bwrap_runtime_ro_root(Path::new(cmd))
+                && rt_root.exists()
+            {
+                let rt_s = rt_root.to_string_lossy().to_string();
+                args.extend(["--ro-bind".to_string(), rt_s.clone(), rt_s]);
             }
-            args.extend([
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
-            ]);
             for ro in extra_ro_dirs {
                 if ro.exists() {
                     let ro_s = std::fs::canonicalize(ro)
@@ -1056,33 +1035,7 @@ pub fn wrap_mcp_stdio_command_for_backend(
                 format!("Fail-Closed (RH-A04): Arbeitsverzeichnis '{work_s}' konnte nicht in einen WSL-Pfad konvertiert werden")
             })?;
             let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
-            if allow_network {
-                args.extend([
-                    "--unshare-user".to_string(),
-                    "--unshare-pid".to_string(),
-                    "--unshare-ipc".to_string(),
-                    "--unshare-uts".to_string(),
-                ]);
-            } else {
-                args.push("--unshare-all".to_string());
-            }
-            args.extend([
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
-            ]);
+            hermes_tools::sandbox::append_minimal_bwrap_fs_args(&mut args, allow_network);
             for ro in extra_ro_dirs {
                 if ro.exists()
                     && let Some(wsl_ro) = windows_path_to_wsl(&ro.to_string_lossy())
@@ -1091,6 +1044,8 @@ pub fn wrap_mcp_stdio_command_for_backend(
                 }
             }
             args.extend([
+                "--dir".to_string(),
+                wsl_work.clone(),
                 "--bind".to_string(),
                 wsl_work.clone(),
                 wsl_work.clone(),
@@ -1525,5 +1480,75 @@ mod tests {
 
         // 7. `mcp.sandbox_image` is HTTP-blocked
         assert!(crate::AppState::is_http_blocked_config_key("mcp.sandbox_image"));
+    }
+
+    #[test]
+    fn rh43_01_mcp_bwrap_never_binds_host_root_and_gates_resolv_conf() {
+        use hermes_tools::sandbox::SandboxBackend;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let (bin, args_no_net) = wrap_mcp_stdio_command_for_backend(
+            &SandboxBackend::Bwrap,
+            "node",
+            &["server.js".to_string()],
+            tmp.path(),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bin, "bwrap");
+        assert!(
+            !args_no_net
+                .windows(3)
+                .any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+            "RH43-01: MCP bwrap must NEVER bind host root `/`: {args_no_net:?}"
+        );
+        for forbidden in ["/mnt", "/media", "/run", "/var", "/opt", "/etc/resolv.conf"] {
+            assert!(
+                !args_no_net.iter().any(|a| a == forbidden),
+                "RH43-01: MCP bwrap (no-net) must not expose {forbidden}: {args_no_net:?}"
+            );
+        }
+
+        let (_, args_net) = wrap_mcp_stdio_command_for_backend(
+            &SandboxBackend::Bwrap,
+            "node",
+            &["server.js".to_string()],
+            tmp.path(),
+            &[],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            args_net.windows(2).any(|w| w == ["--ro-bind-try", "/etc/resolv.conf"]),
+            "MCP bwrap with allow_network=true should mount /etc/resolv.conf"
+        );
+        assert!(
+            !args_net
+                .windows(3)
+                .any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/")
+        );
+
+        #[cfg(windows)]
+        {
+            let (_, wargs) = wrap_mcp_stdio_command_for_backend(
+                &SandboxBackend::WslBwrap,
+                "node",
+                &["server.js".to_string()],
+                tmp.path(),
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                !wargs
+                    .windows(3)
+                    .any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+                "RH43-01: MCP wsl_bwrap must NEVER bind host root `/`: {wargs:?}"
+            );
+        }
     }
 }

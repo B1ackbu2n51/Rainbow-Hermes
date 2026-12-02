@@ -639,34 +639,17 @@ pub fn wrap_plugin_command_for_backend(
         SandboxBackend::Os => None,
         SandboxBackend::Bwrap => {
             let mut args = Vec::new();
-            if allow_network {
-                args.extend([
-                    "--unshare-user".to_string(),
-                    "--unshare-pid".to_string(),
-                    "--unshare-ipc".to_string(),
-                    "--unshare-uts".to_string(),
-                    "--unshare-cgroup".to_string(),
-                ]);
-            } else {
-                args.push("--unshare-all".to_string());
+            hermes_tools::sandbox::append_minimal_bwrap_fs_args(&mut args, allow_network);
+            if let Some(rt_root) = hermes_tools::sandbox::bwrap_runtime_ro_root(interpreter)
+                && rt_root.exists()
+            {
+                let rt_s = rt_root.to_string_lossy().to_string();
+                args.extend(["--ro-bind".to_string(), rt_s.clone(), rt_s]);
             }
-            args.extend([
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
-            ]);
+            if shim.exists() {
+                let shim_ro = canonical_or_owned(shim).to_string_lossy().to_string();
+                args.extend(["--ro-bind".to_string(), shim_ro.clone(), shim_ro]);
+            }
             if let Some(pdir) = plugin_dir {
                 let p_s = canonical_or_owned(pdir).to_string_lossy().to_string();
                 args.extend(["--ro-bind".to_string(), p_s.clone(), p_s]);
@@ -685,6 +668,7 @@ pub fn wrap_plugin_command_for_backend(
                 work_s.clone(),
                 "--chdir".to_string(),
                 work_s,
+                "--".to_string(),
                 interp_s,
                 shim_s,
             ]);
@@ -694,37 +678,31 @@ pub fn wrap_plugin_command_for_backend(
             let wsl_work = hermes_tools::sandbox::windows_path_to_wsl(&work_s)?;
             let wsl_shim = hermes_tools::sandbox::windows_path_to_wsl(&shim_s)?;
             let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
-            if allow_network {
-                args.extend([
-                    "--unshare-user".to_string(),
-                    "--unshare-pid".to_string(),
-                    "--unshare-ipc".to_string(),
-                    "--unshare-uts".to_string(),
-                ]);
-            } else {
-                args.push("--unshare-all".to_string());
+            hermes_tools::sandbox::append_minimal_bwrap_fs_args(&mut args, allow_network);
+            args.extend(["--ro-bind".to_string(), wsl_shim.clone(), wsl_shim.clone()]);
+            if let Some(pdir) = plugin_dir {
+                let p_s = canonical_or_owned(pdir).to_string_lossy().to_string();
+                if let Some(wsl_p) = hermes_tools::sandbox::windows_path_to_wsl(&p_s) {
+                    args.extend(["--ro-bind".to_string(), wsl_p.clone(), wsl_p]);
+                }
+            }
+            for ro in extra_ro_dirs {
+                if ro.exists() {
+                    let ro_s = canonical_or_owned(ro).to_string_lossy().to_string();
+                    if let Some(wsl_ro) = hermes_tools::sandbox::windows_path_to_wsl(&ro_s) {
+                        args.extend(["--ro-bind".to_string(), wsl_ro.clone(), wsl_ro]);
+                    }
+                }
             }
             args.extend([
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
+                "--dir".to_string(),
+                wsl_work.clone(),
                 "--bind".to_string(),
                 wsl_work.clone(),
                 wsl_work.clone(),
                 "--chdir".to_string(),
                 wsl_work,
+                "--".to_string(),
                 "python3".to_string(),
                 wsl_shim,
             ]);
@@ -1100,13 +1078,16 @@ impl ShimClient {
             #[cfg(unix)]
             {
                 let mut linux_ro = allowed_ro.clone();
-                for sys_dir in [
-                    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc", "/sys",
-                    "/run", "/opt",
-                ] {
-                    let p = PathBuf::from(sys_dir);
-                    if p.is_dir() && !linux_ro.contains(&p) {
+                for sys_path in hermes_tools::sandbox::MINIMAL_LINUX_LANDLOCK_RO_PATHS {
+                    let p = PathBuf::from(sys_path);
+                    if p.exists() && !linux_ro.contains(&p) {
                         linux_ro.push(p);
+                    }
+                }
+                if policy.allow_network {
+                    let resolv = PathBuf::from("/etc/resolv.conf");
+                    if resolv.exists() && !linux_ro.contains(&resolv) {
+                        linux_ro.push(resolv);
                     }
                 }
                 // RH-A05: Nur minimale Geräteknoten (/dev/null, /dev/zero, /dev/urandom, /dev/random)
@@ -1912,6 +1893,83 @@ print(json.dumps({"adapter": added_adapter, "general": added_general, "tmp": os.
             na.eq_ignore_ascii_case(nb)
         } else {
             na == nb
+        }
+    }
+
+    #[test]
+    fn rh43_01_plugin_bwrap_never_binds_host_root_and_binds_shim_explicitly() {
+        use hermes_tools::sandbox::SandboxBackend;
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("my_plugin");
+        let work_dir = tmp.path().join("work");
+        let shim = tmp.path().join("bridge_shim.py");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(&shim, "# shim").unwrap();
+
+        let (bin, args) = wrap_plugin_command_for_backend(
+            &SandboxBackend::Bwrap,
+            Path::new("/usr/bin/python3"),
+            &shim,
+            Some(&plugin_dir),
+            &work_dir,
+            &[],
+            false,
+            Some(512),
+            Some(16),
+        )
+        .expect("bwrap wrapper");
+        assert_eq!(bin, "bwrap");
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+            "RH43-01: Plugin bwrap must NEVER bind host root `/`: {args:?}"
+        );
+        for forbidden in ["/mnt", "/media", "/run", "/var", "/opt", "/etc/resolv.conf"] {
+            assert!(
+                !args.iter().any(|a| a == forbidden),
+                "RH43-01: Plugin bwrap must not expose {forbidden}: {args:?}"
+            );
+        }
+        assert!(
+            args.windows(2).any(|w| w[0] == "--ro-bind" && w[1].ends_with("bridge_shim.py")),
+            "Plugin bwrap must explicitly ro-bind bridge_shim.py: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "--ro-bind" && w[1].ends_with("my_plugin")),
+            "Plugin bwrap must explicitly ro-bind plugin_dir: {args:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            let (wbin, wargs) = wrap_plugin_command_for_backend(
+                &SandboxBackend::WslBwrap,
+                Path::new("python3"),
+                &shim,
+                Some(&plugin_dir),
+                &work_dir,
+                &[],
+                false,
+                Some(512),
+                Some(16),
+            )
+            .expect("wsl_bwrap wrapper");
+            assert_eq!(wbin, "wsl.exe");
+            assert!(
+                !wargs
+                    .windows(3)
+                    .any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+                "RH43-01: Plugin wsl_bwrap must NEVER bind host root `/`: {wargs:?}"
+            );
+            assert!(
+                wargs.windows(2).any(|w| w[0] == "--ro-bind" && w[1].ends_with("bridge_shim.py")),
+                "Plugin wsl_bwrap must explicitly ro-bind bridge_shim.py: {wargs:?}"
+            );
+            assert!(
+                wargs.windows(2).any(|w| w[0] == "--ro-bind" && w[1].ends_with("my_plugin")),
+                "Plugin wsl_bwrap must explicitly ro-bind plugin_dir: {wargs:?}"
+            );
         }
     }
 }

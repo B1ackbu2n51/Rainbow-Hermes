@@ -404,6 +404,153 @@ pub fn windows_path_to_wsl(path: &str) -> Option<String> {
     }
 }
 
+/// RH43-01: Minimale, explizite Read-Only-Laufzeitpfade für `bwrap` / `wsl_bwrap`.
+/// Ersetzt pauschales `--ro-bind / /`, sodass `/mnt`, `/media`, `/run`, `/var`, `/opt`,
+/// `/home`, `/root`, `/etc/shadow`, `/etc/ssh` usw. in der Sandbox unsichtbar bleiben.
+pub const MINIMAL_BWRAP_RO_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/etc/alternatives",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/mime.types",
+    "/nix/store",
+];
+
+/// RH43-01: Minimale Read-Only-Pfade für Linux-Landlock-Sandboxes (kein `/run`, `/opt`,
+/// `/mnt`, `/media`, `/var`, `/home`, `/root` und kein pauschales `/etc`).
+pub const MINIMAL_LINUX_LANDLOCK_RO_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/etc/alternatives",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/mime.types",
+    "/proc",
+    "/sys",
+    "/nix/store",
+];
+
+/// RH43-01: Hängt Least-Privilege-`bwrap`-Namespace- und Minimal-Rootfs-Argumente an.
+/// Bindet NIEMALS `/` pauschal ein; `/etc/resolv.conf` wird nur bei `allow_network == true` gemountet.
+pub fn append_minimal_bwrap_fs_args(args: &mut Vec<String>, allow_network: bool) {
+    if allow_network {
+        args.extend([
+            "--unshare-user".to_string(),
+            "--unshare-pid".to_string(),
+            "--unshare-ipc".to_string(),
+            "--unshare-uts".to_string(),
+            "--unshare-cgroup-try".to_string(),
+        ]);
+    } else {
+        args.push("--unshare-all".to_string());
+    }
+    args.extend([
+        "--die-with-parent".to_string(),
+        "--new-session".to_string(),
+    ]);
+    for path in MINIMAL_BWRAP_RO_PATHS {
+        args.extend([
+            "--ro-bind-try".to_string(),
+            (*path).to_string(),
+            (*path).to_string(),
+        ]);
+    }
+    if allow_network {
+        args.extend([
+            "--ro-bind-try".to_string(),
+            "/etc/resolv.conf".to_string(),
+            "/etc/resolv.conf".to_string(),
+        ]);
+    }
+    args.extend([
+        "--dev".to_string(),
+        "/dev".to_string(),
+        "--proc".to_string(),
+        "/proc".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp".to_string(),
+        "--tmpfs".to_string(),
+        "/home".to_string(),
+        "--tmpfs".to_string(),
+        "/root".to_string(),
+    ]);
+}
+
+/// RH43-01: Ermittelt für eine explizite Nicht-System-Laufzeit (z. B. Python-venv oder nvm-Node)
+/// das engste notwendige Read-Only-Verzeichnis, ohne jemals breite System-/User-Wurzeln
+/// (`/`, `/home`, `/root`, `/mnt`, `/media`, `/opt`, `/var`, `/run`, `/etc`, `/tmp`) freizugeben.
+pub fn bwrap_runtime_ro_root(executable: &std::path::Path) -> Option<PathBuf> {
+    let raw_s = executable.to_string_lossy();
+    if !executable.is_absolute() && !raw_s.starts_with('/') {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+    let s = resolved.to_string_lossy();
+    for covered in [
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/lib32/",
+        "/nix/store/",
+    ] {
+        if s.starts_with(covered) {
+            return None;
+        }
+    }
+    let parent = resolved.parent()?;
+    let candidate = if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    let cand_str = candidate.to_string_lossy();
+    let trimmed = cand_str.trim_end_matches('/');
+    const FORBIDDEN_BROAD_ROOTS: &[&str] = &[
+        "", "/", "/home", "/root", "/mnt", "/media", "/opt", "/var", "/run", "/etc", "/tmp",
+        "/srv",
+    ];
+    if FORBIDDEN_BROAD_ROOTS.contains(&trimmed) {
+        return None;
+    }
+    let components: Vec<&str> = trimmed.split('/').filter(|c| !c.is_empty()).collect();
+    if components.len() <= 2
+        && matches!(
+            components.first().copied(),
+            Some("home" | "mnt" | "media" | "run")
+        )
+    {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
 /// Baut eine gehärtete Wrapper-Kommandozeile für `bwrap`, `wsl-bwrap`, `docker` oder `podman`.
 pub fn wrap_command_for_backend(
     backend: &SandboxBackend,
@@ -418,68 +565,26 @@ pub fn wrap_command_for_backend(
         SandboxBackend::Os => None,
         SandboxBackend::WslBwrap => {
             let wsl_dir = windows_path_to_wsl(&abs_dir)?;
-            let args = vec![
-                "--exec".to_string(),
-                "bwrap".to_string(),
-                "--unshare-all".to_string(),
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
+            let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
+            append_minimal_bwrap_fs_args(&mut args, false);
+            args.extend([
+                "--dir".to_string(),
+                wsl_dir.clone(),
                 "--bind".to_string(),
                 wsl_dir.clone(),
                 wsl_dir.clone(),
                 "--chdir".to_string(),
                 wsl_dir,
+                "--".to_string(),
                 "bash".to_string(),
                 "-c".to_string(),
                 cmd.to_string(),
-            ];
+            ]);
             Some(("wsl.exe".to_string(), args))
         }
         SandboxBackend::Bwrap => {
-            let mut args = vec![
-                "--unshare-all".to_string(),
-                "--die-with-parent".to_string(),
-                "--new-session".to_string(),
-                "--ro-bind".to_string(),
-                "/".to_string(),
-                "/".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/root".to_string(),
-                "--tmpfs".to_string(),
-                "/home".to_string(),
-            ];
-            if let Ok(home) = std::env::var("HOME") {
-                let h = home.trim();
-                if h.starts_with('/')
-                    && h != "/"
-                    && !h.starts_with("/home/")
-                    && h != "/home"
-                    && !h.starts_with("/root/")
-                    && h != "/root"
-                {
-                    args.push("--tmpfs".to_string());
-                    args.push(h.to_string());
-                }
-            }
+            let mut args = Vec::new();
+            append_minimal_bwrap_fs_args(&mut args, false);
             args.extend([
                 "--dir".to_string(),
                 abs_dir.clone(),
@@ -488,6 +593,7 @@ pub fn wrap_command_for_backend(
                 abs_dir.clone(),
                 "--chdir".to_string(),
                 abs_dir,
+                "--".to_string(),
                 "bash".to_string(),
                 "-c".to_string(),
                 cmd.to_string(),
@@ -1588,7 +1694,7 @@ pub const MINIMAL_LINUX_RW_DEV_FILES: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 mod linux_landlock {
-    use super::{MINIMAL_LINUX_RW_DEV_FILES, SandboxLimits};
+    use super::{MINIMAL_LINUX_LANDLOCK_RO_PATHS, MINIMAL_LINUX_RW_DEV_FILES, SandboxLimits};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -1615,6 +1721,8 @@ mod linux_landlock {
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     // EXECUTE (1<<0) | READ_FILE (1<<2) | READ_DIR (1<<3) — benötigt, um /bin/bash & Shared-Libs auszuführen.
     const ACCESS_FS_RX: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+    // RH43-01: Reine Datei-RO/RX-Rechte (EXECUTE 1<<0 | READ_FILE 1<<2 — ohne Directory-Bit READ_DIR).
+    const ACCESS_FS_FILE_RX: u64 = (1 << 0) | (1 << 2);
     // RH-A05: Reine Datei-/Device-RW-Rechte (WRITE_FILE 1<<1 | READ_FILE 1<<2 — keine Directory-Bits,
     // sonst lehnt der Linux-Kernel Charaktergeräte wie /dev/null mit EINVAL ab).
     const ACCESS_FS_FILE_RW: u64 = (1 << 1) | (1 << 2);
@@ -1645,6 +1753,7 @@ mod linux_landlock {
     /// Vor dem `fork()`/`pre_exec()` allokierte Pfadliste — `apply_in_child()` ist strikt async-signal-safe.
     pub struct PreparedLandlock {
         ro_cstrs: Vec<CString>,
+        ro_file_cstrs: Vec<CString>,
         rw_cstrs: Vec<CString>,
         rw_file_cstrs: Vec<CString>,
         block_tcp_network: bool,
@@ -1657,9 +1766,15 @@ mod linux_landlock {
             block_tcp_network: bool,
         ) -> Self {
             let mut ro_cstrs = Vec::with_capacity(ro_dirs.len());
+            let mut ro_file_cstrs = Vec::new();
             for p in ro_dirs {
-                if let Ok(cs) = CString::new(p.as_os_str().as_bytes()) {
+                let Ok(cs) = CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                if p.is_dir() {
                     ro_cstrs.push(cs);
+                } else if p.exists() {
+                    ro_file_cstrs.push(cs);
                 }
             }
             let mut rw_cstrs = Vec::with_capacity(rw_paths.len());
@@ -1676,6 +1791,7 @@ mod linux_landlock {
             }
             Self {
                 ro_cstrs,
+                ro_file_cstrs,
                 rw_cstrs,
                 rw_file_cstrs,
                 block_tcp_network,
@@ -1694,17 +1810,26 @@ mod linux_landlock {
             if !canon_proj.is_dir() {
                 return None;
             }
-            // System-Pfade nur lesend + ausführbar (niemals /home oder /root!).
+            // RH43-01: Nur minimale System-Laufzeitpfade RO/RX (kein /home, /root, /run, /opt, /mnt, /media, /etc/shadow).
             let mut ro_cstrs = Vec::new();
-            for sys_dir in [
-                "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc", "/sys",
-                "/run",
-            ] {
-                let p = Path::new(sys_dir);
-                if p.is_dir()
-                    && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
-                {
+            let mut ro_file_cstrs = Vec::new();
+            for sys_path in MINIMAL_LINUX_LANDLOCK_RO_PATHS {
+                let p = Path::new(sys_path);
+                let Ok(cs) = CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                if p.is_dir() {
                     ro_cstrs.push(cs);
+                } else if p.exists() {
+                    ro_file_cstrs.push(cs);
+                }
+            }
+            if limits.allow_network {
+                let resolv = Path::new("/etc/resolv.conf");
+                if resolv.exists()
+                    && let Ok(cs) = CString::new(resolv.as_os_str().as_bytes())
+                {
+                    ro_file_cstrs.push(cs);
                 }
             }
             // Projektverzeichnis + temporäre Pfade lesend+schreibend; RH-A05: nur minimale /dev-Knoten
@@ -1732,6 +1857,7 @@ mod linux_landlock {
             }
             Some(Self {
                 ro_cstrs,
+                ro_file_cstrs,
                 rw_cstrs,
                 rw_file_cstrs,
                 block_tcp_network: !limits.allow_network,
@@ -1814,6 +1940,7 @@ mod linux_landlock {
             };
 
             if !add_list(&self.ro_cstrs, ACCESS_FS_RX)
+                || !add_list(&self.ro_file_cstrs, ACCESS_FS_FILE_RX)
                 || !add_list(&self.rw_cstrs, ACCESS_FS_RW_V1)
                 || !add_list(&self.rw_file_cstrs, ACCESS_FS_FILE_RW)
             {
@@ -2722,6 +2849,115 @@ mod tests {
                 shm_res.output
             );
         }
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn rh43_01_bwrap_uses_minimal_mounts_never_binds_root_and_hides_opt_var_run_mnt() {
+        let proj = std::env::temp_dir().join(format!("hermes-rh43-01-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&proj);
+        let proj_str = proj.to_string_lossy().to_string();
+
+        // 1. Shell `bwrap` wrapper MUST NEVER emit `--ro-bind / /` or expose `/mnt`, `/media`, `/run`, `/var`, `/opt`
+        let (bin, args) = wrap_command_for_backend(&SandboxBackend::Bwrap, "echo ok", Some(&proj_str))
+            .expect("bwrap wrapper");
+        assert_eq!(bin, "bwrap");
+        assert!(
+            !args.windows(3).any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+            "RH43-01: bwrap must NEVER bind host root `/`: {args:?}"
+        );
+        for forbidden in ["/mnt", "/media", "/run", "/var", "/opt", "/etc/shadow", "/etc/ssh"] {
+            assert!(
+                !args.windows(2).any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try" || w[0] == "--bind") && w[1] == forbidden),
+                "RH43-01: bwrap must not bind sensitive host path {forbidden}: {args:?}"
+            );
+        }
+        assert!(args.windows(2).any(|w| w == ["--ro-bind-try", "/usr"]));
+        assert!(args.contains(&"--unshare-all".to_string()));
+        assert!(!args.iter().any(|a| a == "/etc/resolv.conf"));
+
+        // 2. `bwrap_runtime_ro_root` allows tight custom runtime roots and refuses broad host roots
+        assert_eq!(
+            bwrap_runtime_ro_root(Path::new("/usr/bin/python3")),
+            None,
+            "/usr is already mounted RO"
+        );
+        assert_eq!(
+            bwrap_runtime_ro_root(Path::new("/home/alice/.hermes/venv/bin/python3")),
+            Some(PathBuf::from("/home/alice/.hermes/venv"))
+        );
+        for broad in ["/home/alice/python", "/opt/python", "/mnt/c/python", "/var/python", "/run/python"] {
+            assert_eq!(
+                bwrap_runtime_ro_root(Path::new(broad)),
+                None,
+                "RH43-01: must refuse broad runtime root for {broad}"
+            );
+        }
+
+        // 3. `wsl_bwrap` wrapper on Windows paths also NEVER binds `/`
+        #[cfg(windows)]
+        {
+            let (wbin, wargs) =
+                wrap_command_for_backend(&SandboxBackend::WslBwrap, "echo ok", Some(&proj_str))
+                    .expect("wsl_bwrap wrapper");
+            assert_eq!(wbin, "wsl.exe");
+            assert!(
+                !wargs.windows(3).any(|w| (w[0] == "--ro-bind" || w[0] == "--ro-bind-try") && w[1] == "/"),
+                "RH43-01: wsl_bwrap must NEVER bind host root `/`: {wargs:?}"
+            );
+        }
+
+        // 4. Live Linux dynamic proof: if `bwrap` can run in this environment, verify a real host-readable
+        //    file outside `/home` and `/root` (e.g. `/var/tmp/...` and `/opt/...`) is invisible inside `bwrap`!
+        #[cfg(target_os = "linux")]
+        {
+            let bwrap_usable = std::process::Command::new("bwrap")
+                .args(["--unshare-all", "--ro-bind-try", "/usr", "/usr", "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--", "true"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if bwrap_usable {
+                let work_file = proj.join("allowed.txt");
+                std::fs::write(&work_file, "WORK_ALLOWED").unwrap();
+                let var_secret = PathBuf::from(format!("/var/tmp/rh43_01_secret_{}.txt", uuid::Uuid::new_v4()));
+                std::fs::write(&var_secret, "HOST_VAR_SECRET").unwrap();
+                let opt_secret = PathBuf::from(format!("/opt/rh43_01_secret_{}.txt", uuid::Uuid::new_v4()));
+                let opt_created = std::fs::write(&opt_secret, "HOST_OPT_SECRET").is_ok();
+
+                let probe_cmd = if opt_created {
+                    format!(
+                        "cat '{}' && ! test -e '{}' && ! test -e '{}' && ! test -e /mnt && ! test -e /run && ! test -e /etc/shadow",
+                        work_file.display(),
+                        var_secret.display(),
+                        opt_secret.display(),
+                    )
+                } else {
+                    format!(
+                        "cat '{}' && ! test -e '{}' && ! test -e /mnt && ! test -e /run && ! test -e /etc/shadow",
+                        work_file.display(),
+                        var_secret.display(),
+                    )
+                };
+                let (exec_bin, exec_args) =
+                    wrap_command_for_backend(&SandboxBackend::Bwrap, &probe_cmd, Some(&proj_str))
+                        .expect("bwrap probe");
+                let out = std::process::Command::new(&exec_bin)
+                    .args(&exec_args)
+                    .output()
+                    .expect("run live bwrap probe");
+                let _ = std::fs::remove_file(&var_secret);
+                if opt_created {
+                    let _ = std::fs::remove_file(&opt_secret);
+                }
+                assert!(
+                    out.status.success(),
+                    "RH43-01 live bwrap isolation failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("WORK_ALLOWED"));
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&proj);
     }
 }
