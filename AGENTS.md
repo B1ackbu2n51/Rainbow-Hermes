@@ -24,13 +24,13 @@ Two invariants shape every design decision:
 ## Development Environment
 
 <!-- os:windows -->
-- **Canonical build & deploy** (Windows host, repo root): `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), syncs payload into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys to `.\bin\` & `%LOCALAPPDATA%\rusty-hermes\bin\` with Ed25519-signed `SHA256SUMS.txt`. `build-linux.ps1` builds `.deb` + installer into `.\bin\linux\` via Docker.
+- **Canonical build & deploy** (Windows host, repo root): `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard` and `.\build-linux.ps1 -Variant Standard`. `build.ps1` compiles via MinGW (`x86_64-pc-windows-gnu`), syncs payload into `crates/hermes-installer/payload/`, rebuilds `hermes-installer.exe`, and deploys to `.\bin\` & `%LOCALAPPDATA%\Rusty_Hermes\bin\` with Ed25519-signed `SHA256SUMS.txt`. `build-linux.ps1` builds `.deb` + installer into `.\bin\linux\` via Docker.
 - **Isolated tests:** use `tempfile::tempdir()` + `StateDb::open_at(...)` or `RUSTY_HERMES_STATE_ROOT`; never mutate `%LOCALAPPDATA%\rusty-hermes\` or `default-state/*.db*`.
 <!-- /os:windows -->
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,595` tests, `0` macros), `hermes-dev-tools security-report`, `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,602` tests, `0` macros), `hermes-dev-tools security-report`, `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 

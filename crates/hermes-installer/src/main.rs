@@ -16,19 +16,22 @@ use std::process::Command;
 mod gui;
 
 pub(crate) use hermes_installer::{
-    APP_VERSION, InstallerArgs, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
-    canonicalize_install_dir, cli_bin_name, desktop_bin_name, detect_prompt_guard_models,
-    ensure_no_symlink_components, extract_exe_from_command_line, graphify_venv_bin,
-    install_binaries_atomic, install_timestamp_tag, is_valid_existing_install_dir,
-    make_reinstall_backup_dir, normalize_prompt_guard_variant, parse_args,
-    parse_node_version_output, should_overwrite_on_reinstall, should_skip_bundled_artifact,
-    state_dest, validate_remote_server_url, validate_remote_token, voice_venv_dir,
-    voice_venv_python,
+    APP_VERSION, InstallerArgs, KNOWN_UNINSTALL_FILES, PIPER_VOICE_JSON_SHA256,
+    PIPER_VOICE_ONNX_SHA256, canonicalize_install_dir, cleanup_stale_old_binaries, cli_bin_name,
+    desktop_bin_name, detect_prompt_guard_models, ensure_no_symlink_components,
+    extract_exe_from_command_line, graphify_venv_bin, install_binaries_atomic,
+    install_timestamp_tag, is_safe_purge_state_dir, is_safe_uninstall_dir,
+    is_valid_existing_install_dir, make_reinstall_backup_dir, normalize_prompt_guard_variant,
+    parse_args, parse_node_version_output, should_overwrite_on_reinstall,
+    should_skip_bundled_artifact, state_dest, strip_windows_verbatim_prefix, uninstaller_bin_name,
+    validate_remote_server_url, validate_remote_token, voice_venv_dir, voice_venv_python,
 };
 #[cfg(any(windows, test))]
-pub(crate) use hermes_installer::{escape_ps_single_quoted, strip_windows_verbatim_prefix};
+pub(crate) use hermes_installer::{escape_ps_single_quoted, remove_dir_from_path_list};
 #[cfg_attr(windows, allow(unused_imports))]
-pub(crate) use hermes_installer::{render_linux_desktop_entry, upsert_shell_path_block};
+pub(crate) use hermes_installer::{
+    remove_shell_path_block, render_linux_desktop_entry, upsert_shell_path_block,
+};
 
 /// Embedded payloads written out during install; each entry is (target file name, bytes),
 /// with aliases reusing the same binary bytes under a second name.
@@ -73,9 +76,9 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../hermes-desktop/icons/128x128.p
 // Default-State-Bundle (default-state/) — von build.rs generiert.
 include!(concat!(env!("OUT_DIR"), "/state_files.rs"));
 
-/// Entry point: either remote-support mode (--remote-token) or a local offline install into
-/// %LOCALAPPDATA%\rusty-hermes\bin (or --dir).
-/// Nativer Rusty Hermes Windows Setup Installer & Remote Client Launcher
+/// Entry point: remote-support mode (`--remote-token`), uninstall mode (`--uninstall` or
+/// launched as `hermes-uninstaller[.exe]`), or a local offline install into
+/// `%LOCALAPPDATA%\Rusty_Hermes\bin` (or `--dir`).
 pub(crate) struct InstallConfig {
     pub install_dir: PathBuf,
     pub state_root_override: Option<PathBuf>,
@@ -105,8 +108,35 @@ pub(crate) struct InstallSummary {
     pub backup_dir: Option<PathBuf>,
 }
 
+pub(crate) struct UninstallConfig {
+    pub install_dir: PathBuf,
+    pub state_root: PathBuf,
+    pub purge_data: bool,
+    pub skip_os_registration: bool,
+}
+
+pub(crate) struct UninstallSummary {
+    pub install_dir: PathBuf,
+    pub removed_files: usize,
+    pub removed_dirs: usize,
+    pub purged_state_root: bool,
+    pub scheduled_self_delete: bool,
+    pub preserved_state_root: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+pub(crate) const WIN_UNINSTALL_REG_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyHermes";
+
 #[cfg(windows)]
 pub(crate) fn default_install_dir() -> PathBuf {
+    env::var("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("Rusty_Hermes").join("bin"))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Rusty_Hermes\bin"))
+}
+
+#[cfg(windows)]
+fn legacy_default_install_dir() -> PathBuf {
     env::var("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("rusty-hermes").join("bin"))
         .unwrap_or_else(|_| PathBuf::from(r"C:\rusty-hermes\bin"))
@@ -164,6 +194,30 @@ pub(crate) fn detect_existing_install_dir() -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
+        // 1. Check Apps & Features Uninstall registration (`InstallLocation`)
+        if let Ok(out) = spawn_silent_command("reg")
+            .args(["query", WIN_UNINSTALL_REG_KEY, "/v", "InstallLocation"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(pos) = line.find("REG_SZ") {
+                    let value = line[pos + "REG_SZ".len()..].trim();
+                    let p = PathBuf::from(value);
+                    if is_valid_existing_install_dir(&p) {
+                        return Some(strip_windows_verbatim_prefix(p));
+                    }
+                }
+            }
+        }
+        // 2. Canonical default path (`%LOCALAPPDATA%\Rusty_Hermes\bin`)
+        let def = default_install_dir();
+        if is_valid_existing_install_dir(&def) {
+            return Some(def);
+        }
+        // 3. Protocol handler registration (`hermes://`)
         if let Ok(out) = spawn_silent_command("reg")
             .args([
                 "query",
@@ -187,9 +241,10 @@ pub(crate) fn detect_existing_install_dir() -> Option<PathBuf> {
                 }
             }
         }
-        let def = default_install_dir();
-        if is_valid_existing_install_dir(&def) {
-            return Some(def);
+        // 4. Legacy `%LOCALAPPDATA%\rusty-hermes\bin` path
+        let legacy = legacy_default_install_dir();
+        if is_valid_existing_install_dir(&legacy) {
+            return Some(legacy);
         }
         for exe in windows_where_paths("hermes-desktop.exe") {
             if let Some(parent) = exe.parent()
@@ -378,7 +433,21 @@ pub(crate) fn perform_install(
     // ── 4. Optionale Analyse- & Laufzeit-Tools (Python, Node.js, Wireshark & Ghidra) ─
     setup_optional_tools(&state_root, &install_dir, cfg, on_progress);
 
-    // ── 5. Desktop-Shortcut / .desktop Starter (best-effort) ────────────────
+    // ── 4b. Uninstaller-Kopie (`hermes-uninstaller[.exe]`) in `install_dir` bereitstellen ─
+    let uninstaller_exe = install_dir.join(uninstaller_bin_name());
+    if let Err(e) = provision_uninstaller_copy(&install_dir, &uninstaller_exe) {
+        on_progress(
+            95,
+            &format!("⚠ Uninstaller-Kopie übersprungen: {e}"),
+        );
+    } else {
+        on_progress(
+            95,
+            &format!("✔ Uninstaller bereitgestellt: {}", uninstaller_exe.display()),
+        );
+    }
+
+    // ── 5. Desktop-Shortcut, Startmenü & Windows Apps-&-Features Registrierung ──
     let desktop_exe = install_dir.join(desktop_bin_name());
     let workspace_dir = state_root.join("workspace");
     let _ = fs::create_dir_all(&workspace_dir);
@@ -388,10 +457,24 @@ pub(crate) fn perform_install(
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| workspace_dir.clone());
-    if cfg.create_shortcut {
+    let skip_os_reg = should_skip_os_registration(cfg.state_root_override.is_some());
+    if cfg.create_shortcut && !skip_os_reg {
         match create_desktop_shortcut(&desktop_exe, &shortcut_wd) {
             Ok(path) => on_progress(96, &format!("✔ Desktop-Verknüpfung: {}", path.display())),
             Err(e) => on_progress(96, &format!("⚠ Desktop-Verknüpfung übersprungen: {e}")),
+        }
+    }
+    #[cfg(windows)]
+    if !skip_os_reg {
+        if cfg.create_shortcut {
+            match create_windows_start_menu_shortcuts(&desktop_exe, &uninstaller_exe, &shortcut_wd) {
+                Ok(dir) => on_progress(97, &format!("✔ Startmenü-Einträge: {}", dir.display())),
+                Err(e) => on_progress(97, &format!("⚠ Startmenü-Einträge übersprungen: {e}")),
+            }
+        }
+        match register_windows_uninstall_entry(&install_dir, &desktop_exe, &uninstaller_exe, total_bytes) {
+            Ok(()) => on_progress(98, "✔ Windows \"Apps & Features\" Deinstallation registriert."),
+            Err(e) => on_progress(98, &format!("⚠ Apps-&-Features Registrierung übersprungen: {e}")),
         }
     }
 
@@ -412,6 +495,545 @@ pub(crate) fn perform_install(
         cleaned_old_files,
         backup_dir,
     })
+}
+
+fn should_skip_os_registration(has_state_override: bool) -> bool {
+    has_state_override
+        || env::var("RUSTY_HERMES_SKIP_OS_REG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn provision_uninstaller_copy(install_dir: &Path, dest: &Path) -> Result<()> {
+    let self_exe = env::current_exe().context("current_exe nicht ermittelbar")?;
+    ensure_no_symlink_components(install_dir, dest)?;
+    let same_file = match (fs::canonicalize(&self_exe), fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same_file {
+        return Ok(());
+    }
+    let tmp = install_dir.join(format!(
+        "{}.tmp.{}",
+        uninstaller_bin_name(),
+        std::process::id()
+    ));
+    ensure_no_symlink_components(install_dir, &tmp)?;
+    fs::copy(&self_exe, &tmp)
+        .with_context(|| format!("Konnte Uninstaller-Kopie nicht schreiben: {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp, dest).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("Konnte {} nicht nach {} verschieben", tmp.display(), dest.display())
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn start_menu_programs_dir() -> Option<PathBuf> {
+    env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|ad| {
+            PathBuf::from(ad)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Rusty Hermes")
+        })
+}
+
+#[cfg(windows)]
+fn create_windows_start_menu_shortcuts(
+    desktop_exe: &Path,
+    uninstaller_exe: &Path,
+    working_dir: &Path,
+) -> Result<PathBuf> {
+    let sm_dir = start_menu_programs_dir().context("Startmenü-Verzeichnis nicht gefunden")?;
+    fs::create_dir_all(&sm_dir)?;
+    let app_lnk = sm_dir.join("Rusty Hermes.lnk");
+    let uninst_lnk = sm_dir.join("Rusty Hermes deinstallieren.lnk");
+    let esc = |p: &Path| escape_ps_single_quoted(&p.display().to_string());
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell;\
+         $s1 = $ws.CreateShortcut('{}');\
+         $s1.TargetPath = '{}';\
+         $s1.WorkingDirectory = '{}';\
+         $s1.Description = 'Rainbow Hermes (Rusty Hermes) Desktop App';\
+         $s1.Save();\
+         $s2 = $ws.CreateShortcut('{}');\
+         $s2.TargetPath = '{}';\
+         $s2.Arguments = '--uninstall';\
+         $s2.WorkingDirectory = '{}';\
+         $s2.Description = 'Rainbow Hermes (Rusty Hermes) deinstallieren';\
+         $s2.Save()",
+        esc(&app_lnk),
+        esc(desktop_exe),
+        esc(working_dir),
+        esc(&uninst_lnk),
+        esc(uninstaller_exe),
+        esc(working_dir)
+    );
+    let out = spawn_silent_command("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("PowerShell nicht verfügbar")?;
+    if !out.status.success() {
+        anyhow::bail!(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(sm_dir)
+}
+
+#[cfg(windows)]
+fn register_windows_uninstall_entry(
+    install_dir: &Path,
+    desktop_exe: &Path,
+    uninstaller_exe: &Path,
+    total_bytes: u64,
+) -> Result<()> {
+    let install_loc = strip_windows_verbatim_prefix(install_dir.to_path_buf())
+        .display()
+        .to_string();
+    let display_icon = format!(
+        "{},0",
+        strip_windows_verbatim_prefix(desktop_exe.to_path_buf()).display()
+    );
+    let uninst_path = strip_windows_verbatim_prefix(uninstaller_exe.to_path_buf())
+        .display()
+        .to_string();
+    let uninstall_cmd = format!("\"{uninst_path}\" --uninstall");
+    let quiet_uninstall_cmd = format!("\"{uninst_path}\" --uninstall --cli --yes");
+    let est_kb = (total_bytes / 1024).max(1).to_string();
+
+    let reg_sz_entries: &[(&str, &str)] = &[
+        ("DisplayName", "Rainbow Hermes (Rusty Hermes)"),
+        ("DisplayVersion", APP_VERSION),
+        ("Publisher", "B1ackbu2n51"),
+        ("InstallLocation", &install_loc),
+        ("DisplayIcon", &display_icon),
+        ("UninstallString", &uninstall_cmd),
+        ("QuietUninstallString", &quiet_uninstall_cmd),
+        ("URLInfoAbout", "https://github.com/B1ackbu2n51/Rainbow-Hermes"),
+    ];
+    for (name, val) in reg_sz_entries {
+        let out = spawn_silent_command("reg")
+            .args(["add", WIN_UNINSTALL_REG_KEY, "/v", name, "/t", "REG_SZ", "/d", val, "/f"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("reg.exe nicht verfügbar")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "reg add {name} fehlgeschlagen: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    for (name, val) in [("EstimatedSize", est_kb.as_str()), ("NoModify", "1"), ("NoRepair", "0")] {
+        let _ = spawn_silent_command("reg")
+            .args(["add", WIN_UNINSTALL_REG_KEY, "/v", name, "/t", "REG_DWORD", "/d", val, "/f"])
+            .stdin(std::process::Stdio::null())
+            .output();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn stop_running_hermes_in_dir(install_dir: &Path, on_progress: &mut dyn FnMut(u8, &str)) {
+    let dir_clean = strip_windows_verbatim_prefix(install_dir.to_path_buf());
+    let esc_dir = escape_ps_single_quoted(&dir_clean.display().to_string());
+    let my_pid = std::process::id();
+    let script = format!(
+        "$dir = '{}'.TrimEnd('\\').ToLowerInvariant(); \
+         $procs = Get-CimInstance Win32_Process | Where-Object {{ \
+             $_.ProcessId -ne {my_pid} -and $_.ExecutablePath -and \
+             $_.ExecutablePath.ToLowerInvariant().StartsWith($dir + '\\') \
+         }}; \
+         foreach ($p in $procs) {{ \
+             try {{ Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }} catch {{}} \
+         }}; \
+         if ($procs) {{ Write-Output ('STOPPED=' + @($procs).Count) }}",
+        esc_dir
+    );
+    if let Ok(out) = spawn_silent_command("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("STOPPED=") {
+            on_progress(
+                15,
+                "✔ Laufende Rusty-Hermes-Prozesse im Zielordner beendet.",
+            );
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_running_hermes_in_dir(_install_dir: &Path, _on_progress: &mut dyn FnMut(u8, &str)) {}
+
+#[cfg(windows)]
+fn remove_windows_user_path_entry(install_dir: &Path) -> bool {
+    let out = match spawn_silent_command("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    let current = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (updated, changed) = remove_dir_from_path_list(&current, install_dir, ';');
+    if !changed {
+        return false;
+    }
+    let esc_new = escape_ps_single_quoted(&updated);
+    let set_cmd = format!(
+        "[Environment]::SetEnvironmentVariable('Path', '{}', 'User')",
+        esc_new
+    );
+    spawn_silent_command("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &set_cmd])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(windows)]
+fn schedule_windows_self_delete(self_exe: &Path, install_dir: &Path) {
+    let self_s = strip_windows_verbatim_prefix(self_exe.to_path_buf())
+        .display()
+        .to_string();
+    let dir_s = strip_windows_verbatim_prefix(install_dir.to_path_buf())
+        .display()
+        .to_string();
+    let parent_rm = install_dir
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Rusty_Hermes") || n.eq_ignore_ascii_case("rusty-hermes"))
+        })
+        .map(|p| {
+            let ps = strip_windows_verbatim_prefix(p.to_path_buf())
+                .display()
+                .to_string();
+            format!(" & rmdir \"{ps}\" 2>nul")
+        })
+        .unwrap_or_default();
+    let batch = format!(
+        "ping 127.0.0.1 -n 3 >nul & del /F /Q \"{self_s}\" 2>nul & rmdir \"{dir_s}\" 2>nul{parent_rm}"
+    );
+    let _ = spawn_silent_command("cmd")
+        .args(["/C", &batch])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Cleanly removes installed Rusty Hermes binaries, shortcuts, PATH/OS registrations,
+/// and (only if `cfg.purge_data == true`) the user state directory (`hermes.db`, profiles, models).
+pub(crate) fn perform_uninstall(
+    cfg: &UninstallConfig,
+    on_progress: &mut dyn FnMut(u8, &str),
+) -> Result<UninstallSummary> {
+    let install_dir = strip_windows_verbatim_prefix(cfg.install_dir.clone());
+    if !is_safe_uninstall_dir(&install_dir) {
+        anyhow::bail!(
+            "Sicherheitsabbruch: '{}' ist kein zulässiges Deinstallationsverzeichnis (System- oder Profil-Stammordner geschützt).",
+            install_dir.display()
+        );
+    }
+
+    on_progress(
+        5,
+        &format!("Starte Deinstallation aus: {}", install_dir.display()),
+    );
+
+    if install_dir.is_dir() {
+        stop_running_hermes_in_dir(&install_dir, on_progress);
+    }
+
+    let self_exe_canon = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+    let mut scheduled_self_delete = false;
+    #[cfg_attr(not(windows), allow(unused_variables, unused_assignments))]
+    let mut self_exe_for_cleanup: Option<PathBuf> = None;
+
+    if install_dir.is_dir() {
+        on_progress(30, "Entferne installierte Programmdateien…");
+        removed_files += cleanup_stale_old_binaries(&install_dir);
+
+        for name in KNOWN_UNINSTALL_FILES {
+            let target = install_dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Some(ref self_c) = self_exe_canon
+                && let Ok(t_c) = fs::canonicalize(&target)
+                && *self_c == t_c
+            {
+                scheduled_self_delete = true;
+                self_exe_for_cleanup = Some(target);
+                continue;
+            }
+            if meta.is_file() && fs::remove_file(&target).is_ok() {
+                removed_files += 1;
+            }
+        }
+
+        // Remove bundled plugins directory inside install_dir (only if not a symlink)
+        let plugins_dir = install_dir.join("plugins");
+        if let Ok(meta) = fs::symlink_metadata(&plugins_dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && ensure_no_symlink_components(&install_dir, &plugins_dir).is_ok()
+            && fs::remove_dir_all(&plugins_dir).is_ok()
+        {
+            removed_dirs += 1;
+        }
+
+        // Remove empty install_dir (and empty parent `Rusty_Hermes` / `rusty-hermes` if applicable)
+        if !scheduled_self_delete && fs::remove_dir(&install_dir).is_ok() {
+            removed_dirs += 1;
+            if let Some(parent) = install_dir.parent()
+                && parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.eq_ignore_ascii_case("Rusty_Hermes")
+                            || n.eq_ignore_ascii_case("rusty-hermes")
+                    })
+                && fs::remove_dir(parent).is_ok()
+            {
+                removed_dirs += 1;
+            }
+        }
+        on_progress(
+            55,
+            &format!("✔ {removed_files} Programmdatei(en) entfernt."),
+        );
+    } else {
+        on_progress(
+            55,
+            &format!("ℹ Installationsordner nicht vorhanden: {}", install_dir.display()),
+        );
+    }
+
+    // ── OS Integration Cleanup (Shortcuts, Start Menu, Registry, PATH) ──────
+    if !cfg.skip_os_registration {
+        #[cfg(windows)]
+        {
+            if let Some(desktop) = desktop_dir() {
+                let lnk = desktop.join("Rusty Hermes.lnk");
+                if lnk.is_file() && fs::remove_file(&lnk).is_ok() {
+                    removed_files += 1;
+                    on_progress(65, &format!("✔ Desktop-Verknüpfung entfernt: {}", lnk.display()));
+                }
+            }
+            if let Some(sm_dir) = start_menu_programs_dir()
+                && sm_dir.is_dir()
+                && fs::remove_dir_all(&sm_dir).is_ok()
+            {
+                removed_dirs += 1;
+                on_progress(70, &format!("✔ Startmenü-Ordner entfernt: {}", sm_dir.display()));
+            }
+            let _ = spawn_silent_command("reg")
+                .args(["delete", WIN_UNINSTALL_REG_KEY, "/f"])
+                .stdin(std::process::Stdio::null())
+                .output();
+            on_progress(75, "✔ Windows \"Apps & Features\"-Eintrag entfernt.");
+            if remove_windows_user_path_entry(&install_dir) {
+                on_progress(80, "✔ Eintrag aus Benutzer-PATH entfernt.");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(data_home) = xdg_data_home() {
+                for p in [
+                    data_home.join("applications").join("rusty-hermes.desktop"),
+                    data_home
+                        .join("icons")
+                        .join("hicolor")
+                        .join("128x128")
+                        .join("apps")
+                        .join("rusty-hermes.png"),
+                ] {
+                    if p.is_file() && fs::remove_file(&p).is_ok() {
+                        removed_files += 1;
+                    }
+                }
+            }
+            if let Ok(home) = env::var("HOME")
+                && !home.trim().is_empty()
+            {
+                let home_dir = PathBuf::from(home.trim());
+                let desk_copy = home_dir.join("Desktop").join("rusty-hermes.desktop");
+                if desk_copy.is_file() && fs::remove_file(&desk_copy).is_ok() {
+                    removed_files += 1;
+                }
+                for rc_name in [".profile", ".bashrc", ".zshrc"] {
+                    let rc_path = home_dir.join(rc_name);
+                    if let Ok(content) = fs::read_to_string(&rc_path) {
+                        let cleaned = remove_shell_path_block(&content);
+                        if cleaned != content {
+                            let _ = fs::write(&rc_path, cleaned);
+                        }
+                    }
+                }
+            }
+            on_progress(80, "✔ Linux .desktop-Starter & Shell-PATH-Block bereinigt.");
+        }
+    }
+
+    // ── Optional User-Data Purge (`--purge-data`) ───────────────────────────
+    let mut purged_state_root = false;
+    let mut preserved_state_root = None;
+    if cfg.purge_data {
+        let state_clean = strip_windows_verbatim_prefix(cfg.state_root.clone());
+        if !is_safe_purge_state_dir(&state_clean) {
+            anyhow::bail!(
+                "Sicherheitsabbruch: '{}' darf nicht automatisch gelöscht werden (muss ein gültiger Hermes-Datenordner sein).",
+                state_clean.display()
+            );
+        }
+        if state_clean.is_dir() {
+            fs::remove_dir_all(&state_clean).with_context(|| {
+                format!(
+                    "Konnte Benutzerdatenordner nicht vollständig entfernen: {}",
+                    state_clean.display()
+                )
+            })?;
+            purged_state_root = true;
+            removed_dirs += 1;
+            on_progress(
+                94,
+                &format!("✔ Benutzerdaten, DB & Modelle entfernt: {}", state_clean.display()),
+            );
+        }
+    } else if cfg.state_root.exists() {
+        preserved_state_root = Some(cfg.state_root.clone());
+        on_progress(
+            94,
+            &format!(
+                "ℹ Benutzerdaten (Chats, hermes.db, Profile, Modelle) erhalten unter: {}",
+                cfg.state_root.display()
+            ),
+        );
+    }
+
+    #[cfg(windows)]
+    if scheduled_self_delete
+        && let Some(ref self_target) = self_exe_for_cleanup
+    {
+        schedule_windows_self_delete(self_target, &install_dir);
+        on_progress(
+            98,
+            "ℹ Selbstbereinigung von hermes-uninstaller.exe nach Beendigung geplant.",
+        );
+    }
+
+    on_progress(100, "✔ Deinstallation abgeschlossen.");
+
+    Ok(UninstallSummary {
+        install_dir,
+        removed_files,
+        removed_dirs,
+        purged_state_root,
+        scheduled_self_delete,
+        preserved_state_root,
+    })
+}
+
+fn run_cli_uninstall(cli: &InstallerArgs) -> Result<()> {
+    println!("{}", "==========================================".yellow());
+    println!(
+        "{}",
+        format!("   ☤ Rusty Hermes v{APP_VERSION} - Uninstaller ")
+            .bold()
+            .yellow()
+    );
+    println!("{}", "==========================================".yellow());
+
+    let (detected_dir, _) = preferred_install_dir();
+    let install_dir = cli.install_dir.clone().unwrap_or(detected_dir);
+    let state_root = default_state_root();
+
+    println!("Installationsordner : {}", install_dir.display());
+    if cli.purge_data {
+        println!(
+            "Benutzerdaten       : {} {}",
+            state_root.display(),
+            "(WERDEN GELÖSCHT — --purge-data aktiv!)".red().bold()
+        );
+    } else {
+        println!(
+            "Benutzerdaten       : {} {}",
+            state_root.display(),
+            "(bleiben erhalten; zum Löschen --purge-data angeben)".green()
+        );
+    }
+
+    if !cli.assume_yes {
+        print!("\nWirklich deinstallieren? [j/N] ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let ok = io::stdin().lock().read_line(&mut line).is_ok()
+            && matches!(line.trim().to_ascii_lowercase().as_str(), "j" | "ja" | "y" | "yes");
+        if !ok {
+            println!("Deinstallation abgebrochen.");
+            return Ok(());
+        }
+    }
+
+    let cfg = UninstallConfig {
+        install_dir,
+        state_root,
+        purge_data: cli.purge_data,
+        skip_os_registration: should_skip_os_registration(false),
+    };
+    let mut progress = |_pct: u8, msg: &str| {
+        println!("{msg}");
+    };
+    let summary = perform_uninstall(&cfg, &mut progress)?;
+
+    println!();
+    println!(
+        "{} Deinstallation aus {} abgeschlossen ({} Datei(en), {} Ordner entfernt).",
+        "✔".green().bold(),
+        summary.install_dir.display(),
+        summary.removed_files,
+        summary.removed_dirs
+    );
+    if summary.purged_state_root {
+        println!("✔ Alle Benutzerdaten (hermes.db, Profile, Modelle) wurden gelöscht.");
+    } else if let Some(ref kept) = summary.preserved_state_root {
+        println!("ℹ Deine Chats, Profile & Modelle liegen weiterhin sicher unter: {}", kept.display());
+    }
+    if summary.scheduled_self_delete {
+        println!("ℹ hermes-uninstaller.exe entfernt sich nach Programmende automatisch.");
+    }
+    Ok(())
 }
 
 fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
@@ -613,6 +1235,24 @@ fn main() -> Result<()> {
 
     #[cfg(windows)]
     {
+        if cli.uninstall {
+            if cli.cli_mode || cli.assume_yes {
+                return run_cli_uninstall(&cli);
+            }
+            let (pref_dir, detected_upgrade) = preferred_install_dir();
+            let (initial_dir, is_upgrade) = match cli.install_dir {
+                Some(ref dir) => (dir.clone(), is_valid_existing_install_dir(dir)),
+                None => (pref_dir, detected_upgrade),
+            };
+            return gui::run_gui_installer(
+                &initial_dir,
+                &default_state_root(),
+                is_upgrade,
+                true,
+                cli.purge_data,
+            );
+        }
+
         let auto_gui = !cli.cli_mode
             && cli.install_dir.is_none()
             && !cli.with_python
@@ -632,8 +1272,18 @@ fn main() -> Result<()> {
                 Some(ref dir) => (dir.clone(), is_valid_existing_install_dir(dir)),
                 None => (pref_dir, detected_upgrade),
             };
-            return gui::run_gui_installer(&initial_dir, &default_state_root(), is_upgrade);
+            return gui::run_gui_installer(
+                &initial_dir,
+                &default_state_root(),
+                is_upgrade,
+                false,
+                false,
+            );
         }
+    }
+
+    if cli.uninstall {
+        return run_cli_uninstall(&cli);
     }
 
     run_cli_install(&cli)
@@ -2851,5 +3501,82 @@ mod wp71b_tests {
             // 5. Command-line parser must never panic
             let _ = extract_exe_from_command_line(&s);
         }
+    }
+
+    #[test]
+    fn windows_default_install_dir_uses_rusty_hermes_folder() {
+        let def = default_install_dir();
+        #[cfg(windows)]
+        {
+            let norm = def.to_string_lossy().replace('/', "\\");
+            assert!(
+                norm.ends_with(r"\Rusty_Hermes\bin"),
+                "Expected Windows default install dir to end with \\Rusty_Hermes\\bin, got {norm}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!def.as_os_str().is_empty());
+        }
+    }
+
+    #[test]
+    fn parse_args_supports_uninstall_flags_and_uninstaller_binary_name() {
+        let a = parse_args(&args(["hermes-installer.exe", "--uninstall", "--purge-data", "--yes", "--cli"]));
+        assert!(a.uninstall);
+        assert!(a.purge_data);
+        assert!(a.assume_yes);
+        assert!(a.cli_mode);
+
+        // Running via `hermes-uninstaller.exe` automatically activates uninstall mode
+        let b = parse_args(&args([r"C:\Users\demo\AppData\Local\Rusty_Hermes\bin\hermes-uninstaller.exe"]));
+        assert!(b.uninstall);
+        assert!(!b.purge_data);
+        assert!(!b.assume_yes);
+
+        let c = parse_args(&args(["hermes-installer.exe"]));
+        assert!(!c.uninstall);
+    }
+
+    #[test]
+    fn safe_uninstall_and_purge_dir_guards_block_root_and_system_paths() {
+        assert!(!is_safe_uninstall_dir(Path::new("")));
+        assert!(!is_safe_uninstall_dir(Path::new("/")));
+        assert!(!is_safe_uninstall_dir(Path::new("/usr/bin")));
+        assert!(!is_safe_uninstall_dir(Path::new("/etc/passwd")));
+        assert!(!is_safe_uninstall_dir(Path::new(r"C:\")));
+        assert!(!is_safe_uninstall_dir(Path::new(r"C:\Windows\System32")));
+        assert!(is_safe_uninstall_dir(Path::new(r"C:\Users\demo\AppData\Local\Rusty_Hermes\bin")));
+        assert!(is_safe_uninstall_dir(Path::new("/home/demo/.local/bin")));
+
+        assert!(!is_safe_purge_state_dir(Path::new(r"C:\Users\demo\Documents\notes")));
+        assert!(is_safe_purge_state_dir(Path::new(r"C:\Users\demo\AppData\Local\rusty-hermes")));
+        assert!(is_safe_purge_state_dir(Path::new("/home/demo/.hermes")));
+    }
+
+    #[test]
+    fn remove_shell_path_block_and_path_list_cleanup_work_cleanly() {
+        let rc = "export FOO=1\n\n# >>> rusty-hermes PATH >>>\nexport PATH=\"/home/u/.local/bin:$PATH\"\n# <<< rusty-hermes PATH <<<\nexport BAR=2\n";
+        let cleaned = remove_shell_path_block(rc);
+        assert!(!cleaned.contains("rusty-hermes PATH"));
+        assert!(cleaned.contains("export FOO=1"));
+        assert!(cleaned.contains("export BAR=2"));
+
+        let win_path = r"C:\Windows\System32;C:\Users\demo\AppData\Local\Rusty_Hermes\bin\;C:\Tools";
+        let (updated, changed) = remove_dir_from_path_list(
+            win_path,
+            Path::new(r"C:\Users\demo\AppData\Local\rusty_hermes\bin"),
+            ';',
+        );
+        assert!(changed);
+        assert_eq!(updated, r"C:\Windows\System32;C:\Tools");
+
+        let (unchanged, did_change) = remove_dir_from_path_list(
+            &updated,
+            Path::new(r"C:\Users\demo\AppData\Local\Rusty_Hermes\bin"),
+            ';',
+        );
+        assert!(!did_change);
+        assert_eq!(unchanged, updated);
     }
 }

@@ -105,7 +105,7 @@ if ($LASTEXITCODE -ne 0) {
 $subDir = if ($Release) { "release" } else { "debug" }
 $targetBinDir = Join-Path $projectRoot "target\$Target\$subDir"
 $projectBinDir = Join-Path $projectRoot "bin"
-$appDataBinDir = "$env:LOCALAPPDATA\rusty-hermes\bin"
+$appDataBinDir = "$env:LOCALAPPDATA\Rusty_Hermes\bin"
 
 if (-not (Test-Path $projectBinDir)) {
     New-Item -ItemType Directory -Path $projectBinDir -Force | Out-Null
@@ -160,7 +160,7 @@ $binaries = @(
     # WP-9.1: desktop/cli kommen aus dem Payload-Snapshot (dieselbe Quelle wie das Installer-Embedding)
     @{ Src = "hermes-desktop.exe";   Dests = @("rusty-hermes-desktop.exe", "hermes-desktop.exe"); SrcDir = $payloadDir },
     @{ Src = "hermes-cli.exe";       Dests = @("hermes.exe", "hermes-cli.exe"); SrcDir = $payloadDir },
-    @{ Src = "hermes-installer.exe"; Dests = @("hermes-installer.exe", "hermes-remote-agent.exe"); VersionedProjDest = $installerVersionedName },
+    @{ Src = "hermes-installer.exe"; Dests = @("hermes-installer.exe", "hermes-uninstaller.exe", "hermes-remote-agent.exe"); VersionedProjDest = $installerVersionedName },
     # F-17: dev-tools war bisher nur manuell in bin\ — jetzt Teil des Build-Laufs.
     @{ Src = "hermes-dev-tools.exe"; Dests = @("hermes-dev-tools.exe") },
     # WP-9.2-Fix: WebView2Loader.dll (Repo-Kopie in dlls/) — ohne sie startet das Desktop-Fenster nicht.

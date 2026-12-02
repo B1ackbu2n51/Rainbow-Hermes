@@ -11,8 +11,9 @@ use std::sync::mpsc;
 use anyhow::Result;
 
 use crate::{
-    detect_ghidra_dir, detect_graphify, detect_node, detect_python, detect_tshark,
-    detect_voice_venv, perform_install, InstallConfig, InstallSummary,
+    InstallConfig, InstallSummary, UninstallConfig, UninstallSummary, detect_ghidra_dir,
+    detect_graphify, detect_node, detect_python, detect_tshark, detect_voice_venv, perform_install,
+    perform_uninstall,
 };
 use hermes_installer::detect_prompt_guard_models;
 
@@ -95,7 +96,11 @@ const ICC_PROGRESS_CLASS: Dword = 0x0000_0020;
 const ICC_STANDARD_CLASSES: Dword = 0x0000_4000;
 
 const MB_OK: Uint = 0x0000_0000;
+const MB_YESNO: Uint = 0x0000_0004;
 const MB_ICONERROR: Uint = 0x0000_0010;
+const MB_ICONWARNING: Uint = 0x0000_0030;
+const MB_DEFBUTTON2: Uint = 0x0000_0100;
+const IDYES: i32 = 6;
 
 const ID_EDIT_DIR: i32 = 101;
 const ID_BTN_BROWSE: i32 = 102;
@@ -112,6 +117,8 @@ const ID_CHK_NODE: i32 = 112;
 const ID_CHK_VOICE: i32 = 113;
 const ID_CHK_GRAPHIFY: i32 = 114;
 const ID_CHK_PROMPT_GUARD: i32 = 115;
+const ID_CHK_PURGE_DATA: i32 = 116;
+const ID_BTN_UNINSTALL: i32 = 117;
 
 #[repr(C)]
 struct WndClassExW {
@@ -292,12 +299,16 @@ fn rgb(r: u8, g: u8, b: u8) -> Dword {
 
 enum WorkerEvent {
     Progress { percent: u8, line: String },
-    Finished(Result<InstallSummary>),
+    FinishedInstall(Result<InstallSummary>),
+    FinishedUninstall(Result<UninstallSummary>),
 }
 
 struct GuiState {
     default_dir: String,
+    state_root: PathBuf,
     is_upgrade: bool,
+    uninstall_mode: bool,
+    initial_purge_data: bool,
     python_found: Option<(PathBuf, String)>,
     node_found: Option<(PathBuf, String)>,
     voice_found: Option<PathBuf>,
@@ -355,7 +366,9 @@ impl GuiState {
             ID_CHK_PROMPT_GUARD,
             ID_CHK_WIRESHARK,
             ID_CHK_GHIDRA,
+            ID_CHK_PURGE_DATA,
             ID_BTN_INSTALL,
+            ID_BTN_UNINSTALL,
         ] {
             let ctrl = unsafe { GetDlgItem(hwnd, id) };
             if !ctrl.is_null() {
@@ -498,7 +511,84 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
             unsafe { PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_PROGRESS, 0, 0) };
         };
         let res = perform_install(&cfg, &mut progress);
-        let _ = tx.send(WorkerEvent::Finished(res));
+        let _ = tx.send(WorkerEvent::FinishedInstall(res));
+        unsafe { PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_DONE, 0, 0) };
+    });
+}
+
+unsafe fn start_uninstall_worker(hwnd: Hwnd, state: &mut GuiState) {
+    if state.installing {
+        return;
+    }
+    let dir_hwnd = unsafe { GetDlgItem(hwnd, ID_EDIT_DIR) };
+    let raw_dir = unsafe { get_window_string(dir_hwnd) };
+    let install_dir = if raw_dir.trim().is_empty() {
+        PathBuf::from(&state.default_dir)
+    } else {
+        PathBuf::from(raw_dir.trim())
+    };
+    let chk_purge = unsafe { GetDlgItem(hwnd, ID_CHK_PURGE_DATA) };
+    let purge_data =
+        !chk_purge.is_null() && unsafe { SendMessageW(chk_purge, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
+
+    let data_line = if purge_data {
+        format!(
+            "ACHTUNG: Alle Benutzerdaten, Chats, Profile & Modelle unter\n{}\nWERDEN UNWIDERRUFLICH GELÖSCHT!",
+            state.state_root.display()
+        )
+    } else {
+        format!(
+            "Deine Benutzerdaten (Chats, hermes.db, Profile & Modelle) unter\n{}\nbleiben vollständig erhalten.",
+            state.state_root.display()
+        )
+    };
+    let confirm_msg = format!(
+        "Rusty Hermes wirklich aus folgendem Ordner deinstallieren?\n\n{}\n\n{}",
+        install_dir.display(),
+        data_line
+    );
+    let msg_w = to_wide(&confirm_msg);
+    let cap_w = to_wide("Rusty Hermes deinstallieren");
+    let choice = unsafe {
+        MessageBoxW(
+            hwnd,
+            msg_w.as_ptr(),
+            cap_w.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if choice != IDYES {
+        return;
+    }
+
+    let cfg = UninstallConfig {
+        install_dir,
+        state_root: state.state_root.clone(),
+        purge_data,
+        skip_os_registration: false,
+    };
+
+    state.installing = true;
+    unsafe {
+        state.set_inputs_enabled(hwnd, false);
+        state.set_progress(hwnd, 2);
+        state.append_log(hwnd, "Starte Deinstallation...");
+    }
+
+    let (tx, rx) = mpsc::channel::<WorkerEvent>();
+    state.rx = Some(rx);
+    let hwnd_raw = hwnd as usize;
+
+    std::thread::spawn(move || {
+        let mut progress = |pct: u8, msg: &str| {
+            let _ = tx.send(WorkerEvent::Progress {
+                percent: pct,
+                line: msg.to_string(),
+            });
+            unsafe { PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_PROGRESS, 0, 0) };
+        };
+        let res = perform_uninstall(&cfg, &mut progress);
+        let _ = tx.send(WorkerEvent::FinishedUninstall(res));
         unsafe { PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_DONE, 0, 0) };
     });
 }
@@ -755,6 +845,24 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(chk_pg, BM_SETCHECK, BST_CHECKED, 0);
 
+                let chk_purge = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    "Bei Deinstallation auch Benutzerdaten, Chats & Modelle (hermes.db, Profile, Skills) löschen",
+                    BS_AUTOCHECKBOX | WS_TABSTOP,
+                    0,
+                    22,
+                    368,
+                    558,
+                    22,
+                    ID_CHK_PURGE_DATA,
+                    state.font_ui,
+                );
+                if state.initial_purge_data {
+                    SendMessageW(chk_purge, BM_SETCHECK, BST_CHECKED, 0);
+                }
+
                 // Fortschrittsbalken + Status-Log
                 let prog = create_control(
                     hwnd,
@@ -764,7 +872,7 @@ unsafe extern "system" fn wnd_proc(
                     PBS_SMOOTH,
                     0,
                     20,
-                    372,
+                    398,
                     560,
                     20,
                     ID_PROGRESS,
@@ -772,9 +880,15 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(prog, PBM_SETRANGE32, 0, 100);
 
-                let initial_log = if state.is_upgrade {
+                let initial_log = if state.uninstall_mode {
                     format!(
-                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Installieren\" klicken zum Aktualisieren.",
+                        "ℹ Deinstallationsmodus aktiv für: {}\r\nDeine Chats, Profile & Modelle ({}) bleiben standardmäßig erhalten.\r\nAuf \"Deinstallieren\" klicken, um Rusty Hermes zu entfernen.",
+                        state.default_dir,
+                        state.state_root.display()
+                    )
+                } else if state.is_upgrade {
+                    format!(
+                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Aktualisieren\" klicken zum Updaten oder \"Deinstallieren\" zum Entfernen.",
                         state.default_dir
                     )
                 } else {
@@ -789,7 +903,7 @@ unsafe extern "system" fn wnd_proc(
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
-                    398,
+                    424,
                     560,
                     122,
                     ID_EDIT_LOG,
@@ -805,28 +919,70 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     20,
-                    532,
-                    170,
+                    558,
+                    164,
                     32,
                     ID_BTN_LAUNCH,
                     state.font_bold,
                 );
                 ShowWindow(btn_launch, SW_HIDE);
 
-                create_control(
+                let btn_uninstall = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    "Installieren",
-                    BS_DEFPUSHBUTTON | WS_TABSTOP,
+                    "Deinstallieren",
+                    if state.uninstall_mode {
+                        BS_DEFPUSHBUTTON | WS_TABSTOP
+                    } else {
+                        BS_PUSHBUTTON | WS_TABSTOP
+                    },
                     0,
-                    336,
-                    532,
+                    196,
+                    558,
                     126,
                     32,
-                    ID_BTN_INSTALL,
-                    state.font_bold,
+                    ID_BTN_UNINSTALL,
+                    if state.uninstall_mode {
+                        state.font_bold
+                    } else {
+                        state.font_ui
+                    },
                 );
+                if !state.is_upgrade && !state.uninstall_mode {
+                    EnableWindow(btn_uninstall, 0);
+                }
+
+                let install_btn_label = if state.is_upgrade {
+                    "Aktualisieren"
+                } else {
+                    "Installieren"
+                };
+                let btn_install = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    install_btn_label,
+                    if state.uninstall_mode {
+                        BS_PUSHBUTTON | WS_TABSTOP
+                    } else {
+                        BS_DEFPUSHBUTTON | WS_TABSTOP
+                    },
+                    0,
+                    330,
+                    558,
+                    132,
+                    32,
+                    ID_BTN_INSTALL,
+                    if state.uninstall_mode {
+                        state.font_ui
+                    } else {
+                        state.font_bold
+                    },
+                );
+                if state.uninstall_mode {
+                    ShowWindow(btn_install, SW_HIDE);
+                }
                 create_control(
                     hwnd,
                     h_inst,
@@ -835,7 +991,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    532,
+                    558,
                     110,
                     32,
                     ID_BTN_CLOSE,
@@ -867,8 +1023,9 @@ unsafe extern "system" fn wnd_proc(
                         bottom: 42,
                     };
                     let title_w = to_wide(&format!(
-                        "☤ Rusty Hermes v{} — Setup Installer",
-                        crate::APP_VERSION
+                        "☤ Rusty Hermes v{} — {}",
+                        crate::APP_VERSION,
+                        if state.uninstall_mode { "Uninstaller" } else { "Setup Installer" }
                     ));
                     DrawTextW(hdc, title_w.as_ptr(), -1, &mut title_rc, DT_LEFT | DT_SINGLELINE);
 
@@ -905,11 +1062,15 @@ unsafe extern "system" fn wnd_proc(
                             let final_dir = if dir
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("rusty-hermes"))
+                                .is_some_and(|n| {
+                                    n.eq_ignore_ascii_case("bin")
+                                        || n.eq_ignore_ascii_case("Rusty_Hermes")
+                                        || n.eq_ignore_ascii_case("rusty-hermes")
+                                })
                             {
                                 dir
                             } else {
-                                dir.join("rusty-hermes").join("bin")
+                                dir.join("Rusty_Hermes").join("bin")
                             };
                             let wide = to_wide(&final_dir.to_string_lossy());
                             let edit = unsafe { GetDlgItem(hwnd, ID_EDIT_DIR) };
@@ -918,6 +1079,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ID_BTN_INSTALL => unsafe {
                         start_install_worker(hwnd, state);
+                    },
+                    ID_BTN_UNINSTALL => unsafe {
+                        start_uninstall_worker(hwnd, state);
                     },
                     ID_BTN_LAUNCH => {
                         if let Some(ref exe) = state.installed_desktop_exe {
@@ -948,7 +1112,7 @@ unsafe extern "system" fn wnd_proc(
                             state.set_progress(hwnd, percent);
                             state.append_log(hwnd, &line);
                         },
-                        WorkerEvent::Finished(res) => {
+                        WorkerEvent::FinishedInstall(res) => {
                             state.installing = false;
                             match res {
                                 Ok(summary) => unsafe {
@@ -994,6 +1158,39 @@ unsafe extern "system" fn wnd_proc(
                                     state.append_log(hwnd, &format!("✖ Fehler: {err:#}"));
                                     let msg_w = to_wide(&format!("Installation fehlgeschlagen:\n\n{err:#}"));
                                     let cap_w = to_wide("Rusty Hermes Setup");
+                                    MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_OK | MB_ICONERROR);
+                                },
+                            }
+                        }
+                        WorkerEvent::FinishedUninstall(res) => {
+                            state.installing = false;
+                            match res {
+                                Ok(summary) => unsafe {
+                                    state.set_progress(hwnd, 100);
+                                    let data_note = if summary.purged_state_root {
+                                        "\n✔ Benutzerdaten, Chats & Modelle wurden ebenfalls entfernt.".to_string()
+                                    } else if let Some(ref kept) = summary.preserved_state_root {
+                                        format!("\nℹ Deine Benutzerdaten bleiben erhalten in: {}", kept.display())
+                                    } else {
+                                        String::new()
+                                    };
+                                    state.append_log(
+                                        hwnd,
+                                        &format!(
+                                            "✔ Deinstallation erfolgreich abgeschlossen ({} Datei(en), {} Ordner entfernt)!{data_note}",
+                                            summary.removed_files,
+                                            summary.removed_dirs
+                                        ),
+                                    );
+                                    let btn_close = GetDlgItem(hwnd, ID_BTN_CLOSE);
+                                    let close_w = to_wide("Schließen");
+                                    SetWindowTextW(btn_close, close_w.as_ptr());
+                                },
+                                Err(err) => unsafe {
+                                    state.set_inputs_enabled(hwnd, true);
+                                    state.append_log(hwnd, &format!("✖ Deinstallationsfehler: {err:#}"));
+                                    let msg_w = to_wide(&format!("Deinstallation fehlgeschlagen:\n\n{err:#}"));
+                                    let cap_w = to_wide("Rusty Hermes Uninstaller");
                                     MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_OK | MB_ICONERROR);
                                 },
                             }
@@ -1046,6 +1243,8 @@ pub(crate) fn run_gui_installer(
     default_dir: &Path,
     state_root: &Path,
     is_upgrade: bool,
+    uninstall_mode: bool,
+    initial_purge_data: bool,
 ) -> Result<()> {
     hide_own_console_if_standalone();
 
@@ -1061,8 +1260,9 @@ pub(crate) fn run_gui_installer(
     let h_inst = unsafe { GetModuleHandleW(null()) };
     let class_name = to_wide("RustyHermesSetupWizardClass");
     let win_title = to_wide(&format!(
-        "Rusty Hermes v{} — Setup Installer",
-        crate::APP_VERSION
+        "Rusty Hermes v{} — {}",
+        crate::APP_VERSION,
+        if uninstall_mode { "Uninstaller" } else { "Setup Installer" }
     ));
     let segoe = to_wide("Segoe UI");
     let consolas = to_wide("Consolas");
@@ -1088,7 +1288,10 @@ pub(crate) fn run_gui_installer(
 
     let state = Box::new(GuiState {
         default_dir: default_dir.to_string_lossy().to_string(),
+        state_root: state_root.to_path_buf(),
         is_upgrade,
+        uninstall_mode,
+        initial_purge_data,
         python_found: detect_python(),
         node_found: detect_node(state_root),
         voice_found: detect_voice_venv(state_root),
@@ -1108,7 +1311,7 @@ pub(crate) fn run_gui_installer(
     let raw_state = Box::into_raw(state);
 
     let win_w = 616;
-    let win_h = 620;
+    let win_h = 656;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((scr_w - win_w) / 2).max(40);

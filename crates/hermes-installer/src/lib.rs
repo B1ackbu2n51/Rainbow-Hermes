@@ -67,9 +67,13 @@ pub struct InstallerArgs {
     pub cli_mode: bool,
     pub gui_mode: bool,
     pub show_version: bool,
+    pub uninstall: bool,
+    pub purge_data: bool,
+    pub assume_yes: bool,
 }
 
-/// Parses the flat flag list (`--remote-token`/`--server`/`--dir`/`--with-python`/`--with-node`/`--with-voice`/`--with-whisper`/`--with-graphify`/`--with-prompt-guard`/`--prompt-guard-variant`/`--with-wireshark`/`--with-ghidra`/`--no-extras`/`--no-shortcut`/`--wait-pid`/`--restart-desktop`/`--cli`/`--gui`/`--version`).
+/// Parses the flat flag list (`--remote-token`/`--server`/`--dir`/`--with-python`/`--with-node`/`--with-voice`/`--with-whisper`/`--with-graphify`/`--with-prompt-guard`/`--prompt-guard-variant`/`--with-wireshark`/`--with-ghidra`/`--no-extras`/`--no-shortcut`/`--wait-pid`/`--restart-desktop`/`--cli`/`--gui`/`--uninstall`/`--purge-data`/`--yes`/`-y`/`--version`).
+/// Automatically enables `uninstall = true` when invoked via an executable named `*uninstaller*`.
 pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut remote_token = None;
     let mut remote_server = None;
@@ -89,6 +93,13 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut cli_mode = false;
     let mut gui_mode = false;
     let mut show_version = false;
+    let mut uninstall = args
+        .first()
+        .and_then(|p| Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.to_ascii_lowercase().contains("uninstaller"));
+    let mut purge_data = false;
+    let mut assume_yes = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -135,6 +146,12 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
             cli_mode = true;
         } else if args[i] == "--gui" {
             gui_mode = true;
+        } else if args[i] == "--uninstall" || args[i] == "uninstall" {
+            uninstall = true;
+        } else if args[i] == "--purge-data" || args[i] == "--purge" {
+            purge_data = true;
+        } else if args[i] == "--yes" || args[i] == "-y" {
+            assume_yes = true;
         } else if args[i] == "--version" || args[i] == "-V" {
             show_version = true;
         }
@@ -160,6 +177,9 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         cli_mode,
         gui_mode,
         show_version,
+        uninstall,
+        purge_data,
+        assume_yes,
     }
 }
 
@@ -853,4 +873,163 @@ pub fn verify_manifest_file(dir: &Path, manifest: &str, artifact_name: &str) -> 
         .with_context(|| format!("Artefakt nicht lesbar: {}", target.display()))?;
     verify_sha256_bytes(&bytes, &expected)?;
     Ok(expected)
+}
+
+/// Binary filename for the installed uninstaller copy.
+pub const fn uninstaller_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "hermes-uninstaller.exe"
+    } else {
+        "hermes-uninstaller"
+    }
+}
+
+/// Known filenames installed into `install_dir` that the uninstaller is permitted to delete.
+pub const KNOWN_UNINSTALL_FILES: &[&str] = &[
+    "hermes-desktop.exe",
+    "rusty-hermes-desktop.exe",
+    "hermes-cli.exe",
+    "hermes.exe",
+    "hermes-installer.exe",
+    "hermes-uninstaller.exe",
+    "hermes-remote-agent.exe",
+    "hermes-dev-tools.exe",
+    "WebView2Loader.dll",
+    "liblzma-5.dll",
+    "hermes-desktop",
+    "rusty-hermes-desktop",
+    "hermes-cli",
+    "hermes",
+    "hermes-installer",
+    "hermes-uninstaller",
+    "hermes-remote-agent",
+    "hermes-dev-tools",
+];
+
+fn normalize_path_for_compare(p: &Path) -> String {
+    let raw = strip_windows_verbatim_prefix(p.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
+    let trimmed = raw.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        p.to_string_lossy().trim_end_matches('/').to_string()
+    }
+}
+
+/// Safety guard: refuses root, OS system directories, or top-level user profile / AppData folders
+/// so `--uninstall --dir <path>` can never damage system or unrelated user directories.
+pub fn is_safe_uninstall_dir(dir: &Path) -> bool {
+    let clean = strip_windows_verbatim_prefix(dir.to_path_buf());
+    if clean.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_components: Vec<String> = clean
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if norm_components.len() < 2 {
+        return false;
+    }
+    let lowered: Vec<String> = norm_components
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    // Block Windows / POSIX system directories
+    if matches!(
+        lowered[0].as_str(),
+        "windows" | "programdata" | "bin" | "sbin" | "etc" | "lib" | "lib64" | "var" | "boot" | "dev" | "proc" | "sys"
+    ) {
+        return false;
+    }
+    if (lowered[0] == "program files" || lowered[0] == "program files (x86)")
+        && lowered.len() < 2
+    {
+        return false;
+    }
+    if lowered[0] == "usr" && lowered.len() <= 2 {
+        return false;
+    }
+
+    // Refuse direct user profile, Desktop, Documents, AppData, or LocalAppData roots
+    let dir_key = normalize_path_for_compare(&clean);
+    for env_key in ["USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "SystemRoot"] {
+        if let Ok(val) = env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let env_path = PathBuf::from(trimmed);
+                if normalize_path_for_compare(&env_path) == dir_key {
+                    return false;
+                }
+                for protected_sub in ["Desktop", "Documents", "Downloads", "AppData", "Local"] {
+                    if normalize_path_for_compare(&env_path.join(protected_sub)) == dir_key {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Stricter safety guard for `--purge-data` on `state_root`: requires `is_safe_uninstall_dir`
+/// AND requires the folder name (or parent) to clearly identify a Hermes state directory.
+pub fn is_safe_purge_state_dir(dir: &Path) -> bool {
+    if !is_safe_uninstall_dir(dir) {
+        return false;
+    }
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains("hermes")
+}
+
+/// Removes the managed `# >>> rusty-hermes PATH >>> ... # <<< rusty-hermes PATH <<<` block from shell RC text.
+pub fn remove_shell_path_block(existing: &str) -> String {
+    upsert_shell_path_block(existing, &[])
+}
+
+/// Removes `target` from a PATH string delimited by `sep` (`';'` on Windows, `':'` on Unix).
+/// Returns `(new_path, changed)`.
+pub fn remove_dir_from_path_list(path_env: &str, target: &Path, sep: char) -> (String, bool) {
+    let target_norm = if sep == ';' {
+        strip_windows_verbatim_prefix(target.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    } else {
+        target
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut changed = false;
+    for raw_part in path_env.split(sep) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let cmp = if sep == ';' {
+            part.replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        } else {
+            part.trim_end_matches('/').to_string()
+        };
+        if cmp == target_norm {
+            changed = true;
+            continue;
+        }
+        kept.push(part);
+    }
+    (kept.join(&sep.to_string()), changed)
 }

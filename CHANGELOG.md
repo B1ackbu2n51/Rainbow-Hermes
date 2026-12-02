@@ -12,6 +12,9 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
   - `weather-visualizer/SKILL.md` ergänzt ein explizites 1-Zeilen-Python-Regex-Beispiel für `/*__DATA_HOURS_START__*/…/*__DATA_HOURS_END__*/`, damit Modelle den Marker im ersten Durchlauf treffen.
 - **Klarere & kompaktere Composer-Aktionsbuttons (`crates/hermes-desktop/ui/index.html`, `css/app.css`, `js/app-composer.js`)**:
   - Ersetzt die 6 großen bunten Icon-Blöcke durch eine einheitliche, kompakte `.composer-action-group` (`26px` Höhe passend zu den Modell-/Denkstufen-Pills) mit dezenten Rahmen/Tints und eindeutigen Beschriftungen: `↪ Lenken`, `⚡ Umleiten`, `■ Stopp`, `↺ Zurück`, `🎙` (mit `.is-recording`-Status) und `Senden ↵`.
+- **Standard-Installationspfad `Rusty_Hermes\bin` & vollständiger nativer Uninstaller (`crates/hermes-installer/src/{lib.rs, main.rs, gui.rs}`, `tests/existing_install.rs`, `build.ps1`)**:
+  - Standard-Installationspfad unter Windows wieder auf `%LOCALAPPDATA%\Rusty_Hermes\bin` gesetzt (Benutzerdaten/DB bleiben sicher in `%LOCALAPPDATA%\rusty-hermes`; bestehende Legacy-Installationen unter `rusty-hermes\bin` werden weiter erkannt).
+  - Vollständiger Cross-Platform-Uninstaller (Windows + Linux): automatische Bereitstellung von `hermes-uninstaller[.exe]` im Zielordner, Registrierung in **Windows „Apps & Features“** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyHermes`) + Startmenü-Eintrag (`Rusty Hermes deinstallieren.lnk`), GUI-Button `Deinstallieren` mit Sicherheitsabfrage und Opt-in-Checkbox für Benutzerdaten sowie CLI `hermes-installer --uninstall [--dir <path>] [--purge-data] [--yes]` (schützt System-/Stammverzeichnisse fail-closed, beendet nur laufende Instanzen im Zielordner, entfernt PATH-/Registry-/Shortcut-Einträge und erhält Chats/`hermes.db`/Modelle standardmäßig).
 
 ### Security (Prioritäten #1–#5: CSP-Härtung, Prompt Guard 2 Abdeckung & Lizenztransparenz, Regression-Report, 100–1000-Turn-Soak & Audit-Scope)
 - **Priorität #3 — Gehärteter CSP-Interpreter & DOMPurify-Injektionsschutz (`crates/hermes-desktop/ui/js/{csp-events.js, app-core.js, artifacts-preview.js, capabilities-panel.js}`, `tests/ui_controllers_test.mjs`)**:
@@ -31,7 +34,7 @@ Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1
   - Vollständiges Audit-Readiness-Paket für Windows-Sandbox, Gateway-Auth, MCP/ACP, Plugins/WASM/PM, Desktop-UI/CSP/Previews und Prompt Guard 2 inkl. Threat-Model und One-Command-Verifikation.
 
 ### Verified
-- **`5.595` literale `#[test]`/`#[tokio::test]`-Attribute (`0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**: `5.588` Windows-Tests bestanden (`0` failed, `1` ignored) + `6` Linux-only + `ui_controllers_test.mjs` (`30`/alle Suiten PASS inkl. `0` inline `on*=`, `689` AST-validierte `data-on-*`-Handler, `126` Parser-Fuzzing- & `21` Attack-Payloads, `DOMPurify ALLOW_DATA_ATTR: false` Audit) + `hermes-dev-tools security-report` (`ALL GATES PASSED`) + `120`-Turn-3-Profil-Soak (`PASS`, `10` WAL-Restarts, `0` Leaks).
+- **`5.602` literale `#[test]`/`#[tokio::test]`-Attribute (`0` Test-Makros, `0` Assertion-freie Tests, `0` Clippy-Warnungen)**: `5.595` Windows-Tests bestanden (`0` failed, `1` ignored; inkl. `101/101` Installer-/Uninstaller-Tests) + `6` Linux-only + `ui_controllers_test.mjs` (`30`/alle Suiten PASS inkl. `0` inline `on*=`, `689` AST-validierte `data-on-*`-Handler, `126` Parser-Fuzzing- & `21` Attack-Payloads, `DOMPurify ALLOW_DATA_ATTR: false` Audit) + `hermes-dev-tools security-report` (`ALL GATES PASSED`) + `120`-Turn-3-Profil-Soak (`PASS`, `10` WAL-Restarts, `0` Leaks).
 
 ## [0.3.7] - 2026-12-01
 

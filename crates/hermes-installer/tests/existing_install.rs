@@ -26,8 +26,27 @@ fn run_installer_isolated(bin_dir: &Path, state_dir: &Path) -> std::process::Out
             "--cli",
         ])
         .env("RUSTY_HERMES_HOME", state_dir)
+        .env("RUSTY_HERMES_SKIP_OS_REG", "1")
         .output()
         .expect("spawn hermes-installer")
+}
+
+fn run_uninstaller_isolated(bin_dir: &Path, state_dir: &Path, purge_data: bool) -> std::process::Output {
+    let mut cmd = Command::new(installer_exe());
+    cmd.args([
+        "--uninstall",
+        "--dir",
+        bin_dir.to_str().unwrap(),
+        "--cli",
+        "--yes",
+    ]);
+    if purge_data {
+        cmd.arg("--purge-data");
+    }
+    cmd.env("RUSTY_HERMES_HOME", state_dir)
+        .env("RUSTY_HERMES_SKIP_OS_REG", "1")
+        .output()
+        .expect("spawn hermes-installer --uninstall")
 }
 
 fn find_files_ending_with(root: &Path, suffixes: &[&str]) -> Vec<PathBuf> {
@@ -285,4 +304,104 @@ fn reinstall_refuses_symlink_trap_in_skills_dir() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn install_provisions_uninstaller_and_uninstall_removes_binaries_preserving_user_data() {
+    let root = std::env::temp_dir().join(format!(
+        "hermes_uninst_keep_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bin_dir = root.join("Rusty_Hermes").join("bin");
+    let state_dir = root.join("rusty-hermes-state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let inst = run_installer_isolated(&bin_dir, &state_dir);
+    assert!(
+        inst.status.success(),
+        "Install failed:\n{}\n{}",
+        String::from_utf8_lossy(&inst.stdout),
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let uninst_copy = bin_dir.join(hermes_installer::uninstaller_bin_name());
+    assert!(
+        uninst_copy.is_file(),
+        "Expected hermes-uninstaller copy to be provisioned at {}",
+        uninst_copy.display()
+    );
+
+    fs::write(state_dir.join("hermes.db"), b"KEEP_MY_CHATS").unwrap();
+    fs::write(state_dir.join("SOUL.md"), "# Keep My Soul").unwrap();
+
+    let uninst = run_uninstaller_isolated(&bin_dir, &state_dir, false);
+    assert!(
+        uninst.status.success(),
+        "Uninstall failed:\n{}\n{}",
+        String::from_utf8_lossy(&uninst.stdout),
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(!bin_dir.join(hermes_installer::desktop_bin_name()).exists());
+    assert!(!bin_dir.join(hermes_installer::cli_bin_name()).exists());
+    assert!(!uninst_copy.exists());
+    assert!(!bin_dir.exists(), "Empty install dir should be removed");
+    assert!(!root.join("Rusty_Hermes").exists(), "Empty parent Rusty_Hermes folder should be removed");
+
+    assert_eq!(fs::read(state_dir.join("hermes.db")).unwrap(), b"KEEP_MY_CHATS");
+    assert_eq!(fs::read_to_string(state_dir.join("SOUL.md")).unwrap(), "# Keep My Soul");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn uninstall_with_purge_data_removes_binaries_and_hermes_state_dir() {
+    let root = std::env::temp_dir().join(format!(
+        "hermes_uninst_purge_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bin_dir = root.join("Rusty_Hermes").join("bin");
+    let state_dir = root.join("rusty-hermes-state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let inst = run_installer_isolated(&bin_dir, &state_dir);
+    assert!(inst.status.success());
+    fs::write(state_dir.join("hermes.db"), b"PURGE_ME").unwrap();
+
+    let uninst = run_uninstaller_isolated(&bin_dir, &state_dir, true);
+    assert!(
+        uninst.status.success(),
+        "Uninstall --purge-data failed:\n{}\n{}",
+        String::from_utf8_lossy(&uninst.stdout),
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(!bin_dir.exists());
+    assert!(!state_dir.exists(), "State dir must be deleted when --purge-data is passed");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn uninstall_refuses_unsafe_root_directory() {
+    let unsafe_dir = if cfg!(windows) {
+        Path::new(r"C:\")
+    } else {
+        Path::new("/")
+    };
+    let state_dir = std::env::temp_dir().join("hermes_uninst_refuse_unused");
+    let res = run_uninstaller_isolated(unsafe_dir, &state_dir, false);
+    assert!(!res.status.success(), "Uninstall on root dir MUST fail closed");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("Sicherheitsabbruch"),
+        "Expected Sicherheitsabbruch in stderr, got: {stderr}"
+    );
 }

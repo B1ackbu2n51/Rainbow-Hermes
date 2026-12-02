@@ -8,13 +8,13 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "223f51bc95",
+  "git_sha": "f86e69d161",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11859,
     "agents_md_under_ceiling": true,
     "checked_files": 283,
-    "hardcoded_paths_prod_src": 41,
+    "hardcoded_paths_prod_src": 48,
     "mixed_line_endings": 0
   },
   "prompt_guard_2": {
@@ -34,7 +34,7 @@
       "hermes-desktop": 82,
       "hermes-dev-tools": 88,
       "hermes-gateway": 1030,
-      "hermes-installer": 95,
+      "hermes-installer": 102,
       "hermes-platforms": 571,
       "hermes-plugins": 175,
       "hermes-pm": 185,
@@ -55,7 +55,7 @@
       "untrusted_shield_unit": 5
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5595
+    "total_literal_rust_tests": 5602
   },
   "workspace_version": "0.3.8"
 }
