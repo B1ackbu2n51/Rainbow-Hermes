@@ -60,6 +60,7 @@ impl AppState {
                     | "mcp.command_allowlist"
                     | "mcp.allowlist_mode"
                     | "mcp.sandbox_backend"
+                    | "mcp.sandbox_image"
                     | "mcp.allow_network"
                     | "mcp.allow_private_urls"
             )

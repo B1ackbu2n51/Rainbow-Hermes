@@ -104,6 +104,8 @@ pub struct McpSecurityPolicy {
     /// RH-A06: Optional SHA-256 binary pins (`mcp.command_sha256.<name>` → lowercase 64-hex digest).
     pub command_sha256_pins: HashMap<String, String>,
     pub sandbox_backend: Option<String>,
+    /// RH-A04: Optional container image for `mcp.sandbox_backend = docker|podman`.
+    pub sandbox_image: Option<String>,
     pub allow_network: bool,
     /// RH-A01: Explicit opt-in for loopback/RFC1918/private HTTP MCP endpoints
     /// (`mcp.allow_private_urls=true` / `HERMES_MCP_ALLOW_PRIVATE_URLS=1`).
@@ -124,6 +126,7 @@ impl McpSecurityPolicy {
             allowed_commands: HashSet::new(),
             command_sha256_pins: HashMap::new(),
             sandbox_backend: None,
+            sandbox_image: None,
             allow_network: true,
             allow_private_urls: false,
         }
@@ -144,6 +147,7 @@ impl McpSecurityPolicy {
             allowed_commands,
             command_sha256_pins: HashMap::new(),
             sandbox_backend: None,
+            sandbox_image: None,
             allow_network: false,
             allow_private_urls: false,
         }
@@ -203,13 +207,20 @@ impl McpSecurityPolicy {
             }
         }
 
-        let sandbox_backend = configs
-            .get("mcp.sandbox_backend")
+        let sandbox_backend = std::env::var("HERMES_MCP_SANDBOX_BACKEND")
+            .ok()
+            .or_else(|| configs.get("mcp.sandbox_backend").cloned())
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let allow_network = configs
-            .get("mcp.allow_network")
+        let sandbox_image = configs
+            .get("mcp.sandbox_image")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let allow_network = std::env::var("HERMES_MCP_ALLOW_NETWORK")
+            .ok()
+            .or_else(|| configs.get("mcp.allow_network").cloned())
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(!is_strict_profile);
 
@@ -244,9 +255,74 @@ impl McpSecurityPolicy {
             allowed_commands,
             command_sha256_pins,
             sandbox_backend,
+            sandbox_image,
             allow_network,
             allow_private_urls,
         }
+    }
+
+    /// RH-A04 (Fail-Closed): Parst `mcp.sandbox_backend` strikt (unbekannte Werte/Tippfehler
+    /// schlagen geschlossen fehl, statt still auf `Os` zurückzufallen).
+    pub fn resolved_sandbox_backend(&self) -> Result<hermes_tools::sandbox::SandboxBackend, String> {
+        use hermes_tools::sandbox::{SandboxBackend, validate_container_image};
+        let raw = self.sandbox_backend.as_deref().unwrap_or("").trim();
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("os")
+            || raw.eq_ignore_ascii_case("native")
+            || raw.eq_ignore_ascii_case("local")
+        {
+            return Ok(SandboxBackend::Os);
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "bwrap" | "bubblewrap" => Ok(SandboxBackend::Bwrap),
+            "wsl_bwrap" | "wsl-bwrap" => Ok(SandboxBackend::WslBwrap),
+            "docker" => {
+                let img = match self.sandbox_image.as_deref() {
+                    Some(s) => validate_container_image(s)?,
+                    None => "node:22-alpine".to_string(),
+                };
+                Ok(SandboxBackend::Docker(img))
+            }
+            "podman" => {
+                let img = match self.sandbox_image.as_deref() {
+                    Some(s) => validate_container_image(s)?,
+                    None => "node:22-alpine".to_string(),
+                };
+                Ok(SandboxBackend::Podman(img))
+            }
+            other => Err(format!(
+                "Fail-Closed (RH-A04): Unbekanntes mcp.sandbox_backend '{other}' — erlaubt sind: os, bwrap, wsl_bwrap, docker, podman"
+            )),
+        }
+    }
+
+    /// RH-A04 (Fail-Closed): Prüft, ob das konfigurierte `mcp.sandbox_backend` die geforderte
+    /// Isolations- & Netzwerk-Policy (`mode=Strict`, `allow_network=false`) tatsächlich durchsetzen kann.
+    pub fn validate_stdio_sandbox(&self) -> Result<hermes_tools::sandbox::SandboxBackend, String> {
+        use hermes_tools::sandbox::SandboxBackend;
+        let backend = self.resolved_sandbox_backend()?;
+        if matches!(backend, SandboxBackend::Os) {
+            let rec = if cfg!(windows) {
+                "wsl_bwrap oder docker"
+            } else {
+                "bwrap oder docker"
+            };
+            if self.mode == McpAllowlistMode::Strict {
+                return Err(format!(
+                    "Fail-Closed (RH-A04): Stdio-MCP-Ausführung im Strict-Profil erfordert ein Namespace-/Container-Backend ({rec}), nicht 'os' (mcp.sandbox_backend setzen)."
+                ));
+            }
+            if !self.allow_network {
+                let linux_landlock_v4 = cfg!(target_os = "linux")
+                    && hermes_tools::sandbox::linux_landlock_abi_version().is_some_and(|v| v >= 4);
+                if !linux_landlock_v4 {
+                    return Err(format!(
+                        "Fail-Closed (RH-A04): mcp.allow_network=false kann im OS-Standardbackend auf diesem Host nicht erzwungen werden — bitte mcp.sandbox_backend auf {rec} setzen."
+                    ));
+                }
+            }
+        }
+        Ok(backend)
     }
 
     /// RH-A06: Validates an MCP command against the allowlist WITH canonical path checking,
@@ -647,6 +723,16 @@ pub fn active_mcp_policy() -> McpSecurityPolicy {
             pol.allow_private_urls =
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
         }
+        if let Ok(sb) = std::env::var("HERMES_MCP_SANDBOX_BACKEND") {
+            let trimmed = sb.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                pol.sandbox_backend = Some(trimmed);
+            }
+        }
+        if let Ok(an) = std::env::var("HERMES_MCP_ALLOW_NETWORK") {
+            pol.allow_network =
+                matches!(an.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
         pol
     } else {
         McpSecurityPolicy::from_configs_and_env(&HashMap::new())
@@ -895,6 +981,170 @@ pub fn validate_mcp_server_entry_with_policy(
         issues.push(format!("MCP server '{name}': {reason}"));
     }
     issues
+}
+
+/// RH-A04: Baut gehärtete Wrapper-Argumente (`bwrap`, `wsl_bwrap`, `docker`, `podman`) für
+/// einen Stdio-MCP-Server gemäß `mcp.sandbox_backend` und `mcp.allow_network`.
+pub fn wrap_mcp_stdio_command_for_backend(
+    backend: &hermes_tools::sandbox::SandboxBackend,
+    cmd: &str,
+    launch_args: &[String],
+    work_dir: &Path,
+    extra_ro_dirs: &[PathBuf],
+    allow_network: bool,
+) -> Result<Option<(String, Vec<String>)>, String> {
+    use hermes_tools::sandbox::{SandboxBackend, validate_container_image, windows_path_to_wsl};
+    let work_abs = std::fs::canonicalize(work_dir).unwrap_or_else(|_| work_dir.to_path_buf());
+    let work_s = work_abs.to_string_lossy().to_string();
+    match backend {
+        SandboxBackend::Os => Ok(None),
+        SandboxBackend::Bwrap => {
+            let mut args = Vec::new();
+            if allow_network {
+                args.extend([
+                    "--unshare-user".to_string(),
+                    "--unshare-pid".to_string(),
+                    "--unshare-ipc".to_string(),
+                    "--unshare-uts".to_string(),
+                    "--unshare-cgroup".to_string(),
+                ]);
+            } else {
+                args.push("--unshare-all".to_string());
+            }
+            args.extend([
+                "--die-with-parent".to_string(),
+                "--new-session".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp".to_string(),
+                "--tmpfs".to_string(),
+                "/root".to_string(),
+                "--tmpfs".to_string(),
+                "/home".to_string(),
+            ]);
+            for ro in extra_ro_dirs {
+                if ro.exists() {
+                    let ro_s = std::fs::canonicalize(ro)
+                        .unwrap_or_else(|_| ro.clone())
+                        .to_string_lossy()
+                        .to_string();
+                    args.extend(["--ro-bind".to_string(), ro_s.clone(), ro_s]);
+                }
+            }
+            args.extend([
+                "--dir".to_string(),
+                work_s.clone(),
+                "--bind".to_string(),
+                work_s.clone(),
+                work_s.clone(),
+                "--chdir".to_string(),
+                work_s,
+                "--".to_string(),
+                cmd.to_string(),
+            ]);
+            args.extend(launch_args.iter().cloned());
+            Ok(Some(("bwrap".to_string(), args)))
+        }
+        SandboxBackend::WslBwrap => {
+            let wsl_work = windows_path_to_wsl(&work_s).ok_or_else(|| {
+                format!("Fail-Closed (RH-A04): Arbeitsverzeichnis '{work_s}' konnte nicht in einen WSL-Pfad konvertiert werden")
+            })?;
+            let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
+            if allow_network {
+                args.extend([
+                    "--unshare-user".to_string(),
+                    "--unshare-pid".to_string(),
+                    "--unshare-ipc".to_string(),
+                    "--unshare-uts".to_string(),
+                ]);
+            } else {
+                args.push("--unshare-all".to_string());
+            }
+            args.extend([
+                "--die-with-parent".to_string(),
+                "--new-session".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp".to_string(),
+                "--tmpfs".to_string(),
+                "/root".to_string(),
+                "--tmpfs".to_string(),
+                "/home".to_string(),
+            ]);
+            for ro in extra_ro_dirs {
+                if ro.exists()
+                    && let Some(wsl_ro) = windows_path_to_wsl(&ro.to_string_lossy())
+                {
+                    args.extend(["--ro-bind".to_string(), wsl_ro.clone(), wsl_ro]);
+                }
+            }
+            args.extend([
+                "--bind".to_string(),
+                wsl_work.clone(),
+                wsl_work.clone(),
+                "--chdir".to_string(),
+                wsl_work,
+                "--".to_string(),
+                cmd.to_string(),
+            ]);
+            for a in launch_args {
+                if Path::new(a).exists()
+                    && let Some(wsl_arg) = windows_path_to_wsl(a)
+                {
+                    args.push(wsl_arg);
+                } else {
+                    args.push(a.clone());
+                }
+            }
+            Ok(Some(("wsl.exe".to_string(), args)))
+        }
+        SandboxBackend::Docker(image) | SandboxBackend::Podman(image) => {
+            let bin = if matches!(backend, SandboxBackend::Docker(_)) {
+                "docker"
+            } else {
+                "podman"
+            };
+            let safe_image = validate_container_image(image)?;
+            let mut args = vec![
+                "run".to_string(),
+                "--rm".to_string(),
+                "-i".to_string(),
+                "--read-only".to_string(),
+                "--cap-drop=ALL".to_string(),
+                "--security-opt=no-new-privileges".to_string(),
+                "--user=65534:65534".to_string(),
+                "--pids-limit=32".to_string(),
+                "--memory=1g".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp:rw,noexec,nosuid,size=64m".to_string(),
+            ];
+            if !allow_network {
+                args.push("--network=none".to_string());
+            }
+            args.extend([
+                "-v".to_string(),
+                format!("{work_s}:/work:rw"),
+                "-w".to_string(),
+                "/work".to_string(),
+                safe_image,
+                cmd.to_string(),
+            ]);
+            args.extend(launch_args.iter().cloned());
+            Ok(Some((bin.to_string(), args)))
+        }
+    }
 }
 
 /// Validates an MCP server entry against the currently active process/DB `McpSecurityPolicy`.
@@ -1182,5 +1432,98 @@ mod tests {
         assert!(crate::AppState::is_http_blocked_config_key(
             "mcp.command_sha256.python"
         ));
+    }
+
+    #[test]
+    fn rh_a04_mcp_stdio_policy_validates_backends_and_wraps_bwrap_wsl_docker() {
+        use hermes_tools::sandbox::SandboxBackend;
+
+        // 1. Unknown sandbox backend fails closed (never silent fallback to Os)
+        let mut bad_cfg = HashMap::new();
+        bad_cfg.insert("mcp.sandbox_backend".into(), "bogus_typo".into());
+        let bad_pol = McpSecurityPolicy::from_configs_and_env(&bad_cfg);
+        assert!(bad_pol.validate_stdio_sandbox().is_err());
+
+        // 2. Strict profile rejects `Os` backend fail-closed
+        let strict_os = McpSecurityPolicy::strict_with_allowlist(["node"]);
+        let err = strict_os
+            .validate_stdio_sandbox()
+            .expect_err("RH-A04: strict profile MUST reject Os backend for stdio MCP");
+        assert!(err.contains("RH-A04"), "{err}");
+
+        // 3. Strict profile with namespace backend (`bwrap` or `docker`) passes validation
+        let mut strict_docker = strict_os.clone();
+        strict_docker.sandbox_backend = Some("docker".to_string());
+        assert!(matches!(
+            strict_docker.validate_stdio_sandbox().unwrap(),
+            SandboxBackend::Docker(_)
+        ));
+
+        // 4. `bwrap` wrapper applies `--unshare-all` when `!allow_network` and mounts RO + isolated work_dir
+        let tmp = tempfile::tempdir().unwrap();
+        let (bin_no_net, args_no_net) = wrap_mcp_stdio_command_for_backend(
+            &SandboxBackend::Bwrap,
+            "node",
+            &["server.js".to_string()],
+            tmp.path(),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bin_no_net, "bwrap");
+        assert!(args_no_net.contains(&"--unshare-all".to_string()));
+        assert!(args_no_net.windows(2).any(|w| w == ["--tmpfs", "/home"]));
+        assert!(args_no_net.windows(2).any(|w| w == ["--tmpfs", "/root"]));
+
+        let (_, args_net) = wrap_mcp_stdio_command_for_backend(
+            &SandboxBackend::Bwrap,
+            "node",
+            &["server.js".to_string()],
+            tmp.path(),
+            &[],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!args_net.contains(&"--unshare-all".to_string()));
+        assert!(args_net.contains(&"--unshare-pid".to_string()));
+
+        // 5. `docker` wrapper enforces `--network=none`, `--read-only`, `--cap-drop=ALL`, `--pids-limit=32`
+        let (dbin, dargs) = wrap_mcp_stdio_command_for_backend(
+            &SandboxBackend::Docker("node:22-alpine".to_string()),
+            "node",
+            &["server.js".to_string()],
+            tmp.path(),
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(dbin, "docker");
+        assert!(dargs.contains(&"--network=none".to_string()));
+        assert!(dargs.contains(&"--read-only".to_string()));
+        assert!(dargs.contains(&"--cap-drop=ALL".to_string()));
+        assert!(dargs.contains(&"--pids-limit=32".to_string()));
+
+        // 6. `wsl_bwrap` invokes wsl.exe --exec bwrap --unshare-all on Windows-style paths
+        #[cfg(windows)]
+        {
+            let (wbin, wargs) = wrap_mcp_stdio_command_for_backend(
+                &SandboxBackend::WslBwrap,
+                "node",
+                &["server.js".to_string()],
+                tmp.path(),
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(wbin, "wsl.exe");
+            assert!(wargs.starts_with(&["--exec".to_string(), "bwrap".to_string(), "--unshare-all".to_string()]));
+        }
+
+        // 7. `mcp.sandbox_image` is HTTP-blocked
+        assert!(crate::AppState::is_http_blocked_config_key("mcp.sandbox_image"));
     }
 }

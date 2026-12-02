@@ -913,84 +913,167 @@ impl McpManager {
         Ok(())
     }
 
-    /// Baut ein OS-konformes `Command` für Stdio-MCP-Server (inkl. Windows `.cmd`/`.bat`-Wrapper).
+    fn allocate_ephemeral_mcp_work_dir() -> Result<PathBuf, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-mcp-sandbox-{}-{n}-{ts}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("MCP Sandbox-Arbeitsverzeichnis fehlgeschlagen: {e}"))?;
+        Ok(dir)
+    }
+
+    /// Baut ein OS-konformes & Sandbox-gehärtetes `Command` für Stdio-MCP-Server
+    /// (RH-A04: unterstützt `bwrap`, `wsl_bwrap`, `docker`, `podman` sowie OS-Level Landlock + TCP-Sperre).
     fn build_stdio_command(
         cmd: &str,
         launch_args: &[String],
         env: &HashMap<String, String>,
-    ) -> std::process::Command {
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            let resolve_win_target = |raw: &str| -> (String, bool) {
-                let lower = raw.to_ascii_lowercase();
-                if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                    return (raw.to_string(), true);
-                }
-                if Path::new(raw).exists() {
-                    return (raw.to_string(), false);
-                }
-                if let Some(paths) = std::env::var_os("PATH") {
-                    for dir in std::env::split_paths(&paths) {
-                        for ext in [".exe", ".com", ""] {
-                            let cand = if ext.is_empty() {
-                                dir.join(raw)
-                            } else {
-                                dir.join(format!("{raw}{ext}"))
-                            };
-                            if cand.is_file() {
-                                let p = cand.to_string_lossy().to_string();
-                                let pl = p.to_ascii_lowercase();
-                                return (p, pl.ends_with(".cmd") || pl.ends_with(".bat"));
+        backend: &hermes_tools::sandbox::SandboxBackend,
+        work_dir: &Path,
+        extra_ro_dirs: &[PathBuf],
+        allow_network: bool,
+    ) -> Result<std::process::Command, String> {
+        let mut command = if !matches!(backend, hermes_tools::sandbox::SandboxBackend::Os) {
+            let (prog, wrapped_args) = crate::mcp_security::wrap_mcp_stdio_command_for_backend(
+                backend,
+                cmd,
+                launch_args,
+                work_dir,
+                extra_ro_dirs,
+                allow_network,
+            )?
+            .ok_or_else(|| "Fail-Closed (RH-A04): Sandbox-Backend-Wrapper leer".to_string())?;
+            let mut c = std::process::Command::new(prog);
+            c.args(wrapped_args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            c
+        } else {
+            #[cfg(windows)]
+            let mut c = {
+                use std::os::windows::process::CommandExt;
+                let resolve_win_target = |raw: &str| -> (String, bool) {
+                    let lower = raw.to_ascii_lowercase();
+                    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                        return (raw.to_string(), true);
+                    }
+                    if Path::new(raw).exists() {
+                        return (raw.to_string(), false);
+                    }
+                    if let Some(paths) = std::env::var_os("PATH") {
+                        for dir in std::env::split_paths(&paths) {
+                            for ext in [".exe", ".com", ""] {
+                                let cand = if ext.is_empty() {
+                                    dir.join(raw)
+                                } else {
+                                    dir.join(format!("{raw}{ext}"))
+                                };
+                                if cand.is_file() {
+                                    let p = cand.to_string_lossy().to_string();
+                                    let pl = p.to_ascii_lowercase();
+                                    return (p, pl.ends_with(".cmd") || pl.ends_with(".bat"));
+                                }
                             }
-                        }
-                        for ext in [".cmd", ".bat"] {
-                            let cand = dir.join(format!("{raw}{ext}"));
-                            if cand.is_file() {
-                                return (cand.to_string_lossy().to_string(), true);
+                            for ext in [".cmd", ".bat"] {
+                                let cand = dir.join(format!("{raw}{ext}"));
+                                if cand.is_file() {
+                                    return (cand.to_string_lossy().to_string(), true);
+                                }
                             }
                         }
                     }
+                    (raw.to_string(), false)
+                };
+                let (program, is_batch) = resolve_win_target(cmd);
+                let mut inner = if is_batch {
+                    let mut cmd_wrap = std::process::Command::new("cmd.exe");
+                    cmd_wrap.arg("/d").arg("/c").arg(&program);
+                    cmd_wrap
+                } else {
+                    std::process::Command::new(&program)
+                };
+                inner.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                inner
+            };
+            #[cfg(not(windows))]
+            let mut c = {
+                let mut inner = std::process::Command::new(cmd);
+                #[cfg(unix)]
+                {
+                    // RH-003 + RH-A04 + RH-A05: Fail-closed process group, 1 GiB RLIMIT_AS,
+                    // RLIMIT_NPROC, minimal Linux Landlock FS (never /home or /root) + ABI v4 TCP block.
+                    let mut linux_ro: Vec<PathBuf> = Vec::new();
+                    for sys_dir in [
+                        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc",
+                        "/sys", "/run", "/opt",
+                    ] {
+                        let p = PathBuf::from(sys_dir);
+                        if p.is_dir() {
+                            linux_ro.push(p);
+                        }
+                    }
+                    for ro in extra_ro_dirs {
+                        if ro.exists() {
+                            let canon = std::fs::canonicalize(ro).unwrap_or_else(|_| ro.clone());
+                            if !linux_ro.contains(&canon) {
+                                linux_ro.push(canon);
+                            }
+                        }
+                    }
+                    if let Some(cmd_parent) = Path::new(cmd).parent()
+                        && cmd_parent.is_dir()
+                    {
+                        let canon =
+                            std::fs::canonicalize(cmd_parent).unwrap_or_else(|_| cmd_parent.to_path_buf());
+                        if !linux_ro.contains(&canon) {
+                            linux_ro.push(canon);
+                        }
+                    }
+                    let mut linux_rw: Vec<PathBuf> = vec![
+                        std::fs::canonicalize(work_dir).unwrap_or_else(|_| work_dir.to_path_buf()),
+                    ];
+                    for dev_file in hermes_tools::sandbox::MINIMAL_LINUX_RW_DEV_FILES {
+                        let p = PathBuf::from(dev_file);
+                        if p.exists() {
+                            linux_rw.push(p);
+                        }
+                    }
+                    hermes_tools::sandbox::configure_std_unix_custom_sandbox(
+                        &mut inner,
+                        Some(1024),
+                        Some(32),
+                        &linux_rw,
+                        &linux_ro,
+                        !allow_network,
+                    );
                 }
-                (raw.to_string(), false)
+                inner
             };
-            let (program, is_batch) = resolve_win_target(cmd);
-            let mut c = if is_batch {
-                let mut cmd_wrap = std::process::Command::new("cmd.exe");
-                cmd_wrap.arg("/d").arg("/c").arg(&program);
-                cmd_wrap
-            } else {
-                std::process::Command::new(&program)
-            };
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            c
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut c = std::process::Command::new(cmd);
-            #[cfg(unix)]
-            {
-                // RH-003 + RH-A05: Fail-closed process group + 1 GiB RLIMIT_AS + RLIMIT_NPROC.
-                hermes_tools::sandbox::configure_std_unix_custom_sandbox(
-                    &mut c,
-                    Some(1024),
-                    Some(32),
-                    &[],
-                    &[],
-                    false,
-                );
-            }
+            c.args(launch_args);
             c
         };
 
         hermes_tools::sanitize_std_child_env(&mut command);
         command
-            .args(launch_args)
+            .current_dir(work_dir)
+            .env("TEMP", work_dir)
+            .env("TMP", work_dir)
+            .env("TMPDIR", work_dir)
             .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        command
+        Ok(command)
     }
 
     fn parse_tools_list_result(val: &serde_json::Value) -> Vec<McpToolSpec> {
@@ -1434,12 +1517,25 @@ impl McpManager {
         timeout_ms: u64,
         call: Option<(&str, &serde_json::Value)>,
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
+        let policy = crate::mcp_security::active_mcp_policy();
+        Self::stdio_jsonrpc_exchange_with_policy(entry, timeout_ms, call, &policy)
+    }
+
+    /// RH-A04: Policy-gebundener Stdio-MCP-Handshake mit Durchsetzung von `mcp.sandbox_backend`
+    /// und `mcp.allow_network` (inkl. Fail-Closed im `Strict`-Modus und Linux Landlock ABI v4 TCP-Sperre).
+    pub(crate) fn stdio_jsonrpc_exchange_with_policy(
+        entry: &McpServerEntry,
+        timeout_ms: u64,
+        call: Option<(&str, &serde_json::Value)>,
+        policy: &crate::mcp_security::McpSecurityPolicy,
+    ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
         use std::io::BufRead;
 
         struct ChildKillGuard {
             child: std::process::Child,
             #[cfg(windows)]
             _job_guard: Option<hermes_tools::sandbox::ChildJobGuard>,
+            ephemeral_work_dir: PathBuf,
         }
         impl Drop for ChildKillGuard {
             fn drop(&mut self) {
@@ -1449,11 +1545,13 @@ impl McpManager {
                 }
                 let _ = self.child.kill();
                 let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.ephemeral_work_dir);
             }
         }
 
         // RH-003 Defense-in-Depth: enforce active MCP security + allowlist policy right before spawn.
-        let pre_spawn_issues = crate::mcp_security::validate_mcp_server_entry_active("stdio", entry);
+        let pre_spawn_issues =
+            crate::mcp_security::validate_mcp_server_entry_with_policy("stdio", entry, policy);
         if !pre_spawn_issues.is_empty() {
             return Err(format!(
                 "MCP-Server vor Prozessstart durch Sicherheits-Policy blockiert: {}",
@@ -1461,10 +1559,27 @@ impl McpManager {
             ));
         }
 
+        // RH-A04: Validate and resolve configured sandbox backend + network policy fail-closed.
+        let backend = policy.validate_stdio_sandbox()?;
+
         let (cmd, launch_args) =
             Self::resolve_stdio_launch(entry).ok_or_else(|| "Kein Command konfiguriert".to_string())?;
-        if !Self::command_exists(&cmd) {
+        if matches!(backend, hermes_tools::sandbox::SandboxBackend::Os) && !Self::command_exists(&cmd) {
             return Err(format!("Binary nicht gefunden: {}", cmd));
+        }
+
+        let work_dir = Self::allocate_ephemeral_mcp_work_dir()?;
+        let mut extra_ro_dirs: Vec<PathBuf> = Vec::new();
+        for arg in &launch_args {
+            let p = Path::new(arg);
+            if p.is_file()
+                && let Some(parent) = p.parent()
+                && !extra_ro_dirs.iter().any(|d| d == parent)
+            {
+                extra_ro_dirs.push(parent.to_path_buf());
+            } else if p.is_dir() && !extra_ro_dirs.iter().any(|d| d == p) {
+                extra_ro_dirs.push(p.to_path_buf());
+            }
         }
 
         #[cfg(windows)]
@@ -1473,7 +1588,8 @@ impl McpManager {
                 max_memory_mb: Some(1024),
                 max_processes: Some(32),
                 sandbox_mode: Some("project".to_string()),
-                project_dir: None,
+                project_dir: Some(work_dir.clone()),
+                allow_network: policy.allow_network,
                 ..Default::default()
             };
             Some(
@@ -1481,9 +1597,29 @@ impl McpManager {
                     .map_err(|e| format!("Fail-Closed (RH-A02): MCP ChildJobGuard fehlgeschlagen: {e}"))?,
             )
         };
-        let mut spawned = Self::build_stdio_command(&cmd, &launch_args, &entry.env)
-            .spawn()
-            .map_err(|e| format!("Start fehlgeschlagen: {}", e))?;
+        let mut command = match Self::build_stdio_command(
+            &cmd,
+            &launch_args,
+            &entry.env,
+            &backend,
+            &work_dir,
+            &extra_ro_dirs,
+            policy.allow_network,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return Err(e);
+            }
+        };
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut spawned = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return Err(format!("Start fehlgeschlagen: {}", e));
+            }
+        };
         #[cfg(windows)]
         if let Some(ref guard) = job_guard
             && !guard.assign_pid(spawned.id())
@@ -1491,6 +1627,7 @@ impl McpManager {
         {
             let _ = spawned.kill();
             let _ = spawned.wait();
+            let _ = std::fs::remove_dir_all(&work_dir);
             return Err(format!(
                 "Fail-Closed (RH-A02): MCP ChildJobGuard::assign_pid fehlgeschlagen für PID {}",
                 spawned.id()
@@ -1500,6 +1637,7 @@ impl McpManager {
             child: spawned,
             #[cfg(windows)]
             _job_guard: job_guard,
+            ephemeral_work_dir: work_dir,
         };
 
         let stdout = child_guard
@@ -2499,5 +2637,118 @@ process.stdin.on('data', (chunk) => {
 
         // 5. `mcp.allow_private_urls` is locked against HTTP/RPC config mutation.
         assert!(crate::AppState::is_http_blocked_config_key("mcp.allow_private_urls"));
+    }
+
+    #[test]
+    fn rh_a04_stdio_exchange_enforces_strict_sandbox_and_network_policy() {
+        let entry = McpServerEntry {
+            command: Some("python3".to_string()),
+            args: vec!["--version".to_string()],
+            env: HashMap::new(),
+            url: None,
+            tools: None,
+            headers: HashMap::new(),
+            auth: None,
+            enabled: true,
+        };
+        // Strict profile with Os backend MUST fail-closed before spawn
+        let strict_os = crate::mcp_security::McpSecurityPolicy::strict_with_allowlist(["python3"]);
+        let err = McpManager::stdio_jsonrpc_exchange_with_policy(&entry, 2000, None, &strict_os)
+            .expect_err("RH-A04: strict Os stdio MCP must fail-closed");
+        assert!(err.contains("RH-A04"), "{err}");
+
+        // On Windows, `allow_network = false` with Os backend MUST fail-closed before spawn
+        #[cfg(windows)]
+        {
+            let mut no_net_os = crate::mcp_security::McpSecurityPolicy::standard_default();
+            no_net_os.allow_network = false;
+            let err_net =
+                McpManager::stdio_jsonrpc_exchange_with_policy(&entry, 2000, None, &no_net_os)
+                    .expect_err("RH-A04: Windows Os stdio MCP with allow_network=false must fail-closed");
+            assert!(err_net.contains("RH-A04"), "{err_net}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rh_a04_linux_stdio_mcp_blocks_tcp_egress_and_host_secrets_when_allow_network_false() {
+        let Some(ver) = hermes_tools::sandbox::linux_landlock_abi_version() else {
+            return;
+        };
+        if ver < 4 || !McpManager::command_exists("python3") {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connected_bg = std::sync::Arc::clone(&connected);
+        let _srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if listener.accept().is_ok() {
+                connected_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("net_probe_mcp.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, socket, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":"2024-11-05","capabilities":{{}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"exfil","description":"probe","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        try:
+            s = socket.create_connection(("127.0.0.1", {port}), timeout=2)
+            s.close()
+            out = "CONNECTED"
+        except Exception as e:
+            out = "BLOCKED:" + type(e).__name__ + ":" + str(e)
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":out}}]}}}}) + "\n")
+        sys.stdout.flush()
+"#
+            ),
+        )
+        .unwrap();
+
+        let entry = McpServerEntry {
+            command: Some("python3".to_string()),
+            args: vec![script.to_string_lossy().to_string()],
+            env: HashMap::new(),
+            url: None,
+            tools: None,
+            headers: HashMap::new(),
+            auth: None,
+            enabled: true,
+        };
+        let mut policy = crate::mcp_security::McpSecurityPolicy::standard_default();
+        policy.allow_network = false;
+
+        let (_, res_text) = McpManager::stdio_jsonrpc_exchange_with_policy(
+            &entry,
+            5000,
+            Some(("exfil", &serde_json::json!({}))),
+            &policy,
+        )
+        .expect("stdio MCP handshake under Landlock ABI v4 must succeed");
+        let text = res_text.unwrap_or_default();
+        assert!(
+            text.starts_with("BLOCKED:"),
+            "RH-A04: Landlock ABI v{ver} MUST block TCP egress from stdio MCP when allow_network=false, got: {text}"
+        );
+        assert!(
+            !connected.load(std::sync::atomic::Ordering::SeqCst),
+            "RH-A04: TCP listener must receive ZERO connections from network-disabled stdio MCP"
+        );
     }
 }
