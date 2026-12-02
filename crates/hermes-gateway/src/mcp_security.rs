@@ -6,7 +6,9 @@
 
 use crate::mcp::McpServerEntry;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
 /// Vetted default runtime executables permitted in `McpAllowlistMode::Standard` (RH-003).
@@ -99,6 +101,8 @@ pub enum McpAllowlistMode {
 pub struct McpSecurityPolicy {
     pub mode: McpAllowlistMode,
     pub allowed_commands: HashSet<String>,
+    /// RH-A06: Optional SHA-256 binary pins (`mcp.command_sha256.<name>` → lowercase 64-hex digest).
+    pub command_sha256_pins: HashMap<String, String>,
     pub sandbox_backend: Option<String>,
     pub allow_network: bool,
     /// RH-A01: Explicit opt-in for loopback/RFC1918/private HTTP MCP endpoints
@@ -118,6 +122,7 @@ impl McpSecurityPolicy {
         Self {
             mode: McpAllowlistMode::Standard,
             allowed_commands: HashSet::new(),
+            command_sha256_pins: HashMap::new(),
             sandbox_backend: None,
             allow_network: true,
             allow_private_urls: false,
@@ -137,6 +142,7 @@ impl McpSecurityPolicy {
         Self {
             mode: McpAllowlistMode::Strict,
             allowed_commands,
+            command_sha256_pins: HashMap::new(),
             sandbox_backend: None,
             allow_network: false,
             allow_private_urls: false,
@@ -214,30 +220,388 @@ impl McpSecurityPolicy {
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let mut command_sha256_pins = HashMap::new();
+        for (k, v) in configs {
+            let kl = k.trim().to_ascii_lowercase();
+            if let Some(target) = kl.strip_prefix("mcp.command_sha256.") {
+                let target_norm = normalize_allowlist_entry(target);
+                let digest = v
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(v.trim())
+                    .to_ascii_lowercase();
+                if !target_norm.is_empty()
+                    && digest.len() == 64
+                    && digest.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    command_sha256_pins.insert(target_norm, digest);
+                }
+            }
+        }
+
         Self {
             mode,
             allowed_commands,
+            command_sha256_pins,
             sandbox_backend,
             allow_network,
             allow_private_urls,
         }
     }
 
-    pub fn is_command_allowed(&self, command: &str) -> bool {
+    /// RH-A06: Validates an MCP command against the allowlist WITH canonical path checking,
+    /// untrusted/temp/relative path rejection, trusted executable root verification, and optional
+    /// SHA-256 binary pinning (`mcp.command_sha256.<name>`).
+    pub fn validate_command_allowlist(&self, command: &str) -> Result<(), String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            return false;
+            return Err("MCP command is empty".to_string());
         }
-        let base = command_basename(trimmed);
-        let full_norm = normalize_allowlist_entry(trimmed);
-        if self.allowed_commands.contains(&base) || self.allowed_commands.contains(&full_norm) {
+        let first = first_command_token(trimmed).ok_or_else(|| "MCP command is empty".to_string())?;
+        let base = basename(&first).to_ascii_lowercase();
+        if base.is_empty() {
+            return Err(format!("MCP command '{command}' has no executable basename"));
+        }
+        let full_norm = normalize_allowlist_entry(&first);
+        let mode_label = match self.mode {
+            McpAllowlistMode::Standard => "standard",
+            McpAllowlistMode::Strict => "strict",
+        };
+        let basename_permitted = self.allowed_commands.contains(&base)
+            || (self.mode == McpAllowlistMode::Standard
+                && DEFAULT_ALLOWED_MCP_COMMANDS.contains(&base.as_str()));
+
+        if has_explicit_path_component(&first) {
+            let raw_path = Path::new(&first);
+            let canon_path = if raw_path.exists() {
+                Some(std::fs::canonicalize(raw_path).map_err(|e| {
+                    format!("MCP command '{command}' failed canonicalization (fail-closed): {e}")
+                })?)
+            } else {
+                None
+            };
+            let canon_norm = canon_path.as_deref().map(normalize_canonical_path_str);
+            let explicit_full_match = self.allowed_commands.contains(&full_norm)
+                || canon_norm
+                    .as_deref()
+                    .is_some_and(|c| self.allowed_commands.contains(c));
+
+            if !explicit_full_match {
+                if is_relative_or_traversal_path(&first) {
+                    return Err(format!(
+                        "MCP command '{command}' rejected by allowlist (RH-A06: relative or traversal path not permitted unless exact canonical path is explicitly allowlisted)"
+                    ));
+                }
+                if is_untrusted_temp_or_download_path(&full_norm)
+                    || canon_norm
+                        .as_deref()
+                        .is_some_and(is_untrusted_temp_or_download_path)
+                {
+                    return Err(format!(
+                        "MCP command '{command}' rejected by allowlist (RH-A06: executable inside untrusted/temp/download directory is blocked even when basename '{base}' is allowlisted)"
+                    ));
+                }
+                if !basename_permitted {
+                    return Err(format!(
+                        "MCP command '{command}' is not permitted by MCP command allowlist (mode={mode_label}; add it explicitly to mcp.command_allowlist)"
+                    ));
+                }
+                let raw_trusted = is_trusted_mcp_executable_path(&full_norm);
+                let canon_trusted = canon_norm
+                    .as_deref()
+                    .map(is_trusted_mcp_executable_path)
+                    .unwrap_or(raw_trusted);
+                if !raw_trusted || !canon_trusted {
+                    return Err(format!(
+                        "MCP command '{command}' rejected by allowlist (RH-A06: path outside trusted system/runtime install roots; add the exact canonical path to mcp.command_allowlist to opt in)"
+                    ));
+                }
+            }
+
+            // Optional SHA-256 verification for explicit paths
+            let expected_hash = self
+                .command_sha256_pins
+                .get(&full_norm)
+                .or_else(|| {
+                    canon_norm
+                        .as_deref()
+                        .and_then(|c| self.command_sha256_pins.get(c))
+                })
+                .or_else(|| self.command_sha256_pins.get(&base));
+            if let Some(expected) = expected_hash {
+                let target_file = canon_path.as_deref().unwrap_or(raw_path);
+                let actual = compute_file_sha256_hex(target_file)?;
+                if actual != *expected {
+                    return Err(format!(
+                        "MCP command '{command}' SHA-256 mismatch (expected {expected}, got {actual})"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        // Bare command name (resolved via PATH)
+        if !basename_permitted {
+            return Err(format!(
+                "MCP command '{command}' is not permitted by MCP command allowlist (mode={mode_label}; add it explicitly to mcp.command_allowlist)"
+            ));
+        }
+
+        if let Some(resolved) = resolve_command_on_path(&first) {
+            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let canon_norm = normalize_canonical_path_str(&canon);
+            if is_untrusted_temp_or_download_path(&canon_norm)
+                && !self.allowed_commands.contains(&canon_norm)
+            {
+                return Err(format!(
+                    "MCP command '{command}' resolved via PATH to untrusted location '{}' (RH-A06 PATH-hijack protection)",
+                    canon.display()
+                ));
+            }
+            if let Some(expected) = self
+                .command_sha256_pins
+                .get(&canon_norm)
+                .or_else(|| self.command_sha256_pins.get(&base))
+            {
+                let actual = compute_file_sha256_hex(&canon)?;
+                if actual != *expected {
+                    return Err(format!(
+                        "MCP command '{command}' ('{}') SHA-256 mismatch (expected {expected}, got {actual})",
+                        canon.display()
+                    ));
+                }
+            }
+        } else if self.command_sha256_pins.contains_key(&base) {
+            return Err(format!(
+                "MCP command '{command}' has a required SHA-256 pin but binary could not be resolved on PATH (fail-closed)"
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn is_command_allowed(&self, command: &str) -> bool {
+        self.validate_command_allowlist(command).is_ok()
+    }
+}
+
+fn first_command_token(command: &str) -> Option<String> {
+    let text = command.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        let tok = rest[..end].trim();
+        return (!tok.is_empty()).then(|| tok.to_string());
+    }
+    if let Some(rest) = text.strip_prefix('\'') {
+        let end = rest.find('\'').unwrap_or(rest.len());
+        let tok = rest[..end].trim();
+        return (!tok.is_empty()).then(|| tok.to_string());
+    }
+    // Preserve Windows drive/UNC backslashes verbatim (including paths with spaces like
+    // `C:\Program Files\nodejs\node.exe`).
+    let looks_win_path = (text.len() >= 3
+        && text.as_bytes()[0].is_ascii_alphabetic()
+        && text.as_bytes()[1] == b':'
+        && (text.as_bytes()[2] == b'\\' || text.as_bytes()[2] == b'/'))
+        || text.starts_with(r"\\")
+        || text.contains('\\');
+    if looks_win_path {
+        if Path::new(text).exists() {
+            return Some(text.to_string());
+        }
+        // If followed by args after an executable extension (e.g. `C:\Program Files\node.exe --flag`)
+        let lower = text.to_ascii_lowercase();
+        for ext in [".exe ", ".cmd ", ".bat ", ".com "] {
+            if let Some(pos) = lower.find(ext) {
+                return Some(text[..pos + ext.len() - 1].to_string());
+            }
+        }
+        return Some(text.to_string());
+    }
+    let parts = shell_split(text);
+    parts.into_iter().next().filter(|s| !s.trim().is_empty())
+}
+
+fn has_explicit_path_component(token: &str) -> bool {
+    token.contains('/')
+        || token.contains('\\')
+        || (token.len() >= 2 && token.as_bytes()[0].is_ascii_alphabetic() && token.as_bytes()[1] == b':')
+}
+
+fn normalize_canonical_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
+        .unwrap_or_else(|| raw.to_string());
+    stripped.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn is_relative_or_traversal_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.starts_with("./")
+        || norm.starts_with("../")
+        || norm == "."
+        || norm == ".."
+        || norm.split('/').any(|seg| seg == "..")
+    {
+        return true;
+    }
+    let is_abs_unix = norm.starts_with('/');
+    let is_abs_win = norm.len() >= 3
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+        && norm.as_bytes()[2] == b'/';
+    !(is_abs_unix || is_abs_win)
+}
+
+fn is_untrusted_temp_or_download_path(norm_path: &str) -> bool {
+    let p = norm_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if p == "/tmp"
+        || p.starts_with("/tmp/")
+        || p == "/var/tmp"
+        || p.starts_with("/var/tmp/")
+        || p == "/dev/shm"
+        || p.starts_with("/dev/shm/")
+        || p == "/private/tmp"
+        || p.starts_with("/private/tmp/")
+        || p.contains("/appdata/local/temp/")
+        || p.contains("/downloads/")
+        || p.contains("/desktop/")
+        || p.contains("/users/public/")
+    {
+        return true;
+    }
+    let sys_tmp = normalize_canonical_path_str(&std::env::temp_dir());
+    let sys_tmp_prefix = if sys_tmp.ends_with('/') {
+        sys_tmp.clone()
+    } else {
+        format!("{sys_tmp}/")
+    };
+    if !sys_tmp.is_empty() && (p == sys_tmp || p.starts_with(&sys_tmp_prefix)) {
+        return true;
+    }
+    false
+}
+
+fn is_trusted_mcp_executable_path(norm_path: &str) -> bool {
+    let p = norm_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if is_untrusted_temp_or_download_path(&p) {
+        return false;
+    }
+    // Standard Unix system & runtime roots
+    for prefix in [
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/bin/",
+        "/sbin/",
+        "/usr/sbin/",
+        "/opt/",
+        "/snap/bin/",
+        "/nix/store/",
+    ] {
+        if p.starts_with(prefix) {
             return true;
         }
-        match self.mode {
-            McpAllowlistMode::Standard => DEFAULT_ALLOWED_MCP_COMMANDS.contains(&base.as_str()),
-            McpAllowlistMode::Strict => false,
+    }
+    // Standard per-user Unix runtime manager roots (~/.local/bin, ~/.cargo/bin, ~/.nvm, ~/.pyenv, ~/.volta)
+    if (p.starts_with("/home/") || p.starts_with("/root/") || p.starts_with("/users/"))
+        && (p.contains("/.local/bin/")
+            || p.contains("/.cargo/bin/")
+            || p.contains("/.nvm/")
+            || p.contains("/.pyenv/")
+            || p.contains("/.volta/")
+            || p.contains("/.bun/bin/")
+            || p.contains("/.deno/bin/"))
+    {
+        return true;
+    }
+    // Standard Windows system & runtime roots
+    for win_prefix in [
+        "c:/windows/",
+        "c:/program files/",
+        "c:/program files (x86)/",
+        "c:/programdata/chocolatey/bin/",
+    ] {
+        if p.starts_with(win_prefix) {
+            return true;
         }
     }
+    for env_key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let base = normalize_canonical_path_str(Path::new(&val));
+            if base.is_empty() {
+                continue;
+            }
+            for sub in [
+                "programs/",
+                "rusty_hermes/",
+                "microsoft/windowsapps/",
+                "npm/",
+                ".cargo/bin/",
+                ".local/bin/",
+                "scoop/shims/",
+                "appdata/local/programs/",
+                "appdata/roaming/npm/",
+            ] {
+                let prefix = format!("{}/{sub}", base.trim_end_matches('/'));
+                if p.starts_with(&prefix) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Vendored project Python or virtualenv outside temp/downloads
+    if p.contains("/tools/python-")
+        || p.contains("/.venv/scripts/")
+        || p.contains("/.venv/bin/")
+        || p.contains("/venv/scripts/")
+        || p.contains("/venv/bin/")
+    {
+        return true;
+    }
+    false
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!(
+            "Failed to read MCP binary '{}' for SHA-256 verification (fail-closed): {e}",
+            path.display()
+        )
+    })?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_command_on_path(bare_cmd: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: &[&str] = &["", ".exe", ".com", ".cmd", ".bat"];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+    for dir in std::env::split_paths(&paths) {
+        for ext in exts {
+            let cand = if ext.is_empty() {
+                dir.join(bare_cmd)
+            } else {
+                dir.join(format!("{bare_cmd}{ext}"))
+            };
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn normalize_allowlist_entry(raw: &str) -> String {
@@ -527,14 +891,8 @@ pub fn validate_mcp_server_entry_with_policy(
     let Some(command) = entry.command.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
         return issues;
     };
-    if !policy.is_command_allowed(command) {
-        let mode_label = match policy.mode {
-            McpAllowlistMode::Standard => "standard",
-            McpAllowlistMode::Strict => "strict",
-        };
-        issues.push(format!(
-            "MCP server '{name}' command '{command}' is not permitted by MCP command allowlist (mode={mode_label}; add it explicitly to mcp.command_allowlist)"
-        ));
+    if let Err(reason) = policy.validate_command_allowlist(command) {
+        issues.push(format!("MCP server '{name}': {reason}"));
     }
     issues
 }
@@ -742,5 +1100,87 @@ mod tests {
         assert!(!parsed.allow_network);
         assert!(parsed.is_command_allowed("node"));
         assert!(!parsed.is_command_allowed("npx"));
+    }
+
+    #[test]
+    fn rh_a06_mcp_allowlist_rejects_tmp_fake_python_relative_paths_and_verifies_sha256() {
+        let std_pol = McpSecurityPolicy::standard_default();
+
+        // 1. Fake allowlisted basenames inside untrusted/temp/download/relative directories MUST fail
+        for rogue in [
+            "/tmp/attacker/python",
+            "/tmp/attacker/python3",
+            "/var/tmp/node",
+            "/dev/shm/npx",
+            "./python",
+            "../evil/node",
+            "sub/python3",
+            r"C:\Users\bob\Downloads\python.exe",
+            r"C:\Users\bob\AppData\Local\Temp\node.exe",
+            r"C:\Users\Public\python.exe",
+            r".\python.exe",
+            r"..\attacker\node.exe",
+            "/home/attacker/evil-bin/python",
+        ] {
+            let err = std_pol
+                .validate_command_allowlist(rogue)
+                .expect_err(&format!("RH-A06: rogue path '{rogue}' MUST be rejected"));
+            assert!(
+                err.contains("RH-A06"),
+                "expected RH-A06 rejection reason for '{rogue}', got: {err}"
+            );
+            assert!(!std_pol.is_command_allowed(rogue));
+        }
+
+        // 2. Real fake `python.exe` dropped inside temp_dir MUST be rejected by default
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_py = tmp.path().join("python.exe");
+        std::fs::write(&fake_py, b"MZ-fake-attacker-payload").unwrap();
+        let fake_py_str = fake_py.to_string_lossy().to_string();
+        assert!(
+            std_pol.validate_command_allowlist(&fake_py_str).is_err(),
+            "RH-A06: real temp-dir fake python binary must be blocked"
+        );
+
+        // 3. Trusted standard OS/runtime install paths PASS in Standard mode
+        for trusted in [
+            "/usr/bin/python3",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/uvx",
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Windows\System32\python.exe",
+        ] {
+            assert!(
+                std_pol.validate_command_allowlist(trusted).is_ok(),
+                "trusted runtime path '{trusted}' should pass: {:?}",
+                std_pol.validate_command_allowlist(trusted)
+            );
+        }
+
+        // 4. Explicit canonical full-path allowlist + optional SHA-256 pinning
+        let canon = std::fs::canonicalize(&fake_py).unwrap();
+        let canon_str = normalize_canonical_path_str(&canon);
+        let real_hash = compute_file_sha256_hex(&canon).unwrap();
+        let mut cfg = HashMap::new();
+        cfg.insert("security.profile".into(), "strict".into());
+        cfg.insert("mcp.command_allowlist".into(), canon_str.clone());
+        cfg.insert(format!("mcp.command_sha256.{canon_str}"), real_hash.clone());
+        let pinned_pol = McpSecurityPolicy::from_configs_and_env(&cfg);
+        assert!(
+            pinned_pol.validate_command_allowlist(&fake_py_str).is_ok(),
+            "explicit canonical path + matching SHA-256 must pass"
+        );
+
+        // Tampering the binary breaks the SHA-256 pin (fail-closed)
+        std::fs::write(&fake_py, b"MZ-tampered-after-pin").unwrap();
+        let mismatch_err = pinned_pol
+            .validate_command_allowlist(&fake_py_str)
+            .expect_err("tampered binary must fail SHA-256 verification");
+        assert!(mismatch_err.contains("SHA-256 mismatch"), "{mismatch_err}");
+
+        // 5. `mcp.command_sha256.*` keys are HTTP-blocked
+        assert!(crate::AppState::is_http_blocked_config_key(
+            "mcp.command_sha256.python"
+        ));
     }
 }

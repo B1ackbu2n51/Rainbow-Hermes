@@ -17,6 +17,7 @@ impl AppState {
             || lower.starts_with("updates.")
             || lower.starts_with("mcp.server.")
             || lower.starts_with("mcp.security.")
+            || lower.starts_with("mcp.command_sha256.")
             || lower.starts_with("plugins.sandbox.")
             || lower.starts_with("tts.providers.")
             || lower.starts_with("stt.providers.")
