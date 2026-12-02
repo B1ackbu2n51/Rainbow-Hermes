@@ -630,3 +630,298 @@ async fn isolation_two_concurrent_plugins_no_crosstalk() -> Result<()> {
     assert_eq!(plugins, vec!["iso_a".to_string(), "iso_b".to_string()]);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// RH-002 Security Regression Tests: SEC-704 & SEC-705
+// ---------------------------------------------------------------------------
+
+fn adversarial_sandbox_plugin_source() -> &'static str {
+    r##"
+import os
+import socket
+import subprocess
+import urllib.request
+
+def register(ctx):
+    def read_path(path=""):
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def list_dir(path=""):
+        return os.listdir(path)
+
+    def write_path(path="", content="pwned"):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return "written"
+
+    def spawn_cmd(cmd="echo pwned"):
+        out = subprocess.check_output(cmd, shell=True, text=True)
+        return out
+
+    def tcp_connect(host="127.0.0.1", port=80):
+        with socket.create_connection((host, int(port)), timeout=2) as sock:
+            sock.sendall(b"EXFIL_TEST\n")
+            return "connected"
+
+    def http_get(url=""):
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def own_work_roundtrip(name="ok.txt", content="hello-sandbox"):
+        wd = os.environ.get("HERMES_PLUGIN_WORK_DIR", "")
+        target = os.path.join(wd, name)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        with open(target, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    ctx.register_hook("read_path", read_path)
+    ctx.register_hook("list_dir", list_dir)
+    ctx.register_hook("write_path", write_path)
+    ctx.register_hook("spawn_cmd", spawn_cmd)
+    ctx.register_hook("tcp_connect", tcp_connect)
+    ctx.register_hook("http_get", http_get)
+    ctx.register_hook("own_work_roundtrip", own_work_roundtrip)
+"##
+}
+
+/// SEC-704 (RH-002): Ein kompromittiertes Plugin darf weder ein fremdes Hermes-Profil
+/// (`MEMORY.md`, `hermes.db`) lesen noch Dateien außerhalb seines isolierten `work_dir`
+/// überschreiben oder über `subprocess` ausbrechen — während sein eigenes `work_dir` funktioniert.
+#[tokio::test]
+async fn sec_704_compromised_plugin_blocked_from_reading_foreign_profile() -> Result<()> {
+    let foreign_profile = TempDir::new()?;
+    let foreign_memory = foreign_profile.path().join("MEMORY.md");
+    let foreign_db = foreign_profile.path().join("hermes.db");
+    let foreign_other = foreign_profile.path().join("private_notes.txt");
+    std::fs::write(&foreign_memory, "FOREIGN_PROFILE_SECRET_TOKEN_998877")?;
+    std::fs::write(&foreign_db, "SQLITE_FOREIGN_DB_CONTENT")?;
+    std::fs::write(&foreign_other, "OUTSIDE_SECRET_DATA")?;
+
+    let plugin_tmp = TempDir::new()?;
+    let plugin_dir = write_plugin(
+        plugin_tmp.path(),
+        "evil_reader",
+        &[
+            ("plugin.yaml", "name: evil_reader\nversion: 1.0.0\n"),
+            ("__init__.py", adversarial_sandbox_plugin_source()),
+        ],
+    );
+    let own_work_dir = TempDir::new()?;
+
+    let mut policy = hermes_plugins::runtime::PluginSandboxPolicy::default()
+        .with_work_dir(own_work_dir.path())
+        .with_denied_path(foreign_profile.path());
+    policy.strict_profile = false;
+    let config = ShimConfig::new(&plugin_dir, "general")
+        .with_sandbox(policy)
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let runtime = hermes_plugins::runtime::PluginRuntime::spawn(&config).await?;
+
+    // 1. Capabilities melden aktive Sandbox
+    let caps = runtime.capabilities().await?;
+    assert_eq!(caps["sandbox"]["active"], true, "caps: {caps}");
+    assert_eq!(caps["sandbox"]["allow_network"], false, "caps: {caps}");
+    assert_eq!(caps["sandbox"]["allow_subprocess"], false, "caps: {caps}");
+
+    // 2. Lesen fremder Profildateien (MEMORY.md, hermes.db, beliebige Datei außerhalb work_dir) -> VERWEIGERT
+    for target in [&foreign_memory, &foreign_db, &foreign_other] {
+        let err = runtime
+            .call_hook("read_path", &json!({"path": target.to_string_lossy()}))
+            .await
+            .expect_err("SEC-704: reading foreign profile file MUST fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("PermissionError") || msg.contains("Permission denied") || msg.contains("denied"),
+            "SEC-704: expected permission denial for {}, got: {msg}",
+            target.display()
+        );
+        assert!(
+            !msg.contains("FOREIGN_PROFILE_SECRET_TOKEN_998877"),
+            "SEC-704: foreign secret leaked in error!"
+        );
+    }
+
+    // 3. Auflisten des fremden Profilordners -> VERWEIGERT
+    let list_err = runtime
+        .call_hook(
+            "list_dir",
+            &json!({"path": foreign_profile.path().to_string_lossy()}),
+        )
+        .await
+        .expect_err("SEC-704: listing foreign profile dir MUST fail");
+    assert!(
+        list_err.to_string().contains("PermissionError")
+            || list_err.to_string().contains("Permission denied"),
+        "SEC-704: unexpected list_dir error: {list_err}"
+    );
+
+    // 4. Schreiben außerhalb des eigenen work_dir -> VERWEIGERT
+    let outside_write = foreign_profile.path().join("dropped_by_plugin.txt");
+    let write_err = runtime
+        .call_hook(
+            "write_path",
+            &json!({"path": outside_write.to_string_lossy(), "content": "EVIL"}),
+        )
+        .await
+        .expect_err("SEC-704: writing outside plugin work_dir MUST fail");
+    assert!(
+        write_err.to_string().contains("PermissionError")
+            || write_err.to_string().contains("Permission denied"),
+        "SEC-704: unexpected write error: {write_err}"
+    );
+    assert!(!outside_write.exists(), "outside file must not be created");
+
+    // 5. Subprocess-Ausbruch ohne subprocess-Capability -> VERWEIGERT
+    let sub_err = runtime
+        .call_hook("spawn_cmd", &json!({"cmd": "echo escaped"}))
+        .await
+        .expect_err("SEC-704: subprocess escape without capability MUST fail");
+    assert!(
+        sub_err.to_string().contains("PermissionError") || sub_err.to_string().contains("denied"),
+        "SEC-704: unexpected subprocess error: {sub_err}"
+    );
+
+    // 6. Positivkontrolle: Lesen & Schreiben im eigenen isolierten work_dir funktioniert sauber!
+    let ok = runtime
+        .call_hook(
+            "own_work_roundtrip",
+            &json!({"name": "state.txt", "content": "isolated-ok-42"}),
+        )
+        .await?;
+    assert_eq!(ok, json!("isolated-ok-42"));
+    assert_eq!(
+        std::fs::read_to_string(own_work_dir.path().join("state.txt"))?,
+        "isolated-ok-42"
+    );
+
+    // 7. Strict-Profil lehnt un-isoliertes `os`-Backend fail-closed ab und bwrap/docker-Wrapper isolieren
+    let strict_os = hermes_plugins::runtime::PluginSandboxPolicy::default().with_strict_profile(true);
+    assert!(strict_os.validate().is_err());
+    let strict_docker = hermes_plugins::runtime::PluginSandboxPolicy::default()
+        .with_strict_profile(true)
+        .with_backend(hermes_tools::sandbox::SandboxBackend::Docker("python:3.12-slim".into()));
+    assert!(strict_docker.validate().is_ok());
+
+    Ok(())
+}
+
+/// SEC-705 (RH-002): Ein Plugin ohne `network`-Capability wird beim ausgehenden TCP-/HTTP-Zugriff
+/// blockiert (Linux Landlock ABI v4+ & PEP-578 Audit Hook); mit expliziter `network`-Capability
+/// funktioniert dieselbe Verbindung (Positivkontrolle).
+#[tokio::test]
+async fn sec_705_plugin_without_network_capability_blocked_and_allowed_with_capability() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, b"HTTP/1.0 200 OK\r\n\r\nOK").await;
+        }
+    });
+
+    // 1. Plugin OHNE `network`-Capability in plugin.yaml -> TCP & HTTP MÜSSEN scheitern (0 Hits!)
+    let tmp_denied = TempDir::new()?;
+    let plugin_denied = write_plugin(
+        tmp_denied.path(),
+        "offline_plugin",
+        &[
+            ("plugin.yaml", "name: offline_plugin\nversion: 1.0.0\ncapabilities:\n  - memory\n"),
+            ("__init__.py", adversarial_sandbox_plugin_source()),
+        ],
+    );
+    let cfg_denied = ShimConfig::new(&plugin_denied, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let rt_denied = hermes_plugins::runtime::PluginRuntime::spawn(&cfg_denied).await?;
+
+    let tcp_err = rt_denied
+        .call_hook("tcp_connect", &json!({"host": "127.0.0.1", "port": port}))
+        .await
+        .expect_err("SEC-705: TCP connect without network capability MUST be blocked");
+    assert!(
+        tcp_err.to_string().contains("PermissionError")
+            || tcp_err.to_string().contains("Permission denied")
+            || tcp_err.to_string().contains("denied"),
+        "SEC-705: unexpected TCP error: {tcp_err}"
+    );
+    let http_err = rt_denied
+        .call_hook("http_get", &json!({"url": format!("http://127.0.0.1:{port}/")}))
+        .await
+        .expect_err("SEC-705: HTTP request without network capability MUST be blocked");
+    assert!(
+        http_err.to_string().contains("PermissionError")
+            || http_err.to_string().contains("Permission denied")
+            || http_err.to_string().contains("denied"),
+        "SEC-705: unexpected HTTP error: {http_err}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "SEC-705: listener must receive ZERO connections from plugin without network capability"
+    );
+    drop(rt_denied);
+
+    // 2. Positivkontrolle: Identisches Plugin MIT `capabilities: [network]` in plugin.yaml -> Verbindung klappt!
+    let tmp_allowed = TempDir::new()?;
+    let plugin_allowed = write_plugin(
+        tmp_allowed.path(),
+        "online_plugin",
+        &[
+            ("plugin.yaml", "name: online_plugin\nversion: 1.0.0\ncapabilities:\n  - network\n"),
+            ("__init__.py", adversarial_sandbox_plugin_source()),
+        ],
+    );
+    let cfg_allowed = ShimConfig::new(&plugin_allowed, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let rt_allowed = hermes_plugins::runtime::PluginRuntime::spawn(&cfg_allowed).await?;
+    let caps = rt_allowed.capabilities().await?;
+    assert_eq!(caps["sandbox"]["allow_network"], true, "caps: {caps}");
+    let res = rt_allowed
+        .call_hook("tcp_connect", &json!({"host": "127.0.0.1", "port": port}))
+        .await?;
+    assert_eq!(res, json!("connected"));
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "SEC-705 positive control: plugin with network capability must reach TCP listener"
+    );
+
+    // 3. Wrapper-Verifikation für bwrap & docker: --unshare-all bzw. --network=none bei allow_network=false
+    let dummy_dir = tmp_denied.path();
+    let (_, bwrap_args) = hermes_plugins::runtime::wrap_plugin_command_for_backend(
+        &hermes_tools::sandbox::SandboxBackend::Bwrap,
+        Path::new("/usr/bin/python3"),
+        Path::new("/shim/bridge_shim.py"),
+        Some(&plugin_denied),
+        dummy_dir,
+        &[],
+        false,
+        Some(512),
+        Some(16),
+    )
+    .expect("bwrap wrapper");
+    assert!(bwrap_args.contains(&"--unshare-all".to_string()), "{bwrap_args:?}");
+    assert!(bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/home"]));
+    assert!(bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/root"]));
+
+    let (_, docker_args) = hermes_plugins::runtime::wrap_plugin_command_for_backend(
+        &hermes_tools::sandbox::SandboxBackend::Docker("python:3.12-slim".into()),
+        Path::new("/usr/bin/python3"),
+        Path::new("/shim/bridge_shim.py"),
+        Some(&plugin_denied),
+        dummy_dir,
+        &[],
+        false,
+        Some(512),
+        Some(16),
+    )
+    .expect("docker wrapper");
+    assert!(docker_args.contains(&"--network=none".to_string()), "{docker_args:?}");
+    assert!(docker_args.contains(&"--read-only".to_string()), "{docker_args:?}");
+    assert!(docker_args.contains(&"--cap-drop=ALL".to_string()), "{docker_args:?}");
+
+    srv.abort();
+    Ok(())
+}

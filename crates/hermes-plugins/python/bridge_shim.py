@@ -79,7 +79,270 @@ import types
 
 STATE: dict = {"loaded": False, "kind": None, "plugin_dir": None, "info": {}, "hooks": {},
                "tools": {}, "cli_commands": [], "instance": None, "profiles": [],
-               "module": None, "_adapter_pkg": None}
+               "module": None, "_adapter_pkg": None, "sandbox": {"active": False}}
+
+
+# ---------------------------------------------------------------------------
+# RH-002: Immutable PEP 578 sys.addaudithook sandbox defense-in-depth layer.
+# Complements OS-level isolation (Linux Landlock FS+TCP ABI v4, Windows Job
+# Object, bwrap/docker) and enforces network, subprocess, and cross-profile
+# filesystem boundaries directly inside the CPython interpreter state.
+# ---------------------------------------------------------------------------
+
+_SANDBOX_HOOK_LOCAL = threading.local()
+
+_SENSITIVE_HOST_BASENAMES = frozenset({
+    "hermes.db",
+    "hermes.db-wal",
+    "hermes.db-shm",
+    "loopback.token",
+    "vault.json",
+    "auth.json",
+    "master.key",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".netrc",
+    "memory.md",
+    "user.md",
+})
+
+_NETWORK_AUDIT_EVENTS = frozenset({
+    "socket.connect",
+    "socket.bind",
+    "socket.sendto",
+    "socket.sendmsg",
+    "socket.getaddrinfo",
+    "urllib.Request",
+    "http.client.connect",
+    "ftplib.connect",
+    "smtplib.connect",
+})
+
+_SUBPROCESS_AUDIT_EVENTS = frozenset({
+    "subprocess.Popen",
+    "os.system",
+    "os.posix_spawn",
+    "os.spawn",
+    "os.exec",
+})
+
+_FS_WRITE_EVENTS = frozenset({
+    "os.remove",
+    "os.unlink",
+    "os.rename",
+    "os.replace",
+    "os.mkdir",
+    "os.makedirs",
+    "os.rmdir",
+    "shutil.copyfile",
+    "shutil.copymode",
+    "shutil.copystat",
+})
+
+
+def _norm_sandbox_path(raw: str) -> str:
+    try:
+        expanded = os.path.expanduser(raw)
+        resolved = os.path.realpath(expanded)
+    except Exception:
+        resolved = os.path.abspath(raw)
+    norm = os.path.normpath(resolved)
+    if os.name == "nt":
+        if norm.startswith("\\\\?\\"):
+            norm = norm[4:]
+        norm = os.path.normcase(norm)
+    return norm
+
+
+def _path_is_within(target: str, root: str) -> bool:
+    if not root:
+        return False
+    if target == root:
+        return True
+    sep = os.sep
+    prefix = root if root.endswith(sep) else root + sep
+    return target.startswith(prefix)
+
+
+def _split_env_paths(env_key: str) -> list[str]:
+    raw = os.environ.get(env_key, "")
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if part:
+            out.append(_norm_sandbox_path(part))
+    return out
+
+
+def _install_sandbox_audit_hook() -> None:
+    """Install an immutable PEP 578 audit hook capturing sandbox policy in closure state."""
+    if os.environ.get("HERMES_PLUGIN_SANDBOX_ACTIVE", "").strip() not in ("1", "true", "yes"):
+        return
+
+    allow_network = os.environ.get("HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK", "0").strip() in ("1", "true", "yes")
+    allow_subprocess = os.environ.get("HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS", "0").strip() in ("1", "true", "yes")
+    work_dir_raw = os.environ.get("HERMES_PLUGIN_SANDBOX_WORK_DIR", "").strip()
+    work_dir = _norm_sandbox_path(work_dir_raw) if work_dir_raw else ""
+
+    rw_roots: list[str] = []
+    if work_dir:
+        rw_roots.append(work_dir)
+    for p in _split_env_paths("HERMES_PLUGIN_SANDBOX_EXTRA_RW"):
+        if p and p not in rw_roots:
+            rw_roots.append(p)
+
+    ro_roots: list[str] = list(rw_roots)
+    for p in _split_env_paths("HERMES_PLUGIN_SANDBOX_ALLOWED_RO"):
+        if p and p not in ro_roots:
+            ro_roots.append(p)
+    # Always allow CPython runtime / stdlib / shim directory read-only.
+    for runtime_dir in {
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        getattr(sys, "base_exec_prefix", ""),
+        os.path.dirname(os.path.abspath(__file__)),
+    }:
+        if runtime_dir:
+            norm_rt = _norm_sandbox_path(runtime_dir)
+            if norm_rt not in ro_roots:
+                ro_roots.append(norm_rt)
+    for sp in list(sys.path):
+        if sp and os.path.isdir(sp):
+            norm_sp = _norm_sandbox_path(sp)
+            if norm_sp not in ro_roots:
+                ro_roots.append(norm_sp)
+    if os.name == "nt":
+        windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        ro_roots.append(_norm_sandbox_path(windir))
+    else:
+        for sys_ro in ("/usr", "/lib", "/lib64", "/lib32", "/etc/ssl", "/etc/ca-certificates", "/etc/localtime", "/proc/self", "/proc/cpuinfo", "/proc/meminfo", "/dev"):
+            if os.path.exists(sys_ro):
+                ro_roots.append(_norm_sandbox_path(sys_ro))
+
+    denied_roots: list[str] = _split_env_paths("HERMES_PLUGIN_SANDBOX_DENIED_ROOTS")
+    strict_read = bool(work_dir)
+
+    # Remove policy config env vars so untrusted plugin code cannot inspect or mutate them;
+    # the closure captures immutable tuples/booleans.
+    for key in (
+        "HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK",
+        "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS",
+        "HERMES_PLUGIN_SANDBOX_ALLOWED_RO",
+        "HERMES_PLUGIN_SANDBOX_EXTRA_RW",
+        "HERMES_PLUGIN_SANDBOX_DENIED_ROOTS",
+    ):
+        os.environ.pop(key, None)
+
+    rw_tuple = tuple(rw_roots)
+    ro_tuple = tuple(ro_roots)
+    denied_tuple = tuple(denied_roots)
+    nul_device = os.path.normcase(os.path.normpath(os.devnull))
+
+    STATE["sandbox"] = {
+        "active": True,
+        "allow_network": allow_network,
+        "allow_subprocess": allow_subprocess,
+        "work_dir": work_dir,
+        "strict_read": strict_read,
+    }
+
+    def _is_rw_allowed(target: str) -> bool:
+        if target == nul_device or target.endswith("\\nul") or target == "/dev/null":
+            return True
+        return any(_path_is_within(target, r) for r in rw_tuple)
+
+    def _is_ro_allowed(target: str) -> bool:
+        if _is_rw_allowed(target):
+            return True
+        return any(_path_is_within(target, r) for r in ro_tuple)
+
+    def _check_path_access(raw_path, write_intent: bool, event_name: str) -> None:
+        if raw_path is None or isinstance(raw_path, int):
+            return
+        if isinstance(raw_path, bytes):
+            try:
+                raw_path = os.fsdecode(raw_path)
+            except Exception:
+                return
+        if not isinstance(raw_path, str):
+            try:
+                raw_path = os.fspath(raw_path)
+            except Exception:
+                return
+        if not raw_path or raw_path == ":memory:" or raw_path.startswith("file::memory:"):
+            return
+        target = _norm_sandbox_path(raw_path)
+        if _is_rw_allowed(target):
+            return
+        # Explicitly denied roots (foreign profiles, host Hermes state, ~/.ssh, ~/.aws, etc.)
+        for denied in denied_tuple:
+            if _path_is_within(target, denied):
+                raise PermissionError(
+                    f"Plugin sandbox (RH-002): access to protected host/profile path denied ({event_name})"
+                )
+        base = os.path.basename(target).lower()
+        if base in _SENSITIVE_HOST_BASENAMES and not _is_rw_allowed(target):
+            # Allow only if explicitly inside plugin's own allowed RO dir and NOT a write
+            in_plugin_ro = any(_path_is_within(target, r) for r in ro_tuple)
+            if write_intent or not in_plugin_ro or base in ("hermes.db", "hermes.db-wal", "hermes.db-shm", "loopback.token", "vault.json", "master.key", "id_rsa", "id_ed25519"):
+                raise PermissionError(
+                    f"Plugin sandbox (RH-002): access to sensitive file '{base}' outside plugin sandbox denied ({event_name})"
+                )
+        if write_intent:
+            raise PermissionError(
+                f"Plugin sandbox (RH-002): write access outside plugin work_dir denied ({event_name})"
+            )
+        if strict_read and not _is_ro_allowed(target):
+            raise PermissionError(
+                f"Plugin sandbox (RH-002): read access outside allowed plugin paths denied ({event_name})"
+            )
+
+    def _audit_hook(event: str, args: tuple) -> None:
+        if getattr(_SANDBOX_HOOK_LOCAL, "active", False):
+            return
+        _SANDBOX_HOOK_LOCAL.active = True
+        try:
+            if not allow_network and event in _NETWORK_AUDIT_EVENTS:
+                raise PermissionError(
+                    f"Plugin sandbox (RH-002): network operation '{event}' denied (manifest lacks 'network' capability)"
+                )
+            if not allow_subprocess and event in _SUBPROCESS_AUDIT_EVENTS:
+                raise PermissionError(
+                    f"Plugin sandbox (RH-002): subprocess operation '{event}' denied (manifest lacks 'subprocess' capability)"
+                )
+            if event == "open" and len(args) >= 2:
+                path_arg, mode_arg = args[0], args[1]
+                mode_str = str(mode_arg or "")
+                flags_val = args[2] if len(args) >= 3 and isinstance(args[2], int) else 0
+                o_wronly = getattr(os, "O_WRONLY", 1)
+                o_rdwr = getattr(os, "O_RDWR", 2)
+                o_creat = getattr(os, "O_CREAT", 0)
+                o_trunc = getattr(os, "O_TRUNC", 0)
+                write_intent = (
+                    any(ch in mode_str for ch in ("w", "a", "x", "+"))
+                    or bool(flags_val & (o_wronly | o_rdwr | o_creat | o_trunc))
+                )
+                _check_path_access(path_arg, write_intent, event)
+            elif event == "sqlite3.connect" and args:
+                _check_path_access(args[0], True, event)
+            elif event in ("os.listdir", "os.scandir") and args:
+                _check_path_access(args[0], False, event)
+            elif event in _FS_WRITE_EVENTS and args:
+                for p_arg in args[:2]:
+                    _check_path_access(p_arg, True, event)
+        finally:
+            _SANDBOX_HOOK_LOCAL.active = False
+
+    sys.addaudithook(_audit_hook)
+    _log(
+        f"sandbox audit hook installed (allow_network={allow_network}, "
+        f"allow_subprocess={allow_subprocess}, strict_read={strict_read})"
+    )
 
 
 def _log(message: str) -> None:
@@ -153,15 +416,36 @@ def _make_stub_module(name: str) -> types.ModuleType:
     return module
 
 
+_STDLIB_DIR = os.path.dirname(os.path.abspath(os.__file__)).replace("\\", "/")
+_SHIM_FILE_NORM = os.path.abspath(__file__).replace("\\", "/")
+
+
 def _importing_from_site_packages() -> bool:
-    """True when any caller frame lives inside an installed package tree (site/dist-packages)."""
+    """True when the immediate non-importlib caller lives in site/dist-packages or stdlib.
+
+    Skipping `<frozen importlib...>` and `importlib/` frames ensures plugin imports like
+    `import ruamel.yaml` still use the auto-stub fallback while real stdlib modules
+    (e.g. `subprocess.py` probing OS-specific `msvcrt`/`_winapi`) and installed packages
+    (e.g. `requests` probing `simplejson`) receive normal `ImportError`s.
+    """
     frame = sys._getframe(1)
     while frame is not None:
         file = frame.f_globals.get("__file__") or ""
         normalized = file.replace("\\", "/")
+        if (
+            not normalized
+            or normalized.startswith("<")
+            or normalized == _SHIM_FILE_NORM
+            or "/importlib/" in normalized
+            or normalized.endswith("/importlib.py")
+        ):
+            frame = frame.f_back
+            continue
         if "site-packages" in normalized or "dist-packages" in normalized:
             return True
-        frame = frame.f_back
+        if _STDLIB_DIR and normalized.startswith(_STDLIB_DIR + "/"):
+            return True
+        return False
     return False
 
 
@@ -1052,7 +1336,7 @@ def _handle_call_tool(params: dict):
 def _handle_capabilities(params: dict) -> dict:
     return {"loaded": STATE["loaded"], "kind": STATE["kind"],
             "plugin_dir": STATE["plugin_dir"], "python": sys.version.split()[0],
-            "info": STATE["info"]}
+            "info": STATE["info"], "sandbox": STATE.get("sandbox", {"active": False})}
 
 
 def _handle_unload(params: dict) -> dict:
@@ -1094,6 +1378,7 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    _install_sandbox_audit_hook()
     _install_stub_finder()
     _log(f"bridge shim ready (python {sys.version.split()[0]})")
 

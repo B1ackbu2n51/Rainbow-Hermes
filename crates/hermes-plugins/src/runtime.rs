@@ -63,6 +63,176 @@ pub enum BridgeError {
 /// Result type for per-call operations on a live runtime.
 pub type RuntimeResult<T> = std::result::Result<T, BridgeError>;
 
+/// RH-002: Sicherheits- & Isolations-Policy für Python-Plugin-Kindprozesse.
+///
+/// Kombiniert OS-Level-Isolation (Linux Landlock FS + ABI-v4-TCP-Sperre + `setpgid`/`RLIMIT_AS`,
+/// Windows `ChildJobGuard` mit RAM-/PID-/UI-Limits + `KILL_ON_JOB_CLOSE`, optional `bwrap`/
+/// `wsl_bwrap`/`docker`/`podman`) mit einem unveränderlichen PEP-578-Audit-Hook im Python-Shim
+/// sowie einem strikt isolierten Pro-Plugin-Arbeitsverzeichnis.
+#[derive(Debug, Clone)]
+pub struct PluginSandboxPolicy {
+    /// Hauptschalter — standardmäßig `true` (Sandbox immer aktiv).
+    pub enabled: bool,
+    /// Ausgehender Netzwerkzugriff erlaubt (`false` als Least-Privilege-Default; aus Manifest-Capabilities abgeleitet).
+    pub allow_network: bool,
+    /// Interne Markierung, ob `allow_network` explizit vom Aufrufer gesetzt wurde.
+    pub(crate) allow_network_explicit: bool,
+    /// Kindprozesse (`subprocess`/`os.system`) erlaubt (`false` als Default; `true` bei `external_dependencies` oder `subprocess`-Capability).
+    pub allow_subprocess: bool,
+    /// Interne Markierung, ob `allow_subprocess` explizit vom Aufrufer gesetzt wurde.
+    pub(crate) allow_subprocess_explicit: bool,
+    /// Speicherlimit in MiB (Windows Job Object / Unix `RLIMIT_AS`, Default `Some(1024)`).
+    pub max_memory_mb: Option<u64>,
+    /// Prozesslimit (Windows Job Object `ActiveProcessLimit`, Default `Some(16)`).
+    pub max_processes: Option<u32>,
+    /// Isoliertes Pro-Plugin-Arbeits-/Temp-/Home-Verzeichnis (`None` => temporäres isoliertes Verzeichnis).
+    pub work_dir: Option<PathBuf>,
+    /// Zusätzliche nur lesbare Verzeichnisse (z. B. `extra_sys_path`).
+    pub extra_ro_dirs: Vec<PathBuf>,
+    /// Zusätzliche explizit freigegebene Lese-/Schreib-Verzeichnisse (Default: leer).
+    pub extra_rw_dirs: Vec<PathBuf>,
+    /// Zusätzliche explizit gesperrte Host-/Profil-Pfade (ergänzt Standard-Sperrliste für fremde Profile, `~/.ssh`, `hermes.db`).
+    pub denied_paths: Vec<PathBuf>,
+    /// Ausführungs-Backend (`Os` Standard; optional `Bwrap`/`WslBwrap`/`Docker`/`Podman`).
+    pub backend: hermes_tools::sandbox::SandboxBackend,
+    /// Im Strict-Profil (`security.profile=strict`) wird `Os` ohne volle Namespace-Isolation fail-closed abgelehnt.
+    pub strict_profile: bool,
+}
+
+impl Default for PluginSandboxPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_network: false,
+            allow_network_explicit: false,
+            allow_subprocess: false,
+            allow_subprocess_explicit: false,
+            max_memory_mb: Some(1024),
+            max_processes: Some(16),
+            work_dir: None,
+            extra_ro_dirs: Vec::new(),
+            extra_rw_dirs: Vec::new(),
+            denied_paths: Vec::new(),
+            backend: hermes_tools::sandbox::SandboxBackend::Os,
+            strict_profile: false,
+        }
+    }
+}
+
+impl PluginSandboxPolicy {
+    /// Leitet eine Least-Privilege-Sandbox-Policy direkt aus einem geparsten `PluginManifest` ab.
+    pub fn from_manifest(
+        manifest: &crate::manifest::PluginManifest,
+        work_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            allow_network: manifest.allows_network(),
+            allow_network_explicit: true,
+            allow_subprocess: manifest.allows_subprocess(),
+            allow_subprocess_explicit: true,
+            work_dir,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_allow_network(mut self, allow: bool) -> Self {
+        self.allow_network = allow;
+        self.allow_network_explicit = true;
+        self
+    }
+
+    pub fn with_allow_subprocess(mut self, allow: bool) -> Self {
+        self.allow_subprocess = allow;
+        self.allow_subprocess_explicit = true;
+        self
+    }
+
+    pub fn with_work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.work_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_extra_ro_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.extra_ro_dirs.push(dir.into());
+        self
+    }
+
+    pub fn with_extra_rw_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.extra_rw_dirs.push(dir.into());
+        self
+    }
+
+    pub fn with_denied_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.denied_paths.push(path.into());
+        self
+    }
+
+    pub fn with_backend(mut self, backend: hermes_tools::sandbox::SandboxBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn with_strict_profile(mut self, strict: bool) -> Self {
+        self.strict_profile = strict;
+        self
+    }
+
+    pub fn with_limits(mut self, max_memory_mb: Option<u64>, max_processes: Option<u32>) -> Self {
+        self.max_memory_mb = max_memory_mb;
+        self.max_processes = max_processes;
+        self
+    }
+
+    /// Validiert fail-closed, ob das konfigurierte Backend den Sicherheitsanforderungen genügt.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled && self.strict_profile {
+            bail!(
+                "Fail-Closed (RH-002): Plugin-Sandbox darf im Strict-Profil (security.profile=strict) nicht deaktiviert werden."
+            );
+        }
+        if self.strict_profile
+            && matches!(self.backend, hermes_tools::sandbox::SandboxBackend::Os)
+        {
+            let rec = if cfg!(windows) {
+                "wsl_bwrap oder docker"
+            } else {
+                "bwrap oder docker"
+            };
+            bail!(
+                "Fail-Closed (RH-002): Plugin-Ausführung im Strict-Profil erfordert ein Namespace-/Container-Backend ({rec}), nicht 'os'."
+            );
+        }
+        Ok(())
+    }
+
+    /// Übernimmt nicht explizit überschriebene Capability-Defaults aus `<plugin_dir>/plugin.yaml`
+    /// sowie inhärente Netzwerk-Defaults für `model-provider` / `platform-adapter`.
+    pub fn resolve_for_plugin(&self, plugin_dir: &Path, kind: &str) -> Self {
+        let mut resolved = self.clone();
+        let manifest_path = plugin_dir.join("plugin.yaml");
+        let default_name = plugin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin");
+        if manifest_path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&manifest_path)
+            && let Ok(parsed) = crate::manifest::parse_manifest_text(&text, default_name)
+        {
+            if !resolved.allow_network_explicit {
+                resolved.allow_network = parsed.manifest.allows_network();
+            }
+            if !resolved.allow_subprocess_explicit {
+                resolved.allow_subprocess = parsed.manifest.allows_subprocess();
+            }
+        } else if !resolved.allow_network_explicit
+            && matches!(kind, "model-provider" | "platform-adapter" | "platform")
+        {
+            resolved.allow_network = true;
+        }
+        resolved
+    }
+}
+
 /// Configuration for one plugin process. Cloneable so the manager can respawn with identical settings.
 #[derive(Debug, Clone)]
 pub struct ShimConfig {
@@ -83,10 +253,12 @@ pub struct ShimConfig {
     pub handshake_timeout: Duration,
     /// Per-call timeout for hook/tool requests.
     pub call_timeout: Duration,
+    /// RH-002: OS- & Capability-Sandbox-Policy für diesen Plugin-Prozess.
+    pub sandbox: PluginSandboxPolicy,
 }
 
 impl ShimConfig {
-    /// New config with production defaults (30s handshake / 60s per call).
+    /// New config with production defaults (30s handshake / 60s per call, hardened sandbox active).
     pub fn new(plugin_dir: impl Into<PathBuf>, kind: impl Into<String>) -> Self {
         Self {
             interpreter: None,
@@ -97,6 +269,7 @@ impl ShimConfig {
             envs: Vec::new(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             call_timeout: DEFAULT_CALL_TIMEOUT,
+            sandbox: PluginSandboxPolicy::default(),
         }
     }
 
@@ -124,16 +297,49 @@ impl ShimConfig {
         self.call_timeout = call;
         self
     }
+
+    /// RH-002: Setzt eine vollständige [`PluginSandboxPolicy`].
+    pub fn with_sandbox(mut self, sandbox: PluginSandboxPolicy) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// RH-002: Setzt das isolierte Pro-Plugin-Arbeitsverzeichnis.
+    pub fn with_sandbox_work_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sandbox = self.sandbox.with_work_dir(dir);
+        self
+    }
+
+    /// RH-002: Überschreibt die Netzwerk-Capability explizit.
+    pub fn with_sandbox_allow_network(mut self, allow: bool) -> Self {
+        self.sandbox = self.sandbox.with_allow_network(allow);
+        self
+    }
+
+    /// RH-002: Überschreibt die Subprocess-Capability explizit.
+    pub fn with_sandbox_allow_subprocess(mut self, allow: bool) -> Self {
+        self.sandbox = self.sandbox.with_allow_subprocess(allow);
+        self
+    }
+
+    /// RH-002: Setzt das Sandbox-Backend (`Os`, `Bwrap`, `WslBwrap`, `Docker`, `Podman`).
+    pub fn with_sandbox_backend(mut self, backend: hermes_tools::sandbox::SandboxBackend) -> Self {
+        self.sandbox = self.sandbox.with_backend(backend);
+        self
+    }
 }
 
 /// Client for one running bridge-shim process. Not `Clone`; wrap in [`PluginRuntime`] to share.
 pub struct ShimClient {
     child: Option<Child>,
+    child_pid: Option<u32>,
     stdin: Option<tokio::process::ChildStdin>,
     reader: tokio::io::BufReader<tokio::process::ChildStdout>,
     next_id: u64,
     info: Value,
     dead_reason: Option<String>,
+    job_guard: Option<hermes_tools::sandbox::ChildJobGuard>,
+    ephemeral_work_dir: Option<PathBuf>,
 }
 
 /// Resolved shim path: compile-time `SHIM_PATH`, falling back to installed exe/state locations.
@@ -169,10 +375,28 @@ pub fn resolve_shim_path() -> Option<PathBuf> {
     None
 }
 
-/// Returns `true` if a host environment variable holds sensitive credentials/config that should not leak to plugins.
+/// Returns `true` if an env var is a dynamic-loader/interpreter code-injection hook or internal
+/// sandbox control var that must never be overridden even via explicit plugin `envs`.
+pub(crate) fn is_blocked_plugin_override_env(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "PYTHONSTARTUP"
+            | "PYTHONINSPECT"
+            | "BASH_ENV"
+            | "ENV"
+    ) || up.starts_with("HERMES_PLUGIN_SANDBOX_")
+}
+
+/// Returns `true` if a host environment variable holds sensitive credentials/config or
+/// code-injection hooks that must never leak to plugin subprocesses.
 pub(crate) fn is_sensitive_plugin_env(key: &str) -> bool {
     let up = key.to_ascii_uppercase();
-    up == "HERMES_GATEWAY_TOKEN"
+    is_blocked_plugin_override_env(&up)
+        || up == "HERMES_GATEWAY_TOKEN"
         || up == "HERMES_MASTER_KEY"
         || up == "HERMES_SIGNING_KEY"
         || up == "HERMES_KEYSTORE_PATH"
@@ -197,35 +421,541 @@ pub(crate) fn sanitize_plugin_child_env(cmd: &mut Command) {
     }
 }
 
+fn default_host_denied_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let push_if = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        push_if(&mut out, h.join(".ssh"));
+        push_if(&mut out, h.join(".aws"));
+        push_if(&mut out, h.join(".gnupg"));
+        push_if(&mut out, h.join(".hermes"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        push_if(&mut out, PathBuf::from(local).join("rusty-hermes"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        push_if(
+            &mut out,
+            PathBuf::from(roaming).join("Microsoft").join("Protect"),
+        );
+    }
+    if let Ok(rh) = std::env::var("RUSTY_HERMES_HOME")
+        && !rh.trim().is_empty()
+    {
+        push_if(&mut out, PathBuf::from(rh));
+    }
+    if let Ok(sr) = std::env::var("RUSTY_HERMES_STATE_ROOT")
+        && !sr.trim().is_empty()
+    {
+        push_if(&mut out, PathBuf::from(sr));
+    }
+    out
+}
+
+fn canonical_or_owned(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn join_path_list(paths: &[PathBuf]) -> String {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut seen = Vec::with_capacity(paths.len());
+    for p in paths {
+        let s = p.to_string_lossy().to_string();
+        if !s.is_empty() && !seen.contains(&s) {
+            seen.push(s);
+        }
+    }
+    seen.join(sep)
+}
+
+#[cfg(target_os = "linux")]
+fn stage_readonly_shim_if_needed(shim: &Path) -> PathBuf {
+    // On WSL2/Docker `9p` (`drvfs`) or network mounts, Linux Landlock's inode-anchored rules can
+    // fail to match re-instantiated 9p directory inodes after `execve`. Staging a strictly
+    // read-only copy on the local filesystem (`/tmp/hermes-bridge-shim-ro`, added ONLY to RO
+    // Landlock rules, never RW) keeps Landlock airtight across both native ext4 and 9p mounts.
+    let Ok(bytes) = std::fs::read(shim) else {
+        return shim.to_path_buf();
+    };
+    let stage_dir = std::env::temp_dir().join("hermes-bridge-shim-ro");
+    if std::fs::create_dir_all(&stage_dir).is_err() {
+        return shim.to_path_buf();
+    }
+    let staged = stage_dir.join("bridge_shim.py");
+    let already_matches = std::fs::read(&staged)
+        .map(|existing| existing == bytes)
+        .unwrap_or(false);
+    if !already_matches {
+        let tmp_file = stage_dir.join(format!(".bridge_shim.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp_file, &bytes).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_file, std::fs::Permissions::from_mode(0o444));
+            let _ = std::fs::rename(&tmp_file, &staged);
+        }
+    }
+    if staged.is_file() {
+        staged
+    } else {
+        shim.to_path_buf()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stage_readonly_shim_if_needed(shim: &Path) -> PathBuf {
+    shim.to_path_buf()
+}
+
+fn allocate_ephemeral_plugin_work_dir() -> Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "hermes-plugin-sandbox-{}-{n}-{ts}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("tmp"))
+        .with_context(|| format!("failed to create plugin sandbox work_dir: {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// RH-002: Baut gehärtete Wrapper-Argumente (`bwrap`, `wsl_bwrap`, `docker`, `podman`) für
+/// einen isolierten Python-Plugin-Prozess.
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_plugin_command_for_backend(
+    backend: &hermes_tools::sandbox::SandboxBackend,
+    interpreter: &Path,
+    shim: &Path,
+    plugin_dir: Option<&Path>,
+    work_dir: &Path,
+    extra_ro_dirs: &[PathBuf],
+    allow_network: bool,
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+) -> Option<(String, Vec<String>)> {
+    use hermes_tools::sandbox::SandboxBackend;
+    let work_abs = canonical_or_owned(work_dir);
+    let work_s = work_abs.to_string_lossy().to_string();
+    let interp_s = interpreter.to_string_lossy().to_string();
+    let shim_s = shim.to_string_lossy().to_string();
+    match backend {
+        SandboxBackend::Os => None,
+        SandboxBackend::Bwrap => {
+            let mut args = Vec::new();
+            if allow_network {
+                args.extend([
+                    "--unshare-user".to_string(),
+                    "--unshare-pid".to_string(),
+                    "--unshare-ipc".to_string(),
+                    "--unshare-uts".to_string(),
+                    "--unshare-cgroup".to_string(),
+                ]);
+            } else {
+                args.push("--unshare-all".to_string());
+            }
+            args.extend([
+                "--die-with-parent".to_string(),
+                "--new-session".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp".to_string(),
+                "--tmpfs".to_string(),
+                "/root".to_string(),
+                "--tmpfs".to_string(),
+                "/home".to_string(),
+            ]);
+            if let Some(pdir) = plugin_dir {
+                let p_s = canonical_or_owned(pdir).to_string_lossy().to_string();
+                args.extend(["--ro-bind".to_string(), p_s.clone(), p_s]);
+            }
+            for ro in extra_ro_dirs {
+                if ro.exists() {
+                    let ro_s = canonical_or_owned(ro).to_string_lossy().to_string();
+                    args.extend(["--ro-bind".to_string(), ro_s.clone(), ro_s]);
+                }
+            }
+            args.extend([
+                "--dir".to_string(),
+                work_s.clone(),
+                "--bind".to_string(),
+                work_s.clone(),
+                work_s.clone(),
+                "--chdir".to_string(),
+                work_s,
+                interp_s,
+                shim_s,
+            ]);
+            Some(("bwrap".to_string(), args))
+        }
+        SandboxBackend::WslBwrap => {
+            let wsl_work = hermes_tools::sandbox::windows_path_to_wsl(&work_s)?;
+            let wsl_shim = hermes_tools::sandbox::windows_path_to_wsl(&shim_s)?;
+            let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
+            if allow_network {
+                args.extend([
+                    "--unshare-user".to_string(),
+                    "--unshare-pid".to_string(),
+                    "--unshare-ipc".to_string(),
+                    "--unshare-uts".to_string(),
+                ]);
+            } else {
+                args.push("--unshare-all".to_string());
+            }
+            args.extend([
+                "--die-with-parent".to_string(),
+                "--new-session".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--proc".to_string(),
+                "/proc".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp".to_string(),
+                "--tmpfs".to_string(),
+                "/root".to_string(),
+                "--tmpfs".to_string(),
+                "/home".to_string(),
+                "--bind".to_string(),
+                wsl_work.clone(),
+                wsl_work.clone(),
+                "--chdir".to_string(),
+                wsl_work,
+                "python3".to_string(),
+                wsl_shim,
+            ]);
+            Some(("wsl.exe".to_string(), args))
+        }
+        SandboxBackend::Docker(image) | SandboxBackend::Podman(image) => {
+            let bin = if matches!(backend, SandboxBackend::Docker(_)) {
+                "docker"
+            } else {
+                "podman"
+            };
+            let safe_image = hermes_tools::sandbox::validate_container_image(image)
+                .unwrap_or_else(|_| "python:3.12-slim".to_string());
+            let mut args = vec![
+                "run".to_string(),
+                "--rm".to_string(),
+                "-i".to_string(),
+                "--read-only".to_string(),
+                "--cap-drop=ALL".to_string(),
+                "--security-opt=no-new-privileges".to_string(),
+                "--user=65534:65534".to_string(),
+                format!("--pids-limit={}", max_processes.unwrap_or(16)),
+                format!("--memory={}m", max_memory_mb.unwrap_or(1024)),
+            ];
+            if !allow_network {
+                args.push("--network=none".to_string());
+            }
+            args.extend([
+                "-v".to_string(),
+                format!("{work_s}:/work:rw"),
+                "-v".to_string(),
+                format!("{shim_s}:/shim/bridge_shim.py:ro"),
+            ]);
+            if let Some(pdir) = plugin_dir {
+                let p_s = canonical_or_owned(pdir).to_string_lossy().to_string();
+                args.extend(["-v".to_string(), format!("{p_s}:/plugin:ro")]);
+            }
+            args.extend([
+                "-w".to_string(),
+                "/work".to_string(),
+                safe_image,
+                "python3".to_string(),
+                "/shim/bridge_shim.py".to_string(),
+            ]);
+            Some((bin.to_string(), args))
+        }
+    }
+}
+
 const MAX_BRIDGE_RESPONSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 impl ShimClient {
-    /// Spawn the shim process (no handshake yet). The interpreter must exist. `envs` are set on
-    /// the child only (e.g. `HERMES_HOME`, provider credentials, a stubbed CLI on `PATH`).
+    /// Spawn the shim process (no handshake yet) with default hardened [`PluginSandboxPolicy`].
     pub async fn spawn_process(interpreter: &Path, envs: &[(String, String)]) -> Result<Self> {
-        let shim = resolve_shim_path()
+        Self::spawn_process_with_policy(
+            interpreter,
+            envs,
+            None,
+            &[],
+            &PluginSandboxPolicy::default(),
+        )
+        .await
+    }
+
+    /// RH-002: Spawn the shim process with full OS & capability sandbox enforcement.
+    pub async fn spawn_process_with_policy(
+        interpreter: &Path,
+        envs: &[(String, String)],
+        plugin_dir: Option<&Path>,
+        extra_sys_path: &[PathBuf],
+        policy: &PluginSandboxPolicy,
+    ) -> Result<Self> {
+        policy.validate()?;
+        let raw_shim = resolve_shim_path()
             .ok_or_else(|| anyhow!("Bridge-Shim fehlt: {}", SHIM_PATH))?;
-        let mut cmd = Command::new(interpreter);
-        cmd.arg(&shim)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        sanitize_plugin_child_env(&mut cmd);
-        for (key, value) in envs {
-            cmd.env(key, value);
+        let shim = if policy.enabled
+            && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
+        {
+            stage_readonly_shim_if_needed(&raw_shim)
+        } else {
+            raw_shim
+        };
+
+        let (work_dir, ephemeral_work_dir) = if let Some(ref explicit) = policy.work_dir {
+            std::fs::create_dir_all(explicit.join("tmp")).with_context(|| {
+                format!(
+                    "failed to prepare plugin sandbox work_dir: {}",
+                    explicit.display()
+                )
+            })?;
+            (canonical_or_owned(explicit), None)
+        } else {
+            let eph = allocate_ephemeral_plugin_work_dir()?;
+            (canonical_or_owned(&eph), Some(eph))
+        };
+        let work_tmp = work_dir.join("tmp");
+
+        // Build minimal RO path set: system dirs (Linux), interpreter root, shim dir, plugin dir, extra_sys_path.
+        let mut allowed_ro: Vec<PathBuf> = Vec::new();
+        let mut push_ro = |p: PathBuf| {
+            if p.exists() {
+                let c = canonical_or_owned(&p);
+                if !allowed_ro.contains(&c) {
+                    allowed_ro.push(c);
+                }
+            }
+        };
+        if let Some(shim_dir) = shim.parent() {
+            push_ro(shim_dir.to_path_buf());
         }
+        if let Some(interp_dir) = interpreter.parent() {
+            push_ro(interp_dir.to_path_buf());
+            // Support venv layouts (<venv>/bin/python or <venv>/Scripts/python.exe)
+            if let Some(venv_root) = interp_dir.parent()
+                && (venv_root.join("pyvenv.cfg").is_file()
+                    || venv_root.join("Lib").is_dir()
+                    || venv_root.join("lib").is_dir())
+            {
+                push_ro(venv_root.to_path_buf());
+            }
+        }
+        if let Some(pdir) = plugin_dir {
+            push_ro(pdir.to_path_buf());
+            // Mirror bridge_shim._prepare_sys_path bounded ancestor rule for plugins/platforms/<name>.
+            let mut cur = pdir.parent();
+            for _ in 0..3 {
+                let Some(anc) = cur else { break };
+                if anc.file_name().is_some_and(|n| n == "plugins") {
+                    push_ro(anc.to_path_buf());
+                    if let Some(repo_root) = anc.parent()
+                        && repo_root.parent().is_some()
+                        && repo_root != std::env::temp_dir()
+                    {
+                        push_ro(repo_root.to_path_buf());
+                    }
+                    break;
+                }
+                cur = anc.parent();
+            }
+        }
+        for sp in extra_sys_path {
+            push_ro(sp.clone());
+        }
+        for ro in &policy.extra_ro_dirs {
+            push_ro(ro.clone());
+        }
+
+        let mut rw_dirs: Vec<PathBuf> = vec![work_dir.clone()];
+        for rw in &policy.extra_rw_dirs {
+            if rw.exists() {
+                let c = canonical_or_owned(rw);
+                if !rw_dirs.contains(&c) {
+                    rw_dirs.push(c);
+                }
+            }
+        }
+
+        // Denied roots: default host sensitive paths + policy.denied_paths (never denying work_dir itself).
+        let mut denied_roots = default_host_denied_paths();
+        for d in &policy.denied_paths {
+            let c = canonical_or_owned(d);
+            if !denied_roots.contains(&c) {
+                denied_roots.push(c);
+            }
+        }
+        denied_roots.retain(|d| {
+            let dc = canonical_or_owned(d);
+            !work_dir.starts_with(&dc)
+                && !plugin_dir.is_some_and(|p| canonical_or_owned(p).starts_with(&dc))
+        });
+
+        let mut cmd = if policy.enabled
+            && !matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
+        {
+            let Some((prog, args)) = wrap_plugin_command_for_backend(
+                &policy.backend,
+                interpreter,
+                &shim,
+                plugin_dir,
+                &work_dir,
+                &allowed_ro,
+                policy.allow_network,
+                policy.max_memory_mb,
+                policy.max_processes,
+            ) else {
+                bail!(
+                    "Fail-Closed (RH-002): Plugin-Sandbox-Backend {:?} konnte nicht konfiguriert werden",
+                    policy.backend
+                );
+            };
+            let mut c = Command::new(prog);
+            c.args(args);
+            c
+        } else {
+            let mut c = Command::new(interpreter);
+            c.arg(&shim);
+            c
+        };
+
+        let stderr_cfg = if std::env::var_os("HERMES_PLUGIN_DEBUG_STDERR").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr_cfg)
+            .current_dir(&work_dir);
+        sanitize_plugin_child_env(&mut cmd);
+
+        // Isolated environment defaults (prevent leaking host HERMES_HOME or polluting plugin dir with .pyc)
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("HERMES_PLUGIN_WORK_DIR", &work_dir)
+            .env("TEMP", &work_tmp)
+            .env("TMP", &work_tmp)
+            .env("TMPDIR", &work_tmp);
+        if !cfg!(windows) {
+            cmd.env("HOME", &work_dir);
+        }
+        let caller_sets_hermes_home = envs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("HERMES_HOME"));
+        if !caller_sets_hermes_home {
+            cmd.env("HERMES_HOME", &work_dir);
+        }
+
+        for (key, value) in envs {
+            if !is_blocked_plugin_override_env(key) {
+                cmd.env(key, value);
+            }
+        }
+
+        if policy.enabled {
+            cmd.env("HERMES_PLUGIN_SANDBOX_ACTIVE", "1")
+                .env(
+                    "HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK",
+                    if policy.allow_network { "1" } else { "0" },
+                )
+                .env(
+                    "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS",
+                    if policy.allow_subprocess { "1" } else { "0" },
+                )
+                .env("HERMES_PLUGIN_SANDBOX_WORK_DIR", &work_dir)
+                .env("HERMES_PLUGIN_SANDBOX_ALLOWED_RO", join_path_list(&allowed_ro))
+                .env("HERMES_PLUGIN_SANDBOX_EXTRA_RW", join_path_list(&policy.extra_rw_dirs))
+                .env("HERMES_PLUGIN_SANDBOX_DENIED_ROOTS", join_path_list(&denied_roots));
+        }
+
+        // Apply OS-level sandbox before spawn (Unix: setpgid + RLIMIT_AS + Linux Landlock FS + ABI v4 TCP;
+        // Windows: ChildJobGuard with RAM + PID + UI limits + KILL_ON_JOB_CLOSE).
+        let mut job_guard = None;
+        if policy.enabled && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) {
+            #[cfg(unix)]
+            {
+                let mut linux_ro = allowed_ro.clone();
+                for sys_dir in [
+                    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc", "/sys",
+                    "/run", "/opt",
+                ] {
+                    let p = PathBuf::from(sys_dir);
+                    if p.is_dir() && !linux_ro.contains(&p) {
+                        linux_ro.push(p);
+                    }
+                }
+                let mut linux_rw = rw_dirs.clone();
+                let dev = PathBuf::from("/dev");
+                if dev.is_dir() && !linux_rw.contains(&dev) {
+                    linux_rw.push(dev);
+                }
+                hermes_tools::sandbox::configure_unix_custom_sandbox(
+                    &mut cmd,
+                    policy.max_memory_mb,
+                    &linux_rw,
+                    &linux_ro,
+                    !policy.allow_network,
+                );
+            }
+            let limits = hermes_tools::sandbox::SandboxLimits {
+                max_memory_mb: policy.max_memory_mb,
+                max_processes: policy.max_processes,
+                sandbox_mode: Some("project".to_string()),
+                project_dir: Some(work_dir.clone()),
+                allow_network: policy.allow_network,
+                ..Default::default()
+            };
+            job_guard = hermes_tools::sandbox::ChildJobGuard::new(&limits);
+        }
+
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn Python bridge: {}", interpreter.display()))?;
+        let child_pid = child.id();
+        if let (Some(g), Some(pid)) = (job_guard.as_mut(), child_pid) {
+            let _ = g.assign_pid(pid);
+        }
+
+        tracing::info!(
+            target: "hermes_plugins.sandbox",
+            pid = ?child_pid,
+            backend = ?policy.backend,
+            sandbox_enabled = policy.enabled,
+            allow_network = policy.allow_network,
+            allow_subprocess = policy.allow_subprocess,
+            max_memory_mb = ?policy.max_memory_mb,
+            max_processes = ?policy.max_processes,
+            work_dir = %work_dir.display(),
+            "Spawned sandboxed Python plugin bridge"
+        );
+
         let stdin = child.stdin.take().context("bridge stdin not piped")?;
         let stdout = child.stdout.take().context("bridge stdout not piped")?;
         Ok(Self {
             child: Some(child),
+            child_pid,
             stdin: Some(stdin),
             reader: tokio::io::BufReader::new(stdout),
             next_id: 1,
             info: Value::Null,
             dead_reason: None,
+            job_guard,
+            ephemeral_work_dir,
         })
     }
 
@@ -369,16 +1099,27 @@ impl ShimClient {
             tracing::warn!(target: "hermes_plugins.runtime", "Bridge-Prozess beendet: {reason}");
             self.dead_reason = Some(reason.to_string());
         }
+        if let Some(pid) = self.child_pid {
+            let _ = hermes_tools::sandbox::kill_process_group(pid);
+        }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
+        self.job_guard = None;
     }
 }
 
 impl Drop for ShimClient {
     fn drop(&mut self) {
+        if let Some(pid) = self.child_pid {
+            let _ = hermes_tools::sandbox::kill_process_group(pid);
+        }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
+        }
+        self.job_guard = None;
+        if let Some(ref eph) = self.ephemeral_work_dir {
+            let _ = std::fs::remove_dir_all(eph);
         }
     }
 }
@@ -396,7 +1137,17 @@ impl PluginRuntime {
     /// Spawn the process and complete the `load` handshake (imports the plugin for its kind).
     pub async fn spawn(config: &ShimConfig) -> Result<Self> {
         let interpreter = resolve_interpreter(&config.interpreter)?;
-        let mut client = ShimClient::spawn_process(&interpreter, &config.envs).await?;
+        let effective_policy = config
+            .sandbox
+            .resolve_for_plugin(&config.plugin_dir, &config.kind);
+        let mut client = ShimClient::spawn_process_with_policy(
+            &interpreter,
+            &config.envs,
+            Some(&config.plugin_dir),
+            &config.extra_sys_path,
+            &effective_policy,
+        )
+        .await?;
 
         let params = json!({
             "plugin_dir": config.plugin_dir.to_string_lossy(),

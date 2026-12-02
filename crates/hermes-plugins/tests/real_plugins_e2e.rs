@@ -79,11 +79,15 @@ async fn spawn_memory_plugin(
     name: &str,
     interpreter: Option<&Path>,
     extra_envs: Vec<(String, String)>,
+    work_dir: &Path,
+    allow_network: bool,
 ) -> Result<PluginRuntime> {
     let upstream = require_upstream()?;
     let mut config = ShimConfig::new(data_dir().join(name), "memory-provider")
         .with_timeouts(HANDSHAKE_HEADROOM, CALL_BUDGET)
-        .with_extra_sys_path(upstream);
+        .with_extra_sys_path(upstream)
+        .with_sandbox_work_dir(work_dir)
+        .with_sandbox_allow_network(allow_network);
     if let Some(interpreter) = interpreter {
         config = config.with_interpreter(interpreter);
     }
@@ -107,7 +111,9 @@ async fn e2e_holographic_memory_roundtrip() -> Result<()> {
     )?;
     let tmp = TempDir::new()?;
 
-    let runtime = spawn_memory_plugin("holographic", Some(&interpreter), Vec::new()).await?;
+    let runtime =
+        spawn_memory_plugin("holographic", Some(&interpreter), Vec::new(), tmp.path(), false)
+            .await?;
     assert_eq!(runtime.info().await["provider_name"], "holographic");
 
     let provider = BridgeMemoryProvider::new(runtime);
@@ -269,7 +275,7 @@ async fn e2e_byterover_memory_roundtrip() -> Result<()> {
         ),
     )];
 
-    let runtime = spawn_memory_plugin("byterover", None, envs).await?;
+    let runtime = spawn_memory_plugin("byterover", None, envs, tmp.path(), false).await?;
     assert_eq!(runtime.info().await["provider_name"], "byterover");
 
     let provider = BridgeMemoryProvider::new(runtime);
@@ -614,7 +620,8 @@ async fn e2e_retaindb_memory_roundtrip() -> Result<()> {
         ("RETAINDB_API_KEY".to_string(), "e2e-test-key".to_string()),
         ("RETAINDB_BASE_URL".to_string(), mock.base_url()),
     ];
-    let runtime = spawn_memory_plugin("retaindb", Some(&interpreter), envs).await?;
+    let runtime =
+        spawn_memory_plugin("retaindb", Some(&interpreter), envs, tmp.path(), true).await?;
     assert_eq!(runtime.info().await["provider_name"], "retaindb");
 
     let provider = BridgeMemoryProvider::new(runtime);

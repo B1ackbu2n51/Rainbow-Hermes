@@ -634,16 +634,89 @@ impl GatewayServer {
                         "findings": scan.findings.len(),
                     }));
                 }
+                let configs = state.db.get_all_configs().unwrap_or_default();
+                let safe_id: String = id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let active_profile: String = state
+                    .db
+                    .current()
+                    .profile_name()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let plugin_work_dir = hermes_state::StateDb::state_root_dir()
+                    .join("plugin_sandboxes")
+                    .join(if active_profile.is_empty() { "default" } else { &active_profile })
+                    .join(if safe_id.is_empty() { "plugin" } else { &safe_id });
+                let mut policy = hermes_plugins::runtime::PluginSandboxPolicy::from_manifest(
+                    &dp.manifest,
+                    Some(plugin_work_dir.clone()),
+                );
+                let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
+                    .ok()
+                    .as_deref()
+                    .or_else(|| configs.get("security.profile").map(String::as_str))
+                    .is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "strict" | "high" | "paranoid" | "enterprise" | "secure"
+                        )
+                    });
+                policy = policy.with_strict_profile(strict_profile);
+                if let Some(raw_backend) = configs.get("plugins.sandbox.backend") {
+                    let mut bc = std::collections::HashMap::new();
+                    bc.insert("permissions.sandbox_backend".to_string(), raw_backend.clone());
+                    if let Some(img) = configs.get("plugins.sandbox.image") {
+                        bc.insert("permissions.sandbox_image".to_string(), img.clone());
+                    }
+                    policy = policy.with_backend(hermes_tools::sandbox::SandboxBackend::from_configs(&bc));
+                }
+                if let Some(raw_net) = configs.get("plugins.sandbox.allow_network") {
+                    let allow = matches!(
+                        raw_net.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes"
+                    );
+                    policy = policy.with_allow_network(allow);
+                }
+                if let Some(mb) = configs
+                    .get("plugins.sandbox.max_memory_mb")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                {
+                    policy.max_memory_mb = Some(mb);
+                }
+                if let Some(procs) = configs
+                    .get("plugins.sandbox.max_processes")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+                {
+                    policy.max_processes = Some(procs);
+                }
+                // RH-002: Niemals globales Host-LOCALAPPDATA oder fremde Profile als HERMES_HOME
+                // durchreichen — jedes Plugin erhält sein eigenes isoliertes Arbeitsverzeichnis.
                 let mut cfg = hermes_plugins::runtime::ShimConfig::new(
                     plugin_pkg_dir,
                     dp.kind().as_str(),
                 )
-                .with_extra_sys_path(&p_dir);
+                .with_extra_sys_path(&p_dir)
+                .with_sandbox(policy)
+                .with_env("HERMES_HOME", plugin_work_dir.to_string_lossy());
                 if let Some(up) = hermes_plugins::runtime::upstream_root() {
                     cfg = cfg.with_extra_sys_path(up);
-                }
-                if let Ok(home) = std::env::var("RUSTY_HERMES_HOME").or_else(|_| std::env::var("LOCALAPPDATA")) {
-                    cfg = cfg.with_env("HERMES_HOME", home);
                 }
                 found_cfg = Some(cfg);
                 break;

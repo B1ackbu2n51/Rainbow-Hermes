@@ -479,6 +479,67 @@ impl PluginManifest {
     pub fn classify_kind(&self, category: Option<&str>) -> PluginKind {
         classify_kind(self, category, None)
     }
+
+    /// RH-002: Normalisierte Capability-Liste (getrimmt, kleingeschrieben, dedupliziert).
+    pub fn normalized_capabilities(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for cap in &self.capabilities {
+            let norm = cap.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    /// RH-002 (Least Privilege): Bestimmt, ob das Plugin ausgehenden Netzwerkzugriff deklariert.
+    ///
+    /// - Wenn `capabilities` explizit gesetzt ist, muss eine Netzwerk-Capability
+    ///   (`network`, `net`, `http`, `https`, `egress`, `internet`, `websocket`, `remote_api`)
+    ///   enthalten sein.
+    /// - Ohne explizite `capabilities` erhalten nur inhärent netzwerkgebundene Plugin-Arten
+    ///   (`model-provider`, `platform`, Web-/Browser-Provider) Netzwerkfreigabe; alle übrigen
+    ///   (`standalone`/`general`/lokale Memory-/Context-Plugins) laufen ohne Netzwerk.
+    pub fn allows_network(&self) -> bool {
+        let caps = self.normalized_capabilities();
+        if !caps.is_empty() {
+            return caps.iter().any(|c| {
+                matches!(
+                    c.as_str(),
+                    "network"
+                        | "net"
+                        | "http"
+                        | "https"
+                        | "egress"
+                        | "internet"
+                        | "websocket"
+                        | "remote_api"
+                )
+            });
+        }
+        matches!(self.normalized_kind(), "model-provider" | "platform")
+            || !self.provides_web_providers.is_empty()
+            || !self.provides_browser_providers.is_empty()
+    }
+
+    /// RH-002 (Least Privilege): Bestimmt, ob das Plugin Kindprozesse (Subprocess-CLIs) starten darf.
+    /// Nur erlaubt, wenn `external_dependencies` deklariert sind oder `capabilities` explizit
+    /// `subprocess` / `exec` / `cli` / `process` enthält.
+    pub fn allows_subprocess(&self) -> bool {
+        if !self.external_dependencies.is_empty() {
+            return true;
+        }
+        self.normalized_capabilities()
+            .iter()
+            .any(|c| matches!(c.as_str(), "subprocess" | "exec" | "cli" | "process"))
+    }
+
+    /// RH-002: True, wenn das Manifest explizit Dateisystem-Schreibzugriff deklariert.
+    pub fn declares_filesystem_write(&self) -> bool {
+        self.normalized_capabilities()
+            .iter()
+            .any(|c| matches!(c.as_str(), "filesystem" | "fs_write" | "disk_write" | "storage"))
+    }
 }
 
 /// The six plugin kind families this port distinguishes (upstream discovery systems).
