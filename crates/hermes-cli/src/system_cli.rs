@@ -1854,11 +1854,20 @@ fn collect_uninstall_artifacts(full: bool, gui: bool, data: bool) -> Vec<(String
 
     // GUI-Artefakte.
     if gui || full {
-        let candidates: Vec<PathBuf> = vec![
+        let mut candidates: Vec<PathBuf> = vec![
             base_state_root().join("bin").join("rusty-hermes-desktop.exe"),
             PathBuf::from(r"target\x86_64-pc-windows-gnu\release\hermes-desktop.exe"),
             PathBuf::from("rusty-hermes-desktop.exe"),
         ];
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.insert(
+                0,
+                PathBuf::from(local_app)
+                    .join("Rusty_Hermes")
+                    .join("bin")
+                    .join("rusty-hermes-desktop.exe"),
+            );
+        }
         for c in candidates {
             if c.is_file() {
                 items.push(("Desktop-GUI".to_string(), c));

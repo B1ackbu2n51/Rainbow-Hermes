@@ -149,7 +149,7 @@
             }
         }
 
-        /* ── WP-8.3b: Deep-Link-Einstiegspunkt (hermes://) — vom nativen Shell-Faden per JS-eval aufgerufen ──
+        /* ── WP-8.3b: Deep-Link-Einstiegspunkt (rusty-hermes://) — vom nativen Shell-Faden per JS-eval aufgerufen ──
            Lieferungen können eintreffen, während dieses Skript noch lädt → der <head>-Stub persistiert
            nach localStorage; initDeepLink() unten spielt sie ab. Diese Zuweisung ersetzt den Stub. */
         window.__hermesDeepLink = function (route, query) {

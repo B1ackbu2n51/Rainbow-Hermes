@@ -1202,14 +1202,14 @@ async fn run_tui(url_override: Option<String>, profile_override: Option<String>)
 }
 
 fn launch_desktop_process() -> Result<()> {
-    let local_bin = format!(
-        r"{}\rusty-hermes\bin\rusty-hermes-desktop.exe",
-        std::env::var("LOCALAPPDATA").unwrap_or_default()
-    );
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let default_bin = format!(r"{local_app}\Rusty_Hermes\bin\rusty-hermes-desktop.exe");
+    let legacy_bin = format!(r"{local_app}\rusty-hermes\bin\rusty-hermes-desktop.exe");
     let target_bin = r"target\x86_64-pc-windows-gnu\release\hermes-desktop.exe";
     let candidates = [
         "rusty-hermes-desktop.exe",
-        &local_bin,
+        &default_bin,
+        &legacy_bin,
         target_bin,
         "hermes-desktop.exe",
     ];

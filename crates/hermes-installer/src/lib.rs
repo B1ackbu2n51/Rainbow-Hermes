@@ -227,9 +227,9 @@ pub fn desktop_bin_name() -> &'static str {
 
 pub fn cli_bin_name() -> &'static str {
     if cfg!(windows) {
-        "hermes.exe"
+        "rusty_hermes.exe"
     } else {
-        "hermes"
+        "rusty_hermes"
     }
 }
 
@@ -272,6 +272,13 @@ pub fn is_valid_existing_install_dir(dir: &Path) -> bool {
             })
             .is_file()
         || dir.join(cli_bin_name()).is_file()
+        || dir
+            .join(if cfg!(windows) {
+                "hermes-cli.exe"
+            } else {
+                "hermes-cli"
+            })
+            .is_file()
 }
 
 /// Removes unlocked legacy/hot-replace `*.old` / `*.old.exe` Hermes binaries left behind by prior updates.
@@ -292,6 +299,7 @@ pub fn cleanup_stale_old_binaries(install_dir: &Path) -> usize {
         let is_old_backup = fname.ends_with(".old") || fname.ends_with(".old.exe");
         let is_hermes_bin = fname.starts_with("hermes")
             || fname.starts_with("rusty-hermes")
+            || fname.starts_with("rusty_hermes")
             || fname.starts_with("liblzma-5")
             || fname.starts_with("webview2loader");
         if is_old_backup && is_hermes_bin && fs::remove_file(&path).is_ok() {
@@ -889,7 +897,7 @@ pub const KNOWN_UNINSTALL_FILES: &[&str] = &[
     "hermes-desktop.exe",
     "rusty-hermes-desktop.exe",
     "hermes-cli.exe",
-    "hermes.exe",
+    "rusty_hermes.exe",
     "hermes-installer.exe",
     "hermes-uninstaller.exe",
     "hermes-remote-agent.exe",
@@ -899,7 +907,7 @@ pub const KNOWN_UNINSTALL_FILES: &[&str] = &[
     "hermes-desktop",
     "rusty-hermes-desktop",
     "hermes-cli",
-    "hermes",
+    "rusty_hermes",
     "hermes-installer",
     "hermes-uninstaller",
     "hermes-remote-agent",

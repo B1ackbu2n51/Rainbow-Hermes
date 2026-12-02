@@ -437,13 +437,16 @@ pub fn spawn_focus_watcher(
 ) {
 }
 
-// ── WP-8.3b: Deep links (hermes://) — protocol registration + pending-link relay ─────────────
+// ── WP-8.3b: Deep links (rusty-hermes://) — protocol registration + pending-link relay ───────
 
-/// Parse a `hermes://` deep link into `(route, raw_query)` for the SPA hook
-/// (`window.__hermesDeepLink(route, query)`). Accepts only the `hermes:` scheme;
-/// e.g. `hermes://chat?session=abc&new=1` → `("chat", "session=abc&new=1")`.
+/// Parse a `rusty-hermes://` (or `rusty_hermes://`) deep link into `(route, raw_query)` for the
+/// SPA hook (`window.__hermesDeepLink(route, query)`). Does not claim `hermes://`, keeping the
+/// upstream Python/Electron Hermes protocol completely separate;
+/// e.g. `rusty-hermes://chat?session=abc&new=1` → `("chat", "session=abc&new=1")`.
 pub fn parse_deep_link(link: &str) -> Option<(String, String)> {
-    let rest = link.strip_prefix("hermes://")?;
+    let rest = link
+        .strip_prefix("rusty-hermes://")
+        .or_else(|| link.strip_prefix("rusty_hermes://"))?;
     if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
@@ -458,7 +461,7 @@ pub fn parse_deep_link(link: &str) -> Option<(String, String)> {
     Some((host.to_string(), query.to_string()))
 }
 
-/// Idempotently register the `hermes://` protocol for the current user (HKCU — no admin rights).
+/// Idempotently register the `rusty-hermes://` protocol for the current user (HKCU — no admin rights).
 /// Points the command handler at our own executable with `%1`.
 #[cfg(windows)]
 pub fn register_deep_link_protocol() {
@@ -471,7 +474,7 @@ pub fn register_deep_link_protocol() {
     };
     let mut hkey = std::ptr::null_mut();
     let mut disposition = 0u32;
-    let sub_key = win::to_wide(r"Software\Classes\hermes");
+    let sub_key = win::to_wide(r"Software\Classes\rusty-hermes");
     let created = unsafe {
         win::RegCreateKeyExW(
             win::HKEY_CURRENT_USER,
@@ -487,10 +490,9 @@ pub fn register_deep_link_protocol() {
             && !hkey.is_null()
     };
     if created {
-        // Nicht-destruktiv: eine vorhandene Registrierung einer ANDEREN Anwendung (z. B. der
-        // Upstream-Electron-Build) bleibt unverändert — wir übernehmen das Protokoll nur, wenn es
-        // frei ist oder uns bereits gehört.
-        let existing_cmd = read_default_value(r"Software\Classes\hermes\shell\open\command");
+        // Nicht-destruktiv: eine vorhandene Registrierung einer ANDEREN Anwendung bleibt unverändert —
+        // wir übernehmen das Protokoll nur, wenn es frei ist oder bereits auf unsere Exe zeigt.
+        let existing_cmd = read_default_value(r"Software\Classes\rusty-hermes\shell\open\command");
         // Let-Chain (Edition 2024): fremde Registrierung → Guard.
         if let Some(existing) = &existing_cmd
             && !existing.is_empty()
@@ -500,7 +502,7 @@ pub fn register_deep_link_protocol() {
             && !existing.to_lowercase().contains(&exe.to_lowercase())
         {
             println!(
-                "ℹ Deep-Link-Protokoll hermes:// ist bereits durch eine andere Anwendung registriert ({}). Bestehende Zuordnung bleibt unverändert.",
+                "ℹ Deep-Link-Protokoll rusty-hermes:// ist bereits durch eine andere Anwendung registriert ({}). Bestehende Zuordnung bleibt unverändert.",
                 existing
             );
             let _ = unsafe { win::RegCloseKey(hkey) };
@@ -520,7 +522,7 @@ pub fn register_deep_link_protocol() {
                 ) == 0
             }
         };
-        let _ = set("", "URL:Hermes Deep Link"); // human-readable protocol label
+        let _ = set("", "URL:Rusty Hermes Deep Link"); // human-readable protocol label
         let _ = set("URL Protocol", "");
     } else {
         eprintln!("⚠ Deep-Link-Registrierung fehlgeschlagen (Registry-Key nicht erstellbar).");
@@ -531,7 +533,7 @@ pub fn register_deep_link_protocol() {
     }
 
     let mut hopen = std::ptr::null_mut();
-    let sub_open = win::to_wide(r"Software\Classes\hermes\shell\open\command");
+    let sub_open = win::to_wide(r"Software\Classes\rusty-hermes\shell\open\command");
     let opened = unsafe {
         win::RegCreateKeyExW(
             win::HKEY_CURRENT_USER,
@@ -562,7 +564,7 @@ pub fn register_deep_link_protocol() {
         };
         let _ = unsafe { win::RegCloseKey(hopen) };
         println!(
-            "✔ Deep-Link-Protokoll hermes:// registriert ({}).",
+            "✔ Deep-Link-Protokoll rusty-hermes:// registriert ({}).",
             if ok { "OK" } else { "teilweise" }
         );
     }
@@ -1441,7 +1443,11 @@ mod wp83b_tests {
     #[test]
     fn parse_chat_with_session() {
         assert_eq!(
-            parse_deep_link("hermes://chat?session=abc-123"),
+            parse_deep_link("rusty-hermes://chat?session=abc-123"),
+            Some(("chat".into(), "session=abc-123".into()))
+        );
+        assert_eq!(
+            parse_deep_link("rusty_hermes://chat?session=abc-123"),
             Some(("chat".into(), "session=abc-123".into()))
         );
     }
@@ -1449,11 +1455,15 @@ mod wp83b_tests {
     #[test]
     fn parse_bare_route_and_settings_tab() {
         assert_eq!(
-            parse_deep_link("hermes://cron"),
+            parse_deep_link("rusty-hermes://cron"),
             Some(("cron".into(), "".into()))
         );
         assert_eq!(
-            parse_deep_link("hermes://settings?tab=webhooks"),
+            parse_deep_link("rusty-hermes://settings?tab=webhooks"),
+            Some(("settings".into(), "tab=webhooks".into()))
+        );
+        assert_eq!(
+            parse_deep_link("rusty_hermes://settings?tab=webhooks"),
             Some(("settings".into(), "tab=webhooks".into()))
         );
     }
@@ -1494,9 +1504,10 @@ mod wp83b_tests {
     #[test]
     fn parse_rejects_wrong_scheme_and_malformed() {
         assert_eq!(parse_deep_link("http://example.com/chat"), None);
-        assert_eq!(parse_deep_link("hermes://"), None);
-        assert_eq!(parse_deep_link("hermes:///chat"), None); // host empty after scheme
-        assert_eq!(parse_deep_link("hermes://bad host!x=1"), None);
+        assert_eq!(parse_deep_link("hermes://chat?session=upstream"), None);
+        assert_eq!(parse_deep_link("rusty-hermes://"), None);
+        assert_eq!(parse_deep_link("rusty-hermes:///chat"), None); // host empty after scheme
+        assert_eq!(parse_deep_link("rusty-hermes://bad host!x=1"), None);
     }
 
     #[test]

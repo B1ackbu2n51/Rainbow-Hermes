@@ -209,16 +209,51 @@ fn path_is_valid_existing_install_dir_accepts_dir_with_desktop_or_cli_binary() {
     fs::create_dir_all(&d2).unwrap();
     fs::write(d2.join(cli_bin_name()), b"exe").unwrap();
     assert!(is_valid_existing_install_dir(&d2));
+
+    let d3 = tmp.path().join("inst_hermes_cli");
+    fs::create_dir_all(&d3).unwrap();
+    fs::write(
+        d3.join(if cfg!(windows) {
+            "hermes-cli.exe"
+        } else {
+            "hermes-cli"
+        }),
+        b"exe",
+    )
+    .unwrap();
+    assert!(is_valid_existing_install_dir(&d3));
+
+    // Bare `hermes.exe` / `Hermes.exe` (Electron win-unpacked or Python Hermes CLI) must NEVER match Rusty Hermes!
+    let electron_dir = tmp.path().join("win-unpacked");
+    fs::create_dir_all(electron_dir.join("resources")).unwrap();
+    fs::write(electron_dir.join(if cfg!(windows) { "Hermes.exe" } else { "hermes" }), b"electron").unwrap();
+    fs::write(electron_dir.join("resources").join("app.asar"), b"asar").unwrap();
+    assert!(
+        !is_valid_existing_install_dir(&electron_dir),
+        "Electron win-unpacked/Hermes.exe must never match Rusty Hermes install detection"
+    );
+
+    let python_hermes_dir = tmp.path().join("hermes").join("bin");
+    fs::create_dir_all(&python_hermes_dir).unwrap();
+    fs::write(
+        python_hermes_dir.join(if cfg!(windows) { "hermes.exe" } else { "hermes" }),
+        b"py-cli",
+    )
+    .unwrap();
+    assert!(
+        !is_valid_existing_install_dir(&python_hermes_dir),
+        "Python Hermes bare hermes.exe must never match Rusty Hermes install detection"
+    );
 }
 
 #[test]
 fn path_binary_names_match_platform_extension_convention() {
     if cfg!(windows) {
         assert_eq!(desktop_bin_name(), "hermes-desktop.exe");
-        assert_eq!(cli_bin_name(), "hermes.exe");
+        assert_eq!(cli_bin_name(), "rusty_hermes.exe");
     } else {
         assert_eq!(desktop_bin_name(), "hermes-desktop");
-        assert_eq!(cli_bin_name(), "hermes");
+        assert_eq!(cli_bin_name(), "rusty_hermes");
     }
 }
 

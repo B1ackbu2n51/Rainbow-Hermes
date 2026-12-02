@@ -40,11 +40,11 @@ cp -f "$TARGET_RELEASE/hermes-cli" "$PAYLOAD_DIR/hermes-cli"
 chmod 0755 "$PAYLOAD_DIR/hermes-desktop" "$PAYLOAD_DIR/hermes-cli"
 
 mkdir -p "$OUT_DIR"
-rm -f "$OUT_DIR"/hermes-installer-linux-x86_64-v* "$OUT_DIR"/rusty-hermes_*_amd64.deb
+rm -f "$OUT_DIR"/hermes-installer-linux-x86_64-v* "$OUT_DIR"/rusty-hermes_*_amd64.deb "$OUT_DIR/hermes"
 cp -f "$PAYLOAD_DIR/hermes-desktop" "$OUT_DIR/hermes-desktop"
 cp -f "$PAYLOAD_DIR/hermes-cli" "$OUT_DIR/hermes-cli"
-cp -f "$PAYLOAD_DIR/hermes-cli" "$OUT_DIR/hermes"
-chmod 0755 "$OUT_DIR/hermes-desktop" "$OUT_DIR/hermes-cli" "$OUT_DIR/hermes"
+cp -f "$PAYLOAD_DIR/hermes-cli" "$OUT_DIR/rusty_hermes"
+chmod 0755 "$OUT_DIR/hermes-desktop" "$OUT_DIR/hermes-cli" "$OUT_DIR/rusty_hermes"
 
 SMOKE_HOME=""
 SMOKE_BIN=""
@@ -70,7 +70,7 @@ build_deb_pkg() {
     install -m 0755 "$OUT_DIR/hermes-desktop" "$stage_dir/usr/bin/hermes-desktop"
     install -m 0755 "$OUT_DIR/hermes-cli" "$stage_dir/usr/bin/hermes-cli"
     ln -sf "hermes-desktop" "$stage_dir/usr/bin/rusty-hermes-desktop"
-    ln -sf "hermes-cli" "$stage_dir/usr/bin/hermes"
+    ln -sf "hermes-cli" "$stage_dir/usr/bin/rusty_hermes"
 
     install -m 0644 "$PROJECT_ROOT/crates/hermes-desktop/icons/128x128.png" \
         "$stage_dir/usr/share/icons/hicolor/128x128/apps/rusty-hermes.png"
@@ -152,7 +152,8 @@ if [ "$LINUX_VARIANT" = "standard" ] || [ "$LINUX_VARIANT" = "both" ]; then
     test -x "$SMOKE_BIN/hermes-desktop"
     test -x "$SMOKE_BIN/rusty-hermes-desktop"
     test -x "$SMOKE_BIN/hermes-cli"
-    test -x "$SMOKE_BIN/hermes"
+    test -x "$SMOKE_BIN/rusty_hermes"
+    ! test -e "$SMOKE_BIN/hermes"
     test -f "$SMOKE_HOME/.hermes/hermes.db"
     test -f "$SMOKE_HOME/.hermes/SOUL.md"
     test -f "$SMOKE_HOME/.hermes/AGENTS.md"

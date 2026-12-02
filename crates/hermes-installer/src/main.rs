@@ -45,7 +45,7 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     ("hermes-desktop.exe", DESKTOP_EXE_BYTES),
     ("rusty-hermes-desktop.exe", DESKTOP_EXE_BYTES),
     ("hermes-cli.exe", CLI_EXE_BYTES),
-    ("hermes.exe", CLI_EXE_BYTES),
+    ("rusty_hermes.exe", CLI_EXE_BYTES),
     (
         "liblzma-5.dll",
         include_bytes!("../../../dlls/x86_64-pc-windows-msvc/liblzma-5.dll"),
@@ -67,7 +67,7 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     ("hermes-desktop", DESKTOP_EXE_BYTES),
     ("rusty-hermes-desktop", DESKTOP_EXE_BYTES),
     ("hermes-cli", CLI_EXE_BYTES),
-    ("hermes", CLI_EXE_BYTES),
+    ("rusty_hermes", CLI_EXE_BYTES),
 ];
 
 #[cfg(not(windows))]
@@ -127,6 +127,8 @@ pub(crate) struct UninstallSummary {
 #[cfg(windows)]
 pub(crate) const WIN_UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyHermes";
+#[cfg(windows)]
+pub(crate) const WIN_DEEP_LINK_REG_KEY: &str = r"HKCU\Software\Classes\rusty-hermes";
 
 #[cfg(windows)]
 pub(crate) fn default_install_dir() -> PathBuf {
@@ -217,11 +219,11 @@ pub(crate) fn detect_existing_install_dir() -> Option<PathBuf> {
         if is_valid_existing_install_dir(&def) {
             return Some(def);
         }
-        // 3. Protocol handler registration (`hermes://`)
+        // 3. Protocol handler registration (`rusty-hermes://`)
         if let Ok(out) = spawn_silent_command("reg")
             .args([
                 "query",
-                r"HKCU\Software\Classes\hermes\shell\open\command",
+                r"HKCU\Software\Classes\rusty-hermes\shell\open\command",
                 "/ve",
             ])
             .stdin(std::process::Stdio::null())
@@ -774,7 +776,7 @@ pub(crate) fn perform_uninstall(
     let mut removed_files = 0usize;
     let mut removed_dirs = 0usize;
     let mut scheduled_self_delete = false;
-    #[cfg_attr(not(windows), allow(unused_variables, unused_assignments))]
+    #[cfg(windows)]
     let mut self_exe_for_cleanup: Option<PathBuf> = None;
 
     if install_dir.is_dir() {
@@ -865,7 +867,11 @@ pub(crate) fn perform_uninstall(
                 .args(["delete", WIN_UNINSTALL_REG_KEY, "/f"])
                 .stdin(std::process::Stdio::null())
                 .output();
-            on_progress(75, "✔ Windows \"Apps & Features\"-Eintrag entfernt.");
+            let _ = spawn_silent_command("reg")
+                .args(["delete", WIN_DEEP_LINK_REG_KEY, "/f"])
+                .stdin(std::process::Stdio::null())
+                .output();
+            on_progress(75, "✔ Windows \"Apps & Features\" & rusty-hermes:// Protokoll entfernt.");
             if remove_windows_user_path_entry(&install_dir) {
                 on_progress(80, "✔ Eintrag aus Benutzer-PATH entfernt.");
             }
@@ -2591,7 +2597,7 @@ fn setup_prompt_guard_optional(
                 "Optional: Llama Prompt Guard 2 (86M Web-/Dokument-Schutz, ~1,06 GB Safetensors, Meta Llama 4 Community License, Quelle: HuggingFace meta-llama / gravitee-io Mirror) jetzt herunterladen?",
             ));
     if !should_download {
-        on_progress(94, "• Llama Prompt Guard 2 übersprungen (später via UI oder `hermes security prompt-guard download`).");
+        on_progress(94, "• Llama Prompt Guard 2 übersprungen (später via UI oder `rusty_hermes security prompt-guard download`).");
         return;
     }
 
@@ -2599,7 +2605,7 @@ fn setup_prompt_guard_optional(
     if !hermes_bin.is_file() {
         on_progress(
             94,
-            "⚠ Llama Prompt Guard 2 Download übersprungen (hermes CLI-Binary nicht gefunden).",
+            "⚠ Llama Prompt Guard 2 Download übersprungen (rusty_hermes CLI-Binary nicht gefunden).",
         );
         return;
     }

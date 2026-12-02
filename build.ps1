@@ -159,13 +159,22 @@ $installerVersionedName = if ($Variant -eq "TL") { "hermes-installer-v$appVersio
 $binaries = @(
     # WP-9.1: desktop/cli kommen aus dem Payload-Snapshot (dieselbe Quelle wie das Installer-Embedding)
     @{ Src = "hermes-desktop.exe";   Dests = @("rusty-hermes-desktop.exe", "hermes-desktop.exe"); SrcDir = $payloadDir },
-    @{ Src = "hermes-cli.exe";       Dests = @("hermes.exe", "hermes-cli.exe"); SrcDir = $payloadDir },
+    # CLI wird bewusst als rusty_hermes.exe (+ hermes-cli.exe) ausgerollt — kein hermes.exe, damit Upstream Python/Electron Hermes kollisionsfrei bleibt.
+    @{ Src = "hermes-cli.exe";       Dests = @("rusty_hermes.exe", "hermes-cli.exe"); SrcDir = $payloadDir },
     @{ Src = "hermes-installer.exe"; Dests = @("hermes-installer.exe", "hermes-uninstaller.exe", "hermes-remote-agent.exe"); VersionedProjDest = $installerVersionedName },
     # F-17: dev-tools war bisher nur manuell in bin\ — jetzt Teil des Build-Laufs.
     @{ Src = "hermes-dev-tools.exe"; Dests = @("hermes-dev-tools.exe") },
     # WP-9.2-Fix: WebView2Loader.dll (Repo-Kopie in dlls/) — ohne sie startet das Desktop-Fenster nicht.
     @{ Src = "WebView2Loader.dll"; Dests = @("WebView2Loader.dll"); SrcDir = (Join-Path $projectRoot 'dlls\x86_64-pc-windows-msvc') }
 )
+
+# Altlast hermes.exe in Projekt-/AppData-Deployordner entfernen, damit PATH-Befehl `hermes` nicht mehr kollidiert
+foreach ($legacyDir in @($projectBinDir, $appDataBinDir)) {
+    $legacyCli = Join-Path $legacyDir "hermes.exe"
+    if (Test-Path $legacyCli) {
+        Remove-Item $legacyCli -Force -ErrorAction SilentlyContinue
+    }
+}
 
 foreach ($b in $binaries) {
     $srcBase = if ($b.SrcDir) { $b.SrcDir } else { $targetBinDir }

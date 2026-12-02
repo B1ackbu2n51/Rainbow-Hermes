@@ -163,12 +163,14 @@ async fn main() -> Result<()> {
     // Ausgenommen ist der Profile-Switch-Re-Exec (RUSTY_HERMES_NO_BROWSER=1): dort läuft die alte
     // Instanz noch kurz mit, während die neue den Port übernimmt.
     let ui_mode = decide_ui_mode();
-    // WP-8.3b: Deep links (hermes://) — Windows starts this exe with the link as an argument. We
+    // WP-8.3b: Deep links (rusty-hermes:// / rusty_hermes://) — Windows starts this exe with the link as an argument. We
     // stage it for pickup by the shell watcher (covers both "already running" relay and cold start)
     // and keep the per-user protocol registration current (idempotent, no admin rights). A second
     // instance exits via the single-instance path below; its staged link is picked up by the first.
     if matches!(ui_mode, UiMode::Window) {
-        if let Some(link) = std::env::args().find(|a| a.starts_with("hermes://")) {
+        if let Some(link) = std::env::args()
+            .find(|a| a.starts_with("rusty-hermes://") || a.starts_with("rusty_hermes://"))
+        {
             println!("🔗 Deep-Link erkannt: {link}");
             shell::stage_deep_link(&link);
         }

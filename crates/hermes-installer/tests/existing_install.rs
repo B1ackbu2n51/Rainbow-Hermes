@@ -334,6 +334,16 @@ fn install_provisions_uninstaller_and_uninstall_removes_binaries_preserving_user
         "Expected hermes-uninstaller copy to be provisioned at {}",
         uninst_copy.display()
     );
+    assert!(
+        bin_dir.join(hermes_installer::cli_bin_name()).is_file(),
+        "Expected rusty_hermes CLI binary to be provisioned"
+    );
+    assert!(
+        !bin_dir
+            .join(if cfg!(windows) { "hermes.exe" } else { "hermes" })
+            .exists(),
+        "Installer must not deploy bare hermes[.exe] (reserved for upstream Python/Electron Hermes)"
+    );
 
     fs::write(state_dir.join("hermes.db"), b"KEEP_MY_CHATS").unwrap();
     fs::write(state_dir.join("SOUL.md"), "# Keep My Soul").unwrap();
