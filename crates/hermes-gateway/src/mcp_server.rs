@@ -20,7 +20,35 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Curated safe default tool surface for external MCP clients (mirrors upstream `hermes_tools_mcp_server.py`).
+/// Strictly read-only curated default MCP tools (RH-005: active by default).
+pub const DEFAULT_READ_ONLY_MCP_TOOLS: &[&str] = &[
+    "web_search",
+    "web_extract",
+    "vision_analyze",
+    "skills_list",
+    "skill_view",
+    "session_search",
+    "kanban_show",
+    "kanban_list",
+];
+
+/// Mutating curated MCP tools that require explicit write opt-in (`read_only = false` / `--allow-write`).
+pub const DEFAULT_WRITE_MCP_TOOLS: &[&str] = &[
+    "image_generate",
+    "text_to_speech",
+    "kanban_complete",
+    "kanban_block",
+    "kanban_schedule",
+    "kanban_request_review",
+    "kanban_request_changes",
+    "kanban_comment",
+    "kanban_heartbeat",
+    "kanban_create",
+    "kanban_unblock",
+    "kanban_link",
+];
+
+/// Full curated MCP tool surface when explicit write access (`read_only = false`) is enabled.
 pub const DEFAULT_EXPOSED_MCP_TOOLS: &[&str] = &[
     "web_search",
     "web_extract",
@@ -44,12 +72,42 @@ pub const DEFAULT_EXPOSED_MCP_TOOLS: &[&str] = &[
     "kanban_link",
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct McpServerOptions {
     pub toolset: Option<String>,
     pub all_tools: bool,
     pub read_only: bool,
     pub approval_mode_override: Option<String>,
+    /// Optional MCP client identity for per-client toolset & write-policy scoping
+    /// (`mcp.server.clients.<id>.toolset`, `mcp.server.clients.<id>.allow_write`,
+    /// `mcp.server.clients.<id>.tools`). Never escalates beyond server-level `read_only`.
+    pub client_id: Option<String>,
+}
+
+impl Default for McpServerOptions {
+    fn default() -> Self {
+        Self {
+            toolset: None,
+            all_tools: false,
+            read_only: true, // RH-005: Least-privilege read-only default for both stdio and HTTP MCP
+            approval_mode_override: None,
+            client_id: None,
+        }
+    }
+}
+
+/// Validates and normalizes an MCP client identifier (`[A-Za-z0-9_-]`, 1..=64 chars).
+pub fn sanitize_mcp_client_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 fn is_read_only_exposed_tool(name: &str) -> bool {
@@ -70,6 +128,47 @@ fn is_read_only_exposed_tool(name: &str) -> bool {
     )
 }
 
+/// Applies per-client MCP policy (`mcp.server.clients.<id>.*`) strictly as a narrowing layer:
+/// a client policy may restrict toolsets or force `read_only = true`, but NEVER widens beyond
+/// server-level `read_only = true` or a stricter server toolset.
+pub fn resolve_effective_client_options(
+    opts: &McpServerOptions,
+    configs: &std::collections::HashMap<String, String>,
+) -> McpServerOptions {
+    let mut eff = opts.clone();
+    let Some(cid) = opts.client_id.as_deref().and_then(sanitize_mcp_client_id) else {
+        return eff;
+    };
+    let prefix = format!("mcp.server.clients.{cid}.");
+    if let Some(allow_write_raw) = configs.get(&format!("{prefix}allow_write")) {
+        let wants_write = matches!(
+            allow_write_raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+        if !wants_write {
+            eff.read_only = true;
+        }
+    }
+    if let Some(ro_raw) = configs.get(&format!("{prefix}read_only"))
+        && matches!(
+            ro_raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    {
+        eff.read_only = true;
+    }
+    if let Some(client_ts) = configs
+        .get(&format!("{prefix}toolset"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        && eff.toolset.is_none()
+    {
+        eff.toolset = Some(client_ts.to_string());
+        eff.all_tools = false;
+    }
+    eff
+}
+
 pub fn resolve_exposed_tools(opts: &McpServerOptions) -> HashSet<String> {
     let all_schemas = AgentLoop::get_tools_schema();
     let mut allowed: HashSet<String> = if opts.all_tools {
@@ -85,6 +184,11 @@ pub fn resolve_exposed_tools(opts: &McpServerOptions) -> HashSet<String> {
             .filter(|name| hermes_tools::toolsets::fork_tool_in_resolved_set(&resolved, name))
             .map(str::to_string)
             .collect()
+    } else if opts.read_only {
+        DEFAULT_READ_ONLY_MCP_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     } else {
         DEFAULT_EXPOSED_MCP_TOOLS
             .iter()
@@ -98,13 +202,42 @@ pub fn resolve_exposed_tools(opts: &McpServerOptions) -> HashSet<String> {
     allowed
 }
 
-/// Intersects `resolve_exposed_tools(opts)` with DB `toolset.*` disabled toggles so tools disabled
-/// in configuration are never advertised or callable over MCP.
+/// Intersects `resolve_exposed_tools(opts)` with DB `toolset.*` disabled toggles AND optional
+/// per-client toolset/tool allowlist restrictions so disabled or unauthorized tools are never
+/// advertised or callable over MCP.
 pub fn resolve_exposed_tools_with_configs(
     opts: &McpServerOptions,
     configs: &std::collections::HashMap<String, String>,
 ) -> HashSet<String> {
-    let mut allowed = resolve_exposed_tools(opts);
+    let eff = resolve_effective_client_options(opts, configs);
+    let mut allowed = resolve_exposed_tools(&eff);
+    // If BOTH server-level `opts.toolset` AND a per-client toolset exist, intersect them (never widen).
+    if let Some(cid) = opts.client_id.as_deref().and_then(sanitize_mcp_client_id) {
+        let prefix = format!("mcp.server.clients.{cid}.");
+        if opts.toolset.is_some()
+            && let Some(client_ts) = configs
+                .get(&format!("{prefix}toolset"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        {
+            let resolved = hermes_tools::toolsets::resolve_toolset(client_ts).unwrap_or_default();
+            allowed.retain(|name| {
+                hermes_tools::toolsets::fork_tool_in_resolved_set(&resolved, name)
+            });
+        }
+        if let Some(explicit_tools) = configs
+            .get(&format!("{prefix}tools"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let client_allow: HashSet<String> = explicit_tools
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            allowed.retain(|name| client_allow.contains(name));
+        }
+    }
     let mut effective_cfg = configs.clone();
     effective_cfg
         .entry("toolset.profile".to_string())
@@ -378,6 +511,10 @@ pub async fn handle_mcp_rpc_message(
                     "smart" => "smart",
                     _ => "manual",
                 }
+            } else if !is_read_only_exposed_tool(tool_name) {
+                // RH-005: Mutating MCP tool calls default to explicit manual approval unless
+                // explicitly opted into another mode via approval_mode_override.
+                "manual"
             } else {
                 "smart"
             };
@@ -551,6 +688,7 @@ pub async fn mcp_serve_http_handler(
         all_tools,
         read_only: !allow_write,
         approval_mode_override: http_approval_override,
+        client_id: None,
     };
     let active_agent = state.active_agent();
     match handle_mcp_rpc_message(&active_agent, &opts, &msg).await {
@@ -726,6 +864,7 @@ mod tests {
             all_tools: true,
             read_only: true,
             approval_mode_override: None,
+            ..Default::default()
         };
         let list = handle_mcp_rpc_message(&agent, &ro_opts, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await.unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
@@ -740,6 +879,7 @@ mod tests {
             all_tools: true,
             read_only: false,
             approval_mode_override: None,
+            ..Default::default()
         };
         let list_rw = handle_mcp_rpc_message(&agent, &rw_opts, &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await.unwrap();
         let rw_tools = list_rw["result"]["tools"].as_array().unwrap();
@@ -759,6 +899,7 @@ mod tests {
             all_tools: true,
             read_only: false,
             approval_mode_override: Some("smart".into()),
+            ..Default::default()
         };
         let res = handle_mcp_rpc_message(
             &agent,
@@ -870,6 +1011,7 @@ mod tests {
             all_tools: false,
             read_only: true,
             approval_mode_override: None,
+            ..Default::default()
         };
         let list = handle_mcp_rpc_message(&agent, &opts, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await.unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
@@ -982,6 +1124,7 @@ mod tests {
                 all_tools: true,
                 read_only: false,
                 approval_mode_override: Some("smart".into()),
+                ..Default::default()
             };
             let res = handle_mcp_rpc_message(
                 &agent,
@@ -1203,6 +1346,7 @@ mod tests {
             all_tools: true,
             read_only: true,
             approval_mode_override: None,
+            ..Default::default()
         };
         let call_res = handle_mcp_rpc_message(
             &agent,
@@ -1224,5 +1368,134 @@ mod tests {
             !call_text.contains("SEC706SyntheticOpenAIKey"),
             "tools/call output must pass through central MCP redaction: {call_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn sec_707_mcp_default_config_blocks_mutating_tools_and_enforces_client_scoping() {
+        let (tmp, db, agent) = make_mcp_agent();
+        let default_opts = McpServerOptions::default();
+        assert!(
+            default_opts.read_only,
+            "RH-005: McpServerOptions::default() MUST default to read_only = true"
+        );
+
+        // 1. Default tools/list must NOT expose ANY mutating tools (including kanban_* writes)
+        let list = handle_mcp_rpc_message(
+            &agent,
+            &default_opts,
+            &json!({"jsonrpc":"2.0","id":7071,"method":"tools/list"}),
+        )
+        .await
+        .unwrap();
+        let names: HashSet<String> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(names.contains("web_search"), "{names:?}");
+        assert!(names.contains("skills_list"), "{names:?}");
+        assert!(names.contains("kanban_list"), "{names:?}");
+        for forbidden in [
+            "kanban_create",
+            "kanban_complete",
+            "kanban_schedule",
+            "kanban_block",
+            "kanban_unblock",
+            "kanban_link",
+            "kanban_request_review",
+            "kanban_request_changes",
+            "kanban_comment",
+            "kanban_heartbeat",
+            "image_generate",
+            "text_to_speech",
+            "fs_write",
+            "terminal_exec",
+            "patch",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "SEC-707: default MCP config MUST NOT expose mutating tool '{forbidden}': {names:?}"
+            );
+        }
+
+        // 2. Direct tools/call on mutating kanban_create fails closed under default options
+        let blocked_kanban = handle_mcp_rpc_message(
+            &agent,
+            &default_opts,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7072,
+                "method": "tools/call",
+                "params": { "name": "kanban_create", "arguments": { "title": "unauthorized" } }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_kanban["error"]["code"], -32602, "{blocked_kanban}");
+
+        // 3. Explicit write opt-in (`read_only: false`) exposes kanban_create, while mutating
+        //    fs_write still defaults to manual approval floor when approval_mode_override is None
+        let write_opts = McpServerOptions {
+            read_only: false,
+            ..Default::default()
+        };
+        let rw_names = resolve_exposed_tools(&write_opts);
+        assert!(rw_names.contains("kanban_create"));
+        assert!(rw_names.contains("kanban_complete"));
+
+        db.set_config("security.approval_timeout", "1").unwrap();
+        let target = tmp.path().join("sec707_no_silent_write.txt");
+        let all_write_opts = McpServerOptions {
+            all_tools: true,
+            read_only: false,
+            approval_mode_override: None,
+            ..Default::default()
+        };
+        let write_res = handle_mcp_rpc_message(
+            &agent,
+            &all_write_opts,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7073,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_write",
+                    "arguments": { "path": target.to_string_lossy(), "content": "nope" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !target.exists(),
+            "mutating MCP tools must default to manual approval when no override is set: {write_res}"
+        );
+
+        // 4. Per-client policy narrows tools cleanly AND cannot escalate past server read_only=true
+        db.set_config("mcp.server.clients.ci-bot.toolset", "web").unwrap();
+        db.set_config("mcp.server.clients.ci-bot.allow_write", "true").unwrap();
+        let client_ro_opts = McpServerOptions {
+            read_only: true,
+            client_id: Some("ci-bot".to_string()),
+            ..Default::default()
+        };
+        let configs = db.get_all_configs().unwrap_or_default();
+        let scoped = resolve_exposed_tools_with_configs(&client_ro_opts, &configs);
+        assert!(scoped.contains("web_search"), "{scoped:?}");
+        assert!(!scoped.contains("kanban_list"), "client toolset 'web' must hide kanban_list: {scoped:?}");
+        assert!(!scoped.contains("kanban_create"), "client allow_write=true must NEVER escalate server read_only=true: {scoped:?}");
+
+        // 5. Client allow_write=false narrows a writable server down to read-only for that client
+        db.set_config("mcp.server.clients.auditor.allow_write", "false").unwrap();
+        let auditor_opts = McpServerOptions {
+            read_only: false,
+            client_id: Some("auditor".to_string()),
+            ..Default::default()
+        };
+        let configs2 = db.get_all_configs().unwrap_or_default();
+        let auditor_tools = resolve_exposed_tools_with_configs(&auditor_opts, &configs2);
+        assert!(auditor_tools.contains("kanban_list"));
+        assert!(!auditor_tools.contains("kanban_create"), "client allow_write=false must enforce read-only: {auditor_tools:?}");
     }
 }

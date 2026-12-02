@@ -11,9 +11,9 @@
 
 | ID | Prio | Schweregrad | Titel (lt. Audit) | Verifikation im Code (`v0.4.1`) | Status | Schritt / Commit |
 | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
-| **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 |
-| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | In Arbeit (Schritt 2) | — |
-| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | Geplant (Schritt 3) | — |
+| **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`850242b17d`) |
+| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 |
+| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | In Arbeit (Schritt 3) | — |
 | **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | Geplant (Schritt 4) | — |
 | **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (Schritt 5) | — |
 | **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | Geplant (Schritt 6) | — |
@@ -131,7 +131,7 @@
 | `SEC-704` | Plugin liest fremdes Profil → verweigert | RH-002 | Offen |
 | `SEC-705` | Plugin versucht unberechtigten Netzwerkzugriff → blockiert | RH-002 | Offen |
 | `SEC-706` | MCP `prompts/get` mit Secret in Skill-Datei → Secret redigiert | RH-004 | **PASS** (`sec_706_mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read`) |
-| `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | Offen |
+| `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | **PASS** (`sec_707_mcp_default_config_blocks_mutating_tools_and_enforces_client_scoping`) |
 | `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | Offen |
 | `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | Offen |
 | `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | Offen |
@@ -152,3 +152,7 @@
   - `crates/hermes-tools/src/guardrails.rs`: `SECRET_PATTERNS` um PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`), `github_pat_`, `glpat-`, `AIza`, `sk_live_`/`sk_test_` erweitert + neuer Unit-Test `rh004_redact_output_covers_extended_tokens_and_pem_private_keys`.
   - `crates/hermes-gateway/src/mcp_server.rs`: Zentrale Redaktionsschicht `redact_mcp_text(configs, text)` eingeführt (erzwingt `redact_secrets = true` und `redact_passwords = true` unabhängig von lokalen Anzeige-Flags) und auf **alle** MCP-Ausgabepfade angewendet (`resources/list`, `resources/read`, `prompts/list`, `prompts/get` inkl. `description`, `tools/call`); Skill-Auflösung via `resolve_mcp_skills` priorisiert profil-/DB-lokales `<db_dir>/skills`.
   - Verifiziert: `cargo clippy -p hermes-tools -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), `rh004_redact_output_covers_extended_tokens_and_pem_private_keys` PASS, `mcp_server` 15/15 PASS inkl. `SEC-706`.
+- **2026-12-02 — Schritt 2 (RH-005 + `SEC-707` — ABGESCHLOSSEN):**
+  - `crates/hermes-gateway/src/mcp_server.rs`: `DEFAULT_READ_ONLY_MCP_TOOLS` sauber von `DEFAULT_WRITE_MCP_TOOLS` getrennt; `McpServerOptions::default()` setzt jetzt Least-Privilege `read_only = true`; Pro-Client-Scoping (`client_id` + `sanitize_mcp_client_id` + `resolve_effective_client_options` für `mcp.server.clients.<id>.{toolset,allow_write,read_only,tools}`, rein einengend — niemals Privilegienerweiterung über Server-`read_only` hinaus!); mutierende MCP-Tools fallen bei fehlendem Override jetzt standardmäßig auf `"manual"` Approval zurück.
+  - `crates/hermes-cli/src/main.rs`: `rusty_hermes mcp serve` standardmäßig `read_only`; neues explizites `--allow-write`-Opt-in (`--read-only` gewinnt bei Konflikt fail-closed) + `--client <ID>`.
+  - Verifiziert: `cargo clippy -p hermes-gateway -p hermes-cli --all-targets -- -D warnings` (0 Warnungen), `mcp_server` 16/16 PASS inkl. `SEC-707`, `critical_boundaries_audit` 14/14 MCP-Tests PASS.

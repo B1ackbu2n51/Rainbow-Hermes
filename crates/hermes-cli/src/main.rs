@@ -992,17 +992,23 @@ pub(crate) enum McpAction {
         #[arg(long = "exclude")]
         exclude: Vec<String>,
     },
-    /// Hermes-Tools, Ressourcen & Skills selbst als Stdio-MCP-Server bereitstellen
+    /// Hermes-Tools, Ressourcen & Skills selbst als Stdio-MCP-Server bereitstellen (Standard: read-only)
     Serve {
         /// Optional: bestimmtes Toolset statt kuratierter Standard-Tools exponieren
         #[arg(long)]
         toolset: Option<String>,
-        /// Alle verfügbaren Agent-Tools exponieren
+        /// Alle verfügbaren Agent-Tools exponieren (ohne --allow-write weiterhin read-only gefiltert)
         #[arg(long)]
         all_tools: bool,
-        /// Nur lesende Tools ohne Schreib-/Ausführungsrechte exponieren
+        /// Nur lesende Tools ohne Schreib-/Ausführungsrechte exponieren (Standard; gewinnt auch bei --allow-write)
         #[arg(long)]
         read_only: bool,
+        /// Explizites Opt-in für mutierende/schreibende MCP-Tools (RH-005: Standard ist read-only)
+        #[arg(long)]
+        allow_write: bool,
+        /// Optionale MCP-Client-Identität für Pro-Client-Toolset-/Berechtigungsrichtlinien (`mcp.server.clients.<id>.*`)
+        #[arg(long)]
+        client: Option<String>,
     },
 }
 
@@ -1640,14 +1646,19 @@ pub(crate) async fn cmd_mcp(db: Arc<StateDb>, action: McpAction) -> Result<()> {
             toolset,
             all_tools,
             read_only,
+            allow_write,
+            client,
         } => {
+            // RH-005: Stdio MCP defaults to read-only; explicit `--read-only` always wins fail-closed.
+            let effective_read_only = read_only || !allow_write;
             let agent = Arc::new(hermes_agent::AgentLoop::new(db));
             hermes_gateway::mcp_server::run_stdio_mcp_server(
                 agent,
                 hermes_gateway::mcp_server::McpServerOptions {
                     toolset,
                     all_tools,
-                    read_only,
+                    read_only: effective_read_only,
+                    client_id: client,
                     ..Default::default()
                 },
             )

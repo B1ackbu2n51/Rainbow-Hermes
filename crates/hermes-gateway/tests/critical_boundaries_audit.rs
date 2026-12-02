@@ -778,6 +778,7 @@ async fn mcp_07_mcp_manual_approval_floor_not_downgradeable_by_auto_override() {
         all_tools: true,
         read_only: false,
         approval_mode_override: Some("auto".to_string()),
+        ..Default::default()
     };
     let exposed = resolve_exposed_tools(&opts);
     assert!(exposed.contains("fs_write"));
@@ -792,6 +793,7 @@ async fn mcp_07_mcp_manual_approval_floor_not_downgradeable_by_auto_override() {
         all_tools: true,
         read_only: true,
         approval_mode_override: Some("auto".to_string()),
+        ..Default::default()
     };
     let ro_exposed = resolve_exposed_tools(&ro_opts);
     assert!(!ro_exposed.contains("fs_write"));
