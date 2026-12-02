@@ -8,7 +8,7 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "7b7435cd67",
+  "git_sha": "4c49a28996",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11837,

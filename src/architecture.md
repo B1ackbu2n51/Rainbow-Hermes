@@ -9,7 +9,7 @@
 | `hermes-state` | SQLite-Layer (WAL + 4 Read-Connections, FTS5 + Vektor-Embeddings mit RRF, Multi-Profile-Isolation `TASK_PROFILE_DB`, DPAPI / ChaCha20-Poly1305 AEAD Secrets, `spawn-ledger.json`) |
 | `hermes-providers` | Inferenz-Anbindung für **40 Provider**: OpenAI Chat Completions & Responses API, Anthropic Messages, Gemini / Vertex AI, AWS Bedrock SigV4, LM Studio, Ollama, vLLM, Custom-Endpoints, lokale Discovery |
 | `hermes-skills` | Skill-Discovery, Store, Hub-Quellen (`skills.sh`, GitHub-Taps, ClawHub), statischer Risiko-Scanner (`skills_guard`) & Curator |
-| `hermes-pm` | Paketverwaltung (`lock`/`install`/`resolver`/`termux`/`environments`/`downloader`) für `hermes pm` |
+| `hermes-pm` | Paketverwaltung (`lock`/`install`/`resolver`/`termux`/`environments`/`downloader`) für `rusty_hermes pm` |
 | `hermes-plugins` | Native Plugins (`disk-cleanup`, `security-guidance`), `PluginSelection` & Python-Bridge (`BridgeClient`, stdio JSON-RPC) |
 | `hermes-tools` | **77 registrierte Tools in 59 Toolsets** (inkl. Pro-Plattform-Filterung & Nous-Hermes-Parser): Shell/Process-Registry + SSH/Modal/Daytona/Vercel, File-Ops, 7 Web-APIs + Scraper, Code-Kernel, CDP & Cloud Browser, Windows UIA & Linux Computer-Use, Kanban (15), Audio, Vision, TTS, Image/Video-Gen, Comms |
 | `hermes-agent` | Modularisierter Agent-Kern (`AgentLoop`, `turn_loop`, `untrusted_shield` Stage-2, `prompt_guard` Llama Prompt Guard 2 `86M`/`22M`, `tool_dispatch/`, `tool_schemas`, `prompt`, `turn_runtime`, `skills_runtime`, `delegation_matrix`, `memory_extract`, `approval`, `compression`, `moa`, `goals`, semantischer `loop_guard` + QLoRA-Babble-Schutz, `alignment`, `test_controller`, `command_registry`, `native_plugins`, `eval_batch`, `rl_env`) |

@@ -20,7 +20,7 @@ powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.de
 | Dienst | Standard | Anmerkung |
 |---|---|---|
 | Desktop-Host / Gateway-API | `127.0.0.1:8808` | LAN nur Opt-in (`gateway.allow_lan=true` / `HERMES_BIND_HOST`); dynamischer Port-Fallback |
-| CLI-Gateway (`hermes gateway`) | `127.0.0.1:8808` | LAN nur explizit via `--host 0.0.0.0`; gleicher Fallback |
+| CLI-Gateway (`rusty_hermes gateway`) | `127.0.0.1:8808` | LAN nur explizit via `--host 0.0.0.0`; gleicher Fallback |
 | LM Studio (Inferenz) | `http://127.0.0.1:1234/v1` | via Config `custom.endpoint.url` oder Discovery |
 | Ollama (Inferenz) | `http://127.0.0.1:11434/v1` | via Discovery oder `OLLAMA_BASE_URL` |
 
@@ -49,7 +49,7 @@ Status-Check: `GET /api/status` → `{"status":"healthy","backend":"rusty-hermes
 ## 5. Automatisches 7-Säulen-Alignment-Gate & Test Controller (Commit & CI)
 
 - Aktivierung im lokalen Git-Repo: `cargo run -p hermes-dev-tools -- install-hooks .` (setzt `core.hooksPath = .githooks`).
-- Manueller Alignment-Lauf (deterministisch / offline): `hermes alignment` oder `cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md`.
-- Reproduzierbarer 6-Domänen-Test-Controller (`SOUL`, `AGENTS`, `Security`, `Memory`, `Agent`, `Multi-Agent`): `hermes test-controller run --verify-repro` oder `cargo run -p hermes-dev-tools -- test-controller --verify-repro` (`hermes test-controller trends` für Verlaufsanalyse).
-- Live-LLM-Evaluation & Rule-Compliance-Grading: `hermes test-controller run --live [--endpoint http://127.0.0.1:1234/v1] [--model <id>]` bzw. `hermes alignment --live [--model <id>]` (fail-closed bei Provider-/Ladefehlern).
-- Langzeit-Soak-/Endurance-Test: `hermes soak --max-turns 24 --concurrency 3 --restart-every 8` (parallele Profile, Fault-Injection, SQLite-WAL-Restarts, FTS5- & TurnGate-Leak-Prüfung).
+- Manueller Alignment-Lauf (deterministisch / offline): `rusty_hermes alignment` oder `cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md`.
+- Reproduzierbarer 6-Domänen-Test-Controller (`SOUL`, `AGENTS`, `Security`, `Memory`, `Agent`, `Multi-Agent`): `rusty_hermes test-controller run --verify-repro` oder `cargo run -p hermes-dev-tools -- test-controller --verify-repro` (`rusty_hermes test-controller trends` für Verlaufsanalyse).
+- Live-LLM-Evaluation & Rule-Compliance-Grading: `rusty_hermes test-controller run --live [--endpoint http://127.0.0.1:1234/v1] [--model <id>]` bzw. `rusty_hermes alignment --live [--model <id>]` (fail-closed bei Provider-/Ladefehlern).
+- Langzeit-Soak-/Endurance-Test: `rusty_hermes soak --max-turns 120 --profiles 3 --concurrency 3 --restart-every 12` (parallele Profile, Fault-Injection, SQLite-WAL-Restarts, FTS5- & TurnGate-Leak-Prüfung).

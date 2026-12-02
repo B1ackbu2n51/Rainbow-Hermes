@@ -76,13 +76,13 @@ sudo apt install ./rusty-hermes_0.4.0_amd64.deb
 | --- | --- | --- |
 | **100% Offline Embedded Core** | `hermes-desktop[.exe]` (`rusty-hermes-desktop[.exe]`), `rusty_hermes[.exe]` (`hermes-cli[.exe]` — CLI, TUI, Gateway, ACP, MCP, Candle Prompt Guard 2 engine; collision-free with upstream Python/Electron `hermes`), `hermes-uninstaller[.exe]` (+ Windows Apps &amp; Features, `rusty-hermes://` protocol &amp; Start-Menu entry), `WebView2Loader.dll` &amp; `liblzma-5.dll` (Windows), bundled German offline Piper TTS voice (`de_DE-thorsten-medium.onnx`, SHA-256 verified), default skills/plugins/MCP templates, `capability-seed.json`, `SOUL.md`, `AGENTS.md` | **Embedded directly inside the single installer binary.** Works 100% offline with zero network calls; installs to `%LOCALAPPDATA%\Rusty_Hermes\bin` (Windows) / `~/.local/bin` (Linux); upgrades and default uninstall preserve `hermes.db`, profiles, models, and custom `SOUL.md`/`AGENTS.md` (optional `--purge-data` deletes state). |
 | **Optional Setup Downloads** *(GUI checkboxes / `--with-*` CLI flags)* | **Llama Prompt Guard 2 (`86M` ~1.06 GB / `22M` ~270 MB Safetensors)** (`--with-prompt-guard`, `--prompt-guard-variant 86m\|22m\|both`), Python 3.14 (`--with-python`), Node.js LTS (`--with-node`), Faster-Whisper STT + Edge TTS venv (`--with-voice`), Graphify MCP (`--with-graphify`), Wireshark/tshark (`--with-wireshark`), Ghidra SRE (`--with-ghidra`) | Auto-detected if already installed (never re-downloaded). Downloads fail-soft when offline and can be installed anytime later in **Desktop Settings** (e.g. `🛡️ Sicherheit → Prompt Guard 2 & Shield`) or via CLI. |
-| **External Runtime Prerequisites** | **Windows:** Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11; automatic standalone browser `--app` fallback if absent). **Linux:** WebKitGTK 4.1 + GTK 3 (declared in `.deb` `Depends`). **LLM Inference:** Local LM Studio / Ollama / vLLM / GGUF runtime or a cloud provider API key / OAuth login. | Not bundled inside the core installer binary; configure local or cloud models anytime via `hermes model` or **Settings → Modell / Anbieter**. |
+| **External Runtime Prerequisites** | **Windows:** Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11; automatic standalone browser `--app` fallback if absent). **Linux:** WebKitGTK 4.1 + GTK 3 (declared in `.deb` `Depends`). **LLM Inference:** Local LM Studio / Ollama / vLLM / GGUF runtime or a cloud provider API key / OAuth login. | Not bundled inside the core installer binary; configure local or cloud models anytime via `rusty_hermes model` or **Settings → Modell / Anbieter**. |
 
 > **Safe Non-Destructive Upgrades:** Re-running the installer (or upgrading via `.deb`) updates binaries atomically, refreshes bundled plugins/skills/MCP templates while **backing up** any locally modified bundled skills to `backups/reinstall-<ts>/`, skips transient SQLite `.db-shm`/`.db-wal` sidecars, applies `capability-seed.json` via `INSERT OR IGNORE`, and **preserves** your existing `hermes.db`, settings, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
 
 ### Troubleshooting
 
-#### Built-in Updater (`hermes update` / Desktop `Über → Updates`)
+#### Built-in Updater (`rusty_hermes update` / Desktop `Über → Updates`)
 
 Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://github.com/B1ackbu2n51/Rainbow-Hermes/releases), fast-forward Git checkouts, Docker/Podman images, or **Nix flake/profile** updates (`auto` / `github` / `git` / `docker` / `nix` channels with pre-update SQLite backups and strict flake-ref validation). GitHub downloads verify **fail-closed** against `SHA256SUMS.txt` **and** its Ed25519 signature `SHA256SUMS.txt.sig` using the embedded release public key (`R8ZLdDhT5UAf7ojpB3Aazecx55CnujRA58vJamu6Z/k=`), stage the verified installer in memory (`0o600` non-executable on Unix), and **never** auto-execute it until explicitly confirmed (`POST /api/update/launch` or the UI confirmation button, with TOCTOU SHA-256 re-check).
 
@@ -134,17 +134,17 @@ rusty_hermes doctor         # Diagnose environment, DB, OS sandbox warnings, and
 
 | Action | Desktop / CLI | Messaging Platforms |
 | --- | --- | --- |
-| Start chatting | `hermes-desktop` or `hermes` | Configure gateway &amp; message your bot (pair via code) |
+| Start chatting | `hermes-desktop` or `rusty_hermes` | Configure gateway &amp; message your bot (pair via code) |
 | Fresh conversation | `/new` or `/reset` (or Split-View `+`) | `/new` or `/reset` |
 | Change model / GGUF | Model selector, **Settings → Modell → Lokale GGUF-Modelle**, or `/model` | `/model [provider:model]` |
 | Provider OAuth / Portal | **Settings → Anbieter → OAuth-Logins & Nous Portal** | — |
-| Prompt Guard 2 &amp; Shield | **Settings → Sicherheit → Prompt Guard 2 & Shield** or `hermes security prompt-guard` | Automatic on external web/browser/doc tool returns |
+| Prompt Guard 2 &amp; Shield | **Settings → Sicherheit → Prompt Guard 2 & Shield** or `rusty_hermes security prompt-guard` | Automatic on external web/browser/doc tool returns |
 | Git Review &amp; Worktrees | Click `🌿` statusbar pill or Side-Tool **Git Review** tab | — |
-| Test Controller / Runs / Ops | **Command Center → 🧪 Qualität & System** or `hermes test-controller` | — |
+| Test Controller / Runs / Ops | **Command Center → 🧪 Qualität & System** or `rusty_hermes test-controller` | — |
 | Switch profile / persona | Profile switcher or `/personality [name]` | `/personality [name]` |
 | Autonomous Goal | `/goal <objective>`, `goal_manage`, or `/api/goals` | `/goal <objective>` |
 | Live-steer active run | `/steer`, `/steer!`, or Composer `Steer`/`Interrupt` | Send DM while busy (`!` / `/steer! ` to interrupt) |
-| Fork or export conversation | `/fork`, `/export [md\|html\|json]`, `hermes sessions fork\|export`, or UI buttons | — |
+| Fork or export conversation | `/fork`, `/export [md\|html\|json]`, `rusty_hermes sessions fork\|export`, or UI buttons | — |
 | Compress context / usage | `/compress`, `/usage` | `/compress`, `/usage` |
 | Browse &amp; invoke skills | `/skills` or `/<skill-name>` | `/<skill-name>` |
 | Interrupt active run | `Stop` button or `Ctrl+C` | `/stop` or `/abort` |

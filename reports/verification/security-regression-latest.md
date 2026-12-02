@@ -1,6 +1,6 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.0` | **Git SHA:** `7b7435cd67` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.0` | **Git SHA:** `4c49a28996` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
