@@ -964,6 +964,9 @@ async fn test_clarify_answer_flow() -> Result<()> {
 #[tokio::test]
 async fn test_approval_dangerous_flow() -> Result<()> {
     let db = Arc::new(StateDb::open_in_memory()?);
+    // RH-001: Dieser Test prüft explizit den Smart-/Yolo-Approval-Flow (Approve/Deny/Yolo),
+    // daher opt-in auf den lokalen Windows-os-Floor.
+    db.set_config("security.allow_auto_windows_os_shell", "true")?;
     let allowed: std::collections::HashSet<String> =
         ["terminal_exec".to_string()].into_iter().collect();
 
@@ -2982,6 +2985,8 @@ async fn parallel_readonly_tools_execute_concurrently_and_preserve_order() -> Re
 #[tokio::test]
 async fn terminal_exec_persists_session_cwd_and_env_across_calls() -> Result<()> {
     let db = Arc::new(StateDb::open_in_memory()?);
+    // RH-001: Explizites Opt-in für diesen Shell-Persistenz-Test unter Windows-os.
+    db.set_config("security.allow_auto_windows_os_shell", "true")?;
     let base = std::env::temp_dir().join(format!("hermes_shell_state_{}", std::process::id()));
     let sub = base.join("nested_dir");
     std::fs::create_dir_all(&sub)?;

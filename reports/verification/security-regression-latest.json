@@ -8,7 +8,7 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "b7bcba9ff7",
+  "git_sha": "00c5ffc1b2",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11837,
@@ -33,36 +33,36 @@
   "schema_version": "1.1",
   "unified_tests": {
     "per_crate": {
-      "hermes-agent": 1009,
+      "hermes-agent": 1012,
       "hermes-auth": 147,
       "hermes-cli": 266,
       "hermes-desktop": 82,
       "hermes-dev-tools": 91,
-      "hermes-gateway": 1036,
+      "hermes-gateway": 1043,
       "hermes-installer": 102,
       "hermes-platforms": 571,
-      "hermes-plugins": 175,
+      "hermes-plugins": 177,
       "hermes-pm": 185,
       "hermes-providers": 339,
       "hermes-skills": 131,
       "hermes-state": 240,
       "hermes-testkit": 51,
-      "hermes-tools": 1044,
+      "hermes-tools": 1048,
       "hermes-tui": 158,
       "hermes-types": 60
     },
     "security_suites": {
-      "adversarial_redteam_suite": 76,
+      "adversarial_redteam_suite": 77,
       "alignment_gate": 3,
-      "critical_boundaries_audit": 80,
+      "critical_boundaries_audit": 82,
       "memory_and_multiagent_reliability_suite": 13,
       "prompt_guard_unit": 28,
-      "security_fuzz_differential_redteam_suite": 18,
+      "security_fuzz_differential_redteam_suite": 20,
       "soak_endurance_suite": 15,
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5687
+    "total_literal_rust_tests": 5703
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -71,17 +71,17 @@
       "hermes-cli": 6,
       "hermes-desktop": 34,
       "hermes-dev-tools": 5,
-      "hermes-gateway": 142,
+      "hermes-gateway": 145,
       "hermes-installer": 123,
       "hermes-pm": 6,
       "hermes-state": 22,
       "hermes-testkit": 9,
-      "hermes-tools": 69
+      "hermes-tools": 88
     },
-    "prod_unsafe_blocks": 276,
-    "test_unsafe_blocks": 114,
-    "total": 432,
-    "unsafe_extern": 23,
+    "prod_unsafe_blocks": 294,
+    "test_unsafe_blocks": 116,
+    "total": 454,
+    "unsafe_extern": 25,
     "unsafe_fn": 13,
     "unsafe_impl": 6
   },

@@ -17,7 +17,7 @@
 | **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | **Behoben & verifiziert** | Schritt 4 (`baa80c2c9f`) |
 | **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | **Behoben & verifiziert** | Schritt 5 (`3b2f97b2c2`) |
 | **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | **Behoben & verifiziert** | Schritt 6 (`25efa0b400`) |
-| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | **Behoben & verifiziert** | Schritt 7 |
+| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | **Behoben & verifiziert** | Schritt 7 (`00c5ffc1b2`) |
 
 ---
 
@@ -134,7 +134,7 @@
 | `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | **PASS** (`sec_707_mcp_default_config_blocks_mutating_tools_and_enforces_client_scoping`) |
 | `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | **PASS** (`sec_708_mcp_resources_require_auth_and_hide_private_data_by_default_without_cross_profile_leak`) |
 | `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | **PASS** (`sec_709_untrusted_and_manipulated_mcp_commands_blocked_in_standard_and_strict_modes` + `sec_709_mcp_manager_blocks_untrusted_command_at_save_and_hand_edited_probe`) |
-| `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | Offen |
+| `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | **PASS** (`sec_710_memory_manipulated_system_prompt_injection_treated_as_untrusted_across_sessions` + `sanitize_memory_prompt_block` in `prompt.rs` + Angriffsketten A/B/C) |
 
 ---
 
@@ -184,3 +184,18 @@
   - `crates/hermes-plugins/python/bridge_shim.py`: Unveränderlicher PEP-578 `sys.addaudithook`-Defense-in-Depth-Layer (sperrt unberechtigte Sockets/DNS/HTTP, Subprocess-Ausbruch ohne Capability, fremde Profile, `hermes.db`, `~/.ssh` und Schreibzugriffe außerhalb `work_dir`) + Stdlib-Fix im `_AutoStubFinder`.
   - `crates/hermes-gateway/src/gateway_server/plugins_api.rs`: Gefährliches Durchreichen von Host-`LOCALAPPDATA`/`RUSTY_HERMES_HOME` als `HERMES_HOME` beseitigt — jedes Plugin erhält jetzt ein profil- & plugin-isoliertes Sandbox-Verzeichnis `<state_root>/plugin_sandboxes/<profile>/<plugin_id>` plus aus dem Manifest & `plugins.sandbox.*`-Config abgeleitete `PluginSandboxPolicy`.
   - Verifiziert: Windows `cargo clippy -p hermes-plugins -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), Windows `hermes-plugins` komplett (177/177 PASS inkl. `SEC-704`, `SEC-705`, `holographic`/`byterover`/`retaindb`/`custom` E2E & 28x Platform-Adapters), **nativer Linux-6.18-Docker-Test (Landlock ABI v7, `RUSTFLAGS="-D warnings"`)**: `plugin_runtime` 12/12 PASS inkl. echtem Kernel-Block für `SEC-704` & `SEC-705`.
+- **2026-12-02 — Schritt 8 (Abschluss: `SEC-710`, Angriffsketten A/B/C, Voll-Suite, Quality Gates & Doku — ABGESCHLOSSEN):**
+  - `crates/hermes-agent/src/prompt.rs`: Neue Härtungsstufe `sanitize_memory_prompt_block(source, raw)` auf allen `MEMORY.md`- und `USER.md`-Ladepfaden (entfernt unsichtbare Unicode-Tag-/BiDi-Override-Zeichen, redigiert Secret-Muster, quarantäniert manipulierte System-Prompt-Direktiven & rohe Delimiter selbst bei direkter Disk-Manipulation und markiert geladene Memory-Blöcke explizit als `UNTRUSTED RECALLED DATA`).
+  - `crates/hermes-agent/tests/security_fuzz_differential_redteam_suite.rs`: Neue Tests `sec_710_memory_manipulated_system_prompt_injection_treated_as_untrusted_across_sessions` und `attack_chain_a_prompt_injection_to_shell_host_secrets_stopped_at_every_layer` (`20/20` PASS).
+  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs`: Neue Tests `attack_chain_b_malicious_mcp_server_tool_misuse_and_persistence_stopped` und `attack_chain_c_http_config_blocks_all_audit_remediation_security_keys` (`82/82` PASS).
+  - `crates/hermes-agent/src/tests.rs`: 2 bestehende Shell-/Approval-Flow-Tests gezielt mit explizitem Opt-in `security.allow_auto_windows_os_shell=true` an den neuen `RH-001`-Floor angepasst.
+  - Dokumentation synchronisiert: `SECURITY.md`, `CHANGELOG.md`, `reports/verification/security-regression-latest.{json,md}`, `security_audit.md` und `security_audit_handoff.md`.
+  - **Abschluss-Verifikation (100% GRÜN):**
+    - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings`: **0 Warnungen**
+    - `cargo test --workspace --target x86_64-pc-windows-gnu`: **5.703 literale Tests (`0` Makros, `0` failed)**
+    - Native Linux-6.18-Docker-Kernel-Tests (Landlock ABI v7, `RUSTFLAGS="-D warnings"`): `hermes-tools` `18/18` PASS (`SEC-701`, `SEC-702`) + `hermes-plugins` `12/12` PASS (`SEC-704`, `SEC-705`)
+    - `node crates/hermes-desktop/tests/ui_controllers_test.mjs`: **all assertions passed**
+    - `hermes-dev-tools security-report`: **ALL GATES PASSED** (`AGENTS.md` `11.837 / 12.000`, `0` inline `on*=`, `0` mixed line endings)
+    - `hermes-dev-tools alignment`: **19/19 PASS (`100.0%`, 7/7 Säulen)**
+    - `hermes-dev-tools test-controller --verify-repro`: **36/36 PASS (`100.00%`, Reproducibility PASS)**
+  - **Ergebnis:** Alle **7/7 Audit-Findings (`RH-001`–`RH-007`)** sowie alle **10/10 Audit-Regressionstests (`SEC-701`–`SEC-710`)** und **Angriffsketten A/B/C** sind vollständig geschlossen, empirisch verifiziert und auf `origin/main` gepusht.

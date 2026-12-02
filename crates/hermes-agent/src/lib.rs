@@ -88,6 +88,7 @@ pub use untrusted_shield::{
     STAGE2_OUTPUT_REDACTED, STAGE2_QUARANTINE_PLACEHOLDER, TurnTaintTracker, UntrustedScanResult,
     inspect_untrusted_text, is_untrusted_data_tool, scrub_session_inbox_envelopes_in_prompt,
 };
+pub use prompt::sanitize_memory_prompt_block;
 pub use prompt_guard::{
     DEFAULT_PROMPT_GUARD_THRESHOLD, PromptGuardAction, PromptGuardDownloadResult, PromptGuardEngine,
     PromptGuardMode, PromptGuardRuntimeConfig, PromptGuardScanReport, PromptGuardStatusReport,

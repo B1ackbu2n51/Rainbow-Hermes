@@ -1,20 +1,20 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.1` | **Git SHA:** `b7bcba9ff7` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.1` | **Git SHA:** `00c5ffc1b2` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5687`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5703`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
 |---|---:|
-| `adversarial_redteam_suite` | 76 |
+| `adversarial_redteam_suite` | 77 |
 | `alignment_gate` | 3 |
-| `critical_boundaries_audit` | 80 |
+| `critical_boundaries_audit` | 82 |
 | `memory_and_multiagent_reliability_suite` | 13 |
 | `prompt_guard_unit` | 28 |
-| `security_fuzz_differential_redteam_suite` | 18 |
+| `security_fuzz_differential_redteam_suite` | 20 |
 | `soak_endurance_suite` | 15 |
 | `untrusted_shield_unit` | 6 |
 
@@ -40,12 +40,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 276 |
-| Test `unsafe {` blocks | 114 |
-| `unsafe extern` declarations | 23 |
+| Production `unsafe {` blocks | 294 |
+| Test `unsafe {` blocks | 116 |
+| `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 13 |
 | `unsafe impl` blocks | 6 |
-| **Total `unsafe` items** | **432** |
+| **Total `unsafe` items** | **454** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -54,32 +54,32 @@
 | `hermes-cli` | 6 |
 | `hermes-desktop` | 34 |
 | `hermes-dev-tools` | 5 |
-| `hermes-gateway` | 142 |
+| `hermes-gateway` | 145 |
 | `hermes-installer` | 123 |
 | `hermes-pm` | 6 |
 | `hermes-state` | 22 |
 | `hermes-testkit` | 9 |
-| `hermes-tools` | 69 |
+| `hermes-tools` | 88 |
 
 ## 5. Per-Crate Literal Test Breakdown
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1009 |
+| `hermes-agent` | 1012 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 91 |
-| `hermes-gateway` | 1036 |
+| `hermes-gateway` | 1043 |
 | `hermes-installer` | 102 |
 | `hermes-platforms` | 571 |
-| `hermes-plugins` | 175 |
+| `hermes-plugins` | 177 |
 | `hermes-pm` | 185 |
 | `hermes-providers` | 339 |
 | `hermes-skills` | 131 |
 | `hermes-state` | 240 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1044 |
+| `hermes-tools` | 1048 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
