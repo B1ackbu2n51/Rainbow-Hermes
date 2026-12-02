@@ -60,6 +60,7 @@ impl AppState {
                     | "mcp.allowlist_mode"
                     | "mcp.sandbox_backend"
                     | "mcp.allow_network"
+                    | "mcp.allow_private_urls"
             )
     }
 }
@@ -985,7 +986,7 @@ impl GatewayServer {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "ok": false,
-                    "error": "Kein Llama-Prompt-Guard-2-Modell installiert (nutze POST /api/security/prompt-guard/download oder `hermes security prompt-guard download`)."
+                    "error": "Kein Llama-Prompt-Guard-2-Modell installiert (nutze POST /api/security/prompt-guard/download oder `rusty_hermes security prompt-guard download`)."
                 })),
             )
                 .into_response(),

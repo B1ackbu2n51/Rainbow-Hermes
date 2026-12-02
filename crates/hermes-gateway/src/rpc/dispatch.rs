@@ -1627,7 +1627,7 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                 Ok(Ok(None)) => rpc_error(
                     id,
                     -32000,
-                    "Kein Llama-Prompt-Guard-2-Modell installiert (`hermes security prompt-guard download`).",
+                    "Kein Llama-Prompt-Guard-2-Modell installiert (`rusty_hermes security prompt-guard download`).",
                 ),
                 Ok(Err(e)) => rpc_error(id, -32603, &format!("Prompt-Guard-Scan fehlgeschlagen: {e}")),
                 Err(e) => rpc_error(id, -32603, &format!("Prompt-Guard-Worker abgebrochen: {e}")),

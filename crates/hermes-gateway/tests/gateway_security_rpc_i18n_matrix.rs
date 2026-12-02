@@ -1804,10 +1804,15 @@ fn mcp_url_08_https_remote() {
 
 #[test]
 fn mcp_url_09_loopback_dev() {
-    let res = McpManager::validate_mcp_http_url("http://127.0.0.1:9100/mcp");
+    // RH-A01: default blocks loopback SSRF; explicit allow_private opt-in permits local dev MCP.
+    assert!(
+        McpManager::validate_mcp_http_url("http://127.0.0.1:9100/mcp").is_err(),
+        "default validate_mcp_http_url must block loopback"
+    );
+    let res = McpManager::validate_mcp_http_url_with_policy("http://127.0.0.1:9100/mcp", true);
     assert!(
         res.is_ok(),
-        "validate_mcp_http_url('{}') returned {:?}",
+        "validate_mcp_http_url_with_policy('{}', true) returned {:?}",
         "http://127.0.0.1:9100/mcp",
         res
     );
@@ -1815,10 +1820,15 @@ fn mcp_url_09_loopback_dev() {
 
 #[test]
 fn mcp_url_10_localhost_dev() {
-    let res = McpManager::validate_mcp_http_url("http://localhost:3000/mcp");
+    // RH-A01: default blocks localhost SSRF; explicit allow_private opt-in permits local dev MCP.
+    assert!(
+        McpManager::validate_mcp_http_url("http://localhost:3000/mcp").is_err(),
+        "default validate_mcp_http_url must block localhost"
+    );
+    let res = McpManager::validate_mcp_http_url_with_policy("http://localhost:3000/mcp", true);
     assert!(
         res.is_ok(),
-        "validate_mcp_http_url('{}') returned {:?}",
+        "validate_mcp_http_url_with_policy('{}', true) returned {:?}",
         "http://localhost:3000/mcp",
         res
     );
@@ -5802,7 +5812,7 @@ async fn mcp_rt_04_current_thread_rejects_redirect_without_leaking_bearer() {
     entry
         .headers
         .insert("Authorization".to_string(), "Bearer super-secret".to_string());
-    let res = McpManager::probe_http("redir", &entry, &url, 2000);
+    let res = McpManager::probe_http_with_policy("redir", &entry, &url, 2000, true);
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert!(err.contains("Redirect"), "unexpected err: {err}");
@@ -5833,7 +5843,8 @@ async fn mcp_rt_05_current_thread_succeeds_against_mock_mcp_server() {
     let addr = spawn_bg_mock_server(mcp_app);
     let url = format!("http://{addr}/mcp");
     let entry = dummy_mcp_entry(&url);
-    let tools = McpManager::probe_http("mock", &entry, &url, 3000).expect("handshake ok");
+    let tools = McpManager::probe_http_with_policy("mock", &entry, &url, 3000, true)
+        .expect("handshake ok");
     assert_eq!(tools, vec!["ping_tool".to_string()]);
 }
 
@@ -5844,7 +5855,7 @@ async fn mcp_rt_06_current_thread_unreachable_returns_err_no_panic() {
     drop(listener);
     let url = format!("http://{addr}/mcp");
     let entry = dummy_mcp_entry(&url);
-    let res = McpManager::probe_http("dead", &entry, &url, 500);
+    let res = McpManager::probe_http_with_policy("dead", &entry, &url, 500, true);
     assert!(res.is_err());
 }
 

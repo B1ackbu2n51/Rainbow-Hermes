@@ -740,9 +740,18 @@ impl McpManager {
                 }
                 let start = std::time::Instant::now();
                 if let Some(url) = entry.url.as_deref().filter(|u| !u.is_empty()) {
-                    // URL-Server: erst Transport prüfen, dann echten HTTP/SSE-MCP-Handshake fahren.
-                    match Self::probe_url(url, 5000) {
-                        Ok(()) => match Self::probe_http(id, entry, url, 8000) {
+                    // RH-A01 + RH-A07: URL-Server über eine atomare DNS-Validierung + IP-Pinning prüfen
+                    // (keine unvalidierte zweite DNS-Auflösung zwischen Probe und HTTP-Handshake).
+                    let allow_private = crate::mcp_security::active_mcp_policy().allow_private_urls;
+                    match Self::probe_url_with_policy(url, 5000, allow_private) {
+                        Ok(pinned_addrs) => match Self::probe_http_with_pinned_addrs(
+                            id,
+                            entry,
+                            url,
+                            8000,
+                            allow_private,
+                            Some(pinned_addrs),
+                        ) {
                             Ok(raw_tools) => {
                                 let tools = entry
                                     .tools
@@ -810,45 +819,32 @@ impl McpManager {
         }
     }
 
-    /// M-08: DNS + TCP-Erreichbarkeitscheck für URL-basierte MCP-Server (inkl. Hostname & Pfad).
-    pub(crate) fn probe_url(url: &str, timeout_ms: u64) -> Result<(), String> {
-        use std::net::ToSocketAddrs;
-        let is_https = url.trim_start().to_ascii_lowercase().starts_with("https://");
-        let after_scheme = url
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        let host_port = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if host_port.is_empty() {
-            return Err("Ungültige MCP-Server-URL".to_string());
-        }
-        let target = if host_port.contains(':') {
-            host_port.to_string()
-        } else if is_https {
-            format!("{host_port}:443")
-        } else {
-            format!("{host_port}:80")
-        };
-        let addrs: Vec<std::net::SocketAddr> = target
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS-Auflösung fehlgeschlagen für {target}: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("Keine IP-Adresse für {target} aufgelöst"));
-        }
+    /// M-08 + RH-A01 + RH-A07: SSRF-validierter DNS- + TCP-Erreichbarkeitscheck für URL-basierte MCP-Server.
+    /// Prüft standardmäßig alle aufgelösten IPs gegen Loopback/RFC1918/Link-Local/ULA/CGNAT/NAT64/Metadata
+    /// (`allow_private = false`).
+    pub fn probe_url(url: &str, timeout_ms: u64) -> Result<(), String> {
+        Self::probe_url_with_policy(url, timeout_ms, false).map(|_| ())
+    }
+
+    /// RH-A01 + RH-A07: Validiert URL + alle DNS-aufgelösten IPs einmalig, verbindet sich ausschließlich
+    /// zu diesen validierten `SocketAddr`s und liefert die gepinnten Adressen für den anschließenden
+    /// HTTP-Client zurück (verhindert DNS-Rebinding-TOCTOU zwischen Probe und Request).
+    pub(crate) fn probe_url_with_policy(
+        url: &str,
+        timeout_ms: u64,
+        allow_private: bool,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        let (_parsed, _host, addrs) =
+            Self::resolve_and_validate_mcp_http_url_sync(url, allow_private)?;
         let timeout = std::time::Duration::from_millis(timeout_ms);
         let mut last_err = String::new();
-        for addr in addrs {
-            match std::net::TcpStream::connect_timeout(&addr, timeout) {
-                Ok(_) => return Ok(()),
+        for addr in &addrs {
+            match std::net::TcpStream::connect_timeout(addr, timeout) {
+                Ok(_) => return Ok(addrs),
                 Err(e) => last_err = e.to_string(),
             }
         }
-        Err(format!("Keine Verbindung zu {target}: {last_err}"))
+        Err(format!("Keine Verbindung zu {url}: {last_err}"))
     }
 
     /// Parse either plain JSON-RPC body or SSE `data: {...}` lines returned by Streamable-HTTP MCP servers.
@@ -1025,46 +1021,135 @@ impl McpManager {
         specs
     }
 
-    /// Prüft MCP-HTTP-URLs auf blockierte Cloud-Metadata-Adressen (`169.254.169.254`, `169.254.170.2`,
-    /// `fd00:ec2::254`, `metadata.google.internal`, `metadata.goog`).
+    /// RH-A01: Lexikalische SSRF-Prüfung für MCP-HTTP-URLs (Standard: `allow_private = false`,
+    /// blockiert Cloud-Metadata, Loopback, RFC1918, Link-Local, ULA, CGNAT, NAT64, `@`-Userinfo
+    /// und Nicht-HTTP/HTTPS-Schemata).
     pub fn validate_mcp_http_url(url: &str) -> Result<(), String> {
-        let parsed = reqwest::Url::parse(url.trim())
+        Self::validate_mcp_http_url_with_policy(url, false)
+    }
+
+    /// RH-A01: Lexikalische SSRF-Prüfung mit explizitem `allow_private`-Opt-in (`mcp.allow_private_urls`).
+    /// Cloud-Metadata-Hosts/-IPs, `@`-Userinfo und Nicht-HTTP(S)-Schemata bleiben auch bei `allow_private=true`
+    /// ausnahmslos blockiert.
+    pub fn validate_mcp_http_url_with_policy(url: &str, allow_private: bool) -> Result<(), String> {
+        let trimmed = url.trim();
+        let parsed = reqwest::Url::parse(trimmed)
             .map_err(|e| format!("Ungültige MCP-HTTP-URL: {e}"))?;
         match parsed.scheme() {
             "http" | "https" => {}
             other => return Err(format!("Unerlaubtes MCP-HTTP-Schema: {other}")),
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("MCP-HTTP-URL mit eingebetteten Zugangsdaten (@-Authority) blockiert".to_string());
+        }
         let Some(raw_host) = parsed.host_str() else {
             return Err("MCP-HTTP-URL hat keinen Hostnamen".to_string());
         };
-        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&host);
-        if matches!(bare, "metadata.google.internal" | "metadata.goog" | "instance-data") {
+        let bare = hermes_tools::GuardrailConfig::normalize_url_host(raw_host);
+        if bare.is_empty() {
+            return Err("MCP-HTTP-URL hat keinen Hostnamen".to_string());
+        }
+        if hermes_tools::GuardrailConfig::is_metadata_hostname(&bare) {
             return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-Host '{bare}' blockiert"));
         }
-        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-            let blocked_meta = match ip {
-                std::net::IpAddr::V4(v4) => {
-                    v4 == std::net::Ipv4Addr::new(169, 254, 169, 254)
-                        || v4 == std::net::Ipv4Addr::new(169, 254, 170, 2)
-                }
-                std::net::IpAddr::V6(v6) => {
-                    if let Some(mapped) = v6.to_ipv4_mapped() {
-                        mapped == std::net::Ipv4Addr::new(169, 254, 169, 254)
-                            || mapped == std::net::Ipv4Addr::new(169, 254, 170, 2)
-                    } else {
-                        v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
-                    }
-                }
-            };
-            if blocked_meta {
-                return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-IP '{ip}' blockiert"));
-            }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>()
+            && hermes_tools::GuardrailConfig::is_cloud_metadata_ip(ip)
+        {
+            return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-IP '{ip}' blockiert"));
         }
-        Ok(())
+        let guard = hermes_tools::GuardrailConfig {
+            allow_private_urls: allow_private,
+            allow_localhost: allow_private,
+            allow_lan: allow_private,
+            url_domain_whitelist: Vec::new(),
+            ..hermes_tools::GuardrailConfig::default()
+        };
+        guard.check_url(trimmed)
+    }
+
+    /// RH-A01 + RH-A07: Atomare URL-Validierung + DNS-Auflösung aller Ziel-IPs.
+    /// Prüft JEDE aufgelöste IP gegen Cloud-Metadata (immer blockiert) und bei `!allow_private`
+    /// gegen Loopback, RFC1918, Link-Local, ULA, CGNAT, NAT64 & IPv4-mapped IPv6.
+    pub async fn resolve_and_validate_mcp_http_url_async(
+        url: &str,
+        allow_private: bool,
+    ) -> Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String> {
+        Self::validate_mcp_http_url_with_policy(url, allow_private)?;
+        let addrs =
+            hermes_tools::GuardrailConfig::validate_outbound_url_dns(url, allow_private).await?;
+        let mut parsed = reqwest::Url::parse(url.trim())
+            .map_err(|e| format!("Ungültige MCP-HTTP-URL: {e}"))?;
+        let host_raw = parsed
+            .host_str()
+            .ok_or_else(|| "MCP-HTTP-URL hat keinen Hostnamen".to_string())?
+            .to_string();
+        let host_clean = hermes_tools::GuardrailConfig::normalize_url_host(&host_raw);
+        if host_raw.ends_with('.') {
+            let _ = parsed.set_host(Some(&host_clean));
+        }
+        Ok((parsed, host_clean, addrs))
+    }
+
+    fn resolve_and_validate_mcp_http_url_sync(
+        url: &str,
+        allow_private: bool,
+    ) -> Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| {
+                    handle.block_on(Self::resolve_and_validate_mcp_http_url_async(
+                        url,
+                        allow_private,
+                    ))
+                });
+            }
+            let url_owned = url.to_string();
+            return std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Tokio-Runtime Fehler: {e}"))?;
+                rt.block_on(Self::resolve_and_validate_mcp_http_url_async(
+                    &url_owned,
+                    allow_private,
+                ))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("MCP DNS-Validierungs-Thread fehlgeschlagen".to_string()));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Tokio-Runtime Fehler: {e}"))?;
+        rt.block_on(Self::resolve_and_validate_mcp_http_url_async(
+            url,
+            allow_private,
+        ))
+    }
+
+    /// RH-A07: Baut einen `reqwest::Client` mit Redirect-Sperre (`Policy::none`) und atomarem
+    /// IP-Pinning (`resolve` / `resolve_to_addrs`), sodass `reqwest` niemals eine zweite
+    /// (DNS-Rebinding-anfällige) Namensauflösung durchführt.
+    pub(crate) fn build_pinned_mcp_http_client(
+        host_clean: &str,
+        pinned_addrs: &[std::net::SocketAddr],
+        timeout_ms: u64,
+    ) -> Result<reqwest::Client, String> {
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
+            .timeout(timeout);
+        if host_clean.parse::<std::net::IpAddr>().is_err() && !pinned_addrs.is_empty() {
+            builder = if pinned_addrs.len() == 1 {
+                builder.resolve(host_clean, pinned_addrs[0])
+            } else {
+                builder.resolve_to_addrs(host_clean, pinned_addrs)
+            };
+        }
+        builder
+            .build()
+            .map_err(|e| format!("MCP HTTP Client-Fehler: {e}"))
     }
 
     async fn http_jsonrpc_exchange_async(
@@ -1073,14 +1158,39 @@ impl McpManager {
         url: &str,
         timeout_ms: u64,
         call: Option<(&str, &serde_json::Value)>,
+        allow_private: bool,
+        pre_resolved_addrs: Option<Vec<std::net::SocketAddr>>,
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
-        Self::validate_mcp_http_url(url)?;
-        // A-12: Kein Redirect-Following, damit `Authorization: Bearer` niemals an Dritt-Hosts abfließt.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| format!("MCP HTTP Client-Fehler: {e}"))?;
+        let (parsed_url, host_clean, pinned_addrs) = if let Some(addrs) = pre_resolved_addrs {
+            Self::validate_mcp_http_url_with_policy(url, allow_private)?;
+            for addr in &addrs {
+                let ip = addr.ip();
+                if hermes_tools::GuardrailConfig::is_cloud_metadata_ip(ip) {
+                    return Err(format!("MCP-HTTP-URL auf Cloud-Metadata-IP '{ip}' blockiert"));
+                }
+                if !allow_private && hermes_tools::GuardrailConfig::is_ssrf_blocked_ip(ip) {
+                    return Err(format!(
+                        "MCP-HTTP-URL auf private/reservierte IP '{ip}' blockiert (mcp.allow_private_urls=false)"
+                    ));
+                }
+            }
+            let mut parsed = reqwest::Url::parse(url.trim())
+                .map_err(|e| format!("Ungültige MCP-HTTP-URL: {e}"))?;
+            let host_raw = parsed
+                .host_str()
+                .ok_or_else(|| "MCP-HTTP-URL hat keinen Hostnamen".to_string())?
+                .to_string();
+            let host_clean = hermes_tools::GuardrailConfig::normalize_url_host(&host_raw);
+            if host_raw.ends_with('.') {
+                let _ = parsed.set_host(Some(&host_clean));
+            }
+            (parsed, host_clean, addrs)
+        } else {
+            Self::resolve_and_validate_mcp_http_url_async(url, allow_private).await?
+        };
+        // A-12 + RH-A07: Kein Redirect-Following und atomares IP-Pinning gegen DNS-Rebinding.
+        let client = Self::build_pinned_mcp_http_client(&host_clean, &pinned_addrs, timeout_ms)?;
+        let target_url = parsed_url.as_str();
 
         let mut auth_headers: Vec<(String, String)> = entry
             .headers
@@ -1122,7 +1232,7 @@ impl McpManager {
                 "clientInfo": { "name": "hermes-rust-gateway", "version": "0.1" }
             }
         });
-        let init_resp = apply_headers(client.post(url), None)
+        let init_resp = apply_headers(client.post(target_url), None)
             .json(&init_req)
             .send()
             .await
@@ -1149,7 +1259,7 @@ impl McpManager {
             return Err(format!("MCP initialize abgelehnt: {err}"));
         }
 
-        let _ = apply_headers(client.post(url), session_id.as_deref())
+        let _ = apply_headers(client.post(target_url), session_id.as_deref())
             .json(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .send()
             .await;
@@ -1172,7 +1282,7 @@ impl McpManager {
             }),
         };
 
-        let resp = apply_headers(client.post(url), session_id.as_deref())
+        let resp = apply_headers(client.post(target_url), session_id.as_deref())
             .json(&rpc_req)
             .send()
             .await
@@ -1204,11 +1314,38 @@ impl McpManager {
         timeout_ms: u64,
         call: Option<(&str, &serde_json::Value)>,
     ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
+        let allow_private = crate::mcp_security::active_mcp_policy().allow_private_urls;
+        Self::http_jsonrpc_exchange_with_policy(
+            id,
+            entry,
+            url,
+            timeout_ms,
+            call,
+            allow_private,
+            None,
+        )
+    }
+
+    fn http_jsonrpc_exchange_with_policy(
+        id: &str,
+        entry: &McpServerEntry,
+        url: &str,
+        timeout_ms: u64,
+        call: Option<(&str, &serde_json::Value)>,
+        allow_private: bool,
+        pre_resolved_addrs: Option<Vec<std::net::SocketAddr>>,
+    ) -> Result<(Vec<McpToolSpec>, Option<String>), String> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 return tokio::task::block_in_place(|| {
                     handle.block_on(Self::http_jsonrpc_exchange_async(
-                        id, entry, url, timeout_ms, call,
+                        id,
+                        entry,
+                        url,
+                        timeout_ms,
+                        call,
+                        allow_private,
+                        pre_resolved_addrs,
                     ))
                 });
             }
@@ -1230,6 +1367,8 @@ impl McpManager {
                     &url_owned,
                     timeout_ms,
                     call_ref,
+                    allow_private,
+                    pre_resolved_addrs,
                 ))
             })
             .join()
@@ -1240,18 +1379,57 @@ impl McpManager {
             .build()
             .map_err(|e| format!("Tokio-Runtime Fehler: {e}"))?;
         rt.block_on(Self::http_jsonrpc_exchange_async(
-            id, entry, url, timeout_ms, call,
+            id,
+            entry,
+            url,
+            timeout_ms,
+            call,
+            allow_private,
+            pre_resolved_addrs,
         ))
     }
 
-    /// HTTP/Streamable-HTTP MCP-Handshake (`initialize` → `notifications/initialized` → `tools/list`).
+    /// HTTP/Streamable-HTTP MCP-Handshake (`initialize` → `notifications/initialized` → `tools/list`)
+    /// unter der aktiven `McpSecurityPolicy` (Standard: `allow_private_urls = false`).
     pub fn probe_http(
         id: &str,
         entry: &McpServerEntry,
         url: &str,
         timeout_ms: u64,
     ) -> Result<Vec<String>, String> {
-        let (specs, _) = Self::http_jsonrpc_exchange(id, entry, url, timeout_ms, None)?;
+        let allow_private = crate::mcp_security::active_mcp_policy().allow_private_urls;
+        Self::probe_http_with_policy(id, entry, url, timeout_ms, allow_private)
+    }
+
+    /// RH-A01 + RH-A07: HTTP/Streamable-HTTP MCP-Handshake mit explizitem `allow_private`-Flag
+    /// (Cloud-Metadata bleibt stets blockiert; DNS-IPs werden atomar gepinnt).
+    pub fn probe_http_with_policy(
+        id: &str,
+        entry: &McpServerEntry,
+        url: &str,
+        timeout_ms: u64,
+        allow_private: bool,
+    ) -> Result<Vec<String>, String> {
+        Self::probe_http_with_pinned_addrs(id, entry, url, timeout_ms, allow_private, None)
+    }
+
+    fn probe_http_with_pinned_addrs(
+        id: &str,
+        entry: &McpServerEntry,
+        url: &str,
+        timeout_ms: u64,
+        allow_private: bool,
+        pre_resolved_addrs: Option<Vec<std::net::SocketAddr>>,
+    ) -> Result<Vec<String>, String> {
+        let (specs, _) = Self::http_jsonrpc_exchange_with_policy(
+            id,
+            entry,
+            url,
+            timeout_ms,
+            None,
+            allow_private,
+            pre_resolved_addrs,
+        )?;
         Ok(specs.into_iter().map(|s| s.name).collect())
     }
 
@@ -1901,7 +2079,13 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://127.0.0.1:{}/mcp?v=1", addr.port());
-        assert!(McpManager::probe_url(&url, 500).is_ok());
+        // RH-A01: default probe_url blocks loopback SSRF; explicit opt-in allows local dev endpoint.
+        assert!(
+            McpManager::probe_url(&url, 500).is_err(),
+            "default probe_url must block loopback without allow_private opt-in"
+        );
+        let pinned = McpManager::probe_url_with_policy(&url, 500, true).unwrap();
+        assert_eq!(pinned, vec![addr]);
         drop(listener);
 
         let _guard = ENV_LOCK.blocking_lock();
@@ -1986,8 +2170,20 @@ mod tests {
             auth: None,
             enabled: true,
         };
-        let raw_tools = McpManager::probe_http("mock-http", &entry, entry.url.as_deref().unwrap(), 2000)
-            .expect("HTTP MCP handshake should succeed");
+        // RH-A01: default probe_http blocks loopback SSRF; explicit allow_private=true allows local mock server.
+        assert!(
+            McpManager::probe_http("mock-http", &entry, entry.url.as_deref().unwrap(), 2000)
+                .is_err(),
+            "default probe_http must block loopback SSRF"
+        );
+        let raw_tools = McpManager::probe_http_with_policy(
+            "mock-http",
+            &entry,
+            entry.url.as_deref().unwrap(),
+            2000,
+            true,
+        )
+        .expect("HTTP MCP handshake with allow_private=true should succeed");
         let filtered = entry.tools.as_ref().unwrap().apply(&raw_tools);
         assert_eq!(filtered, vec!["search_docs".to_string()]);
         let _ = handle.join();
@@ -2201,5 +2397,101 @@ process.stdin.on('data', (chunk) => {
                 None => std::env::remove_var("RUSTY_HERMES_HOME"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rh_a01_a07_mcp_http_blocks_private_ssrf_and_pins_resolved_addrs() {
+        // 1. Default lexical + DNS validation blocks loopback, RFC1918, Link-Local, ULA, CGNAT,
+        //    IPv4-mapped IPv6, userinfo (@), and cloud metadata.
+        for blocked in [
+            "http://127.0.0.1:8808/mcp",
+            "http://localhost:8808/mcp",
+            "http://[::1]:8808/mcp",
+            "http://[::ffff:127.0.0.1]:8808/mcp",
+            "http://10.0.0.1/mcp",
+            "http://172.16.5.4/mcp",
+            "http://192.168.1.10/mcp",
+            "http://100.64.0.1/mcp",
+            "http://[fd00::1]/mcp",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@mcp.example.com/mcp",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                McpManager::validate_mcp_http_url(blocked).is_err(),
+                "RH-A01: default validate_mcp_http_url must block {blocked}"
+            );
+        }
+
+        // 2. DNS-level validation blocks localhost hostname resolution by default AND fails closed
+        //    on unresolvable hostnames.
+        assert!(
+            McpManager::resolve_and_validate_mcp_http_url_async("http://localhost:8808/mcp", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            McpManager::resolve_and_validate_mcp_http_url_async(
+                "https://definitely-unresolvable-mcp-test-9831.invalid/mcp",
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Explicit allow_private=true permits intentional loopback/LAN MCP servers,
+        //    while cloud metadata & @-userinfo STAY unconditionally blocked.
+        assert!(
+            McpManager::resolve_and_validate_mcp_http_url_async("http://127.0.0.1:8000/mcp", true)
+                .await
+                .is_ok()
+        );
+        assert!(
+            McpManager::resolve_and_validate_mcp_http_url_async(
+                "http://169.254.169.254/latest/meta-data/",
+                true
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            McpManager::resolve_and_validate_mcp_http_url_async(
+                "http://metadata.google.internal/computeMetadata/v1/",
+                true
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. RH-A07: Pinned HTTP client routes an arbitrary hostname directly to pre-validated
+        //    SocketAddr without performing a second DNS lookup (eliminating DNS-rebinding TOCTOU).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let pinned_client =
+            McpManager::build_pinned_mcp_http_client("pinned-mcp.invalid", &[addr], 2000).unwrap();
+        let resp = pinned_client
+            .get(format!("http://pinned-mcp.invalid:{}/health", addr.port()))
+            .send()
+            .await
+            .expect("pinned client must connect directly to pinned SocketAddr without DNS");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        let _ = srv.await;
+
+        // 5. `mcp.allow_private_urls` is locked against HTTP/RPC config mutation.
+        assert!(crate::AppState::is_http_blocked_config_key("mcp.allow_private_urls"));
     }
 }

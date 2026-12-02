@@ -904,8 +904,20 @@ async fn mcp_13_probe_http_rejects_302_redirect_without_following() {
         auth: None,
         enabled: true,
     };
-    let err = McpManager::probe_http("redir-test", &entry, &format!("http://127.0.0.1:{port}/mcp"), 2000)
-        .expect_err("302 redirect MUST be rejected without following");
+    // RH-A01: default probe_http blocks loopback SSRF; explicit allow_private=true tests redirect handling.
+    assert!(
+        McpManager::probe_http("redir-default", &entry, &format!("http://127.0.0.1:{port}/mcp"), 2000)
+            .is_err(),
+        "default probe_http MUST block loopback URLs without allow_private opt-in"
+    );
+    let err = McpManager::probe_http_with_policy(
+        "redir-test",
+        &entry,
+        &format!("http://127.0.0.1:{port}/mcp"),
+        2000,
+        true,
+    )
+    .expect_err("302 redirect MUST be rejected without following");
     assert!(
         err.to_ascii_lowercase().contains("redirect"),
         "expected redirect rejection error, got: {err}"
@@ -965,8 +977,14 @@ async fn mcp_14_probe_http_safe_inside_current_thread_tokio_runtime() {
         auth: None,
         enabled: true,
     };
-    let tools = McpManager::probe_http("ct-safe", &entry, &format!("http://127.0.0.1:{port}/mcp"), 3000)
-        .expect("probe_http must succeed inside current-thread tokio::test without panicking");
+    let tools = McpManager::probe_http_with_policy(
+        "ct-safe",
+        &entry,
+        &format!("http://127.0.0.1:{port}/mcp"),
+        3000,
+        true,
+    )
+    .expect("probe_http_with_policy must succeed inside current-thread tokio::test without panicking");
     assert_eq!(tools, vec!["safe_echo".to_string()]);
 }
 

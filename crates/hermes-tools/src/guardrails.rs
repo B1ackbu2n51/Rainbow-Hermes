@@ -1049,7 +1049,7 @@ impl GuardrailConfig {
         }
     }
 
-    pub(crate) fn normalize_url_host(raw_host: &str) -> String {
+    pub fn normalize_url_host(raw_host: &str) -> String {
         raw_host
             .trim()
             .trim_matches(['[', ']'])
@@ -1057,7 +1057,7 @@ impl GuardrailConfig {
             .to_ascii_lowercase()
     }
 
-    pub(crate) fn is_metadata_hostname(host: &str) -> bool {
+    pub fn is_metadata_hostname(host: &str) -> bool {
         matches!(
             host,
             "metadata" | "metadata.goog" | "metadata.google.internal" | "instance-data"

@@ -211,8 +211,8 @@
 
 | ID | Prio | Schweregrad | Titel | Verifikation im Code (`v0.4.2`) | Status | Schritt / Commit |
 | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
-| **UX-1** | P1 | UX / Security | Desktop-UI `rusty_hermes` CLI-Buttons + deutsche Approval-Erklärung | **Bestätigt** (`approval.rs`, `app-events.js`, `backend-hub.js`, `app-panels.js`, `app-composer.js`) | **Behoben & verifiziert** | Zyklus-2 Schritt 1 (pending commit) |
-| **RH-A01 / RH-A07** | P0 | HIGH / MEDIUM | MCP-HTTP URL-SSRF + DNS-Rebinding TOCTOU (fehlende IP-Pinning-Bindung) | **Bestätigt** (`crates/hermes-gateway/src/mcp.rs:814-852,1030-1108`) | Offen (Schritt 2) | — |
+| **UX-1** | P1 | UX / Security | Desktop-UI `rusty_hermes` CLI-Buttons + deutsche Approval-Erklärung | **Bestätigt** (`approval.rs`, `app-events.js`, `backend-hub.js`, `app-panels.js`, `app-composer.js`) | **Behoben & verifiziert** | Zyklus-2 Schritt 1 (`c9eb95e095`) |
+| **RH-A01 / RH-A07** | P0 | HIGH / MEDIUM | MCP-HTTP URL-SSRF + DNS-Rebinding TOCTOU (fehlende IP-Pinning-Bindung) | **Bestätigt** (`crates/hermes-gateway/src/mcp.rs:814-852,1030-1108`) | **Behoben & verifiziert** | Zyklus-2 Schritt 2 (pending commit) |
 | **RH-A06** | P1 | MEDIUM | MCP Command-Allowlist prüft nur Basename (`/tmp/attacker/python`) | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:212-226,336-345`) | Offen (Schritt 3) | — |
 | **RH-A02 / RH-A05** | P0 | HIGH / MEDIUM | Windows `ChildJobGuard` fail-open + Unix `setpgid`/`RLIMIT_AS`/`RLIMIT_NPROC` + `/dev` Landlock + `os.fork` | **Bestätigt** (`sandbox.rs`, `lib.rs`, `runtime.rs`, `mcp.rs`, `bridge_shim.py`) | Offen (Schritt 4) | — |
 | **RH-A04** | P0 | HIGH | `mcp.sandbox_backend` & `mcp.allow_network` werden bei Stdio-MCP nicht durchgesetzt | **Bestätigt** (`crates/hermes-gateway/src/mcp.rs:921-1003,1259-1325`) | Offen (Schritt 5) | — |
@@ -226,4 +226,13 @@
   - `crates/hermes-desktop/ui/js/app-events.js` + `crates/hermes-desktop/ui/css/app.css`: `renderApprovalExplanationHtml()` (Box „💡 Grob erklärt:“ + farbkodierte Impact-Tags + „Betrifft:“-Ziele) + `isDuplicateApprovalCommandPreview()` verhindert doppelte Ausgabe desselben Shell-Befehls.
   - `crates/hermes-desktop/src/shell.rs`: Desktop-Benachrichtigungen für `approval_pending` nutzen bevorzugt `explanation` (Fallback auf `input_summary`).
   - `crates/hermes-desktop/ui/js/{backend-hub.js, app-panels.js, app-composer.js}`: Alle `hermes ...`-CLI-Kommandos auf `rusty_hermes ...` korrigiert + neue Kopier-Buttons für `rusty_hermes config set security.profile strict` und `rusty_hermes security audit`.
-- **Verifikation:** `ui_controllers_test.mjs` PASS (inkl. neuem Regressionscheck 31i gegen `hermes `-CLI-Strings), `hermes-agent approval::tests` **19/19 PASS**, `hermes-desktop parse_attention_notification` **1/1 PASS**, `cargo clippy -p hermes-agent -p hermes-desktop --all-targets -- -D warnings` **0 Warnungen**.
+- **Verifikation:** `ui_controllers_test.mjs` PASS (inkl. neuem Regressionscheck 31i gegen `hermes `-CLI-Strings), `hermes-agent approval::tests` **19/19 PASS**, `hermes-desktop parse_attention_notification` **1/1 PASS**, `cargo clippy -p hermes-agent -p hermes-desktop --all-targets -- -D warnings` **0 Warnungen** (`c9eb95e095`).
+
+### Zyklus-2 Schritt 2 — MCP-HTTP Vollständige DNS-SSRF-Validierung & Atomares IP-Pinning (`RH-A01`, `RH-A07`)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit-v0.4.2.md`](./Rainbow-Hermes-Security-Audit-v0.4.2.md) `RH-A01` (HIGH) & `RH-A07` (MEDIUM)
+- **Verifizierter Befund:** `validate_mcp_http_url` prüfte bislang nur einzelne Cloud-Metadata-IPs/-Hosts und erlaubte Loopback/RFC1918/ULA/CGNAT/NAT64 sowie DNS-Rebinding auf interne Adressen; `probe_url` löste DNS getrennt von `reqwest` auf (TOCTOU-Zeitfenster).
+- **Erweiterung (ohne Funktionsverlust):**
+  - `crates/hermes-tools/src/guardrails.rs`: `normalize_url_host` & `is_metadata_hostname` als `pub` freigegeben (Single Source of Truth).
+  - `crates/hermes-gateway/src/mcp_security.rs` & `system_api.rs`: Neues Policy-Feld `McpSecurityPolicy::allow_private_urls` (Default `false`, Opt-in über CLI-geschütztes `mcp.allow_private_urls` / `security.allow_private_urls` / `HERMES_MCP_ALLOW_PRIVATE_URLS`; `mcp.allow_private_urls` in `is_http_blocked_config_key` gesperrt); URL-Validierung zusätzlich schon bei `validate_mcp_server_entry_with_policy` (Save- & Probe-Zeit).
+  - `crates/hermes-gateway/src/mcp.rs`: `validate_mcp_http_url` (Default `allow_private=false`), `validate_mcp_http_url_with_policy`, `resolve_and_validate_mcp_http_url_async` (prüft **alle** DNS-aufgelösten IPs via `GuardrailConfig::validate_outbound_url_dns`; Cloud-Metadata bleibt selbst bei `allow_private=true` blockiert) sowie `build_pinned_mcp_http_client` mit `.redirect(Policy::none())` + `.resolve()`/`.resolve_to_addrs()` — eliminiert DNS-Rebinding-TOCTOU zwischen Probe und HTTP-JSON-RPC-Request vollständig.
+- **Verifikation:** `hermes-gateway --lib mcp` **55/55 PASS** (inkl. neuem `rh_a01_a07_mcp_http_blocks_private_ssrf_and_pins_resolved_addrs`), `critical_boundaries_audit mcp_` **15/15 PASS**, `gateway_security_rpc_i18n_matrix mcp_` **18/18 PASS**, Clippy `0` Warnungen.

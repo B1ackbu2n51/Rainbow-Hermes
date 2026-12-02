@@ -94,13 +94,17 @@ pub enum McpAllowlistMode {
     Strict,
 }
 
-/// Active security policy for stdio MCP server entries (RH-003).
+/// Active security policy for stdio & HTTP MCP server entries (RH-003, RH-A01, RH-A04, RH-A06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpSecurityPolicy {
     pub mode: McpAllowlistMode,
     pub allowed_commands: HashSet<String>,
     pub sandbox_backend: Option<String>,
     pub allow_network: bool,
+    /// RH-A01: Explicit opt-in for loopback/RFC1918/private HTTP MCP endpoints
+    /// (`mcp.allow_private_urls=true` / `HERMES_MCP_ALLOW_PRIVATE_URLS=1`).
+    /// Cloud-Metadata hosts/IPs remain unconditionally blocked even when `true`.
+    pub allow_private_urls: bool,
 }
 
 impl Default for McpSecurityPolicy {
@@ -116,6 +120,7 @@ impl McpSecurityPolicy {
             allowed_commands: HashSet::new(),
             sandbox_backend: None,
             allow_network: true,
+            allow_private_urls: false,
         }
     }
 
@@ -134,6 +139,7 @@ impl McpSecurityPolicy {
             allowed_commands,
             sandbox_backend: None,
             allow_network: false,
+            allow_private_urls: false,
         }
     }
 
@@ -201,11 +207,19 @@ impl McpSecurityPolicy {
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(!is_strict_profile);
 
+        let allow_private_urls = std::env::var("HERMES_MCP_ALLOW_PRIVATE_URLS")
+            .ok()
+            .or_else(|| configs.get("mcp.allow_private_urls").cloned())
+            .or_else(|| configs.get("security.allow_private_urls").cloned())
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Self {
             mode,
             allowed_commands,
             sandbox_backend,
             allow_network,
+            allow_private_urls,
         }
     }
 
@@ -264,6 +278,10 @@ pub fn active_mcp_policy() -> McpSecurityPolicy {
                     pol.allowed_commands.insert(norm);
                 }
             }
+        }
+        if let Ok(v) = std::env::var("HERMES_MCP_ALLOW_PRIVATE_URLS") {
+            pol.allow_private_urls =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
         }
         pol
     } else {
@@ -492,14 +510,20 @@ pub fn validate_mcp_server_entry(name: &str, entry: &McpServerEntry) -> Vec<Stri
     issues
 }
 
-/// RH-003: Full policy-enforced validation combining pattern/IOC/env checks WITH explicit
-/// command allowlisting (`McpSecurityPolicy`).
+/// RH-003 + RH-A01: Full policy-enforced validation combining pattern/IOC/env checks WITH
+/// HTTP-URL SSRF policy AND explicit command allowlisting (`McpSecurityPolicy`).
 pub fn validate_mcp_server_entry_with_policy(
     name: &str,
     entry: &McpServerEntry,
     policy: &McpSecurityPolicy,
 ) -> Vec<String> {
     let mut issues = validate_mcp_server_entry(name, entry);
+    if let Some(url) = entry.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        && let Err(reason) =
+            crate::mcp::McpManager::validate_mcp_http_url_with_policy(url, policy.allow_private_urls)
+    {
+        issues.push(format!("MCP server '{name}' URL blocked: {reason}"));
+    }
     let Some(command) = entry.command.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
         return issues;
     };
