@@ -57,6 +57,7 @@ impl AppState {
                     | "vault.locked"
                     | "vault.passphrase_hash"
                     | "plugins.roots"
+                    | "plugins.trusted"
                     | "mcp.command_allowlist"
                     | "mcp.allowlist_mode"
                     | "mcp.sandbox_backend"

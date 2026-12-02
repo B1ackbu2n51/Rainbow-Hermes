@@ -62,6 +62,133 @@ impl GatewayServer {
             .unwrap_or(default_val)
     }
 
+    /// RH43-04: Klassifiziert ein Python-Plugin als `TrustedBuiltin` (gebündeltes Repo-/Install-Plugin
+    /// oder explizit über CLI-gesperrtes `plugins.trusted` freigegeben) vs. `UntrustedThirdParty`.
+    pub(crate) fn classify_plugin_trust_level(
+        id: &str,
+        plugin_pkg_dir: &std::path::Path,
+        configs: &std::collections::HashMap<String, String>,
+    ) -> hermes_plugins::runtime::PluginTrustLevel {
+        use hermes_plugins::runtime::PluginTrustLevel;
+        if let Some(raw) = configs.get("plugins.trusted") {
+            let id_low = id.trim().to_ascii_lowercase();
+            let listed = raw.split([',', ';', '\n']).any(|entry| {
+                let norm = entry.trim().to_ascii_lowercase();
+                !norm.is_empty() && (norm == id_low || norm == "*")
+            });
+            if listed {
+                return PluginTrustLevel::TrustedBuiltin;
+            }
+        }
+        let canon_pkg = std::fs::canonicalize(plugin_pkg_dir)
+            .unwrap_or_else(|_| plugin_pkg_dir.to_path_buf());
+        let mut trusted_roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            let bundled = cwd.join("plugins");
+            if bundled.is_dir() {
+                trusted_roots.push(std::fs::canonicalize(&bundled).unwrap_or(bundled));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let bundled = dir.join("plugins");
+            if bundled.is_dir() {
+                trusted_roots.push(std::fs::canonicalize(&bundled).unwrap_or(bundled));
+            }
+        }
+        #[cfg(unix)]
+        {
+            let sys_bundled = std::path::PathBuf::from("/usr/share/rusty-hermes/default-state/plugins");
+            if sys_bundled.is_dir() {
+                trusted_roots.push(std::fs::canonicalize(&sys_bundled).unwrap_or(sys_bundled));
+            }
+        }
+        if trusted_roots.iter().any(|root| canon_pkg.starts_with(root)) {
+            PluginTrustLevel::TrustedBuiltin
+        } else {
+            PluginTrustLevel::UntrustedThirdParty
+        }
+    }
+
+    /// RH43-04: Erstellt die verbindliche `PluginSandboxPolicy` aus Manifest, Vertrauensstufe und
+    /// CLI-gesperrter Gateway-Konfiguration (`plugins.sandbox.*`, `security.profile`).
+    pub(crate) fn build_gateway_plugin_sandbox_policy(
+        id: &str,
+        manifest: &hermes_plugins::manifest::PluginManifest,
+        plugin_pkg_dir: &std::path::Path,
+        plugin_work_dir: Option<std::path::PathBuf>,
+        configs: &std::collections::HashMap<String, String>,
+    ) -> Result<hermes_plugins::runtime::PluginSandboxPolicy, String> {
+        use hermes_plugins::runtime::{
+            PluginSandboxPolicy, PluginTrustLevel, parse_plugin_sandbox_backend,
+            resolve_auto_plugin_sandbox_backend,
+        };
+        let trust_level = Self::classify_plugin_trust_level(id, plugin_pkg_dir, configs);
+        let mut policy = PluginSandboxPolicy::from_manifest(manifest, plugin_work_dir)
+            .with_trust_level(trust_level);
+
+        let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
+            .ok()
+            .as_deref()
+            .or_else(|| configs.get("security.profile").map(String::as_str))
+            .is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "strict" | "high" | "paranoid" | "enterprise" | "secure"
+                )
+            });
+        policy = policy.with_strict_profile(strict_profile);
+
+        let img = configs.get("plugins.sandbox.image").map(String::as_str);
+        if let Some(raw_backend) = configs.get("plugins.sandbox.backend") {
+            let parsed = parse_plugin_sandbox_backend(raw_backend, img)
+                .map_err(|e| e.to_string())?;
+            policy = policy.with_backend(parsed);
+        } else if trust_level == PluginTrustLevel::UntrustedThirdParty {
+            // RH43-04: Für nicht vertrauenswürdige Drittanbieter-Plugins automatisch das stärkste
+            // verfügbare Namespace-/Container-Backend (`bwrap`, `wsl_bwrap`, `docker`, `podman`) nutzen.
+            policy = policy.with_backend(resolve_auto_plugin_sandbox_backend(img));
+        }
+
+        if let Some(raw_net) = configs.get("plugins.sandbox.allow_network") {
+            let allow = matches!(
+                raw_net.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            );
+            policy = policy.with_allow_network(allow);
+        }
+        if let Some(raw_full_ns) = configs.get("plugins.sandbox.require_full_network_isolation") {
+            let req = matches!(
+                raw_full_ns.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            );
+            policy = policy.with_require_full_network_namespace(req);
+        }
+        if let Some(raw_fb) = configs.get("plugins.sandbox.allow_untrusted_os_fallback") {
+            let allow_fb = matches!(
+                raw_fb.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            );
+            policy = policy.with_allow_untrusted_os_fallback(allow_fb);
+        }
+        if let Some(mb) = configs
+            .get("plugins.sandbox.max_memory_mb")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            policy.max_memory_mb = Some(mb);
+        }
+        if let Some(procs) = configs
+            .get("plugins.sandbox.max_processes")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+        {
+            policy.max_processes = Some(procs);
+        }
+        Ok(policy)
+    }
+
     fn copy_plugin_dir_safe(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
@@ -381,6 +508,45 @@ impl GatewayServer {
                 let hooks: Vec<String> = dp.manifest.effective_provides_hooks().to_vec();
                 let tools = dp.manifest.provides_tools.clone();
                 let is_loaded = running_plugins.iter().any(|r| r == &id);
+                let plugin_pkg_dir = dp.path.parent().unwrap_or(p_dir.as_path());
+                let sandbox_info = if is_loaded
+                    && let Ok(rt) = state.plugin_runtime.get(&id).await
+                    && let Ok(caps) = rt.capabilities().await
+                    && caps.get("sandbox").is_some_and(Value::is_object)
+                {
+                    caps["sandbox"].clone()
+                } else {
+                    match Self::build_gateway_plugin_sandbox_policy(
+                        &id,
+                        &dp.manifest,
+                        plugin_pkg_dir,
+                        None,
+                        &configs,
+                    ) {
+                        Ok(pol) => {
+                            let iso = pol.effective_isolation_summary();
+                            json!({
+                                "active": pol.enabled,
+                                "isolation_tier": iso.isolation_tier,
+                                "network_isolation_tier": iso.network_isolation_tier,
+                                "os_network_enforced": iso.os_network_enforced,
+                                "restricted_token_applied": iso.restricted_token_applied,
+                                "trust_level": pol.trust_level.as_str(),
+                                "allow_network": pol.allow_network,
+                                "allow_subprocess": pol.allow_subprocess,
+                                "allow_native_ext": pol.allow_native_ext,
+                                "pep578_defense_in_depth": true,
+                            })
+                        }
+                        Err(err) => json!({
+                            "active": true,
+                            "isolation_tier": "config_error",
+                            "network_isolation_tier": "blocked",
+                            "os_network_enforced": false,
+                            "error": err,
+                        }),
+                    }
+                };
                 installed.push(json!({
                     "id": id,
                     "name": if dp.manifest.label.as_deref().filter(|s| !s.is_empty()).is_some() {
@@ -402,6 +568,7 @@ impl GatewayServer {
                     "homepage": dp.manifest.homepage,
                     "license": dp.manifest.license,
                     "capabilities": dp.manifest.capabilities,
+                    "sandbox": sandbox_info,
                     "enabled": enabled,
                     "is_installed": true,
                     "is_builtin": false,
@@ -662,51 +829,22 @@ impl GatewayServer {
                     .join("plugin_sandboxes")
                     .join(if active_profile.is_empty() { "default" } else { &active_profile })
                     .join(if safe_id.is_empty() { "plugin" } else { &safe_id });
-                let mut policy = hermes_plugins::runtime::PluginSandboxPolicy::from_manifest(
+                let policy = match Self::build_gateway_plugin_sandbox_policy(
+                    &id,
                     &dp.manifest,
+                    &plugin_pkg_dir,
                     Some(plugin_work_dir.clone()),
-                );
-                let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
-                    .ok()
-                    .as_deref()
-                    .or_else(|| configs.get("security.profile").map(String::as_str))
-                    .is_some_and(|s| {
-                        matches!(
-                            s.trim().to_ascii_lowercase().as_str(),
-                            "strict" | "high" | "paranoid" | "enterprise" | "secure"
-                        )
-                    });
-                policy = policy.with_strict_profile(strict_profile);
-                if let Some(raw_backend) = configs.get("plugins.sandbox.backend") {
-                    let mut bc = std::collections::HashMap::new();
-                    bc.insert("permissions.sandbox_backend".to_string(), raw_backend.clone());
-                    if let Some(img) = configs.get("plugins.sandbox.image") {
-                        bc.insert("permissions.sandbox_image".to_string(), img.clone());
+                    &configs,
+                ) {
+                    Ok(pol) => pol,
+                    Err(err) => {
+                        return Json(json!({
+                            "ok": false,
+                            "error": format!("Plugin-Sandbox-Policy ungültig für '{}': {}", id, err),
+                        }));
                     }
-                    policy = policy.with_backend(hermes_tools::sandbox::SandboxBackend::from_configs(&bc));
-                }
-                if let Some(raw_net) = configs.get("plugins.sandbox.allow_network") {
-                    let allow = matches!(
-                        raw_net.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes"
-                    );
-                    policy = policy.with_allow_network(allow);
-                }
-                if let Some(mb) = configs
-                    .get("plugins.sandbox.max_memory_mb")
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .filter(|&v| v > 0)
-                {
-                    policy.max_memory_mb = Some(mb);
-                }
-                if let Some(procs) = configs
-                    .get("plugins.sandbox.max_processes")
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .filter(|&v| v > 0)
-                {
-                    policy.max_processes = Some(procs);
-                }
-                // RH-002: Niemals globales Host-LOCALAPPDATA oder fremde Profile als HERMES_HOME
+                };
+                // RH-002 + RH43-04: Niemals globales Host-LOCALAPPDATA oder fremde Profile als HERMES_HOME
                 // durchreichen — jedes Plugin erhält sein eigenes isoliertes Arbeitsverzeichnis.
                 let mut cfg = hermes_plugins::runtime::ShimConfig::new(
                     plugin_pkg_dir,
@@ -1301,5 +1439,52 @@ mod plugins_api_tests {
         )
         .await;
         assert_eq!(inst_blocked["ok"], false, "DB guardrail blocked_paths must block install: {inst_blocked}");
+    }
+
+    #[test]
+    fn rh43_04_gateway_classifies_third_party_plugins_and_locks_plugins_trusted() {
+        use hermes_plugins::runtime::PluginTrustLevel;
+        let tmp = tempfile::tempdir().unwrap();
+        let third_party_dir = tmp.path().join("community-ext");
+        std::fs::create_dir_all(&third_party_dir).unwrap();
+        let mut cfg = std::collections::HashMap::new();
+
+        // 1. External plugin dir is classified as UntrustedThirdParty by default
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level("community-ext", &third_party_dir, &cfg),
+            PluginTrustLevel::UntrustedThirdParty
+        );
+
+        // 2. Explicit CLI-locked `plugins.trusted` promotes it to TrustedBuiltin
+        cfg.insert("plugins.trusted".to_string(), "other-ok, community-ext".to_string());
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level("community-ext", &third_party_dir, &cfg),
+            PluginTrustLevel::TrustedBuiltin
+        );
+
+        // 3. Invalid `plugins.sandbox.backend` fails closed
+        let mut bad_cfg = std::collections::HashMap::new();
+        bad_cfg.insert("plugins.sandbox.backend".to_string(), "typo_backend".to_string());
+        let manifest = hermes_plugins::manifest::parse_manifest_text(
+            "name: community-ext\nversion: 1.0.0\n",
+            "community-ext",
+        )
+        .unwrap()
+        .manifest;
+        let err = GatewayServer::build_gateway_plugin_sandbox_policy(
+            "community-ext",
+            &manifest,
+            &third_party_dir,
+            None,
+            &bad_cfg,
+        )
+        .expect_err("RH43-04: invalid plugins.sandbox.backend must fail closed");
+        assert!(err.contains("RH43-04"), "{err}");
+
+        // 4. `plugins.trusted` and `plugins.sandbox.*` are locked against HTTP/RPC config mutation
+        assert!(crate::AppState::is_http_blocked_config_key("plugins.trusted"));
+        assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.backend"));
+        assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.require_full_network_isolation"));
+        assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.allow_untrusted_os_fallback"));
     }
 }

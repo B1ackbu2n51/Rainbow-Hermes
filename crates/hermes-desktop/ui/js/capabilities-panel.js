@@ -1717,7 +1717,8 @@
             const runningPill = p.runtime_loaded
                 ? ' <span style="font-size:0.64rem; padding:1px 6px; border-radius:999px; background:rgba(34,197,94,0.2); border:1px solid rgba(34,197,94,0.45); color:#4ade80;">🟢 Läuft</span>'
                 : '';
-            return pill + runningPill;
+            const isoPill = formatPluginIsolationBadge(p);
+            return pill + runningPill + (isoPill ? ' ' + isoPill : '');
         };
         grid.innerHTML = list.map(p => {
             const on = p.enabled !== false;
@@ -1774,6 +1775,99 @@
                 </div>
             `;
         }).join('');
+    }
+
+    /**
+     * RH43-04: Rendert ein ehrliches, farbkodiertes Isolationstiefen-Badge für Python-Bridge-Plugins
+     * (zeigt reale OS-Grenze: Container/Namespace, Linux Landlock+Seccomp vs. Windows Restricted Token
+     * ohne OS-Netzwerk-Namespace sowie Drittanbieter-Vertrauensstufe).
+     */
+    function formatPluginIsolationBadge(p) {
+        const sb = p && p.sandbox && typeof p.sandbox === 'object' ? p.sandbox : null;
+        if (!sb || !sb.isolation_tier) return '';
+        const tier = String(sb.isolation_tier);
+        const netTier = String(sb.network_isolation_tier || '');
+        const trust = String(sb.trust_level || '');
+        const osNet = sb.os_network_enforced === true;
+
+        const tierMeta = {
+            'container_or_namespace': {
+                label: '🛡️ Namespace/Container (OS-Netzwerk)',
+                bg: 'rgba(16,185,129,0.16)',
+                border: 'rgba(16,185,129,0.42)',
+                color: '#34d399',
+                tip: 'Vollständige Dateisystem- & Netzwerk-Namespace-Isolation (bwrap/wsl_bwrap/docker/podman)',
+            },
+            'linux_landlock_v4_seccomp': {
+                label: '🛡️ Landlock v4 + Seccomp (OS-Netzwerk)',
+                bg: 'rgba(16,185,129,0.16)',
+                border: 'rgba(16,185,129,0.42)',
+                color: '#34d399',
+                tip: 'Linux-Kernel Landlock FS + seccomp-bpf Netzwerksperre (TCP/UDP/DNS/IPv6)',
+            },
+            'linux_landlock_v4': {
+                label: '🛡️ Landlock v4 (nur TCP)',
+                bg: 'rgba(245,158,11,0.15)',
+                border: 'rgba(245,158,11,0.4)',
+                color: '#fbbf24',
+                tip: 'Linux Landlock ABI v4 sperrt TCP, aber kein UDP — für volle Isolation bwrap/docker nutzen',
+            },
+            'linux_landlock_v1': {
+                label: '⚠️ Landlock v1 (kein OS-Netzwerk)',
+                bg: 'rgba(245,158,11,0.15)',
+                border: 'rgba(245,158,11,0.4)',
+                color: '#fbbf24',
+                tip: 'Nur Dateisystem-Isolation; keine OS-Netzwerksperre',
+            },
+            'windows_restricted_token_job': {
+                label: osNet ? '🛡️ Restricted Token + Job' : '⚠️ Restricted Token + Job (kein OS-Net-NS)',
+                bg: 'rgba(245,158,11,0.15)',
+                border: 'rgba(245,158,11,0.4)',
+                color: '#fbbf24',
+                tip: 'Windows CreateRestrictedToken + Zero-Race Job Object; Netzwerk-Capability im OS-Modus nur via Python-Audit-Hook — für Drittanbieter wsl_bwrap/docker nutzen',
+            },
+            'windows_job_object': {
+                label: '⚠️ Job Object (kein OS-Net-NS)',
+                bg: 'rgba(245,158,11,0.15)',
+                border: 'rgba(245,158,11,0.4)',
+                color: '#fbbf24',
+                tip: 'Windows Zero-Race Job Object ohne Restricted Token und ohne OS-Netzwerk-Namespace',
+            },
+            'unix_rlimits': {
+                label: '⚠️ Unix RLimits (kein NS)',
+                bg: 'rgba(245,158,11,0.15)',
+                border: 'rgba(245,158,11,0.4)',
+                color: '#fbbf24',
+                tip: 'Nur Prozess-/Speicherlimits ohne FS-/Netzwerk-Namespace',
+            },
+            'config_error': {
+                label: '🚫 Sandbox-Policy-Fehler',
+                bg: 'rgba(239,68,68,0.18)',
+                border: 'rgba(239,68,68,0.45)',
+                color: '#f87171',
+                tip: sb.error || 'Ungültige Plugin-Sandbox-Konfiguration (Fail-Closed)',
+            },
+            'disabled': {
+                label: '🔓 Sandbox aus',
+                bg: 'rgba(239,68,68,0.18)',
+                border: 'rgba(239,68,68,0.45)',
+                color: '#f87171',
+                tip: 'Plugin-Sandbox ist deaktiviert',
+            },
+        };
+        const meta = tierMeta[tier] || {
+            label: `🛡️ ${tier}`,
+            bg: 'rgba(148,163,184,0.14)',
+            border: 'rgba(148,163,184,0.35)',
+            color: 'var(--text-secondary)',
+            tip: `Isolation: ${tier}${netTier ? ` (${netTier})` : ''}`,
+        };
+        const titleAttr = `${meta.tip}${netTier ? ` · Netzwerk: ${netTier}` : ''}`;
+        let html = `<span class="plugin-isolation-badge" data-isolation-tier="${esc(tier)}" title="${esc(titleAttr)}" style="font-size:0.64rem; padding:1px 6px; border-radius:999px; background:${meta.bg}; border:1px solid ${meta.border}; color:${meta.color};">${esc(meta.label)}</span>`;
+        if (trust === 'untrusted_third_party') {
+            html += ' <span class="plugin-trust-badge" data-trust-level="untrusted_third_party" title="Externes Drittanbieter-Plugin (nicht in plugins.trusted)" style="font-size:0.64rem; padding:1px 6px; border-radius:999px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); color:#fbbf24;">🔒 Drittanbieter</span>';
+        }
+        return html;
     }
 
     async function togglePluginBridge(id, isRunning) {
@@ -2176,6 +2270,7 @@
         },
         togglePlugin,
         togglePluginBridge,
+        formatPluginIsolationBadge,
         installPlugin,
         uninstallPlugin,
         openPluginSettingsModal,

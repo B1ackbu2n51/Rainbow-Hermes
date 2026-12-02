@@ -191,6 +191,11 @@ def _install_sandbox_audit_hook() -> None:
     isolation_tier = os.environ.get("HERMES_PLUGIN_SANDBOX_ISOLATION_TIER", "").strip() or (
         "linux_landlock" if sys.platform.startswith("linux") else ("windows_job_object" if os.name == "nt" else "unix_rlimits")
     )
+    network_isolation_tier = os.environ.get("HERMES_PLUGIN_SANDBOX_NETWORK_TIER", "").strip() or (
+        "network_allowed" if allow_network else "python_audit_hook_only"
+    )
+    os_network_enforced = os.environ.get("HERMES_PLUGIN_SANDBOX_OS_NET_ENFORCED", "0").strip() in ("1", "true", "yes")
+    trust_level = os.environ.get("HERMES_PLUGIN_SANDBOX_TRUST_LEVEL", "trusted_builtin").strip() or "trusted_builtin"
     restricted_token_applied = os.environ.get("HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN", "0").strip() in ("1", "true", "yes")
     work_dir_raw = os.environ.get("HERMES_PLUGIN_SANDBOX_WORK_DIR", "").strip()
     work_dir = _norm_sandbox_path(work_dir_raw) if work_dir_raw else ""
@@ -241,6 +246,9 @@ def _install_sandbox_audit_hook() -> None:
         "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS",
         "HERMES_PLUGIN_SANDBOX_ALLOW_NATIVE_EXT",
         "HERMES_PLUGIN_SANDBOX_ISOLATION_TIER",
+        "HERMES_PLUGIN_SANDBOX_NETWORK_TIER",
+        "HERMES_PLUGIN_SANDBOX_OS_NET_ENFORCED",
+        "HERMES_PLUGIN_SANDBOX_TRUST_LEVEL",
         "HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN",
         "HERMES_PLUGIN_SANDBOX_ALLOWED_RO",
         "HERMES_PLUGIN_SANDBOX_EXTRA_RW",
@@ -258,6 +266,13 @@ def _install_sandbox_audit_hook() -> None:
         if r
     )
     stdlib_dir = _norm_sandbox_path(os.path.dirname(os.__file__))
+    shim_file_norm = _norm_sandbox_path(__file__)
+    native_ext_suffixes = tuple(
+        dict.fromkeys(
+            [s.lower() for s in importlib.machinery.EXTENSION_SUFFIXES]
+            + [".pyd", ".so", ".dll", ".dylib"]
+        )
+    )
 
     STATE["sandbox"] = {
         "active": True,
@@ -265,11 +280,81 @@ def _install_sandbox_audit_hook() -> None:
         "allow_subprocess": allow_subprocess,
         "allow_native_ext": allow_native_ext,
         "isolation_tier": isolation_tier,
+        "network_isolation_tier": network_isolation_tier,
+        "os_network_enforced": os_network_enforced,
+        "trust_level": trust_level,
         "restricted_token_applied": restricted_token_applied,
         "pep578_defense_in_depth": True,
+        "native_ext_loader_guard": not allow_native_ext,
         "work_dir": work_dir,
         "strict_read": strict_read,
     }
+
+    def _is_native_ext_filename(raw_path) -> bool:
+        if not raw_path:
+            return False
+        if isinstance(raw_path, bytes):
+            try:
+                raw_path = os.fsdecode(raw_path)
+            except Exception:
+                return False
+        if not isinstance(raw_path, str):
+            try:
+                raw_path = os.fspath(raw_path)
+            except Exception:
+                return False
+        low = os.path.basename(raw_path).lower()
+        return any(low.endswith(suf) for suf in native_ext_suffixes) or ".so." in low
+
+    def _is_trusted_native_ext_path(raw_path) -> bool:
+        if not raw_path:
+            return False
+        if isinstance(raw_path, bytes):
+            try:
+                raw_path = os.fsdecode(raw_path)
+            except Exception:
+                return False
+        if not isinstance(raw_path, str):
+            try:
+                raw_path = os.fspath(raw_path)
+            except Exception:
+                return False
+        norm_p = _norm_sandbox_path(raw_path)
+        if any(_path_is_within(norm_p, r) for r in rw_tuple):
+            return False
+        plugin_root_norm = _norm_sandbox_path(STATE["plugin_dir"]) if STATE.get("plugin_dir") else ""
+        if plugin_root_norm and _path_is_within(norm_p, plugin_root_norm):
+            return False
+        return _path_is_within(norm_p, stdlib_dir) or any(_path_is_within(norm_p, r) for r in runtime_lib_roots)
+
+    def _caller_is_trusted_runtime_frame(skip_frames: int = 2) -> bool:
+        plugin_root_norm = _norm_sandbox_path(STATE["plugin_dir"]) if STATE.get("plugin_dir") else ""
+        try:
+            frame = sys._getframe(skip_frames)
+            while frame is not None:
+                fname = frame.f_code.co_filename or ""
+                if fname.startswith("<frozen"):
+                    frame = frame.f_back
+                    continue
+                if fname.startswith("<"):
+                    return False
+                nf = _norm_sandbox_path(fname)
+                if nf == shim_file_norm:
+                    return True
+                if (
+                    _path_is_within(nf, stdlib_dir)
+                    and (os.sep + "importlib" + os.sep in nf or nf.endswith(os.sep + "importlib.py"))
+                ):
+                    frame = frame.f_back
+                    continue
+                if plugin_root_norm and _path_is_within(nf, plugin_root_norm):
+                    return False
+                if any(_path_is_within(nf, r) for r in rw_tuple):
+                    return False
+                return _path_is_within(nf, stdlib_dir) or any(_path_is_within(nf, r) for r in runtime_lib_roots)
+        except Exception:
+            return False
+        return False
 
     def _is_rw_allowed(target: str) -> bool:
         if target == nul_device or target.endswith("\\nul") or target == "/dev/null":
@@ -390,6 +475,26 @@ def _install_sandbox_audit_hook() -> None:
                         raise PermissionError(
                             f"Plugin sandbox (RH-A03): ctypes.dlopen outside Python runtime denied ({lib_str!r})"
                         )
+            if not allow_native_ext and event == "os.add_dll_directory" and args:
+                dll_dir = args[0]
+                if not _is_trusted_native_ext_path(dll_dir):
+                    raise PermissionError(
+                        f"Plugin sandbox (RH43-04): os.add_dll_directory({dll_dir!r}) denied (manifest lacks 'native_ext' capability)"
+                    )
+            if not allow_native_ext and event == "import" and args:
+                mod_name = str(args[0] or "")
+                imp_file = args[1] if len(args) >= 2 else None
+                if imp_file and _is_native_ext_filename(imp_file) and not _is_trusted_native_ext_path(imp_file):
+                    raise PermissionError(
+                        f"Plugin sandbox (RH43-04): native Python extension import '{mod_name}' ({imp_file!r}) denied (manifest lacks 'native_ext' capability)"
+                    )
+                if (
+                    mod_name in ("_imp", "_ctypes", "_cffi_backend", "cffi")
+                    or mod_name.startswith("cffi.")
+                ) and not _caller_is_trusted_runtime_frame(skip_frames=2):
+                    raise PermissionError(
+                        f"Plugin sandbox (RH43-04): direct native FFI module import '{mod_name}' denied (manifest lacks 'native_ext' capability)"
+                    )
             if event == "open" and len(args) >= 2:
                 path_arg, mode_arg = args[0], args[1]
                 mode_str = str(mode_arg or "")
@@ -413,10 +518,63 @@ def _install_sandbox_audit_hook() -> None:
         finally:
             _SANDBOX_HOOK_LOCAL.active = False
 
+    if not allow_native_ext:
+        _orig_ext_create = importlib.machinery.ExtensionFileLoader.create_module
+
+        def _guarded_ext_create_module(self, spec):
+            origin = getattr(spec, "origin", None) or getattr(self, "path", None)
+            if not _is_trusted_native_ext_path(origin):
+                raise PermissionError(
+                    f"Plugin sandbox (RH43-04): ExtensionFileLoader blocked untrusted native binary {origin!r} (manifest lacks 'native_ext' capability)"
+                )
+            return _orig_ext_create(self, spec)
+
+        importlib.machinery.ExtensionFileLoader.create_module = _guarded_ext_create_module
+
+        try:
+            import _imp as _imp_mod
+            _orig_create_dynamic = _imp_mod.create_dynamic
+
+            def _guarded_create_dynamic(spec, file=None):
+                origin = getattr(spec, "origin", None)
+                if not _is_trusted_native_ext_path(origin):
+                    raise PermissionError(
+                        f"Plugin sandbox (RH43-04): _imp.create_dynamic blocked untrusted native binary {origin!r} (manifest lacks 'native_ext' capability)"
+                    )
+                if file is None:
+                    return _orig_create_dynamic(spec)
+                return _orig_create_dynamic(spec, file)
+
+            _imp_mod.create_dynamic = _guarded_create_dynamic
+        except Exception:
+            pass
+
+        try:
+            import mmap as _mmap_mod
+            if hasattr(_mmap_mod, "PROT_EXEC"):
+                _orig_mmap_cls = _mmap_mod.mmap
+                _prot_exec_bit = _mmap_mod.PROT_EXEC
+
+                class _GuardedMmap(_orig_mmap_cls):
+                    def __new__(cls, *m_args, **m_kwargs):
+                        prot = m_kwargs.get("prot")
+                        if prot is None and len(m_args) >= 4:
+                            prot = m_args[3]
+                        if isinstance(prot, int) and (prot & _prot_exec_bit):
+                            raise PermissionError(
+                                "Plugin sandbox (RH43-04): executable mmap(PROT_EXEC) denied (manifest lacks 'native_ext' capability)"
+                            )
+                        return _orig_mmap_cls.__new__(cls, *m_args, **m_kwargs)
+
+                _mmap_mod.mmap = _GuardedMmap
+        except Exception:
+            pass
+
     sys.addaudithook(_audit_hook)
     _log(
         f"sandbox audit hook installed (allow_network={allow_network}, "
-        f"allow_subprocess={allow_subprocess}, strict_read={strict_read})"
+        f"allow_subprocess={allow_subprocess}, allow_native_ext={allow_native_ext}, "
+        f"isolation_tier={isolation_tier}, network_tier={network_isolation_tier}, strict_read={strict_read})"
     )
 
 

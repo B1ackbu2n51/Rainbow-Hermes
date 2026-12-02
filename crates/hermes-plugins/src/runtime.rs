@@ -63,11 +63,170 @@ pub enum BridgeError {
 /// Result type for per-call operations on a live runtime.
 pub type RuntimeResult<T> = std::result::Result<T, BridgeError>;
 
-/// RH-002: Sicherheits- & Isolations-Policy für Python-Plugin-Kindprozesse.
+/// RH43-04: Vertrauensstufe eines Python-Plugins für die OS-Sandbox-Durchsetzung.
 ///
-/// Kombiniert OS-Level-Isolation (Linux Landlock FS + ABI-v4-TCP-Sperre + `setpgid`/`RLIMIT_AS`,
-/// Windows `ChildJobGuard` mit RAM-/PID-/UI-Limits + `KILL_ON_JOB_CLOSE`, optional `bwrap`/
-/// `wsl_bwrap`/`docker`/`podman`) mit einem unveränderlichen PEP-578-Audit-Hook im Python-Shim
+/// Interne/gebündelte bzw. explizit per CLI (`plugins.trusted`) freigegebene Plugins erhalten
+/// `TrustedBuiltin`; alle externen/Drittanbieter-Plugins starten als `UntrustedThirdParty` und
+/// verlangen bei `allow_network = false` echte OS-seitige Netzwerkdurchsetzung (Namespace/Container
+/// oder Linux `seccomp-bpf` + Landlock v4 — nicht bloß den Python-PEP-578-Audit-Hook).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginTrustLevel {
+    /// Gebündeltes Erstpartei-Plugin oder explizit per CLI (`plugins.trusted`) vertrautes Plugin.
+    #[default]
+    TrustedBuiltin,
+    /// Externes/nicht vertrauenswürdiges Drittanbieter-Plugin.
+    UntrustedThirdParty,
+}
+
+impl PluginTrustLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedBuiltin => "trusted_builtin",
+            Self::UntrustedThirdParty => "untrusted_third_party",
+        }
+    }
+}
+
+/// RH43-04: Strukturierte, ehrliche Beschreibung der tatsächlich wirksamen Plugin-Isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginIsolationSummary {
+    pub isolation_tier: &'static str,
+    pub network_isolation_tier: &'static str,
+    pub os_network_enforced: bool,
+    pub restricted_token_applied: bool,
+}
+
+/// RH43-04: Reine, testbare Auswahl des stärksten verfügbaren Plugin-Sandbox-Backends (`auto`).
+pub fn select_plugin_sandbox_backend_from_availability(
+    is_windows: bool,
+    has_bwrap: bool,
+    has_wsl_bwrap: bool,
+    has_docker: bool,
+    has_podman: bool,
+    container_image: Option<&str>,
+) -> hermes_tools::sandbox::SandboxBackend {
+    use hermes_tools::sandbox::{SandboxBackend, validate_container_image};
+    let img = container_image
+        .and_then(|s| validate_container_image(s).ok())
+        .unwrap_or_else(|| "python:3.12-slim".to_string());
+    if !is_windows && has_bwrap {
+        return SandboxBackend::Bwrap;
+    }
+    if is_windows && has_wsl_bwrap {
+        return SandboxBackend::WslBwrap;
+    }
+    if has_docker {
+        return SandboxBackend::Docker(img);
+    }
+    if has_podman {
+        return SandboxBackend::Podman(img);
+    }
+    SandboxBackend::Os
+}
+
+/// RH43-04: Ermittelt automatisch das stärkste verfügbare Namespace-/Container-Backend auf diesem Host
+/// (`bwrap` unter Linux, `wsl_bwrap` unter Windows, sonst `docker`/`podman`, Fallback `Os`).
+/// Ergebnis der Host-Verfügbarkeit wird pro Prozess zwischengespeichert, damit wiederholte UI-/API-Abfragen
+/// keine wiederholten `wsl.exe`-Subprozesse auslösen.
+pub fn resolve_auto_plugin_sandbox_backend(
+    container_image: Option<&str>,
+) -> hermes_tools::sandbox::SandboxBackend {
+    static HOST_CAPS: std::sync::OnceLock<(bool, bool, bool, bool)> = std::sync::OnceLock::new();
+    let &(has_bwrap, has_wsl_bwrap, has_docker, has_podman) = HOST_CAPS.get_or_init(|| {
+        let binary_on_path = |names: &[&str]| -> bool {
+            let Some(path_var) = std::env::var_os("PATH") else {
+                return false;
+            };
+            for dir in std::env::split_paths(&path_var) {
+                for name in names {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let bwrap = cfg!(target_os = "linux") && binary_on_path(&["bwrap"]);
+        let wsl_bwrap = cfg!(windows)
+            && binary_on_path(&["wsl.exe"])
+            && {
+                let mut cmd = std::process::Command::new("wsl.exe");
+                cmd.args(["--exec", "which", "bwrap"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                cmd.status().is_ok_and(|s| s.success())
+            };
+        let docker = if cfg!(windows) {
+            binary_on_path(&["docker.exe"])
+        } else {
+            binary_on_path(&["docker"])
+        };
+        let podman = if cfg!(windows) {
+            binary_on_path(&["podman.exe"])
+        } else {
+            binary_on_path(&["podman"])
+        };
+        (bwrap, wsl_bwrap, docker, podman)
+    });
+    select_plugin_sandbox_backend_from_availability(
+        cfg!(windows),
+        has_bwrap,
+        has_wsl_bwrap,
+        has_docker,
+        has_podman,
+        container_image,
+    )
+}
+
+/// RH43-04: Parst `plugins.sandbox.backend` strikt fail-closed (inkl. `"auto"`).
+pub fn parse_plugin_sandbox_backend(
+    raw: &str,
+    container_image: Option<&str>,
+) -> Result<hermes_tools::sandbox::SandboxBackend> {
+    use hermes_tools::sandbox::{SandboxBackend, validate_container_image};
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "os" | "native" | "local" => Ok(SandboxBackend::Os),
+        "auto" => Ok(resolve_auto_plugin_sandbox_backend(container_image)),
+        "bwrap" | "bubblewrap" => Ok(SandboxBackend::Bwrap),
+        "wsl_bwrap" | "wsl-bwrap" => Ok(SandboxBackend::WslBwrap),
+        "docker" => {
+            let img = match container_image {
+                Some(s) if !s.trim().is_empty() => {
+                    validate_container_image(s).map_err(|e| anyhow!(e))?
+                }
+                _ => "python:3.12-slim".to_string(),
+            };
+            Ok(SandboxBackend::Docker(img))
+        }
+        "podman" => {
+            let img = match container_image {
+                Some(s) if !s.trim().is_empty() => {
+                    validate_container_image(s).map_err(|e| anyhow!(e))?
+                }
+                _ => "python:3.12-slim".to_string(),
+            };
+            Ok(SandboxBackend::Podman(img))
+        }
+        other => bail!(
+            "Fail-Closed (RH43-04): Unbekanntes plugins.sandbox.backend '{other}' — erlaubt sind: auto, os, bwrap, wsl_bwrap, docker, podman"
+        ),
+    }
+}
+
+/// RH-002 + RH43-04: Sicherheits- & Isolations-Policy für Python-Plugin-Kindprozesse.
+///
+/// Kombiniert OS-Level-Isolation (Linux Landlock FS + ABI-v4-TCP-Sperre + `seccomp-bpf`
+/// `AF_INET`/`AF_INET6`-Sperre + `setpgid`/`RLIMIT_AS`/`RLIMIT_NPROC`, Windows Zero-Race
+/// `CREATE_SUSPENDED` Restricted Token + `ChildJobGuard`, optional `bwrap`/`wsl_bwrap`/`docker`/`podman`)
+/// mit einem unveränderlichen PEP-578-Audit-Hook + Native-Extension-Loader-Guard im Python-Shim
 /// sowie einem strikt isolierten Pro-Plugin-Arbeitsverzeichnis.
 #[derive(Debug, Clone)]
 pub struct PluginSandboxPolicy {
@@ -81,7 +240,7 @@ pub struct PluginSandboxPolicy {
     pub allow_subprocess: bool,
     /// Interne Markierung, ob `allow_subprocess` explizit vom Aufrufer gesetzt wurde.
     pub(crate) allow_subprocess_explicit: bool,
-    /// RH-A03: Native FFI / `ctypes.dlopen` erlaubt (`false` als Default; aus Manifest-Capability `native_ext`/`ctypes`/`ffi` abgeleitet).
+    /// RH-A03 / RH43-04: Native FFI (`ctypes`/`cffi`/`.pyd`/`.so`) erlaubt (`false` als Default; aus Manifest-Capability `native_ext`/`ctypes`/`ffi` abgeleitet).
     pub allow_native_ext: bool,
     /// Interne Markierung, ob `allow_native_ext` explizit vom Aufrufer gesetzt wurde.
     pub(crate) allow_native_ext_explicit: bool,
@@ -104,6 +263,14 @@ pub struct PluginSandboxPolicy {
     pub backend: hermes_tools::sandbox::SandboxBackend,
     /// Im Strict-Profil (`security.profile=strict`) wird `Os` ohne volle Namespace-Isolation fail-closed abgelehnt.
     pub strict_profile: bool,
+    /// RH43-04: Vertrauensstufe (`TrustedBuiltin` vs. `UntrustedThirdParty`).
+    pub trust_level: PluginTrustLevel,
+    /// RH43-04: Verlangt bei `!allow_network` zwingend echte Netzwerk-Namespace-/Container-Isolation
+    /// und lehnt `Os` plattformübergreifend (auch auf Linux) fail-closed ab.
+    pub require_full_network_namespace: bool,
+    /// RH43-04: Explizites CLI-Opt-in (`plugins.sandbox.allow_untrusted_os_fallback=true`), falls ein
+    /// nicht vertrauenswürdiges Plugin ohne WSL-bwrap/Docker auf Windows gestartet werden soll.
+    pub allow_untrusted_os_fallback: bool,
 }
 
 impl Default for PluginSandboxPolicy {
@@ -125,6 +292,9 @@ impl Default for PluginSandboxPolicy {
             denied_paths: Vec::new(),
             backend: hermes_tools::sandbox::SandboxBackend::Os,
             strict_profile: false,
+            trust_level: PluginTrustLevel::TrustedBuiltin,
+            require_full_network_namespace: false,
+            allow_untrusted_os_fallback: false,
         }
     }
 }
@@ -200,30 +370,130 @@ impl PluginSandboxPolicy {
         self
     }
 
+    pub fn with_trust_level(mut self, trust_level: PluginTrustLevel) -> Self {
+        self.trust_level = trust_level;
+        self
+    }
+
+    pub fn with_require_full_network_namespace(mut self, require: bool) -> Self {
+        self.require_full_network_namespace = require;
+        self
+    }
+
+    pub fn with_allow_untrusted_os_fallback(mut self, allow: bool) -> Self {
+        self.allow_untrusted_os_fallback = allow;
+        self
+    }
+
     pub fn with_limits(mut self, max_memory_mb: Option<u64>, max_processes: Option<u32>) -> Self {
         self.max_memory_mb = max_memory_mb;
         self.max_processes = max_processes;
         self
     }
 
-    /// Validiert fail-closed, ob das konfigurierte Backend den Sicherheitsanforderungen genügt.
+    /// RH43-04: Berechnet die ehrliche, plattformspezifisch wirksame Isolations- & Netzwerktiefe.
+    pub fn effective_isolation_summary(&self) -> PluginIsolationSummary {
+        use hermes_tools::sandbox::SandboxBackend;
+        if !self.enabled {
+            return PluginIsolationSummary {
+                isolation_tier: "disabled",
+                network_isolation_tier: "disabled",
+                os_network_enforced: false,
+                restricted_token_applied: false,
+            };
+        }
+        let is_os = matches!(self.backend, SandboxBackend::Os);
+        let linux_ll = if cfg!(target_os = "linux") {
+            hermes_tools::sandbox::linux_landlock_abi_version()
+        } else {
+            None
+        };
+        let linux_seccomp =
+            cfg!(target_os = "linux") && hermes_tools::sandbox::linux_seccomp_net_filter_supported();
+        let restricted_token_applied =
+            cfg!(windows) && is_os && self.use_windows_restricted_token;
+
+        let isolation_tier = if !is_os {
+            "container_or_namespace"
+        } else if cfg!(target_os = "linux") {
+            if linux_ll.is_some_and(|v| v >= 4) && linux_seccomp {
+                "linux_landlock_v4_seccomp"
+            } else if linux_ll.is_some_and(|v| v >= 4) {
+                "linux_landlock_v4"
+            } else if linux_ll.is_some() {
+                "linux_landlock_v1"
+            } else {
+                "unix_rlimits"
+            }
+        } else if cfg!(windows) {
+            if self.use_windows_restricted_token {
+                "windows_restricted_token_job"
+            } else {
+                "windows_job_object"
+            }
+        } else {
+            "unix_rlimits"
+        };
+
+        let (network_isolation_tier, os_network_enforced) = if self.allow_network {
+            ("network_allowed", false)
+        } else if !is_os {
+            ("network_namespace", true)
+        } else if cfg!(target_os = "linux") && linux_seccomp && linux_ll.is_some_and(|v| v >= 4) {
+            ("linux_kernel_seccomp_landlock", true)
+        } else if cfg!(target_os = "linux") && linux_ll.is_some_and(|v| v >= 4) {
+            ("linux_landlock_tcp_only", false)
+        } else {
+            ("python_audit_hook_only", false)
+        };
+
+        PluginIsolationSummary {
+            isolation_tier,
+            network_isolation_tier,
+            os_network_enforced,
+            restricted_token_applied,
+        }
+    }
+
+    /// Validiert fail-closed, ob das konfigurierte Backend den Sicherheitsanforderungen genügt
+    /// (RH-002 + RH43-04: Strict-Profil, volle Netzwerk-Namespace-Anforderung und nicht
+    /// vertrauenswürdige Drittanbieter-Plugins ohne OS-seitige Netzwerksperre).
     pub fn validate(&self) -> Result<()> {
         if !self.enabled && self.strict_profile {
             bail!(
                 "Fail-Closed (RH-002): Plugin-Sandbox darf im Strict-Profil (security.profile=strict) nicht deaktiviert werden."
             );
         }
+        let rec = if cfg!(windows) {
+            "wsl_bwrap, docker oder podman"
+        } else {
+            "bwrap, docker oder podman"
+        };
         if self.strict_profile
             && matches!(self.backend, hermes_tools::sandbox::SandboxBackend::Os)
         {
-            let rec = if cfg!(windows) {
-                "wsl_bwrap oder docker"
-            } else {
-                "bwrap oder docker"
-            };
             bail!(
                 "Fail-Closed (RH-002): Plugin-Ausführung im Strict-Profil erfordert ein Namespace-/Container-Backend ({rec}), nicht 'os'."
             );
+        }
+        if self.enabled && matches!(self.backend, hermes_tools::sandbox::SandboxBackend::Os) {
+            if self.require_full_network_namespace && !self.allow_network {
+                bail!(
+                    "Fail-Closed (RH43-04): Angeforderte vollständige Netzwerk-Namespace-Isolation für Plugins lehnt das OS-Backend ab — bitte plugins.sandbox.backend auf {rec} setzen."
+                );
+            }
+            if self.trust_level == PluginTrustLevel::UntrustedThirdParty
+                && !self.allow_network
+                && !self.allow_untrusted_os_fallback
+            {
+                let summary = self.effective_isolation_summary();
+                if !summary.os_network_enforced {
+                    bail!(
+                        "Fail-Closed (RH43-04): Nicht vertrauenswürdiges Drittanbieter-Plugin ohne Netzwerk-Capability kann im nativen OS-Backend auf diesem Host nicht auf Betriebssystemebene netzwerkisoliert werden (aktuell nur '{}'). Bitte plugins.sandbox.backend auf {rec} setzen oder das Plugin explizit per CLI über plugins.trusted freigeben.",
+                        summary.network_isolation_tier
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -879,27 +1149,8 @@ impl ShimClient {
             .any(|(k, _)| k.eq_ignore_ascii_case("HERMES_HOME"));
         let debug_stderr = std::env::var_os("HERMES_PLUGIN_DEBUG_STDERR").is_some();
 
-        let isolation_tier: &'static str = if !policy.enabled {
-            "disabled"
-        } else if !matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) {
-            "container_or_namespace"
-        } else if cfg!(target_os = "linux") {
-            if hermes_tools::sandbox::linux_landlock_abi_version().is_some_and(|v| v >= 4) {
-                "linux_landlock_v4"
-            } else if hermes_tools::sandbox::linux_landlock_abi_version().is_some() {
-                "linux_landlock_v1"
-            } else {
-                "unix_rlimits"
-            }
-        } else if cfg!(windows) {
-            if policy.use_windows_restricted_token {
-                "windows_restricted_token_job"
-            } else {
-                "windows_job_object"
-            }
-        } else {
-            "unix_rlimits"
-        };
+        let iso = policy.effective_isolation_summary();
+        let isolation_tier = iso.isolation_tier;
 
         let mut env_pairs: Vec<(String, String)> = vec![
             ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
@@ -920,8 +1171,6 @@ impl ShimClient {
             }
         }
         if policy.enabled {
-            let restricted_flag =
-                cfg!(windows) && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) && policy.use_windows_restricted_token;
             env_pairs.extend([
                 ("HERMES_PLUGIN_SANDBOX_ACTIVE".to_string(), "1".to_string()),
                 (
@@ -941,8 +1190,20 @@ impl ShimClient {
                     isolation_tier.to_string(),
                 ),
                 (
+                    "HERMES_PLUGIN_SANDBOX_NETWORK_TIER".to_string(),
+                    iso.network_isolation_tier.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_OS_NET_ENFORCED".to_string(),
+                    if iso.os_network_enforced { "1" } else { "0" }.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_TRUST_LEVEL".to_string(),
+                    policy.trust_level.as_str().to_string(),
+                ),
+                (
                     "HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN".to_string(),
-                    if restricted_flag { "1" } else { "0" }.to_string(),
+                    if iso.restricted_token_applied { "1" } else { "0" }.to_string(),
                 ),
                 (
                     "HERMES_PLUGIN_SANDBOX_WORK_DIR".to_string(),

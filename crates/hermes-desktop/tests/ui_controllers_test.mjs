@@ -4053,6 +4053,56 @@ function loadController(ctx, filename) {
         assert.match(hubSrc, /data-cli-cmd="rusty_hermes config set permissions\.sandbox_backend wsl_bwrap"/, 'backend-hub.js must use rusty_hermes CLI for wsl_bwrap');
         assert.match(hubSrc, /data-cli-cmd="rusty_hermes config set security\.profile strict"/, 'backend-hub.js must offer rusty_hermes strict profile CLI');
     }
+
+    // 31j. RH43-04: Plugins UI renders honest color-coded isolation_tier & third-party trust badges (0 inline on*=)
+    {
+        const capCtx = createSandbox();
+        loadController(capCtx, 'capabilities-panel.js');
+        const capApi = capCtx.sandbox.HermesCapabilities;
+        assert.equal(typeof capApi.formatPluginIsolationBadge, 'function', 'formatPluginIsolationBadge must be exported');
+
+        const nsHtml = capApi.formatPluginIsolationBadge({
+            sandbox: {
+                isolation_tier: 'container_or_namespace',
+                network_isolation_tier: 'network_namespace',
+                os_network_enforced: true,
+                trust_level: 'trusted_builtin',
+            },
+        });
+        assert.match(nsHtml, /Namespace\/Container \(OS-Netzwerk\)/);
+        assert.doesNotMatch(nsHtml, /Drittanbieter/);
+        assert.doesNotMatch(nsHtml, /\son[a-z]+\s*=/i);
+
+        const linuxSeccompHtml = capApi.formatPluginIsolationBadge({
+            sandbox: {
+                isolation_tier: 'linux_landlock_v4_seccomp',
+                network_isolation_tier: 'linux_kernel_seccomp_landlock',
+                os_network_enforced: true,
+                trust_level: 'untrusted_third_party',
+            },
+        });
+        assert.match(linuxSeccompHtml, /Landlock v4 \+ Seccomp \(OS-Netzwerk\)/);
+        assert.match(linuxSeccompHtml, /Drittanbieter/);
+
+        const winOsHtml = capApi.formatPluginIsolationBadge({
+            sandbox: {
+                isolation_tier: 'windows_restricted_token_job',
+                network_isolation_tier: 'python_audit_hook_only',
+                os_network_enforced: false,
+                trust_level: 'untrusted_third_party',
+            },
+        });
+        assert.match(winOsHtml, /Restricted Token \+ Job \(kein OS-Net-NS\)/);
+        assert.match(winOsHtml, /Drittanbieter/);
+
+        const xssHtml = capApi.formatPluginIsolationBadge({
+            sandbox: {
+                isolation_tier: '<img src=x onerror=alert(1)>',
+                network_isolation_tier: 'custom',
+            },
+        });
+        assert.doesNotMatch(xssHtml, /<img/i, 'isolation_tier must be HTML-escaped');
+    }
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

@@ -1045,3 +1045,265 @@ def register(ctx):
 
     Ok(())
 }
+
+// 14. RH43-04: OS-level plugin network enforcement, trust-tier fail-closed validation,
+//     auto backend selection, and systematic native Python extension loader blocking
+//     (ExtensionFileLoader/.pyd/.so, _imp, _ctypes, cffi, os.add_dll_directory, mmap PROT_EXEC,
+//     plus live Linux kernel seccomp-bpf AF_INET/AF_INET6 UDP socket denial independent of Python).
+#[tokio::test]
+async fn rh43_04_plugin_enforces_os_network_policy_and_blocks_native_extension_loaders() -> Result<()> {
+    use hermes_plugins::runtime::{
+        PluginSandboxPolicy, PluginTrustLevel, parse_plugin_sandbox_backend,
+        select_plugin_sandbox_backend_from_availability,
+    };
+    use hermes_tools::sandbox::SandboxBackend;
+
+    // 1. Auto backend selection prefers strongest namespace/container backend per OS
+    assert_eq!(
+        select_plugin_sandbox_backend_from_availability(false, true, false, true, true, None),
+        SandboxBackend::Bwrap
+    );
+    assert_eq!(
+        select_plugin_sandbox_backend_from_availability(true, false, true, true, true, None),
+        SandboxBackend::WslBwrap
+    );
+    assert_eq!(
+        select_plugin_sandbox_backend_from_availability(true, false, false, true, true, Some("python:3.12-slim")),
+        SandboxBackend::Docker("python:3.12-slim".into())
+    );
+    assert_eq!(
+        select_plugin_sandbox_backend_from_availability(true, false, false, false, true, None),
+        SandboxBackend::Podman("python:3.12-slim".into())
+    );
+    assert_eq!(
+        select_plugin_sandbox_backend_from_availability(true, false, false, false, false, None),
+        SandboxBackend::Os
+    );
+
+    // 2. Strict fail-closed parsing for `plugins.sandbox.backend`
+    assert!(parse_plugin_sandbox_backend("bogus_typo", None).is_err());
+    assert_eq!(parse_plugin_sandbox_backend("bwrap", None)?, SandboxBackend::Bwrap);
+
+    // 3. `require_full_network_namespace = true` ALWAYS rejects `Os` when `allow_network = false` (even on Linux!)
+    let full_ns_os = PluginSandboxPolicy::default()
+        .with_allow_network(false)
+        .with_require_full_network_namespace(true);
+    let full_err = full_ns_os
+        .validate()
+        .expect_err("RH43-04: require_full_network_namespace must fail-closed on Os backend");
+    assert!(full_err.to_string().contains("RH43-04"), "{full_err}");
+    assert!(
+        full_ns_os
+            .clone()
+            .with_backend(SandboxBackend::Bwrap)
+            .validate()
+            .is_ok()
+    );
+
+    // 4. Untrusted third-party plugin on `Os` with `allow_network = false`:
+    //    - On Windows/non-Linux (no kernel network block): MUST fail-closed (`RH43-04`)
+    //    - With namespace/container backend (`wsl_bwrap`/`docker`/`bwrap`): ALWAYS passes
+    let untrusted_os = PluginSandboxPolicy::default()
+        .with_trust_level(PluginTrustLevel::UntrustedThirdParty)
+        .with_allow_network(false);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let untrusted_err = untrusted_os
+            .validate()
+            .expect_err("RH43-04: untrusted plugin without OS network enforcement must fail-closed on Windows Os");
+        assert!(untrusted_err.to_string().contains("RH43-04"), "{untrusted_err}");
+        assert!(
+            !untrusted_os.effective_isolation_summary().os_network_enforced
+        );
+        assert_eq!(
+            untrusted_os.effective_isolation_summary().network_isolation_tier,
+            "python_audit_hook_only"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if hermes_tools::sandbox::linux_seccomp_net_filter_supported()
+            && hermes_tools::sandbox::linux_landlock_abi_version().is_some_and(|v| v >= 4)
+        {
+            assert!(untrusted_os.validate().is_ok());
+            let sum = untrusted_os.effective_isolation_summary();
+            assert_eq!(sum.isolation_tier, "linux_landlock_v4_seccomp");
+            assert_eq!(sum.network_isolation_tier, "linux_kernel_seccomp_landlock");
+            assert!(sum.os_network_enforced);
+        }
+    }
+    assert!(
+        untrusted_os
+            .clone()
+            .with_backend(SandboxBackend::Docker("python:3.12-slim".into()))
+            .validate()
+            .is_ok()
+    );
+
+    // 5. Live Python bridge: verify systematic native extension blocking + honest capabilities()
+    //    + live Linux kernel seccomp-bpf socket() denial (UDP + IPv6) independent of Python audit hook!
+    let tmp = TempDir::new()?;
+    let plugin_src = r#"
+import importlib.machinery
+import importlib.util
+import os
+import socket
+
+def register(ctx):
+    def probe_native_loaders():
+        results = {}
+        for mod_name in ("_ctypes", "cffi", "_cffi_backend"):
+            try:
+                __import__(mod_name)
+                results[f"import_{mod_name}"] = "ALLOWED"
+            except PermissionError as e:
+                results[f"import_{mod_name}"] = f"BLOCKED:{e}"
+            except Exception as e:
+                results[f"import_{mod_name}"] = f"OTHER:{type(e).__name__}"
+
+        # Fake native extension placed inside plugin work_dir -> ExtensionFileLoader & _imp.create_dynamic MUST block
+        wd = os.environ.get("HERMES_PLUGIN_WORK_DIR", "")
+        ext_name = "evil_native.pyd" if os.name == "nt" else "evil_native.so"
+        fake_ext = os.path.join(wd, ext_name)
+        with open(fake_ext, "wb") as fh:
+            fh.write(b"NOT_A_REAL_BINARY")
+        try:
+            loader = importlib.machinery.ExtensionFileLoader("evil_native", fake_ext)
+            spec = importlib.util.spec_from_loader("evil_native", loader, origin=fake_ext)
+            loader.create_module(spec)
+            results["ext_loader_workdir"] = "ALLOWED"
+        except PermissionError as e:
+            results["ext_loader_workdir"] = f"BLOCKED:{e}"
+        except Exception as e:
+            results["ext_loader_workdir"] = f"OTHER:{type(e).__name__}:{e}"
+
+        # Direct `_imp.create_dynamic` bypass attempt (even though `_imp` is preloaded in sys.modules)
+        try:
+            import _imp
+            spec_dyn = importlib.machinery.ModuleSpec("evil_dyn", None, origin=fake_ext)
+            _imp.create_dynamic(spec_dyn)
+            results["imp_create_dynamic"] = "ALLOWED"
+        except PermissionError as e:
+            results["imp_create_dynamic"] = f"BLOCKED:{e}"
+        except Exception as e:
+            results["imp_create_dynamic"] = f"OTHER:{type(e).__name__}:{e}"
+
+        # Fake native extension inside plugin_dir -> ExtensionFileLoader MUST block
+        plug_ext = os.path.join(os.path.dirname(__file__), "bundled_evil" + (".pyd" if os.name == "nt" else ".so"))
+        try:
+            loader2 = importlib.machinery.ExtensionFileLoader("bundled_evil", plug_ext)
+            spec2 = importlib.util.spec_from_loader("bundled_evil", loader2, origin=plug_ext)
+            loader2.create_module(spec2)
+            results["ext_loader_plugindir"] = "ALLOWED"
+        except PermissionError as e:
+            results["ext_loader_plugindir"] = f"BLOCKED:{e}"
+        except Exception as e:
+            results["ext_loader_plugindir"] = f"OTHER:{type(e).__name__}:{e}"
+
+        if hasattr(os, "add_dll_directory"):
+            try:
+                h = os.add_dll_directory(wd)
+                h.close()
+                results["add_dll_directory"] = "ALLOWED"
+            except PermissionError as e:
+                results["add_dll_directory"] = f"BLOCKED:{e}"
+            except Exception as e:
+                results["add_dll_directory"] = f"OTHER:{type(e).__name__}"
+
+        try:
+            import mmap
+            if hasattr(mmap, "PROT_EXEC"):
+                try:
+                    m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+                    m.close()
+                    results["mmap_prot_exec"] = "ALLOWED"
+                except PermissionError as e:
+                    results["mmap_prot_exec"] = f"BLOCKED:{e}"
+        except Exception:
+            pass
+
+        return results
+
+    def probe_kernel_raw_udp_socket():
+        # Note: `socket.socket(AF_INET, SOCK_DGRAM)` does NOT trigger socket.connect/sendto audit hooks;
+        # on Linux, kernel seccomp-bpf blocks SYS_socket(AF_INET|AF_INET6) directly with EACCES!
+        out = {}
+        for key, fam in [("udp_v4_socket", socket.AF_INET), ("udp_v6_socket", socket.AF_INET6)]:
+            try:
+                s = socket.socket(fam, socket.SOCK_DGRAM)
+                s.close()
+                out[key] = "SOCKET_CREATED"
+            except PermissionError as e:
+                out[key] = f"KERNEL_EACCES:{e.errno}"
+            except OSError as e:
+                out[key] = f"OSERROR:{e.errno}"
+        return out
+
+    ctx.register_hook("probe_native_loaders", probe_native_loaders)
+    ctx.register_hook("probe_kernel_raw_udp_socket", probe_kernel_raw_udp_socket)
+"#;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "rh43_04_probe",
+        &[
+            ("plugin.yaml", "name: rh43_04_probe\nversion: 1.0.0\n"),
+            ("__init__.py", plugin_src),
+        ],
+    );
+    let cfg = ShimConfig::new(&plugin_dir, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let rt = hermes_plugins::runtime::PluginRuntime::spawn(&cfg).await?;
+
+    let caps = rt.capabilities().await?;
+    assert_eq!(caps["sandbox"]["native_ext_loader_guard"], true, "{caps}");
+    assert_eq!(caps["sandbox"]["trust_level"], "trusted_builtin", "{caps}");
+    assert!(
+        caps["sandbox"]["network_isolation_tier"].is_string(),
+        "capabilities must report network_isolation_tier: {caps}"
+    );
+
+    let res = rt.call_hook("probe_native_loaders", &json!({})).await?;
+    for key in [
+        "import__ctypes",
+        "import_cffi",
+        "import__cffi_backend",
+        "ext_loader_workdir",
+        "imp_create_dynamic",
+        "ext_loader_plugindir",
+    ] {
+        let val = res[key].as_str().unwrap_or("");
+        assert!(
+            val.starts_with("BLOCKED:"),
+            "RH43-04: {key} MUST be blocked with PermissionError, got: {res}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let dll_dir_res = res["add_dll_directory"].as_str().unwrap_or("");
+        assert!(
+            dll_dir_res.starts_with("BLOCKED:"),
+            "RH43-04: Windows os.add_dll_directory(work_dir) MUST be blocked, got: {res}"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mmap_res = res["mmap_prot_exec"].as_str().unwrap_or("");
+        assert!(
+            mmap_res.starts_with("BLOCKED:"),
+            "RH43-04: Linux mmap(PROT_EXEC) MUST be blocked without native_ext, got: {res}"
+        );
+        if hermes_tools::sandbox::linux_seccomp_net_filter_supported() {
+            assert_eq!(caps["sandbox"]["os_network_enforced"], true, "{caps}");
+            let ksock = rt.call_hook("probe_kernel_raw_udp_socket", &json!({})).await?;
+            for k in ["udp_v4_socket", "udp_v6_socket"] {
+                let v = ksock[k].as_str().unwrap_or("");
+                assert!(
+                    v.starts_with("KERNEL_EACCES:"),
+                    "RH43-04: Linux kernel seccomp-bpf MUST block raw {k} independent of Python audit hook, got: {ksock}"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
