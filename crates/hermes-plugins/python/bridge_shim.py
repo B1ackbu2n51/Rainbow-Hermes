@@ -187,6 +187,11 @@ def _install_sandbox_audit_hook() -> None:
 
     allow_network = os.environ.get("HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK", "0").strip() in ("1", "true", "yes")
     allow_subprocess = os.environ.get("HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS", "0").strip() in ("1", "true", "yes")
+    allow_native_ext = os.environ.get("HERMES_PLUGIN_SANDBOX_ALLOW_NATIVE_EXT", "0").strip() in ("1", "true", "yes")
+    isolation_tier = os.environ.get("HERMES_PLUGIN_SANDBOX_ISOLATION_TIER", "").strip() or (
+        "linux_landlock" if sys.platform.startswith("linux") else ("windows_job_object" if os.name == "nt" else "unix_rlimits")
+    )
+    restricted_token_applied = os.environ.get("HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN", "0").strip() in ("1", "true", "yes")
     work_dir_raw = os.environ.get("HERMES_PLUGIN_SANDBOX_WORK_DIR", "").strip()
     work_dir = _norm_sandbox_path(work_dir_raw) if work_dir_raw else ""
 
@@ -234,6 +239,9 @@ def _install_sandbox_audit_hook() -> None:
     for key in (
         "HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK",
         "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS",
+        "HERMES_PLUGIN_SANDBOX_ALLOW_NATIVE_EXT",
+        "HERMES_PLUGIN_SANDBOX_ISOLATION_TIER",
+        "HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN",
         "HERMES_PLUGIN_SANDBOX_ALLOWED_RO",
         "HERMES_PLUGIN_SANDBOX_EXTRA_RW",
         "HERMES_PLUGIN_SANDBOX_DENIED_ROOTS",
@@ -244,11 +252,21 @@ def _install_sandbox_audit_hook() -> None:
     ro_tuple = tuple(ro_roots)
     denied_tuple = tuple(denied_roots)
     nul_device = os.path.normcase(os.path.normpath(os.devnull))
+    runtime_lib_roots = tuple(
+        _norm_sandbox_path(r)
+        for r in {sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", "")}
+        if r
+    )
+    stdlib_dir = _norm_sandbox_path(os.path.dirname(os.__file__))
 
     STATE["sandbox"] = {
         "active": True,
         "allow_network": allow_network,
         "allow_subprocess": allow_subprocess,
+        "allow_native_ext": allow_native_ext,
+        "isolation_tier": isolation_tier,
+        "restricted_token_applied": restricted_token_applied,
+        "pep578_defense_in_depth": True,
         "work_dir": work_dir,
         "strict_read": strict_read,
     }
@@ -317,6 +335,61 @@ def _install_sandbox_audit_hook() -> None:
                 raise PermissionError(
                     f"Plugin sandbox (RH-002): subprocess operation '{event}' denied (manifest lacks 'subprocess' capability)"
                 )
+            if not allow_native_ext and event == "ctypes.dlopen":
+                lib_arg = args[0] if args else None
+                lib_str = "" if lib_arg is None else (os.fsdecode(lib_arg) if isinstance(lib_arg, bytes) else str(lib_arg))
+                # Allow CPython's own `import ctypes` module init (`ctypes/__init__.py` <module> setting
+                # up pythonapi), internal stdlib / site-packages wheel DLL loading (e.g. uuid, numpy),
+                # and the read-only host `hermes_dir_acl.py` elevation check (outside plugin_dir/work_dir),
+                # while blocking direct ctypes.CDLL / WinDLL / PyDLL / _ctypes.dlopen calls from plugin code.
+                caller_in_trusted_runtime = False
+                is_ctypes_module_init = False
+                is_host_dir_acl = False
+                plugin_root_norm = _norm_sandbox_path(STATE["plugin_dir"]) if STATE.get("plugin_dir") else ""
+                try:
+                    frame = sys._getframe(1)
+                    while frame is not None:
+                        fname = frame.f_code.co_filename or ""
+                        if fname.startswith("<frozen"):
+                            frame = frame.f_back
+                            continue
+                        if fname.startswith("<"):
+                            # `<string>` / dynamic exec is never trusted for native FFI
+                            caller_in_trusted_runtime = False
+                            break
+                        nf = _norm_sandbox_path(fname)
+                        in_ctypes_pkg = (
+                            _path_is_within(nf, stdlib_dir)
+                            and (os.sep + "ctypes" + os.sep in nf or nf.endswith(os.sep + "ctypes.py"))
+                        )
+                        if in_ctypes_pkg:
+                            if frame.f_code.co_name == "<module>":
+                                is_ctypes_module_init = True
+                                break
+                            frame = frame.f_back
+                            continue
+                        if _path_is_within(nf, stdlib_dir) or any(_path_is_within(nf, r) for r in runtime_lib_roots):
+                            caller_in_trusted_runtime = True
+                        elif (
+                            os.path.basename(nf).lower() == "hermes_dir_acl.py"
+                            and any(_path_is_within(nf, r) for r in ro_tuple)
+                            and not any(_path_is_within(nf, r) for r in rw_tuple)
+                            and (not plugin_root_norm or not _path_is_within(nf, plugin_root_norm))
+                        ):
+                            is_host_dir_acl = True
+                        break
+                except Exception:
+                    caller_in_trusted_runtime = False
+                if not is_ctypes_module_init and not caller_in_trusted_runtime and not is_host_dir_acl:
+                    raise PermissionError(
+                        f"Plugin sandbox (RH-A03): ctypes.dlopen({lib_str!r}) denied (manifest lacks 'native_ext' capability)"
+                    )
+                if not is_ctypes_module_init and not is_host_dir_acl and lib_str and (os.sep in lib_str or "/" in lib_str or "\\" in lib_str):
+                    norm_lib = _norm_sandbox_path(lib_str)
+                    if not any(_path_is_within(norm_lib, r) for r in runtime_lib_roots):
+                        raise PermissionError(
+                            f"Plugin sandbox (RH-A03): ctypes.dlopen outside Python runtime denied ({lib_str!r})"
+                        )
             if event == "open" and len(args) >= 2:
                 path_arg, mode_arg = args[0], args[1]
                 mode_str = str(mode_arg or "")

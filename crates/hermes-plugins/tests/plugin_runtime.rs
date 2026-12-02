@@ -883,6 +883,12 @@ async fn sec_705_plugin_without_network_capability_blocked_and_allowed_with_capa
         .call_hook("tcp_connect", &json!({"host": "127.0.0.1", "port": port}))
         .await?;
     assert_eq!(res, json!("connected"));
+    for _ in 0..20 {
+        if hits.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "SEC-705 positive control: plugin with network capability must reach TCP listener"
@@ -923,5 +929,119 @@ async fn sec_705_plugin_without_network_capability_blocked_and_allowed_with_capa
     assert!(docker_args.contains(&"--cap-drop=ALL".to_string()), "{docker_args:?}");
 
     srv.abort();
+    Ok(())
+}
+
+// 13. RH-A03: Windows Restricted Token on Python plugins + ctypes.dlopen untrusted-DLL guard
+//     + honest isolation posture in capabilities().
+#[tokio::test]
+async fn rh_a03_plugin_uses_windows_restricted_token_and_blocks_ctypes_dlopen() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let plugin_src = r#"
+import ctypes
+
+def register(ctx):
+    def try_ctypes_self():
+        try:
+            ctypes.CDLL(None)
+            return "ALLOWED"
+        except PermissionError as e:
+            return f"BLOCKED:{e}"
+        except Exception as e:
+            return f"OTHER:{type(e).__name__}:{e}"
+
+    def try_ctypes_syslib():
+        try:
+            import os
+            if os.name == "nt":
+                ctypes.WinDLL("kernel32.dll")
+            else:
+                ctypes.CDLL("libc.so.6")
+            return "ALLOWED"
+        except PermissionError as e:
+            return f"BLOCKED:{e}"
+        except Exception as e:
+            return f"OTHER:{type(e).__name__}:{e}"
+
+    def try_os_fork():
+        import os
+        if not hasattr(os, "fork"):
+            return "NO_FORK_ON_OS"
+        try:
+            pid = os.fork()
+            if pid == 0:
+                os._exit(0)
+            os.waitpid(pid, 0)
+            return "ALLOWED"
+        except PermissionError as e:
+            return f"BLOCKED:{e}"
+
+    ctx.register_hook("try_ctypes_self", try_ctypes_self)
+    ctx.register_hook("try_ctypes_syslib", try_ctypes_syslib)
+    ctx.register_hook("try_os_fork", try_os_fork)
+"#;
+    let plugin_dir = write_plugin(
+        tmp.path(),
+        "ffi_probe",
+        &[
+            ("plugin.yaml", "name: ffi_probe\nversion: 1.0.0\n"),
+            ("__init__.py", plugin_src),
+        ],
+    );
+
+    let cfg = ShimConfig::new(&plugin_dir, "general")
+        .with_timeouts(HANDSHAKE_HEADROOM, Duration::from_secs(10));
+    let rt = hermes_plugins::runtime::PluginRuntime::spawn(&cfg).await?;
+
+    // 1. Capabilities must honestly report isolation_tier, pep578_defense_in_depth & Windows Restricted Token.
+    let caps = rt.capabilities().await?;
+    assert_eq!(caps["sandbox"]["active"], true, "caps: {caps}");
+    assert_eq!(caps["sandbox"]["pep578_defense_in_depth"], true, "caps: {caps}");
+    assert_eq!(caps["sandbox"]["allow_native_ext"], false, "caps: {caps}");
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            caps["sandbox"]["restricted_token_applied"], true,
+            "RH-A03: Windows Python plugin MUST run under CreateRestrictedToken: {caps}"
+        );
+        assert_eq!(
+            caps["sandbox"]["isolation_tier"], "windows_restricted_token_job",
+            "caps: {caps}"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let tier = caps["sandbox"]["isolation_tier"].as_str().unwrap_or("");
+        assert!(
+            tier.starts_with("linux_landlock") || tier == "unix_rlimits",
+            "unexpected Linux isolation_tier: {caps}"
+        );
+    }
+
+    // 2. Direct ctypes.dlopen calls from plugin code MUST be blocked with PermissionError (RH-A03).
+    let res_sys = rt.call_hook("try_ctypes_syslib", &json!({})).await?;
+    let res_sys_str = res_sys.as_str().unwrap_or("");
+    assert!(
+        res_sys_str.starts_with("BLOCKED:"),
+        "RH-A03: ctypes.dlopen of OS library from plugin MUST be blocked, got: {res_sys_str}"
+    );
+
+    #[cfg(unix)]
+    {
+        let res_self = rt.call_hook("try_ctypes_self", &json!({})).await?;
+        let res_self_str = res_self.as_str().unwrap_or("");
+        assert!(
+            res_self_str.starts_with("BLOCKED:"),
+            "RH-A03: ctypes.CDLL(None) from plugin MUST be blocked, got: {res_self_str}"
+        );
+
+        let res_fork = rt.call_hook("try_os_fork", &json!({})).await?;
+        let res_fork_str = res_fork.as_str().unwrap_or("");
+        assert!(
+            res_fork_str.starts_with("BLOCKED:"),
+            "RH-A05: os.fork() from plugin without subprocess capability MUST be blocked, got: {res_fork_str}"
+        );
+    }
+
     Ok(())
 }

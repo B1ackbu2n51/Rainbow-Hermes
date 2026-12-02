@@ -81,6 +81,13 @@ pub struct PluginSandboxPolicy {
     pub allow_subprocess: bool,
     /// Interne Markierung, ob `allow_subprocess` explizit vom Aufrufer gesetzt wurde.
     pub(crate) allow_subprocess_explicit: bool,
+    /// RH-A03: Native FFI / `ctypes.dlopen` erlaubt (`false` als Default; aus Manifest-Capability `native_ext`/`ctypes`/`ffi` abgeleitet).
+    pub allow_native_ext: bool,
+    /// Interne Markierung, ob `allow_native_ext` explizit vom Aufrufer gesetzt wurde.
+    pub(crate) allow_native_ext_explicit: bool,
+    /// RH-A03 (Windows): Startet Python-Plugins im `Os`-Backend per `CreateRestrictedToken` +
+    /// `CreateProcessAsUserW` (deaktivierte Privilegien & Admin-SID + Zero-Race-`ChildJobGuard`).
+    pub use_windows_restricted_token: bool,
     /// Speicherlimit in MiB (Windows Job Object / Unix `RLIMIT_AS`, Default `Some(1024)`).
     pub max_memory_mb: Option<u64>,
     /// Prozesslimit (Windows Job Object `ActiveProcessLimit`, Default `Some(16)`).
@@ -107,6 +114,9 @@ impl Default for PluginSandboxPolicy {
             allow_network_explicit: false,
             allow_subprocess: false,
             allow_subprocess_explicit: false,
+            allow_native_ext: false,
+            allow_native_ext_explicit: false,
+            use_windows_restricted_token: true,
             max_memory_mb: Some(1024),
             max_processes: Some(16),
             work_dir: None,
@@ -130,6 +140,8 @@ impl PluginSandboxPolicy {
             allow_network_explicit: true,
             allow_subprocess: manifest.allows_subprocess(),
             allow_subprocess_explicit: true,
+            allow_native_ext: manifest.allows_native_ext(),
+            allow_native_ext_explicit: true,
             work_dir,
             ..Self::default()
         }
@@ -144,6 +156,17 @@ impl PluginSandboxPolicy {
     pub fn with_allow_subprocess(mut self, allow: bool) -> Self {
         self.allow_subprocess = allow;
         self.allow_subprocess_explicit = true;
+        self
+    }
+
+    pub fn with_allow_native_ext(mut self, allow: bool) -> Self {
+        self.allow_native_ext = allow;
+        self.allow_native_ext_explicit = true;
+        self
+    }
+
+    pub fn with_windows_restricted_token(mut self, enable: bool) -> Self {
+        self.use_windows_restricted_token = enable;
         self
     }
 
@@ -223,6 +246,9 @@ impl PluginSandboxPolicy {
             }
             if !resolved.allow_subprocess_explicit {
                 resolved.allow_subprocess = parsed.manifest.allows_subprocess();
+            }
+            if !resolved.allow_native_ext_explicit {
+                resolved.allow_native_ext = parsed.manifest.allows_native_ext();
             }
         } else if !resolved.allow_network_explicit
             && matches!(kind, "model-provider" | "platform-adapter" | "platform")
@@ -329,12 +355,76 @@ impl ShimConfig {
     }
 }
 
+enum ShimStdin {
+    Child(tokio::process::ChildStdin),
+    #[cfg(windows)]
+    RestrictedPipe(tokio::fs::File),
+}
+
+impl tokio::io::AsyncWrite for ShimStdin {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Child(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            Self::RestrictedPipe(f) => std::pin::Pin::new(f).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Child(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            Self::RestrictedPipe(f) => std::pin::Pin::new(f).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Child(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            Self::RestrictedPipe(f) => std::pin::Pin::new(f).poll_shutdown(cx),
+        }
+    }
+}
+
+enum ShimStdout {
+    Child(tokio::process::ChildStdout),
+    #[cfg(windows)]
+    RestrictedPipe(tokio::fs::File),
+}
+
+impl tokio::io::AsyncRead for ShimStdout {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Child(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            Self::RestrictedPipe(f) => std::pin::Pin::new(f).poll_read(cx, buf),
+        }
+    }
+}
+
 /// Client for one running bridge-shim process. Not `Clone`; wrap in [`PluginRuntime`] to share.
 pub struct ShimClient {
     child: Option<Child>,
+    #[cfg(windows)]
+    restricted_child: Option<hermes_tools::sandbox::win_restricted_token::PipedRestrictedChild>,
     child_pid: Option<u32>,
-    stdin: Option<tokio::process::ChildStdin>,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stdin: Option<ShimStdin>,
+    reader: tokio::io::BufReader<ShimStdout>,
     next_id: u64,
     info: Value,
     dead_reason: Option<String>,
@@ -806,6 +896,160 @@ impl ShimClient {
                 && !plugin_dir.is_some_and(|p| canonical_or_owned(p).starts_with(&dc))
         });
 
+        let caller_sets_hermes_home = envs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("HERMES_HOME"));
+        let debug_stderr = std::env::var_os("HERMES_PLUGIN_DEBUG_STDERR").is_some();
+
+        let isolation_tier: &'static str = if !policy.enabled {
+            "disabled"
+        } else if !matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) {
+            "container_or_namespace"
+        } else if cfg!(target_os = "linux") {
+            if hermes_tools::sandbox::linux_landlock_abi_version().is_some_and(|v| v >= 4) {
+                "linux_landlock_v4"
+            } else if hermes_tools::sandbox::linux_landlock_abi_version().is_some() {
+                "linux_landlock_v1"
+            } else {
+                "unix_rlimits"
+            }
+        } else if cfg!(windows) {
+            if policy.use_windows_restricted_token {
+                "windows_restricted_token_job"
+            } else {
+                "windows_job_object"
+            }
+        } else {
+            "unix_rlimits"
+        };
+
+        let mut env_pairs: Vec<(String, String)> = vec![
+            ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
+            ("HERMES_PLUGIN_WORK_DIR".to_string(), work_dir.to_string_lossy().to_string()),
+            ("TEMP".to_string(), work_tmp.to_string_lossy().to_string()),
+            ("TMP".to_string(), work_tmp.to_string_lossy().to_string()),
+            ("TMPDIR".to_string(), work_tmp.to_string_lossy().to_string()),
+        ];
+        if !cfg!(windows) {
+            env_pairs.push(("HOME".to_string(), work_dir.to_string_lossy().to_string()));
+        }
+        if !caller_sets_hermes_home {
+            env_pairs.push(("HERMES_HOME".to_string(), work_dir.to_string_lossy().to_string()));
+        }
+        for (key, value) in envs {
+            if !is_blocked_plugin_override_env(key) {
+                env_pairs.push((key.clone(), value.clone()));
+            }
+        }
+        if policy.enabled {
+            let restricted_flag =
+                cfg!(windows) && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os) && policy.use_windows_restricted_token;
+            env_pairs.extend([
+                ("HERMES_PLUGIN_SANDBOX_ACTIVE".to_string(), "1".to_string()),
+                (
+                    "HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK".to_string(),
+                    if policy.allow_network { "1" } else { "0" }.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS".to_string(),
+                    if policy.allow_subprocess { "1" } else { "0" }.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_ALLOW_NATIVE_EXT".to_string(),
+                    if policy.allow_native_ext { "1" } else { "0" }.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_ISOLATION_TIER".to_string(),
+                    isolation_tier.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_RESTRICTED_TOKEN".to_string(),
+                    if restricted_flag { "1" } else { "0" }.to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_WORK_DIR".to_string(),
+                    work_dir.to_string_lossy().to_string(),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_ALLOWED_RO".to_string(),
+                    join_path_list(&allowed_ro),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_EXTRA_RW".to_string(),
+                    join_path_list(&policy.extra_rw_dirs),
+                ),
+                (
+                    "HERMES_PLUGIN_SANDBOX_DENIED_ROOTS".to_string(),
+                    join_path_list(&denied_roots),
+                ),
+            ]);
+        }
+
+        // RH-A03 (Windows): Spawn Python plugins under a real Win32 Restricted Token
+        // (`CreateRestrictedToken` + `CreateProcessAsUserW` + Zero-Race `ChildJobGuard`).
+        #[cfg(windows)]
+        if policy.enabled
+            && matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
+            && policy.use_windows_restricted_token
+        {
+            let limits = hermes_tools::sandbox::SandboxLimits {
+                max_memory_mb: policy.max_memory_mb,
+                max_processes: policy.max_processes,
+                sandbox_mode: Some("project".to_string()),
+                project_dir: Some(work_dir.clone()),
+                allow_network: policy.allow_network,
+                windows_restricted_token: true,
+                ..Default::default()
+            };
+            let mut rchild = hermes_tools::sandbox::win_restricted_token::spawn_piped_restricted_process(
+                &interpreter.to_string_lossy(),
+                &[shim.to_string_lossy().to_string()],
+                Some(&work_dir),
+                &env_pairs,
+                debug_stderr,
+                &limits,
+                false,
+            )
+            .with_context(|| {
+                format!(
+                    "Fail-Closed (RH-A03): failed to spawn restricted-token Python bridge: {}",
+                    interpreter.display()
+                )
+            })?;
+            let child_pid = Some(rchild.pid);
+            let stdin_std = rchild.stdin.take().context("restricted bridge stdin missing")?;
+            let stdout_std = rchild.stdout.take().context("restricted bridge stdout missing")?;
+            tracing::info!(
+                target: "hermes_plugins.sandbox",
+                pid = ?child_pid,
+                backend = ?policy.backend,
+                isolation_tier,
+                restricted_token = true,
+                admin_sid_disabled = rchild.token_report.admin_sid_disabled,
+                privileges_before = rchild.token_report.privilege_count_before,
+                privileges_after = rchild.token_report.privilege_count_after,
+                allow_network = policy.allow_network,
+                allow_subprocess = policy.allow_subprocess,
+                allow_native_ext = policy.allow_native_ext,
+                work_dir = %work_dir.display(),
+                "Spawned Windows restricted-token Python plugin bridge"
+            );
+            return Ok(Self {
+                child: None,
+                restricted_child: Some(rchild),
+                child_pid,
+                stdin: Some(ShimStdin::RestrictedPipe(tokio::fs::File::from_std(stdin_std))),
+                reader: tokio::io::BufReader::new(ShimStdout::RestrictedPipe(
+                    tokio::fs::File::from_std(stdout_std),
+                )),
+                next_id: 1,
+                info: Value::Null,
+                dead_reason: None,
+                job_guard: None,
+                ephemeral_work_dir,
+            });
+        }
+
         let mut cmd = if policy.enabled
             && !matches!(policy.backend, hermes_tools::sandbox::SandboxBackend::Os)
         {
@@ -834,7 +1078,7 @@ impl ShimClient {
             c
         };
 
-        let stderr_cfg = if std::env::var_os("HERMES_PLUGIN_DEBUG_STDERR").is_some() {
+        let stderr_cfg = if debug_stderr {
             Stdio::inherit()
         } else {
             Stdio::null()
@@ -845,42 +1089,8 @@ impl ShimClient {
             .current_dir(&work_dir);
         sanitize_plugin_child_env(&mut cmd);
 
-        // Isolated environment defaults (prevent leaking host HERMES_HOME or polluting plugin dir with .pyc)
-        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("HERMES_PLUGIN_WORK_DIR", &work_dir)
-            .env("TEMP", &work_tmp)
-            .env("TMP", &work_tmp)
-            .env("TMPDIR", &work_tmp);
-        if !cfg!(windows) {
-            cmd.env("HOME", &work_dir);
-        }
-        let caller_sets_hermes_home = envs
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("HERMES_HOME"));
-        if !caller_sets_hermes_home {
-            cmd.env("HERMES_HOME", &work_dir);
-        }
-
-        for (key, value) in envs {
-            if !is_blocked_plugin_override_env(key) {
-                cmd.env(key, value);
-            }
-        }
-
-        if policy.enabled {
-            cmd.env("HERMES_PLUGIN_SANDBOX_ACTIVE", "1")
-                .env(
-                    "HERMES_PLUGIN_SANDBOX_ALLOW_NETWORK",
-                    if policy.allow_network { "1" } else { "0" },
-                )
-                .env(
-                    "HERMES_PLUGIN_SANDBOX_ALLOW_SUBPROCESS",
-                    if policy.allow_subprocess { "1" } else { "0" },
-                )
-                .env("HERMES_PLUGIN_SANDBOX_WORK_DIR", &work_dir)
-                .env("HERMES_PLUGIN_SANDBOX_ALLOWED_RO", join_path_list(&allowed_ro))
-                .env("HERMES_PLUGIN_SANDBOX_EXTRA_RW", join_path_list(&policy.extra_rw_dirs))
-                .env("HERMES_PLUGIN_SANDBOX_DENIED_ROOTS", join_path_list(&denied_roots));
+        for (k, v) in &env_pairs {
+            cmd.env(k, v);
         }
 
         // Apply OS-level sandbox before spawn (Unix: setpgid + RLIMIT_AS + RLIMIT_NPROC + Linux
@@ -953,9 +1163,11 @@ impl ShimClient {
             target: "hermes_plugins.sandbox",
             pid = ?child_pid,
             backend = ?policy.backend,
+            isolation_tier,
             sandbox_enabled = policy.enabled,
             allow_network = policy.allow_network,
             allow_subprocess = policy.allow_subprocess,
+            allow_native_ext = policy.allow_native_ext,
             max_memory_mb = ?policy.max_memory_mb,
             max_processes = ?policy.max_processes,
             work_dir = %work_dir.display(),
@@ -966,9 +1178,11 @@ impl ShimClient {
         let stdout = child.stdout.take().context("bridge stdout not piped")?;
         Ok(Self {
             child: Some(child),
+            #[cfg(windows)]
+            restricted_child: None,
             child_pid,
-            stdin: Some(stdin),
-            reader: tokio::io::BufReader::new(stdout),
+            stdin: Some(ShimStdin::Child(stdin)),
+            reader: tokio::io::BufReader::new(ShimStdout::Child(stdout)),
             next_id: 1,
             info: Value::Null,
             dead_reason: None,
@@ -1074,7 +1288,13 @@ impl ShimClient {
                             Some(code) => format!("exit status {code}"),
                             None => format!("terminated by signal ({status})"),
                         };
-                    } // process somehow lingers — keep "stdout closed"
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref rchild) = self.restricted_child
+                        && let Some(code) = rchild.wait_exit_code(2000)
+                    {
+                        detail = format!("exit status {code}");
+                    }
                     self.mark_dead(&detail);
                     return Err(BridgeError::Crashed { reason: detail });
                 }
@@ -1117,11 +1337,19 @@ impl ShimClient {
             tracing::warn!(target: "hermes_plugins.runtime", "Bridge-Prozess beendet: {reason}");
             self.dead_reason = Some(reason.to_string());
         }
+        self.stdin = None;
         if let Some(pid) = self.child_pid {
             let _ = hermes_tools::sandbox::kill_process_group(pid);
         }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
+        }
+        #[cfg(windows)]
+        {
+            if let Some(rchild) = self.restricted_child.take() {
+                rchild.terminate();
+                drop(rchild);
+            }
         }
         self.job_guard = None;
     }
@@ -1129,11 +1357,19 @@ impl ShimClient {
 
 impl Drop for ShimClient {
     fn drop(&mut self) {
+        self.stdin = None;
         if let Some(pid) = self.child_pid {
             let _ = hermes_tools::sandbox::kill_process_group(pid);
         }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
+        }
+        #[cfg(windows)]
+        {
+            if let Some(rchild) = self.restricted_child.take() {
+                rchild.terminate();
+                drop(rchild);
+            }
         }
         self.job_guard = None;
         if let Some(ref eph) = self.ephemeral_work_dir {

@@ -540,6 +540,14 @@ impl PluginManifest {
             .iter()
             .any(|c| matches!(c.as_str(), "filesystem" | "fs_write" | "disk_write" | "storage"))
     }
+
+    /// RH-A03 (Least Privilege): True, wenn das Manifest explizit native FFI / `ctypes.dlopen`
+    /// (`native_ext` / `ctypes` / `ffi`) anfordert.
+    pub fn allows_native_ext(&self) -> bool {
+        self.normalized_capabilities()
+            .iter()
+            .any(|c| matches!(c.as_str(), "native_ext" | "ctypes" | "ffi"))
+    }
 }
 
 /// The six plugin kind families this port distinguishes (upstream discovery systems).

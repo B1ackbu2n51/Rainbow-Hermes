@@ -961,6 +961,11 @@ pub mod win_restricted_token {
 
     const HANDLE_FLAG_INHERIT_MASK: u32 = 0x0000_0001;
     const WAIT_TIMEOUT_CODE: u32 = 0x0000_0102;
+    const STILL_ACTIVE_CODE: u32 = 259;
+    const STD_ERROR_HANDLE_ID: u32 = 0xFFFF_FFF4; // (DWORD)-12
+    const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+    const FILE_SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
+    const OPEN_EXISTING_DISP: u32 = 3;
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -978,6 +983,16 @@ pub mod win_restricted_token {
             n_size: u32,
         ) -> i32;
         fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
     }
 
     #[link(name = "advapi32")]
@@ -1278,6 +1293,201 @@ pub mod win_restricted_token {
             timed_out,
             token_report,
             job_assigned,
+        })
+    }
+
+    /// RH-A03: Laufender, dauerhafter Windows-Kindprozess unter `CreateRestrictedToken` +
+    /// `CreateProcessAsUserW` + fail-closed `ChildJobGuard` mit offenen Stdin/Stdout-Pipes
+    /// (z. B. für langlebige Python-Plugin-Bridges).
+    pub struct PipedRestrictedChild {
+        process: OwnedTokenHandle,
+        pub pid: u32,
+        pub stdin: Option<std::fs::File>,
+        pub stdout: Option<std::fs::File>,
+        pub job_guard: super::ChildJobGuard,
+        pub token_report: RestrictedTokenReport,
+    }
+
+    unsafe impl Send for PipedRestrictedChild {}
+
+    impl PipedRestrictedChild {
+        /// Fragt nicht-blockierend den Exit-Code des Kindprozesses ab (`None` wenn noch aktiv).
+        pub fn try_exit_code(&self) -> Option<i32> {
+            use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+            let mut raw: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut raw) };
+            if ok == 0 || raw == STILL_ACTIVE_CODE {
+                None
+            } else {
+                Some(raw as i32)
+            }
+        }
+
+        /// Wartet kurz auf das Prozessende und liefert den Exit-Code (falls innerhalb `timeout_ms` beendet).
+        pub fn wait_exit_code(&self, timeout_ms: u32) -> Option<i32> {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let _ = unsafe { WaitForSingleObject(self.process.raw(), timeout_ms) };
+            self.try_exit_code()
+        }
+
+        /// Beendet den eingeschränkten Kindprozess sofort.
+        pub fn terminate(&self) {
+            use windows_sys::Win32::System::Threading::TerminateProcess;
+            unsafe {
+                TerminateProcess(self.process.raw(), 1);
+            }
+        }
+    }
+
+    impl Drop for PipedRestrictedChild {
+        fn drop(&mut self) {
+            self.stdin = None;
+            self.stdout = None;
+            self.terminate();
+            // `job_guard` schließt beim Drop das Job Object (`KILL_ON_JOB_CLOSE`) und räumt den gesamten Prozessbaum ab.
+        }
+    }
+
+    /// RH-A03: Startet einen langlebigen Windows-Kindprozess (z. B. `python.exe bridge_shim.py`)
+    /// mit echtem Restricted Token (`CreateRestrictedToken` + `CreateProcessAsUserW`),
+    /// Zero-Race-`ChildJobGuard` (`CREATE_SUSPENDED` vor `ResumeThread`) und offenen Stdin/Stdout-Pipes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_piped_restricted_process(
+        program: &str,
+        args: &[String],
+        working_dir: Option<&std::path::Path>,
+        env_overrides: &[(String, String)],
+        inherit_stderr: bool,
+        limits: &super::SandboxLimits,
+        low_integrity: bool,
+    ) -> std::io::Result<PipedRestrictedChild> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+        };
+
+        let (raw_token, token_report) = create_restricted_token(low_integrity)?;
+        let token_guard = OwnedTokenHandle::from_raw(raw_token)
+            .ok_or_else(|| std::io::Error::other("CreateRestrictedToken returned invalid handle"))?;
+
+        let job_guard = super::ChildJobGuard::try_new(limits).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Fail-Closed (RH-A02/RH-A03): ChildJobGuard creation failed: {e}"),
+            )
+        })?;
+
+        let (stdin_read, stdin_write) = create_pipe_pair(true, false)?;
+        let (stdout_read, stdout_write) = create_pipe_pair(false, true)?;
+
+        let stderr_nul_guard = if !inherit_stderr {
+            let nul_w: Vec<u16> = "NUL".encode_utf16().chain(std::iter::once(0)).collect();
+            let sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: std::ptr::null_mut(),
+                b_inherit_handle: 1,
+            };
+            let h = unsafe {
+                CreateFileW(
+                    nul_w.as_ptr(),
+                    GENERIC_WRITE_ACCESS,
+                    FILE_SHARE_RW,
+                    &sa,
+                    OPEN_EXISTING_DISP,
+                    0,
+                    0,
+                )
+            };
+            Some(
+                OwnedTokenHandle::from_raw(h)
+                    .ok_or_else(std::io::Error::last_os_error)?,
+            )
+        } else {
+            None
+        };
+        let stderr_handle = if let Some(ref g) = stderr_nul_guard {
+            g.raw()
+        } else {
+            unsafe { GetStdHandle(STD_ERROR_HANDLE_ID) }
+        };
+
+        let mut cmd_wide = build_windows_command_line(program, args);
+        let env_block = build_sanitized_env_block_with_overrides(env_overrides);
+        let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
+            let clean = super::strip_verbatim_prefix(p);
+            clean.encode_utf16().chain(std::iter::once(0)).collect()
+        });
+        let cwd_ptr = cwd_wide
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read.raw();
+        si.hStdOutput = stdout_write.raw();
+        si.hStdError = stderr_handle;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token_guard.raw(),
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                creation_flags,
+                env_block.as_ptr().cast::<c_void>(),
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        };
+        drop(stdin_read);
+        drop(stdout_write);
+        drop(stderr_nul_guard);
+
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let proc_guard = OwnedTokenHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| std::io::Error::other("CreateProcessAsUserW returned invalid process handle"))?;
+        let thread_guard = OwnedTokenHandle::from_raw(pi.hThread)
+            .ok_or_else(|| std::io::Error::other("CreateProcessAsUserW returned invalid thread handle"))?;
+
+        if !job_guard.assign_handle(proc_guard.raw()) {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Fail-Closed (RH-A02/RH-A03): AssignProcessToJobObject failed on suspended restricted plugin",
+            ));
+        }
+
+        let resume_rc = unsafe { ResumeThread(thread_guard.raw()) };
+        if resume_rc == u32::MAX {
+            unsafe {
+                TerminateProcess(proc_guard.raw(), 1);
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        drop(thread_guard);
+
+        let stdin_file = unsafe { std::fs::File::from_raw_handle(stdin_write.into_raw() as *mut c_void) };
+        let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read.into_raw() as *mut c_void) };
+
+        Ok(PipedRestrictedChild {
+            process: proc_guard,
+            pid: pi.dwProcessId,
+            stdin: Some(stdin_file),
+            stdout: Some(stdout_file),
+            job_guard,
+            token_report,
         })
     }
 }
