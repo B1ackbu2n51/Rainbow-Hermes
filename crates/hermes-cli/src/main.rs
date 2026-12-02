@@ -1884,6 +1884,45 @@ pub(crate) async fn cmd_doctor(db: &StateDb) -> Result<()> {
             endpoint.red()
         ),
     }
+    // 5. Sandbox-Isolation & ehrlicher Windows-Standardmodus-Hinweis
+    let sandbox_backend = db
+        .get_config("permissions.sandbox_backend")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "os".to_string());
+    let sandbox_summary = hermes_tools::sandbox::sandbox_isolation_summary(&sandbox_backend);
+    let fs_iso = sandbox_summary
+        .get("filesystem_namespace_isolated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let net_iso = sandbox_summary
+        .get("network_namespace_isolated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    println!(
+        "{} Sandbox-Backend: {} (OS: {}, FS-Namespace-Isolation: {}, Netzwerk-Namespace-Isolation: {})",
+        if fs_iso { "✔".green() } else { "⚠".yellow() },
+        sandbox_summary["backend"]
+            .as_str()
+            .unwrap_or(&sandbox_backend),
+        sandbox_summary["os"].as_str().unwrap_or(std::env::consts::OS),
+        if fs_iso { "Ja" } else { "Nein" },
+        if net_iso { "Ja" } else { "Nein" }
+    );
+    if let Some(warn) = sandbox_summary
+        .get("windows_standard_mode_warning")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        println!(
+            "{} {}: {}",
+            "⚠".yellow().bold(),
+            "Windows-Sandbox-Warnung".yellow().bold(),
+            warn
+        );
+    }
     Ok(())
 }
 

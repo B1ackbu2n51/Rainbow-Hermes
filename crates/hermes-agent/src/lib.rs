@@ -68,10 +68,10 @@ pub use delegation_matrix::{
     DelegationMatrixRule, load_profile_delegation_overrides, parse_delegation_matrix,
     resolve_delegation_matrix_rule,
 };
-pub use memory_extract::parse_memory_extraction_json;
+pub use memory_extract::{parse_memory_extraction_json, score_memory_candidate};
 pub use prompt::{
     default_soul_for_os, filter_markdown_for_os, format_runtime_os_block,
-    inject_hermes_tools_into_prompt, resolve_personality_instruction,
+    inject_hermes_tools_into_prompt, resolve_personality_instruction, safe_tail_lines_preview,
 };
 pub use skills_runtime::{
     extract_skill_description, format_active_skills_prompt, primary_skills_dir,
@@ -95,7 +95,8 @@ pub use prompt_guard::{
     scan_untrusted_tool_output, should_scan_tool_return,
 };
 pub use turn_loop::{
-    build_parallel_task_failure, sanitize_final_response_text, sanitize_oob_envelope_text,
+    build_parallel_task_failure, repair_dangling_tool_calls_in_api_messages,
+    sanitize_final_response_text, sanitize_oob_envelope_text,
 };
 pub use turn_runtime::{
     AgentEventListenerGuard, CLARIFY_TIMEOUT_SECS, McpBoxFuture, McpCallToolFn, McpListToolsFn,
@@ -185,13 +186,15 @@ impl AgentLoop {
         let configs = db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let max_bytes = configs
-            .get("terminal.max_output_bytes")
-            .and_then(|s| s.parse::<usize>().ok())
+            .get("tool_output.max_bytes")
+            .or_else(|| configs.get("terminal.max_output_bytes"))
+            .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(65_536);
         let yolo = configs
-            .get("security.yolo")
-            .is_some_and(|v| v == "true" || v == "1");
+            .get("security.yolo_mode")
+            .or_else(|| configs.get("security.yolo"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
         let timeout_secs = configs
             .get("security.approval_timeout")
             .and_then(|s| s.parse::<u64>().ok())
@@ -248,12 +251,15 @@ impl AgentLoop {
 
     /// WP-4.5: Konstruktor mit swappablem Handle (Hot-Swap-fähig).
     pub fn from_swapped(db: SwappedDb) -> Self {
-        if let Ok(patterns) = db.current().list_approved_patterns(None) {
+        let cur_db = db.current();
+        if let Ok(patterns) = cur_db.list_approved_patterns(None) {
             let pairs: Vec<(String, String)> = patterns
                 .into_iter()
                 .map(|p| (p.session_id, p.pattern_key))
                 .collect();
-            approval::hydrate_patterns(&pairs);
+            hermes_state::sync_scope_profile_db(cur_db, || {
+                approval::hydrate_patterns(&pairs);
+            });
         }
 
         Self { db }

@@ -1043,11 +1043,54 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
 #[cfg(not(unix))]
 pub fn configure_unix_process_group(_cmd: &mut tokio::process::Command, _limits: &SandboxLimits) {}
 
+/// Liefert eine ehrliche, plattformgenaue Übersicht der aktiven OS-Sandbox-Fähigkeiten
+/// für Diagnose-Endpunkte, UI-Hinweise und Policy-Entscheidungen.
+pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
+    let normalized = match backend.trim().to_ascii_lowercase().as_str() {
+        "bwrap" | "bubblewrap" => "bwrap",
+        "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap",
+        "docker" => "docker",
+        "podman" => "podman",
+        _ => "os",
+    };
+    let is_container_or_ns = matches!(normalized, "bwrap" | "wsl_bwrap" | "docker" | "podman");
+    let is_linux = cfg!(target_os = "linux");
+    let filesystem_namespace_isolated = is_container_or_ns || (normalized == "os" && is_linux);
+    let network_namespace_isolated = is_container_or_ns;
+    let windows_standard_mode_warning: Option<&'static str> = if cfg!(windows) && normalized == "os"
+    {
+        Some(
+            "Windows-Standardmodus (os) bietet Job-Object-Limits und Env-Bereinigung, aber KEINE Dateisystem- oder Netzwerk-Namespace-Isolation unter derselben Windows-Benutzer-SID. Für autonome Shell-Ausführung mit Zugriff auf sensible Hostdaten bitte wsl_bwrap (WSL2 Bubblewrap) oder docker verwenden.",
+        )
+    } else {
+        None
+    };
+    let recommended_backends: &[&str] = if cfg!(windows) {
+        &["wsl_bwrap", "docker"]
+    } else {
+        &["bwrap", "docker"]
+    };
+    serde_json::json!({
+        "os": std::env::consts::OS,
+        "backend": normalized,
+        "filesystem_namespace_isolated": filesystem_namespace_isolated,
+        "network_namespace_isolated": network_namespace_isolated,
+        "windows_standard_mode_warning": windows_standard_mode_warning,
+        "recommended_backends": recommended_backends,
+    })
+}
+
 /// Beendet die gesamte Unix-Process-Group eines Kindprozesses (`true` wenn `libc::kill == 0`).
 #[cfg(unix)]
 pub fn kill_process_group(pid: u32) -> bool {
-    if pid > 0 {
-        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) == 0 }
+    if let Ok(pid_i32) = libc::pid_t::try_from(pid)
+        && pid_i32 > 0
+        && pid_i32 != 1
+    {
+        // SAFETY: `pid_i32` is validated to fit in `libc::pid_t`, is strictly positive (`> 0`),
+        // and is not `1` (preventing `kill(-1, SIGKILL)` process-wide broadcast). Negating
+        // `pid_i32` cannot overflow and signals only the child's own process group.
+        unsafe { libc::kill(-pid_i32, libc::SIGKILL) == 0 }
     } else {
         false
     }
@@ -1224,5 +1267,48 @@ mod tests {
         assert!(validate_container_image("repo/../evil:latest").is_err());
         #[cfg(not(unix))]
         assert!(!kill_process_group(999_999));
+    }
+
+    #[test]
+    fn sandbox_isolation_summary_reports_honest_platform_capabilities() {
+        let os_sum = sandbox_isolation_summary("os");
+        assert_eq!(os_sum["os"], std::env::consts::OS);
+        assert_eq!(os_sum["backend"], "os");
+        assert_eq!(os_sum["network_namespace_isolated"], false);
+        if cfg!(windows) {
+            assert_eq!(os_sum["filesystem_namespace_isolated"], false);
+            assert!(
+                os_sum["windows_standard_mode_warning"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("wsl_bwrap") && w.contains("docker"))
+            );
+            assert_eq!(
+                os_sum["recommended_backends"],
+                serde_json::json!(["wsl_bwrap", "docker"])
+            );
+        } else {
+            assert!(os_sum["windows_standard_mode_warning"].is_null());
+            assert_eq!(
+                os_sum["recommended_backends"],
+                serde_json::json!(["bwrap", "docker"])
+            );
+            if cfg!(target_os = "linux") {
+                assert_eq!(os_sum["filesystem_namespace_isolated"], true);
+            }
+        }
+
+        let wsl_sum = sandbox_isolation_summary("wsl-bwrap");
+        assert_eq!(wsl_sum["backend"], "wsl_bwrap");
+        assert_eq!(wsl_sum["filesystem_namespace_isolated"], true);
+        assert_eq!(wsl_sum["network_namespace_isolated"], true);
+        assert!(wsl_sum["windows_standard_mode_warning"].is_null());
+
+        let docker_sum = sandbox_isolation_summary("DOCKER");
+        assert_eq!(docker_sum["backend"], "docker");
+        assert_eq!(docker_sum["filesystem_namespace_isolated"], true);
+        assert_eq!(docker_sum["network_namespace_isolated"], true);
+
+        assert!(!kill_process_group(0));
+        assert!(!kill_process_group(u32::MAX));
     }
 }

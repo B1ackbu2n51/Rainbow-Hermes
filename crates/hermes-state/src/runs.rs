@@ -96,6 +96,22 @@ impl StateDb {
     pub fn cancel_run(&self, id: &str) -> Result<Option<RunRecord>> {
         self.update_run_status(id, "cancelled", None, Some("Durch Nutzer abgebrochen"))
     }
+
+    /// Marks any `queued` or `running` runs orphaned by a previous process exit/restart as
+    /// `interrupted` and returns the number of affected rows.
+    pub fn recover_orphaned_runs(&self) -> Result<usize> {
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let conn = self.conn.lock();
+        let affected = conn.execute(
+            "UPDATE runs
+             SET status = 'interrupted',
+                 error = 'interrupted by process restart',
+                 updated_at = ?1
+             WHERE status IN ('queued', 'running')",
+            params![now],
+        )?;
+        Ok(affected)
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +135,36 @@ mod tests {
         let cancelled = db.cancel_run("run-1").unwrap().unwrap();
         assert_eq!(cancelled.status, "cancelled");
         assert!(cancelled.error.is_some());
+    }
+
+    #[test]
+    fn recover_orphaned_runs_marks_only_queued_and_running_interrupted() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.create_run("r-queued", "s1", "q").unwrap();
+        db.create_run("r-running", "s1", "r").unwrap();
+        db.update_run_status("r-running", "running", None, None)
+            .unwrap();
+        db.create_run("r-done", "s1", "d").unwrap();
+        db.update_run_status("r-done", "completed", Some("ok"), None)
+            .unwrap();
+        db.create_run("r-cancelled", "s1", "c").unwrap();
+        db.cancel_run("r-cancelled").unwrap();
+
+        let recovered = db.recover_orphaned_runs().unwrap();
+        assert_eq!(recovered, 2);
+
+        let q = db.get_run("r-queued").unwrap().unwrap();
+        assert_eq!(q.status, "interrupted");
+        assert_eq!(q.error.as_deref(), Some("interrupted by process restart"));
+
+        let r = db.get_run("r-running").unwrap().unwrap();
+        assert_eq!(r.status, "interrupted");
+        assert_eq!(r.error.as_deref(), Some("interrupted by process restart"));
+
+        assert_eq!(db.get_run("r-done").unwrap().unwrap().status, "completed");
+        assert_eq!(
+            db.get_run("r-cancelled").unwrap().unwrap().status,
+            "cancelled"
+        );
     }
 }

@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use anyhow::Result;
@@ -326,8 +327,39 @@ struct GuiState {
     installed_desktop_exe: Option<PathBuf>,
 }
 
+struct CreatePayload {
+    state: *mut GuiState,
+    taken: AtomicBool,
+}
+
+unsafe fn get_state_ptr(hwnd: Hwnd) -> *mut GuiState {
+    // SAFETY: `GWLP_USERDATA` is either `0` or a valid `*mut GuiState` installed in `WM_CREATE`
+    // and cleared back to `0` in `WM_DESTROY` before deallocation.
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState }
+}
+
 impl GuiState {
-    unsafe fn append_log(&self, hwnd: Hwnd, text: &str) {
+    unsafe fn free_gdi_resources(&self) {
+        unsafe {
+            if !self.font_ui.is_null() {
+                DeleteObject(self.font_ui);
+            }
+            if !self.font_bold.is_null() {
+                DeleteObject(self.font_bold);
+            }
+            if !self.font_title.is_null() {
+                DeleteObject(self.font_title);
+            }
+            if !self.font_mono.is_null() {
+                DeleteObject(self.font_mono);
+            }
+            if !self.banner_brush.is_null() {
+                DeleteObject(self.banner_brush);
+            }
+        }
+    }
+
+    unsafe fn append_log(hwnd: Hwnd, text: &str) {
         let log_hwnd = unsafe { GetDlgItem(hwnd, ID_EDIT_LOG) };
         if log_hwnd.is_null() {
             return;
@@ -346,14 +378,14 @@ impl GuiState {
         }
     }
 
-    unsafe fn set_progress(&self, hwnd: Hwnd, percent: u8) {
+    unsafe fn set_progress(hwnd: Hwnd, percent: u8) {
         let prog = unsafe { GetDlgItem(hwnd, ID_PROGRESS) };
         if !prog.is_null() {
             unsafe { SendMessageW(prog, PBM_SETPOS, percent as Wparam, 0) };
         }
     }
 
-    unsafe fn set_inputs_enabled(&self, hwnd: Hwnd, enabled: bool) {
+    unsafe fn set_inputs_enabled(hwnd: Hwnd, enabled: bool) {
         let flag = if enabled { 1 } else { 0 };
         for id in [
             ID_EDIT_DIR,
@@ -456,14 +488,24 @@ unsafe fn browse_for_folder(owner: Hwnd, title: &str) -> Option<PathBuf> {
     None
 }
 
-unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
-    if state.installing {
+unsafe fn start_install_worker(hwnd: Hwnd) {
+    let (already_installing, default_dir) = {
+        let ptr = unsafe { get_state_ptr(hwnd) };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` is non-null from `GWLP_USERDATA`; borrow ends before any Win32 call.
+        let state = unsafe { &*ptr };
+        (state.installing, state.default_dir.clone())
+    };
+    if already_installing {
         return;
     }
+
     let dir_hwnd = unsafe { GetDlgItem(hwnd, ID_EDIT_DIR) };
     let raw_dir = unsafe { get_window_string(dir_hwnd) };
     let install_dir = if raw_dir.trim().is_empty() {
-        PathBuf::from(&state.default_dir)
+        PathBuf::from(&default_dir)
     } else {
         PathBuf::from(raw_dir.trim())
     };
@@ -491,17 +533,28 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
         restart_desktop: false,
     };
 
-    state.installing = true;
+    let (tx, rx) = mpsc::channel::<WorkerEvent>();
+    {
+        let ptr = unsafe { get_state_ptr(hwnd) };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` is verified non-null after control queries; exclusive borrow ends
+        // immediately before any Win32 UI calls or thread spawn.
+        let state = unsafe { &mut *ptr };
+        if state.installing {
+            return;
+        }
+        state.installing = true;
+        state.rx = Some(rx);
+    }
     unsafe {
-        state.set_inputs_enabled(hwnd, false);
-        state.set_progress(hwnd, 2);
-        state.append_log(hwnd, "Starte Installation...");
+        GuiState::set_inputs_enabled(hwnd, false);
+        GuiState::set_progress(hwnd, 2);
+        GuiState::append_log(hwnd, "Starte Installation...");
     }
 
-    let (tx, rx) = mpsc::channel::<WorkerEvent>();
-    state.rx = Some(rx);
     let hwnd_raw = hwnd as usize;
-
     std::thread::spawn(move || {
         let mut progress = |pct: u8, msg: &str| {
             let _ = tx.send(WorkerEvent::Progress {
@@ -516,30 +569,44 @@ unsafe fn start_install_worker(hwnd: Hwnd, state: &mut GuiState) {
     });
 }
 
-unsafe fn start_uninstall_worker(hwnd: Hwnd, state: &mut GuiState) {
-    if state.installing {
+unsafe fn start_uninstall_worker(hwnd: Hwnd) {
+    let (already_installing, default_dir, state_root) = {
+        let ptr = unsafe { get_state_ptr(hwnd) };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` is non-null from `GWLP_USERDATA`; borrow ends before modal `MessageBoxW`.
+        let state = unsafe { &*ptr };
+        (
+            state.installing,
+            state.default_dir.clone(),
+            state.state_root.clone(),
+        )
+    };
+    if already_installing {
         return;
     }
+
     let dir_hwnd = unsafe { GetDlgItem(hwnd, ID_EDIT_DIR) };
     let raw_dir = unsafe { get_window_string(dir_hwnd) };
     let install_dir = if raw_dir.trim().is_empty() {
-        PathBuf::from(&state.default_dir)
+        PathBuf::from(&default_dir)
     } else {
         PathBuf::from(raw_dir.trim())
     };
     let chk_purge = unsafe { GetDlgItem(hwnd, ID_CHK_PURGE_DATA) };
-    let purge_data =
-        !chk_purge.is_null() && unsafe { SendMessageW(chk_purge, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
+    let purge_data = !chk_purge.is_null()
+        && unsafe { SendMessageW(chk_purge, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED;
 
     let data_line = if purge_data {
         format!(
             "ACHTUNG: Alle Benutzerdaten, Chats, Profile & Modelle unter\n{}\nWERDEN UNWIDERRUFLICH GELÖSCHT!",
-            state.state_root.display()
+            state_root.display()
         )
     } else {
         format!(
             "Deine Benutzerdaten (Chats, hermes.db, Profile & Modelle) unter\n{}\nbleiben vollständig erhalten.",
-            state.state_root.display()
+            state_root.display()
         )
     };
     let confirm_msg = format!(
@@ -549,6 +616,7 @@ unsafe fn start_uninstall_worker(hwnd: Hwnd, state: &mut GuiState) {
     );
     let msg_w = to_wide(&confirm_msg);
     let cap_w = to_wide("Rusty Hermes deinstallieren");
+    // No reference to `GuiState` is held across this modal Win32 dialog, which re-enters `wnd_proc`.
     let choice = unsafe {
         MessageBoxW(
             hwnd,
@@ -563,22 +631,33 @@ unsafe fn start_uninstall_worker(hwnd: Hwnd, state: &mut GuiState) {
 
     let cfg = UninstallConfig {
         install_dir,
-        state_root: state.state_root.clone(),
+        state_root,
         purge_data,
         skip_os_registration: false,
     };
 
-    state.installing = true;
+    let (tx, rx) = mpsc::channel::<WorkerEvent>();
+    {
+        let ptr = unsafe { get_state_ptr(hwnd) };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Re-verified `GWLP_USERDATA != 0` after `MessageBoxW`; exclusive borrow ends
+        // immediately before Win32 UI calls.
+        let state = unsafe { &mut *ptr };
+        if state.installing {
+            return;
+        }
+        state.installing = true;
+        state.rx = Some(rx);
+    }
     unsafe {
-        state.set_inputs_enabled(hwnd, false);
-        state.set_progress(hwnd, 2);
-        state.append_log(hwnd, "Starte Deinstallation...");
+        GuiState::set_inputs_enabled(hwnd, false);
+        GuiState::set_progress(hwnd, 2);
+        GuiState::append_log(hwnd, "Starte Deinstallation...");
     }
 
-    let (tx, rx) = mpsc::channel::<WorkerEvent>();
-    state.rx = Some(rx);
     let hwnd_raw = hwnd as usize;
-
     std::thread::spawn(move || {
         let mut progress = |pct: u8, msg: &str| {
             let _ = tx.send(WorkerEvent::Progress {
@@ -603,13 +682,157 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_CREATE => {
-            let cs = unsafe { &*(l_param as *const CreateStructW) };
-            let ptr = cs.lp_create_params as *mut GuiState;
-            if ptr.is_null() {
+            if l_param == 0 {
                 return -1;
             }
+            // SAFETY: Win32 supplies a valid `CREATESTRUCTW*` in `l_param` for `WM_CREATE`
+            // (and we verified `l_param != 0`).
+            let cs = unsafe { &*(l_param as *const CreateStructW) };
+            let payload_ptr = cs.lp_create_params as *mut CreatePayload;
+            if payload_ptr.is_null() {
+                return -1;
+            }
+            let ptr = unsafe {
+                // SAFETY: `payload_ptr` points to the live stack `CreatePayload` inside
+                // `run_gui_installer` for the synchronous duration of `CreateWindowExW`.
+                let payload = &*payload_ptr;
+                if payload.state.is_null() {
+                    return -1;
+                }
+                // Transfer ownership BEFORE installing into `GWLP_USERDATA` so `WM_DESTROY`
+                // becomes the unique owner and `run_gui_installer` never double-frees on failure.
+                payload.taken.store(true, Ordering::Release);
+                payload.state
+            };
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) };
-            let state = unsafe { &*ptr };
+
+            let (
+                font_ui,
+                font_bold,
+                font_mono,
+                default_dir,
+                py_label,
+                py_found,
+                node_label,
+                node_found,
+                voice_label,
+                voice_found,
+                graphify_label,
+                graphify_found,
+                ws_label,
+                tshark_found,
+                gh_label,
+                ghidra_found,
+                pg_label,
+                pg86,
+                initial_purge_data,
+                initial_log,
+                uninstall_mode,
+                is_upgrade,
+            ) = {
+                // SAFETY: `ptr` is valid and non-null; borrow ends before any Win32 control call.
+                let state = unsafe { &*ptr };
+                let py_label = if let Some((ref p, ref ver)) = state.python_found {
+                    format!(
+                        "Python + pip erkannt (wird im User PATH registriert): {ver} ({})",
+                        p.display()
+                    )
+                } else {
+                    "Python 3.14 + pip für Konsole & Plugins mitinstallieren & registrieren"
+                        .to_string()
+                };
+                let node_label = if let Some((ref p, ref ver)) = state.node_found {
+                    format!(
+                        "Node.js + npm/npx erkannt (wird im User PATH registriert): {ver} ({})",
+                        p.display()
+                    )
+                } else {
+                    "Node.js LTS + npm/npx für MCP-Server & Konsole mitinstallieren & registrieren"
+                        .to_string()
+                };
+                let voice_label = if let Some(ref p) = state.voice_found {
+                    format!(
+                        "Sprachpaket (Whisper STT + Edge/Piper TTS) — bereit ({})",
+                        p.display()
+                    )
+                } else {
+                    "Sprachpaket: Whisper STT + Edge/Piper TTS (Python-venv + Basis-Modell)"
+                        .to_string()
+                };
+                let graphify_label = if let Some(ref p) = state.graphify_found {
+                    format!(
+                        "Graphify (Knowledge Graph CLI & MCP) — bereits erkannt ({})",
+                        p.display()
+                    )
+                } else {
+                    "Graphify (Knowledge Graph CLI & MCP) im Hermes-venv mitinstallieren"
+                        .to_string()
+                };
+                let ws_label = if let Some(ref p) = state.tshark_found {
+                    format!("Wireshark (tshark) — bereits erkannt ({})", p.display())
+                } else {
+                    "Wireshark (tshark) für Netzwerk-Analyse installieren (via winget)".to_string()
+                };
+                let gh_label = if let Some(ref p) = state.ghidra_found {
+                    format!("Ghidra SRE — bereits erkannt ({})", p.display())
+                } else {
+                    "Ghidra SRE + Temurin JDK 21 für Reverse Engineering installieren (Download)"
+                        .to_string()
+                };
+                let (pg22, pg86) = state.prompt_guard_found;
+                let pg_label = if pg86 && pg22 {
+                    "Llama Prompt Guard 2 (86M + 22M Web-/Dokument-Schutz) — bereits installiert"
+                        .to_string()
+                } else if pg86 {
+                    "Llama Prompt Guard 2 (86M Web-/Dokument-Schutz) — bereits installiert"
+                        .to_string()
+                } else if pg22 {
+                    "Llama Prompt Guard 2 (86M nachladen; 22M bereits installiert)".to_string()
+                } else {
+                    "Llama Prompt Guard 2 (86M Safetensors, ~1,06 GB) für Web-/Dokument-Schutz laden"
+                        .to_string()
+                };
+                let initial_log = if state.uninstall_mode {
+                    format!(
+                        "ℹ Deinstallationsmodus aktiv für: {}\r\nDeine Chats, Profile & Modelle ({}) bleiben standardmäßig erhalten.\r\nAuf \"Deinstallieren\" klicken, um Rusty Hermes zu entfernen.",
+                        state.default_dir,
+                        state.state_root.display()
+                    )
+                } else if state.is_upgrade {
+                    format!(
+                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Aktualisieren\" klicken zum Updaten oder \"Deinstallieren\" zum Entfernen.",
+                        state.default_dir
+                    )
+                } else {
+                    "Bereit zur Installation. Zielordner wählen und auf \"Installieren\" klicken."
+                        .to_string()
+                };
+                (
+                    state.font_ui,
+                    state.font_bold,
+                    state.font_mono,
+                    state.default_dir.clone(),
+                    py_label,
+                    state.python_found.is_some(),
+                    node_label,
+                    state.node_found.is_some(),
+                    voice_label,
+                    state.voice_found.is_some(),
+                    graphify_label,
+                    state.graphify_found.is_some(),
+                    ws_label,
+                    state.tshark_found.is_some(),
+                    gh_label,
+                    state.ghidra_found.is_some(),
+                    pg_label,
+                    pg86,
+                    state.initial_purge_data,
+                    initial_log,
+                    state.uninstall_mode,
+                    state.is_upgrade,
+                )
+            };
+
             let h_inst = unsafe { GetModuleHandleW(null()) };
 
             // Installationsverzeichnis
@@ -626,13 +849,13 @@ unsafe extern "system" fn wnd_proc(
                     300,
                     20,
                     0,
-                    state.font_bold,
+                    font_bold,
                 );
                 create_control(
                     hwnd,
                     h_inst,
                     "EDIT",
-                    &state.default_dir,
+                    &default_dir,
                     ES_AUTOHSCROLL | WS_TABSTOP,
                     WS_EX_CLIENTEDGE,
                     20,
@@ -640,7 +863,7 @@ unsafe extern "system" fn wnd_proc(
                     442,
                     26,
                     ID_EDIT_DIR,
-                    state.font_ui,
+                    font_ui,
                 );
                 create_control(
                     hwnd,
@@ -654,7 +877,7 @@ unsafe extern "system" fn wnd_proc(
                     110,
                     28,
                     ID_BTN_BROWSE,
-                    state.font_ui,
+                    font_ui,
                 );
 
                 // Optionen
@@ -670,7 +893,7 @@ unsafe extern "system" fn wnd_proc(
                     300,
                     20,
                     0,
-                    state.font_bold,
+                    font_bold,
                 );
 
                 let chk_shortcut = create_control(
@@ -685,150 +908,110 @@ unsafe extern "system" fn wnd_proc(
                     540,
                     22,
                     ID_CHK_SHORTCUT,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_shortcut, BM_SETCHECK, BST_CHECKED, 0);
 
-                let py_label = if let Some((ref p, ref ver)) = state.python_found {
-                    format!("Python + pip erkannt (wird im User PATH registriert): {ver} ({})", p.display())
-                } else {
-                    "Python 3.14 + pip für Konsole & Plugins mitinstallieren & registrieren".to_string()
-                };
                 let chk_py = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &py_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.python_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if py_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     198,
                     558,
                     22,
                     ID_CHK_PYTHON,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_py, BM_SETCHECK, BST_CHECKED, 0);
 
-                let node_label = if let Some((ref p, ref ver)) = state.node_found {
-                    format!("Node.js + npm/npx erkannt (wird im User PATH registriert): {ver} ({})", p.display())
-                } else {
-                    "Node.js LTS + npm/npx für MCP-Server & Konsole mitinstallieren & registrieren".to_string()
-                };
                 let chk_node = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &node_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.node_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if node_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     222,
                     558,
                     22,
                     ID_CHK_NODE,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_node, BM_SETCHECK, BST_CHECKED, 0);
 
-                let voice_label = if let Some(ref p) = state.voice_found {
-                    format!("Sprachpaket (Whisper STT + Edge/Piper TTS) — bereit ({})", p.display())
-                } else {
-                    "Sprachpaket: Whisper STT + Edge/Piper TTS (Python-venv + Basis-Modell)".to_string()
-                };
                 let chk_voice = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &voice_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.voice_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if voice_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     246,
                     558,
                     22,
                     ID_CHK_VOICE,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_voice, BM_SETCHECK, BST_CHECKED, 0);
 
-                let graphify_label = if let Some(ref p) = state.graphify_found {
-                    format!("Graphify (Knowledge Graph CLI & MCP) — bereits erkannt ({})", p.display())
-                } else {
-                    "Graphify (Knowledge Graph CLI & MCP) im Hermes-venv mitinstallieren".to_string()
-                };
                 let chk_graphify = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &graphify_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.graphify_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if graphify_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     270,
                     558,
                     22,
                     ID_CHK_GRAPHIFY,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_graphify, BM_SETCHECK, BST_CHECKED, 0);
 
-                let ws_label = if let Some(ref p) = state.tshark_found {
-                    format!("Wireshark (tshark) — bereits erkannt ({})", p.display())
-                } else {
-                    "Wireshark (tshark) für Netzwerk-Analyse installieren (via winget)".to_string()
-                };
                 let chk_ws = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &ws_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.tshark_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if tshark_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     294,
                     558,
                     22,
                     ID_CHK_WIRESHARK,
-                    state.font_ui,
+                    font_ui,
                 );
-                if state.tshark_found.is_some() {
+                if tshark_found {
                     SendMessageW(chk_ws, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
-                let gh_label = if let Some(ref p) = state.ghidra_found {
-                    format!("Ghidra SRE — bereits erkannt ({})", p.display())
-                } else {
-                    "Ghidra SRE + Temurin JDK 21 für Reverse Engineering installieren (Download)".to_string()
-                };
                 let chk_gh = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
                     &gh_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if state.ghidra_found.is_some() { WS_DISABLED } else { 0 },
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ghidra_found { WS_DISABLED } else { 0 },
                     0,
                     22,
                     318,
                     558,
                     22,
                     ID_CHK_GHIDRA,
-                    state.font_ui,
+                    font_ui,
                 );
-                if state.ghidra_found.is_some() {
+                if ghidra_found {
                     SendMessageW(chk_gh, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
-                let (pg22, pg86) = state.prompt_guard_found;
-                let pg_label = if pg86 && pg22 {
-                    "Llama Prompt Guard 2 (86M + 22M Web-/Dokument-Schutz) — bereits installiert".to_string()
-                } else if pg86 {
-                    "Llama Prompt Guard 2 (86M Web-/Dokument-Schutz) — bereits installiert".to_string()
-                } else if pg22 {
-                    "Llama Prompt Guard 2 (86M nachladen; 22M bereits installiert)".to_string()
-                } else {
-                    "Llama Prompt Guard 2 (86M Safetensors, ~1,06 GB) für Web-/Dokument-Schutz laden".to_string()
-                };
                 let chk_pg = create_control(
                     hwnd,
                     h_inst,
@@ -841,7 +1024,7 @@ unsafe extern "system" fn wnd_proc(
                     558,
                     22,
                     ID_CHK_PROMPT_GUARD,
-                    state.font_ui,
+                    font_ui,
                 );
                 SendMessageW(chk_pg, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -857,9 +1040,9 @@ unsafe extern "system" fn wnd_proc(
                     558,
                     22,
                     ID_CHK_PURGE_DATA,
-                    state.font_ui,
+                    font_ui,
                 );
-                if state.initial_purge_data {
+                if initial_purge_data {
                     SendMessageW(chk_purge, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
@@ -880,21 +1063,6 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(prog, PBM_SETRANGE32, 0, 100);
 
-                let initial_log = if state.uninstall_mode {
-                    format!(
-                        "ℹ Deinstallationsmodus aktiv für: {}\r\nDeine Chats, Profile & Modelle ({}) bleiben standardmäßig erhalten.\r\nAuf \"Deinstallieren\" klicken, um Rusty Hermes zu entfernen.",
-                        state.default_dir,
-                        state.state_root.display()
-                    )
-                } else if state.is_upgrade {
-                    format!(
-                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Aktualisieren\" klicken zum Updaten oder \"Deinstallieren\" zum Entfernen.",
-                        state.default_dir
-                    )
-                } else {
-                    "Bereit zur Installation. Zielordner wählen und auf \"Installieren\" klicken."
-                        .to_string()
-                };
                 create_control(
                     hwnd,
                     h_inst,
@@ -907,7 +1075,7 @@ unsafe extern "system" fn wnd_proc(
                     560,
                     122,
                     ID_EDIT_LOG,
-                    state.font_mono,
+                    font_mono,
                 );
 
                 // Buttons unten
@@ -923,7 +1091,7 @@ unsafe extern "system" fn wnd_proc(
                     164,
                     32,
                     ID_BTN_LAUNCH,
-                    state.font_bold,
+                    font_bold,
                 );
                 ShowWindow(btn_launch, SW_HIDE);
 
@@ -932,7 +1100,7 @@ unsafe extern "system" fn wnd_proc(
                     h_inst,
                     "BUTTON",
                     "Deinstallieren",
-                    if state.uninstall_mode {
+                    if uninstall_mode {
                         BS_DEFPUSHBUTTON | WS_TABSTOP
                     } else {
                         BS_PUSHBUTTON | WS_TABSTOP
@@ -943,17 +1111,13 @@ unsafe extern "system" fn wnd_proc(
                     126,
                     32,
                     ID_BTN_UNINSTALL,
-                    if state.uninstall_mode {
-                        state.font_bold
-                    } else {
-                        state.font_ui
-                    },
+                    if uninstall_mode { font_bold } else { font_ui },
                 );
-                if !state.is_upgrade && !state.uninstall_mode {
+                if !is_upgrade && !uninstall_mode {
                     EnableWindow(btn_uninstall, 0);
                 }
 
-                let install_btn_label = if state.is_upgrade {
+                let install_btn_label = if is_upgrade {
                     "Aktualisieren"
                 } else {
                     "Installieren"
@@ -963,7 +1127,7 @@ unsafe extern "system" fn wnd_proc(
                     h_inst,
                     "BUTTON",
                     install_btn_label,
-                    if state.uninstall_mode {
+                    if uninstall_mode {
                         BS_PUSHBUTTON | WS_TABSTOP
                     } else {
                         BS_DEFPUSHBUTTON | WS_TABSTOP
@@ -974,13 +1138,9 @@ unsafe extern "system" fn wnd_proc(
                     132,
                     32,
                     ID_BTN_INSTALL,
-                    if state.uninstall_mode {
-                        state.font_ui
-                    } else {
-                        state.font_bold
-                    },
+                    if uninstall_mode { font_ui } else { font_bold },
                 );
-                if state.uninstall_mode {
+                if uninstall_mode {
                     ShowWindow(btn_install, SW_HIDE);
                 }
                 create_control(
@@ -995,7 +1155,7 @@ unsafe extern "system" fn wnd_proc(
                     110,
                     32,
                     ID_BTN_CLOSE,
-                    state.font_ui,
+                    font_ui,
                 );
             }
             0
@@ -1003,8 +1163,19 @@ unsafe extern "system" fn wnd_proc(
         WM_PAINT => {
             let mut ps = unsafe { std::mem::zeroed::<PaintStruct>() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            if !state_ptr.is_null() {
+            let paint_data = if !state_ptr.is_null() {
+                // SAFETY: `state_ptr` is non-null from `GWLP_USERDATA`; borrow ends before GDI calls.
                 let state = unsafe { &*state_ptr };
+                Some((
+                    state.banner_brush,
+                    state.font_title,
+                    state.font_ui,
+                    state.uninstall_mode,
+                ))
+            } else {
+                None
+            };
+            if let Some((banner_brush, font_title, font_ui, uninstall_mode)) = paint_data {
                 let header_rect = Rect {
                     left: 0,
                     top: 0,
@@ -1012,10 +1183,10 @@ unsafe extern "system" fn wnd_proc(
                     bottom: 72,
                 };
                 unsafe {
-                    FillRect(hdc, &header_rect, state.banner_brush);
+                    FillRect(hdc, &header_rect, banner_brush);
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, rgb(248, 250, 252));
-                    let old_font = SelectObject(hdc, state.font_title);
+                    let old_font = SelectObject(hdc, font_title);
                     let mut title_rc = Rect {
                         left: 20,
                         top: 12,
@@ -1025,11 +1196,15 @@ unsafe extern "system" fn wnd_proc(
                     let title_w = to_wide(&format!(
                         "☤ Rusty Hermes v{} — {}",
                         crate::APP_VERSION,
-                        if state.uninstall_mode { "Uninstaller" } else { "Setup Installer" }
+                        if uninstall_mode {
+                            "Uninstaller"
+                        } else {
+                            "Setup Installer"
+                        }
                     ));
                     DrawTextW(hdc, title_w.as_ptr(), -1, &mut title_rc, DT_LEFT | DT_SINGLELINE);
 
-                    SelectObject(hdc, state.font_ui);
+                    SelectObject(hdc, font_ui);
                     SetTextColor(hdc, rgb(148, 163, 184));
                     let mut sub_rc = Rect {
                         left: 22,
@@ -1055,10 +1230,13 @@ unsafe extern "system" fn wnd_proc(
             let ctrl_id = (w_param & 0xFFFF) as i32;
             let notify_code = ((w_param >> 16) & 0xFFFF) as u16;
             if notify_code == 0 && !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
                 match ctrl_id {
                     ID_BTN_BROWSE => {
-                        if let Some(dir) = unsafe { browse_for_folder(hwnd, "Installationsverzeichnis für Rusty Hermes wählen") } {
+                        // Never hold a `GuiState` reference across modal `SHBrowseForFolderW`.
+                        if let Some(dir) = unsafe {
+                            browse_for_folder(hwnd, "Installationsverzeichnis für Rusty Hermes wählen")
+                        } && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0
+                        {
                             let final_dir = if dir
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -1066,31 +1244,44 @@ unsafe extern "system" fn wnd_proc(
                                     n.eq_ignore_ascii_case("bin")
                                         || n.eq_ignore_ascii_case("Rusty_Hermes")
                                         || n.eq_ignore_ascii_case("rusty-hermes")
-                                })
-                            {
+                                }) {
                                 dir
                             } else {
                                 dir.join("Rusty_Hermes").join("bin")
                             };
                             let wide = to_wide(&final_dir.to_string_lossy());
                             let edit = unsafe { GetDlgItem(hwnd, ID_EDIT_DIR) };
-                            unsafe { SetWindowTextW(edit, wide.as_ptr()) };
+                            if !edit.is_null() {
+                                unsafe { SetWindowTextW(edit, wide.as_ptr()) };
+                            }
                         }
                     }
                     ID_BTN_INSTALL => unsafe {
-                        start_install_worker(hwnd, state);
+                        start_install_worker(hwnd);
                     },
                     ID_BTN_UNINSTALL => unsafe {
-                        start_uninstall_worker(hwnd, state);
+                        start_uninstall_worker(hwnd);
                     },
                     ID_BTN_LAUNCH => {
-                        if let Some(ref exe) = state.installed_desktop_exe {
+                        let exe_opt = {
+                            // SAFETY: `state_ptr` is non-null; borrow ends before `DestroyWindow`.
+                            let state = unsafe { &*state_ptr };
+                            state.installed_desktop_exe.clone()
+                        };
+                        if let Some(exe) = exe_opt {
                             let _ = Command::new(exe).spawn();
                         }
                         unsafe { DestroyWindow(hwnd) };
                     }
-                    ID_BTN_CLOSE | 2 if !state.installing => {
-                        unsafe { DestroyWindow(hwnd) };
+                    ID_BTN_CLOSE | 2 => {
+                        let is_installing = {
+                            // SAFETY: `state_ptr` is non-null; borrow ends before `DestroyWindow`.
+                            let state = unsafe { &*state_ptr };
+                            state.installing
+                        };
+                        if !is_installing {
+                            unsafe { DestroyWindow(hwnd) };
+                        }
                     }
                     _ => {}
                 }
@@ -1099,63 +1290,87 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_INSTALL_PROGRESS | WM_INSTALL_DONE => {
             if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                let mut events = Vec::new();
-                if let Some(ref rx) = state.rx {
-                    while let Ok(ev) = rx.try_recv() {
-                        events.push(ev);
+                let events = {
+                    // SAFETY: `state_ptr` is non-null; borrow ends before any Win32 UI/modal calls.
+                    let state = unsafe { &*state_ptr };
+                    let mut drained = Vec::new();
+                    if let Some(ref rx) = state.rx {
+                        while let Ok(ev) = rx.try_recv() {
+                            drained.push(ev);
+                        }
                     }
-                }
+                    drained
+                };
                 for ev in events {
+                    // Re-verify `GWLP_USERDATA != 0` before every event (previous iteration may
+                    // have displayed a modal `MessageBoxW` during which the window was destroyed).
+                    let cur_ptr = unsafe { get_state_ptr(hwnd) };
+                    if cur_ptr.is_null() {
+                        break;
+                    }
                     match ev {
                         WorkerEvent::Progress { percent, line } => unsafe {
-                            state.set_progress(hwnd, percent);
-                            state.append_log(hwnd, &line);
+                            GuiState::set_progress(hwnd, percent);
+                            GuiState::append_log(hwnd, &line);
                         },
                         WorkerEvent::FinishedInstall(res) => {
-                            state.installing = false;
+                            {
+                                // SAFETY: `cur_ptr` verified non-null above; borrow ends before UI/modal calls.
+                                let state = unsafe { &mut *cur_ptr };
+                                state.installing = false;
+                            }
                             match res {
-                                Ok(summary) => unsafe {
-                                    state.set_progress(hwnd, 100);
-                                    let mut extra = String::new();
-                                    if summary.state_backed_up > 0
-                                        && let Some(ref bdir) = summary.backup_dir
+                                Ok(summary) => {
+                                    let desktop_exe = summary.desktop_exe;
                                     {
-                                        extra.push_str(&format!(
-                                            "\nℹ {} lokal geänderte Skill/Plugin-Dateien gesichert in: {}",
-                                            summary.state_backed_up,
-                                            bdir.display()
-                                        ));
+                                        let ptr = unsafe { get_state_ptr(hwnd) };
+                                        if !ptr.is_null() {
+                                            // SAFETY: `ptr` verified non-null; short scoped write only.
+                                            let state = unsafe { &mut *ptr };
+                                            state.installed_desktop_exe = Some(desktop_exe);
+                                        }
                                     }
-                                    if summary.cleaned_old_files > 0 {
-                                        extra.push_str(&format!(
-                                            "\nℹ {} alte .old-Backup-Dateien bereinigt.",
-                                            summary.cleaned_old_files
-                                        ));
-                                    }
-                                    if summary.hot_replaced_running {
-                                        extra.push_str(
-                                            "\nℹ Laufende Instanz wurde unterbrechungsfrei aktualisiert — Neustart aktiviert die neue Version.",
+                                    unsafe {
+                                        GuiState::set_progress(hwnd, 100);
+                                        let mut extra = String::new();
+                                        if summary.state_backed_up > 0
+                                            && let Some(ref bdir) = summary.backup_dir
+                                        {
+                                            extra.push_str(&format!(
+                                                "\nℹ {} lokal geänderte Skill/Plugin-Dateien gesichert in: {}",
+                                                summary.state_backed_up,
+                                                bdir.display()
+                                            ));
+                                        }
+                                        if summary.cleaned_old_files > 0 {
+                                            extra.push_str(&format!(
+                                                "\nℹ {} alte .old-Backup-Dateien bereinigt.",
+                                                summary.cleaned_old_files
+                                            ));
+                                        }
+                                        if summary.hot_replaced_running {
+                                            extra.push_str(
+                                                "\nℹ Laufende Instanz wurde unterbrechungsfrei aktualisiert — Neustart aktiviert die neue Version.",
+                                            );
+                                        }
+                                        GuiState::append_log(
+                                            hwnd,
+                                            &format!(
+                                                "✔ Installation erfolgreich abgeschlossen ({:.1} MB, {} State-Dateien)!{extra}",
+                                                summary.total_bytes as f64 / 1_048_576.0,
+                                                summary.state_written
+                                            ),
                                         );
+                                        let btn_launch = GetDlgItem(hwnd, ID_BTN_LAUNCH);
+                                        ShowWindow(btn_launch, SW_SHOW);
+                                        let btn_close = GetDlgItem(hwnd, ID_BTN_CLOSE);
+                                        let close_w = to_wide("Fertig");
+                                        SetWindowTextW(btn_close, close_w.as_ptr());
                                     }
-                                    state.append_log(
-                                        hwnd,
-                                        &format!(
-                                            "✔ Installation erfolgreich abgeschlossen ({:.1} MB, {} State-Dateien)!{extra}",
-                                            summary.total_bytes as f64 / 1_048_576.0,
-                                            summary.state_written
-                                        ),
-                                    );
-                                    state.installed_desktop_exe = Some(summary.desktop_exe);
-                                    let btn_launch = GetDlgItem(hwnd, ID_BTN_LAUNCH);
-                                    ShowWindow(btn_launch, SW_SHOW);
-                                    let btn_close = GetDlgItem(hwnd, ID_BTN_CLOSE);
-                                    let close_w = to_wide("Fertig");
-                                    SetWindowTextW(btn_close, close_w.as_ptr());
-                                },
+                                }
                                 Err(err) => unsafe {
-                                    state.set_inputs_enabled(hwnd, true);
-                                    state.append_log(hwnd, &format!("✖ Fehler: {err:#}"));
+                                    GuiState::set_inputs_enabled(hwnd, true);
+                                    GuiState::append_log(hwnd, &format!("✖ Fehler: {err:#}"));
                                     let msg_w = to_wide(&format!("Installation fehlgeschlagen:\n\n{err:#}"));
                                     let cap_w = to_wide("Rusty Hermes Setup");
                                     MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_OK | MB_ICONERROR);
@@ -1163,10 +1378,14 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         WorkerEvent::FinishedUninstall(res) => {
-                            state.installing = false;
+                            {
+                                // SAFETY: `cur_ptr` verified non-null above; borrow ends before UI/modal calls.
+                                let state = unsafe { &mut *cur_ptr };
+                                state.installing = false;
+                            }
                             match res {
                                 Ok(summary) => unsafe {
-                                    state.set_progress(hwnd, 100);
+                                    GuiState::set_progress(hwnd, 100);
                                     let data_note = if summary.purged_state_root {
                                         "\n✔ Benutzerdaten, Chats & Modelle wurden ebenfalls entfernt.".to_string()
                                     } else if let Some(ref kept) = summary.preserved_state_root {
@@ -1174,7 +1393,7 @@ unsafe extern "system" fn wnd_proc(
                                     } else {
                                         String::new()
                                     };
-                                    state.append_log(
+                                    GuiState::append_log(
                                         hwnd,
                                         &format!(
                                             "✔ Deinstallation erfolgreich abgeschlossen ({} Datei(en), {} Ordner entfernt)!{data_note}",
@@ -1187,8 +1406,8 @@ unsafe extern "system" fn wnd_proc(
                                     SetWindowTextW(btn_close, close_w.as_ptr());
                                 },
                                 Err(err) => unsafe {
-                                    state.set_inputs_enabled(hwnd, true);
-                                    state.append_log(hwnd, &format!("✖ Deinstallationsfehler: {err:#}"));
+                                    GuiState::set_inputs_enabled(hwnd, true);
+                                    GuiState::append_log(hwnd, &format!("✖ Deinstallationsfehler: {err:#}"));
                                     let msg_w = to_wide(&format!("Deinstallation fehlgeschlagen:\n\n{err:#}"));
                                     let cap_w = to_wide("Rusty Hermes Uninstaller");
                                     MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_OK | MB_ICONERROR);
@@ -1201,7 +1420,13 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CLOSE => {
-            if !state_ptr.is_null() && unsafe { (*state_ptr).installing } {
+            let is_installing = if !state_ptr.is_null() {
+                // SAFETY: `state_ptr` is non-null; borrow ends before `DestroyWindow`.
+                unsafe { (*state_ptr).installing }
+            } else {
+                false
+            };
+            if is_installing {
                 return 0;
             }
             unsafe { DestroyWindow(hwnd) };
@@ -1209,14 +1434,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             if !state_ptr.is_null() {
+                // Clear `GWLP_USERDATA` FIRST so any reentrant message during cleanup sees NULL.
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+                // SAFETY: `state_ptr` was installed in `WM_CREATE` and `GWLP_USERDATA` is now 0,
+                // guaranteeing unique ownership for deallocation.
                 let state = unsafe { Box::from_raw(state_ptr) };
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    if !state.font_ui.is_null() { DeleteObject(state.font_ui); }
-                    if !state.font_bold.is_null() { DeleteObject(state.font_bold); }
-                    if !state.font_title.is_null() { DeleteObject(state.font_title); }
-                    if !state.font_mono.is_null() { DeleteObject(state.font_mono); }
-                    if !state.banner_brush.is_null() { DeleteObject(state.banner_brush); }
+                    state.free_gdi_resources();
                 }
             }
             unsafe { PostQuitMessage(0) };
@@ -1309,6 +1533,10 @@ pub(crate) fn run_gui_installer(
         installed_desktop_exe: None,
     });
     let raw_state = Box::into_raw(state);
+    let mut create_payload = CreatePayload {
+        state: raw_state,
+        taken: AtomicBool::new(false),
+    };
 
     let win_w = 616;
     let win_h = 656;
@@ -1331,11 +1559,19 @@ pub(crate) fn run_gui_installer(
             null_mut(),
             null_mut(),
             h_inst,
-            raw_state.cast::<c_void>(),
+            (&mut create_payload as *mut CreatePayload).cast::<c_void>(),
         )
     };
     if hwnd.is_null() {
-        let _ = unsafe { Box::from_raw(raw_state) };
+        // Prevent double-free: only reclaim `raw_state` if `WM_CREATE` never took ownership
+        // (when `taken == true`, `WM_DESTROY` already freed it or owns deallocation).
+        if !create_payload.taken.load(Ordering::Acquire) {
+            // SAFETY: `WM_CREATE` never took ownership of `raw_state`, so this is the unique owner.
+            let state = unsafe { Box::from_raw(raw_state) };
+            unsafe {
+                state.free_gdi_resources();
+            }
+        }
         anyhow::bail!("CreateWindowExW fehlgeschlagen");
     }
 

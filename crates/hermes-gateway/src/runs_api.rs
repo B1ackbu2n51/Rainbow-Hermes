@@ -27,6 +27,100 @@ pub struct ListRunsQuery {
     pub limit: Option<usize>,
 }
 
+async fn update_run_status_with_retry(
+    db: &hermes_state::StateDb,
+    run_id: &str,
+    status: &str,
+    result: Option<&str>,
+    error: Option<&str>,
+) {
+    for attempt in 1..=3u8 {
+        match db.update_run_status(run_id, status, result, error) {
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    status = %status,
+                    attempt,
+                    "update_run_status fehlgeschlagen: {err}"
+                );
+                if attempt < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+    }
+    tracing::error!(
+        run_id = %run_id,
+        status = %status,
+        "update_run_status nach 3 Versuchen endgültig fehlgeschlagen"
+    );
+}
+
+fn update_run_status_sync_with_retry(
+    db: &hermes_state::StateDb,
+    run_id: &str,
+    status: &str,
+    result: Option<&str>,
+    error: Option<&str>,
+) {
+    for attempt in 1..=3u8 {
+        match db.update_run_status(run_id, status, result, error) {
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    status = %status,
+                    attempt,
+                    "update_run_status (Panic-/Drop-Guard) fehlgeschlagen: {err}"
+                );
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+    tracing::error!(
+        run_id = %run_id,
+        status = %status,
+        "update_run_status (Panic-/Drop-Guard) nach 3 Versuchen endgültig fehlgeschlagen"
+    );
+}
+
+struct RunCompletionGuard {
+    db: Arc<hermes_state::StateDb>,
+    run_id: String,
+    disarmed: bool,
+}
+
+impl RunCompletionGuard {
+    fn new(db: Arc<hermes_state::StateDb>, run_id: String) -> Self {
+        Self {
+            db,
+            run_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for RunCompletionGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let reason = if std::thread::panicking() {
+                "Run-Task wegen Panic abgebrochen"
+            } else {
+                "Run-Task unerwartet vor Abschluss beendet"
+            };
+            update_run_status_sync_with_retry(&self.db, &self.run_id, "failed", None, Some(reason));
+        }
+    }
+}
+
 pub async fn create_run_handler(
     State(state): State<AppState>,
     Json(body): Json<CreateRunRequest>,
@@ -56,9 +150,10 @@ pub async fn create_run_handler(
         )
             .into_response();
     };
-    let _ = db.update_run_status(&run_id, "running", None, None);
+    update_run_status_with_retry(&db, &run_id, "running", None, None).await;
 
-    let agent = Arc::clone(&state.agent);
+    let agent = state.active_agent();
+    let scoped_db = hermes_state::current_scoped_profile_db();
     let db_bg = Arc::clone(&db);
     let rid = run_id.clone();
     let sid = session_id.clone();
@@ -67,20 +162,45 @@ pub async fn create_run_handler(
         overrides.insert("model.default".to_string(), m.to_string());
     }
     tokio::spawn(async move {
-        let res = agent
-            .run_turn_with_overrides(&sid, &prompt, &overrides)
-            .await;
-        match res {
-            Ok(out) => {
-                if out.aborted {
-                    let _ = db_bg.update_run_status(&rid, "cancelled", Some(&out.response), Some("Abgebrochen"));
-                } else {
-                    let _ = db_bg.update_run_status(&rid, "completed", Some(&out.response), None);
+        let work = async move {
+            let mut guard = RunCompletionGuard::new(Arc::clone(&db_bg), rid.clone());
+            let res = agent
+                .run_turn_with_overrides(&sid, &prompt, &overrides)
+                .await;
+            match res {
+                Ok(out) => {
+                    if out.aborted {
+                        update_run_status_with_retry(
+                            &db_bg,
+                            &rid,
+                            "cancelled",
+                            Some(&out.response),
+                            Some("Abgebrochen"),
+                        )
+                        .await;
+                    } else {
+                        update_run_status_with_retry(
+                            &db_bg,
+                            &rid,
+                            "completed",
+                            Some(&out.response),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    update_run_status_with_retry(&db_bg, &rid, "failed", None, Some(&err_msg))
+                        .await;
                 }
             }
-            Err(e) => {
-                let _ = db_bg.update_run_status(&rid, "failed", None, Some(&e.to_string()));
-            }
+            guard.disarm();
+        };
+        if let Some(profile_db) = scoped_db {
+            hermes_state::scope_profile_db(profile_db, work).await;
+        } else {
+            work.await;
         }
     });
 

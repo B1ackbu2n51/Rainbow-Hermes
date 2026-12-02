@@ -1,14 +1,16 @@
-# Rainbow Hermes `v0.3.7` — Critical Boundaries Security Audit & Threat Model
+# Rainbow Hermes `v0.4.0` — Critical Boundaries Security Audit & Threat Model
 
-- **Datum:** 2026-12-01
-- **Scope:** Unabhängige technische Prüfung der 5 kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**), der **Stage-2 Untrusted-Data & Prompt-Injection-Verteidigung (`v0.3.5`)**, des **nativen Pure-Rust Llama Prompt Guard 2 (`86M` / `22M`, `v0.3.6` + UI & Installer `v0.3.7`)**, der **strikt CSP-kompatiblen `data-on-*`-Desktop-UI ohne inline `on*=` (`v0.3.7`)** sowie Verifikation aller 7 offenen Security-Findings aus dem Review zu `v0.3.3`.
-- **Verifikationsnachweise:**
-  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**78** explizite Standalone-Tests)
+- **Datum:** 2026-12-02
+- **Scope:** Unabhängige technische Prüfung der kritischen Sicherheitsgrenzen (**Windows-Sandboxing**, **Gateway HTTP/WS/SSE**, **MCP/ACP**, **Browser/Web**, **Plugin-/WASM-/PM-System**, **Stage-2 Untrusted-Data Shield**, **Pure-Rust Llama Prompt Guard 2 `86M`/`22M` inkl. `v0.4.0` `fail_closed`-Fehlerpfad-Fix**, **Memory Q1–Q6 & Multi-Agent R1–R7**, **`unsafe`-Audit**) sowie ehrliche OS-Threat-Model-Matrix.
+- **Verifikationsnachweise (`5.657` literale Tests, `0` Makros, `0` Clippy-Warnungen):**
+  - `crates/hermes-gateway/tests/critical_boundaries_audit.rs` (**80** explizite Standalone-Tests)
   - `crates/hermes-tools/tests/windows_sandbox_and_security_matrix.rs` (**96** explizite Standalone-Tests)
   - `crates/hermes-agent/tests/adversarial_redteam_suite.rs` (**76** explizite Standalone-Tests)
-  - `crates/hermes-agent/tests/soak_endurance_suite.rs` (**14** explizite Standalone-Tests)
-  - `crates/hermes-agent/src/prompt_guard.rs` (**12** Pure-Rust Candle DeBERTa-v2 Unit-Tests) & `loop_guard.rs` (**15** Loop- & QLoRA-Degenerationstests)
-  - `reports/verification/clippy-all-targets.log`, `reports/verification/cargo-test-workspace-summary.log`, `reports/verification/linux-docker-lib-summary.log`, `reports/verification/live-model-evaluation.md`
+  - `crates/hermes-agent/tests/memory_and_multiagent_reliability_suite.rs` (**13** End-to-End-Beweise für Memory Q1–Q6 & Multi-Agent R1–R7)
+  - `crates/hermes-agent/tests/security_fuzz_differential_redteam_suite.rs` (**11** deterministische Fuzz-, Differential-, Red-Team- & Invariant-Self-Check-Tests)
+  - `crates/hermes-agent/tests/soak_endurance_suite.rs` (**15** explizite Standalone-Tests inkl. 100-Turn-3-Profil-Restarts)
+  - `crates/hermes-agent/src/prompt_guard.rs` (**25** Pure-Rust Candle DeBERTa-v2 Unit-Tests inkl. `fail_closed`-Load/Inferenz/Overflow)
+  - `reports/verification/security-regression-latest.md`, `reports/verification/unsafe-audit-v0.4.0.md`, `reports/verification/soak-120turn-latest.md`, `reports/verification/live-model-evaluation.md`
 
 ---
 
@@ -28,22 +30,23 @@
 
 ## 2. Prüfung der 5 kritischen Sicherheitsgrenzen
 
-### Grenze 1: Windows-Sandboxing & OS-Prozessgrenzen
+### Grenze 1: Windows-Sandboxing & OS-Prozessgrenzen (ehrliche `v0.4.0`-Korrektur)
 - **Implementierte Kernel-Mechanismen (`crates/hermes-tools/src/sandbox.rs`):**
   1. **`ChildJobGuard` (Win32 Job Objects):**
-     - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (garantierte Terminierung des gesamten Prozessbaums).
+     - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (Terminierung des gesamten Prozessbaums).
      - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` (kein Windows-Error-Reporting-Hänger).
      - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (Default `64` im `project`-Modus, explizit konfigurierbar).
-     - `JOBOBJECT_BASIC_UI_RESTRICTIONS`: `HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DISPLAYSETTINGS`, `GLOBALATOMS`, `DESKTOP`, `EXITWINDOWS` — unterbindet Shatter-Angriffe, Clipboard-Auslesen und Desktop-Manipulation aus Kindprozessen.
-  2. **`win_restricted_token` (`CreateRestrictedToken` + Mandatory Integrity Level):**
-     - `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` mit Deny-Only-SID für `BUILTIN\Administrators` (`S-1-5-32-544`), optionaler Absenkung auf **Low Integrity Level (`S-1-16-4096`)** via `SetTokenInformation(TokenIntegrityLevel)` und Verifikation des eingeschränkten Tokens (`IsTokenRestricted`).
-  3. **Isolierte Sandbox-Umgebung (`configure_windows_sandbox_env`):**
-     - Leitet `TEMP`, `TMP`, `TMPDIR`, `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` in ein projektspezifisches `.hermes-sandbox/`-Verzeichnis um und entfernt sensible Umgebungsvariablen (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `HERMES_GATEWAY_TOKEN`, AWS/GCP/GitHub-Tokens etc.).
+     - `JOBOBJECT_BASIC_UI_RESTRICTIONS`: `HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DISPLAYSETTINGS`, `GLOBALATOMS`, `EXITWINDOWS` *(Hinweis: `JOB_OBJECT_UILIMIT_DESKTOP` ist bewusst nicht gesetzt).*
+  2. **`win_restricted_token` (`CreateRestrictedToken` + Mandatory Integrity Level — ehrlicher Status):**
+     - Als geprobter/getesteter Win32-Helper in `sandbox.rs` implementiert (`DISABLE_MAX_PRIVILEGE | SANDBOX_INERT`, Deny-Only-SID `BUILTIN\Administrators`, optional Low IL `S-1-16-4096`), jedoch **noch nicht** über `CreateProcessAsUserW` im regulären Kindprozess-Spawn verdrahtet. Reguläre Windows-Kindprozesse im `os`-Standardmodus laufen daher unter der Benutzer-SID des Hosts.
+  3. **Isolierte Sandbox-Umgebung (`configure_windows_sandbox_env` in `terminal_exec`):**
+     - Leitet `TEMP`/`TMP` in ein projektspezifisches `.hermes-sandbox/`-Verzeichnis um, setzt `HERMES_SANDBOX_HOME`/`HERMES_SANDBOX_APPDATA`/`HERMES_SANDBOX_ISOLATED=1` und entfernt sensible Umgebungsvariablen (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `HERMES_GATEWAY_TOKEN`, AWS/GCP/GitHub-Tokens etc.).
   4. **Echte Dateisystem-Namespace-Isolation unter Windows (`SandboxBackend::WslBwrap` & `Docker`):**
      - `SandboxBackend::WslBwrap` übersetzt Windows-Pfade (`windows_path_to_wsl`) und startet Befehle über `wsl.exe -- bwrap --unshare-all --die-with-parent --ro-bind / / --bind <project> <project>` in einem echten Linux-Mount-/PID-/Netzwerk-Namespace.
-  5. **Windows-Pfad-Schutz (`validate_windows_unsafe_path`):**
-     - Blockiert NTFS Alternate Data Streams (`::$DATA`, `:stream`), DOS-Gerätenamen (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), UNC-Pfade und Symlink-/Traversal-Ausbrüche.
-- **Nachweis:** `windows_sandbox_and_security_matrix.rs` (96 Tests), `critical_boundaries_audit.rs` (`wsb_01`–`wsb_11`), `adversarial_redteam_suite.rs` (`tools_rt_*`).
+  5. **Windows-Pfad-Schutz (`validate_windows_unsafe_path` & `GuardrailConfig::normalize_path`):**
+     - Blockiert NTFS Alternate Data Streams (`::$DATA`, `:stream`), DOS-Gerätenamen (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), `\\.\PhysicalDrive*`, UNC-Pfade, `\\?\`-Verbatim-Umgehungen sowie `*\Windows\System32\config*` & `/etc/shadow`.
+  6. **Aktive Warnungen im Windows-Standardmodus (`v0.4.0`):** `GET /api/security/sandbox-status`, `rusty_hermes security audit`, `rusty_hermes doctor` und das Desktop-UI-Sicherheitspanel weisen im Windows-`os`-Modus explizit darauf hin, dass keine Dateisystem-/Netzwerk-Namespace-Isolation besteht, und empfehlen `wsl_bwrap` oder `docker`.
+- **Nachweis:** `windows_sandbox_and_security_matrix.rs` (96 Tests), `critical_boundaries_audit.rs` (`wsb_01`–`wsb_11`), `security_fuzz_differential_redteam_suite.rs`, `adversarial_redteam_suite.rs` (`tools_rt_*`).
 
 ### Grenze 2: Gateway HTTP / WebSocket / SSE & Desktop-Bridge
 - **Geprüfte Kontrollen:**
@@ -97,11 +100,11 @@ Ein zentraler Grundsatz dieses Audits ist **Transparenz über echte Betriebssyst
 | Sicherheitsgrenze | Linux (Default `project`) | Linux (`bwrap` / `Docker`) | Windows (Default `project`) | Windows (`WslBwrap` / `Docker`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Prozessbaum-Kill & Fork-Bomb-Schutz** | `PR_SET_PDEATHSIG` + `RLIMIT_NPROC` | PID-Namespace + cgroups | Win32 Job Object (`KILL_ON_JOB_CLOSE`, `ActiveProcessLimit=64`) | Linux PID-Namespace in WSL2 / Container |
-| **GUI- / Clipboard-Isolation** | Kein X11/Wayland-Display wenn bereinigt | Vollständig getrennt | `JOBOBJECT_BASIC_UI_RESTRICTIONS` (Clipboard, Handles, Desktop, ExitWindows gesperrt) | Vollständig getrennt |
-| **Privilege-Drop / Integritätsstufe** | `PR_SET_NO_NEW_PRIVS` | Unprivileged User-NS | `CreateRestrictedToken` (`DISABLE_MAX_PRIVILEGE \| SANDBOX_INERT`, `BUILTIN\Administrators` deny-only, optional Low IL `S-1-16-4096`) | Unprivileged User-NS |
-| **Dateisystem-Namespace-Isolation (Kernel)** | **Landlock LSM (Fail-Closed in `pre_exec`)** | **Mount-Namespace (`--unshare-all`)** | **Kein FS-Namespace** im nativen Win32-Prozess (nur ACL/Low-IL + Guardrails + `.hermes-sandbox`-Env) | **Echter Linux-Mount-Namespace** via `SandboxBackend::WslBwrap` oder `Docker` |
+| **GUI- / Clipboard-Isolation** | Kein X11/Wayland-Display wenn bereinigt | Vollständig getrennt | `JOBOBJECT_BASIC_UI_RESTRICTIONS` (Clipboard, Handles, Display, ExitWindows gesperrt; `DESKTOP` nicht gesetzt) | Vollständig getrennt |
+| **Privilege-Drop / Integritätsstufe** | `PR_SET_NO_NEW_PRIVS` | Unprivileged User-NS | Gleiche Benutzer-SID wie Host (`win_restricted_token` aktuell nur Helper/Probe, nicht in `CreateProcessAsUserW`) | Unprivileged User-NS |
+| **Dateisystem-Namespace-Isolation (Kernel)** | **Landlock LSM** (sofern Kernel-ABI >= 1 vorhanden; Syscall-Fehler brechen ab) | **Mount-Namespace (`--unshare-all`)** | **Keine echte FS-Namespace-Isolation** im nativen Win32-Prozess (nur Guardrails + `.hermes-sandbox`-Env) | **Echter Linux-Mount-Namespace** via `SandboxBackend::WslBwrap` oder `Docker` |
 | **Netzwerk-Isolation** | Guardrails + SSRF-Pinning | `--unshare-net` / `--network=none` | Guardrails + SSRF-Pinning | `--unshare-net` / `--network=none` |
-| **Same-User DPAPI / Keyring-Schutz** | `secret-tool` / `kwallet` / `pass` blockiert + Landlock | Kein Host-DBus/Keyring | `cmdkey` / `vaultcmd` / DPAPI-Aufrufe blockiert; **Restrisiko:** beliebige native Binaries unter derselben Windows-SID könnten ohne `WslBwrap`/`Docker`/AppContainer Host-User-ACLs lesen | Host-DPAPI/Credential-Manager nicht erreichbar |
+| **Same-User DPAPI / Keyring-Schutz** | `secret-tool` / `kwallet` / `pass` blockiert + Landlock | Kein Host-DBus/Keyring | `cmdkey` / `vaultcmd` / DPAPI-Aufrufe blockiert; **Restrisiko:** beliebige native Binaries unter derselben Windows-SID teilen Host-User-ACLs/DPAPI | Host-DPAPI/Credential-Manager nicht erreichbar |
 
-**Klare Empfehlung für produktive Windows-Deployments mit unbeschränkter Shell-Ausführung:**
-Für Hochsicherheits-Workflows unter Windows (untrusted Repos, autonome Shell-Ausführung ohne manuelle Freigabe) sollte explizit `sandbox.backend = "wsl_bwrap"` oder `"docker"` konfiguriert werden, da nur diese Backends unter Windows eine vollständige Dateisystem- und Netzwerk-Namespace-Grenze im Kernel erzwingen.
+**Klare Empfehlung für produktive Windows-Deployments mit autonomer Shell-Ausführung:**
+Autonome Shell-Ausführung mit Zugriff auf sensible Hostdaten ist im Windows-Standardmodus (`os`) **nicht ausreichend isoliert**. Für anspruchsvolle Sicherheitsanforderungen unter Windows bitte explizit `permissions.sandbox_backend = "wsl_bwrap"` oder `"docker"` (via CLI/lokale DB, über HTTP gesperrt) oder eine dedizierte VM einsetzen.

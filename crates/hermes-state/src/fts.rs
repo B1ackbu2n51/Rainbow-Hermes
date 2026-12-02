@@ -62,13 +62,6 @@ impl StateDb {
     /// Datei des aktiven Profils (profiles/<active>/<fname>) — None, wenn kein benanntes Profil aktiv ist.
     /// Datei dieser konkreten Profil-DB (`profiles/<active>/<fname>`); Fallback über `RUSTY_HERMES_PROFILE`.
     pub fn profile_file(&self, fname: &str) -> Option<std::path::PathBuf> {
-        if !self.profile_name.eq_ignore_ascii_case("default") && !self.profile_name.trim().is_empty() {
-            return Some(
-                Self::profiles_root()
-                    .join(Self::sanitize_profile_name(&self.profile_name))
-                    .join(fname),
-            );
-        }
         {
             let conn = self.read_conn();
             if let Some(raw_path) = conn.path()
@@ -80,20 +73,19 @@ impl StateDb {
                 return Some(db_dir.join(fname));
             }
         }
+        if !self.profile_name.eq_ignore_ascii_case("default") && !self.profile_name.trim().is_empty() {
+            return Some(
+                Self::profiles_root()
+                    .join(Self::sanitize_profile_name(&self.profile_name))
+                    .join(fname),
+            );
+        }
         Self::active_profile_file(fname)
     }
 
     pub fn active_profile_file(fname: &str) -> Option<std::path::PathBuf> {
         if let Some(scoped) = current_scoped_profile_db() {
-            let name = scoped.profile_name();
-            if name.trim().is_empty() || name.eq_ignore_ascii_case("default") {
-                return None;
-            }
-            return Some(
-                Self::profiles_root()
-                    .join(Self::sanitize_profile_name(&name))
-                    .join(fname),
-            );
+            return scoped.profile_file(fname);
         }
         let profile = std::env::var("RUSTY_HERMES_PROFILE").ok()?;
         if profile.trim().is_empty() || profile.eq_ignore_ascii_case("default") {
@@ -261,12 +253,34 @@ impl StateDb {
         self.search_messages_with_roles(query, None, limit)
     }
 
-    /// Wie `search_messages`, mit optionalem Rollen-Filter (Whitelist: system/user/assistant/tool).
+    /// Wie `search_messages`, beschränkt auf aktive Nachrichten (`m.active = 1`, schließt
+    /// soft-deaktivierte/rewound Zweige aus; für Live-Recall & Hybrid-Suche).
+    pub fn search_active_messages_with_roles(
+        &self,
+        query: &str,
+        roles: Option<&[String]>,
+        limit: i64,
+    ) -> Result<Vec<FtsHit>> {
+        self.search_messages_with_roles_impl(query, roles, limit, true)
+    }
+
+    /// Wie `search_messages`, mit optionalem Rollen-Filter (Whitelist: system/user/assistant/tool);
+    /// bewahrt soft-deaktivierte Checkpoint-Nachrichten für Audit-Historie.
     pub fn search_messages_with_roles(
         &self,
         query: &str,
         roles: Option<&[String]>,
         limit: i64,
+    ) -> Result<Vec<FtsHit>> {
+        self.search_messages_with_roles_impl(query, roles, limit, false)
+    }
+
+    fn search_messages_with_roles_impl(
+        &self,
+        query: &str,
+        roles: Option<&[String]>,
+        limit: i64,
+        active_only: bool,
     ) -> Result<Vec<FtsHit>> {
         // Cap auf Nutzer-Input (Original: MAX_FTS5_QUERY_CHARS = 2048)
         let raw_q: String = query.chars().take(2048).collect();
@@ -296,6 +310,9 @@ impl StateDb {
                JOIN messages m ON m.id = f.rowid
                WHERE messages_fts MATCH ?1"#,
         );
+        if active_only {
+            sql.push_str(" AND m.active = 1");
+        }
         if !allowed.is_empty() {
             let placeholders: Vec<String> =
                 (0..allowed.len()).map(|i| format!("?{}", i + 2)).collect();
@@ -332,8 +349,44 @@ impl StateDb {
     // (Support structs live at module level above `StateDb`.)
 
     /// WP-1.2: State-Root-Verzeichnis für Hilfs-JSON-Dateien (todos/projects/connectors).
-    /// Mirrors the DB location selection of `open_default` (RUSTY_HERMES_PROFILE aware), but returns a directory.
+    /// Respektiert zuerst einen aktiven task-lokalen Profil-DB-Scope (`current_scoped_profile_db`),
+    /// danach `RUSTY_HERMES_PROFILE` / `RUSTY_HERMES_HOME` / OS-Default.
     pub fn state_root_dir() -> std::path::PathBuf {
+        if let Some(scoped) = current_scoped_profile_db() {
+            let db_path = if !scoped.read_pool.is_empty() {
+                scoped.read_conn().path().map(str::to_string)
+            } else {
+                scoped
+                    .conn
+                    .try_lock()
+                    .and_then(|c| c.path().map(str::to_string))
+            };
+            let db_parent = db_path.as_deref().and_then(|raw| {
+                if raw.is_empty() || raw == ":memory:" {
+                    return None;
+                }
+                Path::new(raw)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+
+            if !scoped.profile_name.trim().is_empty()
+                && !scoped.profile_name.eq_ignore_ascii_case("default")
+            {
+                if let Some(parent) = db_parent {
+                    return parent;
+                }
+                return Self::profiles_root()
+                    .join(Self::sanitize_profile_name(&scoped.profile_name));
+            }
+            if let Some(parent) = db_parent
+                && let Some(profiles_parent) = parent.parent()
+                && profiles_parent.file_name().and_then(|s| s.to_str()) == Some("profiles")
+            {
+                return parent;
+            }
+        }
         let profile_name = std::env::var("RUSTY_HERMES_PROFILE")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
@@ -918,5 +971,63 @@ mod fts_anchored_tests {
         assert_eq!(atts[0].name.as_deref(), Some("shot.png"));
         assert_eq!(view.bookend_start.len(), 0);
         assert_eq!(view.bookend_end.len(), 0);
+    }
+
+    #[test]
+    fn search_messages_excludes_deactivated_messages_and_state_root_dir_respects_scoped_profile() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.create_session("s_act", "chat", Some("qwen3")).unwrap();
+        let active_id = db
+            .append_message(
+                "s_act",
+                &Message {
+                    id: "m_active".into(),
+                    role: Role::User,
+                    content: Some("unique_branch_canary active line".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let inactive_id = db
+            .append_message(
+                "s_act",
+                &Message {
+                    id: "m_inactive".into(),
+                    role: Role::User,
+                    content: Some("unique_branch_canary rewound line".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        db.conn
+            .lock()
+            .execute("UPDATE messages SET active = 0 WHERE id = ?1", params![inactive_id])
+            .unwrap();
+
+        let hits = db.search_messages("unique_branch_canary", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, active_id);
+
+        // Scoped named profile DB returns its profile directory from state_root_dir().
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_dir = tmp.path().join("profiles").join("work");
+        let prof_db = std::sync::Arc::new(
+            StateDb::open_for_profile("work", profile_dir.join("hermes.db")).unwrap(),
+        );
+        let resolved = crate::sync_scope_profile_db(prof_db, StateDb::state_root_dir);
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&profile_dir).unwrap()
+        );
     }
 }

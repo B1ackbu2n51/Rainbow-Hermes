@@ -222,6 +222,7 @@ mod win_native {
         fn SetInformationJobObject(job: HANDLE, class: i32, info: *const c_void, len: DWORD)
         -> i32;
         fn AssignProcessToJobObject(job: HANDLE, proc: HANDLE) -> i32;
+        fn CloseHandle(h_object: HANDLE) -> i32;
         fn GetSystemTimes(
             lp_idle_time: *mut FileTime,
             lp_kernel_time: *mut FileTime,
@@ -401,6 +402,7 @@ mod win_native {
             {
                 Some(JobHandle(j))
             } else {
+                let _ = CloseHandle(j);
                 None
             }
         });
@@ -416,11 +418,12 @@ mod win_native {
     }
 
     unsafe fn from_wide_ptr(ptr: *const u16) -> String {
+        const MAX_WIDE_LEN: usize = 4096;
         if ptr.is_null() {
             return String::new();
         }
         let mut len = 0;
-        while unsafe { *ptr.add(len) } != 0 {
+        while len < MAX_WIDE_LEN && unsafe { *ptr.add(len) } != 0 {
             len += 1;
         }
         unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)) }
@@ -578,6 +581,9 @@ mod win_native {
                         mem_buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
                     ) == 0
                         && item_count > 0
+                        && (item_count as usize)
+                            .checked_mul(std::mem::size_of::<PdhFmtCounterValueItemW>())
+                            .is_some_and(|need| need <= mem_buf.len() * std::mem::size_of::<u64>())
                     {
                         let items = std::slice::from_raw_parts(
                             mem_buf.as_ptr() as *const PdhFmtCounterValueItemW,
@@ -620,6 +626,9 @@ mod win_native {
                         eng_buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
                     ) == 0
                         && item_count > 0
+                        && (item_count as usize)
+                            .checked_mul(std::mem::size_of::<PdhFmtCounterValueItemW>())
+                            .is_some_and(|need| need <= eng_buf.len() * std::mem::size_of::<u64>())
                     {
                         let items = std::slice::from_raw_parts(
                             eng_buf.as_ptr() as *const PdhFmtCounterValueItemW,

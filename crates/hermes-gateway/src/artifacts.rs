@@ -477,6 +477,8 @@ impl ArtifactsManager {
         let dismissed = Self::load_dismissed_set(db);
         let mut registered = Self::load_registered_paths(db);
         let mut registered_dirty = false;
+        let configs = db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let gen_dir = Self::primary_artifacts_dir().join("generated");
 
         let mut out = Vec::new();
@@ -641,12 +643,20 @@ impl ArtifactsManager {
                     if !p.is_file() {
                         continue;
                     }
+                    if crate::is_unsafe_unc_or_device_path(p) || guardrails.path_blocked(raw) {
+                        continue;
+                    }
                     let key = normalize_artifact_key(raw);
                     if dismissed.contains(&key) || dismissed.contains(raw) {
                         continue;
                     }
                     if let Ok(canon) = p.canonicalize() {
-                        let canon_key = normalize_artifact_key(&canon.to_string_lossy());
+                        let canon_str = canon.to_string_lossy();
+                        let stripped = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+                        if guardrails.path_blocked(&canon_str) || guardrails.path_blocked(stripped) {
+                            continue;
+                        }
+                        let canon_key = normalize_artifact_key(&canon_str);
                         if dismissed.contains(&canon_key) {
                             continue;
                         }

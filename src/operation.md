@@ -5,12 +5,13 @@
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
 cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
-cargo test --workspace                         # 5.578 literale #[test]-Attribute (0 Makros, 0 Assertion-freie Tests)
+cargo test --workspace                         # 5.657 literale #[test]-Attribute (0 Makros)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1 # Reproduzierbare Gesamtprüfung
+cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
 cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit (+ --live)
-cargo run -p hermes-dev-tools -- soak --max-turns 24            # Langzeit-Endurance- & Soak-Harness
-node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, i18n- & statische 24-Modul-XSS-Suiten
-cargo run -p hermes-dev-tools -- audit .       # Codebase-Hygiene (Line-Endings, Pfade, unwraps)
-powershell -File .\build.ps1 -Variant Standard       # Windows Standard-Build → .\bin\ + %LOCALAPPDATA%\rusty-hermes\bin\
+cargo run -p hermes-dev-tools -- soak --max-turns 120 --profiles 3 --concurrency 3 --restart-every 12
+node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, i18n-, CSP-Fuzzing & DOMPurify-Audit
+powershell -File .\build.ps1 -Variant Standard       # Windows Standard-Build → .\bin\ + %LOCALAPPDATA%\Rusty_Hermes\bin\
 powershell -File .\build-linux.ps1 -Variant Standard # Linux Standard-Build (.deb + Installer via Docker) → .\bin\linux\
 ```
 

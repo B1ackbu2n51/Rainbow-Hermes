@@ -79,6 +79,8 @@ impl ProfileRuntimePool {
             StateDb::profile_db_path(&key)
         };
         let db = Arc::new(StateDb::open_for_profile(&key, &db_path)?);
+        let _ = db.recover_orphaned_running_delegations();
+        let _ = db.recover_orphaned_runs();
         let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
         let cron_scheduler = Arc::new(CronScheduler::with_persistence(Arc::clone(&db)));
         let rt = Arc::new(ProfileRuntime {

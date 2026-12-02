@@ -142,39 +142,48 @@ impl AgentLoop {
             ));
         }
 
-        // Profil-Gedächtnis: MEMORY.md eines benannten Profils gehört zur Persona.
-        // (Nur bei aktivem benanntem Profil — das Default-Verhalten bleibt unverändert.)
-        if memory_enabled
-            && let Some(p) = resolve_doc_for_profile("MEMORY.md")
-            && p.exists()
-            && let Ok(mem) = std::fs::read_to_string(&p)
-            && !mem.trim().is_empty()
-        {
-            soul.push_str("\n\n# Langzeitgedächtnis (Profil MEMORY.md)\n");
-            soul.push_str(Self::safe_preview(mem.trim(), mem_char_limit));
+        let read_optional_tail_doc = |path: &std::path::Path, max_chars: usize| -> Option<String> {
+            let raw = std::fs::read_to_string(path).ok()?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(safe_tail_lines_preview(trimmed, max_chars))
+        };
+
+        // Profil-Gedächtnis: ein benanntes Profil liest AUSSCHLIESSLICH seine eigene
+        // `profiles/<name>/MEMORY.md` (kein stiller Fallback auf globale Default-MEMORY.md!).
+        let effective_mem_limit = mem_char_limit.min(32_000);
+        if memory_enabled {
+            if let Some(p) = resolve_doc_for_profile("MEMORY.md") {
+                if let Some(mem) = read_optional_tail_doc(&p, mem_char_limit) {
+                    soul.push_str("\n\n# Langzeitgedächtnis (Profil MEMORY.md)\n");
+                    soul.push_str(&mem);
+                }
+            } else {
+                for dir in &home_data_dirs {
+                    if let Some(mem) = read_optional_tail_doc(&dir.join("MEMORY.md"), effective_mem_limit) {
+                        soul.push_str("\n\n# Langzeitgedächtnis (MEMORY.md)\n");
+                        soul.push_str(&mem);
+                        break;
+                    }
+                }
+            }
         }
 
         // Stelle sicher, dass die Synthese- und Auskunftsdirektive immer aktiv ist
         let tool_instruction = "\n\nWICHTIGE HANDLUNGSANWEISUNG:\nWenn du ein Werkzeug (terminal_exec, fs_list, fs_read etc.) ausführst, musst du dem Benutzer das tatsächliche Ergebnis und die ermittelten Fakten (z. B. genaue Dateianzahl, Dateinamen, Verzeichnisinhalte, Befehlsausgaben) immer vollständig, klar und direkt in deiner Antwort auf Deutsch mitteilen. Gib niemals nur 'Aufgabe ausgeführt' oder leere Antworten zurück, sondern präsentiere die gefundenen Daten übersichtlich.";
-        // Globale Persona-/Kontext-Dateien (MEMORY.md falls nicht vom Profil geladen, USER.md, Profil-/Global-/Workspace-AGENTS.md)
-        if memory_enabled && !soul.contains("# Langzeitgedächtnis (Profil MEMORY.md)") {
-            for dir in &home_data_dirs {
-                if let Some(mem) = read_optional_doc(&dir.join("MEMORY.md"), mem_char_limit.min(32_000)) {
-                    soul.push_str("\n\n# Langzeitgedächtnis (MEMORY.md)\n");
-                    soul.push_str(&mem);
-                    break;
-                }
-            }
-        }
+        // Benutzerprofil (`USER.md`): benannte Profile lesen AUSSCHLIESSLICH ihre eigene `profiles/<name>/USER.md`
+        // (kein stiller Fallback auf globale Default-USER.md!).
         if user_profile_enabled {
-            if let Some(p) = resolve_doc_for_profile("USER.md")
-                && let Some(user_doc) = read_optional_doc(&p, mem_char_limit.min(32_000))
-            {
-                soul.push_str("\n\n# Benutzerprofil (Profil USER.md)\n");
-                soul.push_str(&user_doc);
+            if let Some(p) = resolve_doc_for_profile("USER.md") {
+                if let Some(user_doc) = read_optional_tail_doc(&p, effective_mem_limit) {
+                    soul.push_str("\n\n# Benutzerprofil (Profil USER.md)\n");
+                    soul.push_str(&user_doc);
+                }
             } else {
                 for dir in &home_data_dirs {
-                    if let Some(user_doc) = read_optional_doc(&dir.join("USER.md"), mem_char_limit.min(32_000)) {
+                    if let Some(user_doc) = read_optional_tail_doc(&dir.join("USER.md"), effective_mem_limit) {
                         soul.push_str("\n\n# Benutzerprofil (USER.md)\n");
                         soul.push_str(&user_doc);
                         break;
@@ -466,4 +475,107 @@ pub fn filter_markdown_for_os(doc: &str, current_os: &str) -> String {
         out = next;
     }
     out.trim().to_string()
+}
+
+/// Behält bei Überlänge von `MEMORY.md`/`USER.md` die **neuesten** Zeilen (Tail) statt der ältesten
+/// und stellt den Hinweis `[… ältere Einträge gekürzt …]` voran (UTF-8-sicher).
+pub fn safe_tail_lines_preview(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    const HEADER: &str = "[… ältere Einträge gekürzt …]\n";
+    let header_chars = HEADER.chars().count();
+    if max_chars <= header_chars {
+        return text
+            .chars()
+            .skip(total_chars.saturating_sub(max_chars))
+            .collect();
+    }
+    let budget = max_chars - header_chars;
+    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in text.lines().rev() {
+        let line_chars = line.chars().count();
+        let extra = if kept_rev.is_empty() {
+            line_chars
+        } else {
+            line_chars + 1
+        };
+        if used + extra <= budget {
+            kept_rev.push(line);
+            used += extra;
+        } else {
+            if kept_rev.is_empty() {
+                let tail_piece: String = line
+                    .chars()
+                    .skip(line_chars.saturating_sub(budget))
+                    .collect();
+                return format!("{HEADER}{tail_piece}");
+            }
+            break;
+        }
+    }
+    kept_rev.reverse();
+    format!("{HEADER}{}", kept_rev.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_tail_lines_preview_preserves_newest_entries_and_respects_char_limit() {
+        let doc = [
+            "- Eintrag 1: sehr alt",
+            "- Eintrag 2: ebenfalls alt",
+            "- Eintrag 3: mittelalt",
+            "- Eintrag 4: neuer Fakt über Port 8808",
+            "- Eintrag 5: allerneuester Fakt (UTF-8 äöüß)",
+        ]
+        .join("\n");
+
+        // Fits completely -> unchanged
+        assert_eq!(safe_tail_lines_preview(&doc, 500), doc);
+
+        // Over budget -> retains newest lines and prepends truncation header
+        let preview = safe_tail_lines_preview(&doc, 120);
+        assert!(preview.chars().count() <= 120, "preview too long: {} chars", preview.chars().count());
+        assert!(preview.starts_with("[… ältere Einträge gekürzt …]\n"));
+        assert!(preview.contains("Eintrag 5: allerneuester Fakt (UTF-8 äöüß)"));
+        assert!(!preview.contains("Eintrag 1: sehr alt"));
+    }
+
+    #[test]
+    fn named_profile_does_not_fall_back_to_global_memory_or_user_md() {
+        let prof = format!("isolated_prof_{}_{}", std::process::id(), uuid::Uuid::new_v4().simple());
+        let tmp_dir = std::env::temp_dir().join(&prof);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("hermes.db");
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp_dir);
+
+        // Intentionally do NOT create MEMORY.md or USER.md inside the named profile directory.
+        // Even if global MEMORY.md / USER.md exist on the host, the named profile MUST NOT load them.
+        let db = std::sync::Arc::new(StateDb::open_for_profile(&prof, &db_path).unwrap());
+        let agent = AgentLoop::new(db);
+        let prompt = agent.get_system_prompt();
+        assert!(
+            !prompt.contains("# Langzeitgedächtnis (MEMORY.md)"),
+            "Named profile must never fall back to global MEMORY.md"
+        );
+        assert!(
+            !prompt.contains("# Benutzerprofil (USER.md)"),
+            "Named profile must never fall back to global USER.md"
+        );
+    }
 }

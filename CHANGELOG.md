@@ -3,6 +3,41 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-02
+
+### Security (Prompt Guard `fail_closed`-Fix, `unsafe`-Soundness-Fixes, Integrationsgrenzen & ehrliche Windows-Sandbox-Warnungen)
+- **Prompt Guard 2 `fail_closed` auf allen Fehler-, Load-, Inferenz- & Panic-Pfaden (`crates/hermes-agent/src/{prompt_guard.rs, turn_loop.rs, untrusted_shield.rs}`):**
+  - Behoben: In `turn_loop.rs` wurden bisher nur `Ok(Ok(Some(pg_report)))` mit `pg_report.flagged == true` verarbeitet; Modell-Ladefehler, Tokenizer-/Inferenzfehler und `spawn_blocking`-`JoinError`/Panics liefen auch bei `fail_closed=true` still fail-open durch.
+  - Neu: `PromptGuardScanReport::fail_closed_error(...)` + vollständiger `match`-Handler in beiden Turn-Loop-Pfaden (parallel & sequenziell) blockiert bei `fail_closed=true` fail-closed auf **allen** Fehlerpfaden (fehlende Gewichte im `enabled`- und `auto`-Modus, korrupte Modellgewichte, Tokenizer-/Inferenzfehler, `JoinError`/Panic, `Warn`-Modus-Truncation und >512-Chunk-Overflow). Bei `fail_closed=false` (explizit dokumentierter Default) werden Fehler sichtbar geloggt, und `PROMPT-GUARD-2 CHUNK-LIMIT NOTICE` erreicht bei Truncation jetzt stets das Hauptmodell.
+  - Stage-2a (`untrusted_shield::is_untrusted_data_tool`) um `cloud_browser` und `x_search` ergänzt; Stage-2b Output-Scrubbing läuft jetzt immer bei `stage2_enabled || taint_tracker.has_taints()`.
+- **6 bestätigte `unsafe`-UB-/Soundness-Findings behoben & automatisches `unsafe`-Inventar (`reports/verification/unsafe-audit-v0.4.0.md`, `hermes-dev-tools security-report`):**
+  - `crates/hermes-desktop/src/shell.rs` (`flash_window`): 1-Arg-ABI-UB auf korrekte Win32-2-Arg-Signatur `FlashWindow(HWND, BOOL)` + `GetModuleHandleW`/`FreeLibrary` korrigiert.
+  - `crates/hermes-installer/src/gui.rs` (`wnd_proc`): Reentrantes `&mut GuiState`-Aliasing über modale Win32-Aufrufe (`SHBrowseForFolderW`, `MessageBoxW`, `DestroyWindow`), fehlenden `l_param != 0`-Check und `CreateWindowExW == NULL` Double-Free-Risiko beseitigt.
+  - `crates/hermes-gateway/src/pty_api.rs`: `CreateProcessW` nutzt jetzt `let mut cmd_wide` + `.as_mut_ptr()`; ConPTY-Attributliste pointer-aligned (`Vec<usize>`) mit direktem `HPCON`-Handle statt `&h_pc`, `pi.hThread`-Cleanup und atomares `Option<isize>` gegen `TerminateProcess` Use-After-Close.
+  - `crates/hermes-gateway/src/lm_monitor.rs`: Byte-Bounds-Check (`checked_mul`) vor `slice::from_raw_parts`, 4096-Cap in `from_wide_ptr`, Job-Handle-Close im Fehlerfall.
+  - `crates/hermes-tools/src/{sandbox.rs, browser_session.rs}` & `crates/hermes-auth/src/store.rs`: Geprüfter `i32::try_from(pid)` + `> 0`-Check vor `libc::kill`.
+  - `crates/hermes-state/src/secrets.rs`: Zeroization (`write_bytes(0)` + `SeqCst`-Fence) des entschlüsselten DPAPI-Puffers vor `LocalFree`.
+- **Integrationsgrenzen, Env-Var-Korrektur & ehrliche Windows-Sandbox-Transparenz:**
+  - `SECURITY.md` und `guardrails.rs` auf die tatsächliche Env-Variable **`HERMES_ALLOW_DISABLE_DEFAULT_BLOCKED_PATHS`** korrigiert; `GuardrailConfig::normalize_path` strippt jetzt `\\?\`-Präfixe und `DEFAULT_BLOCKED_PATHS` schützt zusätzlich `*\Windows\System32\config*` und `/etc/shadow`; `merge_live` berücksichtigt `permissions.disable_default_blocked_paths`.
+  - Neuer Endpunkt `GET /api/security/sandbox-status` + `hermes_tools::sandbox::sandbox_isolation_summary`: exponiert ehrlichen OS-Sandbox-Status (inkl. realem `untrusted_stage2_enabled`, `prompt_guard_fail_closed`, `scan_workspace_code`) und zeigt im **Windows-Standardmodus (`os`)** eine explizite Warnung in `rusty_hermes security audit`, `rusty_hermes doctor` und der Desktop-UI (`backend-hub.js` & `settings-panel.js`) mit Empfehlung zu `wsl_bwrap` oder `docker`. `permissions.sandbox_backend` und `permissions.sandbox_mode` sind über HTTP/WS-Config gesperrt (`cliOnly`).
+  - MCP/ACP/Files/Artifacts/Plugins/Turn-Loop-Härtung: kein `mcp__*`-Bypass in `safe`/`hermes-webhook`-Toolsets, `sanitize_std_child_env` beim stdio-MCP-Start, DB-Toolset-Intersection & Redaction im MCP-Server, strikte `acp*`-Session-Bindung & kein `auto`-Downgrade via ACP, kanonisches `path_blocked` auf `/api/files/write` & DB-Artifact-Auto-Discovery, `skills_guard`-Blockierung bei Bridge-/Dev-Plugin-Loads, `/goal`- & `exec:`-Fast-Path-Gating.
+
+### Added & Improved (Memory Q1–Q6, Multi-Agent-Zuverlässigkeit R1–R7 & Reproduzierbare Verifikations-Suiten)
+- **Memory-Architektur Q1–Q6 (`crates/hermes-tools/src/memory.rs`, `crates/hermes-state/src/{fts.rs, embeddings.rs}`, `crates/hermes-agent/src/{memory_extract.rs, prompt.rs, turn_loop.rs}`):**
+  - **Q1 (Widersprüche):** Kanonische `Key: Value`-Normalisierung (`_`/`-`/Whitespace/Unicode-Lowercase) + Überschreiben und Bereinigen **aller** Duplikat-Zeilen desselben Schlüssels.
+  - **Q2 (Veraltete Infos):** `[expires:YYYY-MM-DD]`-Ablauf-Pruning, Tail-bewahrende Prompt-Kürzung (`safe_tail_lines_preview`), `m.active = 1` + Modell-Filter in `search_active_messages_with_roles`, `search_messages_semantic_for_model` und `hybrid_search_messages`.
+  - **Q3/Q4 (Falsche Modellannahmen & Qualität):** Stage-2a-gescrubbter Prompt & Taint-Sperre für `memory_extract` (überspringt getaintete Turns sowie `subagent_*`/`cron_*`/`kanban-*`/`goal-*`/`webhook:*`/`run:*`), deterministischer `score_memory_candidate`-Qualitäts-Scorer gegen Hedging/Spekulation/Chatter, erweiterte Injection-/Secret-Regeln (`<|im_start|>`, `Bearer `, `glpat-`, `sk_live_`, JWT u. a.), read-only `memory(list)` unterdrückt Auto-Extract nicht mehr, External-Provider-Sync nur bei `ok == true`.
+  - **Q5 (Dedup):** 2-stufige Deduplizierung (Unicode-Lowercase/Interpunktion + Stopword-gefiltertes Token-Jaccard `>= 0.78` / Char-3-Gram `>= 0.82` mit Zahlen-/Negationsschutz).
+  - **Q6 (Parallele Isolation):** Pro-Pfad-Mutex + atomares Schreiben (`write_memory_file_atomic`) in `memory.rs` & `memory_api.rs`, kein stiller Fallback benannter Profile auf globale `MEMORY.md`/`USER.md`, `StateDb::state_root_dir()` respektiert `TASK_PROFILE_DB` zuerst.
+- **Multi-Agent-Zuverlässigkeit R1–R7 (`rpc/hub.rs`, `runs_api.rs`, `bots_and_cron.rs`, `profile_pool.rs`, `kanban.rs`, `process_registry.rs`, `delegation.rs`, `approval.rs`):**
+  - Single-Mutex atomares `TurnGate` (`try_claim_or_enqueue`), Kanban `PRAGMA busy_timeout=5000` + partial `UNIQUE INDEX` auf `idempotency_key` + atomares `claim_from`/`reclaim`/`rollback_failed_spawn`, atomisches `CronScheduler::try_claim_job` + Crash-Reset von `"running"` → `"interrupted"`.
+  - `StateDb::recover_orphaned_runs()` + Recovery für **alle** Profile (`AppState::new` & `ProfileRuntimePool::get_or_open`), Dangling-`assistant.tool_calls`-Reparatur in `turn_loop.rs`, `SteerDrainGuard` (ungelesene Live-Steers zurück in `session_inbox`), `PROCESS_REGISTRY::wait()` wartet auf vollständiges Pipe-Drain, `DelegationCompletionGuard` + Retry bei `finish_delegation`, Parent-Abort-Weitergabe an gewartete Subagenten, Per-Root-Spawn-Budget (`delegation.max_total_spawns_per_tree`) + indirekter Rekursionsschutz für Leaf-Subagenten, profil-gescopte `APPROVED_PATTERNS` (`<profile>::<session_id>`) und `scope_profile_db` in `runs_api`/`phase45_api`/`goals_api`.
+- **Neue Verifikations-Suiten & Reproduzierbarkeit (`5.657` literale Rust-Tests, `0` Makros, `0` Clippy-Warnungen):**
+  - `crates/hermes-agent/tests/memory_and_multiagent_reliability_suite.rs` (`13` End-to-End-Beweise für Memory Q1–Q6 & Multi-Agent R1–R7).
+  - `crates/hermes-agent/tests/security_fuzz_differential_redteam_suite.rs` (`11` deterministische Fuzz-, Differential-, neuartige Red-Team- & Security-Invariant-Self-Check-Tests).
+  - `scripts/verify-release-v0.4.0.ps1` für 1-Befehl-Reproduzierbarkeit externer Audits (inkl. optionaler `cargo-llvm-cov`- & `cargo-mutants`-Hooks).
+- **Ehrliche Selbstbeschreibung & vollständige Doku-Aktualisierung:** `README.md`, `SECURITY.md`, `AGENTS.md`, `src/*.md` sowie `reports/verification/*` vollständig auf `v0.4.0`, `rusty_hermes`-CLI und realistische Architektur-/Sandbox-Abgrenzung aktualisiert.
+
 ## [0.3.8] - 2026-12-02
 
 ### Fixed (HTML-Artifact-Vorschau & Voxel-Kätzchen in alten & neuen Chats + kompakte Composer-Buttons)

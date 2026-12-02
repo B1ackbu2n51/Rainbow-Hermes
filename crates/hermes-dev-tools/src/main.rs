@@ -1139,11 +1139,235 @@ pub(crate) fn scan_ui_csp_metrics(ui_dir: &Path) -> (usize, usize, usize, bool, 
     )
 }
 
+/// Inventory of `unsafe` usage across `crates/` (separated by production vs. test blocks and item kinds).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct UnsafeInventory {
+    pub prod_unsafe_blocks: usize,
+    pub test_unsafe_blocks: usize,
+    pub unsafe_extern: usize,
+    pub unsafe_fn: usize,
+    pub unsafe_impl: usize,
+    pub per_crate: std::collections::BTreeMap<String, usize>,
+}
+
+impl UnsafeInventory {
+    pub fn total(&self) -> usize {
+        self.prod_unsafe_blocks
+            + self.test_unsafe_blocks
+            + self.unsafe_extern
+            + self.unsafe_fn
+            + self.unsafe_impl
+    }
+}
+
+/// Strips `//` comments and quoted string literals from a single Rust line for lightweight keyword scanning.
+fn strip_rust_line_comments_and_strings(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if !in_str && bytes[i] == b'"' {
+            in_str = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Scans all `.rs` files under `crates_dir` and returns the exact `unsafe` inventory.
+pub(crate) fn scan_unsafe_inventory(crates_dir: &Path) -> UnsafeInventory {
+    let mut inv = UnsafeInventory::default();
+    if !crates_dir.is_dir() {
+        return inv;
+    }
+
+    for entry in WalkDir::new(crates_dir)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_str().unwrap_or("");
+            name != "target" && name != "node_modules" && name != ".git"
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let rel = path.strip_prefix(crates_dir).unwrap_or(path);
+        let crate_name = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let is_test_file = rel
+            .components()
+            .any(|c| c.as_os_str().to_str() == Some("tests"));
+
+        let mut brace_depth: i32 = 0;
+        let mut pending_cfg_test = false;
+        let mut cfg_test_exit_depth: Option<i32> = None;
+        let mut file_total = 0usize;
+
+        for raw_line in src.lines() {
+            let cleaned = strip_rust_line_comments_and_strings(raw_line);
+            let trimmed = cleaned.trim();
+
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+            }
+
+            let in_test_ctx = is_test_file || cfg_test_exit_depth.is_some();
+
+            // Scan every whole-word `unsafe` token on this line.
+            let bytes = cleaned.as_bytes();
+            let mut search_from = 0usize;
+            while let Some(pos) = cleaned[search_from..].find("unsafe") {
+                let abs = search_from + pos;
+                let end = abs + 6;
+                let prev_ok = abs == 0 || {
+                    let b = bytes[abs - 1];
+                    !(b.is_ascii_alphanumeric() || b == b'_')
+                };
+                let next_ok = end == bytes.len() || {
+                    let b = bytes[end];
+                    !(b.is_ascii_alphanumeric() || b == b'_')
+                };
+                if prev_ok && next_ok {
+                    let rest = cleaned[end..].trim_start();
+                    if rest.starts_with("extern")
+                        && rest
+                            .as_bytes()
+                            .get(6)
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    {
+                        inv.unsafe_extern += 1;
+                        file_total += 1;
+                    } else if rest.starts_with("fn")
+                        && rest
+                            .as_bytes()
+                            .get(2)
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    {
+                        inv.unsafe_fn += 1;
+                        file_total += 1;
+                    } else if rest.starts_with("impl")
+                        && rest
+                            .as_bytes()
+                            .get(4)
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    {
+                        inv.unsafe_impl += 1;
+                        file_total += 1;
+                    } else if rest.starts_with('{') || rest.is_empty() {
+                        if in_test_ctx {
+                            inv.test_unsafe_blocks += 1;
+                        } else {
+                            inv.prod_unsafe_blocks += 1;
+                        }
+                        file_total += 1;
+                    }
+                }
+                search_from = end;
+            }
+
+            for ch in cleaned.chars() {
+                if ch == '{' {
+                    if pending_cfg_test && cfg_test_exit_depth.is_none() {
+                        cfg_test_exit_depth = Some(brace_depth);
+                        pending_cfg_test = false;
+                    }
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                    if let Some(exit_d) = cfg_test_exit_depth
+                        && brace_depth <= exit_d
+                    {
+                        cfg_test_exit_depth = None;
+                    }
+                } else if ch == ';' && pending_cfg_test {
+                    pending_cfg_test = false;
+                }
+            }
+        }
+
+        if file_total > 0 {
+            *inv.per_crate.entry(crate_name).or_insert(0) += file_total;
+        }
+    }
+
+    inv
+}
+
+/// Verifies that `turn_loop.rs` handles `JoinError` / scanner `Err` fail-closed at every
+/// `scan_untrusted_tool_output` call site (never swallowing errors via `if let Ok(Ok(Some(...)))`).
+pub(crate) fn verify_turn_loop_pg_fail_closed(src: &str) -> bool {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut found_site = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.contains("scan_untrusted_tool_output") {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        found_site = true;
+        let start = idx.saturating_sub(6);
+        let end = (idx + 160).min(lines.len());
+        let prev_window = lines[start..=idx].join("\n");
+        if prev_window.contains("if let Ok(Ok(Some(") {
+            return false;
+        }
+        let window_lines = &lines[start..end];
+        let handles_scan_err = window_lines.iter().any(|l| l.contains("Ok(Err("));
+        let handles_join_err = window_lines
+            .iter()
+            .any(|l| {
+                let t = l.trim();
+                t.starts_with("Err(") || t.contains("| Err(")
+            });
+        let handles_fail_closed = window_lines.iter().any(|l| l.contains("fail_closed"));
+        if !(handles_scan_err && handles_join_err && handles_fail_closed) {
+            return false;
+        }
+    }
+    found_site
+}
+
 /// Builds a machine-readable single-source-of-truth security regression & unified test count report.
 pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json::Value> {
     let mut per_crate: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut total_literal_tests = 0usize;
     let mut test_macro_definitions = 0usize;
+    let mut suite_counts_by_stem: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     let crates_dir = root.join("crates");
     if crates_dir.is_dir() {
@@ -1173,6 +1397,11 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
             total_literal_tests += c;
             *per_crate.entry(crate_name).or_insert(0) += c;
             test_macro_definitions += count_test_generating_macros(&src);
+            if rel.components().any(|comp| comp.as_os_str() == "tests")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                *suite_counts_by_stem.entry(stem.to_string()).or_insert(0) += c;
+            }
         }
     }
 
@@ -1181,6 +1410,22 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
             .map(|s| count_literal_rust_tests(&s))
             .unwrap_or(0)
     };
+    let count_suite = |stem: &str| -> usize {
+        suite_counts_by_stem.get(stem).copied().unwrap_or(0)
+    };
+
+    let unsafe_inv = scan_unsafe_inventory(&crates_dir);
+
+    let turn_loop_path = root.join("crates/hermes-agent/src/turn_loop.rs");
+    let turn_loop_present = turn_loop_path.is_file();
+    let turn_loop_pg_fail_closed = if turn_loop_present {
+        std::fs::read_to_string(&turn_loop_path)
+            .map(|s| verify_turn_loop_pg_fail_closed(&s))
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let pg_defaults = hermes_agent::prompt_guard::PromptGuardRuntimeConfig::default();
 
     let ui_dir = root.join("crates/hermes-desktop/ui");
     let (
@@ -1242,10 +1487,11 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
         && with_global_tauri_false
         && test_macro_definitions == 0
         && agents_md_under_ceiling
-        && mixed_line_endings == 0;
+        && mixed_line_endings == 0
+        && turn_loop_pg_fail_closed;
 
     Ok(serde_json::json!({
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "workspace_version": env!("CARGO_PKG_VERSION"),
         "git_sha": git_sha,
         "all_gates_passed": all_gates_passed,
@@ -1257,10 +1503,21 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
                 "adversarial_redteam_suite": count_file("crates/hermes-agent/tests/adversarial_redteam_suite.rs"),
                 "critical_boundaries_audit": count_file("crates/hermes-gateway/tests/critical_boundaries_audit.rs"),
                 "soak_endurance_suite": count_file("crates/hermes-agent/tests/soak_endurance_suite.rs"),
+                "memory_and_multiagent_reliability_suite": count_suite("memory_and_multiagent_reliability_suite"),
+                "security_fuzz_differential_redteam_suite": count_suite("security_fuzz_differential_redteam_suite"),
                 "prompt_guard_unit": count_file("crates/hermes-agent/src/prompt_guard.rs"),
                 "untrusted_shield_unit": count_file("crates/hermes-agent/src/untrusted_shield.rs"),
                 "alignment_gate": count_file("crates/hermes-agent/tests/alignment_gate.rs")
             }
+        },
+        "unsafe_inventory": {
+            "prod_unsafe_blocks": unsafe_inv.prod_unsafe_blocks,
+            "test_unsafe_blocks": unsafe_inv.test_unsafe_blocks,
+            "unsafe_extern": unsafe_inv.unsafe_extern,
+            "unsafe_fn": unsafe_inv.unsafe_fn,
+            "unsafe_impl": unsafe_inv.unsafe_impl,
+            "total": unsafe_inv.total(),
+            "per_crate": unsafe_inv.per_crate
         },
         "desktop_csp_gates": {
             "inline_event_attrs_found": inline_event_attrs_found,
@@ -1276,7 +1533,12 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
             "default_max_chunks": hermes_agent::prompt_guard::DEFAULT_MAX_CHUNKS_PER_RETURN,
             "chunk_token_budget": hermes_agent::prompt_guard::PROMPT_GUARD_CHUNK_TOKEN_BUDGET,
             "max_seq_len": hermes_agent::prompt_guard::PROMPT_GUARD_MAX_SEQ_LEN,
-            "sampling_strategy": "head_tail_75_25"
+            "sampling_strategy": "head_tail_75_25",
+            "default_fail_closed": pg_defaults.fail_closed,
+            "default_scan_workspace_code": pg_defaults.scan_workspace_code,
+            "default_untrusted_stage2": true,
+            "turn_loop_present": turn_loop_present,
+            "turn_loop_fail_closed_handled": turn_loop_pg_fail_closed
         },
         "hygiene": {
             "agents_md_chars": agents_md_chars,
@@ -1328,7 +1590,7 @@ pub(crate) fn render_security_regression_markdown(r: &serde_json::Value) -> Stri
     out.push_str(&format!("| `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `{}` | `0` |\n", csp["dompurify_missing_allow_data_attr_false"].as_u64().unwrap_or(0)));
     out.push_str(&format!("| `tauri.conf.json` `withGlobalTauri: false` | `{}` | `true` |\n\n", csp["with_global_tauri_false"].as_bool().unwrap_or(false)));
 
-    out.push_str("## 3. Prompt Guard 2 Coverage & License Provenance\n\n");
+    out.push_str("## 3. Prompt Guard 2 Coverage, Defaults & License Provenance\n\n");
     let pg = &r["prompt_guard_2"];
     out.push_str(&format!(
         "- **Model License:** {} ({})\n",
@@ -1336,14 +1598,44 @@ pub(crate) fn render_security_regression_markdown(r: &serde_json::Value) -> Stri
         pg["license_url"].as_str().unwrap_or("-")
     ));
     out.push_str(&format!(
-        "- **Chunk Limit:** `{} × {} tokens` (`max_seq_len={}`, sampling: `{}` — Head 75% + Tail 25%)\n\n",
+        "- **Chunk Limit:** `{} × {} tokens` (`max_seq_len={}`, sampling: `{}` — Head 75% + Tail 25%)\n",
         pg["default_max_chunks"].as_u64().unwrap_or(32),
         pg["chunk_token_budget"].as_u64().unwrap_or(460),
         pg["max_seq_len"].as_u64().unwrap_or(512),
         pg["sampling_strategy"].as_str().unwrap_or("head_tail_75_25")
     ));
+    out.push_str(&format!(
+        "- **Runtime Defaults:** `fail_closed={}`, `scan_workspace_code={}`, `untrusted_stage2={}`\n",
+        pg["default_fail_closed"].as_bool().unwrap_or(false),
+        pg["default_scan_workspace_code"].as_bool().unwrap_or(false),
+        pg["default_untrusted_stage2"].as_bool().unwrap_or(true)
+    ));
+    out.push_str(&format!(
+        "- **Turn-Loop `JoinError`/`Err` Fail-Closed Handling (`turn_loop.rs`):** `{}` (file_present=`{}`)\n\n",
+        pg["turn_loop_fail_closed_handled"].as_bool().unwrap_or(false),
+        pg["turn_loop_present"].as_bool().unwrap_or(false)
+    ));
 
-    out.push_str("## 4. Per-Crate Literal Test Breakdown\n\n| Crate | Literal Tests |\n|---|---:|\n");
+    out.push_str("## 4. Exact `unsafe` Inventory Across `crates/`\n\n");
+    let ui_inv = &r["unsafe_inventory"];
+    out.push_str("| Category | Count |\n|---|---:|\n");
+    out.push_str(&format!("| Production `unsafe {{` blocks | {} |\n", ui_inv["prod_unsafe_blocks"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| Test `unsafe {{` blocks | {} |\n", ui_inv["test_unsafe_blocks"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| `unsafe extern` declarations | {} |\n", ui_inv["unsafe_extern"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| `unsafe fn` definitions | {} |\n", ui_inv["unsafe_fn"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| `unsafe impl` blocks | {} |\n", ui_inv["unsafe_impl"].as_u64().unwrap_or(0)));
+    out.push_str(&format!("| **Total `unsafe` items** | **{}** |\n\n", ui_inv["total"].as_u64().unwrap_or(0)));
+    if let Some(obj) = ui_inv["per_crate"].as_object()
+        && !obj.is_empty()
+    {
+        out.push_str("| Crate | Total `unsafe` |\n|---|---:|\n");
+        for (k, v) in obj {
+            out.push_str(&format!("| `{k}` | {} |\n", v.as_u64().unwrap_or(0)));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## 5. Per-Crate Literal Test Breakdown\n\n| Crate | Literal Tests |\n|---|---:|\n");
     if let Some(obj) = r["unified_tests"]["per_crate"].as_object() {
         for (k, v) in obj {
             out.push_str(&format!("| `{k}` | {} |\n", v.as_u64().unwrap_or(0)));
@@ -1351,7 +1643,7 @@ pub(crate) fn render_security_regression_markdown(r: &serde_json::Value) -> Stri
     }
     out.push('\n');
 
-    out.push_str("## 5. Workspace Hygiene\n\n");
+    out.push_str("## 6. Workspace Hygiene\n\n");
     let hyg = &r["hygiene"];
     out.push_str(&format!(
         "- **AGENTS.md Length:** `{}` / `{}` chars (`under_ceiling={}`)\n- **Mixed Line Endings (prod src + UI):** `{}` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `{}` | **Checked Files:** `{}`\n",
@@ -1595,5 +1887,73 @@ mod wp71b_tests {
         let md = render_security_regression_markdown(&report);
         assert!(md.contains("ALL GATES PASSED"));
         assert!(md.contains("Meta Llama 4 Community License"));
+        assert!(md.contains("memory_and_multiagent_reliability_suite"));
+        assert!(md.contains("security_fuzz_differential_redteam_suite"));
+        assert!(md.contains("Exact `unsafe` Inventory"));
+    }
+
+    #[test]
+    fn unsafe_inventory_separates_prod_test_extern_fn_impl_and_ignores_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("demo/src");
+        let tests_dir = dir.path().join("demo/tests");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+// unsafe { fake_comment() }
+const S: &str = "unsafe { fake_string() }";
+unsafe extern "C" { fn foo(); }
+pub unsafe fn bar() { unsafe { foo(); } }
+struct X;
+unsafe impl Send for X {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { unsafe { super::bar(); } }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tests_dir.join("it.rs"),
+            "#[test]\nfn it() { unsafe { let _ = 1; } }\n",
+        )
+        .unwrap();
+
+        let inv = scan_unsafe_inventory(dir.path());
+        assert_eq!(inv.prod_unsafe_blocks, 1);
+        assert_eq!(inv.test_unsafe_blocks, 2);
+        assert_eq!(inv.unsafe_extern, 1);
+        assert_eq!(inv.unsafe_fn, 1);
+        assert_eq!(inv.unsafe_impl, 1);
+        assert_eq!(inv.total(), 6);
+        assert_eq!(inv.per_crate.get("demo"), Some(&6));
+    }
+
+    #[test]
+    fn verify_turn_loop_pg_fail_closed_distinguishes_swallowed_vs_handled_errors() {
+        let bad = r#"
+if let Ok(Ok(Some(rep))) = tokio::task::spawn_blocking(move || {
+    crate::prompt_guard::scan_untrusted_tool_output(&cfg, &src, &txt)
+}).await {
+    let _ = rep;
+}
+"#;
+        assert!(!verify_turn_loop_pg_fail_closed(bad));
+
+        let good = r#"
+let outcome = tokio::task::spawn_blocking(move || {
+    crate::prompt_guard::scan_untrusted_tool_output(&cfg, &src, &txt)
+}).await;
+match outcome {
+    Ok(Ok(Some(rep))) => { let _ = rep; }
+    Ok(Err(e)) => { if cfg.fail_closed { let _ = e; } }
+    Err(j) => { if cfg.fail_closed { let _ = j; } }
+    _ => {}
+}
+"#;
+        assert!(verify_turn_loop_pg_fail_closed(good));
     }
 }

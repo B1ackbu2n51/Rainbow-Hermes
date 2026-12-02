@@ -295,6 +295,20 @@ pub async fn run_stdio_acp_server(agent: Arc<AgentLoop>) -> Result<()> {
     serve_acp_streams(stdin, stdout, agent).await
 }
 
+fn is_acp_session_id(sid: &str) -> bool {
+    sid.starts_with("acp")
+}
+
+fn db_explicitly_allows_auto(configs: &HashMap<String, String>) -> bool {
+    let db_mode = configs
+        .get("security.approval_mode")
+        .or_else(|| configs.get("permissions.approval_mode"))
+        .or_else(|| configs.get("approvals.mode"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(db_mode.as_str(), "auto" | "off")
+}
+
 fn handle_acp_sync_method(
     id: Option<Value>,
     method: &str,
@@ -383,7 +397,12 @@ fn handle_acp_sync_method(
                 .as_str()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            let sessions = db.list_sessions().unwrap_or_default();
+            let sessions: Vec<_> = db
+                .list_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| is_acp_session_id(&s.id))
+                .collect();
             let slice: Vec<Value> = sessions
                 .iter()
                 .skip(cursor)
@@ -421,6 +440,9 @@ fn handle_acp_sync_method(
             let sid = params["sessionId"].as_str().unwrap_or("").trim();
             if sid.is_empty() {
                 return Some(rpc_err(id, -32602, "sessionId is required"));
+            }
+            if !is_acp_session_id(sid) {
+                return Some(rpc_err(id, -32004, format!("Session '{sid}' not found")));
             }
             let Ok(Some(summary)) = db.get_session_summary(sid) else {
                 return Some(rpc_err(id, -32004, format!("Session '{sid}' not found")));
@@ -496,6 +518,13 @@ fn handle_acp_sync_method(
             if parent_sid.is_empty() {
                 return Some(rpc_err(id, -32602, "sessionId is required"));
             }
+            if !is_acp_session_id(parent_sid) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    "sessionId must start with 'acp' (non-ACP sessions are isolated)",
+                ));
+            }
             let new_sid = format!("acp_{}", uuid::Uuid::new_v4().simple());
             if let Err(e) = db.create_session(&new_sid, "acp", None) {
                 return Some(rpc_err(id, -32000, format!("Fork failed: {e}")));
@@ -521,7 +550,17 @@ fn handle_acp_sync_method(
             if sid.is_empty() {
                 return Some(rpc_err(id, -32602, "sessionId is required"));
             }
-            let mapped = map_approval_mode_label(mode).to_string();
+            if !is_acp_session_id(sid) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    "sessionId must start with 'acp' (non-ACP sessions are isolated)",
+                ));
+            }
+            let mut mapped = map_approval_mode_label(mode).to_string();
+            if mapped == "auto" && !db_explicitly_allows_auto(&configs) {
+                mapped = "smart".to_string();
+            }
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -535,6 +574,13 @@ fn handle_acp_sync_method(
             if sid.is_empty() || model.is_empty() {
                 return Some(rpc_err(id, -32602, "sessionId and modelId are required"));
             }
+            if !is_acp_session_id(sid) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    "sessionId must start with 'acp' (non-ACP sessions are isolated)",
+                ));
+            }
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -545,6 +591,15 @@ fn handle_acp_sync_method(
         "session/cancel" => {
             let sid = params["sessionId"].as_str().unwrap_or("").trim();
             if !sid.is_empty() {
+                if !is_acp_session_id(sid) {
+                    return id.map(|i| {
+                        rpc_err(
+                            Some(i),
+                            -32602,
+                            "sessionId must start with 'acp' (non-ACP sessions are isolated)",
+                        )
+                    });
+                }
                 let _ = hermes_agent::request_abort(sid);
             }
             id.map(|i| rpc_ok(Some(i), json!({ "cancelled": true })))
@@ -564,11 +619,20 @@ async fn handle_prompt_request(
     if sid.is_empty() {
         return rpc_err(id, -32602, "sessionId is required");
     }
+    if !is_acp_session_id(&sid) {
+        return rpc_err(
+            id,
+            -32602,
+            "sessionId must start with 'acp' (non-ACP sessions are isolated)",
+        );
+    }
     let (prompt_text, attachments) = extract_prompt_text_and_attachments(params);
     if prompt_text.trim().is_empty() && attachments.is_empty() {
         return rpc_err(id, -32602, "prompt content is empty");
     }
 
+    let db_configs = agent.db.current().get_all_configs().unwrap_or_default();
+    let allow_auto = db_explicitly_allows_auto(&db_configs);
     let mut overrides = HashMap::new();
     {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -586,7 +650,12 @@ async fn handle_prompt_request(
             overrides.insert("terminal.cwd".to_string(), cwd.clone());
         }
         if let Some(mode) = g.session_modes.get(&sid) {
-            overrides.insert("security.approval_mode".to_string(), mode.clone());
+            let effective_mode = if mode == "auto" && !allow_auto {
+                "smart".to_string()
+            } else {
+                mode.clone()
+            };
+            overrides.insert("security.approval_mode".to_string(), effective_mode);
         }
         if let Some(model) = g.session_models.get(&sid) {
             overrides.insert("model.default".to_string(), model.clone());
@@ -721,12 +790,12 @@ mod tests {
         let sid = new_sess["result"]["sessionId"].as_str().unwrap().to_string();
         assert!(sid.starts_with("acp_"));
 
-        // 3. session/set_mode + session/prompt
+        // 3. session/set_mode + session/prompt (auto darf ohne DB-Opt-in nicht unter smart downgraden)
         client_write
             .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_mode\",\"params\":{{\"sessionId\":\"{sid}\",\"modeId\":\"auto\"}}}}\n").as_bytes())
             .await?;
         let mode_res: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
-        assert_eq!(mode_res["result"]["modeId"], "auto");
+        assert_eq!(mode_res["result"]["modeId"], "smart");
 
         client_write
             .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{sid}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Sag Hallo\"}}]}}}}\n").as_bytes())
@@ -885,16 +954,22 @@ mod tests {
 
     #[tokio::test]
     async fn acp_set_mode_maps_aliases_cleanly() {
-        let (r, mut cw, _db, task) = open_acp_duplex().await;
+        let (r, mut cw, db, task) = open_acp_duplex().await;
         let mut lines = r.lines();
         let created = rpc_call(&mut cw, &mut lines, r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#).await;
         let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
 
-        for (raw, expected) in [("manual", "manual"), ("ask", "manual"), ("always", "manual"), ("plan", "plan"), ("auto", "auto"), ("unknown_mode", "smart")] {
+        // Without explicit DB `auto`, `auto` MUST clamp to `smart` (no downgrade below smart).
+        for (raw, expected) in [("manual", "manual"), ("ask", "manual"), ("always", "manual"), ("plan", "plan"), ("auto", "smart"), ("unknown_mode", "smart")] {
             let msg = json!({"jsonrpc":"2.0","id":2,"method":"session/set_mode","params":{"sessionId":sid,"modeId":raw}}).to_string();
             let res = rpc_call(&mut cw, &mut lines, &msg).await;
             assert_eq!(res["result"]["modeId"], expected, "{raw}");
         }
+        // When DB explicitly configures `auto`, `session/set_mode("auto")` is allowed.
+        db.set_config("security.approval_mode", "auto").unwrap();
+        let auto_msg = json!({"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"auto"}}).to_string();
+        let auto_res = rpc_call(&mut cw, &mut lines, &auto_msg).await;
+        assert_eq!(auto_res["result"]["modeId"], "auto");
         drop(cw);
         task.await.unwrap().unwrap();
     }

@@ -6,7 +6,7 @@ For AI coding assistants and developers working on `rusty-hermes`. This root fil
 
 ## What Rusty Hermes Is
 
-Native 100% Rust port of Hermes Agent running one shared core across CLI (`hermes-cli`, 84 subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms` with 16 native adapters), Ratatui TUI (`hermes-tui` + sprite renderer), and native WebView desktop (`hermes-desktop`: WebView2 on Windows, WebKitGTK on Linux, `withGlobalTauri: false`). Learns across sessions (`MEMORY.md`, `SOUL.md`, `USER.md`, `skills/`), delegates to async subagents (`delegate_task`), runs cron jobs, serves ACP/MCP, runs batch/eval/RL/soak/test-controller harnesses, migrates OpenClaw (`hermes claw`), and drives OS sandboxes (Win32 Job+RestrictedToken/WslBwrap, Linux Landlock/bwrap/Docker). Extended via **plugins, MCP servers, and skills**.
+Clean-room **Rust-core** rewrite forked from `NousResearch/hermes-agent`, sharing one 17-crate workspace across CLI (`rusty_hermes` / `hermes-cli`, 84 subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms`, 16 adapters), Ratatui TUI (`hermes-tui`), and WebView desktop (`hermes-desktop`: `tao`/`wry` + 26 vanilla-JS UI modules, `withGlobalTauri: false`). Supports optional installer add-ons (Python/Node/Whisper/Graphify) and an optional Python plugin bridge. Sandboxes: Linux Landlock/`bwrap`/Docker; Windows JobObject (no FS namespace — use `wsl_bwrap`/Docker for untrusted shell). Extended via **plugins, MCP servers, and skills**.
 
 Two invariants shape every design decision:
 
@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,602` tests, `0` macros), `hermes-dev-tools security-report`, `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit` + `test-controller --verify-repro`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,657` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 

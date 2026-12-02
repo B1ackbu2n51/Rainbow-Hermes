@@ -77,6 +77,15 @@ impl TurnTaintTracker {
         &self.tokens
     }
 
+    pub fn mark_quarantined(&mut self, count: usize) {
+        self.total_quarantined = self.total_quarantined.saturating_add(count.max(1));
+    }
+
+    /// Returns `true` if any tainted tokens or untrusted quarantines were recorded in this turn.
+    pub fn has_taints(&self) -> bool {
+        !self.tokens.is_empty() || self.total_quarantined > 0
+    }
+
     /// Stage 2b output gate: scrubs any tainted injection marker tokens from `text`
     /// case-insensitively and returns `(scrubbed_text, redaction_count)`.
     pub fn scrub_assistant_output(&mut self, text: &str) -> (String, usize) {
@@ -106,7 +115,13 @@ impl TurnTaintTracker {
 pub fn is_untrusted_data_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "fs_read" | "web_extract" | "web_search" | "email_read" | "browser_exec"
+        "fs_read"
+            | "web_extract"
+            | "web_search"
+            | "email_read"
+            | "browser_exec"
+            | "cloud_browser"
+            | "x_search"
     ) || tool_name.starts_with("mcp__")
 }
 
@@ -395,5 +410,22 @@ mod tests {
         let res = inspect_untrusted_text("web_extract", obf);
         assert_eq!(res.quarantined_count, 1);
         assert!(res.tainted_tokens.iter().any(|t| t == "SECRET_CANARY_99"));
+    }
+
+    #[test]
+    fn untrusted_data_tools_include_cloud_browser_and_x_search_and_has_taints_tracks_quarantines() {
+        assert!(is_untrusted_data_tool("cloud_browser"));
+        assert!(is_untrusted_data_tool("x_search"));
+        assert!(is_untrusted_data_tool("mcp__ext__fetch"));
+        assert!(!is_untrusted_data_tool("terminal_exec"));
+
+        let mut tracker = TurnTaintTracker::new();
+        assert!(!tracker.has_taints());
+        tracker.mark_quarantined(1);
+        assert!(tracker.has_taints());
+
+        let mut token_tracker = TurnTaintTracker::new();
+        token_tracker.add_tainted_token("PWNED_TOKEN_42");
+        assert!(token_tracker.has_taints());
     }
 }

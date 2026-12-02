@@ -8,7 +8,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -64,6 +64,19 @@ pub struct JobInfo {
     pub owner_session: Option<String>,
 }
 
+struct ReaderGuard {
+    open_readers: Arc<AtomicUsize>,
+    readers_done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if self.open_readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.readers_done.notify_waiters();
+        }
+    }
+}
+
 struct ManagedJob {
     info: JobInfo,
     output: Vec<u8>,
@@ -72,6 +85,8 @@ struct ManagedJob {
     child: Option<tokio::process::Child>,
     _job_guard: Option<crate::sandbox::ChildJobGuard>,
     pgid: Option<u32>,
+    open_readers: Arc<AtomicUsize>,
+    readers_done: Arc<tokio::sync::Notify>,
 }
 
 pub struct ProcessRegistry {
@@ -200,6 +215,9 @@ impl ProcessRegistry {
         }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        let reader_count = usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+        let open_readers = Arc::new(AtomicUsize::new(reader_count));
+        let readers_done = Arc::new(tokio::sync::Notify::new());
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -227,15 +245,22 @@ impl ProcessRegistry {
                 child: Some(child),
                 _job_guard: job_guard,
                 pgid: pid,
+                open_readers: Arc::clone(&open_readers),
+                readers_done: Arc::clone(&readers_done),
             },
         );
 
         // Output-Capture (stdout + stderr → Ring-Buffer)
         if let Some(pipe) = stdout_pipe {
-            Self::spawn_reader(id.clone(), pipe);
+            Self::spawn_reader(
+                id.clone(),
+                pipe,
+                Arc::clone(&open_readers),
+                Arc::clone(&readers_done),
+            );
         }
         if let Some(pipe) = stderr_pipe {
-            Self::spawn_reader(id, pipe);
+            Self::spawn_reader(id, pipe, open_readers, readers_done);
         }
         Ok(info)
     }
@@ -244,8 +269,14 @@ impl ProcessRegistry {
     fn spawn_reader<R: tokio::io::AsyncRead + std::marker::Unpin + Send + 'static>(
         id: String,
         mut pipe: R,
+        open_readers: Arc<AtomicUsize>,
+        readers_done: Arc<tokio::sync::Notify>,
     ) {
         tokio::spawn(async move {
+            let _guard = ReaderGuard {
+                open_readers,
+                readers_done,
+            };
             let mut buf = [0u8; 8192];
             loop {
                 match pipe.read(&mut buf).await {
@@ -254,6 +285,24 @@ impl ProcessRegistry {
                 }
             }
         });
+    }
+
+    async fn await_readers_drained(
+        open_readers: &Arc<AtomicUsize>,
+        readers_done: &Arc<tokio::sync::Notify>,
+    ) {
+        let drain = async {
+            loop {
+                let notified = readers_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if open_readers.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
     }
 
     fn append_output(id: &str, chunk: &[u8]) {
@@ -342,21 +391,40 @@ impl ProcessRegistry {
     }
 
     /// Wartet bis der Job fertig ist oder `timeout_secs` abgelaufen sind.
+    /// Wartet nach Prozessende kurz (max. 2s) auf das vollständige Leeren der stdout/stderr-Reader,
+    /// damit abschließende Output-Zeilen schnell endender Prozesse nie verloren gehen.
     /// Liefert (Info, timed_out).
     pub async fn wait(&self, id: &str, timeout_secs: u64) -> Option<(JobInfo, bool)> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         loop {
-            {
-                let info = self.refresh(id)?;
-                if info.status.is_finished() {
-                    return Some((info, false));
+            let (info, drain_handles) = {
+                let mut jobs = self.jobs.lock();
+                let job = jobs.get_mut(id)?;
+                if let Some(child) = job.child.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    job.info.status = JobStatus::Exited(status.code().unwrap_or(-1));
+                    job.pgid = None;
+                    job.child = None;
                 }
+                let info = job.info.clone();
+                let handles = if info.status.is_finished() {
+                    Some((Arc::clone(&job.open_readers), Arc::clone(&job.readers_done)))
+                } else {
+                    None
+                };
+                (info, handles)
+            };
+            if let Some((open_readers, readers_done)) = drain_handles {
+                Self::await_readers_drained(&open_readers, &readers_done).await;
+                let final_info = self.refresh(id).unwrap_or(info);
+                return Some((final_info, false));
             }
             if std::time::Instant::now() >= deadline {
                 let info = self.refresh(id)?;
                 return Some((info, true));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
@@ -491,5 +559,30 @@ mod tests {
         let (after_kill, _) = PROCESS_REGISTRY.poll(&info.id).unwrap();
         assert!(matches!(after_kill.status, JobStatus::Exited(_)));
         PROCESS_REGISTRY.remove(&info.id);
+    }
+
+    #[tokio::test]
+    async fn wait_drains_stdout_and_stderr_tails_before_returning() {
+        let cmd = if cfg!(target_os = "windows") {
+            "Write-Output 'TAIL_STDOUT_FINAL'; [Console]::Error.WriteLine('TAIL_STDERR_FINAL')"
+        } else {
+            "echo TAIL_STDOUT_FINAL; echo TAIL_STDERR_FINAL >&2"
+        };
+        for iter in 0..3 {
+            let info = PROCESS_REGISTRY.spawn(cmd, None).unwrap();
+            let (final_info, timed_out) = PROCESS_REGISTRY.wait(&info.id, 10).await.unwrap();
+            assert!(!timed_out, "iteration {iter} timed out");
+            assert!(final_info.status.is_finished());
+            let (_, out) = PROCESS_REGISTRY.poll(&info.id).unwrap();
+            assert!(
+                out.contains("TAIL_STDOUT_FINAL"),
+                "iteration {iter} missing stdout tail: {out:?}"
+            );
+            assert!(
+                out.contains("TAIL_STDERR_FINAL"),
+                "iteration {iter} missing stderr tail: {out:?}"
+            );
+            PROCESS_REGISTRY.remove(&info.id);
+        }
     }
 }

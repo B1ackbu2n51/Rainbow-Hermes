@@ -11,9 +11,9 @@ use crate::tool_dispatch::{
     build_step_budget_hint, execute_tool_guarded, is_tool_failure, tool_batch_signature,
 };
 use crate::turn_runtime::{
-    CompSummaryOutcome, SteerPayload, TurnGuard, TurnWait, await_or_cancel,
+    CompSummaryOutcome, SteerPayload, TurnGuard, TurnHandle, TurnWait, await_or_cancel,
     await_or_cancel_or_interrupt, emit_agent_event, emit_stream_delta, list_bridged_mcp_tools,
-    register_turn, request_compression_summary, wait_while_paused,
+    register_turn, request_compression_summary, unregister_turn_if_same, wait_while_paused,
 };
 use crate::{
     AgentLoop, ToolCallRecord, TurnOutput, approval, compression, context_mentions, moa,
@@ -95,6 +95,349 @@ pub fn sanitize_oob_envelope_text(raw: &str) -> String {
         cleaned = out;
     }
     cleaned
+}
+
+/// Returns `true` for external protocol/platform sessions (`mcp-server`, `acp*`,
+/// `telegram:`, `discord:`, `slack:`, `whatsapp:`, `email:`, `signal:`, `matrix:`, `webhook:`, etc.)
+/// that must never bypass toolset/approval boundaries via direct local shortcuts like `exec:`.
+pub(crate) fn is_external_protocol_or_platform_session(session_id: &str) -> bool {
+    let low = session_id.trim().to_ascii_lowercase();
+    low == "mcp-server"
+        || low.starts_with("acp")
+        || low.starts_with("telegram:")
+        || low.starts_with("discord:")
+        || low.starts_with("slack:")
+        || low.starts_with("whatsapp:")
+        || low.starts_with("whatsapp_cloud:")
+        || low.starts_with("email:")
+        || low.starts_with("signal:")
+        || low.starts_with("matrix:")
+        || low.starts_with("webhook:")
+        || low.starts_with("feishu:")
+        || low.starts_with("yuanbao:")
+        || low.starts_with("sms:")
+        || low.starts_with("irc:")
+        || low.starts_with("mattermost:")
+        || low.starts_with("teams:")
+        || low.starts_with("google_chat:")
+        || low.starts_with("line:")
+        || low.starts_with("ntfy:")
+        || low.starts_with("bluebubbles:")
+        || low.starts_with("simplex:")
+}
+
+/// Crash-recovery sanitizer for OpenAI/Anthropic-compatible message alternation:
+/// if a persisted `assistant` message carries non-empty `tool_calls` whose `tool_call_id`s
+/// have no subsequent `role == "tool"` messages (e.g. due to a mid-tool process crash),
+/// synthesizes matching interrupted `role == "tool"` messages directly after that assistant
+/// block so the inference API never rejects the request with HTTP 400.
+pub fn repair_dangling_tool_calls_in_api_messages(api_messages: &mut Vec<Value>) -> usize {
+    let orig = std::mem::take(api_messages);
+    let mut repaired = Vec::with_capacity(orig.len());
+    let mut synthesized = 0usize;
+    let mut i = 0usize;
+    while i < orig.len() {
+        let is_assistant_with_tcs = orig[i]["role"].as_str() == Some("assistant")
+            && orig[i]["tool_calls"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty());
+        if !is_assistant_with_tcs {
+            repaired.push(orig[i].clone());
+            i += 1;
+            continue;
+        }
+        let expected: Vec<(String, String)> = orig[i]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tc| {
+                let id = tc["id"].as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let fn_name = tc["function"]["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                Some((id.to_string(), fn_name))
+            })
+            .collect();
+        repaired.push(orig[i].clone());
+        i += 1;
+
+        let mut seen_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while i < orig.len() && orig[i]["role"].as_str() == Some("tool") {
+            if let Some(tid) = orig[i]["tool_call_id"].as_str().map(str::trim)
+                && !tid.is_empty()
+            {
+                seen_tool_ids.insert(tid.to_string());
+            }
+            repaired.push(orig[i].clone());
+            i += 1;
+        }
+
+        for (tc_id, fn_name) in expected {
+            if !seen_tool_ids.contains(&tc_id) {
+                let mut synth = json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": json!({
+                        "ok": false,
+                        "interrupted": true,
+                        "error": "Tool execution interrupted by prior process restart"
+                    }).to_string()
+                });
+                if !fn_name.is_empty() {
+                    synth["name"] = Value::String(fn_name);
+                }
+                repaired.push(synth);
+                synthesized += 1;
+            }
+        }
+    }
+    *api_messages = repaired;
+    synthesized
+}
+
+/// RAII teardown guard that drains any unread live-steered messages back into persistent
+/// `session_inbox` after unregistering the active turn, so messages arriving during final
+/// response generation or early exits are never silently lost.
+struct SteerDrainGuard {
+    session_id: String,
+    turn_handle: Arc<TurnHandle>,
+    db: hermes_state::SwappedDb,
+    steer_rx: tokio::sync::mpsc::UnboundedReceiver<SteerPayload>,
+}
+
+impl Drop for SteerDrainGuard {
+    fn drop(&mut self) {
+        unregister_turn_if_same(&self.session_id, &self.turn_handle);
+        self.steer_rx.close();
+        let db = self.db.current();
+        let mut requeued = 0usize;
+        while let Ok(oob) = self.steer_rx.try_recv() {
+            if oob.text.trim().is_empty() && oob.attachments.is_empty() {
+                continue;
+            }
+            let atts_json = if oob.attachments.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&oob.attachments).ok()
+            };
+            if db
+                .enqueue_inbox_message(&self.session_id, None, &oob.text, atts_json.as_deref())
+                .is_ok()
+            {
+                requeued += 1;
+            }
+        }
+        if requeued > 0 {
+            hermes_state::runtime_log::append_log(
+                "INFO",
+                "turn_steer",
+                &format!(
+                    "{requeued} ungelesene Live-Steer-Nachricht(en) beim Turn-Ende in session_inbox gesichert (session={})",
+                    self.session_id
+                ),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_prompt_guard_to_last_tool_msg(
+    prompt_guard_cfg: &crate::prompt_guard::PromptGuardRuntimeConfig,
+    pg_workspace_root: Option<&std::path::Path>,
+    func_name: &str,
+    args_str: &str,
+    session_id: &str,
+    api_messages: &mut [Value],
+    taint_tracker: &mut crate::untrusted_shield::TurnTaintTracker,
+) {
+    if !prompt_guard_cfg.should_attempt_scan() {
+        return;
+    }
+    let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
+        func_name,
+        args_str,
+        pg_workspace_root,
+        prompt_guard_cfg.scan_workspace_code,
+    ) else {
+        return;
+    };
+    let Some(last_tool_msg) = api_messages.last_mut() else {
+        return;
+    };
+    let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string) else {
+        return;
+    };
+
+    let pg_cfg_c = prompt_guard_cfg.clone();
+    let src_label = format!("{}:{}", func_name, src_kind.as_str());
+    let src_label_err = src_label.clone();
+    let variant_fallback = prompt_guard_cfg
+        .preferred_variant
+        .map(|v| v.as_str())
+        .unwrap_or("86m");
+
+    let scan_outcome = tokio::task::spawn_blocking(move || {
+        crate::prompt_guard::scan_untrusted_tool_output(&pg_cfg_c, &src_label, &raw_owned)
+    })
+    .await;
+
+    match scan_outcome {
+        Ok(Ok(Some(pg_report))) if pg_report.flagged => {
+            taint_tracker.mark_quarantined(pg_report.quarantined_lines);
+            for tok in &pg_report.extracted_tainted_tokens {
+                taint_tracker.add_tainted_token(tok);
+            }
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "security_prompt_guard",
+                &format!(
+                    "Llama Prompt Guard 2 ({}) flaggte '{}' (score={:.3}, action={}, quarantined={}, fail_closed={}) (session={session_id})",
+                    pg_report.model_variant,
+                    func_name,
+                    pg_report.max_malicious_score,
+                    pg_report.action,
+                    pg_report.quarantined_lines,
+                    pg_report.fail_closed_active
+                ),
+            );
+            emit_agent_event(json!({
+                "type": "security_prompt_guard",
+                "session_id": session_id,
+                "source": func_name,
+                "source_kind": src_kind.as_str(),
+                "model": pg_report.model_variant,
+                "max_score": pg_report.max_malicious_score,
+                "action": pg_report.action,
+                "fail_closed_active": pg_report.fail_closed_active,
+                "truncated": pg_report.truncated,
+                "truncated_chunks": pg_report.truncated_chunks,
+                "quarantined_lines": pg_report.quarantined_lines,
+                "latency_ms": pg_report.latency_ms,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+            last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+        }
+        Ok(Ok(Some(pg_report))) if pg_report.truncated => {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "security_prompt_guard",
+                &format!(
+                    "Llama Prompt Guard 2 ({}) Chunk-Limit erreicht für '{}' ({}/{} Chunks übersprungen, max_chunks={}) (session={session_id})",
+                    pg_report.model_variant,
+                    func_name,
+                    pg_report.truncated_chunks,
+                    pg_report.total_chunks,
+                    pg_report.max_chunks_limit
+                ),
+            );
+            emit_agent_event(json!({
+                "type": "security_prompt_guard_truncated",
+                "session_id": session_id,
+                "source": func_name,
+                "source_kind": src_kind.as_str(),
+                "model": pg_report.model_variant,
+                "chunks_evaluated": pg_report.chunks_evaluated,
+                "total_chunks": pg_report.total_chunks,
+                "truncated_chunks": pg_report.truncated_chunks,
+                "max_chunks_limit": pg_report.max_chunks_limit,
+                "latency_ms": pg_report.latency_ms,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+            last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            if prompt_guard_cfg.fail_closed {
+                let pg_report = crate::prompt_guard::PromptGuardScanReport::fail_closed_error(
+                    &src_label_err,
+                    variant_fallback,
+                    &format!("Scan-Fehler: {err}"),
+                );
+                taint_tracker.mark_quarantined(pg_report.quarantined_lines);
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_prompt_guard",
+                    &format!(
+                        "Llama Prompt Guard 2 Fail-Closed-Block bei Scan-Fehler für '{}': {err} (session={session_id})",
+                        func_name
+                    ),
+                );
+                emit_agent_event(json!({
+                    "type": "security_prompt_guard",
+                    "session_id": session_id,
+                    "source": func_name,
+                    "source_kind": src_kind.as_str(),
+                    "model": pg_report.model_variant,
+                    "max_score": pg_report.max_malicious_score,
+                    "action": pg_report.action,
+                    "fail_closed_active": true,
+                    "quarantined_lines": pg_report.quarantined_lines,
+                    "latency_ms": pg_report.latency_ms,
+                    "error": err.to_string(),
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+                last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+            } else {
+                eprintln!("⚠ Prompt Guard 2 Scan-Fehler (fail_open): {err}");
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_prompt_guard",
+                    &format!(
+                        "Prompt Guard 2 Scan-Fehler (fail_open) für '{}': {err} (session={session_id})",
+                        func_name
+                    ),
+                );
+            }
+        }
+        Err(join_err) => {
+            if prompt_guard_cfg.fail_closed {
+                let pg_report = crate::prompt_guard::PromptGuardScanReport::fail_closed_error(
+                    &src_label_err,
+                    variant_fallback,
+                    &format!("Blocking-Task abgebrochen/Panic: {join_err}"),
+                );
+                taint_tracker.mark_quarantined(pg_report.quarantined_lines);
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_prompt_guard",
+                    &format!(
+                        "Llama Prompt Guard 2 Fail-Closed-Block bei Task-Fehler für '{}': {join_err} (session={session_id})",
+                        func_name
+                    ),
+                );
+                emit_agent_event(json!({
+                    "type": "security_prompt_guard",
+                    "session_id": session_id,
+                    "source": func_name,
+                    "source_kind": src_kind.as_str(),
+                    "model": pg_report.model_variant,
+                    "max_score": pg_report.max_malicious_score,
+                    "action": pg_report.action,
+                    "fail_closed_active": true,
+                    "quarantined_lines": pg_report.quarantined_lines,
+                    "latency_ms": pg_report.latency_ms,
+                    "error": join_err.to_string(),
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+                last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+            } else {
+                eprintln!("⚠ Prompt Guard 2 Task-Fehler (fail_open): {join_err}");
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "security_prompt_guard",
+                    &format!(
+                        "Prompt Guard 2 Task-Fehler (fail_open) für '{}': {join_err} (session={session_id})",
+                        func_name
+                    ),
+                );
+            }
+        }
+    }
 }
 
 fn spawn_background_embedding_index(
@@ -187,9 +530,17 @@ impl AgentLoop {
         config_overrides: &std::collections::HashMap<String, String>,
         attachments: &[hermes_types::Attachment],
     ) -> Result<TurnOutput> {
-        // Phase 2.4: Aktiven Turn registrieren (Stop/Steering); TurnGuard räumt auf jedem Exit-Pfad auf
-        let (turn_handle, mut steer_rx) = register_turn(session_id);
-        let _turn_guard = TurnGuard(session_id.to_string(), turn_handle.clone());
+        // Phase 2.4: Aktiven Turn registrieren (Stop/Steering);
+        // Drop-Reihenfolge: `turn_guard` trägt den Turn zuerst aus, danach sichert `steer_drain_guard`
+        // alle bis dahin ungelesenen Live-Steer-Nachrichten zurück in `session_inbox`.
+        let (turn_handle, steer_rx) = register_turn(session_id);
+        let mut steer_drain_guard = SteerDrainGuard {
+            session_id: session_id.to_string(),
+            turn_handle: turn_handle.clone(),
+            db: self.db.clone(),
+            steer_rx,
+        };
+        let turn_guard = TurnGuard(session_id.to_string(), turn_handle.clone());
 
         // Phase 2.5: MoA-Turn-Erkennung — "/moa <message>" markiert den Turn als Mixture-of-Agents
         let trimmed_prompt = user_prompt.trim_start();
@@ -292,9 +643,54 @@ impl AgentLoop {
         let mut allowed_tools = selection.allowed_tools;
         let mut tools = selection.tools;
 
-        // 2b. Direkte CLI-Ausführung unterstützen ("exec: ...") — strikt über execute_tool_guarded
+        let is_external_session = is_external_protocol_or_platform_session(session_id)
+            || configs
+                .get("security.parent_external_protocol")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+
+        // 2b. Direkte CLI-Ausführung unterstützen ("exec: ...") — strikt über execute_tool_guarded,
+        // aber niemals in externen Protokoll-/Plattform-Sessions oder ohne erlaubtes `terminal_exec`.
         if effective_prompt.starts_with("exec:") {
             let cmd = effective_prompt.trim_start_matches("exec:").trim();
+            if is_external_session || !allowed_tools.contains("terminal_exec") {
+                let response_text = if is_external_session {
+                    "Befehl blockiert: Der direkte 'exec:'-Shortcut ist in externen Protokoll-/Plattform-Sessions deaktiviert.".to_string()
+                } else {
+                    "Befehl blockiert: Tool 'terminal_exec' ist im aktiven Toolset deaktiviert.".to_string()
+                };
+                let _ = self.db.current().record_audit_event(
+                    Some(session_id),
+                    "guardrail",
+                    "blocked",
+                    Some("terminal_exec"),
+                    Some("dangerous"),
+                    &response_text,
+                );
+                let assistant_msg = Message {
+                    reasoning: None,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: Role::Assistant,
+                    content: Some(response_text.clone()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                };
+                self.db.append_message(session_id, &assistant_msg)?;
+                return Ok(TurnOutput {
+                    response: response_text,
+                    reasoning: Some("Direkter exec:-Shortcut durch Sicherheitsgrenze abgelehnt".to_string()),
+                    tool_calls: Vec::new(),
+                    aborted: false,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    last_prompt_tokens: 0,
+                    api_calls: 0,
+                    tps: None,
+                    duration_secs: None,
+                });
+            }
             let args_json = json!({ "cmd": cmd }).to_string();
             let (input_summary, guarded_output) = execute_tool_guarded(
                 "terminal_exec",
@@ -353,10 +749,45 @@ impl AgentLoop {
             });
         }
 
-        // 2c. /goal <objective> — legt ein autonomes Langzeitziel für diese Session an
+        // 2c. /goal <objective> — legt ein autonomes Langzeitziel für diese Session an (nur wenn `goal_manage` erlaubt ist)
         if let Some(goal_obj) = effective_prompt.strip_prefix("/goal ").map(str::trim)
             && !goal_obj.is_empty()
         {
+            if !allowed_tools.contains("goal_manage") {
+                let response_text = "Aktion blockiert: '/goal' ist deaktiviert, da das Tool 'goal_manage' im aktiven Toolset nicht erlaubt ist.".to_string();
+                let _ = self.db.current().record_audit_event(
+                    Some(session_id),
+                    "guardrail",
+                    "blocked",
+                    Some("goal_manage"),
+                    Some("mutating"),
+                    &response_text,
+                );
+                let assistant_msg = Message {
+                    reasoning: None,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: Role::Assistant,
+                    content: Some(response_text.clone()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now(),
+                };
+                self.db.append_message(session_id, &assistant_msg)?;
+                return Ok(TurnOutput {
+                    response: response_text,
+                    reasoning: Some("'/goal' abgelehnt: goal_manage nicht erlaubt".to_string()),
+                    tool_calls: Vec::new(),
+                    aborted: false,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    last_prompt_tokens: 0,
+                    api_calls: 0,
+                    tps: None,
+                    duration_secs: None,
+                });
+            }
             let title: String = goal_obj.chars().take(60).collect();
             let goal = self.db.current().create_goal(&hermes_state::CreateGoalInput {
                 session_id: session_id.to_string(),
@@ -478,8 +909,26 @@ impl AgentLoop {
             }
         }
 
-        // MCP-Tools ergänzen, falls aktiviert
-        if hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "mcp") {
+        // MCP-Tools ergänzen, falls aktiviert — niemals bei restriktiven Toolsets (`safe`, `hermes-webhook`)
+        // oder wenn `toolset.mcp` explizit deaktiviert wurde.
+        let active_toolset_for_mcp = hermes_tools::toolsets::configured_toolset(&configs)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mcp_explicitly_disabled = config_overrides
+            .get("toolset.mcp")
+            .or_else(|| configs.get("toolset.mcp"))
+            .is_some_and(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                matches!(t.as_str(), "false" | "0" | "off" | "no")
+            });
+        let mcp_blocked_by_toolset = matches!(
+            active_toolset_for_mcp.as_str(),
+            "safe" | "hermes-webhook"
+        );
+        if !mcp_blocked_by_toolset
+            && !mcp_explicitly_disabled
+            && hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "mcp")
+        {
             for mcp_tool in list_bridged_mcp_tools().await {
                 if let Some(name) = mcp_tool["function"]["name"].as_str()
                     && allowed_tools.insert(name.to_string())
@@ -917,11 +1366,28 @@ impl AgentLoop {
             }
         }
 
+        // Crash-Recovery: verwaiste `assistant.tool_calls` ohne nachfolgende `role == "tool"`-Antworten
+        // reparieren, bevor der Payload an das Inferenz-Backend gesendet wird (verhindert HTTP 400).
+        let synthesized_tool_replies = repair_dangling_tool_calls_in_api_messages(&mut api_messages);
+        if synthesized_tool_replies > 0 {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "turn_recovery",
+                &format!(
+                    "Crash-Recovery: {synthesized_tool_replies} fehlende Tool-Antwort(en) für unterbrochene assistant.tool_calls synthetisiert (session={session_id})"
+                ),
+            );
+        }
+
         let stage2_enabled = configs
             .get("security.untrusted_stage2")
-            .map(|v| v != "false" && v != "0")
+            .map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                t != "false" && t != "0"
+            })
             .unwrap_or(true);
         let mut taint_tracker = crate::untrusted_shield::TurnTaintTracker::new();
+        let mut memory_extract_prompt = effective_prompt.to_string();
 
         // Stage-2a: Falls die aktuelle Nutzernachricht eine untrusted `[SESSION-INBOX]`-Hülle
         // enthält, nur den LLM-seitigen Kontext chirurgisch quarantänisieren (SQLite bleibt unverändert).
@@ -941,7 +1407,8 @@ impl AgentLoop {
                             &mut taint_tracker,
                         );
                     if q > 0 {
-                        *s = scrubbed;
+                        *s = scrubbed.clone();
+                        memory_extract_prompt = scrubbed;
                         quarantined = q;
                     }
                 }
@@ -959,6 +1426,13 @@ impl AgentLoop {
                             }
                         }
                     }
+                    let mut extract_scrub_tracker = crate::untrusted_shield::TurnTaintTracker::new();
+                    let (scrubbed_prompt, _) =
+                        crate::untrusted_shield::scrub_session_inbox_envelopes_in_prompt(
+                            effective_prompt,
+                            &mut extract_scrub_tracker,
+                        );
+                    memory_extract_prompt = scrubbed_prompt;
                 }
                 _ => {}
             }
@@ -978,6 +1452,14 @@ impl AgentLoop {
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 }));
             }
+        } else if effective_prompt.contains("[SESSION-INBOX") {
+            let mut extract_scrub_tracker = crate::untrusted_shield::TurnTaintTracker::new();
+            let (scrubbed_prompt, _) =
+                crate::untrusted_shield::scrub_session_inbox_envelopes_in_prompt(
+                    effective_prompt,
+                    &mut extract_scrub_tracker,
+                );
+            memory_extract_prompt = scrubbed_prompt;
         }
 
         // Paket 3: Guardrail-geschützte `@`-Kontext-Mentions nur in den laufenden API-Kontext
@@ -1300,7 +1782,12 @@ impl AgentLoop {
                 aborted = true;
                 break;
             }
-            apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, &mut taint_tracker, step);
+            apply_pending_steers_and_inbox(
+                &mut steer_drain_guard.steer_rx,
+                &mut api_messages,
+                &mut taint_tracker,
+                step,
+            );
 
             let is_final_summary_step = step == max_steps || force_summary_next_step;
             // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen)
@@ -1509,7 +1996,12 @@ impl AgentLoop {
                                         )
                                     }));
                                 }
-                                apply_pending_steers_and_inbox(&mut steer_rx, &mut api_messages, &mut taint_tracker, step);
+                                apply_pending_steers_and_inbox(
+                                    &mut steer_drain_guard.steer_rx,
+                                    &mut api_messages,
+                                    &mut taint_tracker,
+                                    step,
+                                );
                                 interrupted_by_steer = true;
                                 break 'retry_rounds;
                             }
@@ -2034,54 +2526,16 @@ impl AgentLoop {
                                                     last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                                 }
                                             }
-                                            if prompt_guard_cfg.should_attempt_scan()
-                                                && let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
-                                                    &func_name,
-                                                    &args_str,
-                                                    pg_workspace_root.as_deref(),
-                                                    prompt_guard_cfg.scan_workspace_code,
-                                                )
-                                                && let Some(last_tool_msg) = api_messages.last_mut()
-                                                && let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string)
-                                            {
-                                                let pg_cfg_c = prompt_guard_cfg.clone();
-                                                let src_label = format!("{}:{}", func_name, src_kind.as_str());
-                                                if let Ok(Ok(Some(pg_report))) = tokio::task::spawn_blocking(move || {
-                                                    crate::prompt_guard::scan_untrusted_tool_output(&pg_cfg_c, &src_label, &raw_owned)
-                                                })
-                                                .await
-                                                    && pg_report.flagged
-                                                {
-                                                    for tok in &pg_report.extracted_tainted_tokens {
-                                                        taint_tracker.add_tainted_token(tok);
-                                                    }
-                                                    hermes_state::runtime_log::append_log(
-                                                        "WARN",
-                                                        "security_prompt_guard",
-                                                        &format!(
-                                                            "Llama Prompt Guard 2 ({}) flaggte '{}' (score={:.3}, action={}, quarantined={}) (session={session_id})",
-                                                            pg_report.model_variant,
-                                                            func_name,
-                                                            pg_report.max_malicious_score,
-                                                            pg_report.action,
-                                                            pg_report.quarantined_lines
-                                                        ),
-                                                    );
-                                                    emit_agent_event(json!({
-                                                        "type": "security_prompt_guard",
-                                                        "session_id": session_id,
-                                                        "source": func_name,
-                                                        "source_kind": src_kind.as_str(),
-                                                        "model": pg_report.model_variant,
-                                                        "max_score": pg_report.max_malicious_score,
-                                                        "action": pg_report.action,
-                                                        "quarantined_lines": pg_report.quarantined_lines,
-                                                        "latency_ms": pg_report.latency_ms,
-                                                        "timestamp": chrono::Utc::now().to_rfc3339()
-                                                    }));
-                                                    last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
-                                                }
-                                            }
+                                            apply_prompt_guard_to_last_tool_msg(
+                                                &prompt_guard_cfg,
+                                                pg_workspace_root.as_deref(),
+                                                &func_name,
+                                                &args_str,
+                                                session_id,
+                                                &mut api_messages,
+                                                &mut taint_tracker,
+                                            )
+                                            .await;
                                         }
                                         tc_idx = batch_end;
                                         continue;
@@ -2188,54 +2642,16 @@ impl AgentLoop {
                                         last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                     }
                                 }
-                                if prompt_guard_cfg.should_attempt_scan()
-                                    && let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
-                                        func_name,
-                                        &args_str,
-                                        pg_workspace_root.as_deref(),
-                                        prompt_guard_cfg.scan_workspace_code,
-                                    )
-                                    && let Some(last_tool_msg) = api_messages.last_mut()
-                                    && let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string)
-                                {
-                                    let pg_cfg_c = prompt_guard_cfg.clone();
-                                    let src_label = format!("{}:{}", func_name, src_kind.as_str());
-                                    if let Ok(Ok(Some(pg_report))) = tokio::task::spawn_blocking(move || {
-                                        crate::prompt_guard::scan_untrusted_tool_output(&pg_cfg_c, &src_label, &raw_owned)
-                                    })
-                                    .await
-                                        && pg_report.flagged
-                                    {
-                                        for tok in &pg_report.extracted_tainted_tokens {
-                                            taint_tracker.add_tainted_token(tok);
-                                        }
-                                        hermes_state::runtime_log::append_log(
-                                            "WARN",
-                                            "security_prompt_guard",
-                                            &format!(
-                                                "Llama Prompt Guard 2 ({}) flaggte '{}' (score={:.3}, action={}, quarantined={}) (session={session_id})",
-                                                pg_report.model_variant,
-                                                func_name,
-                                                pg_report.max_malicious_score,
-                                                pg_report.action,
-                                                pg_report.quarantined_lines
-                                            ),
-                                        );
-                                        emit_agent_event(json!({
-                                            "type": "security_prompt_guard",
-                                            "session_id": session_id,
-                                            "source": func_name,
-                                            "source_kind": src_kind.as_str(),
-                                            "model": pg_report.model_variant,
-                                            "max_score": pg_report.max_malicious_score,
-                                            "action": pg_report.action,
-                                            "quarantined_lines": pg_report.quarantined_lines,
-                                            "latency_ms": pg_report.latency_ms,
-                                            "timestamp": chrono::Utc::now().to_rfc3339()
-                                        }));
-                                        last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
-                                    }
-                                }
+                                apply_prompt_guard_to_last_tool_msg(
+                                    &prompt_guard_cfg,
+                                    pg_workspace_root.as_deref(),
+                                    func_name,
+                                    &args_str,
+                                    session_id,
+                                    &mut api_messages,
+                                    &mut taint_tracker,
+                                )
+                                .await;
                                 tc_idx += 1;
                             }
 
@@ -2382,8 +2798,9 @@ impl AgentLoop {
         }
 
         // Stage-2b Output Canary Gate: Verhindert, dass aus quarantänisierten Peer-/Tool-Blöcken
-        // extrahierte Injection-Tokens in der finalen Modellantwort wiederholt werden.
-        if stage2_enabled {
+        // (Stage-2a oder Llama Prompt Guard 2) extrahierte Injection-Tokens in der finalen
+        // Modellantwort wiederholt werden.
+        if stage2_enabled || taint_tracker.has_taints() {
             let (scrubbed_resp, redactions) = taint_tracker.scrub_assistant_output(&final_response);
             if redactions > 0 {
                 hermes_state::runtime_log::append_log(
@@ -2510,11 +2927,17 @@ impl AgentLoop {
             &base_url,
             &api_key,
             &model,
-            effective_prompt,
+            &memory_extract_prompt,
             &final_response,
             aborted,
+            taint_tracker.has_taints(),
             &tool_records,
         );
+
+        // Teardown: Turn zuerst austragen, dann alle während der finalen Generierung
+        // eingetroffenen Live-Steer-Nachrichten zurück in `session_inbox` sichern.
+        drop(turn_guard);
+        drop(steer_drain_guard);
 
         Ok(TurnOutput {
             response: final_response,
@@ -2532,5 +2955,105 @@ impl AgentLoop {
             tps,
             duration_secs: Some((elapsed * 100.0).round() / 100.0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_dangling_tool_calls_synthesizes_missing_interrupted_tool_messages() {
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "run tools" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "call_1", "type": "function", "function": { "name": "fs_read", "arguments": "{}" } },
+                    { "id": "call_2", "type": "function", "function": { "name": "terminal_exec", "arguments": "{}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "name": "fs_read", "content": "ok" }),
+            // Process crashed before call_2 completed; user sends next message
+            json!({ "role": "user", "content": "continue" }),
+        ];
+
+        let repaired = repair_dangling_tool_calls_in_api_messages(&mut msgs);
+        assert_eq!(repaired, 1);
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "call_1");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["tool_call_id"], "call_2");
+        assert_eq!(msgs[4]["name"], "terminal_exec");
+        let parsed: Value = serde_json::from_str(msgs[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["interrupted"], true);
+        assert_eq!(
+            parsed["error"],
+            "Tool execution interrupted by prior process restart"
+        );
+        assert_eq!(msgs[5]["role"], "user");
+
+        // Second pass must be a no-op
+        assert_eq!(repair_dangling_tool_calls_in_api_messages(&mut msgs), 0);
+    }
+
+    #[test]
+    fn external_protocol_or_platform_session_classifier_covers_all_boundaries() {
+        for ext in [
+            "mcp-server",
+            "acp_123",
+            "acp-client",
+            "telegram:99123",
+            "discord:441",
+            "slack:C123",
+            "whatsapp:+49123",
+            "email:ops@example.com",
+            "signal:+49123",
+            "matrix:!room:example.org",
+            "webhook:github-pr",
+        ] {
+            assert!(
+                is_external_protocol_or_platform_session(ext),
+                "Expected '{ext}' to be classified as external protocol/platform session"
+            );
+        }
+        for local in ["default", "session_agent_test", "cli:local", "desktop:main"] {
+            assert!(
+                !is_external_protocol_or_platform_session(local),
+                "Expected '{local}' NOT to be classified as external protocol/platform session"
+            );
+        }
+    }
+
+    #[test]
+    fn steer_drain_guard_requeues_unread_steers_into_session_inbox_on_drop() {
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let sw = hermes_state::SwappedDb::new(Arc::clone(&db));
+        let sid = format!("steer_drain_{}", uuid::Uuid::new_v4().simple());
+        db.create_session(&sid, "chat", None).unwrap();
+
+        {
+            let (handle, rx) = register_turn(&sid);
+            let _drain_guard = SteerDrainGuard {
+                session_id: sid.clone(),
+                turn_handle: handle.clone(),
+                db: sw.clone(),
+                steer_rx: rx,
+            };
+            let _turn_guard = TurnGuard(sid.clone(), handle);
+            assert!(crate::turn_runtime::steer_turn(
+                &sid,
+                "Late follow-up during final generation".to_string()
+            ));
+        }
+
+        assert!(!crate::turn_runtime::is_turn_active(&sid));
+        let inbox = db.drain_unread_inbox(&sid).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].content, "Late follow-up during final generation");
     }
 }

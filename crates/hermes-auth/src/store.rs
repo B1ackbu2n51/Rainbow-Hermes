@@ -356,10 +356,18 @@ impl StoreLock {
         }
         #[cfg(unix)]
         {
+            let Ok(pid_i32) = i32::try_from(pid) else {
+                return false;
+            };
+            if pid_i32 <= 0 {
+                return false;
+            }
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
-            let rc = unsafe { kill(pid as i32, 0) };
+            // SAFETY: `pid_i32` is validated to fit in `i32` and be strictly positive (`> 0`),
+            // avoiding negative/zero PID broadcast semantics; signal `0` checks existence only.
+            let rc = unsafe { kill(pid_i32, 0) };
             if rc == 0 {
                 true
             } else {

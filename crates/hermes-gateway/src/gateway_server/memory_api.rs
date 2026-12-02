@@ -192,7 +192,7 @@ impl GatewayServer {
             if let Some(parent) = profile_dest.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
-            match std::fs::write(&profile_dest, &req.content) {
+            match hermes_tools::memory::write_memory_file_atomic(&profile_dest, &req.content) {
                 Ok(()) => {
                     let dest_str = profile_dest.to_string_lossy().to_string();
                     return Json(json!({
@@ -216,7 +216,7 @@ impl GatewayServer {
         for dir in Self::global_memory_dirs() {
             let _ = std::fs::create_dir_all(&dir);
             let dest = dir.join(&file);
-            if std::fs::write(&dest, &req.content).is_ok() {
+            if hermes_tools::memory::write_memory_file_atomic(&dest, &req.content).is_ok() {
                 written.push(dest.to_string_lossy().to_string());
                 break;
             }

@@ -56,9 +56,117 @@ pub fn start_delegation_supervisor(db: SwappedDb) {
     }
 }
 
+const FINISH_DELEGATION_MAX_RETRIES: usize = 3;
+
+async fn finish_delegation_with_retry_async(
+    db: &Arc<StateDb>,
+    id: &str,
+    status: &str,
+    summary: Option<&str>,
+    error: Option<&str>,
+) {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..FINISH_DELEGATION_MAX_RETRIES {
+        match db.finish_delegation(id, status, summary, error) {
+            Ok(_) => return,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                if attempt + 1 < FINISH_DELEGATION_MAX_RETRIES {
+                    let delay_ms = 25u64 * (1u64 << attempt);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        hermes_state::runtime_log::append_log(
+            "ERROR",
+            "delegation",
+            &format!(
+                "db.finish_delegation('{id}', status='{status}') nach {FINISH_DELEGATION_MAX_RETRIES} Versuchen fehlgeschlagen: {err}"
+            ),
+        );
+    }
+}
+
+fn finish_delegation_with_retry_sync(
+    db: &Arc<StateDb>,
+    id: &str,
+    status: &str,
+    summary: Option<&str>,
+    error: Option<&str>,
+) {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..FINISH_DELEGATION_MAX_RETRIES {
+        match db.finish_delegation(id, status, summary, error) {
+            Ok(_) => return,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                if attempt + 1 < FINISH_DELEGATION_MAX_RETRIES {
+                    let delay_ms = 25u64 * (1u64 << attempt);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        hermes_state::runtime_log::append_log(
+            "ERROR",
+            "delegation",
+            &format!(
+                "db.finish_delegation('{id}', status='{status}') im Drop-Guard nach {FINISH_DELEGATION_MAX_RETRIES} Versuchen fehlgeschlagen: {err}"
+            ),
+        );
+    }
+}
+
+/// RAII-Guard, der garantiert, dass eine Delegation auch bei Panic oder Task-Cancel
+/// nicht dauerhaft im Status `"running"` stecken bleibt.
+struct DelegationCompletionGuard {
+    target_db: Arc<StateDb>,
+    delegation_id: String,
+    parent_session_id: String,
+    child_session_id: String,
+    finished: bool,
+}
+
+impl Drop for DelegationCompletionGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let err_msg = "Subagent-Task abgebrochen oder abgestürzt (Panic/Cancel)";
+            finish_delegation_with_retry_sync(
+                &self.target_db,
+                &self.delegation_id,
+                "failed",
+                None,
+                Some(err_msg),
+            );
+            emit_agent_event(json!({
+                "type": "delegation_completed",
+                "session_id": self.parent_session_id,
+                "delegation_id": self.delegation_id,
+                "child_session": self.child_session_id,
+                "child_session_id": self.child_session_id,
+                "status": "failed",
+                "result_summary": Value::Null,
+                "error": err_msg,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
+        }
+    }
+}
+
 /// Führt eine Delegation aus: eigene Agent-Instanz + Session, Timeout und Status-Persistenz.
 async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
     let _running_guard = DelegationRunningGuard;
+    let target_db = db.current();
+    let mut completion_guard = DelegationCompletionGuard {
+        target_db: Arc::clone(&target_db),
+        delegation_id: job.id.clone(),
+        parent_session_id: job.parent_session_id.clone(),
+        child_session_id: job.child_session_id.clone(),
+        finished: false,
+    };
     let agent = AgentLoop::from_swapped(db.clone());
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(job.timeout_secs),
@@ -91,7 +199,15 @@ async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
             )
         }
     };
-    let _ = db.finish_delegation(&job.id, status, summary.as_deref(), error.as_deref());
+    finish_delegation_with_retry_async(
+        &target_db,
+        &job.id,
+        status,
+        summary.as_deref(),
+        error.as_deref(),
+    )
+    .await;
+    completion_guard.finished = true;
 
     emit_agent_event(json!({
         "type": "delegation_completed",
@@ -151,6 +267,63 @@ pub fn take_session_delegations(session_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Maps `child_session_id -> root_session_id` so nested subagents inherit the root session's
+/// total spawn budget and external-protocol/platform security boundary.
+static DELEGATION_ROOT_BY_CHILD: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+/// Process-local total spawn counter keyed by root session (`delegation.max_total_spawns_per_tree`).
+static DELEGATION_TREE_SPAWNS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> =
+    std::sync::OnceLock::new();
+
+fn delegation_root_map() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    DELEGATION_ROOT_BY_CHILD.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn delegation_tree_spawns_map() -> &'static std::sync::Mutex<HashMap<String, usize>> {
+    DELEGATION_TREE_SPAWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn resolve_root_session(session_id: &str) -> String {
+    let guard = clarify_lock(delegation_root_map());
+    let mut cur = session_id.to_string();
+    for _ in 0..8 {
+        match guard.get(&cur) {
+            Some(parent) if parent != &cur => cur = parent.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+pub fn register_child_root(child_session_id: &str, root_session_id: &str) {
+    let mut guard = clarify_lock(delegation_root_map());
+    guard.insert(child_session_id.to_string(), root_session_id.to_string());
+}
+
+/// Reserves one spawn slot against `root_session_id`'s total tree cap (`max_total`).
+/// Returns `Ok(new_count)` or `Err(current_count)` when cap is reached.
+pub fn try_reserve_tree_spawn(
+    root_session_id: &str,
+    max_total: usize,
+) -> std::result::Result<usize, usize> {
+    let mut guard = clarify_lock(delegation_tree_spawns_map());
+    let entry = guard.entry(root_session_id.to_string()).or_insert(0);
+    if *entry >= max_total {
+        return Err(*entry);
+    }
+    *entry += 1;
+    Ok(*entry)
+}
+
+/// Rolls back one reserved spawn slot when job creation/enqueue fails before execution.
+pub fn release_tree_spawn_on_error(root_session_id: &str) {
+    let mut guard = clarify_lock(delegation_tree_spawns_map());
+    if let Some(cnt) = guard.get_mut(root_session_id) {
+        *cnt = cnt.saturating_sub(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +342,55 @@ mod tests {
         assert_eq!(take_session_delegations(&s1), vec!["d2".to_string()]);
         assert!(take_session_delegations(&s1).is_empty());
         assert_eq!(take_session_delegations(&s2), vec!["d3".to_string()]);
+    }
+
+    #[test]
+    fn delegation_completion_guard_marks_running_delegation_failed_on_drop() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let parent = "parent-guard-test";
+        let child = "subagent_guard01";
+        let del_id = "del-guard-001";
+        db.create_session(parent, "chat", None).unwrap();
+        db.create_session(child, "delegation", None).unwrap();
+        db.create_delegation(del_id, parent, child, "test goal", None)
+            .unwrap();
+
+        {
+            let _guard = DelegationCompletionGuard {
+                target_db: Arc::clone(&db),
+                delegation_id: del_id.to_string(),
+                parent_session_id: parent.to_string(),
+                child_session_id: child.to_string(),
+                finished: false,
+            };
+            // Drop without marking finished -> simulates panic or task cancellation
+        }
+
+        let rec = db.get_delegation(del_id).unwrap().expect("delegation exists");
+        assert_eq!(rec.status, "failed");
+        assert!(rec.error.as_deref().unwrap_or("").contains("Panic/Cancel"));
+    }
+
+    #[test]
+    fn delegation_tree_spawn_cap_tracks_root_across_nested_children() {
+        let root = format!("root_tree_{}", uuid::Uuid::new_v4().simple());
+        let child1 = format!("subagent_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let child2 = format!("subagent_d2_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+        assert_eq!(resolve_root_session(&root), root);
+        assert_eq!(try_reserve_tree_spawn(&root, 2), Ok(1));
+        register_child_root(&child1, &root);
+        assert_eq!(resolve_root_session(&child1), root);
+
+        assert_eq!(try_reserve_tree_spawn(&resolve_root_session(&child1), 2), Ok(2));
+        register_child_root(&child2, &resolve_root_session(&child1));
+        assert_eq!(resolve_root_session(&child2), root);
+
+        // Cap reached for root tree
+        assert_eq!(try_reserve_tree_spawn(&resolve_root_session(&child2), 2), Err(2));
+
+        // Rollback frees slot on enqueue error
+        release_tree_spawn_on_error(&root);
+        assert_eq!(try_reserve_tree_spawn(&root, 2), Ok(2));
     }
 }

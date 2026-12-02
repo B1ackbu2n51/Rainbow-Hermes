@@ -128,6 +128,9 @@ mod win_dpapi {
             cb_data: 0,
             pb_data: core::ptr::null_mut(),
         };
+        // SAFETY: `in_blob` points to valid UTF-8 bytes of `plain` for the duration of this call;
+        // optional parameters are null as permitted by Win32 `CryptProtectData`, and `out_blob`
+        // receives a LocalAlloc-owned ciphertext buffer freed below.
         let ok = unsafe {
             CryptProtectData(
                 &in_blob,
@@ -148,11 +151,15 @@ mod win_dpapi {
         let cipher = if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
             Vec::new()
         } else {
+            // SAFETY: `CryptProtectData` succeeded and allocated `out_blob.pb_data` with
+            // `out_blob.cb_data` valid initialized ciphertext bytes owned until `LocalFree`.
             unsafe {
                 std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
             }
         };
         if !out_blob.pb_data.is_null() {
+            // SAFETY: `out_blob.pb_data` was allocated by `CryptProtectData` via `LocalAlloc` and
+            // is freed exactly once here after copying the ciphertext bytes.
             unsafe {
                 LocalFree(out_blob.pb_data.cast());
             }
@@ -174,6 +181,9 @@ mod win_dpapi {
             cb_data: 0,
             pb_data: core::ptr::null_mut(),
         };
+        // SAFETY: `in_blob` points to valid `cipher` bytes for the duration of this call;
+        // optional parameters are null as permitted by Win32 `CryptUnprotectData`, and `out_blob`
+        // receives a LocalAlloc-owned plaintext buffer zeroized and freed below.
         let ok = unsafe {
             CryptUnprotectData(
                 &in_blob,
@@ -194,12 +204,20 @@ mod win_dpapi {
         let plain_bytes = if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
             Vec::new()
         } else {
+            // SAFETY: `CryptUnprotectData` succeeded and allocated `out_blob.pb_data` with
+            // `out_blob.cb_data` valid initialized plaintext bytes owned until `LocalFree`.
             unsafe {
                 std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
             }
         };
         if !out_blob.pb_data.is_null() {
+            // SAFETY: `out_blob.pb_data` is a non-null writable `LocalAlloc` buffer of
+            // `out_blob.cb_data` bytes owned by us; zeroize plaintext before `LocalFree`.
             unsafe {
+                if out_blob.cb_data > 0 {
+                    std::ptr::write_bytes(out_blob.pb_data, 0, out_blob.cb_data as usize);
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 LocalFree(out_blob.pb_data.cast());
             }
         }

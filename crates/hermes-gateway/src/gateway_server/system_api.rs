@@ -25,6 +25,8 @@ impl AppState {
                 lower.as_str(),
                 "local_runtime.command"
                     | "permissions.disable_default_blocked_paths"
+                    | "permissions.sandbox_backend"
+                    | "permissions.sandbox_mode"
                     | "permissions.sandbox_image"
                     | "browser.chrome_path"
                     | "browser.command"
@@ -836,6 +838,51 @@ impl GatewayServer {
         let configs = state.db.get_all_configs().unwrap_or_default();
         let status = hermes_agent::prompt_guard::prompt_guard_status(&configs);
         Json(json!({ "ok": true, "status": status }))
+    }
+
+    /// `GET /api/security/sandbox-status` — Ehrlicher Isolations- & Shield-Status (OS, Sandbox-Backend,
+    /// Namespace-Isolation, Windows-Standardmodus-Warnung, Stage-2-Shield & Prompt-Guard-Flags).
+    pub(super) async fn sandbox_status_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let backend = configs
+            .get("permissions.sandbox_backend")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "os".to_string());
+        let stage2_enabled = configs
+            .get("security.untrusted_stage2")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let pg_cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
+        let mut summary = hermes_tools::sandbox::sandbox_isolation_summary(&backend);
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("ok".to_string(), json!(true));
+            obj.entry("sandbox_backend".to_string())
+                .or_insert_with(|| json!(backend));
+            obj.insert(
+                "untrusted_stage2_enabled".to_string(),
+                json!(stage2_enabled),
+            );
+            obj.insert(
+                "prompt_guard_fail_closed".to_string(),
+                json!(pg_cfg.fail_closed),
+            );
+            obj.insert(
+                "prompt_guard_scan_workspace_code".to_string(),
+                json!(pg_cfg.scan_workspace_code),
+            );
+        } else {
+            summary = json!({
+                "ok": true,
+                "sandbox_backend": backend,
+                "untrusted_stage2_enabled": stage2_enabled,
+                "prompt_guard_fail_closed": pg_cfg.fail_closed,
+                "prompt_guard_scan_workspace_code": pg_cfg.scan_workspace_code,
+            });
+        }
+        Json(summary)
     }
 
     /// `POST /api/security/prompt-guard/scan` — Klassifiziert externen/unvertrauenswürdigen Text.

@@ -140,6 +140,10 @@ impl GatewayServer {
                 get(Self::prompt_guard_status_handler),
             )
             .route(
+                "/api/security/sandbox-status",
+                get(Self::sandbox_status_handler),
+            )
+            .route(
                 "/api/security/prompt-guard/scan",
                 post(Self::prompt_guard_scan_handler),
             )

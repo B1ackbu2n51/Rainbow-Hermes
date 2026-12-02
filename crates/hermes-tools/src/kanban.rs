@@ -273,6 +273,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency_key ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL;
 "#;
 
 // ── Errors (clear messages — never silent success) ────────────────────────────
@@ -522,6 +523,7 @@ impl KanbanBoard {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
         // Attachments live next to the board DB (upstream layout: <board_dir>/attachments).
         Ok(Self {
@@ -701,12 +703,16 @@ impl KanbanBoard {
     }
 
     /// True when every parent of `child` is done or archived (upstream `_parents_all_done`).
-    fn parents_all_done(&self, child: &str) -> Result<bool> {
-        let mut stmt = self.conn.prepare(
+    fn parents_all_done_on(conn: &Connection, child: &str) -> Result<bool> {
+        let mut stmt = conn.prepare(
             "SELECT COUNT(*) FROM task_links d JOIN tasks t ON t.id = d.parent_id WHERE d.child_id = ?1 AND t.status NOT IN ('done', 'archived')",
         )?;
         let count: i64 = stmt.query_row(params![child], |r| r.get(0))?;
         Ok(count == 0)
+    }
+
+    fn parents_all_done(&self, child: &str) -> Result<bool> {
+        Self::parents_all_done_on(&self.conn, child)
     }
 
     /// Close a run with an outcome (upstream `_end_run` / `_synthesize_run`).
@@ -744,9 +750,12 @@ impl KanbanBoard {
     /// Create a task. Status resolution mirrors upstream `initial_task_state`:
     /// blocked → triage → todo-if-parents-open → ready. Idempotent on key.
     pub fn create_task(&mut self, opts: &CreateTaskOpts, now: i64) -> Result<String> {
-        if let Some(key) = &opts.idempotency_key
-            && !key.trim().is_empty()
-        {
+        let idempotency_key: Option<&str> = opts
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(key) = idempotency_key {
             let existing: Option<String> = self
                 .conn
                 .query_row(
@@ -806,7 +815,7 @@ impl KanbanBoard {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
+        let insert_res = tx.execute(
             "INSERT INTO tasks (id, title, body, assignee, created_by, status, priority, tenant, created_at, idempotency_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
@@ -819,9 +828,26 @@ impl KanbanBoard {
                 opts.priority,
                 tenant,
                 now,
-                opts.idempotency_key.as_deref()
+                idempotency_key
             ],
-        )?;
+        );
+        if let Err(e) = insert_res {
+            if matches!(
+                &e,
+                rusqlite::Error::SqliteFailure(inner, _)
+                    if inner.code == rusqlite::ErrorCode::ConstraintViolation
+            ) && let Some(key) = idempotency_key
+                && let Ok(existing_id) = tx.query_row(
+                    "SELECT id FROM tasks WHERE idempotency_key = ?1",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+            {
+                tx.rollback()?;
+                return Ok(existing_id);
+            }
+            return Err(e.into());
+        }
         for pid in &opts.parents {
             tx.execute(
                 "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
@@ -1076,15 +1102,16 @@ impl KanbanBoard {
         ttl_seconds: i64,
         now: i64,
     ) -> Result<Option<i64>> {
-        // Parent re-check before the write txn (upstream demotes to todo on race).
-        if !self.parents_all_done(task_id)? {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let _ = tx.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Parent re-check INSIDE the IMMEDIATE write transaction so a concurrent
+        // parent reopen cannot race with the claim CAS.
+        if !Self::parents_all_done_on(&tx, task_id)? {
+            tx.execute(
                 "UPDATE tasks SET status='todo' WHERE id = ?1 AND status = ?2",
                 params![task_id, source],
-            );
+            )?;
             if source == "review" {
                 Self::append_event(
                     &tx,
@@ -1108,9 +1135,6 @@ impl KanbanBoard {
             return Ok(None);
         }
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?1, ?2, 'active', ?3)",
             params![task_id, claimer, now],
@@ -2012,6 +2036,91 @@ impl KanbanBoard {
 
     // ── Dispatcher (deterministic tick — no real timers) ─────────────────────
 
+    fn reclaim_stale_task(
+        &mut self,
+        task_id: &str,
+        active_run_id: Option<i64>,
+        retry_status: &str,
+        failures: i64,
+        failure_limit: i64,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(run_id) = active_run_id {
+            tx.execute(
+                "UPDATE task_runs SET status='finished', ended_at=?1, outcome='reclaimed' WHERE id=?2 AND status='active'",
+                params![now, run_id],
+            )?;
+        }
+        let auto_blocked = if failures >= failure_limit {
+            tx.execute(
+                "UPDATE tasks SET status='blocked', consecutive_failures=?1, last_failure_error='claim expired (reclaimed)', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?2",
+                params![failures, task_id],
+            )?;
+            // Upstream `_record_task_failure` carries the provenance so a later
+            // unblock lands back in the review lane when applicable.
+            Self::append_event(
+                &tx,
+                task_id,
+                active_run_id,
+                "gave_up",
+                json!({"reason": "failure_limit", "source_status": retry_status}),
+                now,
+            )?;
+            true
+        } else {
+            tx.execute(
+                "UPDATE tasks SET status=?1, consecutive_failures=?2, current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?3",
+                params![retry_status, failures, task_id],
+            )?;
+            Self::append_event(
+                &tx,
+                task_id,
+                active_run_id,
+                "reclaimed",
+                json!({"reason": "ttl_expired", "retry_status": retry_status}),
+                now,
+            )?;
+            false
+        };
+        tx.commit()?;
+        Ok(auto_blocked)
+    }
+
+    fn rollback_failed_spawn(
+        &mut self,
+        task_id: &str,
+        run_id: i64,
+        failures: i64,
+        failure_limit: i64,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE task_runs SET status='finished', ended_at=?1, outcome='spawn_failed' WHERE id=?2 AND status='active'",
+            params![now, run_id],
+        )?;
+        let auto_blocked = if failures >= failure_limit {
+            tx.execute(
+                "UPDATE tasks SET status='blocked', consecutive_failures=?1, last_failure_error='spawn failed', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?2",
+                params![failures, task_id],
+            )?;
+            true
+        } else {
+            tx.execute(
+                "UPDATE tasks SET status='ready', consecutive_failures=?1, current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?2",
+                params![failures, task_id],
+            )?;
+            false
+        };
+        tx.commit()?;
+        Ok(auto_blocked)
+    }
+
     /// One deterministic dispatcher tick at time `now` (epoch seconds).
     ///
     /// Mirrors upstream dispatch semantics (`kanban_db_dispatch.py`):
@@ -2051,58 +2160,35 @@ impl KanbanBoard {
             // Where it was claimed from (upstream `_retry_status_for_run`): the run's
             // `claimed` event payload decides review vs ready.
             let retry_status = self.retry_status_for_run(&row);
-            let active_run = self
+            let active_run_id = self
                 .latest_run(&row)
                 .ok()
                 .flatten()
-                .filter(|r| r.status == "active");
-            let tx = match self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-            {
-                Ok(tx) => tx,
-                Err(_) => break,
-            };
-            if let Some(run) = &active_run {
-                let _ = tx.execute(
-                        "UPDATE task_runs SET status='finished', ended_at=?1, outcome='reclaimed' WHERE id=?2 AND status='active'",
-                        params![now, run.id],
-                    );
-            }
+                .filter(|r| r.status == "active")
+                .map(|r| r.id);
             let failures = task.consecutive_failures + 1;
-            if failures >= cfg.failure_limit {
-                let _ = tx.execute(
-                        "UPDATE tasks SET status='blocked', consecutive_failures=?1, last_failure_error='claim expired (reclaimed)' WHERE id=?2",
-                        params![failures, row],
+            match self.reclaim_stale_task(
+                &row,
+                active_run_id,
+                &retry_status,
+                failures,
+                cfg.failure_limit,
+                now,
+            ) {
+                Ok(auto_blocked) => {
+                    if auto_blocked {
+                        res.auto_blocked += 1;
+                    }
+                    res.reclaimed += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        task_id = %row,
+                        error = %e,
+                        "kanban reclaim transaction failed"
                     );
-                // Upstream `_record_task_failure` carries the provenance so a later
-                // unblock lands back in the review lane when applicable.
-                let _ = Self::append_event(
-                    &tx,
-                    &row,
-                    None,
-                    "gave_up",
-                    json!({"reason": "failure_limit", "source_status": retry_status}),
-                    now,
-                );
-                res.auto_blocked += 1;
-            } else {
-                let _ = tx.execute(
-                    "UPDATE tasks SET status=?1, consecutive_failures=?2 WHERE id=?3",
-                    params![retry_status, failures, row],
-                );
-                let _ = Self::append_event(
-                    &tx,
-                    &row,
-                    None,
-                    "reclaimed",
-                    json!({"reason": "ttl_expired", "retry_status": retry_status}),
-                    now,
-                );
-            }
-            res.reclaimed += 1;
-            if tx.commit().is_err() {
-                break;
+                    break;
+                }
             }
         }
 
@@ -2147,24 +2233,26 @@ impl KanbanBoard {
                         res.spawned += 1;
                     }
                     Ok(None) | Err(_) => {
-                        // Spawn failed: close the run as spawn_failed and requeue
-                        // (upstream records a spawn_failed outcome + failure count).
-                        let _ = self.conn.execute(
-                            "UPDATE task_runs SET status='finished', ended_at=?1, outcome='spawn_failed' WHERE id=?2 AND status='active'",
-                            params![now, run_id],
-                        );
+                        // Spawn failed: atomically close the run as spawn_failed, requeue/block,
+                        // and clear current_run_id, claim_lock, claim_expires, worker_pid.
                         let failures = task.consecutive_failures + 1;
-                        if failures >= cfg.failure_limit {
-                            let _ = self.conn.execute(
-                                "UPDATE tasks SET status='blocked', consecutive_failures=?1, last_failure_error='spawn failed' WHERE id=?2",
-                                params![failures, task.id],
-                            );
-                            res.auto_blocked += 1;
-                        } else {
-                            let _ = self.conn.execute(
-                                "UPDATE tasks SET status='ready', consecutive_failures=?1 WHERE id=?2",
-                                params![failures, task.id],
-                            );
+                        match self.rollback_failed_spawn(
+                            &task.id,
+                            run_id,
+                            failures,
+                            cfg.failure_limit,
+                            now,
+                        ) {
+                            Ok(true) => res.auto_blocked += 1,
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    task_id = %task.id,
+                                    run_id,
+                                    error = %e,
+                                    "kanban spawn-failure rollback transaction failed"
+                                );
+                            }
                         }
                     }
                 },
@@ -3858,5 +3946,89 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hb_ts, Some(150));
+    }
+
+    #[test]
+    fn idempotency_unique_index_and_atomic_reclaim_rollback_clear_claim_fields() {
+        let mut kb = KanbanBoard::open_in_memory().unwrap();
+        let idx_exists: i64 = kb
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_tasks_idempotency_key'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+
+        // Partial unique index allows multiple NULL idempotency_key rows, enforces uniqueness for non-NULL.
+        let t1 = kb
+            .create_task(
+                &CreateTaskOpts {
+                    title: "no-key-1".into(),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let t2 = kb
+            .create_task(
+                &CreateTaskOpts {
+                    title: "no-key-2".into(),
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+        assert_ne!(t1, t2);
+
+        // Spawn failure rollback clears current_run_id, claim_expires, worker_pid atomically.
+        let tid = kb
+            .create_task(
+                &CreateTaskOpts {
+                    title: "spawn-fail".into(),
+                    assignee: Some("worker".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        let cfg = DispatcherConfig {
+            max_in_progress: None,
+            failure_limit: 2,
+            claim_ttl_seconds: 60,
+        };
+        let res = kb.dispatch_tick(100, &cfg, &mut |_| Ok(None));
+        assert_eq!(res.spawned, 0);
+        let (status, cur_run, expires, wpid): (String, Option<i64>, Option<i64>, Option<i64>) = kb
+            .conn
+            .query_row(
+                "SELECT status, current_run_id, claim_expires, worker_pid FROM tasks WHERE id = ?1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "ready");
+        assert_eq!(cur_run, None);
+        assert_eq!(expires, None);
+        assert_eq!(wpid, None);
+
+        // Reclaim on TTL expiry also clears current_run_id, claim_expires, worker_pid when auto-blocked.
+        kb.dispatch_tick(200, &cfg, &mut |_| Ok(Some(4242)));
+        let res2 = kb.dispatch_tick(300, &cfg, &mut |_| Ok(Some(9999)));
+        assert_eq!(res2.reclaimed, 1);
+        assert_eq!(res2.auto_blocked, 1);
+        let (status2, cur_run2, expires2, wpid2): (String, Option<i64>, Option<i64>, Option<i64>) =
+            kb.conn
+                .query_row(
+                    "SELECT status, current_run_id, claim_expires, worker_pid FROM tasks WHERE id = ?1",
+                    params![tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(status2, "blocked");
+        assert_eq!(cur_run2, None);
+        assert_eq!(expires2, None);
+        assert_eq!(wpid2, None);
     }
 }

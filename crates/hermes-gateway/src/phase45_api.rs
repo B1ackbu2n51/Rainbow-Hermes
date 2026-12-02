@@ -633,13 +633,21 @@ pub async fn openai_chat_completions_handler(
             let sid = session_id.clone();
             let prompt_bg = prompt.clone();
             let atts_bg = attachments.clone();
+            let scoped_db = hermes_state::current_scoped_profile_db();
             tokio::spawn(async move {
-                let res = state_bg
-                    .active_agent()
-                    .run_turn_with_attachments(&sid, &prompt_bg, &atts_bg)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = done_tx.send(res);
+                let work = async move {
+                    let res = state_bg
+                        .active_agent()
+                        .run_turn_with_attachments(&sid, &prompt_bg, &atts_bg)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = done_tx.send(res);
+                };
+                if let Some(db) = scoped_db {
+                    hermes_state::scope_profile_db(db, work).await;
+                } else {
+                    work.await;
+                }
             });
         }
 

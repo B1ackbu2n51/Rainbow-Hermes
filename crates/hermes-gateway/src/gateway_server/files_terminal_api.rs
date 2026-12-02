@@ -169,15 +169,58 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(req): Json<FileWriteRequest>,
     ) -> Json<serde_json::Value> {
+        let target = std::path::PathBuf::from(&req.path);
+        if crate::is_unsafe_unc_or_device_path(&target) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("UNC-/Device-Pfad nicht erlaubt: {}", req.path)
+            }));
+        }
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        if guardrails.path_blocked(&req.path) {
+        let path_or_stripped_blocked = |cp: &std::path::Path| -> bool {
+            let s = cp.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            guardrails.path_blocked(&s) || guardrails.path_blocked(stripped)
+        };
+        let canon_target_blocked = std::fs::canonicalize(&target)
+            .ok()
+            .is_some_and(|cp| path_or_stripped_blocked(&cp));
+        let canon_parent_blocked = {
+            let mut cur = target.parent();
+            let mut tail: Vec<std::ffi::OsString> = target
+                .file_name()
+                .map(|f| vec![f.to_os_string()])
+                .unwrap_or_default();
+            let mut blocked = false;
+            while let Some(p) = cur {
+                if let Ok(cp) = std::fs::canonicalize(p) {
+                    if path_or_stripped_blocked(&cp) {
+                        blocked = true;
+                    } else {
+                        let mut full = cp;
+                        for part in tail.iter().rev() {
+                            full.push(part);
+                        }
+                        if path_or_stripped_blocked(&full) {
+                            blocked = true;
+                        }
+                    }
+                    break;
+                }
+                if let Some(name) = p.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                cur = p.parent();
+            }
+            blocked
+        };
+        if guardrails.path_blocked(&req.path) || canon_target_blocked || canon_parent_blocked {
             return Json(json!({
                 "ok": false,
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", req.path)
             }));
         }
-        let target = std::path::PathBuf::from(&req.path);
         let mut allowed_roots = ArtifactsManager::search_dirs();
         if let Ok(cwd) = std::env::current_dir() {
             allowed_roots.push(cwd);

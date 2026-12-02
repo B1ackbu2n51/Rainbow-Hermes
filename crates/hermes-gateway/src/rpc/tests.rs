@@ -41,12 +41,14 @@ mod tests {
 
         let j1 = gate.release("s1").expect("erster Job");
         assert_eq!(j1.prompt, "job-1");
-        // Noch ein queueder Job → weiterhin busy.
+        // Noch laufend (j1 übernommen) + queueder Job → weiterhin busy.
         assert!(gate.is_busy("s1"));
         let j2 = gate.release("s1").expect("zweiter Job");
         assert_eq!(j2.prompt, "job-2");
-        assert!(!gate.is_busy("s1"));
+        // j2 atomar als laufend übernommen (kein TOCTOU-Fenster) → bleibt busy bis zum finalen release.
+        assert!(gate.is_busy("s1"));
         assert!(gate.release("s1").is_none());
+        assert!(!gate.is_busy("s1"));
 
         // Andere Session bleibt unberührt.
         assert!(!gate.is_busy("s2"));

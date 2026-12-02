@@ -323,7 +323,9 @@ mod win {
         pub fn RegDeleteValueW(hkey: Handle, lp_value_name: *const u16) -> u32;
         // WP-8.3b: runtime symbol resolution for the taskbar flash (see `flash_window` — this host's
         // mingw-w64 ships an incomplete user32 import library, so FlashWindowExW cannot be linked).
+        pub fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
         pub fn LoadLibraryW(lp_lib_name: *const u16) -> Handle;
+        pub fn FreeLibrary(h_lib_module: Handle) -> i32;
         // ACHTUNG: GetProcAddress erwartet einen ANSI-Exportnamen (LPCSTR), keine Wide-Zeichenfolge —
         // ein UTF-16-Puffer würde beim ersten NUL abgebrochen werden und nie auflösen.
         pub fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *mut c_void;
@@ -760,33 +762,64 @@ fn deliver_deep_link(handle: &tauri::AppHandle, link: &str) {
 /// ~200 lines of COM plumbing and are intentionally deferred.
 #[cfg(windows)]
 pub fn flash_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
     // Runtime-Auflösung (statisches Linken schlägt fehl, weil die mingw-w64-Importlib unvollständig
     // ist). WICHTIG: dieser Hosts System32\user32.dll ist modifiziert — sie enthält KEINE
     // FlashWindowEx*-Exports mehr (dreifach verifiziert: GetProcAddress err 127, Byte-Scan der DLL,
     // .NET-P-Invoke-Fehler), wohl aber `FlashWindow`. Wir nutzen daher die ältere API mit identischer
     // Wirkung für uns (Caption + Taskbar-Button des eigenen Fensters blinken lassen).
     let dll = win::to_wide("user32.dll");
-    let hmod = unsafe { win::LoadLibraryW(dll.as_ptr()) };
+    let (hmod, owned_ref) = {
+        // SAFETY: `dll` is a NUL-terminated UTF-16 string. `GetModuleHandleW` returns the loaded
+        // module handle without incrementing its reference count.
+        let existing = unsafe { win::GetModuleHandleW(dll.as_ptr()) };
+        if !existing.is_null() {
+            (existing, false)
+        } else {
+            // SAFETY: `dll` is a NUL-terminated UTF-16 string; any non-null handle acquired via
+            // `LoadLibraryW` is paired with `FreeLibrary` before returning so refcounts never leak.
+            (unsafe { win::LoadLibraryW(dll.as_ptr()) }, true)
+        }
+    };
     if hmod.is_null() {
         return; // user32 not loaded — cannot happen in a GUI process, but stay safe.
     }
     // GetProcAddress erwartet ANSI (LPCSTR); der Exportname ist reines ASCII.
     let name = b"FlashWindow\0";
+    // SAFETY: `hmod` is a valid non-null module handle and `name` is NUL-terminated ASCII.
     let proc = unsafe { win::GetProcAddress(hmod, name.as_ptr()) };
     if proc.is_null() {
+        if owned_ref {
+            // SAFETY: `hmod` was acquired via `LoadLibraryW` above and is non-null.
+            unsafe {
+                win::FreeLibrary(hmod);
+            }
+        }
         eprintln!("⚠ FlashWindow nicht auflösbar — Taskbar-Flash deaktiviert.");
         return;
     }
-    // SAFETY: the resolved export is user32's `BOOL FlashWindow(HWND)`; function pointers and
-    // usize-wide addresses have identical representation on this target.
+    // SAFETY: The resolved `user32.dll` export matches the Win32 `FlashWindow(HWND, BOOL)` ABI:
+    // `BOOL WINAPI FlashWindow(HWND hWnd, BOOL bInvert)` (`extern "system"` taking 2 parameters:
+    // `HWND` as `*mut c_void` and `BOOL` as `i32`, returning `BOOL` as `i32`). Function pointers
+    // and data pointers share size/alignment on Windows targets, and `proc` is verified non-null.
     let flash = unsafe {
         std::mem::transmute::<
             *const std::ffi::c_void,
-            unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+            unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32,
         >(proc as *const std::ffi::c_void)
     };
+    // SAFETY: `flash` points to `user32!FlashWindow` with matching 2-parameter Win32 ABI.
+    // `hwnd` is non-zero and `bInvert = 1` (TRUE) flashes the caption/taskbar button once.
     unsafe {
-        flash(hwnd as *mut std::ffi::c_void);
+        flash(hwnd as *mut std::ffi::c_void, 1);
+    }
+    if owned_ref {
+        // SAFETY: `hmod` was acquired via `LoadLibraryW` above and is no longer referenced.
+        unsafe {
+            win::FreeLibrary(hmod);
+        }
     }
 }
 

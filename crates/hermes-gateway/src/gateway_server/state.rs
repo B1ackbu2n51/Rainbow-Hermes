@@ -921,8 +921,9 @@ impl AppState {
             // extend (nicht ersetzen): WP-2.3 Bridge-Handles aus build() bleiben erhalten.
             platform_state.handles.extend(runner.start());
         }
-        // Crash recovery: any prior `running` delegations from an abrupt shutdown become `interrupted`.
+        // Crash recovery: any prior `running` delegations & runs from an abrupt shutdown become `interrupted`/`failed`.
         let _ = db.recover_orphaned_running_delegations();
+        let _ = db.recover_orphaned_runs();
         // K-01: Globales API-Token aus `HERMES_GATEWAY_TOKEN` (Profil-spezifische `gateway.token`-Werte
         // werden dynamisch über `effective_api_token()` / `verify_api_token()` pro Profil-Scope gelesen).
         let api_token = std::env::var("HERMES_GATEWAY_TOKEN")

@@ -1,6 +1,7 @@
 use crate::delegation::{
     DELEGATION_RUNNING, DelegationJob, clear_session_delegation, queue_delegation_job,
-    track_session_delegation,
+    register_child_root, release_tree_spawn_on_error, resolve_root_session,
+    track_session_delegation, try_reserve_tree_spawn,
 };
 use crate::delegation_matrix::{
     load_profile_delegation_overrides, parse_delegation_matrix, resolve_delegation_matrix_rule,
@@ -278,19 +279,26 @@ async fn execute_tool_guarded_inner(
 
     // Live-Sync: Falls in der StateDb zur Laufzeit (z. B. per Klick auf den Statusbar-Button
     // #sb-approval mitten in einem laufenden Turn) ein Freigabemodus oder Yolo-Mode gesetzt wurde,
-    // hat dieser im lokalen UI Vorrang. Bei externen Protokoll-Sessions (`mcp-server`, `acp*`)
-    // darf weder `live_db_mode` noch `security.yolo_mode` den vom Caller gesetzten `approval_mode`
-    // herabstufen (`Manual > Smart > Auto`, und `effective_yolo = false` außer bei `caller_mode == Auto`).
-    let live_db_mode = db
-        .get_config("security.approval_mode")
-        .ok()
-        .flatten()
-        .or_else(|| db.get_config("permissions.approval_mode").ok().flatten())
-        .or_else(|| db.get_config("approvals.mode").ok().flatten())
+    // hat dieser im lokalen UI Vorrang. Bei externen Protokoll-/Plattform-Sessions (`mcp-server`,
+    // `acp*`, `<platform>:`, sowie deren delegierten Subagenten) darf weder `live_db_mode` noch
+    // `security.yolo_mode` den vom Caller gesetzten `approval_mode` herabstufen (`Manual > Smart > Auto`,
+    // und `effective_yolo = false` außer bei `caller_mode == Auto`).
+    let all_configs = db.get_all_configs().unwrap_or_default();
+    let live_db_mode = all_configs
+        .get("security.approval_mode")
+        .or_else(|| all_configs.get("permissions.approval_mode"))
+        .or_else(|| all_configs.get("approvals.mode"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let is_external_protocol_session =
-        session_id == "mcp-server" || session_id.starts_with("acp");
+    let root_sid = resolve_root_session(session_id);
+    let is_external_protocol_only = session_id == "mcp-server"
+        || session_id.starts_with("acp")
+        || root_sid == "mcp-server"
+        || root_sid.starts_with("acp");
+    let is_external_boundary =
+        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
+            || crate::turn_loop::is_external_protocol_or_platform_session(&root_sid)
+            || is_config_truthy(&all_configs, "security.parent_external_protocol");
     let caller_mode = approval::ApprovalMode::parse(approval_mode);
     let mode_strictness = |m: approval::ApprovalMode| -> u8 {
         match m {
@@ -302,7 +310,7 @@ async fn execute_tool_guarded_inner(
     let parsed_mode = match live_db_mode.as_deref() {
         Some(db_m) => {
             let db_parsed = approval::ApprovalMode::parse(db_m);
-            if is_external_protocol_session
+            if is_external_boundary
                 && mode_strictness(db_parsed) < mode_strictness(caller_mode)
             {
                 caller_mode
@@ -312,16 +320,14 @@ async fn execute_tool_guarded_inner(
         }
         None => caller_mode,
     };
-    let has_live_ui_hook = !is_external_protocol_session
+    let has_live_ui_hook = !is_external_protocol_only
         && live_db_mode.is_some()
         && clarify_lock(&AGENT_EVENT_HOOK).is_some();
-    let raw_effective_yolo = db
-        .get_config("security.yolo_mode")
-        .ok()
-        .flatten()
+    let raw_effective_yolo = all_configs
+        .get("security.yolo_mode")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(yolo);
-    let effective_yolo_base = if is_external_protocol_session {
+    let effective_yolo_base = if is_external_boundary {
         caller_mode == approval::ApprovalMode::Auto && raw_effective_yolo
     } else {
         raw_effective_yolo
@@ -329,7 +335,6 @@ async fn execute_tool_guarded_inner(
 
     // Wave 2A: Elevated Manual Approval Floor for mutating computer_use, remote terminal
     // backends (ssh/modal/daytona/vercel), and cloud browser providers.
-    let all_configs = db.get_all_configs().unwrap_or_default();
     let elevated_floor_reason = requires_elevated_manual_floor(name, &args, &all_configs);
     let (parsed_mode, effective_yolo) = if let Some(reason) = elevated_floor_reason {
         hermes_state::runtime_log::append_log(
@@ -1468,7 +1473,11 @@ async fn execute_tool_guarded_inner(
                 char_limit,
             );
             let mem_act = args["action"].as_str().unwrap_or("");
-            if matches!(mem_act, "add" | "replace")
+            let mem_mutated = serde_json::from_str::<Value>(&output)
+                .ok()
+                .is_some_and(|v| v["ok"] == true && v["already_exists"] != true);
+            if mem_mutated
+                && matches!(mem_act, "add" | "replace")
                 && configs.contains_key("memory.external_provider")
                 && let Some(content) = args["content"].as_str().map(str::trim).filter(|s| !s.is_empty())
             {
@@ -2380,6 +2389,11 @@ async fn execute_tool_guarded_inner(
                         let max_polls = wait_secs * 5;
                         for _ in 0..max_polls {
                             if is_turn_cancelled(session_id) {
+                                if let Ok(Some(d)) = db.get_delegation(id)
+                                    && d.status == "running"
+                                {
+                                    crate::turn_runtime::request_abort(&d.child_session_id);
+                                }
                                 break;
                             }
                             if let Ok(Some(d)) = db.get_delegation(id)
@@ -2462,12 +2476,28 @@ async fn execute_tool_guarded_inner(
                     let allow_nested = configs
                         .get("delegation.allow_nested")
                         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-                    if current_depth >= 1 && (!allow_nested || current_depth >= 2) {
+                    let max_depth: usize = if allow_nested { 2 } else { 1 };
+                    if current_depth >= max_depth {
                         return (
                             name.to_string(),
                             format!(
                                 "Delegation abgelehnt (Rekursions-/Deadlock-Schutz, Tiefe={}): Subagenten dürfen standardmäßig keine weiteren Subagenten spawnen. Bearbeite die Teilaufgabe direkt und liefere das Ergebnis an die Eltern-Session zurück.",
                                 current_depth
+                            ),
+                        );
+                    }
+                    let max_total_spawns: usize = configs
+                        .get("delegation.max_total_spawns_per_tree")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .filter(|n| *n >= 1)
+                        .unwrap_or(16);
+                    let root_session_id = resolve_root_session(session_id);
+                    if try_reserve_tree_spawn(&root_session_id, max_total_spawns).is_err() {
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Delegations-Baumlimit erreicht (max. {} Subagent-Spawns pro Root-Session, delegation.max_total_spawns_per_tree). Bearbeite verbleibende Schritte direkt.",
+                                max_total_spawns
                             ),
                         );
                     }
@@ -2493,6 +2523,7 @@ async fn execute_tool_guarded_inner(
                         >= effective_cap
                     {
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
                         return (
                             name.to_string(),
                             format!(
@@ -2513,18 +2544,29 @@ async fn execute_tool_guarded_inner(
                         .is_err()
                     {
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
                         return (
                             name.to_string(),
                             "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
                         );
                     }
-                    let _ = db.create_delegation(
+                    if let Err(err) = db.create_delegation(
                         &id,
                         session_id,
                         &child_session_id,
                         goal,
                         context_owned.as_deref(),
-                    );
+                    ) {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Fehler: Delegation konnte nicht in der Datenbank registriert werden: {err}"
+                            ),
+                        );
+                    }
+                    register_child_root(&child_session_id, &root_session_id);
 
                     // Subagenten-Matrix & optionale Profil-/Modell-/Toolset-Overrides für den Subagenten
                     let explicit_profile = args["profile"]
@@ -2575,6 +2617,19 @@ async fn execute_tool_guarded_inner(
                             overrides.insert("model.provider".to_string(), p.clone());
                         }
                     }
+                    let parent_ts_disabled = |key: &str| -> bool {
+                        configs.get(key).is_some_and(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no")
+                        })
+                    };
+                    let enable_if_parent_allows =
+                        |ov: &mut std::collections::HashMap<String, String>, key: &str| {
+                            if parent_ts_disabled(key) {
+                                ov.insert(key.to_string(), "false".to_string());
+                            } else {
+                                ov.insert(key.to_string(), "true".to_string());
+                            }
+                        };
                     if let Some(ref rule) = matched_rule {
                         if !rule.model.trim().is_empty() {
                             overrides.insert("model".to_string(), rule.model.trim().to_string());
@@ -2587,9 +2642,10 @@ async fn execute_tool_guarded_inner(
                                 overrides.insert("toolset.code".to_string(), "false".to_string());
                                 overrides.insert("toolset.platform".to_string(), "false".to_string());
                                 overrides.insert("toolset.browser".to_string(), "false".to_string());
-                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
-                                overrides.insert("toolset.search".to_string(), "true".to_string());
-                                overrides.insert("toolset.skills".to_string(), "true".to_string());
+                                overrides.insert("toolset.mcp".to_string(), "false".to_string());
+                                enable_if_parent_allows(&mut overrides, "toolset.filesystem");
+                                enable_if_parent_allows(&mut overrides, "toolset.search");
+                                enable_if_parent_allows(&mut overrides, "toolset.skills");
                             }
                             "web" => {
                                 overrides.insert("toolset.terminal".to_string(), "false".to_string());
@@ -2597,22 +2653,78 @@ async fn execute_tool_guarded_inner(
                                 overrides.insert("toolset.code".to_string(), "false".to_string());
                                 overrides.insert("toolset.platform".to_string(), "false".to_string());
                                 overrides.insert("toolset.browser".to_string(), "false".to_string());
-                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
-                                overrides.insert("toolset.search".to_string(), "true".to_string());
-                                overrides.insert("toolset.skills".to_string(), "true".to_string());
-                                overrides.insert("toolset.web".to_string(), "true".to_string());
+                                overrides.insert("toolset.mcp".to_string(), "false".to_string());
+                                enable_if_parent_allows(&mut overrides, "toolset.filesystem");
+                                enable_if_parent_allows(&mut overrides, "toolset.search");
+                                enable_if_parent_allows(&mut overrides, "toolset.skills");
+                                enable_if_parent_allows(&mut overrides, "toolset.web");
                             }
                             "coding" => {
-                                overrides.insert("toolset.terminal".to_string(), "true".to_string());
-                                overrides.insert("toolset.filesystem".to_string(), "true".to_string());
-                                overrides.insert("toolset.search".to_string(), "true".to_string());
-                                overrides.insert("toolset.edit".to_string(), "true".to_string());
-                                overrides.insert("toolset.code".to_string(), "true".to_string());
-                                overrides.insert("toolset.git".to_string(), "true".to_string());
+                                enable_if_parent_allows(&mut overrides, "toolset.terminal");
+                                enable_if_parent_allows(&mut overrides, "toolset.filesystem");
+                                enable_if_parent_allows(&mut overrides, "toolset.search");
+                                enable_if_parent_allows(&mut overrides, "toolset.edit");
+                                enable_if_parent_allows(&mut overrides, "toolset.code");
+                                enable_if_parent_allows(&mut overrides, "toolset.git");
                             }
                             other => {
-                                overrides.insert("toolset".to_string(), other.to_string());
+                                let parent_ts = configs
+                                    .get("toolset")
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                if !matches!(parent_ts.as_str(), "safe" | "hermes-webhook") {
+                                    overrides.insert("toolset".to_string(), other.to_string());
+                                }
                             }
+                        }
+                    }
+                    // Never allow delegation presets or profile overrides to re-enable any toolset
+                    // explicitly disabled (`false`/`0`) in parent configs.
+                    for (k, v) in configs.iter() {
+                        if k.starts_with("toolset.")
+                            && matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no")
+                        {
+                            overrides.insert(k.clone(), "false".to_string());
+                        }
+                    }
+                    // At max depth (`depth + 1 >= max_depth`), block direct AND indirect recursion
+                    // (delegation, kanban_create/kanban_schedule, goal_manage).
+                    if current_depth + 1 >= max_depth {
+                        overrides.insert("toolset.delegation".to_string(), "false".to_string());
+                        overrides.insert("tool.disabled.kanban_create".to_string(), "true".to_string());
+                        overrides.insert("tool.disabled.kanban_schedule".to_string(), "true".to_string());
+                        overrides.insert("tool.disabled.goal_manage".to_string(), "true".to_string());
+                    }
+                    // Preserve external-protocol / platform security boundary and approval_mode floor.
+                    let parent_is_external =
+                        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
+                            || crate::turn_loop::is_external_protocol_or_platform_session(&root_session_id)
+                            || is_config_truthy(&configs, "security.parent_external_protocol");
+                    if parent_is_external {
+                        overrides.insert(
+                            "security.parent_external_protocol".to_string(),
+                            "true".to_string(),
+                        );
+                        let parent_floor = parsed_mode;
+                        let floor_str = match parent_floor {
+                            approval::ApprovalMode::Manual => "manual",
+                            approval::ApprovalMode::Smart => "smart",
+                            approval::ApprovalMode::Auto => "auto",
+                        };
+                        let child_mode_opt = overrides
+                            .get("security.approval_mode")
+                            .or_else(|| overrides.get("permissions.approval_mode"))
+                            .or_else(|| overrides.get("approvals.mode"))
+                            .map(|m| approval::ApprovalMode::parse(m));
+                        if child_mode_opt
+                            .is_none_or(|cm| mode_strictness(cm) < mode_strictness(parent_floor))
+                        {
+                            overrides.insert("security.approval_mode".to_string(), floor_str.to_string());
+                            overrides.insert("permissions.approval_mode".to_string(), floor_str.to_string());
+                        }
+                        if parent_floor != approval::ApprovalMode::Auto {
+                            overrides.insert("security.yolo_mode".to_string(), "false".to_string());
+                            overrides.insert("security.yolo".to_string(), "false".to_string());
                         }
                     }
                     if let Some(mi) = configs
@@ -2665,6 +2777,7 @@ async fn execute_tool_guarded_inner(
                     }) {
                         // Supervisor nicht gestartet (z. B. in Tests) → als failed markieren statt hängen zu lassen
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
                         let _ = db.finish_delegation(
                             &id,
                             "failed",
@@ -2692,6 +2805,7 @@ async fn execute_tool_guarded_inner(
                         let max_polls = wait_secs * 5;
                         for _ in 0..max_polls {
                             if is_turn_cancelled(session_id) {
+                                crate::turn_runtime::request_abort(&child_session_id);
                                 break;
                             }
                             if let Ok(Some(d)) = db.get_delegation(&id)

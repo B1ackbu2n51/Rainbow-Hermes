@@ -205,8 +205,16 @@ async fn wake_goal_handler(
             Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
         }
     } else {
+        let scoped_db = hermes_state::current_scoped_profile_db();
         tokio::spawn(async move {
-            let _ = hermes_agent::goals::run_goal_step(&agent, &db, &gid).await;
+            let work = async move {
+                let _ = hermes_agent::goals::run_goal_step(&agent, &db, &gid).await;
+            };
+            if let Some(profile_db) = scoped_db {
+                hermes_state::scope_profile_db(profile_db, work).await;
+            } else {
+                work.await;
+            }
         });
         Json(json!({ "ok": true, "woken": true }))
     }

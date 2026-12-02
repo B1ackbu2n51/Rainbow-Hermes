@@ -14,16 +14,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-100%25%20Native-orange?style=for-the-badge&logo=rust" alt="Rust 100% Native">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.3.8-blue?style=for-the-badge" alt="Version v0.3.8"></a>
+  <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.0-blue?style=for-the-badge" alt="Version v0.4.0"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
-  <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Based%20on-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Based on Nous Research Hermes Agent"></a>
+  <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
 </p>
 
-**Rainbow Hermes (Rusty Hermes)** is an independent, **100% native Rust** implementation and Desktop/CLI evolution of [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent), built as a 17-crate Cargo workspace (`0` Electron, `0` mandatory Python/Node.js in the core). It implements persistent experience-based **Memory Learning** (`MEMORY.md`/`USER.md` + hybrid FTS5/vector RRF recall), curated **Skill Learning** (`skill_manage` + `skills_guard` security scanner & Skills Hub), **40-provider routing** across 6 API protocols (Chat Completions, Responses API, Anthropic, Gemini, Bedrock, Vertex AI), **16 native messaging adapters** (Telegram, Discord, Slack, Matrix, Signal, Email IMAP/SMTP, WhatsApp Bridge & WhatsApp Cloud API, Microsoft Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX), **pure-Rust Llama Prompt Guard 2 (`86M`/`22M`) + Stage-2 Untrusted-Data Shield**, ACP/MCP server modes, Windows/Linux Computer-Use, remote SSH/Modal/Daytona/Vercel sandboxes, autonomous Goals & live Kanban dispatching, live steering, OpenClaw migration (`hermes claw`), and offline batch/eval/RL trajectory generation (`hermes batch` / `hermes eval` / `hermes rl`) natively in Rust (with an optional stdio JSON-RPC Python bridge for legacy Python adapters).
+**Rainbow Hermes (Rusty Hermes)** is a clean-room **Rust-core** Desktop/CLI evolution forked in GitHub lineage from [Nous Research's Hermes Agent](https://github.com/NousResearch/hermes-agent). Its runtime core is a **17-crate Rust Cargo workspace** (`0` Electron and `0` mandatory Python/Node.js required for core chat, gateway, CLI, TUI, and native tools), paired with a **WebView desktop UI (26 vanilla-JS modules + HTML/CSS under strict CSP)**, an optional **stdio JSON-RPC Python plugin bridge**, and optional installer add-ons (Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify MCP, Wireshark, Ghidra).
 
-Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **managed local GGUF models**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `hermes model` or directly in the Desktop UI — no code changes, no lock-in.
+It implements persistent **Memory Learning** (`MEMORY.md`/`USER.md` with atomic locking, canonical `Key: Value` conflict superseding, lexical/paraphrase dedup, taint-gated quality-scored auto-extraction, and active-filtered hybrid FTS5/vector RRF recall), curated **Skill Learning** (`skill_manage` + `skills_guard` & Skills Hub), **40-provider routing** across 6 API protocols (Chat Completions, Responses API, Anthropic, Gemini, Bedrock, Vertex AI), **16 native messaging adapters** (Telegram, Discord, Slack, Matrix, Signal, Email IMAP/SMTP, WhatsApp Bridge & WhatsApp Cloud API, Microsoft Teams, Google Chat, IRC, LINE, Mattermost, ntfy, BlueBubbles, SimpleX), **pure-Rust Llama Prompt Guard 2 (`86M`/`22M`, `fail_closed` opt-in & error-hardened) + Stage-2 Untrusted-Data Shield**, ACP/MCP server modes, Windows/Linux Computer-Use, remote SSH/Modal/Daytona/Vercel sandboxes, autonomous Goals & live Kanban dispatching, live steering, OpenClaw migration (`rusty_hermes claw`), and offline batch/eval/RL trajectory generation (`rusty_hermes batch|eval|rl`).
+
+Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **managed local GGUF models**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `rusty_hermes model` or directly in the Desktop UI — no code changes, no lock-in.
 
 ---
 
@@ -31,15 +33,15 @@ Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**,
 
 <table>
 <tr><td><b>Strict-CSP Native Desktop App, Sandboxed Previews &amp; Backend Hub</b></td><td>Native <code>tao</code>/<code>wry</code> shell (WebView2 on Windows, WebKitGTK on Linux, <code>withGlobalTauri: false</code>) backed by an Axum HTTP/SSE/WS + JSON-RPC 2.0 gateway (<code>127.0.0.1:8808</code>) under <b>strict CSP without <code>'unsafe-inline'</code> or <code>'unsafe-eval'</code></b> (hardened <code>csp-events.js</code> AST interpreter with DoS/gadget guardrails + <code>DOMPurify ALLOW_DATA_ATTR: false</code>, <b>0</b> inline <code>on*=</code> attributes across all 26 UI JS modules &amp; <code>index.html</code>). Interactive HTML/Canvas/Voxel-Cat artifact previews render via <code>POST /api/artifacts/preview-stage</code> + 256-bit capability URLs inside opaque-origin <code>&lt;iframe sandbox="allow-scripts"&gt;</code> with <code>connect-src 'none'</code>. Includes compact, unambiguous Composer action buttons (<code>Lenken</code>, <code>Umleiten</code>, <code>Stopp</code>, <code>Zurück</code>, <code>🎙</code>, <code>Senden</code>), the full <b>Frontend Backend Hub</b> (<code>backend-hub.js</code>: Prompt Guard 2 + Chunk-Limit/Fail-Closed/License UI, 18-route Local GGUF Model Manager, OAuth/Nous Portal, 21-route Git Review/Worktree Suite, Command Center → <code>Qualität &amp; System</code>), 139-key <b>DE/EN i18n</b>, timestamps, redacted chat export, full chat forking, 22 themes, Split-View, ConPTY/POSIX PTY terminals, and sitting-cat companions.</td></tr>
-<tr><td><b>A real terminal, TUI &amp; multi-protocol Sprite Renderer</b></td><td>Full TUI (<code>hermes-tui</code> with <code>[HH:MM]</code> transcript timestamps &amp; <code>/fork</code>/<code>/export</code>) and 84-subcommand CLI (<code>hermes</code> / <code>hermes-cli</code> incl. offline <code>hermes sessions export|fork</code> and <code>hermes security prompt-guard</code>) with dynamic <code>CommandRegistry</code> (<code>/api/commands</code>, Slack manifest, console <code>/ask</code>), multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, multi-protocol terminal <b>Sprite Renderer</b> (<code>hermes pets</code> — Unicode 24-bit half-block, Kitty chunked RGBA, iTerm2 OSC 1337, DEC Sixel + 6 built-in pixel pets), and <code>hermes pm</code> per-target artifact resolver &amp; Termux runtime pools.</td></tr>
+<tr><td><b>A real terminal, TUI &amp; multi-protocol Sprite Renderer</b></td><td>Full TUI (<code>hermes-tui</code> with <code>[HH:MM]</code> transcript timestamps &amp; <code>/fork</code>/<code>/export</code>) and 84-subcommand CLI (<code>rusty_hermes</code> / <code>hermes-cli</code> — collision-free with upstream Python/Electron <code>hermes</code>; incl. offline <code>rusty_hermes sessions export|fork</code> and <code>rusty_hermes security prompt-guard</code>) with dynamic <code>CommandRegistry</code> (<code>/api/commands</code>, Slack manifest, console <code>/ask</code>), multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, multi-protocol terminal <b>Sprite Renderer</b> (<code>rusty_hermes pets</code> — Unicode 24-bit half-block, Kitty chunked RGBA, iTerm2 OSC 1337, DEC Sixel + 6 built-in pixel pets), and <code>rusty_hermes pm</code> per-target artifact resolver &amp; Termux runtime pools.</td></tr>
 <tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, built-in <b>Local GGUF Model Manager &amp; HuggingFace Search</b> (<code>/api/local-models/*</code>), multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, Provider OAuth (Device-Code &amp; Auth-Code+PKCE), and Nous Portal (<code>/api/portal</code>), live tool-schema sanitization + Nous-Hermes <code>&lt;tools&gt;</code> XML injection, multi-provider Image/Video generation, circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
 <tr><td><b>77 registered tools, 59 toolsets &amp; per-platform filtering</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends, CDP headless &amp; Cloud Browser, native Windows UIA &amp; Linux Computer-Use, Python code kernel, FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover), <code>skills_*</code>, <code>email_*</code>/<code>sms_send</code>, <code>delegate_task</code>, <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), native <code>disk-cleanup</code> &amp; <code>security-guidance</code> plugins, and semantic <code>LoopGuard</code> (<code>RepeatedTargetFailure</code>, <code>ErrorStreak</code>, <code>RedundantReadOnlyProbe</code>, QLoRA <code>DegenerateOutputRepetition</code> + intra-batch read-only deduplication + <code>agent.max_iterations</code>). Per-platform toolset filtering (22 platforms, <code>platform.&lt;name&gt;.toolsets</code> in CLI &amp; Desktop UI) scopes schemas cleanly for 4B–27B models.</td></tr>
-<tr><td><b>Test Controller (Det + Live), Automated Security Regression &amp; Soak</b></td><td>Reproducible <b>Automated Security Regression Report</b> (<code>hermes-dev-tools security-report</code> → JSON + Markdown single-source-of-truth counts &amp; CI gates), <b>Rainbow Hermes Test Controller</b> (<code>hermes test-controller</code>, <code>--verify-repro</code>, fail-closed <code>--live</code> LLM grading), <b>76-test Adversarial Red-Team Suite</b>, <b>100–1,000-Turn Multi-Profile &amp; Live-Model Soak Harness</b> (<code>hermes soak --max-turns 120 --profiles 3 [--live]</code>), <b>80-test Critical-Boundaries Audit</b>, 7-pillar Commit/CI Alignment Gate, <b>External Audit Readiness Scope</b> (<code>reports/verification/external-audit-scope.md</code>), and <b>5,602 literal <code>#[test]</code> attributes</b> (<code>0</code> test macros, <code>0</code> assertion-free tests, <code>0</code> Clippy warnings).</td></tr>
-<tr><td><b>ACP Engine, MCP Server, OpenClaw &amp; RL Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>hermes acp</code>), MCP Server over stdio and hardened fail-closed Streamable HTTP (<code>hermes mcp serve</code>, <code>POST /api/mcp/serve</code>), remote orchestration (<code>/api/runs</code>, <code>/api/jobs</code>, <code>hermes peer run|status|stop</code>), OpenClaw workspace/skill migration (<code>hermes claw migrate|cleanup</code>, <code>hermes import-agent openclaw</code>), concurrent JSONL Batch/Eval execution (<code>hermes batch</code>, <code>hermes eval</code>), and built-in RL environments + ShareGPT trajectory exporter/compressor (<code>hermes rl list|run|compress|inspect</code>).</td></tr>
-<tr><td><b>Live Steering, Autonomous Goals &amp; Kanban Engine</b></td><td>Soft &amp; immediate interrupt steering (<code>steer_turn_with_options</code>, <code>steer_applied</code> event) with multimodal attachments, cooperative <code>delegation.pause</code> / <code>delegation.resume</code>, cross-session direct messages via <code>send_session_message</code> &amp; <code>session_inbox</code>, long-running autonomous Goals (<code>/goal</code>, <code>goal_manage</code>, <code>/api/goals</code>) with step/token/duration budgets &amp; guardrailed <code>verify_command</code> gates, and live <code>kanban_supervisor</code> dispatching with worker PID tracking &amp; global ESTOP.</td></tr>
-<tr><td><b>Three-tier learning &amp; multi-profile isolation</b></td><td>Separates <b>Memory Learning</b> (profile-scoped <code>MEMORY.md</code>/<code>USER.md</code> with prompt-injection/secret filtering, automatic <code>Key: Value</code> conflict superseding, background <code>memory.auto_extract</code>, and hybrid FTS5 + vector RRF recall), <b>Skill Learning</b> (reusable <code>SKILL.md</code> bundles compatible with <a href="https://agentskills.io">agentskills.io</a> gated by <code>skills_guard</code>), and <b>Offline Trajectory Export</b> (<code>hermes rl</code> ShareGPT JSONL), backed by isolated per-profile SQLite WAL databases (<code>RUSTY_HERMES_PROFILE</code>) and optional Graphify knowledge-graph MCP.</td></tr>
+<tr><td><b>Test Controller, Security Regression, Fuzz/Differential &amp; Reliability</b></td><td>Reproducible <b>Automated Security Regression Report</b> (<code>hermes-dev-tools security-report</code> → JSON + Markdown single-source-of-truth counts, <code>unsafe</code> inventory &amp; CI gates) + <code>scripts/verify-release-v0.4.0.ps1</code>, <b>Rainbow Hermes Test Controller</b> (<code>rusty_hermes test-controller</code>, <code>--verify-repro</code>, fail-closed <code>--live</code> LLM grading), <b>76-test Adversarial Red-Team Suite</b>, <b>13-test Memory (Q1–Q6) &amp; Multi-Agent (R1–R7) Reliability Suite</b>, <b>11-test Fuzz, Differential &amp; Novel Red-Team Suite</b>, <b>100–1,000-Turn Multi-Profile &amp; Live-Model Soak Harness</b>, <b>80-test Critical-Boundaries Audit</b>, 7-pillar Commit/CI Alignment Gate, <b>External Audit Readiness Scope</b> &amp; <b><code>unsafe</code> Audit Report</b>, and <b>5,657 literal <code>#[test]</code> attributes</b> (<code>0</code> test macros, <code>0</code> Clippy warnings).</td></tr>
+<tr><td><b>ACP Engine, MCP Server, OpenClaw &amp; RL Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>rusty_hermes acp</code>, strict <code>acp*</code> session isolation), MCP Server over stdio and hardened fail-closed Streamable HTTP (<code>rusty_hermes mcp serve</code>, <code>POST /api/mcp/serve</code>, DB toolset intersection &amp; redacted resources), remote orchestration (<code>/api/runs</code>, <code>/api/jobs</code>, <code>rusty_hermes peer run|status|stop</code>), OpenClaw workspace/skill migration (<code>rusty_hermes claw migrate|cleanup</code>, <code>rusty_hermes import-agent openclaw</code>), concurrent JSONL Batch/Eval execution (<code>rusty_hermes batch|eval</code>), and built-in RL environments + ShareGPT trajectory exporter/compressor (<code>rusty_hermes rl</code>).</td></tr>
+<tr><td><b>Live Steering, Autonomous Goals &amp; Kanban Engine</b></td><td>Soft &amp; immediate interrupt steering (<code>steer_turn_with_options</code>, teardown inbox drain so live steers are never dropped) with multimodal attachments, single-mutex atomic <code>TurnGate</code>, cooperative <code>delegation.pause</code>/<code>resume</code> + parent-abort propagation &amp; per-root tree spawn caps, cross-session direct messages via <code>send_session_message</code> &amp; <code>session_inbox</code>, long-running autonomous Goals (<code>/goal</code>, <code>goal_manage</code>, <code>/api/goals</code>) with step/token/duration budgets &amp; guardrailed <code>verify_command</code> gates, and live <code>kanban_supervisor</code> dispatching with SQLite <code>busy_timeout</code>, unique idempotency keys, atomic rollback &amp; global ESTOP.</td></tr>
+<tr><td><b>Three-tier learning &amp; multi-profile isolation</b></td><td>Separates <b>Memory Learning</b> (profile-scoped <code>MEMORY.md</code>/<code>USER.md</code> with per-path mutex + atomic writes, canonical <code>Key: Value</code> superseding, lexical/paraphrase Jaccard dedup, expiry pruning, taint-gated quality-scored <code>memory.auto_extract</code>, and active-filtered hybrid FTS5 + vector RRF recall), <b>Skill Learning</b> (reusable <code>SKILL.md</code> bundles compatible with <a href="https://agentskills.io">agentskills.io</a> gated by <code>skills_guard</code>), and <b>Offline Trajectory Export</b> (<code>rusty_hermes rl</code> ShareGPT JSONL), backed by isolated per-profile SQLite WAL databases (<code>TASK_PROFILE_DB</code> / <code>RUSTY_HERMES_PROFILE</code>) and optional Graphify knowledge-graph MCP.</td></tr>
 <tr><td><b>Local audio &amp; 16 native messaging adapters</b></td><td>Built-in Faster-Whisper local STT (including PyAV &ge; 19 shim), Edge / bundled offline Piper / Kokoro HTTP / Windows SAPI / Cloud TTS, plus 16 native Rust adapters: <b>Telegram</b>, <b>Discord</b>, <b>Slack</b>, <b>Matrix</b>, <b>Signal</b>, <b>Email</b> (IMAP/SMTP), <b>WhatsApp</b> (Bridge REST), <b>WhatsApp Cloud</b>, <b>Microsoft Teams</b>, <b>Google Chat</b>, <b>IRC</b>, <b>LINE</b>, <b>Mattermost</b>, <b>ntfy</b>, <b>BlueBubbles</b>, and <b>SimpleX</b> with canonical anti-spoofing allowlists, live DM steering, unified 15-min TTL pairing, hot-reload &amp; delivery monitor in UI, and optional Python bridge fallback.</td></tr>
-<tr><td><b>OS-Kernel Sandboxing &amp; Zero-Trust Security</b></td><td><b>Native Rust Llama Prompt Guard 2 (<code>86M</code> / <code>22M</code>)</b> via pure-Rust Candle DeBERTa-v2 (<code>prompt_guard.rs</code>, integrated into Desktop UI, CLI &amp; <code>hermes-installer</code>: scans ONLY external Web/Browser/Email/MCP/foreign-file/document returns before main-LLM context with 512-token chunking &amp; surgical quarantine) + <b>Stage-2 Untrusted-Data &amp; Prompt-Injection Shield</b> (<code>untrusted_shield.rs</code>: surgical line quarantine + randomized canary tags + <code>TurnTaintTracker</code> post-LLM output redaction), OS-kernel process isolation (<b>Windows:</b> Win32 Job Objects with <code>JOBOBJECT_BASIC_UI_RESTRICTIONS</code> + <code>CreateRestrictedToken</code>/Low-IL + <code>.hermes-sandbox</code> env, or <code>wsl_bwrap</code>/<code>Docker</code> for full FS namespace isolation; <b>Linux:</b> <b>fail-closed</b> Landlock LSM in <code>pre_exec</code>, hardened <code>bwrap</code> <code>--unshare-all</code> &amp; <code>docker</code>/<code>podman</code>), OS credential-store blocking (<code>secret-tool</code>, <code>cmdkey</code>, <code>vaultcmd</code>, <code>security</code>, DPAPI, <code>pass</code>), <b>default CSPRNG loopback auth</b>, <b>strict CSP without <code>'unsafe-inline'</code></b> + <code>withGlobalTauri: false</code> + HTTP-immutable CLI-locked security settings, <b>local-first <code>debug share</code></b>, non-downgradeable <code>manual</code> approval floor for <code>computer_use</code>/remote/<code>cloud_browser</code>, <code>skills_guard</code>, default DPAPI/AEAD secret encryption, fail-closed Ed25519-signed staged updater, and <code>deny.toml</code> + CI <code>cargo-deny</code>/<code>cargo-audit</code>. See <a href="reports/verification/security-boundary-audit.md">security-boundary-audit.md</a>.</td></tr>
+<tr><td><b>OS-Kernel Sandboxing &amp; Zero-Trust Security (Honest Boundaries)</b></td><td><b>Native Rust Llama Prompt Guard 2 (<code>86M</code> / <code>22M</code>)</b> via Candle DeBERTa-v2 (<code>prompt_guard.rs</code>; defaults: <code>enabled=auto</code>, <code>fail_closed=false</code> opt-in, <code>scan_workspace_code=false</code>; when <code>fail_closed=true</code>, missing weights, corrupt loads, inference errors, and <code>spawn_blocking</code> panics fail closed!) + <b>Stage-2 Untrusted-Data Shield</b> (<code>security.untrusted_stage2=true</code> default: surgical line quarantine + randomized canary tags + <code>TurnTaintTracker</code> output redaction), OS-kernel process isolation (<b>Linux:</b> Landlock LSM, <code>bwrap --unshare-all</code> &amp; <code>docker</code>/<code>podman</code>; <b>Windows:</b> Standard <code>os</code> mode provides Win32 Job Objects + UI limits + <code>.hermes-sandbox</code> env <i>without</i> filesystem/network namespace isolation under the same user SID — surfaced with explicit warnings in UI/CLI; use <code>wsl_bwrap</code> or <code>docker</code> for true namespace isolation against sensitive host data), OS credential-store blocking, <b>default CSPRNG loopback auth</b>, <b>strict CSP without <code>'unsafe-inline'</code></b> + <code>withGlobalTauri: false</code> + CLI-locked security/sandbox keys, <b>local-first <code>debug share</code></b>, non-downgradeable <code>manual</code> approval floor, <code>skills_guard</code>, default DPAPI/AEAD secret encryption, fail-closed Ed25519-signed staged updater, and <code>deny.toml</code> + CI <code>cargo-deny</code>/<code>cargo-audit</code>. See <a href="SECURITY.md">SECURITY.md</a> &amp; <a href="reports/verification/security-boundary-audit.md">security-boundary-audit.md</a>.</td></tr>
 </table>
 
 ---
@@ -50,22 +52,22 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.3.8.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.4.0.exe`** from the latest Release.
 2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --with-prompt-guard`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.3.8
-./hermes-installer-linux-x86_64-v0.3.8            # interactive CLI (offers Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.4.0
+./hermes-installer-linux-x86_64-v0.4.0            # interactive CLI (offers Prompt Guard 2 & optional tools)
 # or unattended with Prompt Guard 2 (86m | 22m | both):
-./hermes-installer-linux-x86_64-v0.3.8 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m
+./hermes-installer-linux-x86_64-v0.4.0 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.3.8_amd64.deb
+sudo apt install ./rusty-hermes_0.4.0_amd64.deb
 ```
 
 ### What the Installer Ships
@@ -88,7 +90,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.3.8.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.4.0.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -103,28 +105,29 @@ sha256sum -c SHA256SUMS.txt
 ## Getting Started
 
 ```bash
-hermes-desktop      # Launch the Rainbow Hermes Desktop UI
-hermes              # Interactive CLI / TUI — start a conversation
-hermes model        # Choose your LLM provider and model
-hermes tools        # Configure enabled tools & toolsets
-hermes config set   # Set individual config values
-hermes config get   # Print individual config values
-hermes gateway      # Start the local/messaging gateway
-hermes dashboard    # Open & query the live Web-Dashboard (/dashboard & /api/dashboard/overview)
-hermes update       # Check & stage GitHub Release, Git, Docker, or Nix flake/profile updates
-hermes security prompt-guard status   # Check / download / test Llama Prompt Guard 2 (86M/22M)
-hermes test-controller run --verify-repro # Run 6-domain Test Controller (or --live against local/cloud LLM)
-hermes soak         # Run multi-profile endurance/soak harness (fault injection + SQLite WAL restarts)
-hermes alignment    # Run the 7-pillar deterministic (or --live) Alignment Gate
-hermes pets show    # Render built-in pixel pets (Unicode/Kitty/iTerm2/Sixel sprite renderer)
-hermes batch        # Run concurrent JSONL task batches and write JSONL trajectories
-hermes eval         # Grade batch runs with exact/substring/regex/json_keys checks
-hermes rl list      # List built-in RL environments (run/compress/inspect ShareGPT JSONL)
-hermes claw migrate # Migrate OpenClaw configs/memories/skills safely (skills_guard gated)
-hermes acp          # Start JSON-RPC 2.0 ACP editor integration server (stdio)
-hermes mcp serve    # Start Hermes as an MCP Server (stdio)
-hermes debug share  # Gather double-redacted diagnostic bundle locally (--upload opt-in)
-hermes doctor       # Diagnose environment, DB, and provider issues
+hermes-desktop              # Launch the Rainbow Hermes Desktop UI
+rusty_hermes                # Interactive CLI / TUI — start a conversation (collision-free with Python `hermes`)
+rusty_hermes model          # Choose your LLM provider and model
+rusty_hermes tools          # Configure enabled tools & toolsets
+rusty_hermes config set     # Set individual config values
+rusty_hermes config get     # Print individual config values
+rusty_hermes gateway        # Start the local/messaging gateway
+rusty_hermes dashboard      # Open & query the live Web-Dashboard (/dashboard & /api/dashboard/overview)
+rusty_hermes update         # Check & stage GitHub Release, Git, Docker, or Nix flake/profile updates
+rusty_hermes security audit # Supply-chain audit + honest OS/Windows sandbox isolation check
+rusty_hermes security prompt-guard status   # Check / download / test Llama Prompt Guard 2 (86M/22M)
+rusty_hermes test-controller run --verify-repro # Run 6-domain Test Controller (or --live against local/cloud LLM)
+rusty_hermes soak           # Run multi-profile endurance/soak harness (fault injection + SQLite WAL restarts)
+rusty_hermes alignment      # Run the 7-pillar deterministic (or --live) Alignment Gate
+rusty_hermes pets show      # Render built-in pixel pets (Unicode/Kitty/iTerm2/Sixel sprite renderer)
+rusty_hermes batch          # Run concurrent JSONL task batches and write JSONL trajectories
+rusty_hermes eval           # Grade batch runs with exact/substring/regex/json_keys checks
+rusty_hermes rl list        # List built-in RL environments (run/compress/inspect ShareGPT JSONL)
+rusty_hermes claw migrate   # Migrate OpenClaw configs/memories/skills safely (skills_guard gated)
+rusty_hermes acp            # Start JSON-RPC 2.0 ACP editor integration server (stdio)
+rusty_hermes mcp serve      # Start Hermes as an MCP Server (stdio)
+rusty_hermes debug share    # Gather double-redacted diagnostic bundle locally (--upload opt-in)
+rusty_hermes doctor         # Diagnose environment, DB, OS sandbox warnings, and provider issues
 ```
 
 ### Desktop, CLI & Messaging Quick Reference
@@ -157,12 +160,12 @@ Requires **Rust** (Edition 2024 toolchain), **Node.js** (for UI tests), and on W
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run Rust, UI, Security Regression Report, Red-Team, Soak, Critical-Boundaries & Test Controller suites (5,602 literal #[test] attrs, 0 macros, 0 Clippy warnings)
+# Run Rust, UI, Security Regression Report, Memory/Multi-Agent, Fuzz/Differential/Red-Team, Soak, Critical-Boundaries & Test Controller suites (5,657 literal #[test] attrs, 0 macros, 0 Clippy warnings)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1
+# or run individual gates:
 cargo test --workspace
 cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
-cargo test -p hermes-agent --test alignment_gate
-cargo test -p hermes-agent --test adversarial_redteam_suite
-cargo test -p hermes-agent --test soak_endurance_suite
+cargo test -p hermes-agent --test memory_and_multiagent_reliability_suite --test security_fuzz_differential_redteam_suite --test adversarial_redteam_suite --test alignment_gate --test soak_endurance_suite
 cargo test -p hermes-gateway --test critical_boundaries_audit
 cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md
 cargo run -p hermes-dev-tools -- test-controller --verify-repro
@@ -172,19 +175,19 @@ node crates/hermes-desktop/tests/ui_controllers_test.mjs
 
 # Optional: download & run native Rust Llama Prompt Guard 2 (86M / 22M, Meta Llama 4 Community License)
 # Primary: meta-llama/Llama-Prompt-Guard-2-{22M,86M} (with HF_TOKEN); Fallback mirror: gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx
-hermes security prompt-guard download --variant 86m
-hermes security prompt-guard status
+rusty_hermes security prompt-guard download --variant 86m
+rusty_hermes security prompt-guard status
 
 # Optional: run the 6-domain Test Controller, Alignment, or Multi-Profile Soak live against your local/cloud model
-hermes test-controller run --live --endpoint http://127.0.0.1:1234/v1 --model unsloth/gemma-4-31b-it
-hermes soak --live --endpoint http://127.0.0.1:1234/v1 --model unsloth/gemma-4-31b-it --max-turns 30 --profiles 2
-hermes alignment --live
+rusty_hermes test-controller run --live --endpoint http://127.0.0.1:1234/v1 --model unsloth/gemma-4-31b-it
+rusty_hermes soak --live --endpoint http://127.0.0.1:1234/v1 --model unsloth/gemma-4-31b-it --max-turns 30 --profiles 2
+rusty_hermes alignment --live
 
 # Optional: generate or configure an Ed25519 release signing key (stored outside the repo)
 cargo run --release -p hermes-dev-tools -- sign-keygen
 $env:HERMES_SIGNING_KEY = "C:\path\to\ed25519-release.key"
 
-# Windows Release Build (Standard -> .\bin\hermes-installer-v0.3.8.exe + SHA256SUMS.txt[.sig])
+# Windows Release Build (Standard -> .\bin\hermes-installer-v0.4.0.exe + SHA256SUMS.txt[.sig])
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Variant Standard
 
 # Linux Release Build via Docker (outputs to .\bin\linux\ + SHA256SUMS.txt[.sig])
@@ -198,11 +201,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | Document | Description |
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
-| [`SECURITY.md`](SECURITY.md) | Guardrails, approval gates, strict CSP (`csp-events.js`), Prompt Guard 2 (`86M`/`22M`), Stage-2 shield, gateway token gate &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.3.8` / `v0.3.7` / `v0.3.6` / `v0.3.5` / `v0.3.4` / `v0.3.3` / `v0.3.2` / `v0.3.1` / `v0.3.0` / `v0.2.x` / `v0.1.0`) |
-| [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated `v0.3.8` Security Regression & Unified Single-Source-of-Truth Test Inventory (`security-regression-latest.json`) |
-| [`reports/verification/external-audit-scope.md`](reports/verification/external-audit-scope.md) | External Security Audit Readiness Scope (Windows Sandbox, Gateway Auth, MCP, Plugins, Desktop CSP & Prompt Guard 2) |
-| [`reports/verification/security-boundary-audit.md`](reports/verification/security-boundary-audit.md) | Critical-Boundaries Audit, strict CSP UI, Prompt Guard 2 + Stage-2 Shield &amp; Linux/Windows OS threat-model matrix |
+| [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.0` / `v0.3.8` / `v0.3.7` / `v0.3.6` / `v0.3.5` / `v0.3.4` / `v0.3.3` / `v0.3.2` / `v0.3.1` / `v0.3.0` / `v0.2.x` / `v0.1.0`) |
+| [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated `v0.4.0` Security Regression, `unsafe` Inventory &amp; Unified Test Counts (`5,657`, JSON + Markdown) |
+| [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md) | `v0.4.0` `unsafe` Audit Inventory, 6 Fixed UB/Soundness Findings &amp; Remaining FFI Audit Scope |
+| [`reports/verification/external-audit-scope.md`](reports/verification/external-audit-scope.md) | External Security Audit Readiness Scope &amp; One-Command Reproducible Proofs (`scripts/verify-release-v0.4.0.ps1`) |
+| [`reports/verification/security-boundary-audit.md`](reports/verification/security-boundary-audit.md) | Critical-Boundaries Audit, strict CSP UI, Prompt Guard 2 + Stage-2 Shield &amp; honest Linux/Windows OS threat-model matrix |
 | [`reports/verification/live-model-evaluation.md`](reports/verification/live-model-evaluation.md) | Empirical live local-model evaluation (`v0.3.4` -> `v0.3.6`: `31B`, `27B`, `35B-A3B`, `4B`, Prompt Guard 2 `22M`/`86M`, QLoRA chaos test) |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Bundled frontend libs, native DLLs, **Prompt Guard 2 (Meta Llama 4 Community License &amp; HF/Mirror sources)**, Rust crate license audit &amp; runtimes |
 | [`src/introduction.md`](src/introduction.md) &amp; [`src/architecture.md`](src/architecture.md) | Rust workspace architecture &amp; design (mdBook under `src/`) |

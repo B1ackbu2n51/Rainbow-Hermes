@@ -98,6 +98,23 @@ pub fn resolve_exposed_tools(opts: &McpServerOptions) -> HashSet<String> {
     allowed
 }
 
+/// Intersects `resolve_exposed_tools(opts)` with DB `toolset.*` disabled toggles so tools disabled
+/// in configuration are never advertised or callable over MCP.
+pub fn resolve_exposed_tools_with_configs(
+    opts: &McpServerOptions,
+    configs: &std::collections::HashMap<String, String>,
+) -> HashSet<String> {
+    let mut allowed = resolve_exposed_tools(opts);
+    let mut effective_cfg = configs.clone();
+    effective_cfg
+        .entry("toolset.profile".to_string())
+        .or_insert_with(|| "full".to_string());
+    if let Ok(selection) = AgentLoop::select_run_tools(&effective_cfg) {
+        allowed.retain(|name| selection.allowed_tools.contains(name));
+    }
+    allowed
+}
+
 fn build_mcp_tools_list(allowed: &HashSet<String>) -> Vec<Value> {
     AgentLoop::get_tools_schema()
         .into_iter()
@@ -155,6 +172,8 @@ fn list_resources(agent: &AgentLoop) -> Vec<Value> {
 
 fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, String)> {
     let db = agent.db.current();
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
     let root = hermes_state::StateDb::state_root_dir();
     let profile_dir = hermes_state::StateDb::profile_db_path(&db.profile_name())
         .parent()
@@ -170,31 +189,35 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
             Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": text
+                "text": guardrails.redact_output(&text)
             })])
         }
         "hermes://sessions" => {
             let list = db.list_sessions().unwrap_or_default();
+            let raw = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string());
             Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "application/json",
-                "text": serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string())
+                "text": guardrails.redact_output(&raw)
             })])
         }
         s if s.starts_with("hermes://sessions/") => {
             let sid = s.trim_start_matches("hermes://sessions/");
             match db.get_messages(sid) {
-                Ok(msgs) => Ok(vec![json!({
-                    "uri": uri,
-                    "mimeType": "application/json",
-                    "text": serde_json::to_string_pretty(&msgs).unwrap_or_else(|_| "[]".to_string())
-                })]),
+                Ok(msgs) => {
+                    let raw =
+                        serde_json::to_string_pretty(&msgs).unwrap_or_else(|_| "[]".to_string());
+                    Ok(vec![json!({
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": guardrails.redact_output(&raw)
+                    })])
+                }
                 Err(e) => Err((-32002, format!("Session '{sid}' unreadable: {e}"))),
             }
         }
         s if s.starts_with("hermes://skills/") => {
             let target = s.trim_start_matches("hermes://skills/");
-            let configs = db.get_all_configs().unwrap_or_default();
             for (name, _, path_opt) in hermes_agent::resolve_active_skills_with_paths(&configs) {
                 if name.eq_ignore_ascii_case(target)
                     && let Some(p) = path_opt
@@ -203,7 +226,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
                     return Ok(vec![json!({
                         "uri": uri,
                         "mimeType": "text/markdown",
-                        "text": md
+                        "text": guardrails.redact_output(&md)
                     })]);
                 }
             }
@@ -263,7 +286,8 @@ pub async fn handle_mcp_rpc_message(
         )),
         "ping" => Some(rpc_ok(id, json!({}))),
         "tools/list" => {
-            let allowed = resolve_exposed_tools(opts);
+            let configs = agent.db.current().get_all_configs().unwrap_or_default();
+            let allowed = resolve_exposed_tools_with_configs(opts, &configs);
             let tools = build_mcp_tools_list(&allowed);
             Some(rpc_ok(id, json!({ "tools": tools })))
         }
@@ -272,7 +296,8 @@ pub async fn handle_mcp_rpc_message(
             if tool_name.is_empty() {
                 return Some(rpc_err(id, -32602, "params.name is required"));
             }
-            let allowed = resolve_exposed_tools(opts);
+            let configs = agent.db.current().get_all_configs().unwrap_or_default();
+            let allowed = resolve_exposed_tools_with_configs(opts, &configs);
             if !allowed.contains(tool_name) {
                 return Some(rpc_err(
                     id,

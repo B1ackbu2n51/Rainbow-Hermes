@@ -218,12 +218,23 @@ struct PendingApproval {
 static APPROVAL_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, PendingApproval>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Pro Session freigegebene Patterns (in-memory; Original persistiert sie pro Session-DB).
+/// Pro Profil+Session freigegebene Patterns (`"<profile>::<session_id>"`, isoliert zwischen Profilen).
 static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashSet<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn approval_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn current_profile_scope_id() -> String {
+    hermes_state::current_scoped_profile_db()
+        .map(|db| db.profile_name())
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn scoped_session_key(session_id: &str) -> String {
+    format!("{}::{}", current_profile_scope_id(), session_id)
 }
 
 /// Pattern-Key für die Auto-Approve-Memory (Tool + normalisierter Eingabe-Prefix).
@@ -232,52 +243,58 @@ pub fn pattern_key(tool_name: &str, input_summary: &str) -> String {
     format!("{}::{}", tool_name, prefix)
 }
 
-/// true, wenn das Pattern für die Session bereits freigegeben wurde.
+/// true, wenn das Pattern für das aktive Profil + die Session bereits freigegeben wurde.
 pub fn is_pattern_approved(session_id: &str, key: &str) -> bool {
+    let scoped = scoped_session_key(session_id);
     approval_lock(&APPROVED_PATTERNS)
-        .get(session_id)
+        .get(&scoped)
         .map(|s| s.contains(key))
         .unwrap_or(false)
 }
 
-/// Merkt sich ein freigegebenes Pattern für die Session.
+/// Merkt sich ein freigegebenes Pattern für das aktive Profil + die Session.
 pub fn remember_pattern(session_id: &str, key: String) {
+    let scoped = scoped_session_key(session_id);
     approval_lock(&APPROVED_PATTERNS)
-        .entry(session_id.to_string())
+        .entry(scoped)
         .or_default()
         .insert(key);
 }
 
-/// Entfernt ein einzelnes freigegebenes Pattern aus dem Session-Cache (z. B. nach Widerruf in der UI).
+/// Entfernt ein einzelnes freigegebenes Pattern aus dem Profil+Session-Cache (z. B. nach Widerruf in der UI).
 pub fn forget_pattern(session_id: &str, key: &str) {
+    let scoped = scoped_session_key(session_id);
     let mut guard = approval_lock(&APPROVED_PATTERNS);
-    if let Some(set) = guard.get_mut(session_id) {
+    if let Some(set) = guard.get_mut(&scoped) {
         set.remove(key);
         if set.is_empty() {
-            guard.remove(session_id);
+            guard.remove(&scoped);
         }
     }
 }
 
-/// Löscht gecachte Patterns einer Session oder global aller Sessions.
+/// Löscht gecachte Patterns einer Session oder aller Sessions im aktuell gescopten Profil.
 pub fn clear_session_patterns(session_id: Option<&str>) {
     let mut guard = approval_lock(&APPROVED_PATTERNS);
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        guard.remove(sid);
+        let scoped = scoped_session_key(sid);
+        guard.remove(&scoped);
     } else {
-        guard.clear();
+        let prefix = format!("{}::", current_profile_scope_id());
+        guard.retain(|k, _| !k.starts_with(&prefix));
     }
 }
 
-/// Lädt persistierte `(session_id, pattern_key)`-Einträge aus SQLite in den In-Memory-Cache.
+/// Lädt persistierte `(session_id, pattern_key)`-Einträge aus SQLite in den Profil-gescopten In-Memory-Cache.
 pub fn hydrate_patterns(entries: &[(String, String)]) {
     if entries.is_empty() {
         return;
     }
+    let scope = current_profile_scope_id();
     let mut guard = approval_lock(&APPROVED_PATTERNS);
     for (sid, key) in entries {
         guard
-            .entry(sid.clone())
+            .entry(format!("{scope}::{sid}"))
             .or_default()
             .insert(key.clone());
     }
@@ -659,5 +676,53 @@ mod tests {
 
         clear_session_patterns(Some("s_fg2"));
         assert!(!is_pattern_approved("s_fg2", "patch::src/lib.rs"));
+    }
+
+    #[test]
+    fn test_approved_patterns_are_isolated_across_profiles() {
+        let tmp = std::env::temp_dir().join(format!("hermes_appr_prof_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp.clone());
+
+        let db_a = std::sync::Arc::new(
+            hermes_state::StateDb::open_for_profile("prof_alpha_iso", tmp.join("a.db")).unwrap(),
+        );
+        let db_b = std::sync::Arc::new(
+            hermes_state::StateDb::open_for_profile("prof_beta_iso", tmp.join("b.db")).unwrap(),
+        );
+        let sid = "shared-session-id";
+        let key = pattern_key("terminal_exec", "cargo test --workspace");
+
+        hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_a), || {
+            assert!(!is_pattern_approved(sid, &key));
+            remember_pattern(sid, key.clone());
+            assert!(is_pattern_approved(sid, &key));
+        });
+
+        hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_b), || {
+            assert!(
+                !is_pattern_approved(sid, &key),
+                "Pattern approved in Profile A must NEVER auto-approve in Profile B"
+            );
+            // Clearing all patterns in Profile B must NOT affect Profile A
+            clear_session_patterns(None);
+        });
+
+        assert!(
+            !is_pattern_approved(sid, &key),
+            "Pattern approved in Profile A must not bleed into default profile"
+        );
+
+        hermes_state::sync_scope_profile_db(db_a, || {
+            assert!(is_pattern_approved(sid, &key));
+            clear_session_patterns(Some(sid));
+            assert!(!is_pattern_approved(sid, &key));
+        });
     }
 }

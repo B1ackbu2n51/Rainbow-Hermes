@@ -434,10 +434,13 @@ pub(super) async fn request_or_reuse_approval(
     timeout_secs: u64,
 ) -> std::result::Result<(), String> {
     let pk = approval::pattern_key(name, input_summary);
-    if approval::is_pattern_approved(session_id, &pk)
-        || db.is_approved_pattern(session_id, &pk).unwrap_or(false)
-    {
-        approval::remember_pattern(session_id, pk);
+    let cached_approved = hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+        approval::is_pattern_approved(session_id, &pk)
+    });
+    if cached_approved || db.is_approved_pattern(session_id, &pk).unwrap_or(false) {
+        hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+            approval::remember_pattern(session_id, pk);
+        });
         let _ = db.record_audit_event(
             Some(session_id),
             "approval",
@@ -476,7 +479,9 @@ pub(super) async fn request_or_reuse_approval(
             Ok(())
         }
         Some(approval::ApprovalDecision::ApprovePattern) => {
-            approval::remember_pattern(session_id, pk.clone());
+            hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+                approval::remember_pattern(session_id, pk.clone());
+            });
             let _ = db.add_approved_pattern(session_id, &pk, name, input_summary);
             let _ = db.record_audit_event(
                 Some(session_id),

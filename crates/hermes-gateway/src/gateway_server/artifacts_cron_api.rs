@@ -120,7 +120,10 @@ impl GatewayServer {
                     }
                     let due_jobs: Vec<CronJob> = rt_c.cron_scheduler.due_jobs(now).await;
                     for job in due_jobs {
-                        rt_c.cron_scheduler.mark_running(&job.id).await;
+                        if !rt_c.cron_scheduler.try_claim_job(&job.id).await {
+                            tracing::debug!(profile = %rt_c.name, job_id = %job.id, "Cron-Job läuft bereits — Tick übersprungen");
+                            continue;
+                        }
                         tracing::info!(profile = %rt_c.name, job_id = %job.id, "Cron-Job fällig — führe aus");
 
                         let cron_session = format!("cron_{}", job.id);
@@ -431,16 +434,19 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(p): Json<CronIdPayload>,
     ) -> Json<serde_json::Value> {
-        let jobs = state.active_cron_scheduler().list_jobs().await;
+        let scheduler = state.active_cron_scheduler();
+        let jobs = scheduler.list_jobs().await;
         if let Some(j) = jobs.into_iter().find(|j| j.id == p.id) {
+            if !scheduler.try_claim_job(&j.id).await {
+                return Json(json!({ "success": false, "error": "Job läuft bereits" }));
+            }
             let t0 = std::time::Instant::now();
             let cron_session = format!("cron_{}", p.id);
             let _ = state.db.create_session(&cron_session, "cron", None);
             let res = match state.active_agent().run_turn(&cron_session, &j.prompt).await {
                 Ok(turn) => {
                     let duration = t0.elapsed().as_millis() as u64;
-                    state
-                        .active_cron_scheduler()
+                    scheduler
                         .record_run(&j.id, &j.title, "success", duration, &turn.response)
                         .await;
                     Self::deliver_cron_output(&j.target_channel, &j.title, &turn.response).await;
@@ -449,8 +455,7 @@ impl GatewayServer {
                 Err(e) => {
                     let duration = t0.elapsed().as_millis() as u64;
                     let err_msg = e.to_string();
-                    state
-                        .active_cron_scheduler()
+                    scheduler
                         .record_run(&j.id, &j.title, "error", duration, &err_msg)
                         .await;
                     json!({ "success": false, "error": err_msg, "duration_ms": duration })

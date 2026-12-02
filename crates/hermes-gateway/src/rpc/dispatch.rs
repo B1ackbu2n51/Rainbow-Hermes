@@ -361,29 +361,21 @@ fn submit_prompt(state: &AppState, id: Value, params: &Value, mode: Option<&str>
     let _ = state.db.create_session(&sid, "rpc", None);
 
     let scoped_db = hermes_state::current_scoped_profile_db();
-    if state.turn_gate.is_busy(&sid) {
-        state.turn_gate.enqueue(TurnJob {
-            session_id: sid.clone(),
-            prompt: text.to_string(),
-            attachments,
-            profile_db: scoped_db,
-        });
-        rpc_result(id, json!({ "status": "queued", "session_id": sid }))
-    } else {
-        spawn_turn(
-            state.clone(),
-            TurnJob {
-                session_id: sid.clone(),
-                prompt: text.to_string(),
-                attachments,
-                profile_db: scoped_db,
-            },
-        );
+    let job = TurnJob {
+        session_id: sid.clone(),
+        prompt: text.to_string(),
+        attachments,
+        profile_db: scoped_db,
+    };
+    if let Some(job) = state.turn_gate.try_claim_or_enqueue(job) {
+        spawn_turn(state.clone(), job);
         let result = match mode {
             Some(m) => json!({ "status": "accepted", "session_id": sid, "mode": m }),
             None => json!({ "status": "accepted", "session_id": sid }),
         };
         rpc_result(id, result)
+    } else {
+        rpc_result(id, json!({ "status": "queued", "session_id": sid }))
     }
 }
 

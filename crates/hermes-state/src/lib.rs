@@ -154,11 +154,33 @@ impl StateDb {
             }
         }
 
+        let inferred_profile = path
+            .as_ref()
+            .parent()
+            .and_then(|prof_dir| {
+                let grandparent = prof_dir.parent()?;
+                if grandparent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("profiles"))
+                {
+                    prof_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "default".to_string());
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_pool: Arc::new(readers),
             read_rr: Arc::new(AtomicUsize::new(0)),
-            profile_name: "default".to_string(),
+            profile_name: inferred_profile,
             config_cache: Arc::new(parking_lot::RwLock::new(None)),
             config_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })

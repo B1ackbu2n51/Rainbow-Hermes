@@ -109,39 +109,41 @@ pub struct TurnJob {
 }
 
 #[derive(Default)]
+struct TurnGateInner {
+    running: HashSet<String>,
+    queued: HashMap<String, VecDeque<TurnJob>>,
+}
+
+#[derive(Default)]
 pub struct TurnGate {
-    running: std::sync::Mutex<HashSet<String>>,
-    queued: std::sync::Mutex<HashMap<String, VecDeque<TurnJob>>>,
+    inner: std::sync::Mutex<TurnGateInner>,
 }
 
 impl TurnGate {
     /// true, wenn für die Session gerade ein Turn läuft ODER noch Jobs in der Queue warten.
     pub fn is_busy(&self, session_id: &str) -> bool {
-        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.contains(session_id) {
-            return true;
-        }
-        drop(running);
-        let queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
-        queued
-            .get(session_id)
-            .map(|q| !q.is_empty())
-            .unwrap_or(false)
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.running.contains(session_id)
+            || inner.queued.get(session_id).is_some_and(|q| !q.is_empty())
     }
 
     pub fn mark_running(&self, session_id: &str) {
-        self.running
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .running
             .insert(session_id.to_string());
     }
 
-    /// Atomar als laufend markieren (`true`), falls die Session aktuell nicht als laufend markiert ist.
+    /// Atomar als laufend markieren (`true`), falls die Session aktuell weder läuft noch wartende Jobs hat.
     pub fn try_mark_running(&self, session_id: &str) -> bool {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string())
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.running.contains(session_id)
+            || inner.queued.get(session_id).is_some_and(|q| !q.is_empty())
+        {
+            return false;
+        }
+        inner.running.insert(session_id.to_string())
     }
 
     /// Serialisiert parallele HTTP/Stream-Turns auf derselben `session_id`, bis ein aktiver Turn endet.
@@ -151,26 +153,57 @@ impl TurnGate {
         }
     }
 
-    /// Turn beendet → nächsten queueden Job abholen (FIFO), falls vorhanden.
-    pub fn release(&self, session_id: &str) -> Option<TurnJob> {
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
-        let job = queued.get_mut(session_id).and_then(VecDeque::pop_front);
-        if let Some(q) = queued.get(session_id)
-            && q.is_empty()
+    /// Atomar: beansprucht eine freie Session sofort (`Some(job)` → Session bereits als laufend
+    /// markiert, Aufrufer muss starten) ODER reiht den Job in die FIFO-Queue ein (`None`).
+    pub fn try_claim_or_enqueue(&self, job: TurnJob) -> Option<TurnJob> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.running.contains(&job.session_id)
+            || inner
+                .queued
+                .get(&job.session_id)
+                .is_some_and(|q| !q.is_empty())
         {
-            queued.remove(session_id);
+            inner
+                .queued
+                .entry(job.session_id.clone())
+                .or_default()
+                .push_back(job);
+            None
+        } else {
+            inner.running.insert(job.session_id.clone());
+            Some(job)
+        }
+    }
+
+    /// Turn beendet → nächsten queueden Job abholen (FIFO), falls vorhanden.
+    /// Bleibt ein Folge-Job in der Queue, bleibt die Session atomar als laufend markiert
+    /// (kein TOCTOU-Fenster zwischen Release und Spawn).
+    pub fn release(&self, session_id: &str) -> Option<TurnJob> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let job = inner
+            .queued
+            .get_mut(session_id)
+            .and_then(VecDeque::pop_front);
+        if inner
+            .queued
+            .get(session_id)
+            .is_some_and(VecDeque::is_empty)
+        {
+            inner.queued.remove(session_id);
+        }
+        if job.is_some() {
+            inner.running.insert(session_id.to_string());
+        } else {
+            inner.running.remove(session_id);
         }
         job
     }
 
     pub fn enqueue(&self, job: TurnJob) {
-        self.queued
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .queued
             .entry(job.session_id.clone())
             .or_default()
             .push_back(job);
@@ -706,9 +739,7 @@ fn spawn_bg_job_watcher(
                 attachments: Vec::new(),
                 profile_db: hermes_state::current_scoped_profile_db(),
             };
-            if state.turn_gate.is_busy(&session_id) {
-                state.turn_gate.enqueue(job);
-            } else {
+            if let Some(job) = state.turn_gate.try_claim_or_enqueue(job) {
                 spawn_turn(state, job);
             }
         };

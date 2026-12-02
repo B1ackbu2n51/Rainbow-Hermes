@@ -15,7 +15,8 @@ use std::collections::HashMap;
 
 /// Eingebaute Standard-Blockliste für sensible Pfade (SSH, AWS, GPG, `.env`, Browser-Profile,
 /// Windows DPAPI/Credential-Manager, Hermes-Vault). Wird automatisch mit `permissions.blocked_paths`
-/// zusammengeführt (abschaltbar via `permissions.disable_default_blocked_paths=true`).
+/// zusammengeführt (nur abschaltbar via `HERMES_ALLOW_DISABLE_DEFAULT_BLOCKED_PATHS=1` +
+/// `permissions.disable_default_blocked_paths=true`).
 pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     ".ssh",
     r".ssh\*",
@@ -64,6 +65,8 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
     r"*\AppData\Local\Microsoft\Credentials*",
     r"*\AppData\Roaming\Microsoft\Protect*",
     r"*\AppData\Local\Microsoft\Vault*",
+    r"*\Windows\System32\config*",
+    "/etc/shadow",
     r"*\rusty-hermes\vault*",
     r"*\.hermes\vault*",
     r"*\rusty-hermes\auth.json",
@@ -442,8 +445,18 @@ impl GuardrailConfig {
     /// Trenner zu `\`. Rein lexikalisch (kein Dateisystem-Zugriff); relative Escapes bleiben als
     /// `..` erhalten, damit sie nie gegen eine absolute Basis matchen können (fail-closed).
     fn normalize_path(path: &str) -> String {
+        let trimmed = path.trim();
+        let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else if let Some(rest) = trimmed.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            trimmed.to_string()
+        };
         let mut out: Vec<&str> = Vec::new();
-        for seg in path.trim().split(['/', '\\']) {
+        for seg in stripped.split(['/', '\\']) {
             match seg {
                 "" | "." => {}
                 ".." => {
@@ -461,7 +474,7 @@ impl GuardrailConfig {
             }
         }
         let joined = out.join("\\");
-        if path.trim().starts_with('/') || path.trim().starts_with('\\') {
+        if stripped.starts_with('/') || stripped.starts_with('\\') {
             format!("\\{}", joined)
         } else {
             joined
@@ -1318,6 +1331,17 @@ impl GuardrailConfig {
             },
             blocked_paths: if live.contains_key("permissions.blocked_paths") {
                 parsed.blocked_paths
+            } else if live.contains_key("permissions.disable_default_blocked_paths") {
+                let mut merged = parsed.blocked_paths;
+                for entry in &self.blocked_paths {
+                    let is_default = DEFAULT_BLOCKED_PATHS
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(entry));
+                    if !is_default && !merged.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
+                        merged.push(entry.clone());
+                    }
+                }
+                merged
             } else {
                 self.blocked_paths.clone()
             },
@@ -2082,5 +2106,31 @@ mod tests {
         assert!(g.write_allowed("C:escape.txt").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_live_recomputes_blocked_paths_on_disable_default_toggle() {
+        let base = GuardrailConfig {
+            blocked_paths: vec!["custom-secret.txt".to_string()],
+            ..GuardrailConfig::default()
+        };
+
+        let mut live = HashMap::new();
+        live.insert(
+            "permissions.disable_default_blocked_paths".to_string(),
+            "false".to_string(),
+        );
+        let merged = base.merge_live(&live);
+        assert!(
+            merged.blocked_paths.iter().any(|p| p == ".ssh"),
+            "merge_live must recompute DEFAULT_BLOCKED_PATHS when permissions.disable_default_blocked_paths is set"
+        );
+        assert!(
+            merged
+                .blocked_paths
+                .iter()
+                .any(|p| p == "custom-secret.txt"),
+            "merge_live must preserve existing custom blocked_paths when permissions.blocked_paths is not overwritten"
+        );
     }
 }

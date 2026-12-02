@@ -416,10 +416,18 @@ impl Launched {
 
 #[cfg(not(windows))]
 unsafe fn libc_kill(pid: u32) {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    if pid_i32 <= 0 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    let _ = unsafe { kill(pid as i32, 9) }; // SIGKILL
+    // SAFETY: `pid_i32` is validated to fit in `i32` and be strictly positive (`> 0`), preventing
+    // negative wraparound (`kill(-1, SIGKILL)` / process-group broadcast) or `0`.
+    let _ = unsafe { kill(pid_i32, 9) }; // SIGKILL
 }
 
 /// One headless-Chrome session (lazy launch on first use).

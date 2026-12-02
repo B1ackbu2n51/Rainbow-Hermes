@@ -197,11 +197,27 @@ impl CronScheduler {
     pub fn with_persistence(db: Arc<hermes_state::StateDb>) -> Self {
         // Bestehende Daten laden (best effort — korrupte Einträge werden verworfen)
         let mut jobs_map = HashMap::new();
+        let mut recovered = false;
         if let Ok(Some(jobs_json)) = db.get_config("cron.jobs")
             && let Ok(jobs) = serde_json::from_str::<Vec<CronJob>>(&jobs_json)
         {
-            for j in jobs {
+            for mut j in jobs {
+                if j.last_status.as_deref() == Some("running") {
+                    tracing::warn!(
+                        job_id = %j.id,
+                        title = %j.title,
+                        "Verwaister Cron-Job im Status 'running' beim Start auf 'interrupted' zurückgesetzt"
+                    );
+                    j.last_status = Some("interrupted".to_string());
+                    recovered = true;
+                }
                 jobs_map.insert(j.id.clone(), j);
+            }
+        }
+        if recovered {
+            let list: Vec<&CronJob> = jobs_map.values().collect();
+            if let Ok(serialized) = serde_json::to_string(&list) {
+                let _ = db.set_config("cron.jobs", &serialized);
             }
         }
         let mut hist: Vec<CronHistoryEntry> = Vec::new();
@@ -349,6 +365,20 @@ impl CronScheduler {
             })
             .cloned()
             .collect()
+    }
+
+    /// Atomar einen Job als `running` beanspruchen (`true`), sofern er existiert und aktuell
+    /// nicht bereits `running` ist (verhindert Doppel-Ausführung bei Tick vs. manuellem Start).
+    pub async fn try_claim_job(&self, id: &str) -> bool {
+        let mut map = self.jobs.write().await;
+        let Some(j) = map.get_mut(id) else {
+            return false;
+        };
+        if j.last_status.as_deref() == Some("running") {
+            return false;
+        }
+        j.last_status = Some("running".to_string());
+        true
     }
 
     /// K-03: Markiert einen Job als running (verhindert Doppel-Ausführung im Tick-Fenster).

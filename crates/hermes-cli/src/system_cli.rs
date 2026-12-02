@@ -546,12 +546,45 @@ pub async fn cmd_security(db: &StateDb, action: SecurityAction) -> Result<i32> {
                 println!("{} venv: nicht zutreffend (Rust-Port ohne Python-Venv)", "ℹ".yellow());
             }
 
+            // Ehrlicher Sandbox-Isolationsstatus (insb. Windows-Standardmodus-Warnung).
+            let sandbox_backend = db
+                .get_config("permissions.sandbox_backend")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "os".to_string());
+            let sandbox_summary = hermes_tools::sandbox::sandbox_isolation_summary(&sandbox_backend);
+            let win_sandbox_warning = sandbox_summary
+                .get("windows_standard_mode_warning")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if !json_flag
+                && let Some(warn) = win_sandbox_warning
+            {
+                println!(
+                    "{} {}: {}",
+                    "⚠".yellow().bold(),
+                    "Windows-Sandbox-Hinweis".yellow().bold(),
+                    warn
+                );
+            }
+
             let total = components.len();
             if total == 0 {
                 if json_flag {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&json!({ "total_components_scanned": 0, "finding_count": 0, "findings": [] }))?
+                        serde_json::to_string_pretty(&json!({
+                            "total_components_scanned": 0,
+                            "finding_count": 0,
+                            "findings": [],
+                            "sandbox": sandbox_summary,
+                            "windows_standard_mode_warning": sandbox_summary
+                                .get("windows_standard_mode_warning")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        }))?
                     );
                 } else {
                     println!("Keine Komponenten entdeckt (alles übersprungen oder leere Umgebung).");
@@ -576,6 +609,11 @@ pub async fn cmd_security(db: &StateDb, action: SecurityAction) -> Result<i32> {
                         "source": c.source, "vuln_id": v["osv_id"], "severity": v["severity"],
                         "summary": v["summary"], "fixed_versions": v["fixed_versions"],
                     })).collect::<Vec<_>>(),
+                    "sandbox": sandbox_summary,
+                    "windows_standard_mode_warning": sandbox_summary
+                        .get("windows_standard_mode_warning")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else if findings.is_empty() {

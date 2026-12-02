@@ -621,6 +621,19 @@ impl GatewayServer {
             let discovery = hermes_plugins::manifest::discover_plugins(&p_dir);
             if let Some(dp) = discovery.plugins.into_iter().find(|d| d.key == id) {
                 let plugin_pkg_dir = dp.path.parent().unwrap_or(p_dir.as_path()).to_path_buf();
+                let scan = hermes_skills::guard::scan_skill_dir(&plugin_pkg_dir, "local");
+                if scan.verdict == hermes_skills::guard::GuardVerdict::Dangerous {
+                    return Json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "Security-Guard blockiert Plugin-Bridge-Start für '{}' ({} kritische Befunde).",
+                            id,
+                            scan.findings.len()
+                        ),
+                        "guard_verdict": scan.verdict.as_str(),
+                        "findings": scan.findings.len(),
+                    }));
+                }
                 let mut cfg = hermes_plugins::runtime::ShimConfig::new(
                     plugin_pkg_dir,
                     dp.kind().as_str(),
@@ -914,6 +927,27 @@ impl GatewayServer {
             .unwrap_or("");
         if file_name != "plugin.json" && file_name != "plugin.yaml" {
             return Json(json!({ "ok": false, "error": "Erwartet plugin.json oder plugin.yaml." }));
+        }
+        if let Ok(cp) = std::fs::canonicalize(&manifest_path) {
+            let s = cp.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            if guardrails.path_blocked(&s) || guardrails.path_blocked(stripped) {
+                return Json(json!({ "ok": false, "error": "Ungültiger oder blockierter Manifest-Pfad." }));
+            }
+        }
+        if let Some(plugin_dir) = manifest_path.parent() {
+            let scan = hermes_skills::guard::scan_skill_dir(plugin_dir, "local");
+            if scan.verdict == hermes_skills::guard::GuardVerdict::Dangerous {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!(
+                        "Security-Guard blockiert Dev-Plugin-Registrierung ({} kritische Befunde).",
+                        scan.findings.len()
+                    ),
+                    "guard_verdict": scan.verdict.as_str(),
+                    "findings": scan.findings.len(),
+                }));
+            }
         }
         let content = match std::fs::read_to_string(&manifest_path) {
             Ok(c) => c,

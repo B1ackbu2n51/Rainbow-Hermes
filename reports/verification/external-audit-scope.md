@@ -1,6 +1,6 @@
-# Rainbow Hermes — External Security Audit Readiness Scope (`v0.3.8`)
+# Rainbow Hermes — External Security Audit Readiness Scope (`v0.4.0`)
 
-This dossier defines the attack surfaces, security invariants, source entry points, and one-command reproducible verification proofs for an independent third-party security audit of **Rainbow Hermes (Rusty Hermes)**.
+This dossier defines the attack surfaces, security invariants, source entry points, `unsafe` inventory, and one-command reproducible verification proofs for an independent third-party security audit of **Rainbow Hermes (Rusty Hermes)** (Rust 17-crate core + 26-module WebView JS UI + optional Python/Node runtime extras & Python plugin bridge).
 
 ---
 
@@ -73,10 +73,13 @@ This dossier defines the attack surfaces, security invariants, source entry poin
 
 ## 3. One-Command Reproducible Verification Proofs
 
-Auditors can reproduce every automated security gate from a clean checkout:
+Auditors can reproduce every automated security, memory, multi-agent, fuzzing, differential, and `unsafe`-inventory gate from a clean checkout using [`scripts/verify-release-v0.4.0.ps1`](../../scripts/verify-release-v0.4.0.ps1) (or step-by-step on Linux/Windows):
 
 ```bash
-# 1. Automated Security Regression & Single-Source-of-Truth Test Inventory
+# 0. Windows one-command full verification (add -IncludeOptionalCoverage / -IncludeOptionalMutants if installed)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1
+
+# 1. Automated Security Regression, unsafe Inventory & Single-Source-of-Truth Test Counts (5,657 tests)
 cargo run -p hermes-dev-tools -- security-report \
   --json reports/verification/security-regression-latest.json \
   --markdown reports/verification/security-regression-latest.md
@@ -84,11 +87,13 @@ cargo run -p hermes-dev-tools -- security-report \
 # 2. Desktop UI CSP, AST-Fuzzing, Event-Attribute-Injection & DOMPurify Audit
 node crates/hermes-desktop/tests/ui_controllers_test.mjs
 
-# 3. Adversarial Red-Team Suite & Prompt Guard 2 Coverage (Long-Doc, Fail-Closed, False-Negatives)
+# 3. Memory (Q1–Q6), Multi-Agent (R1–R7), Fuzzing, Differential, Novel Red-Team & Prompt Guard 2 Fail-Closed
+cargo test -p hermes-agent --test memory_and_multiagent_reliability_suite
+cargo test -p hermes-agent --test security_fuzz_differential_redteam_suite
 cargo test -p hermes-agent prompt_guard
 cargo test -p hermes-agent --test adversarial_redteam_suite
 
-# 4. Gateway Critical Boundaries Audit (Auth, CSRF, Open-Redirect, MCP, Sandboxed Preview)
+# 4. Gateway Critical Boundaries Audit (Auth, CSRF, Open-Redirect, MCP, ACP, Sandboxed Preview)
 cargo test -p hermes-gateway --test critical_boundaries_audit
 
 # 5. Long-Run Multi-Profile Endurance & WAL Restart Soak (100–1,000 turns, optional --live)
@@ -99,3 +104,5 @@ cargo run -p hermes-dev-tools -- soak --max-turns 120 --profiles 3 --concurrency
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
+
+See also [`unsafe-audit-v0.4.0.md`](unsafe-audit-v0.4.0.md) for the exact `unsafe` FFI inventory and remaining third-party audit checklist.

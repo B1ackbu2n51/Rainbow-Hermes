@@ -825,6 +825,10 @@ impl AgentLoop {
             allowed_tools.retain(|name| hermes_tools::toolsets::fork_tool_in_resolved_set(list, name));
         }
 
+        // Per-tool explicit disable overrides (e.g. `tool.disabled.kanban_create=true` or
+        // `tool.disabled.goal_manage=true` applied to max-depth delegated subagents).
+        allowed_tools.retain(|name| !is_tool_explicitly_disabled(configs, name));
+
         let tools = Self::get_tools_schema()
             .into_iter()
             .filter(|t| {
@@ -886,6 +890,15 @@ pub fn infer_session_platform(
         }
     }
     None
+}
+
+fn is_tool_explicitly_disabled(configs: &HashMap<String, String>, tool_name: &str) -> bool {
+    configs
+        .get(&format!("tool.disabled.{tool_name}"))
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        || configs
+            .get(&format!("toolset.{tool_name}"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
 }
 
 fn tool_toggle_family(tool_name: &str) -> &'static str {
@@ -1028,6 +1041,8 @@ impl AgentLoop {
             allowed_tools
                 .retain(|name| hermes_tools::toolsets::fork_tool_in_resolved_set(&resolved, name));
         }
+
+        allowed_tools.retain(|name| !is_tool_explicitly_disabled(configs, name));
 
         let tools = Self::get_tools_schema()
             .into_iter()

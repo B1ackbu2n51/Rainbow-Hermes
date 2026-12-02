@@ -379,8 +379,8 @@ impl Drop for PtyRegistry {
 struct WindowsHandles {
     h_input_write: isize,
     h_output_read: isize,
-    /// Wird vom Watcher-Thread nach dem Warten geschlossen (einziger Waiter).
-    h_process: isize,
+    /// Wird vom Watcher-Thread nach dem Warten unter `handles`-Lock geleert und geschlossen (einziger Waiter).
+    h_process: Option<isize>,
     /// HPCON ist ein isize in windows-sys 0.52 — Send/Sync ohne Wrapper.
     h_pc: isize,
 }
@@ -580,19 +580,28 @@ impl PtySession {
         {
             use windows_sys::Win32::System::Console::ClosePseudoConsole;
             use windows_sys::Win32::System::Threading::TerminateProcess;
-            let h = self.handles.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(h) = h {
-                // SAFETY: Handles gehören zu dieser Session.
-                unsafe {
-                    TerminateProcess(h.h_process, 1);
-                }
-                if self.pc_closed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                    // SAFETY: PSEUDOCONSOLE-Handle gehört zu dieser Session (Pipe-Mode: h_pc == 0 → Skip).
-                    unsafe {
-                        if h.h_pc != 0 {
-                            ClosePseudoConsole(h.h_pc);
+            let h_pc = {
+                let guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref h) = *guard {
+                    if let Some(hp) = h.h_process {
+                        // SAFETY: `handles`-Lock verhindert, dass der Watcher-Thread `hp`
+                        // gleichzeitig schließt (kein Use-After-Close auf `h_process`).
+                        unsafe {
+                            TerminateProcess(hp, 1);
                         }
                     }
+                    Some(h.h_pc)
+                } else {
+                    None
+                }
+            };
+            if let Some(h_pc) = h_pc
+                && self.pc_closed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                && h_pc != 0
+            {
+                // SAFETY: PSEUDOCONSOLE-Handle gehört zu dieser Session (Pipe-Mode: h_pc == 0 → Skip).
+                unsafe {
+                    ClosePseudoConsole(h_pc);
                 }
             }
         }
@@ -660,10 +669,18 @@ impl PtySession {
             let mut h_in_write: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_out_read: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_out_write: HANDLE = INVALID_HANDLE_VALUE;
+            let close_pipes = |h_in_r: HANDLE, h_in_w: HANDLE, h_out_r: HANDLE, h_out_w: HANDLE| unsafe {
+                for h in [h_in_r, h_in_w, h_out_r, h_out_w] {
+                    if h != 0 && h != INVALID_HANDLE_VALUE {
+                        CloseHandle(h);
+                    }
+                }
+            };
             // SAFETY: Out-Parameter werden initialisiert.
             if unsafe { CreatePipe(&mut h_in_read, &mut h_in_write, &sa, 0) } == 0
                 || unsafe { CreatePipe(&mut h_out_read, &mut h_out_write, &sa, 0) } == 0
             {
+                close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                 return Err("CreatePipe für ConPTY fehlgeschlagen".into());
             }
             // SAFETY: Parent-Pipe-Enden dürfen nicht an Kindprozesse/andere Tasks vererbt werden.
@@ -683,6 +700,7 @@ impl PtySession {
             if use_conpty {
                 // SAFETY: Validierte Pipe-Handles. CreatePseudoConsole liefert HRESULT (S_OK == 0).
                 if unsafe { CreatePseudoConsole(COORD { X: 100, Y: 30 }, h_in_read, h_out_write, 0, &mut h_pc) } != 0 {
+                    close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                     return Err("CreatePseudoConsole fehlgeschlagen".into());
                 }
             }
@@ -690,24 +708,51 @@ impl PtySession {
             // Proc-Thread-Attribute mit PSEUDOCONSOLE (nur ConPTY-Pfad). Der Pipe-Modus nutzt ein
             // klassisches STARTUPINFOW mit expliziten std-Handles.
             let mut attr_size: usize = 0;
-            if use_conpty && unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) } != 0 {
+            if use_conpty
+                && (unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) } != 0
+                    || attr_size == 0)
+            {
+                unsafe {
+                    if h_pc != 0 {
+                        ClosePseudoConsole(h_pc);
+                    }
+                }
+                close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                 return Err("InitializeProcThreadAttributeList (Size-Query) fehlgeschlagen".into());
             }
-            let mut attr_list: Vec<u8> = if use_conpty { vec![0u8; attr_size] } else { Vec::new() };
+            let mut attr_list: Vec<usize> = if use_conpty {
+                vec![0usize; attr_size.div_ceil(std::mem::size_of::<usize>())]
+            } else {
+                Vec::new()
+            };
             let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
             let mut si_pipe: STARTUPINFOW = unsafe { std::mem::zeroed() };
             if use_conpty {
                 si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-                // SAFETY: attr_list ist groß genug (Size-Query oben).
+                // SAFETY: attr_list ist pointer-aligned und groß genug (Size-Query oben).
                 if unsafe { InitializeProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST, 1, 0, &mut attr_size) } == 0 {
+                    unsafe {
+                        if h_pc != 0 {
+                            ClosePseudoConsole(h_pc);
+                        }
+                    }
+                    close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                     return Err("InitializeProcThreadAttributeList fehlgeschlagen".into());
                 }
                 // WICHTIG: STARTUPINFOEX muss auf die Attribute-Liste zeigen — sonst wird
                 // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE von CreateProcessW ignoriert und das
                 // Kind hängt am echten Console des Parents (kein Output über die ConPTY-Pipes).
                 si_ex.lpAttributeList = attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-                // SAFETY: Attribute-Value zeigt auf h_pc (lebendig bis CreateProcess).
-                if unsafe { UpdateProcThreadAttribute(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, &h_pc as *const _ as *const std::ffi::c_void, std::mem::size_of::<HPCON>(), std::ptr::null_mut(), std::ptr::null()) } == 0 {
+                // SAFETY: PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE erwartet das HPCON-Handle direkt als
+                // lpValue-Wert (nicht &h_pc); Handle bleibt bis nach CreateProcessW gültig.
+                if unsafe { UpdateProcThreadAttribute(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize, h_pc as *const std::ffi::c_void, std::mem::size_of::<HPCON>(), std::ptr::null_mut(), std::ptr::null()) } == 0 {
+                    unsafe {
+                        DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
+                        if h_pc != 0 {
+                            ClosePseudoConsole(h_pc);
+                        }
+                    }
+                    close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                     return Err("UpdateProcThreadAttribute(PSEUDOCONSOLE) fehlgeschlagen".into());
                 }
             } else {
@@ -724,14 +769,15 @@ impl PtySession {
             enrich_console_process_path();
 
             let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-            let cmd_wide = format!("{command}\0").encode_utf16().collect::<Vec<u16>>();
+            let mut cmd_wide = format!("{command}\0").encode_utf16().collect::<Vec<u16>>();
             let mut env_block = hermes_tools::build_sanitized_windows_env_block();
-            // SAFETY: Alle Pointer valid; CommandLine und UTF-16-Env-Block werden von CreateProcess kopiert.
+            // SAFETY: Alle Pointer valid; CommandLine ist mutierbar (CreateProcessW darf in-place
+            // schreiben) und UTF-16-Env-Block wird von CreateProcess kopiert.
             let created = unsafe {
                 if use_conpty {
                     CreateProcessW(
                         std::ptr::null(),
-                        cmd_wide.as_ptr() as *mut u16,
+                        cmd_wide.as_mut_ptr(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         1, // bInheritHandles — Pipes müssen geerbt werden.
@@ -744,7 +790,7 @@ impl PtySession {
                 } else {
                     CreateProcessW(
                         std::ptr::null(),
-                        cmd_wide.as_ptr() as *mut u16,
+                        cmd_wide.as_mut_ptr(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         1, // bInheritHandles — Pipes müssen geerbt werden.
@@ -763,11 +809,8 @@ impl PtySession {
                         DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
                         ClosePseudoConsole(h_pc);
                     }
-                    CloseHandle(h_in_read);
-                    CloseHandle(h_in_write);
-                    CloseHandle(h_out_read);
-                    CloseHandle(h_out_write);
                 }
+                close_pipes(h_in_read, h_in_write, h_out_read, h_out_write);
                 return Err(format!("Shell '{command}' konnte nicht gestartet werden (Profil '{profile}')"));
             }
 
@@ -775,7 +818,10 @@ impl PtySession {
                 if use_conpty {
                     DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
                 }
-                // Parent schließt die Kind-Seiten der Pipes.
+                // Parent schließt Thread-Handle + die Kind-Seiten der Pipes.
+                if pi.hThread != 0 && pi.hThread != INVALID_HANDLE_VALUE {
+                    CloseHandle(pi.hThread);
+                }
                 CloseHandle(h_in_read);
                 CloseHandle(h_out_write);
             }
@@ -798,7 +844,7 @@ impl PtySession {
                 exit_tx,
                 replay: Mutex::new(Vec::with_capacity(16 * 1024)),
                 #[cfg(windows)]
-                handles: Mutex::new(Some(WindowsHandles { h_input_write: h_in_write, h_output_read: h_out_read, h_process: pi.hProcess, h_pc })),
+                handles: Mutex::new(Some(WindowsHandles { h_input_write: h_in_write, h_output_read: h_out_read, h_process: Some(pi.hProcess), h_pc })),
                 #[cfg(windows)]
                 pc_closed: AtomicBool::new(false),
             });
@@ -824,8 +870,8 @@ impl PtySession {
                 }
             });
 
-            // Watcher-Thread: Prozess-Exit → Exit-Code + Exit-Ereignis; schließt danach
-            // das Process-Handle (einziger Waiter darauf).
+            // Watcher-Thread: Prozess-Exit → Exit-Code + Exit-Ereignis; entfernt h_process
+            // atomar unter `handles`-Lock und schließt es anschließend (einziger Waiter).
             {
                 let watcher_session = Arc::clone(&session);
                 let h_process = pi.hProcess;
@@ -840,6 +886,16 @@ impl PtySession {
                         } else {
                             watcher_session.exit_code.store(1, Ordering::Relaxed);
                         }
+                    }
+                    {
+                        let mut guard = watcher_session.handles.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref mut h) = *guard {
+                            let _ = h.h_process.take();
+                        }
+                    }
+                    // SAFETY: `h_process` wurde aus `handles` entfernt; kein paralleler
+                    // `TerminateProcess`-Aufruf kann dieses Handle noch benutzen.
+                    unsafe {
                         CloseHandle(h_process);
                     }
                     let _ = watcher_session.exit_tx.send(watcher_session.exit_code.load(Ordering::Relaxed));

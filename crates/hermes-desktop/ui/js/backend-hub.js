@@ -76,7 +76,12 @@
         const mount = document.getElementById('pg-status-mount');
         if (!mount) return;
         try {
-            const { data } = await fetchJson('/api/security/prompt-guard/status');
+            const [pgRes, sbRes] = await Promise.all([
+                fetchJson('/api/security/prompt-guard/status'),
+                fetchJson('/api/security/sandbox-status').catch(() => ({ ok: false, data: {} }))
+            ]);
+            const data = (pgRes && pgRes.data) || {};
+            const sb = (sbRes && sbRes.ok && sbRes.data) ? sbRes.data : {};
             const st = data.status || data || {};
             const modelList = Array.isArray(st.models) ? st.models : [];
             const findModel = (id, legacyObj) => {
@@ -106,7 +111,15 @@
             const actionMode = st.action || 'quarantine';
             const enabledMode = st.enabled_mode || (st.enabled === false ? 'false' : 'auto');
             const enabled = st.active !== undefined ? Boolean(st.active) : (st.enabled !== false);
-            const failClosed = Boolean(st.fail_closed);
+            const failClosed = sb.prompt_guard_fail_closed !== undefined
+                ? Boolean(sb.prompt_guard_fail_closed)
+                : Boolean(st.fail_closed);
+            const scanWorkspaceCode = sb.prompt_guard_scan_workspace_code !== undefined
+                ? Boolean(sb.prompt_guard_scan_workspace_code)
+                : Boolean(st.scan_workspace_code);
+            const stage2Enabled = sb.untrusted_stage2_enabled !== undefined
+                ? Boolean(sb.untrusted_stage2_enabled)
+                : true;
             const maxChunks = Number(st.max_chunks || 32);
             const chunkBudget = Number(st.chunk_token_budget || 460);
             const maxSeqLen = Number(st.max_seq_len || 512);
@@ -114,6 +127,17 @@
             const licenseName = st.license || 'Meta Llama 4 Community License';
             const licenseUrl = st.license_url || 'https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE';
             const sourceNote = st.source_note || 'Primär: meta-llama/Llama-Prompt-Guard-2-{22M,86M} (mit HF_TOKEN); Fallback ohne Token: öffentlicher Safetensors-Mirror gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx.';
+
+            const sbOs = String(sb.os || 'unbekannt');
+            const sbBackend = String(sb.sandbox_backend || sb.backend || 'os');
+            const sbFsIso = Boolean(sb.filesystem_namespace_isolated);
+            const sbNetIso = Boolean(sb.network_namespace_isolated);
+            const sbWinWarn = (typeof sb.windows_standard_mode_warning === 'string' && sb.windows_standard_mode_warning.trim())
+                ? sb.windows_standard_mode_warning.trim()
+                : '';
+            const sbRecBackends = Array.isArray(sb.recommended_backends) && sb.recommended_backends.length
+                ? sb.recommended_backends.join(' / ')
+                : 'wsl_bwrap / docker';
 
             const renderVariantCard = (id, label, estSize, info) => {
                 const inst = Boolean(info.installed);
@@ -149,16 +173,46 @@
             const fcBadge = failClosed
                 ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">🔒 Fail-Closed AKTIV</span>`
                 : `<span class="badge-status" style="background:rgba(245,158,11,0.16); color:#fbbf24;">⚠ Fail-Open (Notice bei Chunk-Limit)</span>`;
+            const stage2Badge = stage2Enabled
+                ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">✔ Aktiv</span>`
+                : `<span class="badge-status" style="background:rgba(239,68,68,0.18); color:#f87171;">⚠ Deaktiviert</span>`;
+            const sbFsBadge = sbFsIso
+                ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">✔ FS-Namespace isoliert</span>`
+                : `<span class="badge-status" style="background:rgba(245,158,11,0.18); color:#fbbf24;">⚠ Keine FS-Namespace-Isolation</span>`;
+            const sbNetBadge = sbNetIso
+                ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">✔ Netzwerk isoliert</span>`
+                : `<span class="badge-status" style="background:rgba(245,158,11,0.18); color:#fbbf24;">⚠ Keine Netzwerk-Isolation</span>`;
+            const sbWarnBanner = sbWinWarn
+                ? `<div style="margin-top:0.55rem; padding:0.65rem 0.75rem; border-radius:8px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.12); color:#fcd34d; font-size:0.77rem; line-height:1.45;">
+                        <b>⚠ Windows-Standardmodus-Warnung:</b> ${escHtml(sbWinWarn)}<br>
+                        <span style="color:var(--text-secondary);">Empfehlung für autonome Shell-Ausführung nahe sensibler Host-Daten: <code>${escHtml(sbRecBackends)}</code>.</span>
+                   </div>`
+                : '';
 
             mount.innerHTML = `
+                <div class="card" style="border-left:4px solid ${sbWinWarn ? '#f59e0b' : (sbFsIso && sbNetIso ? '#22c55e' : '#38bdf8')};">
+                    <div class="card-row" style="flex-wrap:wrap; gap:0.6rem; align-items:flex-start;">
+                        <div class="card-info" style="flex:1; min-width:260px;">
+                            <div class="card-label">📦 Sandbox-Isolation (Shell-Ausführung) ${sbFsBadge} ${sbNetBadge}</div>
+                            <div class="card-hint">
+                                OS: <b>${escHtml(sbOs)}</b> · Aktives Backend: <code>${escHtml(sbBackend)}</code> · Dateisystem-Namespace: <b>${sbFsIso ? 'Ja' : 'Nein'}</b> · Netzwerk-Namespace: <b>${sbNetIso ? 'Ja' : 'Nein'}</b>
+                            </div>
+                            ${sbWarnBanner}
+                        </div>
+                        <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set permissions.sandbox_backend wsl_bwrap" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 wsl_bwrap CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set permissions.sandbox_backend docker" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 docker CLI</button>
+                        </div>
+                    </div>
+                </div>
                 <div class="card" style="border-left:4px solid ${enabled ? '#22c55e' : '#f59e0b'};">
                     <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
                         <div class="card-info">
                             <div class="card-label">Laufzeit-Konfiguration (Zero-Trust CLI-geschützt) ${fcBadge}</div>
                             <div class="card-hint">
-                                Modus: <b>${escHtml(enabledMode)}</b> · Aktiv: <b>${enabled ? 'Ja' : 'Nein'}</b> · Variante: <b>${escHtml(String(activeVariant).toUpperCase())}</b> · Schwelle: <b>${thresholdPct}%</b> · Aktion: <b>${escHtml(actionMode)}</b><br>
+                                Modus: <b>${escHtml(enabledMode)}</b> · Aktiv: <b>${enabled ? 'Ja' : 'Nein'}</b> · Variante: <b>${escHtml(String(activeVariant).toUpperCase())}</b> · Schwelle: <b>${thresholdPct}%</b> · Aktion: <b>${escHtml(actionMode)}</b> · Workspace-Code-Scan: <b>${scanWorkspaceCode ? 'Aktiv (Opt-in)' : 'Aus (Standard)'}</b><br>
                                 <b>Chunk-Limits:</b> Max. <b>${escHtml(maxChunks)} Chunks</b> × <b>${escHtml(chunkBudget)} Tokens</b> (Seq-Len ${escHtml(maxSeqLen)}, Strategie: <code>${escHtml(samplingStrategy)}</code> — Head 75% + Tail 25%). Bei Überschreitung wird automatisch ein sichtbarer <code>CHUNK-LIMIT NOTICE</code> bzw. im Fail-Closed-Modus eine Quarantäne der ungeprüften Mitte erzwungen.<br>
-                                Scope: <code>web_extract</code>, <code>web_search</code>, <code>x_search</code>, <code>browser_exec</code>, <code>cloud_browser</code>, <code>email_read</code>, <code>mcp__*</code>, fremde <code>fs_read</code>-Dateien &amp; Dokumente (<code>.txt/.md/.html/.xml/.eml/.csv/.pdf/.docx/.rst</code>). User-Prompts &amp; Workspace-Quellcode werden nie gescannt.
+                                Scope: <code>web_extract</code>, <code>web_search</code>, <code>x_search</code>, <code>browser_exec</code>, <code>cloud_browser</code>, <code>email_read</code>, <code>mcp__*</code>, fremde <code>fs_read</code>-Dateien &amp; Dokumente (<code>.txt/.md/.html/.xml/.eml/.csv/.pdf/.docx/.rst</code>). User-Prompts werden nie gescannt; Workspace-Quellcode nur bei explizitem Opt-in (<code>security.prompt_guard.scan_workspace_code=true</code>).
                             </div>
                         </div>
                         <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
@@ -181,10 +235,10 @@
                         </div>
                     </div>
                 </div>
-                <div class="card">
+                <div class="card" style="border-left:4px solid ${stage2Enabled ? '#22c55e' : '#ef4444'};">
                     <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
                         <div class="card-info">
-                            <div class="card-label">🛡️ Stage-2 Untrusted-Data Shield <span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">Aktiv (Standard)</span></div>
+                            <div class="card-label">🛡️ Stage-2 Untrusted-Data Shield ${stage2Badge}</div>
                             <div class="card-hint">Chirurgische Zeilen-Quarantäne + randomisierte Canary-Boundary-Tags + <code>TurnTaintTracker</code> Post-LLM-Output-Redaktion + Zero-Width/BiDi-Normalisierung. Schutzschlüssel sind gegen HTTP-Manipulation gesperrt (Änderung nur per CLI).</div>
                         </div>
                         <button type="button" class="btn-outline" data-cli-cmd="hermes security prompt-guard status" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 Status-CLI kopieren</button>

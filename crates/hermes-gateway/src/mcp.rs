@@ -972,6 +972,7 @@ impl McpManager {
         #[cfg(not(windows))]
         let mut command = std::process::Command::new(cmd);
 
+        hermes_tools::sanitize_std_child_env(&mut command);
         command
             .args(launch_args)
             .envs(env)

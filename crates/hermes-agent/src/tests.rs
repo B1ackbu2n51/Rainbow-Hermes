@@ -3723,8 +3723,8 @@ fn modularized_public_reexports_are_accessible_at_crate_root() {
         clean_generated_session_title("\"Refactor Plan\"").as_deref(),
         Some("Refactor Plan")
     );
-    let (mem, usr) = parse_memory_extraction_json(r#"{"memory":["Fakt A12345"],"user":[]}"#);
-    assert_eq!(mem, vec!["Fakt A12345"]);
+    let (mem, usr) = parse_memory_extraction_json(r#"{"memory":["Projekt Fakt: A12345"],"user":[]}"#);
+    assert_eq!(mem, vec!["Projekt Fakt: A12345"]);
     assert!(usr.is_empty());
 
     let mut cfgs = HashMap::new();
@@ -3925,6 +3925,7 @@ async fn memory_extractor_persists_facts_and_emits_event_respecting_toggle() -> 
         "Bitte merke dir Port 8808 fuer den Server.",
         "Verstanden, Port 8808.",
         false,
+        false,
         &[],
     );
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -3941,6 +3942,7 @@ async fn memory_extractor_persists_facts_and_emits_event_respecting_toggle() -> 
         "mock-model",
         "Bitte merke dir: der Server laeuft auf Port 8808.",
         "Notiert, der Server laeuft auf Port 8808.",
+        false,
         false,
         &[],
     );

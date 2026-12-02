@@ -62,14 +62,39 @@ impl StateDb {
     }
 
     pub fn search_messages_semantic(&self, query_vec: &[f32], limit: usize) -> Result<Vec<(i64, f32)>> {
+        self.search_messages_semantic_for_model(query_vec, None, limit)
+    }
+
+    pub fn search_messages_semantic_for_model(
+        &self,
+        query_vec: &[f32],
+        model: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, f32)>> {
         if query_vec.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let dims = query_vec.len() as i64;
+        let model_filter: Option<String> = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(
-            "SELECT message_id, dims, vector FROM message_embeddings WHERE dims = ?1",
-        )?;
-        let rows = stmt.query_map(params![query_vec.len() as i64], |row| {
+        let mut param_refs: Vec<&dyn rusqlite::ToSql> = vec![&dims];
+        let sql = if let Some(ref m) = model_filter {
+            param_refs.push(m);
+            "SELECT e.message_id, e.dims, e.vector \
+             FROM message_embeddings e \
+             JOIN messages m ON m.id = e.message_id \
+             WHERE e.dims = ?1 AND m.active = 1 AND e.model = ?2"
+        } else {
+            "SELECT e.message_id, e.dims, e.vector \
+             FROM message_embeddings e \
+             JOIN messages m ON m.id = e.message_id \
+             WHERE e.dims = ?1 AND m.active = 1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
             let id: i64 = row.get(0)?;
             let blob: Vec<u8> = row.get(2)?;
             Ok((id, blob))
@@ -96,7 +121,9 @@ impl StateDb {
         limit: usize,
     ) -> Result<Vec<FtsHit>> {
         let cap = limit.max(1);
-        let fts_hits = self.search_messages(query, (cap * 2) as i64).unwrap_or_default();
+        let fts_hits = self
+            .search_active_messages_with_roles(query, None, (cap * 2) as i64)
+            .unwrap_or_default();
         let Some(qvec) = query_vec.filter(|v| !v.is_empty()) else {
             return Ok(fts_hits.into_iter().take(cap).collect());
         };
@@ -197,6 +224,46 @@ mod tests {
         let hits = db.hybrid_search_messages("login session problem", Some(&[0.95, 0.05, 0.0]), 5)?;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].id, id1);
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_search_excludes_inactive_messages_and_filters_by_model() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("sem_s", "test", None)?;
+        let mk = |uid: &str, text: &str| Message {
+            id: uid.into(),
+            role: Role::User,
+            content: Some(text.into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let id_active_a = db.append_message("sem_s", &mk("m1", "active model a"))?;
+        let id_inactive_a = db.append_message("sem_s", &mk("m2", "rewound inactive"))?;
+        let id_active_b = db.append_message("sem_s", &mk("m3", "active model b"))?;
+
+        db.upsert_message_embedding(id_active_a, "embed-a", &[1.0, 0.0, 0.0])?;
+        db.upsert_message_embedding(id_inactive_a, "embed-a", &[1.0, 0.0, 0.0])?;
+        db.upsert_message_embedding(id_active_b, "embed-b", &[1.0, 0.0, 0.0])?;
+
+        db.conn.lock().execute(
+            "UPDATE messages SET active = 0 WHERE id = ?1",
+            params![id_inactive_a],
+        )?;
+
+        let all_active = db.search_messages_semantic(&[1.0, 0.0, 0.0], 10)?;
+        let ids: Vec<i64> = all_active.iter().map(|(id, _)| *id).collect();
+        assert!(ids.contains(&id_active_a));
+        assert!(ids.contains(&id_active_b));
+        assert!(!ids.contains(&id_inactive_a));
+
+        let model_a = db.search_messages_semantic_for_model(&[1.0, 0.0, 0.0], Some("embed-a"), 10)?;
+        assert_eq!(model_a.len(), 1);
+        assert_eq!(model_a[0].0, id_active_a);
         Ok(())
     }
 }
