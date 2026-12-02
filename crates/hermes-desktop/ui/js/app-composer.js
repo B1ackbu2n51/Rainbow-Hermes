@@ -3529,7 +3529,7 @@
                         : '';
                     if (f.cliOnly) {
                         const displayVal = f.type === 'boolean' ? (f.def ? 'aktiv (true)' : 'inaktiv (false)') : String(f.def ?? '');
-                        const cliCmd = `hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
+                        const cliCmd = `rusty_hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
                         if (f.key === 'security.prompt_guard.fail_closed' && window.HermesSecuritySettings) {
                             const cfgSnapshot = Object.assign({}, window.__configCache || {}, {
                                 'security.prompt_guard.fail_closed': (window.__configCache && window.__configCache['security.prompt_guard.fail_closed'] !== undefined)

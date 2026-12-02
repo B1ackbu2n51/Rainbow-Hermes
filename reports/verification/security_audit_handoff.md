@@ -7,9 +7,10 @@ Dieses Dokument ermöglicht es jedem anderen Coding-Agenten, die Behebung des un
 ## 1. Kernkontext & verbindliche Leitplanken
 
 - **Repository:** `C:\AI\Hermes_rust` (GitHub: `https://github.com/B1ackbu2n51/Rainbow-Hermes.git`, Branch: `main`)
-- **Aktuelle Version:** `0.4.1` (letzter Code-Commit `fd1b6bf94a`, Audit-Import-Commit `a12cd53b1e`)
+- **Aktuelle Version:** `0.4.2` (Release-Tag `v0.4.2` bei `31beaef535`, Zweites Audit eingecheckt bei `9f8a63a3cd`, aktiver Ziel-Release: `v0.4.3`)
 - **Primärquellen:**
-  - Original-Audit (unverändert lassen!): [`reports/verification/Rainbow-Hermes-Security-Audit.md`](./Rainbow-Hermes-Security-Audit.md)
+  - Erstes Original-Audit (unverändert): [`reports/verification/Rainbow-Hermes-Security-Audit.md`](./Rainbow-Hermes-Security-Audit.md) (100% abgeschlossen in `v0.4.2`)
+  - Zweites Original-Audit (unverändert, aktiver Zyklus 2): [`reports/verification/Rainbow-Hermes-Security-Audit-v0.4.2.md`](./Rainbow-Hermes-Security-Audit-v0.4.2.md) (`RH-A01`–`RH-A07`)
   - Lebender Fortschritts- & Begründungs-Tracker (nach **jedem** Einzelschritt aktualisieren!): [`reports/verification/security_audit.md`](./security_audit.md)
   - Dieses Übergabedokument (nach **jedem** Einzelschritt aktualisieren!): [`reports/verification/security_audit_handoff.md`](./security_audit_handoff.md)
 - **Zwingende Arbeitsregeln des Nutzers:**
@@ -96,8 +97,8 @@ Die Reihenfolge geht bewusst von kleinsten/risikoärmsten bis zu den größten O
   1. **RH-005 & RH-006:** Least-Privilege-Default — Stdio & HTTP MCP standardmäßig `read_only = true` (`--allow-write` / `mcp.server.allow_write=true` für Schreibtools), HTTP-MCP immer mit Pflicht-Auth, private Ressourcen (`MEMORY.md`, `USER.md`, `sessions*`) standardmäßig gesperrt (Opt-in per `--expose-private-resources` / `mcp.server.expose_private_resources=true`).
   2. **RH-001 & RH-007:** Gestuft nach `security.profile` — `standard`: Win32 Restricted-Token-Spawn (`CreateProcessAsUserW`) + `manual`-Approval-Floor für riskante Windows-`os`-Shell + Linux Landlock ABI v4 TCP-Sperre (`allow_network=false`); `strict`: harter Fail-Closed-Block ohne `wsl_bwrap`/`bwrap`/`docker`.
   3. **RH-002 & RH-003:** Zweistufig ohne Funktionsverlust — `PluginSandboxPolicy` (Job Object / Landlock / `bwrap` + isoliertes Work-Dir + Netzwerksperre ohne Manifest-Capability); `McpSecurityPolicy` mit Standard-Runtime-Allowlist (`node`/`npx`/`uvx`/`python`/`docker`) + Inline-Code-Egress-Scan + OS-Sandbox im `standard`-Profil und strikter expliziter Allowlist im `strict`-Profil.
-- **Status für Folge-Agenten (optionales Follow-up):**
-  - **Audit-Remediation 100% abgeschlossen (`RH-001`–`RH-007`, `SEC-701`–`SEC-710`, Ketten A/B/C).**
-  - Mögliche nächste Schritte bei Bedarf durch den Nutzer:
-    1. Version-Bump auf `v0.4.2`, signiertes Release-Build (`build.ps1` + Ed25519 `SHA256SUMS.txt.sig`) & Deployment nach `%LOCALAPPDATA%\Rusty_Hermes\bin`.
-    2. Externes Third-Party-Review des `unsafe`-Inventars (`reports/verification/unsafe-audit-v0.4.0.md` + neuer Win32 `CreateProcessAsUserW`- & Landlock-v4-Pfad).
+- **Status Zyklus 2 (`Rainbow-Hermes-Security-Audit-v0.4.2.md`, `RH-A01`–`RH-A07` + UX/Installer → `v0.4.3`):**
+  - **Schritt 0 (`9f8a63a3cd`):** `reports/verification/Rainbow-Hermes-Security-Audit-v0.4.2.md` unverändert eingecheckt & gepusht.
+  - **Schritt 1 (`UX-1`, fertig — Commit folgt):** Deutsche Approval-Erklärungen (`ApprovalExplanation` / `explain_approval_action` in `approval.rs` + `renderApprovalExplanationHtml` & Deduplizierung in `app-events.js` + `shell.rs`), alle UI-CLI-Buttons auf `rusty_hermes ...` korrigiert (`backend-hub.js`, `app-panels.js`, `app-composer.js`), `ui_controllers_test.mjs` PASS, `approval::tests` 19/19 PASS, Clippy 0 Warnungen.
+  - **Nächster offener Schritt:** **Schritt 2 (`RH-A01` + `RH-A07`)** — MCP-HTTP vollständige DNS-SSRF-Prüfung (`GuardrailConfig::check_url_with_dns`) + IP-Pinning (`resolve_to_addrs`) in `crates/hermes-gateway/src/mcp.rs` + `mcp.allow_private_urls` in `is_http_blocked_config_key`.
+  - **Danach:** Schritt 3 (`RH-A06`), Schritt 4 (`RH-A02` + `RH-A05`), Schritt 5 (`RH-A04`), Schritt 6 (`RH-A03`), Schritt 7 (`UX-2` Installer Security Setup Wizard), Schritt 8 (Volltest + signiertes `v0.4.3` Release + Deploy + Push).

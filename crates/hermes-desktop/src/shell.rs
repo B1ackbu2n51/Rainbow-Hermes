@@ -881,8 +881,10 @@ pub fn parse_attention_notification(frame: &str) -> AttentionNotification {
             "approval_pending" => {
                 let tool = v.get("tool_name").and_then(|s| s.as_str()).unwrap_or("tool");
                 let summary = v
-                    .get("input_summary")
+                    .get("explanation")
                     .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| v.get("input_summary").and_then(|s| s.as_str()))
                     .unwrap_or("Freigabe durch Nutzer erforderlich");
                 let risk_raw = v.get("risk_level").and_then(|s| s.as_str()).unwrap_or("medium");
                 let risk_lower = risk_raw.to_ascii_lowercase();

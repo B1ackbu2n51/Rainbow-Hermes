@@ -4026,6 +4026,33 @@ function loadController(ctx, filename) {
     assert.deepEqual(parentEl.removed, ['onclick']);
     assert.deepEqual(childEl.removed, ['onmouseover']);
     assert.deepEqual(grandChildEl.removed, ['onerror']);
+
+    // 31i. CLI copy buttons must invoke `rusty_hermes` (never stale `hermes `) and approval UI renders plain-German explanations without duplicating the command
+    {
+        const cliAuditJsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+        for (const file of cliAuditJsFiles) {
+            const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
+            assert.ok(
+                !/data-cli-cmd="hermes\s/.test(src),
+                `${file} must not emit stale data-cli-cmd="hermes ..." commands`
+            );
+            assert.ok(
+                !/`hermes\s+(?:config|security)\s/.test(src),
+                `${file} must not construct stale template CLI strings starting with "hermes "`
+            );
+            assert.ok(
+                !/cmd:\s*'hermes\s/.test(src),
+                `${file} must not define stale CLI engine commands starting with "hermes "`
+            );
+        }
+        const eventsSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+        assert.match(eventsSrc, /function renderApprovalExplanationHtml\(/, 'app-events.js must render approval explanations');
+        assert.match(eventsSrc, /function isDuplicateApprovalCommandPreview\(/, 'app-events.js must deduplicate command preview boxes');
+        const hubSrc = fs.readFileSync(path.join(jsDir, 'backend-hub.js'), 'utf8');
+        assert.match(hubSrc, /data-cli-cmd="rusty_hermes config set security\.prompt_guard\.fail_closed/, 'backend-hub.js must use rusty_hermes CLI for fail_closed');
+        assert.match(hubSrc, /data-cli-cmd="rusty_hermes config set permissions\.sandbox_backend wsl_bwrap"/, 'backend-hub.js must use rusty_hermes CLI for wsl_bwrap');
+        assert.match(hubSrc, /data-cli-cmd="rusty_hermes config set security\.profile strict"/, 'backend-hub.js must offer rusty_hermes strict profile CLI');
+    }
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

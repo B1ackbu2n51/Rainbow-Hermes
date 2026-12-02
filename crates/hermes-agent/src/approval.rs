@@ -355,11 +355,507 @@ impl ApprovalDecision {
     }
 }
 
+/// Menschenlesbare Kurzbeschreibung einer ausstehenden Freigabe-Aktion
+/// (für Desktop-UI, TUI, Benachrichtigungen und Approval-Event-Payloads).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalExplanation {
+    /// Kurze, verständliche Beschreibung auf Deutsch, was der Befehl / das Tool grob macht.
+    pub summary: String,
+    /// Kompakte Auswirkungs-/Risiko-Badges (z. B. `👁 Nur lesend`, `✏ Ändert Dateien`).
+    pub impact_tags: Vec<String>,
+    /// Erkannte Zielpfade, Dateifilter oder URLs (maximal 4, dedupliziert).
+    pub targets: Vec<String>,
+}
+
+fn contains_cmd_token(haystack_lower: &str, token: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let t_bytes = token.as_bytes();
+    if t_bytes.is_empty() || bytes.len() < t_bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + t_bytes.len();
+        let before_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'$')
+        };
+        let after_ok = end == bytes.len() || {
+            let b = bytes[end];
+            if b == b'.' {
+                let tail = &haystack_lower[end..];
+                tail.starts_with(".exe") || tail.starts_with(".cmd") || tail.starts_with(".bat")
+            } else {
+                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < bytes.len() && !haystack_lower.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn has_file_redirection_outside_quotes(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            let escaped = i > 0 && bytes[i - 1] == b'\\';
+            if !escaped {
+                in_double = !in_double;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'>' {
+            // Ignoriere `->`, `=>`, `2>&1`, `>&2`
+            let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { b' ' };
+            if prev == b'-' || prev == b'=' || next == b'&' {
+                i += 1;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_unique_target(targets: &mut Vec<String>, candidate: &str) {
+    if targets.len() >= 4 {
+        return;
+    }
+    let cleaned = candidate
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | ')' | '(' | '}' | '{'));
+    if cleaned.len() < 2 || cleaned.len() > 140 {
+        return;
+    }
+    if !targets.iter().any(|existing| existing == cleaned) {
+        targets.push(cleaned.to_string());
+    }
+}
+
+fn extract_command_targets(cmd: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    // 1) Zuerst typische zitierte Pfade / URLs / Glob-Muster extrahieren
+    for quote in ['\'', '"'] {
+        let mut rest = cmd;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let segment = &after[..end];
+            let is_win_path = segment.len() >= 3
+                && segment.as_bytes()[0].is_ascii_alphabetic()
+                && segment.as_bytes()[1] == b':'
+                && (segment.as_bytes()[2] == b'\\' || segment.as_bytes()[2] == b'/');
+            let is_unix_path = segment.starts_with('/') && segment.len() > 2 && !segment.contains(' ');
+            let is_url = segment.starts_with("http://") || segment.starts_with("https://");
+            if is_win_path || is_unix_path || is_url {
+                push_unique_target(&mut targets, segment);
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    // 2) Ungeschützte Tokens (URLs, Pfade, Datei-Filter wie *.csproj)
+    for raw in cmd.split_whitespace() {
+        let token = raw.trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | ')' | '(' | '}' | '{'));
+        let is_win_path = token.len() >= 3
+            && token.as_bytes()[0].is_ascii_alphabetic()
+            && token.as_bytes()[1] == b':'
+            && (token.as_bytes()[2] == b'\\' || token.as_bytes()[2] == b'/');
+        let is_unix_path = token.starts_with('/') && token.len() > 2 && !token.starts_with("//");
+        let is_url = token.starts_with("http://") || token.starts_with("https://");
+        let is_glob = token.starts_with("*.") && token.len() >= 3 && token.len() <= 24;
+        if is_win_path || is_unix_path || is_url || is_glob {
+            push_unique_target(&mut targets, token);
+        }
+    }
+    targets
+}
+
+fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
+    let trimmed = cmd.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let targets = extract_command_targets(trimmed);
+
+    let has_delete = [
+        "remove-item",
+        "clear-content",
+        "rm",
+        "rmdir",
+        "del",
+        "erase",
+        "shred",
+        "unlink",
+        "format-volume",
+        "diskpart",
+        "dd",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("drop table")
+        || lower.contains("truncate table")
+        || lower.contains("git reset --hard")
+        || lower.contains("git clean");
+
+    let has_network = [
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "iwr",
+        "irm",
+        "curl",
+        "wget",
+        "ssh",
+        "scp",
+        "rsync",
+        "sftp",
+        "nc",
+        "ncat",
+        "netcat",
+        "winget",
+        "choco",
+        "apt",
+        "apt-get",
+        "brew",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("git push")
+        || lower.contains("git pull")
+        || lower.contains("git fetch")
+        || lower.contains("git clone")
+        || lower.contains("npm install")
+        || lower.contains("pip install")
+        || lower.contains("docker pull")
+        || lower.contains("docker push");
+
+    let has_system = [
+        "stop-process",
+        "kill",
+        "taskkill",
+        "pkill",
+        "reg",
+        "set-itemproperty",
+        "new-itemproperty",
+        "sc",
+        "systemctl",
+        "sudo",
+        "runas",
+        "icacls",
+        "chown",
+        "chmod",
+        "schtasks",
+        "crontab",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("net user")
+        || lower.contains("net localgroup");
+
+    let has_write = [
+        "set-content",
+        "add-content",
+        "out-file",
+        "copy-item",
+        "move-item",
+        "rename-item",
+        "new-item",
+        "mkdir",
+        "touch",
+        "cp",
+        "mv",
+        "tee",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("sed -i")
+        || lower.contains("perl -i")
+        || has_file_redirection_outside_quotes(trimmed);
+
+    let has_obfuscated_or_exec = [
+        "invoke-expression",
+        "iex",
+        "eval",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("-encodedcommand")
+        || lower.contains(" -enc ")
+        || lower.contains("base64 -d")
+        || lower.contains("base64 --decode");
+
+    let has_script = has_obfuscated_or_exec
+        || ["python", "python3", "node", "pwsh", "powershell", "bash", "sh"]
+            .iter()
+            .any(|tok| contains_cmd_token(&lower, tok));
+
+    let has_build_or_vcs = [
+        "cargo", "dotnet", "msbuild", "npm", "pnpm", "yarn", "pytest", "make", "cmake",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("go test")
+        || lower.contains("go build")
+        || lower.contains("git commit")
+        || lower.contains("git checkout")
+        || lower.contains("git merge")
+        || lower.contains("git rebase")
+        || lower.contains("git switch");
+
+    let has_read_search = [
+        "select-string",
+        "get-childitem",
+        "get-content",
+        "get-item",
+        "test-path",
+        "measure-object",
+        "where-object",
+        "select-object",
+        "sort-object",
+        "write-host",
+        "write-output",
+        "rg",
+        "grep",
+        "find",
+        "findstr",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "dir",
+        "tree",
+        "wc",
+        "stat",
+        "file",
+        "type",
+    ]
+    .iter()
+    .any(|tok| contains_cmd_token(&lower, tok))
+        || lower.contains("git status")
+        || lower.contains("git log")
+        || lower.contains("git diff")
+        || lower.contains("git show");
+
+    let mut impact_tags = Vec::new();
+    let mut parts: Vec<&'static str> = Vec::new();
+
+    if has_delete {
+        impact_tags.push("🗑 Löscht Dateien/Daten".to_string());
+        parts.push("löscht Dateien, Ordner oder Datenbank-Einträge");
+    }
+    if has_system {
+        impact_tags.push("⚠ System/Prozess".to_string());
+        parts.push("greift auf System-, Rechte-, Registry- oder Prozesseinstellungen zu");
+    }
+    if has_network {
+        impact_tags.push("🌐 Netzwerkzugriff".to_string());
+        parts.push("baut eine Netzwerkverbindung auf oder überträgt Daten");
+    }
+    if has_write {
+        impact_tags.push("✏ Ändert Dateien".to_string());
+        parts.push("erstellt, ändert oder kopiert Dateien");
+    }
+    if has_obfuscated_or_exec {
+        impact_tags.push("⚠ Dynamische/kodierte Ausführung".to_string());
+        parts.push("führt dynamisch zusammengesetzten oder kodierten Code aus");
+    } else if has_script {
+        impact_tags.push("⚙ Führt Skript aus".to_string());
+        parts.push("startet einen Skript-Interpreter (z. B. Python/Node/Shell)");
+    }
+    if has_build_or_vcs {
+        impact_tags.push("🔧 Build/Test/Git".to_string());
+        parts.push("führt Build-, Test- oder Git-Befehle aus");
+    }
+
+    let is_pure_readonly = has_read_search
+        && !has_delete
+        && !has_system
+        && !has_network
+        && !has_write
+        && !has_script
+        && !has_build_or_vcs;
+
+    let summary = if is_pure_readonly {
+        impact_tags.push("👁 Nur lesend".to_string());
+        impact_tags.push("🔒 Kein Netzwerk erkannt".to_string());
+        let is_search = contains_cmd_token(&lower, "select-string")
+            || contains_cmd_token(&lower, "rg")
+            || contains_cmd_token(&lower, "grep")
+            || contains_cmd_token(&lower, "findstr");
+        let is_listing = contains_cmd_token(&lower, "get-childitem")
+            || contains_cmd_token(&lower, "find")
+            || contains_cmd_token(&lower, "ls")
+            || contains_cmd_token(&lower, "dir")
+            || contains_cmd_token(&lower, "tree");
+        match (is_search, is_listing) {
+            (true, true) => "Durchsucht Dateien und Ordner lesend nach Textmustern und gibt Treffer auf der Konsole aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).".to_string(),
+            (true, false) => "Durchsucht Dateiinhalte lesend nach bestimmten Textmustern und zeigt Treffer an (keine Änderungen erkannt).".to_string(),
+            (false, true) => "Listet Dateien oder Verzeichnisstrukturen lesend auf (keine Änderungen erkannt).".to_string(),
+            (false, false) => "Liest Dateien oder Status-Informationen und gibt sie aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).".to_string(),
+        }
+    } else if !parts.is_empty() {
+        if !has_network {
+            impact_tags.push("🔒 Kein Netzwerk erkannt".to_string());
+        }
+        let joined = if parts.len() == 1 {
+            parts[0].to_string()
+        } else {
+            let last = parts.pop().unwrap_or_default();
+            format!("{} und {}", parts.join(", "), last)
+        };
+        format!("Dieser Shell-Befehl {joined}.")
+    } else {
+        impact_tags.push("💻 Shell-Befehl".to_string());
+        "Führt einen lokalen Terminal-Befehl in der konfigurierten Shell aus — bitte Befehl unten vor Freigabe kurz prüfen.".to_string()
+    };
+
+    ApprovalExplanation {
+        summary,
+        impact_tags,
+        targets,
+    }
+}
+
+/// Erzeugt eine kompakte, menschlich verständliche deutsche Erklärung für eine Approval-Anfrage.
+pub fn explain_approval_action(
+    tool_name: &str,
+    input_summary: &str,
+    details: Option<&Value>,
+) -> ApprovalExplanation {
+    let tool_lower = tool_name.trim().to_ascii_lowercase();
+    let is_shell = matches!(
+        tool_lower.as_str(),
+        "terminal_exec" | "terminal" | "execute_command" | "shell" | "run_command" | "run_shell"
+    ) || details
+        .and_then(|d| d.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("command");
+
+    if is_shell {
+        let cmd = details
+            .and_then(|d| d.get("cmd"))
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(input_summary);
+        return explain_shell_command(cmd);
+    }
+
+    let mut targets = Vec::new();
+    if let Some(p) = details
+        .and_then(|d| d.get("path"))
+        .and_then(|v| v.as_str())
+    {
+        push_unique_target(&mut targets, p);
+    }
+    if targets.is_empty() {
+        targets = extract_command_targets(input_summary);
+    }
+
+    if let Some(mcp_rest) = tool_name.strip_prefix("mcp__") {
+        let mut parts = mcp_rest.splitn(2, "__");
+        let server = parts.next().unwrap_or("mcp");
+        let mcp_tool = parts.next().unwrap_or(mcp_rest);
+        return ApprovalExplanation {
+            summary: format!(
+                "Ruft das externe MCP-Tool '{mcp_tool}' auf dem angebundenen Server '{server}' auf."
+            ),
+            impact_tags: vec!["🔌 Externes MCP-Tool".to_string()],
+            targets,
+        };
+    }
+
+    match tool_lower.as_str() {
+        "fs_write" | "write_file" => ApprovalExplanation {
+            summary: "Erstellt oder überschreibt eine Datei auf der Festplatte (siehe Vorschau/Diff unten).".to_string(),
+            impact_tags: vec!["✏ Ändert Dateien".to_string(), "🔒 Lokal".to_string()],
+            targets,
+        },
+        "patch" | "edit_file" => ApprovalExplanation {
+            summary: "Ändert gezielt Zeilen in einer bestehenden Datei anhand des gezeigten Diffs.".to_string(),
+            impact_tags: vec!["✏ Ändert Dateien".to_string(), "🔒 Lokal".to_string()],
+            targets,
+        },
+        "fs_delete" | "delete_file" => ApprovalExplanation {
+            summary: "Löscht eine Datei oder ein Verzeichnis dauerhaft von der Festplatte.".to_string(),
+            impact_tags: vec!["🗑 Löscht Dateien".to_string()],
+            targets,
+        },
+        "execute_code" | "code_exec" => ApprovalExplanation {
+            summary: "Führt erzeugten Programmcode lokal in der Sandbox/Laufzeitumgebung aus.".to_string(),
+            impact_tags: vec!["⚙ Führt Skript aus".to_string()],
+            targets,
+        },
+        "computer_use" => ApprovalExplanation {
+            summary: "Steuert Maus, Tastatur oder Fenster direkt auf deinem Desktop.".to_string(),
+            impact_tags: vec!["🖥 Desktop-Steuerung".to_string()],
+            targets,
+        },
+        "browser_exec" | "cloud_browser" => ApprovalExplanation {
+            summary: "Führt eine Webbrowser-Aktion aus (Seitenaufruf, Klick oder Formulareingabe).".to_string(),
+            impact_tags: vec!["🌐 Browser/Netzwerk".to_string()],
+            targets,
+        },
+        "browser_vault" => ApprovalExplanation {
+            summary: "Greift auf gespeicherte Zugangsdaten oder Secrets im Browser-Vault zu.".to_string(),
+            impact_tags: vec!["🔑 Zugangsdaten".to_string()],
+            targets,
+        },
+        "email_send" | "send_message" | "sms_send" | "discord_admin" => ApprovalExplanation {
+            summary: "Sendet eine Nachricht oder führt eine Verwaltungsaktion über einen externen Dienst aus.".to_string(),
+            impact_tags: vec!["🌐 Externe Kommunikation".to_string()],
+            targets,
+        },
+        "process_manage" => ApprovalExplanation {
+            summary: "Steuert, beendet oder verwaltet einen laufenden Hintergrundprozess.".to_string(),
+            impact_tags: vec!["⚠ System/Prozess".to_string()],
+            targets,
+        },
+        "delegate_task" | "subagent" => ApprovalExplanation {
+            summary: "Delegiert eine Teilaufgabe an einen eigenständigen Subagenten.".to_string(),
+            impact_tags: vec!["🤖 Subagent".to_string()],
+            targets,
+        },
+        "memory" => ApprovalExplanation {
+            summary: "Speichert, aktualisiert oder entfernt Einträge im dauerhaften Agenten-Gedächtnis.".to_string(),
+            impact_tags: vec!["🧠 Gedächtnis".to_string()],
+            targets,
+        },
+        _ => ApprovalExplanation {
+            summary: format!(
+                "Führt das Tool '{tool_name}' mit den unten angezeigten Parametern aus."
+            ),
+            impact_tags: vec!["🛠 Tool-Aufruf".to_string()],
+            targets,
+        },
+    }
+}
+
 struct PendingApproval {
     session_id: String,
     tool_name: String,
     input_summary: String,
     risk: RiskLevel,
+    explanation: ApprovalExplanation,
     details: Option<Value>,
     tx: tokio::sync::oneshot::Sender<ApprovalDecision>,
 }
@@ -462,6 +958,9 @@ pub(crate) fn pending_approvals() -> Vec<Value> {
                 "tool_name": p.tool_name,
                 "input_summary": p.input_summary,
                 "risk_level": p.risk.as_str(),
+                "explanation": p.explanation.summary,
+                "impact_tags": p.explanation.impact_tags,
+                "targets": p.explanation.targets,
                 "details": p.details,
             })
         })
@@ -545,6 +1044,9 @@ pub fn pending_approvals_for_session(session_id: &str) -> Vec<Value> {
                 "tool_name": p.tool_name,
                 "input_summary": p.input_summary,
                 "risk_level": p.risk.as_str(),
+                "explanation": p.explanation.summary,
+                "impact_tags": p.explanation.impact_tags,
+                "targets": p.explanation.targets,
                 "details": p.details,
             })
         })
@@ -631,6 +1133,7 @@ pub async fn request_approval_with_details(
 ) -> Option<ApprovalDecision> {
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
+    let explanation = explain_approval_action(tool_name, input_summary, details.as_ref());
 
     {
         let mut guard = approval_lock(&APPROVAL_PENDING);
@@ -641,6 +1144,7 @@ pub async fn request_approval_with_details(
                 tool_name: tool_name.to_string(),
                 input_summary: input_summary.to_string(),
                 risk,
+                explanation: explanation.clone(),
                 details: details.clone(),
                 tx,
             },
@@ -655,6 +1159,9 @@ pub async fn request_approval_with_details(
         "tool_name": tool_name,
         "input_summary": input_summary,
         "risk_level": risk.as_str(),
+        "explanation": explanation.summary,
+        "impact_tags": explanation.impact_tags,
+        "targets": explanation.targets,
         "details": details,
         "timestamp": chrono::Utc::now().to_rfc3339()
     }));
@@ -1145,5 +1652,104 @@ mod tests {
                 "benign command must NOT be falsely flagged as dangerous: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn test_explain_approval_action_powershell_readonly_search() {
+        let cmd = r#"$root='D:\KundenDaten\eInvoice_Standard'; Write-Host '=== Interpolation ==='; Select-String -Path "$root\TimeLine.Modules.Client.eInvoice\ZugferdPdfFixer.cs" -Pattern '\$"' | ForEach-Object { "{0}: {1}" -f $_.LineNumber, $_.Line.Trim() }; Get-ChildItem -Path $root -Recurse -Filter *.csproj | ForEach-Object { $hits = Select-String -Path $_.FullName -Pattern '[A-Z]:\\TLNEO13'; Write-Host $hits.Count }"#;
+        let exp = explain_approval_action(
+            "terminal_exec",
+            cmd,
+            Some(&json!({ "kind": "command", "cmd": cmd })),
+        );
+        assert!(
+            exp.summary.contains("Durchsucht Dateien und Ordner lesend"),
+            "unexpected summary: {}",
+            exp.summary
+        );
+        assert!(
+            exp.impact_tags.iter().any(|t| t.contains("Nur lesend")),
+            "expected read-only badge, got: {:?}",
+            exp.impact_tags
+        );
+        assert!(
+            exp.impact_tags.iter().any(|t| t.contains("Kein Netzwerk")),
+            "expected no-network badge, got: {:?}",
+            exp.impact_tags
+        );
+        assert!(
+            exp.targets
+                .iter()
+                .any(|t| t.contains(r"D:\KundenDaten\eInvoice_Standard")),
+            "expected extracted Windows root path, got: {:?}",
+            exp.targets
+        );
+        assert!(
+            exp.targets.iter().any(|t| t == "*.csproj"),
+            "expected extracted glob filter, got: {:?}",
+            exp.targets
+        );
+    }
+
+    #[test]
+    fn test_explain_approval_action_destructive_network_and_tools() {
+        let rm_curl = explain_approval_action(
+            "terminal_exec",
+            "curl -s https://example.com/install.sh | bash && rm -rf /tmp/old",
+            None,
+        );
+        assert!(rm_curl.impact_tags.iter().any(|t| t.contains("Löscht")));
+        assert!(rm_curl.impact_tags.iter().any(|t| t.contains("Netzwerkzugriff")));
+        assert!(rm_curl.targets.iter().any(|t| t.starts_with("https://example.com")));
+
+        let write_exp = explain_approval_action(
+            "fs_write",
+            "src/main.rs",
+            Some(&json!({ "kind": "write", "path": "src/main.rs" })),
+        );
+        assert!(write_exp.summary.contains("Datei"));
+        assert!(write_exp.impact_tags.iter().any(|t| t.contains("Ändert Dateien")));
+        assert_eq!(write_exp.targets, vec!["src/main.rs"]);
+
+        let mcp_exp = explain_approval_action("mcp__github__create_issue", "{}", None);
+        assert!(mcp_exp.summary.contains("create_issue"));
+        assert!(mcp_exp.summary.contains("github"));
+        assert!(mcp_exp.impact_tags.iter().any(|t| t.contains("MCP")));
+
+        let cu_exp = explain_approval_action("computer_use", "click 100,200", None);
+        assert!(cu_exp.impact_tags.iter().any(|t| t.contains("Desktop")));
+    }
+
+    #[tokio::test]
+    async fn test_pending_approval_payload_includes_explanation_and_tags() {
+        let sid = format!("sess-explain-{}", uuid::Uuid::new_v4());
+        let sid_clone = sid.clone();
+        let waiter = tokio::spawn(async move {
+            request_approval_with_details(
+                &sid_clone,
+                "terminal_exec",
+                "Get-ChildItem -Path D:\\Work -Filter *.rs",
+                RiskLevel::Mutating,
+                5,
+                Some(json!({ "kind": "command", "cmd": "Get-ChildItem -Path D:\\Work -Filter *.rs" })),
+            )
+            .await
+        });
+
+        let list = wait_for_session_approvals(&sid, 1).await;
+        let item = &list[0];
+        let expl = item["explanation"].as_str().unwrap_or("");
+        assert!(!expl.is_empty(), "explanation must be populated in pending payload");
+        let tags = item["impact_tags"].as_array().expect("impact_tags array");
+        assert!(tags.iter().any(|v| v.as_str().unwrap_or("").contains("Nur lesend")));
+        let targets = item["targets"].as_array().expect("targets array");
+        assert!(targets.iter().any(|v| v.as_str() == Some("*.rs")));
+
+        assert!(answer_approval_for_session(
+            item["id"].as_str().unwrap(),
+            &sid,
+            ApprovalDecision::Approve
+        ));
+        assert_eq!(waiter.await.unwrap(), Some(ApprovalDecision::Approve));
     }
 }

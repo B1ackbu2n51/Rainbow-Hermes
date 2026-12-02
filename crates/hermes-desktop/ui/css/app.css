@@ -5035,6 +5035,105 @@ body.theme-light .todo-item-desc {
     color: #fbbf24;
     border: 1px solid rgba(245, 158, 11, 0.4);
 }
+.approval-explanation-box {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 7px;
+    padding: 0.45rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+    line-height: 1.42;
+    color: #e2e8f0;
+}
+.approval-explanation-text strong {
+    color: #7dd3fc;
+}
+.approval-impact-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+}
+.approval-impact-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.12rem 0.48rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    border: 1px solid transparent;
+}
+.approval-impact-tag.tag-safe {
+    background: rgba(34, 197, 94, 0.16);
+    color: #86efac;
+    border-color: rgba(34, 197, 94, 0.35);
+}
+.approval-impact-tag.tag-warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.38);
+}
+.approval-impact-tag.tag-danger {
+    background: rgba(239, 68, 68, 0.18);
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.42);
+}
+.approval-impact-tag.tag-neutral {
+    background: rgba(148, 163, 184, 0.15);
+    color: #cbd5e1;
+    border-color: rgba(148, 163, 184, 0.3);
+}
+.approval-targets-line {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+}
+.approval-targets-line code {
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 0.7rem;
+    padding: 0.08rem 0.35rem;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    color: #cbd5e1;
+}
+body.theme-light .approval-explanation-box {
+    background: #f0f9ff;
+    border-color: #bae6fd;
+    color: #0f172a;
+}
+body.theme-light .approval-explanation-text strong {
+    color: #0369a1;
+}
+body.theme-light .approval-impact-tag.tag-safe {
+    background: #dcfce7;
+    color: #166534;
+    border-color: #86efac;
+}
+body.theme-light .approval-impact-tag.tag-warn {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: #fcd34d;
+}
+body.theme-light .approval-impact-tag.tag-danger {
+    background: #fee2e2;
+    color: #991b1b;
+    border-color: #fca5a5;
+}
+body.theme-light .approval-impact-tag.tag-neutral {
+    background: #e2e8f0;
+    color: #334155;
+    border-color: #cbd5e1;
+}
+body.theme-light .approval-targets-line code {
+    background: #ffffff;
+    color: #0f172a;
+    border-color: #cbd5e1;
+}
 body.theme-light .chat-load-older-bar,
 body.theme-light .inline-approval-card {
     background: #f8fafc;

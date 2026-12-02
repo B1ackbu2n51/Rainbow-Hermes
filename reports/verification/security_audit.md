@@ -198,4 +198,32 @@
     - `hermes-dev-tools security-report`: **ALL GATES PASSED** (`AGENTS.md` `11.837 / 12.000`, `0` inline `on*=`, `0` mixed line endings)
     - `hermes-dev-tools alignment`: **19/19 PASS (`100.0%`, 7/7 Säulen)**
     - `hermes-dev-tools test-controller --verify-repro`: **36/36 PASS (`100.00%`, Reproducibility PASS)**
-  - **Ergebnis:** Alle **7/7 Audit-Findings (`RH-001`–`RH-007`)** sowie alle **10/10 Audit-Regressionstests (`SEC-701`–`SEC-710`)** und **Angriffsketten A/B/C** sind vollständig geschlossen, empirisch verifiziert und auf `origin/main` gepusht.
+  - **Ergebnis:** Alle **7/7 Audit-Findings (`RH-001`–`RH-007`)** sowie alle **10/10 Audit-Regressionstests (`SEC-701`–`SEC-710`)** und **Angriffsketten A/B/C** sind vollständig geschlossen, empirisch verifiziert und auf `origin/main` gepusht (`v0.4.2`, Commit `31beaef535`).
+
+---
+
+## 4. Zweiter Audit-Zyklus (`v0.4.2` → `v0.4.3`) — `Rainbow-Hermes-Security-Audit-v0.4.2.md` (`RH-A01` – `RH-A07`) + UX & Installer
+
+- **Zweites Referenz-Audit (unabhängiges Modell):** [`Rainbow-Hermes-Security-Audit-v0.4.2.md`](./Rainbow-Hermes-Security-Audit-v0.4.2.md) (SHA-256 `0B7506F67F100F802B128BA6EE10E0F91A0A5BAFCAEF9A79AC011000A378B24C`, im Repo ab Commit `9f8a63a3cd`)
+- **Zusätzliche Nutzeranforderungen:**
+  1. **Desktop-UI CLI-Buttons & Approval-Erklärung (UX-1):** Alle CLI-Kopier-/Start-Buttons in der Desktop-UI auf `rusty_hermes ...` korrigieren (statt veraltetem `hermes ...`) und bei Freigabeanfragen eine verständliche deutsche Kurz-Erklärung („Grob erklärt“ + Risiko-/Auswirkungs-Badges + betroffene Ziele) anzeigen sowie doppelte Befehlsanzeige vermeiden.
+  2. **Geführter Security-Setup-Wizard im Installer (UX-2):** Bei der Installation (`hermes-installer` Win32 GUI + Windows/Linux CLI) Host-Readiness prüfen (WSL2/`bwrap`, Docker/Podman, Linux Landlock ABI, Prompt Guard 2) und bei Einrichtung von `security.profile`, `security.prompt_guard.fail_closed`, `permissions.sandbox_backend` und optionaler WSL2-`bubblewrap`-Einrichtung führen.
+
+| ID | Prio | Schweregrad | Titel | Verifikation im Code (`v0.4.2`) | Status | Schritt / Commit |
+| :--- | :---: | :---: | :--- | :--- | :---: | :--- |
+| **UX-1** | P1 | UX / Security | Desktop-UI `rusty_hermes` CLI-Buttons + deutsche Approval-Erklärung | **Bestätigt** (`approval.rs`, `app-events.js`, `backend-hub.js`, `app-panels.js`, `app-composer.js`) | **Behoben & verifiziert** | Zyklus-2 Schritt 1 (pending commit) |
+| **RH-A01 / RH-A07** | P0 | HIGH / MEDIUM | MCP-HTTP URL-SSRF + DNS-Rebinding TOCTOU (fehlende IP-Pinning-Bindung) | **Bestätigt** (`crates/hermes-gateway/src/mcp.rs:814-852,1030-1108`) | Offen (Schritt 2) | — |
+| **RH-A06** | P1 | MEDIUM | MCP Command-Allowlist prüft nur Basename (`/tmp/attacker/python`) | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:212-226,336-345`) | Offen (Schritt 3) | — |
+| **RH-A02 / RH-A05** | P0 | HIGH / MEDIUM | Windows `ChildJobGuard` fail-open + Unix `setpgid`/`RLIMIT_AS`/`RLIMIT_NPROC` + `/dev` Landlock + `os.fork` | **Bestätigt** (`sandbox.rs`, `lib.rs`, `runtime.rs`, `mcp.rs`, `bridge_shim.py`) | Offen (Schritt 4) | — |
+| **RH-A04** | P0 | HIGH | `mcp.sandbox_backend` & `mcp.allow_network` werden bei Stdio-MCP nicht durchgesetzt | **Bestätigt** (`crates/hermes-gateway/src/mcp.rs:921-1003,1259-1325`) | Offen (Schritt 5) | — |
+| **RH-A03** | P0 | HIGH | Windows-Python-Plugins ohne Restricted Token + `ctypes.dlopen` Untrusted-DLL-Guard | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs`, `bridge_shim.py`, `sandbox.rs`) | Offen (Schritt 6) | — |
+| **UX-2** | P1 | UX / Security | Geführter Security-Setup-Wizard in `hermes-installer` (Win32 GUI + CLI) | **Bestätigt** (`crates/hermes-installer/src/{lib,main,gui}.rs`) | Offen (Schritt 7) | — |
+
+### Zyklus-2 Schritt 1 — Desktop-UI `rusty_hermes` CLI-Buttons & deutsche Approval-Erklärungen (`UX-1`)
+- **Problem (Nutzer-Screenshots):** (1) Die CLI-Kopier-Buttons in Einstellungen → Prompt Guard / Sandbox / Yolo / CLI-Engines kopierten `hermes config set ...` statt `rusty_hermes config set ...`, was auf Windows zu `CommandNotFoundException` führte. (2) Inline- und Overlay-Freigabekarten zeigten lange Shell-/PowerShell-Befehle **doppelt** und ohne leicht verständliche Erklärung, was der Befehl grob macht.
+- **Erweiterung (ohne Funktionsverlust):**
+  - `crates/hermes-agent/src/approval.rs`: `ApprovalExplanation` + `explain_approval_action()` für PowerShell/POSIX-Shell-Befehle (lesende Suche vs. Dateiänderung vs. Löschen vs. Netzwerk vs. System/Prozess vs. Skript/Obfuskation vs. Build/Git + Zielpfad-/URL-/Glob-Extraktion) sowie alle Nicht-Shell-Tools (`fs_write`, `patch`, `fs_delete`, `computer_use`, `browser_*`, `email_send`, `mcp__*`, `memory`, `delegate_task` u. a.); Felder `explanation`, `impact_tags`, `targets` in `pending_approvals`, `pending_approvals_for_session` und `approval_pending`-Events.
+  - `crates/hermes-desktop/ui/js/app-events.js` + `crates/hermes-desktop/ui/css/app.css`: `renderApprovalExplanationHtml()` (Box „💡 Grob erklärt:“ + farbkodierte Impact-Tags + „Betrifft:“-Ziele) + `isDuplicateApprovalCommandPreview()` verhindert doppelte Ausgabe desselben Shell-Befehls.
+  - `crates/hermes-desktop/src/shell.rs`: Desktop-Benachrichtigungen für `approval_pending` nutzen bevorzugt `explanation` (Fallback auf `input_summary`).
+  - `crates/hermes-desktop/ui/js/{backend-hub.js, app-panels.js, app-composer.js}`: Alle `hermes ...`-CLI-Kommandos auf `rusty_hermes ...` korrigiert + neue Kopier-Buttons für `rusty_hermes config set security.profile strict` und `rusty_hermes security audit`.
+- **Verifikation:** `ui_controllers_test.mjs` PASS (inkl. neuem Regressionscheck 31i gegen `hermes `-CLI-Strings), `hermes-agent approval::tests` **19/19 PASS**, `hermes-desktop parse_attention_notification` **1/1 PASS**, `cargo clippy -p hermes-agent -p hermes-desktop --all-targets -- -D warnings` **0 Warnungen**.

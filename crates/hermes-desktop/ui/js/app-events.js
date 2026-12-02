@@ -407,6 +407,42 @@
         }
 
         // ── Phase 2.6: Inline-Approvals (aktiver Tab) + Pending Requests Overlay ──────
+        function renderApprovalExplanationHtml(a) {
+            if (!a || typeof a !== "object") return "";
+            const summary = typeof a.explanation === "string" ? a.explanation.trim() : "";
+            const tags = Array.isArray(a.impact_tags) ? a.impact_tags.filter(t => typeof t === "string" && t.trim()) : [];
+            const targets = Array.isArray(a.targets) ? a.targets.filter(t => typeof t === "string" && t.trim()) : [];
+            if (!summary && tags.length === 0 && targets.length === 0) return "";
+
+            const tagHtml = tags.length > 0
+                ? `<div class="approval-impact-tags">${tags.map(t => {
+                    let tone = "tag-neutral";
+                    if (t.includes("Nur lesend") || t.includes("Kein Netzwerk") || t.includes("Lokal")) tone = "tag-safe";
+                    else if (t.includes("Löscht") || t.includes("Netzwerk") || t.includes("System") || t.includes("Dynamische") || t.includes("Zugangsdaten")) tone = "tag-danger";
+                    else if (t.includes("Ändert") || t.includes("Skript") || t.includes("Desktop") || t.includes("MCP")) tone = "tag-warn";
+                    return `<span class="approval-impact-tag ${tone}">${escapeHtml(t)}</span>`;
+                }).join("")}</div>`
+                : "";
+            const targetsHtml = targets.length > 0
+                ? `<div class="approval-targets-line"><span>Betrifft:</span> ${targets.map(t => `<code>${escapeHtml(t)}</code>`).join(" ")}</div>`
+                : "";
+            return `<div class="approval-explanation-box">
+                ${summary ? `<div class="approval-explanation-text"><strong>💡 Grob erklärt:</strong> ${escapeHtml(summary)}</div>` : ""}
+                ${tagHtml}
+                ${targetsHtml}
+            </div>`;
+        }
+
+        function isDuplicateApprovalCommandPreview(a) {
+            if (!a || !a.details || typeof a.details !== "object") return false;
+            if (a.details.kind !== "command" || typeof a.details.cmd !== "string") return false;
+            const detailCmd = a.details.cmd.trim();
+            if (!detailCmd) return false;
+            const summary = String(a.input_summary || "").trim();
+            if (!summary) return true;
+            return summary === detailCmd || detailCmd.startsWith(summary.replace(/…$/, ""));
+        }
+
         function renderApprovalDiffHtml(details) {
             if (!details || typeof details !== "object") return "";
             if ((details.kind === "diff" || details.kind === "write") && typeof details.diff === "string" && details.diff.trim()) {
@@ -691,12 +727,16 @@
                         const dangerCls = a.risk_level === "dangerous" ? " risk-dangerous" : "";
                         const aid = escapeHtml(String(a.id || ""));
                         const asid = escapeHtml(String(a.session_id || curSid || ""));
+                        const summaryHtml = isDuplicateApprovalCommandPreview(a)
+                            ? ""
+                            : `<div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>`;
                         return `<div class="inline-approval-card${dangerCls}" data-approval-id="${aid}" data-approval-session="${asid}">
                             <div class="inline-approval-header">
                                 <span>🔐 <strong>Freigabe erforderlich</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
                                 ${riskBadge}
                             </div>
-                            <div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
+                            ${renderApprovalExplanationHtml(a)}
+                            ${summaryHtml}
                             ${renderApprovalDiffHtml(a.details)}
                             <div class="pending-actions">
                                 <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>
@@ -732,10 +772,14 @@
                     const aid = escapeHtml(String(a.id || ""));
                     const asid = escapeHtml(String(a.session_id || ""));
                     const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${asid})</span>` : "";
+                    const summaryHtml = isDuplicateApprovalCommandPreview(a)
+                        ? ""
+                        : `<div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>`;
                     html += `<div class="pending-card" data-approval-id="${aid}" data-approval-session="${asid}">
                         <div class="pending-card-title">🔐 Freigabe erforderlich ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
-                        <div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>
+                        ${renderApprovalExplanationHtml(a)}
+                        ${summaryHtml}
                         ${renderApprovalDiffHtml(a.details)}
                         <div class="pending-actions">
                             <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>

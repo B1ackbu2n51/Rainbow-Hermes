@@ -1172,7 +1172,7 @@
                             </div>
                             <div style="display:flex; align-items:center; gap:0.45rem;">
                                 <label class="switch" style="opacity:0.55;"><input type="checkbox" id="gr-yolo-mode" disabled data-cli-only="true"><span class="slider"></span></label>
-                                <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="hermes config set security.yolo_mode true" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>
+                                <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="rusty_hermes config set security.yolo_mode true" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>
                             </div>
                         </div>
                     </div>

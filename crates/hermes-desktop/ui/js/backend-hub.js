@@ -161,7 +161,7 @@
                                 <button type="button" class="btn-send" style="font-size:0.78rem; padding:0.4rem 0.85rem;" data-pg-variant="${escAttr(id)}" data-on-click="window.HermesBackendHub.downloadPromptGuard(this.dataset.pgVariant, this)">
                                     ${inst ? '🔄 Prüfen / Neu laden' : `⬇ ${id.toUpperCase()} herunterladen`}
                                 </button>
-                                <button type="button" class="btn-outline" style="font-size:0.74rem;" data-cli-cmd="hermes config set security.prompt_guard.variant ${escAttr(id)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
+                                <button type="button" class="btn-outline" style="font-size:0.74rem;" data-cli-cmd="rusty_hermes config set security.prompt_guard.variant ${escAttr(id)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
                                     📋 CLI aktivieren
                                 </button>
                             </div>
@@ -200,8 +200,10 @@
                             ${sbWarnBanner}
                         </div>
                         <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set permissions.sandbox_backend wsl_bwrap" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 wsl_bwrap CLI</button>
-                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set permissions.sandbox_backend docker" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 docker CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend wsl_bwrap" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 wsl_bwrap CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend docker" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 docker CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set security.profile strict" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🛡 Strict-Profil CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes security audit" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🩺 Audit CLI</button>
                         </div>
                     </div>
                 </div>
@@ -216,8 +218,8 @@
                             </div>
                         </div>
                         <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set security.prompt_guard.fail_closed ${failClosed ? 'false' : 'true'}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🔒 Fail-Closed CLI</button>
-                            <button type="button" class="btn-outline" data-cli-cmd="hermes config set security.prompt_guard.max_chunks 64" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📏 Chunk-Limit CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set security.prompt_guard.fail_closed ${failClosed ? 'false' : 'true'}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🔒 Fail-Closed CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set security.prompt_guard.max_chunks 64" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📏 Chunk-Limit CLI</button>
                             <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.refreshPromptGuardPanel()">🔄 Aktualisieren</button>
                         </div>
                     </div>
@@ -241,7 +243,7 @@
                             <div class="card-label">🛡️ Stage-2 Untrusted-Data Shield ${stage2Badge}</div>
                             <div class="card-hint">Chirurgische Zeilen-Quarantäne + randomisierte Canary-Boundary-Tags + <code>TurnTaintTracker</code> Post-LLM-Output-Redaktion + Zero-Width/BiDi-Normalisierung. Schutzschlüssel sind gegen HTTP-Manipulation gesperrt (Änderung nur per CLI).</div>
                         </div>
-                        <button type="button" class="btn-outline" data-cli-cmd="hermes security prompt-guard status" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 Status-CLI kopieren</button>
+                        <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes security prompt-guard status" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 Status-CLI kopieren</button>
                     </div>
                 </div>
                 <div class="card">
@@ -1287,13 +1289,13 @@
             ]);
             const voices = Array.isArray(elRes.data.voices) ? elRes.data.voices : [];
             const cliEngines = [
-                { title: '🔥 Langzeit-Soak-Harness', desc: 'Mehrstündige/Multi-Profil-Belastungsprüfung mit Fault-Injection & SQLite WAL-Restarts.', cmd: 'hermes soak --max-turns 12' },
-                { title: '⚖️ 7-Säulen Alignment Gate', desc: 'Prüft SOUL, AGENTS, Memory, Tools, Security, Delegation und Multi-Agent-Regeln.', cmd: 'hermes alignment' },
-                { title: '🦞 OpenClaw Migration', desc: 'Migriert OpenClaw-Configs, Erinnerungen und Skills (mit skills_guard-Prüfung).', cmd: 'hermes claw migrate --dry-run' },
-                { title: '🎯 RL Environments & ShareGPT Export', desc: 'Listet eingebaute Offline-RL-Umgebungen und komprimiert/exportiert Trajektorien.', cmd: 'hermes rl list' },
-                { title: '📊 Batch & Eval Harness', desc: 'Führt JSONL-Aufgabenpakete aus und bewertet sie mit exact/substring/regex/json_keys.', cmd: 'hermes eval --help' },
-                { title: '🐾 Terminal Sprite Pets', desc: 'Multi-Protokoll Pixel-Pets (Unicode / Kitty / iTerm2 / Sixel).', cmd: 'hermes pets list' },
-                { title: '🩺 Lokales Diagnose-Bündel (Debug Share)', desc: 'Erstellt doppelt maskiertes Diagnose-Bündel lokal (ohne externen Upload).', cmd: 'hermes debug share' }
+                { title: '🔥 Langzeit-Soak-Harness', desc: 'Mehrstündige/Multi-Profil-Belastungsprüfung mit Fault-Injection & SQLite WAL-Restarts.', cmd: 'rusty_hermes soak --max-turns 12' },
+                { title: '⚖️ 7-Säulen Alignment Gate', desc: 'Prüft SOUL, AGENTS, Memory, Tools, Security, Delegation und Multi-Agent-Regeln.', cmd: 'rusty_hermes alignment' },
+                { title: '🦞 OpenClaw Migration', desc: 'Migriert OpenClaw-Configs, Erinnerungen und Skills (mit skills_guard-Prüfung).', cmd: 'rusty_hermes claw migrate --dry-run' },
+                { title: '🎯 RL Environments & ShareGPT Export', desc: 'Listet eingebaute Offline-RL-Umgebungen und komprimiert/exportiert Trajektorien.', cmd: 'rusty_hermes rl list' },
+                { title: '📊 Batch & Eval Harness', desc: 'Führt JSONL-Aufgabenpakete aus und bewertet sie mit exact/substring/regex/json_keys.', cmd: 'rusty_hermes eval --help' },
+                { title: '🐾 Terminal Sprite Pets', desc: 'Multi-Protokoll Pixel-Pets (Unicode / Kitty / iTerm2 / Sixel).', cmd: 'rusty_hermes pets list' },
+                { title: '🩺 Lokales Diagnose-Bündel (Debug Share)', desc: 'Erstellt doppelt maskiertes Diagnose-Bündel lokal (ohne externen Upload).', cmd: 'rusty_hermes debug share' }
             ];
 
             const engineCards = cliEngines.map((e) => `
