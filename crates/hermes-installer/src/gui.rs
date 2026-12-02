@@ -12,9 +12,9 @@ use std::sync::mpsc;
 use anyhow::Result;
 
 use crate::{
-    InstallConfig, InstallSummary, UninstallConfig, UninstallSummary, detect_ghidra_dir,
-    detect_graphify, detect_node, detect_python, detect_tshark, detect_voice_venv, perform_install,
-    perform_uninstall,
+    HostSecurityReadiness, InstallConfig, InstallSummary, UninstallConfig, UninstallSummary,
+    detect_ghidra_dir, detect_graphify, detect_node, detect_python, detect_tshark,
+    detect_voice_venv, perform_install, perform_uninstall, probe_host_security_readiness,
 };
 use hermes_installer::detect_prompt_guard_models;
 
@@ -120,6 +120,10 @@ const ID_CHK_GRAPHIFY: i32 = 114;
 const ID_CHK_PROMPT_GUARD: i32 = 115;
 const ID_CHK_PURGE_DATA: i32 = 116;
 const ID_BTN_UNINSTALL: i32 = 117;
+const ID_CHK_SEC_AUTO_SANDBOX: i32 = 118;
+const ID_CHK_SEC_FAIL_CLOSED: i32 = 119;
+const ID_CHK_SEC_STRICT: i32 = 120;
+const ID_CHK_SEC_WSL_BWRAP: i32 = 121;
 
 #[repr(C)]
 struct WndClassExW {
@@ -317,6 +321,7 @@ struct GuiState {
     prompt_guard_found: (bool, bool),
     tshark_found: Option<PathBuf>,
     ghidra_found: Option<PathBuf>,
+    security_readiness: HostSecurityReadiness,
     font_ui: Hfont,
     font_bold: Hfont,
     font_title: Hfont,
@@ -398,6 +403,10 @@ impl GuiState {
             ID_CHK_PROMPT_GUARD,
             ID_CHK_WIRESHARK,
             ID_CHK_GHIDRA,
+            ID_CHK_SEC_AUTO_SANDBOX,
+            ID_CHK_SEC_FAIL_CLOSED,
+            ID_CHK_SEC_STRICT,
+            ID_CHK_SEC_WSL_BWRAP,
             ID_CHK_PURGE_DATA,
             ID_BTN_INSTALL,
             ID_BTN_UNINSTALL,
@@ -489,14 +498,20 @@ unsafe fn browse_for_folder(owner: Hwnd, title: &str) -> Option<PathBuf> {
 }
 
 unsafe fn start_install_worker(hwnd: Hwnd) {
-    let (already_installing, default_dir) = {
+    let (already_installing, default_dir, can_setup_wsl_bwrap, can_strict) = {
         let ptr = unsafe { get_state_ptr(hwnd) };
         if ptr.is_null() {
             return;
         }
         // SAFETY: `ptr` is non-null from `GWLP_USERDATA`; borrow ends before any Win32 call.
         let state = unsafe { &*ptr };
-        (state.installing, state.default_dir.clone())
+        (
+            state.installing,
+            state.default_dir.clone(),
+            state.security_readiness.wsl2_available && !state.security_readiness.wsl_bwrap_available,
+            state.security_readiness.has_namespace_isolation()
+                || state.security_readiness.wsl2_available,
+        )
     };
     if already_installing {
         return;
@@ -515,6 +530,13 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         !h.is_null() && unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED
     };
 
+    let sec_auto_sandbox = is_checked(ID_CHK_SEC_AUTO_SANDBOX);
+    let sec_fail_closed = is_checked(ID_CHK_SEC_FAIL_CLOSED);
+    let sec_strict = can_strict && is_checked(ID_CHK_SEC_STRICT);
+    let sec_wsl_bwrap = can_setup_wsl_bwrap && is_checked(ID_CHK_SEC_WSL_BWRAP);
+    let skip_security_setup =
+        !sec_auto_sandbox && !sec_fail_closed && !sec_strict && !sec_wsl_bwrap;
+
     let cfg = InstallConfig {
         install_dir,
         state_root_override: None,
@@ -525,6 +547,12 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         with_graphify: is_checked(ID_CHK_GRAPHIFY),
         with_prompt_guard: is_checked(ID_CHK_PROMPT_GUARD),
         prompt_guard_variant: "86m".to_string(),
+        configure_sandbox: sec_auto_sandbox || sec_strict,
+        security_profile: Some(if sec_strict { "strict" } else { "standard" }.to_string()),
+        sandbox_backend: Some("auto".to_string()),
+        prompt_guard_fail_closed: sec_fail_closed,
+        setup_wsl_bwrap: sec_wsl_bwrap,
+        skip_security_setup,
         with_wireshark: is_checked(ID_CHK_WIRESHARK),
         with_ghidra: is_checked(ID_CHK_GHIDRA),
         no_extras: false,
@@ -706,30 +734,39 @@ unsafe extern "system" fn wnd_proc(
             };
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) };
 
-            let (
-                font_ui,
-                font_bold,
-                font_mono,
-                default_dir,
-                py_label,
-                py_found,
-                node_label,
-                node_found,
-                voice_label,
-                voice_found,
-                graphify_label,
-                graphify_found,
-                ws_label,
-                tshark_found,
-                gh_label,
-                ghidra_found,
-                pg_label,
-                pg86,
-                initial_purge_data,
-                initial_log,
-                uninstall_mode,
-                is_upgrade,
-            ) = {
+            struct CreateUiInit {
+                font_ui: Hfont,
+                font_bold: Hfont,
+                font_mono: Hfont,
+                default_dir: String,
+                py_label: String,
+                py_found: bool,
+                node_label: String,
+                node_found: bool,
+                voice_label: String,
+                voice_found: bool,
+                graphify_label: String,
+                graphify_found: bool,
+                ws_label: String,
+                tshark_found: bool,
+                gh_label: String,
+                ghidra_found: bool,
+                pg_label: String,
+                pg86: bool,
+                sec_status_line: String,
+                sec_auto_label: String,
+                sec_strict_label: String,
+                sec_strict_enabled: bool,
+                sec_wsl_label: String,
+                sec_wsl_enabled: bool,
+                sec_wsl_checked: bool,
+                initial_purge_data: bool,
+                initial_log: String,
+                uninstall_mode: bool,
+                is_upgrade: bool,
+            }
+
+            let ui = {
                 // SAFETY: `ptr` is valid and non-null; borrow ends before any Win32 control call.
                 let state = unsafe { &*ptr };
                 let py_label = if let Some((ref p, ref ver)) = state.python_found {
@@ -792,6 +829,43 @@ unsafe extern "system" fn wnd_proc(
                     "Llama Prompt Guard 2 (86M Safetensors, ~1,06 GB) für Web-/Dokument-Schutz laden"
                         .to_string()
                 };
+
+                let sr = &state.security_readiness;
+                let rec = sr.recommended_sandbox_backend();
+                let sec_status_line = sr.summary_line();
+                let sec_auto_label = format!(
+                    "Sandbox automatisch härten (Modus 'project' + stärkstes Backend: {rec})"
+                );
+                let sec_strict_enabled = sr.has_namespace_isolation() || sr.wsl2_available;
+                let sec_strict_label = if sec_strict_enabled {
+                    "Strict-Security-Profil aktivieren (Namespace-Sandbox + Fail-Closed Pflicht)"
+                        .to_string()
+                } else {
+                    "Strict-Security-Profil (benötigt WSL2+bubblewrap oder Docker)".to_string()
+                };
+                let (sec_wsl_label, sec_wsl_enabled, sec_wsl_checked) = if sr.wsl_bwrap_available {
+                    (
+                        "WSL2 + bubblewrap — bereits bereit (echte FS- & Netzwerk-Isolation ✔)"
+                            .to_string(),
+                        false,
+                        true,
+                    )
+                } else if sr.wsl2_available {
+                    (
+                        "WSL2 bubblewrap jetzt einrichten (empfohlen für echte FS-/Netzwerk-Isolation)"
+                            .to_string(),
+                        true,
+                        true,
+                    )
+                } else {
+                    (
+                        "WSL2 nicht erkannt — stärkere Isolation später via `wsl --install` oder Docker"
+                            .to_string(),
+                        false,
+                        false,
+                    )
+                };
+
                 let initial_log = if state.uninstall_mode {
                     format!(
                         "ℹ Deinstallationsmodus aktiv für: {}\r\nDeine Chats, Profile & Modelle ({}) bleiben standardmäßig erhalten.\r\nAuf \"Deinstallieren\" klicken, um Rusty Hermes zu entfernen.",
@@ -800,37 +874,45 @@ unsafe extern "system" fn wnd_proc(
                     )
                 } else if state.is_upgrade {
                     format!(
-                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\nAuf \"Aktualisieren\" klicken zum Updaten oder \"Deinstallieren\" zum Entfernen.",
-                        state.default_dir
+                        "ℹ Bestehende Installation erkannt in {}\r\nUpdate-Modus aktiv — Datenbank, Profile & Einstellungen bleiben erhalten.\r\n{}\r\nAuf \"Aktualisieren\" klicken zum Updaten oder \"Deinstallieren\" zum Entfernen.",
+                        state.default_dir, sec_status_line
                     )
                 } else {
-                    "Bereit zur Installation. Zielordner wählen und auf \"Installieren\" klicken."
-                        .to_string()
+                    format!(
+                        "Bereit zur Installation. Zielordner & Sicherheitsoptionen prüfen und auf \"Installieren\" klicken.\r\n{sec_status_line}"
+                    )
                 };
-                (
-                    state.font_ui,
-                    state.font_bold,
-                    state.font_mono,
-                    state.default_dir.clone(),
+                CreateUiInit {
+                    font_ui: state.font_ui,
+                    font_bold: state.font_bold,
+                    font_mono: state.font_mono,
+                    default_dir: state.default_dir.clone(),
                     py_label,
-                    state.python_found.is_some(),
+                    py_found: state.python_found.is_some(),
                     node_label,
-                    state.node_found.is_some(),
+                    node_found: state.node_found.is_some(),
                     voice_label,
-                    state.voice_found.is_some(),
+                    voice_found: state.voice_found.is_some(),
                     graphify_label,
-                    state.graphify_found.is_some(),
+                    graphify_found: state.graphify_found.is_some(),
                     ws_label,
-                    state.tshark_found.is_some(),
+                    tshark_found: state.tshark_found.is_some(),
                     gh_label,
-                    state.ghidra_found.is_some(),
+                    ghidra_found: state.ghidra_found.is_some(),
                     pg_label,
                     pg86,
-                    state.initial_purge_data,
+                    sec_status_line,
+                    sec_auto_label,
+                    sec_strict_label,
+                    sec_strict_enabled,
+                    sec_wsl_label,
+                    sec_wsl_enabled,
+                    sec_wsl_checked,
+                    initial_purge_data: state.initial_purge_data,
                     initial_log,
-                    state.uninstall_mode,
-                    state.is_upgrade,
-                )
+                    uninstall_mode: state.uninstall_mode,
+                    is_upgrade: state.is_upgrade,
+                }
             };
 
             let h_inst = unsafe { GetModuleHandleW(null()) };
@@ -845,25 +927,25 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     0,
                     20,
-                    88,
+                    84,
                     300,
                     20,
                     0,
-                    font_bold,
+                    ui.font_bold,
                 );
                 create_control(
                     hwnd,
                     h_inst,
                     "EDIT",
-                    &default_dir,
+                    &ui.default_dir,
                     ES_AUTOHSCROLL | WS_TABSTOP,
                     WS_EX_CLIENTEDGE,
                     20,
-                    112,
+                    106,
                     442,
                     26,
                     ID_EDIT_DIR,
-                    font_ui,
+                    ui.font_ui,
                 );
                 create_control(
                     hwnd,
@@ -873,11 +955,11 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    111,
+                    105,
                     110,
                     28,
                     ID_BTN_BROWSE,
-                    font_ui,
+                    ui.font_ui,
                 );
 
                 // Optionen
@@ -889,11 +971,11 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     0,
                     20,
-                    152,
+                    142,
                     300,
                     20,
                     0,
-                    font_bold,
+                    ui.font_bold,
                 );
 
                 let chk_shortcut = create_control(
@@ -904,11 +986,11 @@ unsafe extern "system" fn wnd_proc(
                     BS_AUTOCHECKBOX | WS_TABSTOP,
                     0,
                     22,
-                    174,
+                    164,
                     540,
                     22,
                     ID_CHK_SHORTCUT,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_shortcut, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -916,15 +998,15 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &py_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if py_found { WS_DISABLED } else { 0 },
+                    &ui.py_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.py_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    198,
+                    186,
                     558,
                     22,
                     ID_CHK_PYTHON,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_py, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -932,15 +1014,15 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &node_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if node_found { WS_DISABLED } else { 0 },
+                    &ui.node_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.node_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    222,
+                    208,
                     558,
                     22,
                     ID_CHK_NODE,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_node, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -948,15 +1030,15 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &voice_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if voice_found { WS_DISABLED } else { 0 },
+                    &ui.voice_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.voice_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    246,
+                    230,
                     558,
                     22,
                     ID_CHK_VOICE,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_voice, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -964,15 +1046,15 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &graphify_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if graphify_found { WS_DISABLED } else { 0 },
+                    &ui.graphify_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.graphify_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    270,
+                    252,
                     558,
                     22,
                     ID_CHK_GRAPHIFY,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_graphify, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -980,17 +1062,17 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &ws_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if tshark_found { WS_DISABLED } else { 0 },
+                    &ui.ws_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.tshark_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    294,
+                    274,
                     558,
                     22,
                     ID_CHK_WIRESHARK,
-                    font_ui,
+                    ui.font_ui,
                 );
-                if tshark_found {
+                if ui.tshark_found {
                     SendMessageW(chk_ws, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
@@ -998,17 +1080,17 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &gh_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if ghidra_found { WS_DISABLED } else { 0 },
+                    &ui.gh_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.ghidra_found { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    318,
+                    296,
                     558,
                     22,
                     ID_CHK_GHIDRA,
-                    font_ui,
+                    ui.font_ui,
                 );
-                if ghidra_found {
+                if ui.ghidra_found {
                     SendMessageW(chk_gh, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
@@ -1016,17 +1098,116 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    &pg_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP | if pg86 { WS_DISABLED } else { 0 },
+                    &ui.pg_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP | if ui.pg86 { WS_DISABLED } else { 0 },
                     0,
                     22,
-                    342,
+                    318,
                     558,
                     22,
                     ID_CHK_PROMPT_GUARD,
-                    font_ui,
+                    ui.font_ui,
                 );
                 SendMessageW(chk_pg, BM_SETCHECK, BST_CHECKED, 0);
+
+                // Geführte Sicherheits- & Sandbox-Einrichtung (UX-2)
+                create_control(
+                    hwnd,
+                    h_inst,
+                    "STATIC",
+                    "Sicherheit & Sandbox (geführte Einrichtung):",
+                    0,
+                    0,
+                    20,
+                    348,
+                    420,
+                    20,
+                    0,
+                    ui.font_bold,
+                );
+                create_control(
+                    hwnd,
+                    h_inst,
+                    "STATIC",
+                    &ui.sec_status_line,
+                    0,
+                    0,
+                    22,
+                    368,
+                    558,
+                    20,
+                    0,
+                    ui.font_ui,
+                );
+
+                let chk_sec_auto = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    &ui.sec_auto_label,
+                    BS_AUTOCHECKBOX | WS_TABSTOP,
+                    0,
+                    22,
+                    390,
+                    558,
+                    22,
+                    ID_CHK_SEC_AUTO_SANDBOX,
+                    ui.font_ui,
+                );
+                SendMessageW(chk_sec_auto, BM_SETCHECK, BST_CHECKED, 0);
+
+                let chk_sec_fc = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    "Prompt Guard Fail-Closed aktivieren (blockiert unsichere/defekte Scans)",
+                    BS_AUTOCHECKBOX | WS_TABSTOP,
+                    0,
+                    22,
+                    412,
+                    558,
+                    22,
+                    ID_CHK_SEC_FAIL_CLOSED,
+                    ui.font_ui,
+                );
+                SendMessageW(chk_sec_fc, BM_SETCHECK, BST_CHECKED, 0);
+
+                create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    &ui.sec_strict_label,
+                    BS_AUTOCHECKBOX
+                        | WS_TABSTOP
+                        | if ui.sec_strict_enabled { 0 } else { WS_DISABLED },
+                    0,
+                    22,
+                    434,
+                    558,
+                    22,
+                    ID_CHK_SEC_STRICT,
+                    ui.font_ui,
+                );
+
+                let chk_sec_wsl = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    &ui.sec_wsl_label,
+                    BS_AUTOCHECKBOX
+                        | WS_TABSTOP
+                        | if ui.sec_wsl_enabled { 0 } else { WS_DISABLED },
+                    0,
+                    22,
+                    456,
+                    558,
+                    22,
+                    ID_CHK_SEC_WSL_BWRAP,
+                    ui.font_ui,
+                );
+                if ui.sec_wsl_checked {
+                    SendMessageW(chk_sec_wsl, BM_SETCHECK, BST_CHECKED, 0);
+                }
 
                 let chk_purge = create_control(
                     hwnd,
@@ -1036,13 +1217,13 @@ unsafe extern "system" fn wnd_proc(
                     BS_AUTOCHECKBOX | WS_TABSTOP,
                     0,
                     22,
-                    368,
+                    486,
                     558,
                     22,
                     ID_CHK_PURGE_DATA,
-                    font_ui,
+                    ui.font_ui,
                 );
-                if initial_purge_data {
+                if ui.initial_purge_data {
                     SendMessageW(chk_purge, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
@@ -1055,7 +1236,7 @@ unsafe extern "system" fn wnd_proc(
                     PBS_SMOOTH,
                     0,
                     20,
-                    398,
+                    514,
                     560,
                     20,
                     ID_PROGRESS,
@@ -1067,15 +1248,15 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     h_inst,
                     "EDIT",
-                    &initial_log,
+                    &ui.initial_log,
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
-                    424,
+                    540,
                     560,
-                    122,
+                    114,
                     ID_EDIT_LOG,
-                    font_mono,
+                    ui.font_mono,
                 );
 
                 // Buttons unten
@@ -1087,11 +1268,11 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     20,
-                    558,
+                    666,
                     164,
                     32,
                     ID_BTN_LAUNCH,
-                    font_bold,
+                    ui.font_bold,
                 );
                 ShowWindow(btn_launch, SW_HIDE);
 
@@ -1100,24 +1281,24 @@ unsafe extern "system" fn wnd_proc(
                     h_inst,
                     "BUTTON",
                     "Deinstallieren",
-                    if uninstall_mode {
+                    if ui.uninstall_mode {
                         BS_DEFPUSHBUTTON | WS_TABSTOP
                     } else {
                         BS_PUSHBUTTON | WS_TABSTOP
                     },
                     0,
                     196,
-                    558,
+                    666,
                     126,
                     32,
                     ID_BTN_UNINSTALL,
-                    if uninstall_mode { font_bold } else { font_ui },
+                    if ui.uninstall_mode { ui.font_bold } else { ui.font_ui },
                 );
-                if !is_upgrade && !uninstall_mode {
+                if !ui.is_upgrade && !ui.uninstall_mode {
                     EnableWindow(btn_uninstall, 0);
                 }
 
-                let install_btn_label = if is_upgrade {
+                let install_btn_label = if ui.is_upgrade {
                     "Aktualisieren"
                 } else {
                     "Installieren"
@@ -1127,20 +1308,20 @@ unsafe extern "system" fn wnd_proc(
                     h_inst,
                     "BUTTON",
                     install_btn_label,
-                    if uninstall_mode {
+                    if ui.uninstall_mode {
                         BS_PUSHBUTTON | WS_TABSTOP
                     } else {
                         BS_DEFPUSHBUTTON | WS_TABSTOP
                     },
                     0,
                     330,
-                    558,
+                    666,
                     132,
                     32,
                     ID_BTN_INSTALL,
-                    if uninstall_mode { font_ui } else { font_bold },
+                    if ui.uninstall_mode { ui.font_ui } else { ui.font_bold },
                 );
-                if uninstall_mode {
+                if ui.uninstall_mode {
                     ShowWindow(btn_install, SW_HIDE);
                 }
                 create_control(
@@ -1151,11 +1332,11 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    558,
+                    666,
                     110,
                     32,
                     ID_BTN_CLOSE,
-                    font_ui,
+                    ui.font_ui,
                 );
             }
             0
@@ -1523,6 +1704,7 @@ pub(crate) fn run_gui_installer(
         prompt_guard_found: detect_prompt_guard_models(state_root),
         tshark_found: detect_tshark(),
         ghidra_found: detect_ghidra_dir(state_root),
+        security_readiness: probe_host_security_readiness(state_root),
         font_ui: unsafe { CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, segoe.as_ptr()) },
         font_bold: unsafe { CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, segoe.as_ptr()) },
         font_title: unsafe { CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, segoe.as_ptr()) },
@@ -1539,11 +1721,11 @@ pub(crate) fn run_gui_installer(
     };
 
     let win_w = 616;
-    let win_h = 656;
+    let win_h = 752;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((scr_w - win_w) / 2).max(40);
-    let pos_y = ((scr_h - win_h) / 2).max(40);
+    let pos_y = ((scr_h - win_h) / 2).max(8);
 
     let style = WS_OVERLAPPEDWINDOW & !(WS_MAXIMIZEBOX | WS_THICKFRAME);
     let hwnd = unsafe {

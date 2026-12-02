@@ -4,12 +4,13 @@
 //! touch `%LOCALAPPDATA%`, `Program Files`, user Desktop, or live registry/home state.
 
 use hermes_installer::{
-    APP_VERSION, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256, backup_modified_state_file,
-    canonicalize_install_dir, cleanup_stale_old_binaries, cli_bin_name, compute_sha256_hex,
-    desktop_bin_name, ensure_no_symlink_components, escape_ps_single_quoted,
-    extract_exe_from_command_line, graphify_venv_bin, install_binaries_atomic,
-    install_timestamp_tag, is_symlink_or_reparse_meta, is_valid_existing_install_dir,
-    is_valid_sha256_hex, make_reinstall_backup_dir, parse_args, parse_node_version_output,
+    APP_VERSION, HostSecurityReadiness, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
+    SecuritySetupPlan, backup_modified_state_file, canonicalize_install_dir,
+    cleanup_stale_old_binaries, cli_bin_name, compute_sha256_hex, desktop_bin_name,
+    ensure_no_symlink_components, escape_ps_single_quoted, extract_exe_from_command_line,
+    graphify_venv_bin, install_binaries_atomic, install_timestamp_tag, is_symlink_or_reparse_meta,
+    is_valid_existing_install_dir, is_valid_sha256_hex, make_reinstall_backup_dir,
+    normalize_sandbox_backend, normalize_security_profile, parse_args, parse_node_version_output,
     parse_shasums256_entry, render_linux_desktop_entry, sanitize_desktop_field,
     should_overwrite_on_reinstall, should_skip_bundled_artifact, state_dest,
     strip_windows_verbatim_prefix, upsert_shell_path_block, validate_remote_server_url,
@@ -1191,4 +1192,163 @@ fn cli_binary_version_and_invalid_remote_token_exit_safely() {
         !bad_tok.status.success(),
         "invalid remote token must fail closed with non-zero exit"
     );
+}
+
+// ============================================================================
+// Section 8: Guided Security Setup Wizard (UX-2)
+// ============================================================================
+
+#[test]
+fn ux2_parse_args_handles_guided_security_setup_flags() {
+    let a = parse_args(&str_args(&[
+        "hermes-installer.exe",
+        "--security-profile",
+        "strict",
+        "--sandbox-backend",
+        "wsl-bwrap",
+        "--prompt-guard-fail-closed",
+        "--setup-wsl-bwrap",
+    ]));
+    assert_eq!(a.security_profile.as_deref(), Some("strict"));
+    assert_eq!(a.sandbox_backend.as_deref(), Some("wsl_bwrap"));
+    assert!(a.prompt_guard_fail_closed);
+    assert!(a.setup_wsl_bwrap);
+    assert!(!a.no_security_setup);
+
+    let b = parse_args(&str_args(&[
+        "hermes-installer",
+        "--security-profile=enterprise",
+        "--sandbox-backend=bubblewrap",
+        "--no-security-setup",
+    ]));
+    assert_eq!(b.security_profile.as_deref(), Some("strict"));
+    assert_eq!(b.sandbox_backend.as_deref(), Some("bwrap"));
+    assert!(b.no_security_setup);
+
+    assert_eq!(normalize_security_profile("paranoid"), "strict");
+    assert_eq!(normalize_security_profile("unknown"), "standard");
+    assert_eq!(normalize_sandbox_backend("docker"), "docker");
+    assert_eq!(normalize_sandbox_backend("bogus"), "auto");
+}
+
+#[test]
+fn ux2_host_security_readiness_recommends_strongest_backend_per_platform() {
+    let win_wsl = HostSecurityReadiness {
+        os: "windows".to_string(),
+        wsl2_available: true,
+        wsl_bwrap_available: true,
+        bwrap_available: false,
+        docker_available: true,
+        podman_available: false,
+        landlock_available: false,
+        prompt_guard_22m_installed: false,
+        prompt_guard_86m_installed: true,
+    };
+    assert_eq!(win_wsl.recommended_sandbox_backend(), "wsl_bwrap");
+    assert!(win_wsl.has_namespace_isolation());
+    assert!(win_wsl.summary_line().contains("WSL2+bwrap"));
+    assert!(win_wsl.summary_line().contains("Empfehlung: wsl_bwrap"));
+
+    let win_docker = HostSecurityReadiness {
+        wsl_bwrap_available: false,
+        ..win_wsl.clone()
+    };
+    assert_eq!(win_docker.recommended_sandbox_backend(), "docker");
+    assert!(win_docker.has_namespace_isolation());
+    assert!(win_docker.summary_line().contains("bwrap fehlt"));
+
+    let win_os_only = HostSecurityReadiness {
+        wsl2_available: false,
+        docker_available: false,
+        prompt_guard_86m_installed: false,
+        ..win_docker
+    };
+    assert_eq!(win_os_only.recommended_sandbox_backend(), "os");
+    assert!(!win_os_only.has_namespace_isolation());
+
+    let linux_bwrap = HostSecurityReadiness {
+        os: "linux".to_string(),
+        wsl2_available: false,
+        wsl_bwrap_available: false,
+        bwrap_available: true,
+        docker_available: true,
+        podman_available: false,
+        landlock_available: true,
+        prompt_guard_22m_installed: true,
+        prompt_guard_86m_installed: false,
+    };
+    assert_eq!(linux_bwrap.recommended_sandbox_backend(), "bwrap");
+    assert!(linux_bwrap.has_namespace_isolation());
+    assert!(linux_bwrap.summary_line().contains("Landlock"));
+    assert!(linux_bwrap.summary_line().contains("Empfehlung: bwrap"));
+}
+
+#[test]
+fn ux2_security_setup_plan_prevents_offline_or_os_bricking_and_uses_rusty_hermes_cli() {
+    let win_os_offline = HostSecurityReadiness {
+        os: "windows".to_string(),
+        wsl2_available: false,
+        wsl_bwrap_available: false,
+        bwrap_available: false,
+        docker_available: false,
+        podman_available: false,
+        landlock_available: false,
+        prompt_guard_22m_installed: false,
+        prompt_guard_86m_installed: false,
+    };
+    let strict_plan = SecuritySetupPlan {
+        configure_sandbox: true,
+        profile: "strict".to_string(),
+        sandbox_backend: "auto".to_string(),
+        prompt_guard_fail_closed: true,
+        setup_wsl_bwrap: false,
+        windows_restricted_token: true,
+    };
+
+    // Strict requested on OS-only host without Prompt Guard weights -> safe downgrade + actionable hints
+    let (eff_prof, prof_warn) = strict_plan.effective_profile(&win_os_offline);
+    assert_eq!(eff_prof, "standard");
+    assert!(prof_warn.as_deref().is_some_and(|w| w.contains("rusty_hermes config set security.profile strict")));
+
+    let (eff_fc, fc_warn) = strict_plan.effective_fail_closed(&win_os_offline);
+    assert!(!eff_fc);
+    assert!(fc_warn.as_deref().is_some_and(|w| w.contains("rusty_hermes security prompt-guard download")));
+
+    let pairs_offline = strict_plan.config_pairs(&win_os_offline);
+    assert!(pairs_offline.contains(&("permissions.sandbox_mode", "project".to_string())));
+    assert!(pairs_offline.contains(&("permissions.sandbox_backend", "os".to_string())));
+    assert!(pairs_offline.contains(&("permissions.windows_restricted_token", "true".to_string())));
+    assert!(pairs_offline.contains(&("security.profile", "standard".to_string())));
+    assert!(pairs_offline.contains(&("security.prompt_guard.fail_closed", "false".to_string())));
+    assert!(!pairs_offline.iter().any(|(k, _)| *k == "mcp.sandbox_backend"));
+
+    let report = strict_plan
+        .format_security_setup_report(&win_os_offline, pairs_offline.len(), None)
+        .join("\n");
+    assert!(report.contains("rusty_hermes security audit"));
+    assert!(report.contains("rusty_hermes config set permissions.sandbox_backend wsl_bwrap"));
+    assert!(
+        !report.contains("`hermes ") && !report.contains(": hermes "),
+        "Report must never suggest stale `hermes` CLI binary name: {report}"
+    );
+
+    // Same strict plan on Windows host with WSL2+bwrap & Prompt Guard 2 86M -> full strict + MCP sandbox
+    let win_ready = HostSecurityReadiness {
+        wsl2_available: true,
+        wsl_bwrap_available: true,
+        prompt_guard_86m_installed: true,
+        ..win_os_offline
+    };
+    let (eff_prof_ok, prof_warn_ok) = strict_plan.effective_profile(&win_ready);
+    assert_eq!(eff_prof_ok, "strict");
+    assert!(prof_warn_ok.is_none());
+    let (eff_fc_ok, fc_warn_ok) = strict_plan.effective_fail_closed(&win_ready);
+    assert!(eff_fc_ok);
+    assert!(fc_warn_ok.is_none());
+
+    let pairs_ready = strict_plan.config_pairs(&win_ready);
+    assert!(pairs_ready.contains(&("permissions.sandbox_backend", "wsl_bwrap".to_string())));
+    assert!(pairs_ready.contains(&("mcp.sandbox_backend", "wsl_bwrap".to_string())));
+    assert!(pairs_ready.contains(&("security.profile", "strict".to_string())));
+    assert!(pairs_ready.contains(&("security.prompt_guard.fail_closed", "true".to_string())));
 }

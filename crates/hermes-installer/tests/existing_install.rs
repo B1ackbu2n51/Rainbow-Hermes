@@ -415,3 +415,77 @@ fn uninstall_refuses_unsafe_root_directory() {
         "Expected Sicherheitsabbruch in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn guided_security_setup_persists_sandbox_defaults_non_destructively() {
+    let root = std::env::temp_dir().join(format!(
+        "hermes_sec_setup_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bin_dir = root.join("bin");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let out = Command::new(installer_exe())
+        .args([
+            "--dir",
+            bin_dir.to_str().unwrap(),
+            "--no-extras",
+            "--no-shortcut",
+            "--cli",
+            "--security-profile",
+            "standard",
+            "--sandbox-backend",
+            "os",
+        ])
+        .env("RUSTY_HERMES_HOME", &state_dir)
+        .env("RUSTY_HERMES_SKIP_OS_REG", "1")
+        .output()
+        .expect("spawn hermes-installer with guided security setup");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Guided security install failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Sicherheits-Einrichtungsbericht"),
+        "Expected security setup report in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("rusty_hermes security audit"),
+        "Expected rusty_hermes security audit hint in stdout:\n{stdout}"
+    );
+
+    let cli = bin_dir.join(hermes_installer::cli_bin_name());
+    let mode = Command::new(&cli)
+        .args(["config", "get", "permissions.sandbox_mode"])
+        .env("RUSTY_HERMES_HOME", &state_dir)
+        .output()
+        .expect("read permissions.sandbox_mode");
+    assert!(
+        mode.status.success() && String::from_utf8_lossy(&mode.stdout).contains("project"),
+        "Expected permissions.sandbox_mode=project, got stdout={} stderr={}",
+        String::from_utf8_lossy(&mode.stdout),
+        String::from_utf8_lossy(&mode.stderr)
+    );
+
+    let backend = Command::new(&cli)
+        .args(["config", "get", "permissions.sandbox_backend"])
+        .env("RUSTY_HERMES_HOME", &state_dir)
+        .output()
+        .expect("read permissions.sandbox_backend");
+    assert!(
+        backend.status.success() && String::from_utf8_lossy(&backend.stdout).contains("os"),
+        "Expected permissions.sandbox_backend=os, got stdout={} stderr={}",
+        String::from_utf8_lossy(&backend.stdout),
+        String::from_utf8_lossy(&backend.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

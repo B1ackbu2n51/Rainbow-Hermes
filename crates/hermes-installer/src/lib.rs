@@ -27,6 +27,280 @@ pub fn normalize_prompt_guard_variant(raw: &str) -> &'static str {
     }
 }
 
+/// Normalizes `--security-profile` (`standard` | `strict`; default `standard`).
+pub fn normalize_security_profile(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict" | "high" | "paranoid" | "enterprise" | "secure" => "strict",
+        _ => "standard",
+    }
+}
+
+/// Normalizes `--sandbox-backend` (`auto` | `os` | `wsl_bwrap` | `bwrap` | `docker` | `podman`; default `auto`).
+pub fn normalize_sandbox_backend(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "os" | "native" | "local" => "os",
+        "wsl_bwrap" | "wsl-bwrap" => "wsl_bwrap",
+        "bwrap" | "bubblewrap" => "bwrap",
+        "docker" => "docker",
+        "podman" => "podman",
+        _ => "auto",
+    }
+}
+
+/// Detected host security & sandbox isolation readiness used to guide installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSecurityReadiness {
+    pub os: String,
+    pub wsl2_available: bool,
+    pub wsl_bwrap_available: bool,
+    pub bwrap_available: bool,
+    pub docker_available: bool,
+    pub podman_available: bool,
+    pub landlock_available: bool,
+    pub prompt_guard_22m_installed: bool,
+    pub prompt_guard_86m_installed: bool,
+}
+
+impl HostSecurityReadiness {
+    /// Returns the strongest sandbox backend immediately usable on this host.
+    pub fn recommended_sandbox_backend(&self) -> &'static str {
+        if self.os.eq_ignore_ascii_case("windows") {
+            if self.wsl_bwrap_available {
+                "wsl_bwrap"
+            } else if self.docker_available {
+                "docker"
+            } else if self.podman_available {
+                "podman"
+            } else {
+                "os"
+            }
+        } else if self.bwrap_available {
+            "bwrap"
+        } else if self.docker_available {
+            "docker"
+        } else if self.podman_available {
+            "podman"
+        } else {
+            "os"
+        }
+    }
+
+    /// True if a full filesystem + network namespace/container sandbox is already ready.
+    pub fn has_namespace_isolation(&self) -> bool {
+        if self.os.eq_ignore_ascii_case("windows") {
+            self.wsl_bwrap_available || self.docker_available || self.podman_available
+        } else {
+            self.bwrap_available || self.docker_available || self.podman_available
+        }
+    }
+
+    /// Compact German host-readiness status line for Win32 GUI & CLI setup banner.
+    pub fn summary_line(&self) -> String {
+        let rec = self.recommended_sandbox_backend();
+        let pg = if self.prompt_guard_86m_installed {
+            "Prompt Guard 2 (86M) ✔"
+        } else if self.prompt_guard_22m_installed {
+            "Prompt Guard 2 (22M) ✔"
+        } else {
+            "Prompt Guard 2: optional"
+        };
+        if self.os.eq_ignore_ascii_case("windows") {
+            let wsl = if self.wsl_bwrap_available {
+                "WSL2+bwrap ✔"
+            } else if self.wsl2_available {
+                "WSL2 ✔ (bwrap fehlt)"
+            } else {
+                "WSL2 –"
+            };
+            let docker = if self.docker_available {
+                "Docker ✔"
+            } else if self.podman_available {
+                "Podman ✔"
+            } else {
+                "Docker –"
+            };
+            format!("Host-Check: {wsl} · {docker} · {pg} → Empfehlung: {rec}")
+        } else {
+            let ll = if self.landlock_available {
+                "Landlock ✔"
+            } else {
+                "Landlock –"
+            };
+            let bw = if self.bwrap_available {
+                "bwrap ✔"
+            } else {
+                "bwrap –"
+            };
+            let docker = if self.docker_available {
+                "Docker ✔"
+            } else if self.podman_available {
+                "Podman ✔"
+            } else {
+                "Docker –"
+            };
+            format!("Host-Check: {ll} · {bw} · {docker} · {pg} → Empfehlung: {rec}")
+        }
+    }
+}
+
+/// Declarative security setup plan applied non-destructively during installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecuritySetupPlan {
+    pub configure_sandbox: bool,
+    pub profile: String,
+    pub sandbox_backend: String,
+    pub prompt_guard_fail_closed: bool,
+    pub setup_wsl_bwrap: bool,
+    pub windows_restricted_token: bool,
+}
+
+impl Default for SecuritySetupPlan {
+    fn default() -> Self {
+        Self {
+            configure_sandbox: true,
+            profile: "standard".to_string(),
+            sandbox_backend: "auto".to_string(),
+            prompt_guard_fail_closed: false,
+            setup_wsl_bwrap: false,
+            windows_restricted_token: true,
+        }
+    }
+}
+
+impl SecuritySetupPlan {
+    /// Resolves `auto` to the strongest ready sandbox backend on `readiness`.
+    pub fn resolved_backend(&self, readiness: &HostSecurityReadiness) -> String {
+        let norm = normalize_sandbox_backend(&self.sandbox_backend);
+        if norm == "auto" {
+            readiness.recommended_sandbox_backend().to_string()
+        } else {
+            norm.to_string()
+        }
+    }
+
+    /// Returns `(effective_profile, warning_if_downgraded)`: prevents leaving a host bricked in
+    /// `strict` mode when only `os` backend is available, while giving an exact upgrade hint.
+    pub fn effective_profile(
+        &self,
+        readiness: &HostSecurityReadiness,
+    ) -> (&'static str, Option<String>) {
+        let req = normalize_security_profile(&self.profile);
+        let backend = self.resolved_backend(readiness);
+        if req == "strict" && backend == "os" {
+            let rec = if readiness.os.eq_ignore_ascii_case("windows") {
+                "wsl_bwrap oder docker"
+            } else {
+                "bwrap oder docker"
+            };
+            return (
+                "standard",
+                Some(format!(
+                    "Strict-Profil benötigt ein Namespace-Backend ({rec}), aktuell ist nur 'os' bereit — setze vorerst 'standard'. Nach Einrichtung von {rec} aktivieren mit: rusty_hermes config set security.profile strict"
+                )),
+            );
+        }
+        (req, None)
+    }
+
+    /// Returns `(effective_fail_closed, warning_if_deferred)`: avoids bricking offline installs
+    /// when no local Prompt Guard 2 model weights exist yet, emitting exact activation commands.
+    pub fn effective_fail_closed(
+        &self,
+        readiness: &HostSecurityReadiness,
+    ) -> (bool, Option<String>) {
+        let (profile, _) = self.effective_profile(readiness);
+        let wanted = self.prompt_guard_fail_closed || profile == "strict";
+        let has_pg = readiness.prompt_guard_86m_installed || readiness.prompt_guard_22m_installed;
+        if wanted && !has_pg {
+            return (
+                false,
+                Some(
+                    "Prompt Guard Fail-Closed vorerst zurückgestellt, da kein lokales Prompt-Guard-2-Modell vorhanden ist (offline/übersprungen). Später aktivieren mit: rusty_hermes security prompt-guard download && rusty_hermes config set security.prompt_guard.fail_closed true".to_string(),
+                ),
+            );
+        }
+        (wanted, None)
+    }
+
+    /// Generates the exact `(key, value)` config updates persisted via `rusty_hermes config set`.
+    pub fn config_pairs(&self, readiness: &HostSecurityReadiness) -> Vec<(&'static str, String)> {
+        let backend = self.resolved_backend(readiness);
+        let (profile, _) = self.effective_profile(readiness);
+        let (fail_closed, _) = self.effective_fail_closed(readiness);
+        let mut pairs = Vec::new();
+        if self.configure_sandbox || profile == "strict" {
+            pairs.push(("permissions.sandbox_mode", "project".to_string()));
+            pairs.push(("permissions.sandbox_backend", backend.clone()));
+            if readiness.os.eq_ignore_ascii_case("windows") {
+                pairs.push((
+                    "permissions.windows_restricted_token",
+                    if self.windows_restricted_token {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_string(),
+                ));
+            }
+            if backend != "os" {
+                pairs.push(("mcp.sandbox_backend", backend));
+            }
+        }
+        pairs.push(("security.profile", profile.to_string()));
+        pairs.push((
+            "security.prompt_guard.fail_closed",
+            if fail_closed { "true" } else { "false" }.to_string(),
+        ));
+        pairs
+    }
+
+    /// Produces a clear German Security Setup summary for installer logs & CLI output.
+    pub fn format_security_setup_report(
+        &self,
+        readiness: &HostSecurityReadiness,
+        applied_count: usize,
+        wsl_note: Option<&str>,
+    ) -> Vec<String> {
+        let backend = self.resolved_backend(readiness);
+        let (profile, downgrade_warn) = self.effective_profile(readiness);
+        let (fail_closed, fc_warn) = self.effective_fail_closed(readiness);
+        let mut lines = vec![
+            "── Sicherheits-Einrichtungsbericht ──".to_string(),
+            format!("  • {}", readiness.summary_line()),
+            format!(
+                "  • Profil: {profile} · Sandbox-Backend: {} · Prompt Guard Fail-Closed: {}",
+                if self.configure_sandbox || profile == "strict" {
+                    format!("{backend} (Modus: project)")
+                } else {
+                    "unverändert".to_string()
+                },
+                if fail_closed { "AKTIV" } else { "Aus (Standard)" }
+            ),
+        ];
+        if let Some(note) = wsl_note {
+            lines.push(format!("  • WSL2-bwrap: {note}"));
+        }
+        if let Some(warn) = downgrade_warn {
+            lines.push(format!("  ⚠ {warn}"));
+        }
+        if let Some(warn) = fc_warn {
+            lines.push(format!("  ⚠ {warn}"));
+        }
+        if applied_count > 0 {
+            lines.push(format!(
+                "  ✔ {applied_count} Sicherheits-Einstellungen zerstörungsfrei in hermes.db gespeichert."
+            ));
+        }
+        if readiness.os.eq_ignore_ascii_case("windows") && backend == "os" {
+            lines.push(
+                "  ℹ Tipp (stärkere Isolation unter Windows): WSL2 + bubblewrap (`wsl -u root apt-get update && wsl -u root apt-get install -y bubblewrap`) oder Docker installieren, dann: rusty_hermes config set permissions.sandbox_backend wsl_bwrap".to_string(),
+            );
+        }
+        lines.push("  ℹ Status jederzeit prüfen: rusty_hermes security audit".to_string());
+        lines
+    }
+}
+
 /// Detects whether Llama Prompt Guard 2 (`22M`, `86M`) Safetensors weights & tokenizer files
 /// are already installed under `<state_root>/models/prompt-guard-2-{22m,86m}`.
 pub fn detect_prompt_guard_models(state_root: &Path) -> (bool, bool) {
@@ -58,6 +332,11 @@ pub struct InstallerArgs {
     pub with_graphify: bool,
     pub with_prompt_guard: bool,
     pub prompt_guard_variant: String,
+    pub security_profile: Option<String>,
+    pub sandbox_backend: Option<String>,
+    pub prompt_guard_fail_closed: bool,
+    pub setup_wsl_bwrap: bool,
+    pub no_security_setup: bool,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
     pub no_extras: bool,
@@ -84,6 +363,11 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut with_graphify = false;
     let mut with_prompt_guard = false;
     let mut prompt_guard_variant = "86m".to_string();
+    let mut security_profile: Option<String> = None;
+    let mut sandbox_backend: Option<String> = None;
+    let mut prompt_guard_fail_closed = false;
+    let mut setup_wsl_bwrap = false;
+    let mut no_security_setup = false;
     let mut with_wireshark = false;
     let mut with_ghidra = false;
     let mut no_extras = false;
@@ -132,6 +416,22 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         } else if let Some(val) = args[i].strip_prefix("--prompt-guard-variant=") {
             with_prompt_guard = true;
             prompt_guard_variant = normalize_prompt_guard_variant(val).to_string();
+        } else if args[i] == "--security-profile" && i + 1 < args.len() {
+            security_profile = Some(normalize_security_profile(&args[i + 1]).to_string());
+            i += 1;
+        } else if let Some(val) = args[i].strip_prefix("--security-profile=") {
+            security_profile = Some(normalize_security_profile(val).to_string());
+        } else if args[i] == "--sandbox-backend" && i + 1 < args.len() {
+            sandbox_backend = Some(normalize_sandbox_backend(&args[i + 1]).to_string());
+            i += 1;
+        } else if let Some(val) = args[i].strip_prefix("--sandbox-backend=") {
+            sandbox_backend = Some(normalize_sandbox_backend(val).to_string());
+        } else if args[i] == "--prompt-guard-fail-closed" {
+            prompt_guard_fail_closed = true;
+        } else if args[i] == "--setup-wsl-bwrap" {
+            setup_wsl_bwrap = true;
+        } else if args[i] == "--no-security-setup" {
+            no_security_setup = true;
         } else if args[i] == "--with-wireshark" {
             with_wireshark = true;
         } else if args[i] == "--with-ghidra" {
@@ -168,6 +468,11 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         with_graphify,
         with_prompt_guard,
         prompt_guard_variant,
+        security_profile,
+        sandbox_backend,
+        prompt_guard_fail_closed,
+        setup_wsl_bwrap,
+        no_security_setup,
         with_wireshark,
         with_ghidra,
         no_extras,

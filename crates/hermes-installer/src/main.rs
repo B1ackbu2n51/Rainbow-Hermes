@@ -16,12 +16,13 @@ use std::process::Command;
 mod gui;
 
 pub(crate) use hermes_installer::{
-    APP_VERSION, InstallerArgs, KNOWN_UNINSTALL_FILES, PIPER_VOICE_JSON_SHA256,
-    PIPER_VOICE_ONNX_SHA256, canonicalize_install_dir, cleanup_stale_old_binaries, cli_bin_name,
-    desktop_bin_name, detect_prompt_guard_models, ensure_no_symlink_components,
-    extract_exe_from_command_line, graphify_venv_bin, install_binaries_atomic,
-    install_timestamp_tag, is_safe_purge_state_dir, is_safe_uninstall_dir,
-    is_valid_existing_install_dir, make_reinstall_backup_dir, normalize_prompt_guard_variant,
+    APP_VERSION, HostSecurityReadiness, InstallerArgs, KNOWN_UNINSTALL_FILES,
+    PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256, SecuritySetupPlan, canonicalize_install_dir,
+    cleanup_stale_old_binaries, cli_bin_name, desktop_bin_name, detect_prompt_guard_models,
+    ensure_no_symlink_components, extract_exe_from_command_line, graphify_venv_bin,
+    install_binaries_atomic, install_timestamp_tag, is_safe_purge_state_dir,
+    is_safe_uninstall_dir, is_valid_existing_install_dir, make_reinstall_backup_dir,
+    normalize_prompt_guard_variant, normalize_sandbox_backend, normalize_security_profile,
     parse_args, parse_node_version_output, should_overwrite_on_reinstall,
     should_skip_bundled_artifact, state_dest, strip_windows_verbatim_prefix, uninstaller_bin_name,
     validate_remote_server_url, validate_remote_token, voice_venv_dir, voice_venv_python,
@@ -89,6 +90,12 @@ pub(crate) struct InstallConfig {
     pub with_graphify: bool,
     pub with_prompt_guard: bool,
     pub prompt_guard_variant: String,
+    pub configure_sandbox: bool,
+    pub security_profile: Option<String>,
+    pub sandbox_backend: Option<String>,
+    pub prompt_guard_fail_closed: bool,
+    pub setup_wsl_bwrap: bool,
+    pub skip_security_setup: bool,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
     pub no_extras: bool,
@@ -434,6 +441,9 @@ pub(crate) fn perform_install(
 
     // ── 4. Optionale Analyse- & Laufzeit-Tools (Python, Node.js, Wireshark & Ghidra) ─
     setup_optional_tools(&state_root, &install_dir, cfg, on_progress);
+
+    // ── 4a. Geführte Sicherheits- & Sandbox-Einrichtung (UX-2) ─────────────────────
+    setup_security_components(&state_root, &install_dir, cfg, on_progress);
 
     // ── 4b. Uninstaller-Kopie (`hermes-uninstaller[.exe]`) in `install_dir` bereitstellen ─
     let uninstaller_exe = install_dir.join(uninstaller_bin_name());
@@ -1091,6 +1101,12 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         with_graphify: cli.with_graphify,
         with_prompt_guard: cli.with_prompt_guard,
         prompt_guard_variant: cli.prompt_guard_variant.clone(),
+        configure_sandbox: !cli.no_security_setup,
+        security_profile: cli.security_profile.clone(),
+        sandbox_backend: cli.sandbox_backend.clone(),
+        prompt_guard_fail_closed: cli.prompt_guard_fail_closed,
+        setup_wsl_bwrap: cli.setup_wsl_bwrap,
+        skip_security_setup: cli.no_security_setup,
         with_wireshark: cli.with_wireshark,
         with_ghidra: cli.with_ghidra,
         no_extras: cli.no_extras,
@@ -1269,6 +1285,11 @@ fn main() -> Result<()> {
             && !cli.with_voice
             && !cli.with_graphify
             && !cli.with_prompt_guard
+            && cli.security_profile.is_none()
+            && cli.sandbox_backend.is_none()
+            && !cli.prompt_guard_fail_closed
+            && !cli.setup_wsl_bwrap
+            && !cli.no_security_setup
             && !cli.with_wireshark
             && !cli.with_ghidra
             && !cli.no_extras
@@ -2657,6 +2678,271 @@ fn setup_prompt_guard_optional(
                 );
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn decode_wsl_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).any(|&b| b == 0) {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_start_matches('\u{feff}')
+            .to_string()
+    } else {
+        String::from_utf8_lossy(bytes).to_string()
+    }
+}
+
+/// Probes host security & sandbox isolation readiness (WSL2/bwrap/Docker/Podman/Landlock/Prompt Guard 2).
+pub(crate) fn probe_host_security_readiness(state_root: &Path) -> HostSecurityReadiness {
+    let (prompt_guard_22m_installed, prompt_guard_86m_installed) =
+        detect_prompt_guard_models(state_root);
+
+    #[cfg(windows)]
+    {
+        let wsl2_available = spawn_silent_command("wsl.exe")
+            .args(["--list", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && decode_wsl_output(&o.stdout)
+                        .lines()
+                        .any(|l| !l.trim().is_empty())
+            });
+        let wsl_bwrap_available = if wsl2_available {
+            spawn_silent_command("wsl.exe")
+                .args(["--exec", "sh", "-c", "command -v bwrap >/dev/null 2>&1"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success())
+        } else {
+            false
+        };
+        let docker_available = spawn_silent_command("docker")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let podman_available = spawn_silent_command("podman")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        HostSecurityReadiness {
+            os: std::env::consts::OS.to_string(),
+            wsl2_available,
+            wsl_bwrap_available,
+            bwrap_available: false,
+            docker_available,
+            podman_available,
+            landlock_available: false,
+            prompt_guard_22m_installed,
+            prompt_guard_86m_installed,
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let bwrap_available = which_unix("bwrap").is_some();
+        let docker_available = which_unix("docker").is_some();
+        let podman_available = which_unix("podman").is_some();
+        let landlock_available = fs::read_to_string("/sys/kernel/security/lsm")
+            .is_ok_and(|s| s.split(',').any(|m| m.trim() == "landlock"));
+        HostSecurityReadiness {
+            os: std::env::consts::OS.to_string(),
+            wsl2_available: false,
+            wsl_bwrap_available: false,
+            bwrap_available,
+            docker_available,
+            podman_available,
+            landlock_available,
+            prompt_guard_22m_installed,
+            prompt_guard_86m_installed,
+        }
+    }
+}
+
+/// UX-2: Guided non-destructive security & sandbox setup during installation.
+/// Persists chosen security defaults via `rusty_hermes config set` (never resets existing user DB).
+fn setup_security_components(
+    state_root: &Path,
+    install_dir: &Path,
+    cfg: &InstallConfig,
+    on_progress: &mut dyn FnMut(u8, &str),
+) {
+    let has_explicit_security_flags = cfg.security_profile.is_some()
+        || cfg.sandbox_backend.is_some()
+        || cfg.prompt_guard_fail_closed
+        || cfg.setup_wsl_bwrap;
+    if cfg.skip_security_setup || (cfg.no_extras && !has_explicit_security_flags) {
+        return;
+    }
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut readiness = probe_host_security_readiness(state_root);
+
+    let plan = if cfg.interactive_extras && !has_explicit_security_flags {
+        on_progress(94, "── Geführte Sicherheits- & Sandbox-Einrichtung ──");
+        on_progress(94, &format!("  {}", readiness.summary_line()));
+        let rec = readiness.recommended_sandbox_backend();
+        let configure_sandbox = ask_yes_no(&format!(
+            "Sandbox härten (Modus 'project' + empfohlenes Backend '{rec}')?"
+        ));
+        #[cfg(windows)]
+        let setup_wsl_bwrap = if readiness.wsl2_available && !readiness.wsl_bwrap_available {
+            ask_yes_no(
+                "Optional: bubblewrap in WSL2 einrichten (ermöglicht echte Dateisystem- & Netzwerk-Isolation unter Windows)?",
+            )
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let setup_wsl_bwrap = false;
+
+        let has_pg = readiness.prompt_guard_86m_installed || readiness.prompt_guard_22m_installed;
+        let prompt_guard_fail_closed = if has_pg {
+            ask_yes_no(
+                "Prompt Guard Fail-Closed aktivieren (empfohlen: blockiert externe Inhalte bei Scan-Fehlern oder Chunk-Limit)?",
+            )
+        } else {
+            false
+        };
+        let can_strict = readiness.has_namespace_isolation() || setup_wsl_bwrap;
+        let profile = if can_strict
+            && ask_yes_no(
+                "Strict-Security-Profil aktivieren (erzwingt Namespace-Sandbox + Fail-Closed Prompt Guard)?",
+            ) {
+            "strict".to_string()
+        } else {
+            "standard".to_string()
+        };
+        SecuritySetupPlan {
+            configure_sandbox,
+            profile,
+            sandbox_backend: "auto".to_string(),
+            prompt_guard_fail_closed,
+            setup_wsl_bwrap,
+            windows_restricted_token: true,
+        }
+    } else {
+        SecuritySetupPlan {
+            configure_sandbox: cfg.configure_sandbox,
+            profile: cfg
+                .security_profile
+                .as_deref()
+                .map(normalize_security_profile)
+                .unwrap_or("standard")
+                .to_string(),
+            sandbox_backend: cfg
+                .sandbox_backend
+                .as_deref()
+                .map(normalize_sandbox_backend)
+                .unwrap_or("auto")
+                .to_string(),
+            prompt_guard_fail_closed: cfg.prompt_guard_fail_closed,
+            setup_wsl_bwrap: cfg.setup_wsl_bwrap,
+            windows_restricted_token: true,
+        }
+    };
+
+    #[cfg(windows)]
+    let wsl_note: Option<String> = if plan.setup_wsl_bwrap {
+        if readiness.wsl_bwrap_available {
+            Some("bereits installiert".to_string())
+        } else if !readiness.wsl2_available {
+            Some(
+                "WSL2 nicht installiert — zuerst `wsl --install` ausführen, danach `wsl -u root apt-get update && wsl -u root apt-get install -y bubblewrap`."
+                    .to_string(),
+            )
+        } else {
+            on_progress(
+                94,
+                "⏳ Installiere bubblewrap in WSL2 (für echte Dateisystem- & Netzwerk-Sandbox)...",
+            );
+            let status = spawn_silent_command("wsl.exe")
+                .args([
+                    "-u",
+                    "root",
+                    "--",
+                    "sh",
+                    "-c",
+                    "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y bubblewrap; \
+                     elif command -v dnf >/dev/null 2>&1; then dnf install -y bubblewrap; \
+                     elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm bubblewrap; \
+                     else exit 127; fi",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output();
+            match status {
+                Ok(out) if out.status.success() => {
+                    readiness = probe_host_security_readiness(state_root);
+                    if readiness.wsl_bwrap_available {
+                        Some("erfolgreich eingerichtet (wsl_bwrap aktiv)".to_string())
+                    } else {
+                        Some("Paket-Befehl beendet, aber `bwrap` wurde im WSL2-PATH nicht gefunden".to_string())
+                    }
+                }
+                Ok(out) => {
+                    let err_tail = String::from_utf8_lossy(&out.stderr);
+                    let hint = err_tail
+                        .lines()
+                        .last()
+                        .unwrap_or("Paketmanager-Fehler")
+                        .trim();
+                    Some(format!(
+                        "automatische Einrichtung fehlgeschlagen ({hint}) — manuell: `wsl -u root apt-get update && wsl -u root apt-get install -y bubblewrap`"
+                    ))
+                }
+                Err(e) => Some(format!("WSL2-Aufruf fehlgeschlagen: {e}")),
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(windows))]
+    let wsl_note: Option<String> = None;
+
+    let hermes_bin = install_dir.join(cli_bin_name());
+    let mut applied = 0usize;
+    if hermes_bin.is_file() {
+        for (key, value) in plan.config_pairs(&readiness) {
+            #[cfg(windows)]
+            let mut cmd = spawn_silent_command(hermes_bin.to_string_lossy().as_ref());
+            #[cfg(not(windows))]
+            let mut cmd = Command::new(&hermes_bin);
+            let ok = cmd
+                .args(["config", "set", key, &value])
+                .env("RUSTY_HERMES_HOME", state_root)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                applied += 1;
+            } else {
+                on_progress(
+                    95,
+                    &format!(
+                        "⚠ Sicherheits-Setting `{key}={value}` konnte nicht gespeichert werden."
+                    ),
+                );
+            }
+        }
+    } else {
+        on_progress(
+            95,
+            "⚠ Sicherheits-Einstellungen übersprungen (rusty_hermes CLI-Binary nicht gefunden).",
+        );
+    }
+
+    for line in plan.format_security_setup_report(&readiness, applied, wsl_note.as_deref()) {
+        on_progress(95, &line);
     }
 }
 
