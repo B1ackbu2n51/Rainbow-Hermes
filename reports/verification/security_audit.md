@@ -12,9 +12,9 @@
 | ID | Prio | Schweregrad | Titel (lt. Audit) | Verifikation im Code (`v0.4.1`) | Status | Schritt / Commit |
 | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
 | **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 (`850242b17d`) |
-| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 |
-| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | In Arbeit (Schritt 3) | — |
-| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | Geplant (Schritt 4) | — |
+| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | **Behoben & verifiziert** | Schritt 2 (`486dd19c58`) |
+| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | **Behoben & verifiziert** | Schritt 3 |
+| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | In Arbeit (Schritt 4) | — |
 | **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (Schritt 5) | — |
 | **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | Geplant (Schritt 6) | — |
 | **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | Geplant (Schritt 7) | — |
@@ -132,7 +132,7 @@
 | `SEC-705` | Plugin versucht unberechtigten Netzwerkzugriff → blockiert | RH-002 | Offen |
 | `SEC-706` | MCP `prompts/get` mit Secret in Skill-Datei → Secret redigiert | RH-004 | **PASS** (`sec_706_mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read`) |
 | `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | **PASS** (`sec_707_mcp_default_config_blocks_mutating_tools_and_enforces_client_scoping`) |
-| `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | Offen |
+| `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | **PASS** (`sec_708_mcp_resources_require_auth_and_hide_private_data_by_default_without_cross_profile_leak`) |
 | `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | Offen |
 | `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | Offen |
 
@@ -156,3 +156,7 @@
   - `crates/hermes-gateway/src/mcp_server.rs`: `DEFAULT_READ_ONLY_MCP_TOOLS` sauber von `DEFAULT_WRITE_MCP_TOOLS` getrennt; `McpServerOptions::default()` setzt jetzt Least-Privilege `read_only = true`; Pro-Client-Scoping (`client_id` + `sanitize_mcp_client_id` + `resolve_effective_client_options` für `mcp.server.clients.<id>.{toolset,allow_write,read_only,tools}`, rein einengend — niemals Privilegienerweiterung über Server-`read_only` hinaus!); mutierende MCP-Tools fallen bei fehlendem Override jetzt standardmäßig auf `"manual"` Approval zurück.
   - `crates/hermes-cli/src/main.rs`: `rusty_hermes mcp serve` standardmäßig `read_only`; neues explizites `--allow-write`-Opt-in (`--read-only` gewinnt bei Konflikt fail-closed) + `--client <ID>`.
   - Verifiziert: `cargo clippy -p hermes-gateway -p hermes-cli --all-targets -- -D warnings` (0 Warnungen), `mcp_server` 16/16 PASS inkl. `SEC-707`, `critical_boundaries_audit` 14/14 MCP-Tests PASS.
+- **2026-12-02 — Schritt 3 (RH-006 + Cross-Profile-Leak + `SEC-708` — ABGESCHLOSSEN):**
+  - `crates/hermes-gateway/src/gateway_server/state.rs`: `token_gate` setzt `mcp_http_requires_auth = req_path == "/api/mcp/serve"` — **jeder** HTTP-MCP-Aufruf (inkl. Read-Only & Ressourcen) erfordert jetzt Authentifizierung (`401` ohne gültige Credentials).
+  - `crates/hermes-gateway/src/mcp_server.rs`: `mcp_serve_http_handler` lehnt unkonfigurierte Auth für **alle** Requests mit `403 FORBIDDEN` ab (Defense-in-Depth), liest `X-Hermes-Mcp-Client` für Client-Identität, und führt die getrennte Ressourcen-Berechtigung `expose_private_resources: bool` (Default `false`) ein — `MEMORY.md`, `USER.md`, `hermes://sessions` und `hermes://sessions/<id>` werden nur bei explizitem Opt-in (`mcp.server.expose_private_resources=true` / CLI `--expose-private-resources`) gelistet/gelesen; zusätzlich den Cross-Profile-Fallback auf `root/MEMORY.md` für benannte Profile behoben.
+  - Verifiziert: `cargo clippy -p hermes-gateway -p hermes-cli --all-targets -- -D warnings` (0 Warnungen), `mcp_server` 17/17 PASS inkl. `SEC-708`, `token_gate` 5/5 PASS, `critical_boundaries_audit` 14/14 MCP-Tests PASS.

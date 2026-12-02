@@ -656,11 +656,23 @@ fn gw_22_live_test_controller_endpoint_validator_blocks_metadata_and_allows_loop
 
 #[tokio::test]
 async fn mcp_01_serve_defaults_fail_closed_to_read_only_tools() {
-    let (state, _) = make_state();
+    let (state, db) = make_state();
     let (base, h) = spawn_loopback_gateway(state).await;
 
+    // RH-006: Unauthenticated request fails closed with 401 even for read-only tools/list
+    let unauth = no_redirect_client()
+        .post(format!("{base}/api/mcp/serve"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated request gets read-only tool surface only
+    db.set_config("gateway.token", "mcp01-tok").unwrap();
     let resp: Value = no_redirect_client()
         .post(format!("{base}/api/mcp/serve"))
+        .header(reqwest::header::AUTHORIZATION, "Bearer mcp01-tok")
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -682,16 +694,19 @@ async fn mcp_01_serve_defaults_fail_closed_to_read_only_tools() {
     assert!(!names.contains(&"terminal_exec"), "read_only default must hide terminal_exec");
     assert!(!names.contains(&"fs_write"), "read_only default must hide fs_write");
     assert!(!names.contains(&"patch"), "read_only default must hide patch");
+    assert!(!names.contains(&"kanban_create"), "read_only default must hide kanban_create");
     h.abort();
 }
 
 #[tokio::test]
 async fn mcp_02_serve_blocks_write_tool_call_in_default_read_only_mode() {
-    let (state, _) = make_state();
+    let (state, db) = make_state();
+    db.set_config("gateway.token", "mcp02-tok").unwrap();
     let (base, h) = spawn_loopback_gateway(state).await;
 
     let resp: Value = no_redirect_client()
         .post(format!("{base}/api/mcp/serve"))
+        .header(reqwest::header::AUTHORIZATION, "Bearer mcp02-tok")
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -750,6 +765,7 @@ async fn mcp_05_serve_direct_handler_forbids_allow_write_when_auth_unconfigured(
     db.set_config("mcp.server.allow_write", "true").unwrap();
     let resp = hermes_gateway::mcp_server::mcp_serve_http_handler(
         axum::extract::State(state),
+        axum::http::HeaderMap::new(),
         Json(json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" })),
     )
     .await;
@@ -762,6 +778,7 @@ async fn mcp_06_serve_direct_handler_forbids_all_tools_when_auth_unconfigured() 
     db.set_config("mcp.server.all_tools", "true").unwrap();
     let resp = hermes_gateway::mcp_server::mcp_serve_http_handler(
         axum::extract::State(state),
+        axum::http::HeaderMap::new(),
         Json(json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" })),
     )
     .await;

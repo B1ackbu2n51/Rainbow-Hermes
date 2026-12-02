@@ -1556,22 +1556,10 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-            let mcp_http_requires_auth = if req_path == "/api/mcp/serve" {
-                let cur = state.db.current();
-                let allow_write = cur
-                    .get_config("mcp.server.allow_write")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-                let all_tools = cur
-                    .get_config("mcp.server.all_tools")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-                expected_api_token.is_some() || auth_secret_corrupt || allow_write || all_tools
-            } else {
-                false
-            };
+            // RH-006: HTTP MCP endpoint (`/api/mcp/serve`) ALWAYS requires gateway authentication
+            // — even for read-only tools and local resource reads — so unauthenticated local
+            // processes cannot query profile memory, sessions, or skills over loopback.
+            let mcp_http_requires_auth = req_path == "/api/mcp/serve";
             let mode_enforces_loopback = matches!(auth_mode.as_str(), "basic" | "self_hosted")
                 || mcp_http_requires_auth
                 || require_loopback_token

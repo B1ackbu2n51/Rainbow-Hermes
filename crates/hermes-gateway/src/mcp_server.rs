@@ -80,8 +80,13 @@ pub struct McpServerOptions {
     pub approval_mode_override: Option<String>,
     /// Optional MCP client identity for per-client toolset & write-policy scoping
     /// (`mcp.server.clients.<id>.toolset`, `mcp.server.clients.<id>.allow_write`,
-    /// `mcp.server.clients.<id>.tools`). Never escalates beyond server-level `read_only`.
+    /// `mcp.server.clients.<id>.tools`, `mcp.server.clients.<id>.expose_private_resources`).
+    /// Never escalates beyond server-level `read_only` or `expose_private_resources`.
     pub client_id: Option<String>,
+    /// RH-006: Separate resource permission gate for private profile data (`MEMORY.md`,
+    /// `USER.md`, `hermes://sessions`, `hermes://sessions/<id>`). Defaults to `false` so
+    /// external MCP clients never receive private memory/session data without explicit opt-in.
+    pub expose_private_resources: bool,
 }
 
 impl Default for McpServerOptions {
@@ -92,6 +97,7 @@ impl Default for McpServerOptions {
             read_only: true, // RH-005: Least-privilege read-only default for both stdio and HTTP MCP
             approval_mode_override: None,
             client_id: None,
+            expose_private_resources: false, // RH-006: Private memory/sessions opt-in only
         }
     }
 }
@@ -156,6 +162,15 @@ pub fn resolve_effective_client_options(
         )
     {
         eff.read_only = true;
+    }
+    if let Some(priv_raw) = configs.get(&format!("{prefix}expose_private_resources")) {
+        let wants_priv = matches!(
+            priv_raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+        if !wants_priv {
+            eff.expose_private_resources = false;
+        }
     }
     if let Some(client_ts) = configs
         .get(&format!("{prefix}toolset"))
@@ -310,29 +325,34 @@ fn resolve_mcp_skills(
     merged.into_iter().map(|(n, (d, p))| (n, d, p)).collect()
 }
 
-fn list_resources(agent: &AgentLoop) -> Vec<Value> {
+fn list_resources(agent: &AgentLoop, opts: &McpServerOptions) -> Vec<Value> {
     let db = agent.db.current();
-    let mut resources = vec![
-        json!({
-            "uri": "hermes://memory/MEMORY.md",
-            "name": "Agent Memory",
-            "description": "Persistent cross-session agent memory notes",
-            "mimeType": "text/markdown"
-        }),
-        json!({
-            "uri": "hermes://memory/USER.md",
-            "name": "User Profile Memory",
-            "description": "User preferences and personal context",
-            "mimeType": "text/markdown"
-        }),
-        json!({
-            "uri": "hermes://sessions",
-            "name": "Sessions Index",
-            "description": "Recent Hermes sessions in StateDb",
-            "mimeType": "application/json"
-        }),
-    ];
     let configs = db.get_all_configs().unwrap_or_default();
+    let eff = resolve_effective_client_options(opts, &configs);
+    let mut resources = Vec::new();
+    // RH-006: Private memory & session resources are NOT exposed externally by default.
+    if eff.expose_private_resources {
+        resources.extend([
+            json!({
+                "uri": "hermes://memory/MEMORY.md",
+                "name": "Agent Memory",
+                "description": "Persistent cross-session agent memory notes",
+                "mimeType": "text/markdown"
+            }),
+            json!({
+                "uri": "hermes://memory/USER.md",
+                "name": "User Profile Memory",
+                "description": "User preferences and personal context",
+                "mimeType": "text/markdown"
+            }),
+            json!({
+                "uri": "hermes://sessions",
+                "name": "Sessions Index",
+                "description": "Recent Hermes sessions in StateDb",
+                "mimeType": "application/json"
+            }),
+        ]);
+    }
     for (name, desc, _) in resolve_mcp_skills(agent, &configs) {
         let safe_desc = redact_mcp_text(&configs, desc.as_deref().unwrap_or(""));
         resources.push(json!({
@@ -345,21 +365,43 @@ fn list_resources(agent: &AgentLoop) -> Vec<Value> {
     resources
 }
 
-fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, String)> {
+fn read_resource(
+    agent: &AgentLoop,
+    opts: &McpServerOptions,
+    uri: &str,
+) -> Result<Vec<Value>, (i64, String)> {
     let db = agent.db.current();
     let configs = db.get_all_configs().unwrap_or_default();
+    let eff = resolve_effective_client_options(opts, &configs);
     let root = hermes_state::StateDb::state_root_dir();
-    let profile_dir = hermes_state::StateDb::profile_db_path(&db.profile_name())
-        .parent()
-        .map(|p| p.to_path_buf())
+    let profile_name = db.profile_name();
+    let profile_dir = db
+        .db_file_path()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| {
+            hermes_state::StateDb::profile_db_path(&profile_name)
+                .parent()
+                .map(|p| p.to_path_buf())
+        })
         .unwrap_or_else(|| root.clone());
 
     match uri {
         "hermes://memory/MEMORY.md" | "hermes://memory/USER.md" => {
+            if !eff.expose_private_resources {
+                return Err((
+                    -32001,
+                    "Private MCP resource access denied (enable --expose-private-resources or mcp.server.expose_private_resources=true)".to_string(),
+                ));
+            }
             let fname = uri.rsplit('/').next().unwrap_or("MEMORY.md");
-            let text = std::fs::read_to_string(profile_dir.join(fname))
-                .or_else(|_| std::fs::read_to_string(root.join(fname)))
-                .unwrap_or_default();
+            // Named profiles NEVER fall back to default root MEMORY.md/USER.md (prevents cross-profile leak).
+            let text = if profile_name.eq_ignore_ascii_case("default") {
+                std::fs::read_to_string(profile_dir.join(fname))
+                    .or_else(|_| std::fs::read_to_string(root.join(fname)))
+                    .unwrap_or_default()
+            } else {
+                std::fs::read_to_string(profile_dir.join(fname)).unwrap_or_default()
+            };
             Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "text/markdown",
@@ -367,6 +409,12 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
             })])
         }
         "hermes://sessions" => {
+            if !eff.expose_private_resources {
+                return Err((
+                    -32001,
+                    "Private MCP resource access denied (enable --expose-private-resources or mcp.server.expose_private_resources=true)".to_string(),
+                ));
+            }
             let list = db.list_sessions().unwrap_or_default();
             let raw = serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string());
             Ok(vec![json!({
@@ -376,6 +424,12 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
             })])
         }
         s if s.starts_with("hermes://sessions/") => {
+            if !eff.expose_private_resources {
+                return Err((
+                    -32001,
+                    "Private MCP resource access denied (enable --expose-private-resources or mcp.server.expose_private_resources=true)".to_string(),
+                ));
+            }
             let sid = s.trim_start_matches("hermes://sessions/");
             match db.get_messages(sid) {
                 Ok(msgs) => {
@@ -534,7 +588,7 @@ pub async fn handle_mcp_rpc_message(
             ))
         }
         "resources/list" => {
-            let resources = list_resources(agent);
+            let resources = list_resources(agent, opts);
             Some(rpc_ok(id, json!({ "resources": resources })))
         }
         "resources/read" => {
@@ -542,7 +596,7 @@ pub async fn handle_mcp_rpc_message(
             if uri.is_empty() {
                 return Some(rpc_err(id, -32602, "params.uri is required"));
             }
-            match read_resource(agent, uri) {
+            match read_resource(agent, opts, uri) {
                 Ok(contents) => Some(rpc_ok(id, json!({ "contents": contents }))),
                 Err((code, msg)) => Some(rpc_err(id, code, msg)),
             }
@@ -634,13 +688,16 @@ pub async fn run_stdio_mcp_server(agent: Arc<AgentLoop>, opts: McpServerOptions)
 
 /// `POST /api/mcp/serve` — Streamable HTTP MCP Server endpoint (protected by `token_gate`).
 ///
-/// Security defaults for HTTP transport:
+/// Security defaults for HTTP transport (RH-005 & RH-006):
+/// - Gateway authentication MUST ALWAYS be configured and valid (fails closed with 401/403
+///   even for read-only tools and local resource reads)
 /// - `read_only = true` unless `mcp.server.allow_write` is explicitly `true`/`1`
-/// - When `mcp.server.allow_write` or `mcp.server.all_tools` is enabled, gateway authentication
-///   MUST be configured (fails closed with 403 otherwise)
+/// - `expose_private_resources = false` unless `mcp.server.expose_private_resources` is `true`/`1`
+/// - Optional per-client identity header `X-Hermes-Mcp-Client` narrows tools/resources per client
 /// - Default `approval_mode` for HTTP writes is `"manual"` unless explicitly opted into `"smart"`
 pub async fn mcp_serve_http_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(msg): Json<Value>,
 ) -> Response {
     let cur = state.db.current();
@@ -652,6 +709,7 @@ pub async fn mcp_serve_http_handler(
     };
     let allow_write = cfg_bool("mcp.server.allow_write");
     let all_tools = cfg_bool("mcp.server.all_tools");
+    let expose_private_resources = cfg_bool("mcp.server.expose_private_resources");
     let toolset = cur
         .get_config("mcp.server.toolset")
         .ok()
@@ -660,7 +718,7 @@ pub async fn mcp_serve_http_handler(
         .filter(|s| !s.is_empty());
 
     let auth_configured = state.is_auth_configured();
-    if (allow_write || all_tools) && !auth_configured {
+    if !auth_configured {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -668,12 +726,17 @@ pub async fn mcp_serve_http_handler(
                 "id": msg.get("id").cloned().unwrap_or(Value::Null),
                 "error": {
                     "code": -32001,
-                    "message": "HTTP MCP server with allow_write or all_tools requires gateway authentication (set HERMES_GATEWAY_TOKEN or gateway.token)"
+                    "message": "HTTP MCP server requires gateway authentication for all operations including read-only and resources (set HERMES_GATEWAY_TOKEN or gateway.token)"
                 }
             })),
         )
             .into_response();
     }
+
+    let client_id = headers
+        .get("x-hermes-mcp-client")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_mcp_client_id);
 
     let http_approval_override = cur
         .get_config("mcp.server.approval_mode")
@@ -688,7 +751,8 @@ pub async fn mcp_serve_http_handler(
         all_tools,
         read_only: !allow_write,
         approval_mode_override: http_approval_override,
-        client_id: None,
+        client_id,
+        expose_private_resources,
     };
     let active_agent = state.active_agent();
     match handle_mcp_rpc_message(&active_agent, &opts, &msg).await {
@@ -758,13 +822,12 @@ mod tests {
         let call_res: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
         assert_eq!(call_res["result"]["isError"], false, "{call_res}");
 
-        // resources/list & resources/read
+        // resources/read on private hermes://sessions fails closed by default (RH-006)
         client_write
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"hermes://sessions\"}}\n")
             .await?;
         let res_read: Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
-        let text = res_read["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(text.contains("s1"), "{text}");
+        assert_eq!(res_read["error"]["code"], -32001, "{res_read}");
 
         drop(client_write);
         server_task.await??;
@@ -844,7 +907,12 @@ mod tests {
         assert_eq!(unknown_tool["error"]["code"], -32602);
 
         let res_list = handle_mcp_rpc_message(&agent, &opts, &json!({"jsonrpc":"2.0","id":3,"method":"resources/list"})).await.unwrap();
-        assert!(!res_list["result"]["resources"].as_array().unwrap().is_empty());
+        let res_arr = res_list["result"]["resources"].as_array().unwrap();
+        // RH-006: default resources/list must NOT advertise private memory/sessions
+        assert!(!res_arr.iter().any(|r| {
+            let u = r["uri"].as_str().unwrap_or("");
+            u.starts_with("hermes://memory/") || u.starts_with("hermes://sessions")
+        }));
 
         let bad_res = handle_mcp_rpc_message(&agent, &opts, &json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"hermes://nope"}})).await.unwrap();
         assert!(bad_res.get("error").is_some());
@@ -930,19 +998,24 @@ mod tests {
         let (base, h) = spawn_mcp_http_gateway(Arc::clone(&db), Arc::clone(&agent)).await;
         let client = reqwest::Client::new();
 
-        // Default HTTP MCP is read-only -> terminal_exec not exposed
-        let ro_resp: Value = client
+        // RH-006: Even default read-only HTTP MCP MUST fail closed without gateway auth (401 via router, 403 direct)
+        let unauth_ro = client
             .post(format!("{base}/api/mcp/serve"))
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"terminal_exec","arguments":{"cmd":"echo hi"}}}))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert!(ro_resp.get("error").is_some(), "{ro_resp}");
+        assert_eq!(unauth_ro.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let direct_state_ro = AppState::new(Arc::clone(&agent), Arc::clone(&db), Arc::new(crate::RemoteSessionManager::new()), 0);
+        let direct_resp_ro = mcp_serve_http_handler(
+            State(direct_state_ro),
+            axum::http::HeaderMap::new(),
+            Json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+        )
+        .await;
+        assert_eq!(direct_resp_ro.status(), StatusCode::FORBIDDEN);
 
-        // Enabling allow_write or all_tools WITHOUT gateway auth token MUST fail closed (401 in token_gate AND 403 in direct handler)
+        // Enabling allow_write or all_tools WITHOUT gateway auth token MUST also fail closed (401 in token_gate AND 403 in direct handler)
         db.set_config("mcp.server.allow_write", "true").unwrap();
         let unauth_write = client
             .post(format!("{base}/api/mcp/serve"))
@@ -952,7 +1025,12 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_write.status(), reqwest::StatusCode::UNAUTHORIZED);
         let direct_state = AppState::new(Arc::clone(&agent), Arc::clone(&db), Arc::new(crate::RemoteSessionManager::new()), 0);
-        let direct_resp = mcp_serve_http_handler(State(direct_state), Json(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))).await;
+        let direct_resp = mcp_serve_http_handler(
+            State(direct_state),
+            axum::http::HeaderMap::new(),
+            Json(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})),
+        )
+        .await;
         assert_eq!(direct_resp.status(), StatusCode::FORBIDDEN);
 
         db.set_config("mcp.server.allow_write", "false").unwrap();
@@ -965,7 +1043,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_all.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // Configure gateway token -> unauthenticated loopback gets 401; Bearer token gets 200
+        // Configure gateway token -> unauthenticated loopback gets 401; Bearer token gets 200 (read-only still blocks terminal_exec)
         db.set_config("gateway.token", "mcp-secret-token").unwrap();
         let no_hdr = client
             .post(format!("{base}/api/mcp/serve"))
@@ -974,6 +1052,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(no_hdr.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let ro_blocked: Value = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer mcp-secret-token")
+            .json(&json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"terminal_exec","arguments":{"cmd":"echo hi"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ro_blocked.get("error").is_some(), "{ro_blocked}");
 
         let with_hdr = client
             .post(format!("{base}/api/mcp/serve"))
@@ -1030,9 +1120,18 @@ mod tests {
     async fn mcp_resources_read_memory_and_sessions_succeed() {
         let (_t, db, agent) = make_mcp_agent();
         db.create_session("sess-mcp-r", "chat", None).unwrap();
-        let mem = handle_mcp_rpc_message(&agent, &McpServerOptions::default(), &json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"hermes://memory/MEMORY.md"}})).await.unwrap();
+        // Default denies private resources (RH-006)
+        let denied = handle_mcp_rpc_message(&agent, &McpServerOptions::default(), &json!({"jsonrpc":"2.0","id":0,"method":"resources/read","params":{"uri":"hermes://sessions"}})).await.unwrap();
+        assert_eq!(denied["error"]["code"], -32001, "{denied}");
+
+        // Explicit opt-in allows reading memory & sessions
+        let opt_in = McpServerOptions {
+            expose_private_resources: true,
+            ..Default::default()
+        };
+        let mem = handle_mcp_rpc_message(&agent, &opt_in, &json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"hermes://memory/MEMORY.md"}})).await.unwrap();
         assert!(mem["result"]["contents"].is_array());
-        let sess = handle_mcp_rpc_message(&agent, &McpServerOptions::default(), &json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"hermes://sessions"}})).await.unwrap();
+        let sess = handle_mcp_rpc_message(&agent, &opt_in, &json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"hermes://sessions"}})).await.unwrap();
         assert!(sess["result"]["contents"][0]["text"].as_str().unwrap().contains("sess-mcp-r"));
     }
 
@@ -1497,5 +1596,165 @@ mod tests {
         let auditor_tools = resolve_exposed_tools_with_configs(&auditor_opts, &configs2);
         assert!(auditor_tools.contains("kanban_list"));
         assert!(!auditor_tools.contains("kanban_create"), "client allow_write=false must enforce read-only: {auditor_tools:?}");
+    }
+
+    #[tokio::test]
+    async fn sec_708_mcp_resources_require_auth_and_hide_private_data_by_default_without_cross_profile_leak() {
+        let (tmp, db, agent) = make_mcp_agent();
+        db.create_session("sec708-private-sess", "chat", None).unwrap();
+        std::fs::write(tmp.path().join("MEMORY.md"), "Private note: launch code alpha").unwrap();
+        let (base, h) = spawn_mcp_http_gateway(Arc::clone(&db), Arc::clone(&agent)).await;
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated read-only resources/list and resources/read MUST return 401
+        for method in ["resources/list", "resources/read"] {
+            let unauth = client
+                .post(format!("{base}/api/mcp/serve"))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7081,
+                    "method": method,
+                    "params": { "uri": "hermes://memory/MEMORY.md" }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "SEC-708: unauthenticated {method} MUST be rejected with 401"
+            );
+        }
+
+        // 2. Authenticated HTTP MCP hides private resources by default
+        db.set_config("gateway.token", "sec708-token").unwrap();
+        let list_res: Value = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer sec708-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 7082, "method": "resources/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let listed_uris: Vec<&str> = list_res["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert!(!listed_uris.contains(&"hermes://memory/MEMORY.md"), "{listed_uris:?}");
+        assert!(!listed_uris.contains(&"hermes://memory/USER.md"), "{listed_uris:?}");
+        assert!(!listed_uris.contains(&"hermes://sessions"), "{listed_uris:?}");
+
+        for private_uri in [
+            "hermes://memory/MEMORY.md",
+            "hermes://memory/USER.md",
+            "hermes://sessions",
+            "hermes://sessions/sec708-private-sess",
+        ] {
+            let denied: Value = client
+                .post(format!("{base}/api/mcp/serve"))
+                .header(reqwest::header::AUTHORIZATION, "Bearer sec708-token")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7083,
+                    "method": "resources/read",
+                    "params": { "uri": private_uri }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied["error"]["code"], -32001,
+                "SEC-708: private URI '{private_uri}' must be denied by default: {denied}"
+            );
+        }
+
+        // 3. Explicit opt-in exposes private resources to authorized clients, while per-client
+        //    `expose_private_resources=false` via X-Hermes-Mcp-Client narrows that client back to denied
+        db.set_config("mcp.server.expose_private_resources", "true").unwrap();
+        db.set_config("mcp.server.clients.limited-reader.expose_private_resources", "false")
+            .unwrap();
+
+        let allowed_mem: Value = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer sec708-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7084,
+                "method": "resources/read",
+                "params": { "uri": "hermes://memory/MEMORY.md" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            allowed_mem["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("launch code alpha"),
+            "{allowed_mem}"
+        );
+
+        let narrowed_client: Value = client
+            .post(format!("{base}/api/mcp/serve"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer sec708-token")
+            .header("X-Hermes-Mcp-Client", "limited-reader")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7085,
+                "method": "resources/read",
+                "params": { "uri": "hermes://memory/MEMORY.md" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            narrowed_client["error"]["code"], -32001,
+            "per-client expose_private_resources=false must block private resources: {narrowed_client}"
+        );
+
+        // 4. Named profile without own MEMORY.md must NEVER leak default profile's MEMORY.md
+        let named_dir = tmp.path().join("profiles").join("isolated_beta");
+        std::fs::create_dir_all(&named_dir).unwrap();
+        let named_db = Arc::new(
+            StateDb::open_for_profile("isolated_beta", named_dir.join("hermes.db")).unwrap(),
+        );
+        let named_agent = Arc::new(AgentLoop::new(Arc::clone(&named_db)));
+        let named_mem = handle_mcp_rpc_message(
+            &named_agent,
+            &McpServerOptions {
+                expose_private_resources: true,
+                ..Default::default()
+            },
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7086,
+                "method": "resources/read",
+                "params": { "uri": "hermes://memory/MEMORY.md" }
+            }),
+        )
+        .await
+        .unwrap();
+        let named_text = named_mem["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            named_text.is_empty(),
+            "named profile without own MEMORY.md must NOT fall back to default root MEMORY.md: {named_text}"
+        );
+
+        h.abort();
     }
 }

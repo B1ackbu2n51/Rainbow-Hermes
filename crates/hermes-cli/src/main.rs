@@ -1009,6 +1009,9 @@ pub(crate) enum McpAction {
         /// Optionale MCP-Client-Identität für Pro-Client-Toolset-/Berechtigungsrichtlinien (`mcp.server.clients.<id>.*`)
         #[arg(long)]
         client: Option<String>,
+        /// Explizites Opt-in für private Ressourcen (`MEMORY.md`, `USER.md`, `hermes://sessions*`) — Standard: gesperrt (RH-006)
+        #[arg(long)]
+        expose_private_resources: bool,
     },
 }
 
@@ -1648,6 +1651,7 @@ pub(crate) async fn cmd_mcp(db: Arc<StateDb>, action: McpAction) -> Result<()> {
             read_only,
             allow_write,
             client,
+            expose_private_resources,
         } => {
             // RH-005: Stdio MCP defaults to read-only; explicit `--read-only` always wins fail-closed.
             let effective_read_only = read_only || !allow_write;
@@ -1659,6 +1663,7 @@ pub(crate) async fn cmd_mcp(db: Arc<StateDb>, action: McpAction) -> Result<()> {
                     all_tools,
                     read_only: effective_read_only,
                     client_id: client,
+                    expose_private_resources,
                     ..Default::default()
                 },
             )
