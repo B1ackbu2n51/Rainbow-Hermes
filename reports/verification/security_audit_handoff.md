@@ -1,0 +1,93 @@
+# Agent Handoff — Rainbow Hermes Security Audit Remediation
+
+Dieses Dokument ermöglicht es jedem anderen Coding-Agenten, die Behebung des unabhängigen Security-Audits nahtlos, sicher und ohne Kontextverlust an jedem beliebigen Einzelschritt zu übernehmen.
+
+---
+
+## 1. Kernkontext & verbindliche Leitplanken
+
+- **Repository:** `C:\AI\Hermes_rust` (GitHub: `https://github.com/B1ackbu2n51/Rainbow-Hermes.git`, Branch: `main`)
+- **Aktuelle Version:** `0.4.1` (letzter Code-Commit `fd1b6bf94a`, Audit-Import-Commit `a12cd53b1e`)
+- **Primärquellen:**
+  - Original-Audit (unverändert lassen!): [`reports/verification/Rainbow-Hermes-Security-Audit.md`](./Rainbow-Hermes-Security-Audit.md)
+  - Lebender Fortschritts- & Begründungs-Tracker (nach **jedem** Einzelschritt aktualisieren!): [`reports/verification/security_audit.md`](./security_audit.md)
+  - Dieses Übergabedokument (nach **jedem** Einzelschritt aktualisieren!): [`reports/verification/security_audit_handoff.md`](./security_audit_handoff.md)
+- **Zwingende Arbeitsregeln des Nutzers:**
+  1. **Gelöschter Code ist kein Fix:** Lücken ausschließlich durch Erweiterung, Härtung, Policies, Isolation und Durchsetzung schließen — keine Features/Funktionalität einfach entfernen.
+  2. **Kleine Einzelschritte:** Pro Finding genau ein fokussierter, isolierter Schritt mit gründlicher Sicherheitsanalyse (keine neuen Lücken durch Seiteneffekte/Regressionen).
+  3. **Tests bei jedem Schritt:** Betroffene bestehende Tests sauber anpassen UND neue Security-Regressionstests (`SEC-701` bis `SEC-710`) schreiben und grün laufen lassen.
+  4. **Bei größeren Design-/Breaking-Default-Entscheidungen:** Immer erst beim Nutzer nachfragen.
+  5. **User-Live-DB schützen:** `%LOCALAPPDATA%\rusty-hermes\hermes.db` (`181 MB`) **NIEMALS** verändern oder in Tests öffnen — alle Tests nutzen `tempfile::tempdir()`.
+  6. **Workspace-Invarianten einhalten:**
+     - `AGENTS.md` strikt `< 12.000` Zeichen.
+     - Desktop-UI: `0` inline `on*=`-Attribute, `withGlobalTauri: false`, `0` `window.alert()`/`window.confirm()`, `shell.rs` ohne `.eval(`.
+     - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings` muss mit **0 Warnungen** bestehen.
+     - `0` Test-Makros (nur literale `#[test]` / `#[tokio::test]`).
+
+---
+
+## 2. Build-, Test- & Umgebungs-Cheatsheet (Windows + Linux Docker)
+
+- **Shell:** Windows PowerShell 5.1 (kein `&&` nutzen, sondern `; if ($LASTEXITCODE -eq 0) { ... }`).
+- **Cargo-Umgebung:** Immer `$env:CARGO_INCREMENTAL = '0'` und `--target x86_64-pc-windows-gnu` setzen!
+- **Gezielte Crate-Tests (schnell nach jedem Einzelschritt):**
+  ```powershell
+  Set-Location C:\AI\Hermes_rust; $env:CARGO_INCREMENTAL = '0'
+  cargo test -p hermes-gateway --target x86_64-pc-windows-gnu mcp_server
+  cargo test -p hermes-plugins --target x86_64-pc-windows-gnu
+  cargo test -p hermes-tools --target x86_64-pc-windows-gnu sandbox
+  cargo test -p hermes-agent --target x86_64-pc-windows-gnu
+  ```
+- **Clippy auf geänderte Crates / gesamten Workspace:**
+  ```powershell
+  Set-Location C:\AI\Hermes_rust; $env:CARGO_INCREMENTAL = '0'
+  cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+  ```
+- **Native Linux-Tests (Landlock / `bwrap` / Plugin-Linux-Sandbox) im vorhandenen Docker-Builder:**
+  ```powershell
+  docker run --rm -v "C:\AI\Hermes_rust:/work" `
+    -v hermes-linux-cargo-registry:/usr/local/cargo/registry `
+    -v hermes-linux-target:/target-linux `
+    -e CARGO_TARGET_DIR=/target-linux `
+    rusty-hermes-linux-builder:latest `
+    cargo test -p hermes-tools --lib sandbox
+  ```
+- **Desktop-UI-Tests:** `node crates/hermes-desktop/tests/ui_controllers_test.mjs`
+- **Quality Gates (am Ende jeder größeren Phase / vor Release):**
+  ```powershell
+  cargo run -p hermes-dev-tools --target x86_64-pc-windows-gnu -- security-report --json reports\verification\security-regression-latest.json --markdown reports\verification\security-regression-latest.md
+  cargo run -p hermes-dev-tools --target x86_64-pc-windows-gnu -- alignment
+  cargo run -p hermes-dev-tools --target x86_64-pc-windows-gnu -- test-controller --verify-repro
+  ```
+
+---
+
+## 3. Empfohlene Reihenfolge der Einzelschritte & betroffene Dateien
+
+Die Reihenfolge geht bewusst von kleinsten/risikoärmsten bis zu den größten OS-Sandbox-Erweiterungen, damit jeder Schritt sauber isoliert verifiziert werden kann:
+
+| Schritt | Finding | Kern-Dateien | Zugehörige Audit-Tests | Status |
+| :---: | :---: | :--- | :---: | :---: |
+| **1** | **RH-004** | `crates/hermes-tools/src/guardrails.rs`, `crates/hermes-gateway/src/mcp_server.rs` (zentrale Redaktionsschicht für `prompts/get`, `resources/read`, `tools/call` + PEM/Token-Muster) | `SEC-706` | **DONE** |
+| **2** | **RH-005** | `crates/hermes-gateway/src/mcp_server.rs`, `crates/hermes-cli/src/main.rs`, `crates/hermes-gateway/tests/critical_boundaries_audit.rs` | `SEC-707` | **IN PROGRESS (Next)** |
+| **3** | **RH-006** | `crates/hermes-gateway/src/gateway_server/state.rs`, `crates/hermes-gateway/src/mcp_server.rs`, `crates/hermes-gateway/src/gateway_server/system_api.rs` (+ Cross-Profile-Fallback-Fix Zeile 186) | `SEC-708` | Geplant (Entscheidung #1 bestätigt) |
+| **4** | **RH-003** | `crates/hermes-gateway/src/mcp_security.rs`, `crates/hermes-gateway/src/mcp.rs`, `crates/hermes-gateway/src/gateway_server/system_api.rs` | `SEC-709` | Geplant (Entscheidung #3 bestätigt) |
+| **5** | **RH-002** | `crates/hermes-plugins/Cargo.toml`, `crates/hermes-plugins/src/runtime.rs`, `crates/hermes-plugins/src/manifest.rs`, Aufrufer in `hermes-gateway` / `hermes-agent` | `SEC-704`, `SEC-705` | Geplant (Entscheidung #3 bestätigt) |
+| **6** | **RH-007** | `crates/hermes-tools/src/sandbox.rs`, `crates/hermes-tools/src/lib.rs`, `crates/hermes-gateway/src/gateway_server/system_api.rs` | `SEC-701`, `SEC-702` | Geplant (Entscheidung #2 bestätigt) |
+| **7** | **RH-001** | `crates/hermes-tools/src/sandbox.rs`, `crates/hermes-tools/src/lib.rs`, `crates/hermes-agent/src/tool_dispatch/mod.rs`, `crates/hermes-gateway/src/gateway_server/system_api.rs` | `SEC-703` | Geplant (Entscheidung #2 bestätigt) |
+| **8** | **P2 / Ketten** | `crates/hermes-agent/tests/security_fuzz_differential_redteam_suite.rs` (vollständige Angriffsketten A/B/C & Memory-Injection `SEC-710`), `SECURITY.md`, `CHANGELOG.md`, `security-regression-latest.{json,md}` | `SEC-710` + Ketten A/B/C | Offen |
+
+---
+
+## 4. Aktueller Stand & offene Entscheidungen (Stand: 2026-12-02)
+
+- **Abgeschlossen:**
+  - `reports/verification/Rainbow-Hermes-Security-Audit.md` eingecheckt (`a12cd53b1e`) und auf `origin/main` gepusht.
+  - Alle 7 Findings (`RH-001` bis `RH-007`) zeilenweise gegen `v0.4.1` verifiziert; Bonus-Leak (`mcp_server.rs:186-187` Cross-Profile-Fallback auf `root/MEMORY.md`) dokumentiert.
+  - **Schritt 1 (RH-004 + `SEC-706`) abgeschlossen & verifiziert:** zentrale MCP-Redaktionsschicht (`redact_mcp_text`) auf allen MCP-Ausgabepfaden (`resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `tools/call`) + erweiterte PEM-/Token-Redaktion in `guardrails.rs`.
+- **Verbindlich vom Nutzer bestätigte Architekturentscheidungen:**
+  1. **RH-005 & RH-006:** Least-Privilege-Default — Stdio & HTTP MCP standardmäßig `read_only = true` (`--allow-write` / `mcp.server.allow_write=true` für Schreibtools), HTTP-MCP immer mit Pflicht-Auth, private Ressourcen (`MEMORY.md`, `USER.md`, `sessions*`) standardmäßig gesperrt (Opt-in per `--expose-private-resources` / `mcp.server.expose_private_resources=true`).
+  2. **RH-001 & RH-007:** Gestuft nach `security.profile` — `standard`: Win32 Restricted-Token-Spawn (`CreateProcessAsUserW`) + `manual`-Approval-Floor für riskante Windows-`os`-Shell + Linux Landlock ABI v4 TCP-Sperre (`allow_network=false`); `strict`: harter Fail-Closed-Block ohne `wsl_bwrap`/`bwrap`/`docker`.
+  3. **RH-002 & RH-003:** Zweistufig ohne Funktionsverlust — `PluginSandboxPolicy` (Job Object / Landlock / `bwrap` + isoliertes Work-Dir + Netzwerksperre ohne Manifest-Capability); `McpSecurityPolicy` mit Standard-Runtime-Allowlist (`node`/`npx`/`uvx`/`python`/`docker`) + Inline-Code-Egress-Scan + OS-Sandbox im `standard`-Profil und strikter expliziter Allowlist im `strict`-Profil.
+- **Nächster konkreter Schritt:**
+  - **Schritt 2 (RH-005 + `SEC-707`):** `McpServerOptions::default()` auf `read_only = true` umstellen, `DEFAULT_READ_ONLY_MCP_TOOLS` von `DEFAULT_WRITE_MCP_TOOLS` sauber trennen, CLI `mcp serve --allow-write` + Pro-Client-Toolset-Konfiguration ergänzen, bestehende Tests sauber anpassen und `SEC-707` hinzufügen.

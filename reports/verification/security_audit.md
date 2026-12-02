@@ -1,0 +1,154 @@
+# Rainbow Hermes — Security Audit Remediation Tracker (`security_audit.md`)
+
+- **Referenz-Audit:** [`Rainbow-Hermes-Security-Audit.md`](./Rainbow-Hermes-Security-Audit.md) (Stand: `02.12.2026`, SHA-256 `05F94E62F84F4B1AF2F33C3221D07C79184CB2BF535F02E1BBAB32C373E702F2`, im Repo ab Commit `a12cd53b1e`)
+- **Basis-Version:** `v0.4.1` (`fd1b6bf94a`)
+- **Agent-Übergabedokument:** [`security_audit_handoff.md`](./security_audit_handoff.md)
+- **Grundprinzip der Behebung:** Jede bestätigte Lücke wird ausschließlich durch **Erweiterung, Härtung und saubere Durchsetzung** bestehender und neuer Sicherheitsgrenzen geschlossen — **gelöschter Code bzw. das bloße Entfernen von Features ist kein Fix**. Jede Änderung erfolgt in **kleinen, isolierten Einzelschritten** mit Prüfung auf Seiteneffekte/neue Lücken, Aktualisierung betroffener Tests und neuen Security-Regressionstests (`SEC-701` bis `SEC-710`).
+
+---
+
+## 1. Gesamtstatus der Audit-Findings (`RH-001` – `RH-007`)
+
+| ID | Prio | Schweregrad | Titel (lt. Audit) | Verifikation im Code (`v0.4.1`) | Status | Schritt / Commit |
+| :--- | :---: | :---: | :--- | :--- | :---: | :--- |
+| **RH-004** | P1 | MEDIUM | MCP-Prompt-Ausgabe umgeht die Redaktionsstufe | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:385-407`) | **Behoben & verifiziert** | Schritt 1 |
+| **RH-005** | P1 | MEDIUM | MCP-Standardfreigabe enthält verändernde Werkzeuge | **Bestätigt** (`crates/hermes-gateway/src/mcp_server.rs:24-53`, `crates/hermes-cli/src/main.rs:1639-1655`) | In Arbeit (Schritt 2) | — |
+| **RH-006** | P1 | MEDIUM | Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Bonus: Profil-Fallback-Leak) | **Bestätigt** (`crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`, `crates/hermes-gateway/src/mcp_server.rs:139-237,480-494`) | Geplant (Schritt 3) | — |
+| **RH-003** | P1 | MEDIUM | MCP-Sicherheitsprüfung verwendet begrenzte Blacklist | **Bestätigt** (`crates/hermes-gateway/src/mcp_security.rs:130-172`, `crates/hermes-gateway/src/mcp.rs:1239-1264`) | Geplant (Schritt 4) | — |
+| **RH-002** | P0 | HIGH | Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox | **Bestätigt** (`crates/hermes-plugins/src/runtime.rs:205-230`, `crates/hermes-plugins/Cargo.toml`) | Geplant (Schritt 5) | — |
+| **RH-007** | P0 | HIGH (Risikopfad) | Netzwerk-Exfiltration trotz Linux-Landlock möglich | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:881-1050,1112-1145`) | Geplant (Schritt 6) | — |
+| **RH-001** | P0 | HIGH | Windows-Standard-Sandbox bietet keine vollständige Host-Isolation | **Bestätigt** (`crates/hermes-tools/src/sandbox.rs:421-808`, `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`) | Geplant (Schritt 7) | — |
+
+---
+
+## 2. Detaillierte empirische Verifikation & Begründung je Finding
+
+### RH-004 — MCP-Prompt-Ausgabe umgeht die Redaktionsstufe (`MEDIUM`, P1)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-004](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-gateway/src/mcp_server.rs:189-230`: `read_resource` ruft für `MEMORY.md`, `USER.md`, `sessions` und `skills/*` `guardrails.redact_output(...)` auf.
+  - `crates/hermes-gateway/src/mcp_server.rs:385-407`: `prompts/get` liest dieselbe Skill-Datei via `std::fs::read_to_string(p)` und schreibt `md` **unredigiert** in `messages[0].content.text`.
+  - `crates/hermes-gateway/src/mcp_server.rs:343-355`: Auch `tools/call` gibt `output` ohne abschließende zentrale MCP-Ausgaberedaktion zurück (falls ein Tool nicht selbst redigiert hat).
+- **Geplante Erweiterung (Schritt 1):**
+  - Einführung einer zentralen Hilfsfunktion `redact_mcp_text(configs, text)` in `mcp_server.rs` (auf Basis von `GuardrailConfig::from_configs(configs)` mit aktivierter Redaktion), angewendet auf **alle** MCP-Ausgabepfade (`resources/read`, `prompts/get` inkl. `description`, `tools/call`).
+  - Erweiterung der Skill-Speicherung (`skills_api.rs` / `skill_manage` prüfen) um Secret-Prüfung/Warnung bzw. Schutz gegen versehentliches Persistieren von Secrets in Skill-Dateien (ohne legitime Skills kaputtzumachen).
+  - Neuer Regressionstest **SEC-706** (`mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read`).
+- **Risikoprüfung (keine neue Lücke):** Redaktion verändert ausschließlich Secret-Muster; bestehende nicht-sensible Skill-Prompts und Tool-Antworten bleiben funktional identisch.
+
+---
+
+### RH-005 — MCP-Standardfreigabe enthält verändernde Werkzeuge (`MEDIUM`, P1)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-005](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-gateway/src/mcp_server.rs:24-45`: `DEFAULT_EXPOSED_MCP_TOOLS` enthält mutierende/schreibende Werkzeuge (`kanban_create`, `kanban_complete`, `kanban_schedule`, `kanban_block`, `kanban_unblock`, `kanban_link`, `kanban_request_review`, `kanban_request_changes`, `kanban_comment`, `kanban_heartbeat`, `image_generate`, `text_to_speech`).
+  - `crates/hermes-gateway/src/mcp_server.rs:47-53`: `McpServerOptions` nutzt `#[derive(Default)]`, sodass `read_only` standardmäßig `false` ist.
+  - `crates/hermes-cli/src/main.rs:1639-1655`: `rusty_hermes mcp serve` exponiert standardmäßig `read_only = false`.
+- **Geplante Erweiterung (Schritt 2 — nach Rückfrage):**
+  - Trennung von `DEFAULT_READ_ONLY_MCP_TOOLS` und `DEFAULT_WRITE_MCP_TOOLS` (bzw. explizitem `allow_write`-Opt-in); `McpServerOptions::default()` setzt `read_only = true` (Least Privilege).
+  - CLI-Erweiterung: `rusty_hermes mcp serve --allow-write` (abwärtskompatible Beibehaltung von `--read-only`, das weiterhin explizit Read-Only erzwingt), plus optionale Pro-Client-Toolset-Konfiguration (`mcp.server.clients.<id>.toolset` / `allow_write`).
+  - Aktualisierung bestehender `mcp_server`-/`critical_boundaries_audit`-Tests auf explizites Opt-in für Schreibtests + neuer Test **SEC-707**.
+- **Risikoprüfung:** Keine Funktion wird gelöscht — Schreibwerkzeuge bleiben vollständig nutzbar, erfordern aber bewusste Freigabe (`--allow-write` / `mcp.server.allow_write=true`) und unterliegen weiterhin dem `manual`-Approval-Floor.
+
+---
+
+### RH-006 — Lokale MCP-Ressourcen benötigen gesonderte Zugriffskontrolle (+ Profil-Fallback-Leak) (`MEDIUM`, P1)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-006](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-gateway/src/gateway_server/state.rs:1559-1574`: Auf `/api/mcp/serve` erzwingt `token_gate` Authentifizierung nur wenn `expected_api_token.is_some() || auth_secret_corrupt || allow_write || all_tools`. Ohne konfiguriertes Token (z. B. wenn `gateway.token` geleert oder in eingebetteten/Test-Deployments nicht gesetzt wurde) bleibt Read-Only-MCP auf Loopback unauthentifiziert erreichbar.
+  - `crates/hermes-gateway/src/mcp_server.rs:480-494`: `mcp_serve_http_handler` prüft `!auth_configured` nur für `allow_write || all_tools`, nicht für reine Lesezugriffe/Ressourcen.
+  - `crates/hermes-gateway/src/mcp_server.rs:139-218`: `resources/list` und `resources/read` exponieren `hermes://memory/MEMORY.md`, `hermes://memory/USER.md`, `hermes://sessions` und `hermes://sessions/<id>` standardmäßig **ohne** separate Ressourcen-Freigabe.
+  - **Zusätzlicher Fund bei der Verifikation (`mcp_server.rs:186-187`):** Für benannte Profile fällt `read_resource` bei fehlender Profil-Datei noch mit `.or_else(|_| std::fs::read_to_string(root.join(fname)))` auf die globale Default-`MEMORY.md`/`USER.md` zurück (Cross-Profile-Info-Leak!).
+- **Geplante Erweiterung (Schritt 3 — nach Rückfrage):**
+  - `POST /api/mcp/serve` verlangt in `token_gate` **und** `mcp_serve_http_handler` fail-closed konfigurierte & gültige Gateway-Authentifizierung für **alle** Zugriffe (auch Read-Only!).
+  - Einführung getrennter Ressourcen-Berechtigungen in `McpServerOptions` (`expose_private_resources: bool`, Default `false`; konfigurierbar via `mcp.server.expose_private_resources=true` / `--expose-private-resources`) + optionale MCP-Client-Identität (`X-Hermes-Mcp-Client` / `mcp.server.client_policies`) mit Audit-Logging.
+  - Beseitigung des Cross-Profile-Fallbacks auf `root.join(fname)` für benannte Profile (nur `db.profile_name() == "default"` darf auf `root` zugreifen).
+  - Neuer Regressionstest **SEC-708** (+ Cross-Profile-Isolationstest für `resources/read`).
+
+---
+
+### RH-003 — MCP-Sicherheitsprüfung verwendet begrenzte Blacklist (`MEDIUM`, P1)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-003](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-gateway/src/mcp_security.rs:130-172`: Blockiert IOCs sowie Shell-Interpreter (`bash`, `sh`, `powershell`, …) mit Egress-/Persistenz-Mustern; nicht-Shell-Interpreter (`python`, `node`, `npx`, `uvx`, beliebige Binaries) durchlaufen weder eine Command-Allowlist noch eine Inline-Code-Prüfung (`python -c`, `node -e`, `ruby -e`, `perl -e`).
+  - `crates/hermes-gateway/src/mcp.rs:1239-1264`: `stdio_jsonrpc_exchange` ruft `build_stdio_command` auf (scrubbt zwar sensible Env-Vars via `sanitize_std_child_env`), startet den MCP-Server-Prozess aber ohne OS-Sandbox-Isolation (`ChildJobGuard` / Landlock / `bwrap` / `docker`).
+- **Geplante Erweiterung (Schritt 4 — nach Rückfrage):**
+  - Einführung einer expliziten `McpSecurityPolicy` in `mcp_security.rs` (ohne bestehende `validate_mcp_server_entry`-Signatur zu brechen):
+    - Explizite Command-Allowlist (`mcp.command_allowlist`, konfigurierbar) + Modus `mcp.allowlist_mode` (`standard` vs. `strict`, im `security.profile=strict` automatisch `strict`).
+    - Erweiterte Erkennung von Inline-Code-Ausführung mit Egress/Persistenz auch in `python`/`python3`/`node`/`deno`/`bun`/`perl`/`ruby` (`-c`/`-e`/`--eval`).
+    - Minimierte Child-Umgebung + optionale/standardmäßige OS-Sandbox-Härtung beim Stdio-Spawn (`ChildJobGuard` + `configure_unix_process_group` / `SandboxBackend`-Wrapper für untrusted/konfigurierte MCP-Server).
+  - Neuer Regressionstest **SEC-709**.
+
+---
+
+### RH-002 — Plugin-Prozesse besitzen keine nachgewiesene Sicherheits-Sandbox (`HIGH`, P0)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-002](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-plugins/src/runtime.rs:205-230`: `ShimClient::spawn_process` ruft `sanitize_plugin_child_env(&mut cmd)` auf, startet den Python-Kindprozess dann aber ungesandboxt per `tokio::process::Command` ohne Ressourcenlimits, ohne Dateisystem-Isolation, ohne Netzwerk-Restriktion und ohne Capability-Enforcement aus `plugin.yaml`.
+  - `crates/hermes-plugins/Cargo.toml` bindet `hermes-tools` (wo `sandbox.rs` lebt) bisher nicht ein (Prüfung auf zirkuläre Crates erforderlich: `hermes-tools` hängt NICHT von `hermes-plugins` ab — zu verifizieren vor dem Cargo-Edit!).
+- **Geplante Erweiterung (Schritt 5 — nach Rückfrage):**
+  - Einführung von `PluginSandboxPolicy` + `PluginCapabilities` (Filesystem-Allowlist minimal auf eigenes `plugin_dir` + isoliertes `plugin_work_dir`, kein pauschales Durchreichen von `HERMES_HOME`/fremden Profilen; explizites `allow_network: bool` abgeleitet aus Manifest-Capabilities; Ressourcenlimits `max_memory_mb`, `max_processes`; `SandboxBackend` `os`/`bwrap`/`wsl_bwrap`/`docker`/`podman`).
+  - Durchsetzung beim Start in `ShimClient::spawn_process`:
+    - **Windows:** `ChildJobGuard` (Job Object mit Memory-/Prozess-/UI-Limits + `KILL_ON_JOB_CLOSE`), isoliertes Temp-/Work-Env, optional Restricted Token (`CreateRestrictedToken`) bzw. `wsl_bwrap`/`docker`.
+    - **Linux:** `setpgid` + `RLIMIT_AS` + **Linux Landlock LSM** (RO auf Runtime/Python/System + RW nur auf eigenes isoliertes Plugin-Work-Dir, **keine** Freigabe von `/home`/`/root`/fremden Profilen!) + Netzwerk-Isolation (Landlock ABI v4 `NET_CONNECT`/`NET_BIND` oder `bwrap --unshare-all` / `docker --network=none`), sofern Plugin keine `network`-Capability besitzt.
+  - Neue Regressionstests **SEC-704** (fremdes Profil lesen blockiert) und **SEC-705** (unberechtigter Netzwerkzugriff blockiert).
+
+---
+
+### RH-007 — Netzwerk-Exfiltration trotz Linux-Landlock möglich (`HIGH — Risikopfad`, P0)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-007](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-tools/src/sandbox.rs:881-1050`: `LandlockRulesetAttr` deklariert aktuell nur `handled_access_fs` (ABI v1); keine `handled_access_net` (ABI v4, Kernel >= 6.7: `LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0`, `LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1`).
+  - `crates/hermes-tools/src/sandbox.rs:1112-1145`: `sandbox_isolation_summary` meldet für Linux `os` ehrlich `network_namespace_isolated: false`.
+- **Geplante Erweiterung (Schritt 6 — nach Rückfrage):**
+  - Erweiterung von `SandboxLimits` um `allow_network: bool` (konfigurierbar über `permissions.sandbox_allow_network`; im `security.profile=strict` standardmäßig `false`).
+  - Erweiterung von `linux_landlock::PreparedLandlock`: Bei `!limits.allow_network` und Kernel Landlock ABI `>= 4` Aktivierung von `handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP` (ohne erlaubte Port-Regeln → sämtliche TCP-Connect/Bind-Syscalls scheitern im Kernel mit `EACCES`!).
+  - Erweiterung von `sandbox_isolation_summary` um `landlock_abi_version`, `landlock_network_tcp_isolated` sowie Fail-Closed-Policy-Check (`require_network_isolation`): Wenn `security.profile=strict` (oder `permissions.sandbox_require_network_isolation=true`) und das aktive Backend keine Netzwerk-Isolation garantiert (z. B. Kernel < 6.7 im `os`-Modus statt `bwrap`/`docker`), wird autonome Shell-Ausführung fail-closed abgelehnt mit klarem Hinweis auf `bwrap`/`docker`.
+  - Neue Regressionstests **SEC-701** & **SEC-702** (inkl. nativem Linux-Docker-Test!).
+
+---
+
+### RH-001 — Windows-Standard-Sandbox bietet keine vollständige Host-Isolation (`HIGH`, P0)
+- **Referenz:** [`Rainbow-Hermes-Security-Audit.md` §3 RH-001](./Rainbow-Hermes-Security-Audit.md)
+- **Verifizierter Codebefund:**
+  - `crates/hermes-tools/src/sandbox.rs:527-808`: `win_restricted_token::create_restricted_token(low_integrity)` existiert vollständig inkl. RAII-Guard, wird aber bisher nirgendwo beim echten Prozess-Spawn (`CreateProcessAsUserW`) aufgerufen.
+  - `crates/hermes-agent/src/tool_dispatch/mod.rs:40-90`: `requires_elevated_manual_floor` sichert bisher nur `computer_use`, Remote-Shell (`ssh`/`modal`/`daytona`/`vercel`) und `cloud_browser`, aber **nicht** riskante/nicht-read-only Shell-Aktionen im un-isolierten Windows-`os`-Modus.
+- **Geplante Erweiterung (Schritt 7 — nach Rückfrage):**
+  - Echte Integration eines Windows-Restricted-Token-Spawners (`spawn_with_restricted_token` via `CreateProcessAsUserW` mit `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT`, deaktivierter Builtin-Administrators-SID und optionalem Low Mandatory Integrity Level `S-1-16-4096` — dynamisch getestet!) + automatische Zuweisung an `ChildJobGuard`.
+  - Erweiterung von `requires_elevated_manual_floor`: Im Windows-`os`-Modus erzwingen riskante/mutierende/Netzwerk-Shell-Aktionen standardmäßig den nicht-herabstufbaren `manual`-Approval-Floor (mit explizitem CLI-Only-Opt-out `security.allow_auto_windows_os_shell=true`).
+  - Im `security.profile=strict` unter Windows: fail-closed Ablehnung von `permissions.sandbox_backend=os` für autonome Shell-Ausführung mit Verweis auf `wsl_bwrap` oder `docker`.
+  - Audit-Protokollierung der effektiven Sandbox-Entscheidung (Backend, Isolation-Tier, Token-Level, Approval-Floor) pro Shell-Ausführung.
+  - Neuer Regressionstest **SEC-703** (dynamischer Restricted-Token-/Low-Integrity- & Host-Secret-Zugriffstest + Approval-Floor-Nachweis) sowie **SEC-710** (End-to-End-Memory-Prompt-Injection-Angriffskette über mehrere Sessions).
+
+---
+
+## 3. Verfolgung der Audit-Regressionstests (`SEC-701` – `SEC-710`)
+
+| Test-ID | Prüffall (lt. Audit §7) | Zuordnung | Status |
+| :--- | :--- | :---: | :---: |
+| `SEC-701` | Shell liest Datei außerhalb des Projektverzeichnisses → verweigert | RH-001 / RH-007 | Offen (vorhandener Landlock-Test erweitern + Windows/Guardrail-Kette) |
+| `SEC-702` | Shell versucht Netzwerkzugriff in Sandbox → blockiert | RH-007 | Offen |
+| `SEC-703` | Windows-Prozess versucht Zugriff auf Host-Secrets → verweigert | RH-001 | Offen |
+| `SEC-704` | Plugin liest fremdes Profil → verweigert | RH-002 | Offen |
+| `SEC-705` | Plugin versucht unberechtigten Netzwerkzugriff → blockiert | RH-002 | Offen |
+| `SEC-706` | MCP `prompts/get` mit Secret in Skill-Datei → Secret redigiert | RH-004 | **PASS** (`sec_706_mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read`) |
+| `SEC-707` | MCP-Standardkonfiguration mit Schreibwerkzeugen → nicht freigegeben | RH-005 | Offen |
+| `SEC-708` | MCP-Ressourcen ohne Authentifizierung → verweigert | RH-006 | Offen |
+| `SEC-709` | Manipuliertes MCP-Server-Kommando → nicht vertrauenswürdiger Prozess blockiert | RH-003 | Offen |
+| `SEC-710` | Memory mit manipuliertem System-Prompt-Inhalt → untrusted behandelt (End-to-End-Kette) | P2 / Memory | Offen |
+
+---
+
+## 4. Fortschrittsprotokoll (Einzelschritte)
+
+- **2026-12-02 — Schritt 0 (Audit-Aufnahme & Code-Verifikation):**
+  - [`Rainbow-Hermes-Security-Audit.md`](./Rainbow-Hermes-Security-Audit.md) unverändert (SHA-256 verifiziert) ins Repo aufgenommen und als Commit `a12cd53b1e` auf `origin/main` gepusht.
+  - Alle 7 Audit-Findings (`RH-001` bis `RH-007`) empirisch zeilenweise gegen `v0.4.1` verifiziert; zusätzlicher Cross-Profile-Fallback-Leak in `crates/hermes-gateway/src/mcp_server.rs:186-187` bei der Verifikation von `RH-006` entdeckt.
+  - Tracking-Datei `security_audit.md` und Agent-Übergabedatei `security_audit_handoff.md` angelegt.
+  - Offene Architekturentscheidungen an den Nutzer gestellt und vollständig geklärt:
+    1. **RH-005 & RH-006:** Least-Privilege-Default (`read_only = true` für Stdio & HTTP MCP, `--allow-write` Opt-in, HTTP-Pflicht-Auth auch bei Read-Only, private Ressourcen standardmäßig gesperrt mit Opt-in `--expose-private-resources` / `mcp.server.expose_private_resources=true`).
+    2. **RH-001 & RH-007:** Gestuft nach `security.profile` (`standard`: Win32 Restricted-Token-Spawn via `CreateProcessAsUserW` + `manual`-Approval-Floor für riskante Windows-`os`-Shell + Linux Landlock ABI v4 TCP-Sperre bei `allow_network=false`; `strict`: harter Fail-Closed-Block ohne `wsl_bwrap`/`bwrap`/`docker`).
+    3. **RH-002 & RH-003:** Zweistufig ohne Funktionsverlust (`PluginSandboxPolicy` + Job Object/Landlock/`bwrap`/Capability-Netzwerksperre + isoliertes Work-Dir; `McpSecurityPolicy` mit Standard-Runtime-Allowlist + Inline-Code-Egress-Scan + OS-Sandbox im `standard`-Profil und strikter expliziter Allowlist im `strict`-Profil).
+- **2026-12-02 — Schritt 1 (RH-004 + `SEC-706` — ABGESCHLOSSEN):**
+  - `crates/hermes-tools/src/guardrails.rs`: `SECRET_PATTERNS` um PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`), `github_pat_`, `glpat-`, `AIza`, `sk_live_`/`sk_test_` erweitert + neuer Unit-Test `rh004_redact_output_covers_extended_tokens_and_pem_private_keys`.
+  - `crates/hermes-gateway/src/mcp_server.rs`: Zentrale Redaktionsschicht `redact_mcp_text(configs, text)` eingeführt (erzwingt `redact_secrets = true` und `redact_passwords = true` unabhängig von lokalen Anzeige-Flags) und auf **alle** MCP-Ausgabepfade angewendet (`resources/list`, `resources/read`, `prompts/list`, `prompts/get` inkl. `description`, `tools/call`); Skill-Auflösung via `resolve_mcp_skills` priorisiert profil-/DB-lokales `<db_dir>/skills`.
+  - Verifiziert: `cargo clippy -p hermes-tools -p hermes-gateway --all-targets -- -D warnings` (0 Warnungen), `rh004_redact_output_covers_extended_tokens_and_pem_private_keys` PASS, `mcp_server` 15/15 PASS inkl. `SEC-706`.

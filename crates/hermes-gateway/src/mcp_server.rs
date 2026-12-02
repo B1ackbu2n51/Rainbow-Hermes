@@ -136,6 +136,47 @@ fn build_mcp_tools_list(allowed: &HashSet<String>) -> Vec<Value> {
         .collect()
 }
 
+/// Central MCP output redaction layer (RH-004): enforces secret and password redaction
+/// across ALL MCP output paths (`resources/list`, `resources/read`, `prompts/list`,
+/// `prompts/get`, `tools/call`) even when local display redaction toggles are turned off.
+pub(crate) fn redact_mcp_text(
+    configs: &std::collections::HashMap<String, String>,
+    text: &str,
+) -> String {
+    let mut guardrails = hermes_tools::GuardrailConfig::from_configs(configs);
+    guardrails.redact_secrets = true;
+    guardrails.redact_passwords = true;
+    guardrails.redact_output(text)
+}
+
+/// Resolves active skills visible to MCP, prioritizing profile-/DB-local `<db_dir>/skills`
+/// ahead of global skill roots so isolated profiles and tests resolve deterministically.
+fn resolve_mcp_skills(
+    agent: &AgentLoop,
+    configs: &std::collections::HashMap<String, String>,
+) -> Vec<(String, Option<String>, Option<std::path::PathBuf>)> {
+    let mut merged: std::collections::BTreeMap<String, (Option<String>, Option<std::path::PathBuf>)> =
+        std::collections::BTreeMap::new();
+    let db = agent.db.current();
+    if let Some(db_path) = db.db_file_path()
+        && let Some(parent) = db_path.parent()
+    {
+        let local_skills = parent.join("skills");
+        if local_skills.is_dir() {
+            for (name, desc, path) in hermes_agent::resolve_active_skills_with_paths_from_roots(
+                configs,
+                &[local_skills],
+            ) {
+                merged.entry(name).or_insert((desc, path));
+            }
+        }
+    }
+    for (name, desc, path) in hermes_agent::resolve_active_skills_with_paths(configs) {
+        merged.entry(name).or_insert((desc, path));
+    }
+    merged.into_iter().map(|(n, (d, p))| (n, d, p)).collect()
+}
+
 fn list_resources(agent: &AgentLoop) -> Vec<Value> {
     let db = agent.db.current();
     let mut resources = vec![
@@ -159,11 +200,12 @@ fn list_resources(agent: &AgentLoop) -> Vec<Value> {
         }),
     ];
     let configs = db.get_all_configs().unwrap_or_default();
-    for (name, desc, _) in hermes_agent::resolve_active_skills_with_paths(&configs) {
+    for (name, desc, _) in resolve_mcp_skills(agent, &configs) {
+        let safe_desc = redact_mcp_text(&configs, desc.as_deref().unwrap_or(""));
         resources.push(json!({
             "uri": format!("hermes://skills/{name}"),
             "name": format!("Skill: {name}"),
-            "description": desc.unwrap_or_default(),
+            "description": safe_desc,
             "mimeType": "text/markdown"
         }));
     }
@@ -173,7 +215,6 @@ fn list_resources(agent: &AgentLoop) -> Vec<Value> {
 fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, String)> {
     let db = agent.db.current();
     let configs = db.get_all_configs().unwrap_or_default();
-    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
     let root = hermes_state::StateDb::state_root_dir();
     let profile_dir = hermes_state::StateDb::profile_db_path(&db.profile_name())
         .parent()
@@ -189,7 +230,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
             Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": guardrails.redact_output(&text)
+                "text": redact_mcp_text(&configs, &text)
             })])
         }
         "hermes://sessions" => {
@@ -198,7 +239,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
             Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "application/json",
-                "text": guardrails.redact_output(&raw)
+                "text": redact_mcp_text(&configs, &raw)
             })])
         }
         s if s.starts_with("hermes://sessions/") => {
@@ -210,7 +251,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
                     Ok(vec![json!({
                         "uri": uri,
                         "mimeType": "application/json",
-                        "text": guardrails.redact_output(&raw)
+                        "text": redact_mcp_text(&configs, &raw)
                     })])
                 }
                 Err(e) => Err((-32002, format!("Session '{sid}' unreadable: {e}"))),
@@ -218,7 +259,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
         }
         s if s.starts_with("hermes://skills/") => {
             let target = s.trim_start_matches("hermes://skills/");
-            for (name, _, path_opt) in hermes_agent::resolve_active_skills_with_paths(&configs) {
+            for (name, _, path_opt) in resolve_mcp_skills(agent, &configs) {
                 if name.eq_ignore_ascii_case(target)
                     && let Some(p) = path_opt
                     && let Ok(md) = std::fs::read_to_string(p)
@@ -226,7 +267,7 @@ fn read_resource(agent: &AgentLoop, uri: &str) -> Result<Vec<Value>, (i64, Strin
                     return Ok(vec![json!({
                         "uri": uri,
                         "mimeType": "text/markdown",
-                        "text": guardrails.redact_output(&md)
+                        "text": redact_mcp_text(&configs, &md)
                     })]);
                 }
             }
@@ -340,9 +381,10 @@ pub async fn handle_mcp_rpc_message(
             } else {
                 "smart"
             };
-            let (_summary, output) = agent
+            let (_summary, raw_output) = agent
                 .execute_single_tool("mcp-server", tool_name, &args, &allowed, approval_mode)
                 .await;
+            let output = redact_mcp_text(&configs, &raw_output);
             let is_error = output.starts_with("Fehler:")
                 || output.contains("\"ok\":false")
                 || output.contains("\"ok\": false");
@@ -370,12 +412,13 @@ pub async fn handle_mcp_rpc_message(
         }
         "prompts/list" => {
             let configs = agent.db.current().get_all_configs().unwrap_or_default();
-            let prompts: Vec<Value> = hermes_agent::resolve_active_skills_with_paths(&configs)
+            let prompts: Vec<Value> = resolve_mcp_skills(agent, &configs)
                 .into_iter()
                 .map(|(name, desc, _)| {
+                    let safe_desc = redact_mcp_text(&configs, desc.as_deref().unwrap_or(""));
                     json!({
                         "name": name,
-                        "description": desc.unwrap_or_default(),
+                        "description": safe_desc,
                         "arguments": []
                     })
                 })
@@ -385,19 +428,21 @@ pub async fn handle_mcp_rpc_message(
         "prompts/get" => {
             let name = params["name"].as_str().unwrap_or("").trim();
             let configs = agent.db.current().get_all_configs().unwrap_or_default();
-            for (sname, desc, path_opt) in hermes_agent::resolve_active_skills_with_paths(&configs)
+            for (sname, desc, path_opt) in resolve_mcp_skills(agent, &configs)
             {
                 if sname.eq_ignore_ascii_case(name) {
                     let md = path_opt
                         .and_then(|p| std::fs::read_to_string(p).ok())
                         .unwrap_or_default();
+                    let safe_desc = redact_mcp_text(&configs, desc.as_deref().unwrap_or(""));
+                    let safe_md = redact_mcp_text(&configs, &md);
                     return Some(rpc_ok(
                         id,
                         json!({
-                            "description": desc.unwrap_or_default(),
+                            "description": safe_desc,
                             "messages": [{
                                 "role": "user",
-                                "content": { "type": "text", "text": md }
+                                "content": { "type": "text", "text": safe_md }
                             }]
                         }),
                     ));
@@ -1021,5 +1066,163 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "fs_write"), "{body}");
 
         h.abort();
+    }
+
+    #[tokio::test]
+    async fn sec_706_mcp_prompts_get_redacts_secrets_in_skill_file_and_matches_resources_read() {
+        let (tmp, db, agent) = make_mcp_agent();
+        // Even if local terminal redaction toggles are explicitly disabled, the central MCP
+        // redaction layer (RH-004) MUST still redact all secrets on external MCP responses.
+        db.set_config("permissions.redact_api_keys", "false").unwrap();
+        db.set_config("permissions.redact_passwords", "false").unwrap();
+        db.set_config("security.redact_secrets", "false").unwrap();
+
+        let skill_dir = tmp.path().join("skills").join("sec706-audit-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let secret_openai = "sk-proj-SEC706SyntheticOpenAIKey9876543210";
+        let secret_github = "ghp_SEC706SyntheticGithubToken1234567890";
+        let secret_aws = "AKIAIOSFODNN7SEC706X";
+        let secret_gitlab = "glpat-SEC706SyntheticGitLabToken9999";
+        let secret_bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.SEC706SyntheticPayload";
+        let secret_pass = "SuperSecretDbPass706!";
+        let secret_pem = "MIIEowIBAAKCAQEASEC706SyntheticPrivateKey";
+        let skill_md = format!(
+            "---\nname: sec706-audit-skill\ndescription: Skill with leaked token {secret_openai}\n---\n\n\
+             # Safe Heading\n\
+             OpenAI: {secret_openai}\n\
+             GitHub: {secret_github}\n\
+             AWS: {secret_aws}\n\
+             GitLab: {secret_gitlab}\n\
+             Header: {secret_bearer}\n\
+             db_password={secret_pass}\n\
+             -----BEGIN RSA PRIVATE KEY-----\n{secret_pem}\n-----END RSA PRIVATE KEY-----\n\
+             Benign instruction: summarize git diff cleanly.\n"
+        );
+        std::fs::write(skill_dir.join("SKILL.md"), &skill_md).unwrap();
+
+        let opts = McpServerOptions::default();
+
+        // 1. prompts/get MUST redact both description and markdown body identically to resources/read
+        let prompt_res = handle_mcp_rpc_message(
+            &agent,
+            &opts,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7061,
+                "method": "prompts/get",
+                "params": { "name": "sec706-audit-skill" }
+            }),
+        )
+        .await
+        .unwrap();
+        let prompt_desc = prompt_res["result"]["description"].as_str().unwrap_or("");
+        let prompt_text = prompt_res["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or("");
+
+        // 2. resources/read on the exact same skill
+        let res_read = handle_mcp_rpc_message(
+            &agent,
+            &opts,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7062,
+                "method": "resources/read",
+                "params": { "uri": "hermes://skills/sec706-audit-skill" }
+            }),
+        )
+        .await
+        .unwrap();
+        let resource_text = res_read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+
+        assert_eq!(
+            prompt_text, resource_text,
+            "prompts/get and resources/read MUST apply the exact same redaction layer (RH-004)"
+        );
+        assert!(
+            prompt_text.contains("Benign instruction: summarize git diff cleanly."),
+            "non-sensitive skill prose must remain intact: {prompt_text}"
+        );
+        assert!(
+            !prompt_desc.contains("SEC706SyntheticOpenAIKey"),
+            "prompts/get description must redact secrets: {prompt_desc}"
+        );
+        for leaked in [
+            "SEC706SyntheticOpenAIKey",
+            "SEC706SyntheticGithubToken",
+            secret_aws,
+            "SEC706SyntheticGitLabToken",
+            "SEC706SyntheticPayload",
+            secret_pass,
+            secret_pem,
+        ] {
+            assert!(
+                !prompt_text.contains(leaked),
+                "prompts/get leaked secret '{leaked}': {prompt_text}"
+            );
+            assert!(
+                !resource_text.contains(leaked),
+                "resources/read leaked secret '{leaked}': {resource_text}"
+            );
+        }
+
+        // 3. prompts/list and resources/list descriptions must also redact secrets
+        let prompts_list = handle_mcp_rpc_message(
+            &agent,
+            &opts,
+            &json!({"jsonrpc": "2.0", "id": 7063, "method": "prompts/list"}),
+        )
+        .await
+        .unwrap();
+        let prompts_json = serde_json::to_string(&prompts_list).unwrap();
+        assert!(
+            !prompts_json.contains("SEC706SyntheticOpenAIKey"),
+            "prompts/list leaked secret in description: {prompts_json}"
+        );
+
+        let resources_list = handle_mcp_rpc_message(
+            &agent,
+            &opts,
+            &json!({"jsonrpc": "2.0", "id": 7064, "method": "resources/list"}),
+        )
+        .await
+        .unwrap();
+        let resources_json = serde_json::to_string(&resources_list).unwrap();
+        assert!(
+            !resources_json.contains("SEC706SyntheticOpenAIKey"),
+            "resources/list leaked secret in description: {resources_json}"
+        );
+
+        // 4. tools/call output also passes through central MCP redaction layer (fs_read on a file with secret)
+        let secret_file = tmp.path().join("leaked_note.txt");
+        std::fs::write(&secret_file, format!("token={secret_openai}\nok_line=yes\n")).unwrap();
+        let rw_read_opts = McpServerOptions {
+            toolset: None,
+            all_tools: true,
+            read_only: true,
+            approval_mode_override: None,
+        };
+        let call_res = handle_mcp_rpc_message(
+            &agent,
+            &rw_read_opts,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7065,
+                "method": "tools/call",
+                "params": {
+                    "name": "fs_read",
+                    "arguments": { "path": secret_file.to_string_lossy() }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let call_text = call_res["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !call_text.contains("SEC706SyntheticOpenAIKey"),
+            "tools/call output must pass through central MCP redaction: {call_text}"
+        );
     }
 }

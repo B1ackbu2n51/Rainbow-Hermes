@@ -870,11 +870,19 @@ impl GuardrailConfig {
         static SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
             std::sync::LazyLock::new(|| {
                 [
+                    (
+                        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                        "-----BEGIN PRIVATE KEY-----\n****REDACTED****\n-----END PRIVATE KEY-----",
+                    ),
                     (r"sk-[A-Za-z0-9_\-]{16,}", "sk-****REDACTED****"),
+                    (r"sk_(?:live|test)_[A-Za-z0-9]{16,}", "sk_****REDACTED****"),
                     (
                         r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
                         "$1_****REDACTED****",
                     ),
+                    (r"github_pat_[A-Za-z0-9_]{20,}", "github_pat_****REDACTED****"),
+                    (r"glpat-[A-Za-z0-9_\-]{20,}", "glpat-****REDACTED****"),
+                    (r"AIza[0-9A-Za-z\-_]{35}", "AIza****REDACTED****"),
                     (r"xox[baprs]-[A-Za-z0-9\-]{10,}", "xox?-****REDACTED****"),
                     (r"AKIA[0-9A-Z]{16}", "AKIA****REDACTED****"),
                     (
@@ -2206,5 +2214,25 @@ mod tests {
         assert!(manual_bad.validate_sandbox_mode().is_err());
         assert!(manual_bad.read_allowed(&in_project).is_err());
         assert!(manual_bad.write_allowed(&in_project).is_err());
+    }
+
+    #[test]
+    fn rh004_redact_output_covers_extended_tokens_and_pem_private_keys() {
+        let g = GuardrailConfig::default();
+        let sample = concat!(
+            "openai=sk-", "proj-", "1234567890abcdef12345678\n",
+            "stripe=sk_", "live_", "1234567890abcdef12345678\n",
+            "gh=github_", "pat_", "11AAAAAA0123456789abcdef\n",
+            "gl=gl", "pat-", "AbCdEf0123456789_-XyZ\n",
+            "gcp=AI", "zaSyA", "1234567890abcdef1234567890abcdef1\n",
+            "-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretkeymaterial\n-----END ", "RSA PRIVATE KEY-----\n",
+            "safe_line=keep_me_intact\n"
+        );
+        let redacted = g.redact_output(sample);
+        assert!(!redacted.contains("1234567890abcdef"), "{redacted}");
+        assert!(!redacted.contains("AbCdEf0123456789"), "{redacted}");
+        assert!(!redacted.contains("MIIEowIBAAKCAQEAsecretkeymaterial"), "{redacted}");
+        assert!(redacted.contains("safe_line=keep_me_intact"), "{redacted}");
+        assert!(redacted.contains("****REDACTED****"), "{redacted}");
     }
 }
