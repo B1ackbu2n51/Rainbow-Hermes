@@ -374,6 +374,20 @@
                 }
             } else if (data.type === 'sessions_changed' || data.type === 'sessions.changed') {
                 if (typeof loadSessions === 'function') loadSessions();
+            } else if (data.type === 'config_synced' || data.type === 'toolsets_updated') {
+                if (typeof loadSavedConfigs === 'function') loadSavedConfigs();
+                if (typeof loadToolsetsConfig === 'function' && document.getElementById('toolsets-status-badge')) {
+                    loadToolsetsConfig();
+                }
+                if (window.HermesStatusMetrics && typeof window.HermesStatusMetrics.refreshApprovalStatus === 'function') {
+                    window.HermesStatusMetrics.refreshApprovalStatus();
+                }
+                if (window.HermesBackendHub && document.getElementById('effective-security-mount')) {
+                    window.HermesBackendHub.refreshEffectiveSecurityPanel();
+                }
+                if (document.getElementById('cc-permissions-sync-card')) {
+                    refreshCommandCenterPermissionsCard();
+                }
             } else if (data.type === 'skills_changed' || data.type === 'skills.changed') {
                 if (window.HermesCapabilities && document.getElementById('skills-panel-mount')) {
                     window.HermesCapabilities.refreshSkills();
@@ -2618,12 +2632,14 @@
             pane.innerHTML = `<div style="color:var(--text-secondary); padding:2rem; text-align:center;">Lade Nutzungsanalysen aus SQLite-Datenbank...</div>`;
 
             try {
-                const [res, optRes] = await Promise.all([
+                const [res, optRes, effRes] = await Promise.all([
                     fetch(`${API_BASE}/api/analytics/usage?days=${activeCcDays}`),
-                    fetch(`${API_BASE}/api/analytics/optimization?days=${activeCcDays}&include_markdown=true`).catch(() => null)
+                    fetch(`${API_BASE}/api/analytics/optimization?days=${activeCcDays}&include_markdown=true`).catch(() => null),
+                    fetch(`${API_BASE}/api/security/effective`).catch(() => null)
                 ]);
                 const data = await res.json();
                 const optData = optRes && optRes.ok ? await optRes.json().catch(() => null) : null;
+                const effData = effRes && effRes.ok ? await effRes.json().catch(() => null) : null;
                 window.__lastOptimizationMarkdown = optData && optData.markdown ? optData.markdown : '';
 
                 const sessCount = data.sessions ?? 0;
@@ -2737,6 +2753,7 @@
                             ${topSkillsHtml}
                         </div>
                     </div>
+                    ${renderCommandCenterPermissionsCardHtml(effData)}
                     ${renderOptimizationCardHtml(optData)}
                 `;
                 // Phase 4: Maintenance-Karte (FTS-Reindex, Integrität, Session-Import)
@@ -2744,6 +2761,62 @@
             } catch (e) {
                 pane.innerHTML = `<div style="color:var(--danger); padding:2rem;">Fehler beim Laden der Analysen: ${escapeHtml(e.message)}</div>`;
             }
+        }
+
+        function renderCommandCenterPermissionsCardHtml(eff) {
+            if (!eff || eff.error) return '';
+            const mode = String(eff.approval_mode || 'smart');
+            const lvlClr = eff.overall_level === 'green' ? '#22c55e' : (eff.overall_level === 'red' ? '#ef4444' : '#f59e0b');
+            const buildsChecked = eff.allow_workspace_builds ? 'checked' : '';
+            const scriptsChecked = eff.allow_workspace_scripts ? 'checked' : '';
+            const floorBadge = eff.windows_os_manual_floor
+                ? `<span style="font-size:0.7rem; padding:2px 7px; border-radius:999px; background:rgba(245,158,11,0.16); color:#fbbf24;">RH-001 Manual-Floor</span>`
+                : '';
+            return `
+                <div class="cc-chart-card" id="cc-permissions-sync-card" style="margin-top:1rem; border-left:3px solid ${lvlClr};">
+                    <div class="cc-chart-header" style="margin-bottom:0.65rem; flex-wrap:wrap; gap:0.5rem;">
+                        <span class="cc-chart-title">🛡️ TOOL-USE &amp; BERECHTIGUNGEN (LIVE-SYNC)</span>
+                        <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+                            ${floorBadge}
+                            <span style="font-size:0.74rem; color:var(--text-secondary);">Toolsets: <strong>${Number(eff.active_toolsets || 0)}/${Number(eff.total_toolsets || 0)}</strong> · Sandbox: <code>${escapeHtml(eff.sandbox_backend || 'os')}</code> · Patterns: <strong>${Number(eff.approved_patterns_count || 0)}</strong></span>
+                            <button type="button" class="cc-time-btn" data-on-click="switchCommandCenterTab('capabilities')">🛠️ Toolsets</button>
+                            <button type="button" class="cc-time-btn" data-on-click="openSettingsSection('security', 'effective-security')">🛡️ Sicherheitslage</button>
+                        </div>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:1rem; align-items:center; justify-content:space-between; font-size:0.8rem;">
+                        <label style="display:flex; align-items:center; gap:0.45rem;">
+                            <span>Freigabemodus:</span>
+                            <select id="cc-sync-approval-mode" class="input-text" style="width:175px; padding:4px 8px; font-size:0.78rem;" data-on-change="saveConfigField('security.approval_mode', this.value)">
+                                <option value="smart" ${mode === 'smart' ? 'selected' : ''}>Smart Approval</option>
+                                <option value="auto" ${mode === 'auto' ? 'selected' : ''}>Auto-Approve</option>
+                                <option value="manual" ${mode === 'manual' ? 'selected' : ''}>Manuell (Strict)</option>
+                            </select>
+                        </label>
+                        <label style="display:flex; align-items:center; gap:0.4rem; cursor:pointer;">
+                            <input type="checkbox" ${buildsChecked} data-on-change="saveConfigField('permissions.allow_workspace_builds', this.checked)">
+                            <span>Projekt-Builds erlauben</span>
+                        </label>
+                        <label style="display:flex; align-items:center; gap:0.4rem; cursor:pointer;">
+                            <input type="checkbox" ${scriptsChecked} data-on-change="saveConfigField('permissions.allow_workspace_scripts', this.checked)">
+                            <span>Projekt-Skripte erlauben</span>
+                        </label>
+                    </div>
+                </div>`;
+        }
+
+        async function refreshCommandCenterPermissionsCard() {
+            const card = document.getElementById('cc-permissions-sync-card');
+            if (!card) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/security/effective`);
+                if (!res.ok) return;
+                const eff = await res.json();
+                const wrapper = document.createElement('div');
+                wrapper.innerHTML = renderCommandCenterPermissionsCardHtml(eff);
+                if (wrapper.firstElementChild) {
+                    card.replaceWith(wrapper.firstElementChild);
+                }
+            } catch {}
         }
 
         function renderOptimizationCardHtml(opt) {

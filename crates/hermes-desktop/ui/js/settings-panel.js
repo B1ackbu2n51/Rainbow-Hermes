@@ -103,6 +103,7 @@
             {
                 id: 'safety', title: 'Sicherheit', icon: '🛡️',
                 subpages: [
+                    { id: 'effective-security', title: 'Effektive Sicherheitslage', keywords: 'ampel security status sandbox floor audit effective', customRenderer: 'effectiveSecurityPanel' },
                     { id: 'approvals', title: 'Freigaben & Approvals', fields: [
                         { key: 'approvals.mode', label: 'Approval Mode', hint: 'Freigabeverhalten für Shell- und Toolbefehle.', type: 'select', options: ['smart', 'manual', 'off'], def: 'smart' },
                         { key: 'approvals.timeout', label: 'Approval Timeout', hint: 'Wartezeit für manuelle Freigaben in Sekunden.', type: 'number', def: '120' },

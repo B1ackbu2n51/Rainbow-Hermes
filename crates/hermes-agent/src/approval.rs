@@ -259,10 +259,31 @@ pub fn classify_risk(
         | "annotate_preview"
         | "desktop_preview"
         | "x_search" => RiskLevel::Safe,
-        // Datei-Mutationen & Computer/UI/Messenger/Browser/Inter-Agent-Eingriffe
-        "fs_write"
-        | "patch"
-        | "computer_use"
+        // Datei-Mutationen: Schreibzugriffe auf Agent-Instruktionsdateien (AGENTS.md / CLAUDE.md / SOUL.md)
+        // werden gemäß Audit F1 immer als Dangerous eingestuft (Bestätigung auch im Smart-Modus).
+        "fs_write" | "patch" => {
+            let target_path = args["path"]
+                .as_str()
+                .or_else(|| args["file"].as_str())
+                .or_else(|| args["file_path"].as_str())
+                .unwrap_or("")
+                .trim();
+            let base = target_path
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_instruction_file = matches!(base.as_str(), "agents.md" | "claude.md" | "soul.md")
+                || (base.starts_with("agents.") && base.ends_with(".md"));
+            if is_instruction_file {
+                RiskLevel::Dangerous
+            } else {
+                RiskLevel::Mutating
+            }
+        }
+        // Computer/UI/Messenger/Browser/Inter-Agent-Eingriffe
+        "computer_use"
         | "send_message"
         | "send_session_message"
         | "react_to_message"
@@ -1858,5 +1879,23 @@ mod tests {
         let k_evil = pattern_key("terminal_exec", "cargo test && whoami");
         assert_ne!(k_evil, k1);
         assert!(k_evil.contains("&& whoami"));
+
+        // Audit F1: writes/patches to workspace instruction files escalate to Dangerous
+        for target in ["AGENTS.md", "repo/AGENTS.windows.md", "CLAUDE.md", "SOUL.md"] {
+            assert_eq!(
+                classify_risk("fs_write", &json!({"path": target}), ro),
+                RiskLevel::Dangerous,
+                "fs_write on {target} must be Dangerous (F1)"
+            );
+            assert_eq!(
+                classify_risk("patch", &json!({"path": target}), ro),
+                RiskLevel::Dangerous,
+                "patch on {target} must be Dangerous (F1)"
+            );
+        }
+        assert_eq!(
+            classify_risk("fs_write", &json!({"path": "src/main.rs"}), ro),
+            RiskLevel::Mutating
+        );
     }
 }

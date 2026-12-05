@@ -1267,6 +1267,9 @@ const ONBOARDING_STEPS = [
     { title: '👋 Willkommen bei Rainbow Hermes', text: 'Dies ist dein Agent-Desktop: Chat, Sessions, Skills, Bots und Automation in einer nativen Rust-Anwendung.' },
     { title: '💬 Chat & Sessions', text: 'Links siehst du deine Sessions. Oben kannst du Modell, Profil und Layout wechseln. Mit Ctrl+K öffnest du die Command Palette.' },
     { title: '🤖 Agents', text: 'Das Agents-Panel zeigt Subagenten (Delegation) live pro Session.' },
+    { title: '🔐 Freigabemodus & Sandbox-Isolation', text: 'Smart Approval fragt bei riskanten Befehlen nach und erklärt dir vorab verständlich, was der Befehl tut. Unter Windows schützt der RH-001 Manual-Floor unisolierte Shell-Aufrufe — für stärkere Isolation nutze WSL2 Bubblewrap (wsl_bwrap) oder Docker per CLI.' },
+    { title: '🛡️ Prompt Guard 2 & Stage-2 Shield', text: 'Externe Web-, E-Mail-, Browser- und MCP-Daten werden lokal in Rust durch Stage-2 Shield und Llama Prompt Guard 2 geprüft. Im Profil "strict" greift automatisches Fail-Closed.' },
+    { title: '📊 Effektive Sicherheitslage & Live-Sync', text: 'Unter Einstellungen → Sicherheit → „Effektive Sicherheitslage“ sowie im Command Center siehst du jederzeit alle aktiven Schutzgrenzen, Toolsets, Build-/Skript-Freigaben und Session-Patterns synchron auf einen Blick.' },
     { title: '⚡ Quick Entry & Suche', text: 'Ctrl+Shift+Space öffnet den Quick Entry für schnelle Prompts. 🔎 durchsucht alle Chat-Nachrichten (FTS5). Rechtsklick auf eine Message bietet Copy / Rewind / Branch / Delete.' },
 ];
 let onboardingStep = 0;

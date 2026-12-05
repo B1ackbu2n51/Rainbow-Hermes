@@ -135,17 +135,26 @@ impl GatewayServer {
 
         let upstream_sets = hermes_tools::toolsets::get_all_toolsets().len();
         let max_bytes = configs
-            .get("tool_output.max_bytes")
+            .get("permissions.output_clip_chars")
+            .or_else(|| configs.get("tool_output.max_bytes"))
             .cloned()
             .unwrap_or_else(|| "100000".to_string());
         let stag = configs
-            .get("agent.stagnation_detection")
-            .map(|v| v == "true")
+            .get("permissions.stagnation_detection")
+            .or_else(|| configs.get("agent.stagnation_detection"))
+            .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
-        let approval = configs
+        let raw_approval = configs
             .get("security.approval_mode")
+            .or_else(|| configs.get("permissions.approval_mode"))
+            .or_else(|| configs.get("approvals.mode"))
             .cloned()
             .unwrap_or_else(|| "smart".to_string());
+        let approval = match hermes_agent::approval::ApprovalMode::parse(&raw_approval) {
+            hermes_agent::approval::ApprovalMode::Manual => "manual".to_string(),
+            hermes_agent::approval::ApprovalMode::Auto => "auto".to_string(),
+            hermes_agent::approval::ApprovalMode::Smart => "smart".to_string(),
+        };
         // Phase 2.6: Yolo-Mode + Approval-Timeout (Approval-Tiefe)
         let yolo = configs
             .get("security.yolo_mode")
@@ -153,8 +162,15 @@ impl GatewayServer {
             .unwrap_or(false);
         let approval_timeout = configs
             .get("security.approval_timeout")
+            .or_else(|| configs.get("approvals.timeout"))
             .cloned()
             .unwrap_or_else(|| "300".to_string());
+        let allow_workspace_builds = configs
+            .get("permissions.allow_workspace_builds")
+            .is_some_and(|v| v == "true" || v == "1");
+        let allow_workspace_scripts = configs
+            .get("permissions.allow_workspace_scripts")
+            .is_some_and(|v| v == "true" || v == "1");
 
         Json(json!({
             "toolsets": Value::Object(toolsets_map),
@@ -165,7 +181,9 @@ impl GatewayServer {
                 "stagnation_detection": stag,
                 "approval_mode": approval,
                 "yolo_mode": yolo,
-                "approval_timeout": approval_timeout
+                "approval_timeout": approval_timeout,
+                "allow_workspace_builds": allow_workspace_builds,
+                "allow_workspace_scripts": allow_workspace_scripts
             }
         }))
     }
@@ -177,6 +195,15 @@ impl GatewayServer {
         let key = format!("toolset.{}", payload.id);
         let val = if payload.enabled { "true" } else { "false" };
         let _ = state.db.set_config(&key, val);
+        let _ = state.event_bus.send(
+            json!({
+                "type": "toolsets_updated",
+                "id": payload.id,
+                "enabled": payload.enabled,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
         Json(json!({ "success": true, "id": payload.id, "enabled": payload.enabled }))
     }
 

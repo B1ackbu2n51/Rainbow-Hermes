@@ -313,7 +313,13 @@ impl AgentLoop {
                 {
                     let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
                     if !filtered.is_empty() {
-                        soul.push_str(&format!("\n\n# Projekt-Kontext ({doc_name})\n{filtered}"));
+                        // Audit F1: Workspace-Instruktionsdateien kommen aus potenziell fremden Repos
+                        // und müssen vor Einbettung in den System-Prompt gesäubert & markiert werden.
+                        let sanitized = sanitize_memory_prompt_block(
+                            &format!("Workspace {doc_name}"),
+                            &filtered,
+                        );
+                        soul.push_str(&format!("\n\n# Projekt-Kontext ({doc_name})\n{sanitized}"));
                     }
                 }
             }

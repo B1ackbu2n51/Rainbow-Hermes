@@ -209,6 +209,10 @@
                 window.HermesBackendHub.renderPromptGuardPanel(inner);
                 return;
             }
+            if (type === 'effectiveSecurityPanel' && window.HermesBackendHub && typeof window.HermesBackendHub.renderEffectiveSecurityPanel === 'function') {
+                window.HermesBackendHub.renderEffectiveSecurityPanel(container);
+                return;
+            }
             if (type === 'localModelsManagerPanel' && window.HermesBackendHub) {
                 window.HermesBackendHub.renderLocalModelsManagerPanel(container);
                 return;
@@ -1135,31 +1139,30 @@
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Terminal Output Clipping (Bytes)</div>
-                                <div class="card-hint">Schneidet Ausgaben ab, um Kontextüberlauf zu verhindern (Standard: 100.000 Bytes).</div>
+                                <div class="card-label">Terminal Output Clipping (Zeichen / Bytes)</div>
+                                <div class="card-hint">Schneidet Ausgaben ab, um Kontextüberlauf zu verhindern (synchron mit Einstellungen → Berechtigungen).</div>
                             </div>
-                            <input type="number" id="gr-max-bytes" class="input-text" value="100000" data-on-change="saveConfigField('tool_output.max_bytes', this.value)" style="width:140px;">
+                            <input type="number" id="gr-max-bytes" class="input-text" value="100000" data-on-change="saveConfigField('permissions.output_clip_chars', this.value)" style="width:140px;">
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Stagnations-Erkennung (Fehlerschleifen)</div>
-                                <div class="card-hint">Stoppt den Agenten automatisch, wenn er dreimal hintereinander denselben Fehler wiederholt.</div>
+                                <div class="card-label">Stagnations-Erkennung (LoopGuard)</div>
+                                <div class="card-hint">Stoppt den Agenten automatisch bei wiederholten Fehlern, Tool-Schleifen oder Polling-Loops (synchron mit Einstellungen).</div>
                             </div>
-                            <label class="switch"><input type="checkbox" id="gr-stagnation" checked data-on-change="saveConfigField('agent.stagnation_detection', this.checked)"><span class="slider"></span></label>
+                            <label class="switch"><input type="checkbox" id="gr-stagnation" checked data-on-change="saveConfigField('permissions.stagnation_detection', this.checked)"><span class="slider"></span></label>
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
                                 <div class="card-label">Freigabemodus (Approval Policy)</div>
-                                <div class="card-hint">Regelt, ob destruktive Befehle vorab eine Bestätigung erfordern.</div>
+                                <div class="card-hint">Regelt, ob destruktive oder mutierende Befehle vorab eine Bestätigung erfordern (Live-Sync mit Statusbar &amp; Command Center).</div>
                             </div>
                             <select id="gr-approval-mode" class="input-text" style="width:200px;" data-on-change="saveConfigField('security.approval_mode', this.value)">
                                 <option value="smart">Smart Approval (Standard)</option>
                                 <option value="auto">Auto-Approve (Autonom)</option>
-                                <option value="ask_destructive">Destruktiv immer fragen</option>
                                 <option value="manual">Vollständig Manuell</option>
                             </select>
                         </div>

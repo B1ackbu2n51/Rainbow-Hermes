@@ -619,7 +619,24 @@ impl GatewayServer {
                 let _ = state.db.set_config("model", trimmed_val);
             }
         }
-        (StatusCode::OK, Json(json!({ "ok": true })))
+        // Phase 2: Live-Sync-Event für Statusbar, Einstellungen, Toolsets & Command Center
+        let safe_val = if hermes_state::secrets::is_sensitive_config_key(&req.key) {
+            "[REDACTED]".to_string()
+        } else {
+            req.value.clone()
+        };
+        let synced_keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+        let _ = state.event_bus.send(
+            json!({
+                "type": "config_synced",
+                "key": req.key,
+                "value": safe_val,
+                "synced_keys": synced_keys,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        (StatusCode::OK, Json(json!({ "ok": true, "synced_keys": synced_keys })))
     }
 
     pub(super) async fn system_repair_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -941,6 +958,176 @@ impl GatewayServer {
             });
         }
         Json(summary)
+    }
+
+    /// Phase 2 (Teil 2c): `GET /api/security/effective` — Aggregierte „Effektive Sicherheitslage“
+    /// (Single Source of Truth für Einstellungen → Sicherheit & Command Center Live-Sync).
+    pub(super) async fn security_effective_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let profile = configs
+            .get("security.profile")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "standard".to_string());
+        let raw_approval = configs
+            .get("security.approval_mode")
+            .or_else(|| configs.get("permissions.approval_mode"))
+            .or_else(|| configs.get("approvals.mode"))
+            .cloned()
+            .unwrap_or_else(|| "smart".to_string());
+        let parsed_approval = hermes_agent::approval::ApprovalMode::parse(&raw_approval);
+        let approval_canonical = match parsed_approval {
+            hermes_agent::approval::ApprovalMode::Manual => "manual",
+            hermes_agent::approval::ApprovalMode::Auto => "auto",
+            hermes_agent::approval::ApprovalMode::Smart => "smart",
+        };
+        let yolo_mode = configs
+            .get("security.yolo_mode")
+            .or_else(|| configs.get("security.yolo"))
+            .is_some_and(|v| v == "true" || v == "1");
+        let backend = configs
+            .get("permissions.sandbox_backend")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "os".to_string());
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let sandbox_isolation = hermes_tools::sandbox::sandbox_isolation_summary(&backend);
+        let fs_iso = sandbox_isolation["filesystem_namespace_isolated"]
+            .as_bool()
+            .unwrap_or(false);
+        let net_iso = sandbox_isolation["network_namespace_isolated"]
+            .as_bool()
+            .unwrap_or(false);
+        let windows_os_floor_active = cfg!(target_os = "windows")
+            && backend == "os"
+            && !configs
+                .get("security.allow_auto_windows_os_shell")
+                .is_some_and(|v| v == "true" || v == "1");
+        let pg_cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
+        let pg_status = hermes_agent::prompt_guard::prompt_guard_status(&configs);
+        let stage2_enabled = configs
+            .get("security.untrusted_stage2")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let stagnation_enabled = configs
+            .get("permissions.stagnation_detection")
+            .or_else(|| configs.get("agent.stagnation_detection"))
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let approved_patterns = state
+            .db
+            .list_approved_patterns(None)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let recent_audit = state.db.list_audit_events(8, None).unwrap_or_default();
+
+        const TOOLSET_IDS: &[&str] = &[
+            "filesystem", "edit", "search", "terminal", "process", "code", "git", "web",
+            "browser", "vision", "image_gen", "video_gen", "tts", "x_search", "computer_use",
+            "desktop_ui", "todos", "session_search", "skills", "delegation", "clarify",
+            "kanban", "project", "connections", "platform", "discord", "feishu", "yuanbao",
+        ];
+        let active_toolsets = TOOLSET_IDS
+            .iter()
+            .filter(|id| hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, id))
+            .count();
+
+        let mut checks = Vec::new();
+        checks.push(json!({
+            "id": "sandbox_isolation",
+            "label": "Shell-Sandbox & Namespace-Isolation",
+            "level": if fs_iso && net_iso { "green" } else { "amber" },
+            "detail": format!(
+                "Backend `{}` · Modus `{}` · FS-Namespace: {} · Netzwerk-Namespace: {}{}",
+                backend,
+                guardrails.sandbox_mode,
+                if fs_iso { "Ja" } else { "Nein" },
+                if net_iso { "Ja" } else { "Nein" },
+                if windows_os_floor_active { " · RH-001 Manual-Floor aktiv" } else { "" }
+            ),
+            "cli_only": true,
+            "cli_cmd": "rusty_hermes config set permissions.sandbox_backend wsl_bwrap"
+        }));
+        checks.push(json!({
+            "id": "approval_policy",
+            "label": "Freigabemodus & Yolo-Schutz",
+            "level": if yolo_mode { "red" } else if approval_canonical == "auto" && !windows_os_floor_active { "amber" } else { "green" },
+            "detail": format!(
+                "Modus `{}`{} · Yolo: {} · Session-Patterns: {} · Build-Preset: {} · Skript-Preset: {}",
+                approval_canonical,
+                if windows_os_floor_active { " (Windows-Shell-Floor: manual)" } else { "" },
+                if yolo_mode { "AKTIV" } else { "Aus" },
+                approved_patterns,
+                if guardrails.allow_workspace_builds { "An" } else { "Aus" },
+                if guardrails.allow_workspace_scripts { "An" } else { "Aus" }
+            ),
+            "cli_only": false
+        }));
+        checks.push(json!({
+            "id": "prompt_guard",
+            "label": "Prompt Guard 2 & Stage-2 Shield",
+            "level": if stage2_enabled && pg_cfg.fail_closed { "green" } else if stage2_enabled { "amber" } else { "red" },
+            "detail": format!(
+                "Profil `{}` · Stage-2: {} · Prompt Guard Fail-Closed: {} · Aktiv: {}",
+                profile,
+                if stage2_enabled { "An" } else { "Aus" },
+                if pg_cfg.fail_closed { "Ja" } else { "Nein (Notice)" },
+                if pg_status.active { "Ja" } else { "Nein" }
+            ),
+            "cli_only": true,
+            "cli_cmd": "rusty_hermes config set security.profile strict"
+        }));
+        checks.push(json!({
+            "id": "guardrails",
+            "label": "Guardrails, Destruktiv- & Loop-Schutz",
+            "level": if guardrails.prevent_destructive && stagnation_enabled && guardrails.redact_secrets { "green" } else { "amber" },
+            "detail": format!(
+                "Destruktiv-Block: {} · LoopGuard: {} · Secret-Redaction: {} · Gesperrte Pfade: {}",
+                if guardrails.prevent_destructive { "An" } else { "Aus" },
+                if stagnation_enabled { "An" } else { "Aus" },
+                if guardrails.redact_secrets { "An" } else { "Aus" },
+                guardrails.blocked_paths.len()
+            ),
+            "cli_only": false
+        }));
+
+        let overall = if checks.iter().any(|c| c["level"] == "red") {
+            "red"
+        } else if checks.iter().any(|c| c["level"] == "amber") {
+            "amber"
+        } else {
+            "green"
+        };
+
+        Json(json!({
+            "ok": true,
+            "overall_level": overall,
+            "security_profile": profile,
+            "approval_mode": approval_canonical,
+            "approval_mode_raw": raw_approval,
+            "yolo_mode": yolo_mode,
+            "windows_os_manual_floor": windows_os_floor_active,
+            "sandbox_backend": backend,
+            "sandbox_mode": guardrails.sandbox_mode,
+            "sandbox_isolation": sandbox_isolation,
+            "stage2_enabled": stage2_enabled,
+            "prompt_guard_fail_closed": pg_cfg.fail_closed,
+            "prompt_guard_active": pg_status.active,
+            "stagnation_detection": stagnation_enabled,
+            "prevent_destructive": guardrails.prevent_destructive,
+            "redact_secrets": guardrails.redact_secrets,
+            "allow_workspace_builds": guardrails.allow_workspace_builds,
+            "allow_workspace_scripts": guardrails.allow_workspace_scripts,
+            "blocked_paths_count": guardrails.blocked_paths.len(),
+            "allowlist_count": guardrails.command_allowlist.len(),
+            "approved_patterns_count": approved_patterns,
+            "active_toolsets": active_toolsets,
+            "total_toolsets": TOOLSET_IDS.len(),
+            "checks": checks,
+            "recent_audit_events": recent_audit
+        }))
     }
 
     /// `POST /api/security/prompt-guard/scan` — Klassifiziert externen/unvertrauenswürdigen Text.

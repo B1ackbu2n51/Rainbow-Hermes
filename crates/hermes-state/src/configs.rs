@@ -202,8 +202,38 @@ impl StateDb {
             "permissions.stagnation_detection",
             "agent.stagnation_detection",
         ),
+        ("permissions.output_clip_chars", "tool_output.max_bytes"),
         ("command_allowlist", "permissions.command_allowlist"),
+        ("agent.reasoning_effort", "agent.reasoning"),
     ];
+
+    /// Normalisiert ein Approval-Modus-Label (`smart`, `auto`, `manual`) für UI-Dropdown-Synchronität.
+    fn normalize_approval_canonical(raw: &str) -> &'static str {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty()
+            || matches!(low.as_str(), "smart" | "intelligent" | "smart approval")
+            || (low.contains("smart") && !low.contains("immer") && !low.contains("manual"))
+        {
+            "smart"
+        } else if matches!(
+            low.as_str(),
+            "auto" | "off" | "trust" | "trusted" | "vertrauenswürdig" | "vertrauenswuerdig"
+        ) || low.starts_with("vertrauenswürdig")
+            || low.starts_with("vertrauenswuerdig")
+        {
+            "auto"
+        } else {
+            "manual"
+        }
+    }
+
+    fn approval_permissions_ui_label(canonical: &str) -> &'static str {
+        match canonical {
+            "auto" => "vertrauenswürdig (nur Warnungen)",
+            "manual" => "immer (jede Aktion)",
+            _ => "smart (kritische Aktionen)",
+        }
+    }
 
     /// Toolset-Namen (UI-`toolsets`-Allowlist) → einzelne toolset.*-Booles, die das Agent-Tool-Gating liest.
     const TOOLSET_KEYS: &[(&str, &str)] = &[
@@ -254,12 +284,18 @@ impl StateDb {
             .collect()
     }
 
-    /// WP-0.1: Fügt kanonische Zwillinge zu einer geladenen Config-Map hinzu, OHNE die Roh-Keys zu entfernen —
-    /// UI-Lesungen finden weiterhin ihre eigenen persistierten Werte, funktionale Leser sehen die kanonischen Keys.
+    /// WP-0.1 + Phase 2: Fügt kanonische Zwillinge bidirektional zu einer geladenen Config-Map hinzu,
+    /// OHNE vorhandene Roh-Keys zu überschreiben.
     pub fn apply_config_aliases(map: &mut std::collections::HashMap<String, String>) {
         for (ui_key, canonical) in Self::CONFIG_ALIASES {
             if let Some(v) = map.get(*ui_key).cloned() {
                 map.entry(canonical.to_string()).or_insert(v);
+            }
+        }
+        // Rückrichtung: falls nur der kanonische Key gesetzt ist, UI-Alias ergänzen
+        for (ui_key, canonical) in Self::CONFIG_ALIASES {
+            if let Some(v) = map.get(*canonical).cloned() {
+                map.entry((*ui_key).to_string()).or_insert(v);
             }
         }
         if let Some(raw) = map.get("toolsets") {
@@ -269,16 +305,78 @@ impl StateDb {
         }
     }
 
-    /// WP-0.1: Alle (key, value)-Paare, die beim Setzen eines UI-Keys persistiert werden — das Roh-Paar plus
-    /// kanonische Zwillinge / expandierte toolset.*-Booles, damit funktionale Leser Änderungen sofort sehen.
+    /// WP-0.1 + Phase 2: Alle (key, value)-Paare, die beim Setzen eines Keys bidirektional
+    /// synchronisiert werden — beseitigt Split-Brain zwischen Einstellungen, Toolsets & Guardrails
+    /// und Command Center.
     pub fn config_write_pairs(key: &str, value: &str) -> Vec<(String, String)> {
         let mut out = vec![(key.to_string(), value.to_string())];
-        if let Some((_, canonical)) = Self::CONFIG_ALIASES.iter().find(|(k, _)| *k == key) {
-            out.push((canonical.to_string(), value.to_string()));
+        let mut push_unique = |k: &str, v: String| {
+            if !out.iter().any(|(ek, _)| ek == k) {
+                out.push((k.to_string(), v));
+            }
+        };
+
+        match key {
+            "security.approval_mode" | "approvals.mode" | "permissions.approval_mode" => {
+                let canon = Self::normalize_approval_canonical(value);
+                // Exakten Rohwert für den Ziel-Key bewahren (Abwärtskompatibilität), aber alle
+                // Zwillinge konsistent nachziehen.
+                if key == "approvals.mode" {
+                    push_unique("security.approval_mode", value.to_string());
+                    push_unique(
+                        "permissions.approval_mode",
+                        Self::approval_permissions_ui_label(canon).to_string(),
+                    );
+                } else if key == "permissions.approval_mode" {
+                    push_unique("security.approval_mode", canon.to_string());
+                    push_unique("approvals.mode", canon.to_string());
+                } else {
+                    push_unique("approvals.mode", canon.to_string());
+                    push_unique(
+                        "permissions.approval_mode",
+                        Self::approval_permissions_ui_label(canon).to_string(),
+                    );
+                }
+            }
+            "permissions.stagnation_detection" => {
+                push_unique("agent.stagnation_detection", value.to_string());
+            }
+            "agent.stagnation_detection" => {
+                push_unique("permissions.stagnation_detection", value.to_string());
+            }
+            "permissions.output_clip_chars" => {
+                push_unique("tool_output.max_bytes", value.to_string());
+            }
+            "tool_output.max_bytes" => {
+                push_unique("permissions.output_clip_chars", value.to_string());
+            }
+            "approvals.timeout" => {
+                push_unique("security.approval_timeout", value.to_string());
+            }
+            "security.approval_timeout" => {
+                push_unique("approvals.timeout", value.to_string());
+            }
+            "command_allowlist" => {
+                push_unique("permissions.command_allowlist", value.to_string());
+            }
+            "permissions.command_allowlist" => {
+                push_unique("command_allowlist", value.to_string());
+            }
+            "agent.reasoning_effort" => {
+                push_unique("agent.reasoning", value.to_string());
+            }
+            "agent.reasoning" => {
+                push_unique("agent.reasoning_effort", value.to_string());
+            }
+            _ => {
+                if let Some((_, canonical)) = Self::CONFIG_ALIASES.iter().find(|(k, _)| *k == key) {
+                    push_unique(canonical, value.to_string());
+                }
+            }
         }
         if key == "toolsets" {
             for (k, v) in Self::expand_toolsets(value) {
-                out.push((k, v));
+                push_unique(&k, v);
             }
         }
         out
@@ -516,5 +614,26 @@ mod tests {
         assert!(db.is_config_undecryptable("gateway.token"));
         assert_eq!(db.get_config("gateway.token")?.as_deref(), Some(""));
         Ok(())
+    }
+
+    #[test]
+    fn phase2_bidirectional_config_write_pairs_eliminate_split_brain() {
+        let p1 = StateDb::config_write_pairs("agent.stagnation_detection", "false");
+        assert!(p1.contains(&("permissions.stagnation_detection".to_string(), "false".to_string())));
+
+        let p2 = StateDb::config_write_pairs("tool_output.max_bytes", "65000");
+        assert!(p2.contains(&("permissions.output_clip_chars".to_string(), "65000".to_string())));
+        let p2b = StateDb::config_write_pairs("permissions.output_clip_chars", "48000");
+        assert!(p2b.contains(&("tool_output.max_bytes".to_string(), "48000".to_string())));
+
+        let p3 = StateDb::config_write_pairs("security.approval_mode", "manual");
+        assert!(p3.contains(&("approvals.mode".to_string(), "manual".to_string())));
+        assert!(p3.contains(&(
+            "permissions.approval_mode".to_string(),
+            "immer (jede Aktion)".to_string()
+        )));
+
+        let p4 = StateDb::config_write_pairs("agent.reasoning_effort", "low");
+        assert!(p4.contains(&("agent.reasoning".to_string(), "low".to_string())));
     }
 }

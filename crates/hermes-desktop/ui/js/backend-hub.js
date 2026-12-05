@@ -58,6 +58,73 @@
     // =========================================================================
     // 1. LLAMA PROMPT GUARD 2 (86M / 22M) & STAGE-2 UNTRUSTED SHIELD
     // =========================================================================
+    async function renderEffectiveSecurityPanel(container) {
+        if (!container) return;
+        container.innerHTML = `
+            <div class="page-header" style="margin-bottom:1rem;">
+                <h1 class="page-title">🛡️ Effektive Sicherheitslage (Live)</h1>
+                <p class="page-desc">Read-only Gesamtschau aller aktuell wirksamen Schutzgrenzen (Sandbox, RH-001 Manual-Floor, Freigabemodus, Prompt Guard 2, Stage-2 Shield, Toolsets &amp; Audit).</p>
+            </div>
+            <div id="effective-security-mount" style="display:flex; flex-direction:column; gap:0.75rem;">
+                <div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Lade effektive Sicherheitslage…</div></div></div></div>
+            </div>
+        `;
+        await refreshEffectiveSecurityPanel();
+    }
+
+    async function refreshEffectiveSecurityPanel() {
+        const mount = document.getElementById('effective-security-mount');
+        if (!mount) return;
+        try {
+            const res = await fetchJson('/api/security/effective');
+            const d = (res && res.ok && res.data) ? res.data : {};
+            const lvlColor = (lvl) => lvl === 'green' ? '#22c55e' : (lvl === 'red' ? '#ef4444' : '#f59e0b');
+            const lvlBg = (lvl) => lvl === 'green' ? 'rgba(34,197,94,0.14)' : (lvl === 'red' ? 'rgba(239,68,68,0.14)' : 'rgba(245,158,11,0.14)');
+            const lvlLabel = (lvl) => lvl === 'green' ? '🟢 Stark geschützt' : (lvl === 'red' ? '🔴 Erhöhtes Risiko' : '🟡 Hinweise aktiv');
+            const checks = Array.isArray(d.checks) ? d.checks : [];
+            const checksHtml = checks.map((c) => {
+                const clr = lvlColor(c.level);
+                const cliBtn = c.cli_only && c.cli_cmd
+                    ? `<button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="${escAttr(c.cli_cmd)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>`
+                    : '';
+                const cliTag = c.cli_only
+                    ? `<span style="font-size:0.68rem; padding:2px 6px; border-radius:999px; background:rgba(148,163,184,0.15); color:var(--text-secondary);">CLI-geschützt</span>`
+                    : '';
+                return `
+                    <div class="card" style="border-left:3px solid ${clr};">
+                        <div class="card-row" style="gap:0.65rem; flex-wrap:wrap;">
+                            <div class="card-info">
+                                <div class="card-label" style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                                    <span>${escHtml(c.label)}</span>
+                                    ${cliTag}
+                                </div>
+                                <div class="card-hint">${escHtml(c.detail)}</div>
+                            </div>
+                            <div style="display:flex; gap:0.4rem; align-items:center;">${cliBtn}</div>
+                        </div>
+                    </div>`;
+            }).join('');
+            mount.innerHTML = `
+                <div class="card" style="border:1px solid ${lvlColor(d.overall_level)}; background:${lvlBg(d.overall_level)};">
+                    <div class="card-row" style="flex-wrap:wrap; gap:0.6rem;">
+                        <div class="card-info">
+                            <div class="card-label">${lvlLabel(d.overall_level)} · Profil: <code>${escHtml(d.security_profile || 'standard')}</code></div>
+                            <div class="card-hint">Toolsets: ${Number(d.active_toolsets || 0)}/${Number(d.total_toolsets || 0)} aktiv · Gesperrte Pfade: ${Number(d.blocked_paths_count || 0)} · Session-Patterns: ${Number(d.approved_patterns_count || 0)}</div>
+                        </div>
+                        <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                            <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.refreshEffectiveSecurityPanel()">🔄 Aktualisieren</button>
+                            <button type="button" class="btn-outline" data-on-click="openSettingsSection('security', 'prompt-guard')">🛡️ Prompt Guard</button>
+                            <button type="button" class="btn-outline" data-on-click="switchNav('capabilities')">🛠️ Toolsets &amp; Audit</button>
+                        </div>
+                    </div>
+                </div>
+                ${checksHtml}
+            `;
+        } catch (e) {
+            mount.innerHTML = `<div class="card"><div class="card-row"><div class="card-info"><div class="card-label" style="color:#ef4444;">Fehler beim Laden: ${escHtml(e.message)}</div></div></div></div>`;
+        }
+    }
+
     async function renderPromptGuardPanel(container) {
         if (!container) return;
         container.innerHTML = `
@@ -1353,6 +1420,8 @@
 
     const api = {
         copyCli: copyText,
+        renderEffectiveSecurityPanel,
+        refreshEffectiveSecurityPanel,
         renderPromptGuardPanel,
         refreshPromptGuardPanel,
         downloadPromptGuard,

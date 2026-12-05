@@ -48,6 +48,25 @@ async fn shutdown_signal() {
     }
 }
 
+/// Audit F4 (Linux): Verhindert über `PR_SET_DUMPABLE=0`, dass unisolierte Kindprozesse
+/// (oder nicht-root Debug-Prozesse derselben UID) `/proc/<gateway-pid>/environ` bzw. Core-Dumps
+/// des Gateways auslesen können. Auf Nicht-Linux-Plattformen ein sicherer No-Op.
+fn harden_process_dumpable() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` ist ein reiner Prozess-Attribut-Syscall
+        // ohne Zeigerargumente und ohne Seiteneffekte auf Rust-Speicherinvarianten.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "security",
+                &format!("PR_SET_DUMPABLE=0 fehlgeschlagen (rc={rc})"),
+            );
+        }
+    }
+}
+
 impl GatewayServer {
     pub async fn handle_rpc_request(state: &AppState, raw_json: &str) -> Result<String> {
         let req: JsonRpcRequest = serde_json::from_str(raw_json)?;
@@ -126,6 +145,7 @@ impl GatewayServer {
         listener: tokio::net::TcpListener,
         app: Router,
     ) -> Result<()> {
+        harden_process_dumpable();
         if hermes_state::runtime_log::log_file_path().is_none() {
             hermes_state::runtime_log::init_log_file(
                 hermes_state::StateDb::state_root_dir()
