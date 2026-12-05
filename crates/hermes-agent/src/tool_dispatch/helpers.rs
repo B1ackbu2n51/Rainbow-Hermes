@@ -56,6 +56,10 @@ pub(crate) async fn execute_tool(
     .await
 }
 
+pub fn is_approval_denial_output(out: &str) -> bool {
+    out.trim().starts_with("Aktion abgelehnt:")
+}
+
 pub fn is_tool_error_output(out: &str) -> bool {
     let s = out.trim();
     if s.is_empty() {

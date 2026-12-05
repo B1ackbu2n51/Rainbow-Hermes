@@ -20,6 +20,10 @@ pub enum LoopKind {
     ErrorStreak,
     RedundantReadOnlyProbe,
     DegenerateOutputRepetition,
+    /// Phase 3: Identische nicht-triviale Tool-Ausgaben wiederholen sich im selben Turn ohne Mutation.
+    IdenticalToolOutput,
+    /// Phase 3 (Teil 2d): Wiederholte Nutzer-Ablehnung (Approval Deny/Timeout) derselben Aktion.
+    RepeatedApprovalDenial,
 }
 
 impl LoopKind {
@@ -33,6 +37,8 @@ impl LoopKind {
             Self::ErrorStreak => "consecutive_error_streak",
             Self::RedundantReadOnlyProbe => "redundant_readonly_probe",
             Self::DegenerateOutputRepetition => "degenerate_output_repetition",
+            Self::IdenticalToolOutput => "identical_tool_output_loop",
+            Self::RepeatedApprovalDenial => "repeated_approval_denial",
         }
     }
 
@@ -45,6 +51,8 @@ impl LoopKind {
             Self::ErrorStreak => "anhaltende Serie aufeinanderfolgender Werkzeugfehler".to_string(),
             Self::RedundantReadOnlyProbe => "redundante wiederholte Lese-Abfrage ohne Änderung".to_string(),
             Self::DegenerateOutputRepetition => "degenerierte Text-/Token-Wiederholungsschleife".to_string(),
+            Self::IdenticalToolOutput => "wiederholte identische Werkzeug-Ausgabe ohne Fortschritt".to_string(),
+            Self::RepeatedApprovalDenial => "wiederholte Freigabe-Ablehnung derselben Aktion".to_string(),
         }
     }
 }
@@ -83,6 +91,13 @@ pub struct LoopGuard {
     consecutive_any_errors: usize,
     target_failure_counts: HashMap<String, usize>,
     readonly_probe_counts: HashMap<String, usize>,
+    /// Phase 3: Nicht-konsekutiver Frequenzzähler für identische Aufrufe im laufenden Turn
+    /// (fängt alternierende `A -> B1 -> A -> B2 -> A`-Schleifen sofort bei Wiederholung #3).
+    turn_call_counts: HashMap<String, usize>,
+    /// Phase 3: Zähler für identische Tool-Ausgaben ohne zwischenzeitliche Mutation.
+    turn_output_counts: HashMap<String, usize>,
+    /// Phase 3 (2d): Zähler für wiederholte Approval-Ablehnungen je `(tool, target)`.
+    approval_denial_counts: HashMap<String, usize>,
     recent_call_sigs: Vec<String>,
     last_call_sig: Option<String>,
     identical_call_repeats: usize,
@@ -99,13 +114,45 @@ impl LoopGuard {
             consecutive_any_errors: 0,
             target_failure_counts: HashMap::new(),
             readonly_probe_counts: HashMap::new(),
+            turn_call_counts: HashMap::new(),
+            turn_output_counts: HashMap::new(),
+            approval_denial_counts: HashMap::new(),
             recent_call_sigs: Vec::with_capacity(12),
             last_call_sig: None,
             identical_call_repeats: 0,
         }
     }
 
+    /// Phase 3 (2d): Registriert eine Approval-Ablehnung für `(tool_name, target_key)` und liefert
+    /// den aktuellen Ablehnungszähler (ab `>= 2` löst `turn_loop` eine HIL-Clarify-Eskalation aus).
+    pub fn record_approval_denial(&mut self, tool_name: &str, target_key: &str) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        let norm_target: String = target_key
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .take(80)
+            .collect();
+        let key = format!("{}::{}", tool_name.trim().to_ascii_lowercase(), norm_target);
+        let cnt = self.approval_denial_counts.entry(key).or_insert(0);
+        *cnt += 1;
+        *cnt
+    }
+
     pub fn record_step(&mut self, call_sig: &str, error_sig: Option<&str>) -> LoopAction {
+        self.record_step_with_outputs(call_sig, error_sig, &[])
+    }
+
+    /// Wie [`Self::record_step`], berücksichtigt aber zusätzlich normalisierte Tool-Output-Signaturen
+    /// (`"<tool>:<hash>"`), um wiederholte identische Ausgaben ohne Fortschritt zu erkennen (Phase 3).
+    pub fn record_step_with_outputs(
+        &mut self,
+        call_sig: &str,
+        error_sig: Option<&str>,
+        output_sigs: &[String],
+    ) -> LoopAction {
         if !self.enabled {
             return LoopAction::Continue;
         }
@@ -135,6 +182,8 @@ impl LoopGuard {
             if is_mutating_call_batch(call_sig) {
                 self.readonly_probe_counts.clear();
                 self.target_failure_counts.clear();
+                self.turn_call_counts.clear();
+                self.turn_output_counts.clear();
             }
         }
 
@@ -145,6 +194,13 @@ impl LoopGuard {
             self.identical_call_repeats = 1;
         }
 
+        // Phase 3: Nicht-konsekutiver Turn-Frequenzzähler (fängt `A -> B1 -> A -> B2 -> A`)
+        let non_consec_count = {
+            let entry = self.turn_call_counts.entry(call_sig.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+
         let mut redundant_readonly_hit: Option<(usize, String)> = None;
         if !has_error
             && let Some(ro_key) = normalize_readonly_probe_key(call_sig)
@@ -153,6 +209,20 @@ impl LoopGuard {
             *count += 1;
             if *count >= 3 {
                 redundant_readonly_hit = Some((*count, ro_key));
+            }
+        }
+
+        let mut identical_output_hit: Option<(usize, String)> = None;
+        if !has_error {
+            for osig in output_sigs {
+                if osig.is_empty() {
+                    continue;
+                }
+                let count = self.turn_output_counts.entry(osig.clone()).or_insert(0);
+                *count += 1;
+                if *count >= 3 && identical_output_hit.is_none() {
+                    identical_output_hit = Some((*count, osig.clone()));
+                }
             }
         }
 
@@ -186,6 +256,14 @@ impl LoopGuard {
             ))
         } else if let Some((count, ro_key)) = redundant_readonly_hit {
             Some((LoopKind::RedundantReadOnlyProbe, count, ro_key))
+        } else if non_consec_count >= 3 {
+            Some((
+                LoopKind::IdenticalToolCall,
+                non_consec_count,
+                call_sig.to_string(),
+            ))
+        } else if let Some((count, osig)) = identical_output_hit {
+            Some((LoopKind::IdenticalToolOutput, count, osig))
         } else {
             None
         };
@@ -246,6 +324,8 @@ impl LoopGuard {
         self.consecutive_any_errors = 0;
         self.target_failure_counts.clear();
         self.readonly_probe_counts.clear();
+        self.turn_call_counts.clear();
+        self.turn_output_counts.clear();
         self.last_call_sig = None;
         self.identical_call_repeats = 0;
         self.recent_call_sigs.clear();
@@ -461,13 +541,147 @@ fn normalize_path_token(raw: &str) -> String {
     s
 }
 
+/// Extrahiert das `cmd`-/`command`-Feld aus einem `terminal_exec:<json>`-Argumentstring.
+fn extract_terminal_cmd_from_args(args: &str) -> Option<String> {
+    let trimmed = args.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(cmd) = v["cmd"].as_str().or_else(|| v["command"].as_str())
+    {
+        return Some(cmd.to_string());
+    }
+    // Fallback bei gekürzten/nicht-parsbaren JSON-Signaturen (`{"cmd":"...`)
+    for key in ["\"cmd\":\"", "\"command\":\""] {
+        if let Some(pos) = trimmed.find(key) {
+            let rest = &trimmed[pos + key.len()..];
+            let end = rest.find('"').unwrap_or(rest.len());
+            return Some(rest[..end].replace("\\\"", "\""));
+        }
+    }
+    None
+}
+
+/// Phase 3: Prüft konservativ, ob ein `terminal_exec`-Befehl rein lesend ist (z. B. `cd ... && grep/ls/sed -n/date/echo`),
+/// damit Polling- & Inspektions-Loops nicht fälschlich als „mutierend“ eingestuft werden.
+pub(crate) fn is_readonly_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Jede Ausgabe-Umleitung (`>`, `>>`) oder In-Place-Edit (`sed -i`) gilt als mutierend.
+    if trimmed.contains('>') || trimmed.contains("`") || trimmed.contains("$(") {
+        return false;
+    }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if lower_full.contains("sed -i")
+        || lower_full.contains("set-content")
+        || lower_full.contains("out-file")
+        || lower_full.contains("add-content")
+        || lower_full.contains("remove-item")
+        || lower_full.contains("move-item")
+        || lower_full.contains("copy-item")
+    {
+        return false;
+    }
+    // Zerlege an `;`, `&&`, `||`, `|` (Pipeline-/Sequenz-Segmente)
+    let segments: Vec<&str> = trimmed
+        .split([';', '|'])
+        .flat_map(|s| s.split("&&"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        let mut parts = seg.split_whitespace();
+        let Some(first) = parts.next() else {
+            return true;
+        };
+        let bin = first
+            .trim_matches(['"', '\''])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let bin = bin.strip_suffix(".exe").unwrap_or(&bin);
+        match bin {
+            "cd" | "ls" | "dir" | "ll" | "grep" | "rg" | "egrep" | "fgrep" | "cat" | "head"
+            | "tail" | "awk" | "wc" | "date" | "echo" | "printf" | "stat" | "file" | "pwd"
+            | "which" | "where" | "ps" | "uname" | "env" | "printenv" | "true" | "nl"
+            | "sort" | "uniq" | "cut" | "tr" | "write-host" | "get-date" | "get-content"
+            | "get-childitem" | "select-string" | "measure-object" | "select-object" => true,
+            "sed" => {
+                // `sed` ist nur mit `-n` (und ohne `-i`) rein lesend
+                let rest: Vec<String> = parts.map(|p| p.to_ascii_lowercase()).collect();
+                rest.iter().any(|p| p == "-n" || p == "--quiet" || p == "--silent")
+                    && !rest.iter().any(|p| p == "-i" || p.starts_with("-i"))
+            }
+            "find" => {
+                let rest = seg.to_ascii_lowercase();
+                !rest.contains("-delete") && !rest.contains("-exec")
+            }
+            "git" => matches!(
+                parts.next().map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "describe" | "tag")
+            ),
+            _ => false,
+        }
+    })
+}
+
+/// Normalisiert einen rein lesenden Shell-Befehl für die Loop-Erkennung:
+/// entfernt ephemere `echo ===...===`, `Write-Host ...` und `date ...`-Banner, damit Polling-Loops
+/// mit wechselnden Label-Texten (`===FINAL-CHECK===` vs. `===FINAL-STATUS===`) zuverlässig zusammenfallen.
+fn normalize_readonly_shell_probe(cmd: &str) -> Option<String> {
+    if !is_readonly_shell_command(cmd) {
+        return None;
+    }
+    let mut kept = Vec::new();
+    for seg in cmd.split(';').flat_map(|s| s.split("&&")) {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let first = s
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase();
+        if matches!(
+            first.as_str(),
+            "echo" | "write-host" | "date" | "get-date" | "cd" | "pwd"
+        ) {
+            continue;
+        }
+        // Normalisiere reine Zeilennummern in `sed -n '1760,1780p'` leicht? Nur Whitespace kollabieren,
+        // damit unterschiedliche echte Datei-Inspektionen distinct bleiben, identische/banner-variierte jedoch matchen.
+        let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        kept.push(collapsed);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let joined = kept.join(" ; ");
+    Some(format!(
+        "terminal_ro:{}",
+        joined.chars().take(160).collect::<String>()
+    ))
+}
+
 fn normalize_readonly_probe_key(call_sig: &str) -> Option<String> {
-    // Only single-tool read-only batches qualify for redundant probe detection
+    let (tool, args) = call_sig.split_once(':')?;
+    let tool_norm = tool.trim().to_ascii_lowercase();
+    if tool_norm == "terminal_exec" {
+        if let Some(cmd) = extract_terminal_cmd_from_args(args) {
+            return normalize_readonly_shell_probe(&cmd);
+        }
+        return None;
+    }
+    // Only single-tool read-only batches qualify for non-terminal probe detection
     if call_sig.contains('|') {
         return None;
     }
-    let (tool, args) = call_sig.split_once(':')?;
-    let tool_norm = tool.trim().to_ascii_lowercase();
     if !matches!(
         tool_norm.as_str(),
         "fs_read" | "fs_list" | "search_files" | "git_status"
@@ -479,7 +693,14 @@ fn normalize_readonly_probe_key(call_sig: &str) -> Option<String> {
     Some(format!("{tool_norm}:{target}"))
 }
 
-fn is_mutating_call_batch(call_sig: &str) -> bool {
+pub(crate) fn is_mutating_call_batch(call_sig: &str) -> bool {
+    // Hinweis: Shell-Pipelines enthalten selbst `|`, daher erst Top-Level-Tool-Name prüfen.
+    if let Some((first_tool, first_args)) = call_sig.split_once(':')
+        && first_tool.trim().eq_ignore_ascii_case("terminal_exec")
+        && let Some(cmd) = extract_terminal_cmd_from_args(first_args)
+    {
+        return !is_readonly_shell_command(&cmd);
+    }
     call_sig.split('|').any(|part| {
         let tool = part.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
         matches!(
@@ -521,6 +742,8 @@ fn build_steer_message(kind: LoopKind, attempt: usize, max_attempts: usize, repe
         LoopKind::ErrorStreak => format!("Du hast gerade {repeats} fehlgeschlagene Werkzeug-Schritte in Folge ausgeführt."),
         LoopKind::RedundantReadOnlyProbe => format!("Du hast gerade {repeats}x dieselbe unveränderte Lese-Abfrage ohne zwischenzeitliche Änderung wiederholt."),
         LoopKind::DegenerateOutputRepetition => format!("Deine Ausgabe enthielt eine degenerierte Wiederholungsschleife ({repeats}x identische Zeilen/Phrasen oder doppelte Tool-Calls)."),
+        LoopKind::IdenticalToolOutput => format!("Deine letzten Werkzeug-Aufrufe haben {repeats}x exakt dieselbe unveränderte Ausgabe geliefert — es entsteht kein Fortschritt."),
+        LoopKind::RepeatedApprovalDenial => format!("Dieselbe Aktion wurde {repeats}x vom Nutzer abgelehnt."),
     };
     let directive = if attempt >= max_attempts {
         "LETZTER RETTUNGSVERSUCH vor automatischem Tool-Stopp: Wiederhole KEINEN der bisherigen Aufrufe. Entweder du löst das Problem jetzt mit einem völlig neuen Schritt, oder du fragst per `clarify` nach / gibst dem Nutzer direkt eine ehrliche Diagnose."
@@ -795,5 +1018,67 @@ mod tests {
         let (kept, dropped) = dedup_identical_readonly_batch_indices(&calls, |n| n == "fs_read");
         assert_eq!(dropped, 1);
         assert_eq!(kept, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn phase3_catches_alternating_turn5_grep_loop_and_turn7_polling_loop() {
+        // Replays Dec 6 Turn 5: exact command A alternates with banner-varied B1, B2, B3
+        let mut g1 = LoopGuard::new(true, 2);
+        let cmd_a = r#"terminal_exec:{"cmd":"cd /mnt/c/AI/Hermes_rust && grep -rn \"fn push_history_message_with_mode\" crates/hermes-agent/src/attachments.rs; echo ===TURNLOOP-1765==="}"#;
+        let cmd_b1 = r#"terminal_exec:{"cmd":"cd /mnt/c/AI/Hermes_rust && grep -rn \"fn push_history_message_with_mode\" crates/hermes-agent/src/attachments.rs; echo ===WRAP-CHECK2==="}"#;
+        let cmd_b2 = r#"terminal_exec:{"cmd":"cd /mnt/c/AI/Hermes_rust && grep -rn \"fn push_history_message_with_mode\" crates/hermes-agent/src/attachments.rs; echo ===WRAP-FINAL==="}"#;
+        assert_eq!(g1.record_step(cmd_a, None), LoopAction::Continue);
+        assert_eq!(g1.record_step(cmd_b1, None), LoopAction::Continue);
+        match g1.record_step(cmd_b2, None) {
+            LoopAction::Steer { kind, .. } => {
+                assert_eq!(kind, LoopKind::RedundantReadOnlyProbe);
+            }
+            other => panic!("expected Turn 5 alternating banner loop Steer at step 3, got {other:?}"),
+        }
+
+        // Replays Dec 6 Turn 7: busy-wait `ls -lt ... | head -3; date; echo ===FINAL-*===`
+        let mut g2 = LoopGuard::new(true, 1);
+        for lbl in ["FINAL-CHECK", "FINAL-STATUS", "BUILD-STATUS-FINAL"] {
+            let sig = format!(
+                r#"terminal_exec:{{"cmd":"ls -lt target/debug/deps | head -3; date '+%H:%M:%S'; echo ==={lbl}==="}}"#
+            );
+            let act = g2.record_step(&sig, None);
+            if lbl == "BUILD-STATUS-FINAL" {
+                assert!(
+                    matches!(act, LoopAction::Steer { kind: LoopKind::RedundantReadOnlyProbe, .. }),
+                    "expected Turn 7 polling loop Steer, got {act:?}"
+                );
+            } else {
+                assert_eq!(act, LoopAction::Continue);
+            }
+        }
+
+        // Real mutating command resets read-only counters cleanly (zero false positives)
+        let mut g3 = LoopGuard::new(true, 2);
+        let poll = r#"terminal_exec:{"cmd":"ls -lt target/debug/deps | head -3"}"#;
+        let mutate = r#"terminal_exec:{"cmd":"cargo build -p hermes-state"}"#;
+        assert_eq!(g3.record_step(poll, None), LoopAction::Continue);
+        assert_eq!(g3.record_step(poll, None), LoopAction::Steer {
+            kind: LoopKind::IdenticalToolCall,
+            attempt: 1,
+            max_attempts: 2,
+            repeats: 2,
+            signature: poll.to_string(),
+            message: build_steer_message(LoopKind::IdenticalToolCall, 1, 2, 2),
+        });
+        assert_eq!(g3.record_step(mutate, None), LoopAction::Continue);
+        assert_eq!(g3.record_step(poll, None), LoopAction::Continue);
+
+        // Identical tool output loop detection & approval denial counter
+        let mut g4 = LoopGuard::new(true, 1);
+        let out_sig = vec!["terminal_exec:deadbeef1234".to_string()];
+        assert_eq!(g4.record_step_with_outputs("execute_code:a", None, &out_sig), LoopAction::Continue);
+        assert_eq!(g4.record_step_with_outputs("fs_read:b", None, &out_sig), LoopAction::Continue);
+        assert!(matches!(
+            g4.record_step_with_outputs("fs_read:c", None, &out_sig),
+            LoopAction::Steer { kind: LoopKind::IdenticalToolOutput, .. }
+        ));
+        assert_eq!(g4.record_approval_denial("terminal_exec", "rm foo"), 1);
+        assert_eq!(g4.record_approval_denial("terminal_exec", "rm foo"), 2);
     }
 }

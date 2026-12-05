@@ -42,6 +42,50 @@ pub(crate) fn emit_clarify_event(payload: &Value) {
     }
 }
 
+/// Phase 3 (2d): true, wenn eine interaktive UI (Desktop/Web/TUI) an den Clarify-Event-Bus gebunden ist.
+pub(crate) fn has_live_clarify_hook() -> bool {
+    clarify_lock(&CLARIFY_EVENT_HOOK).is_some()
+}
+
+/// Phase 3 (2d): Stellt dem Nutzer eine strukturierte HIL-Rückfrage über das bestehende Clarify-UI
+/// und wartet auf die Antwort (oder liefert `None`, wenn kein UI-Hook verbunden ist).
+pub(crate) async fn request_hil_clarify(
+    session_id: &str,
+    questions: Vec<hermes_tools::clarify::ClarifyQuestion>,
+    timeout_secs: u64,
+) -> Option<(Value, String)> {
+    if !has_live_clarify_hook() || questions.is_empty() {
+        return None;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(Value, String)>();
+    clarify_lock(&CLARIFY_PENDING).insert(
+        id.clone(),
+        PendingClarify {
+            session_id: session_id.to_string(),
+            questions: questions.clone(),
+            tx,
+        },
+    );
+    emit_clarify_event(&json!({
+        "type": "clarify_pending",
+        "id": id,
+        "session_id": session_id,
+        "questions": questions
+    }));
+    let reply = tokio::time::timeout(
+        tokio::time::Duration::from_secs(timeout_secs.max(15)),
+        rx,
+    )
+    .await;
+    clarify_lock(&CLARIFY_PENDING).remove(&id);
+    match reply {
+        Ok(Ok(pair)) => Some(pair),
+        Ok(Err(_)) => Some((json!({}), "cancelled".to_string())),
+        Err(_) => Some((json!({}), "timed_out".to_string())),
+    }
+}
+
 /// Alle ausstehenden Clarify-Anfragen (für `GET /api/clarify/pending`).
 pub fn pending_clarifies() -> Vec<Value> {
     let guard = clarify_lock(&CLARIFY_PENDING);

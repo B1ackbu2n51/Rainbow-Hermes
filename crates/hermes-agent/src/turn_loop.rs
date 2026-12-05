@@ -9,12 +9,14 @@ use crate::skills_runtime::{
     format_active_skills_prompt, primary_skills_dir, resolve_active_skills_with_paths,
 };
 use crate::tool_dispatch::{
-    build_step_budget_hint, execute_tool_guarded, is_tool_failure, tool_batch_signature,
+    build_step_budget_hint, execute_tool_guarded, is_approval_denial_output, is_tool_failure,
+    tool_batch_signature,
 };
 use crate::turn_runtime::{
     CompSummaryOutcome, SteerPayload, TurnGuard, TurnHandle, TurnWait, await_or_cancel,
     await_or_cancel_or_interrupt, emit_agent_event, emit_stream_delta, list_bridged_mcp_tools,
-    register_turn, request_compression_summary, unregister_turn_if_same, wait_while_paused,
+    register_turn, request_compression_summary, request_hil_clarify, unregister_turn_if_same,
+    wait_while_paused,
 };
 use crate::{
     AgentLoop, ToolCallRecord, TurnOutput, approval, compression, context_mentions, moa,
@@ -1670,6 +1672,14 @@ impl AgentLoop {
         let mut budget_hint_sent = false;
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
+        let mut seen_turn_tool_outputs: std::collections::HashMap<(String, u64), usize> =
+            std::collections::HashMap::new();
+        let hash_tool_output = |raw: &str| -> u64 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            raw.trim().hash(&mut h);
+            h.finish()
+        };
         let mut stagnation_fallback_msg: Option<String> = None;
         let prompt_guard_cfg =
             crate::prompt_guard::PromptGuardRuntimeConfig::from_configs(&configs);
@@ -2410,6 +2420,8 @@ impl AgentLoop {
                             let db_snapshot = self.db.current();
                             let mut step_error_sigs: Vec<String> = Vec::new();
                             let mut step_had_success = false;
+                            let mut step_output_sigs: Vec<String> = Vec::new();
+                            let mut step_denied_calls: Vec<(String, String, Value)> = Vec::new();
                             let step_batch_calls: Vec<(String, String, String)> = tcs
                                 .iter()
                                 .enumerate()
@@ -2500,7 +2512,7 @@ impl AgentLoop {
                                             }
                                         }
                                         for (offset, call_id, func_name, args_str) in meta {
-                                            let (input_summary, output) = completed[offset]
+                                            let (input_summary, mut output) = completed[offset]
                                                 .take()
                                                 .unwrap_or_else(|| build_parallel_task_failure(&func_name));
                                             if is_tool_failure(&input_summary, &output) {
@@ -2509,8 +2521,33 @@ impl AgentLoop {
                                                     func_name,
                                                     output.chars().take(240).collect::<String>()
                                                 ));
+                                                if is_approval_denial_output(&output) {
+                                                    let parsed_args = serde_json::from_str::<Value>(&args_str)
+                                                        .unwrap_or_else(|_| json!({}));
+                                                    step_denied_calls.push((
+                                                        func_name.clone(),
+                                                        input_summary.clone(),
+                                                        parsed_args,
+                                                    ));
+                                                }
                                             } else {
                                                 step_had_success = true;
+                                                let single_sig = format!("{func_name}:{args_str}");
+                                                if crate::loop_guard::is_mutating_call_batch(&single_sig) {
+                                                    seen_turn_tool_outputs.clear();
+                                                } else if output.trim().len() >= 120 {
+                                                    let ohash = hash_tool_output(&output);
+                                                    step_output_sigs.push(format!("{func_name}:{ohash:016x}"));
+                                                    let key = (func_name.clone(), ohash);
+                                                    if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                                        let orig_bytes = output.len();
+                                                        output = format!(
+                                                            "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                                        );
+                                                    } else {
+                                                        seen_turn_tool_outputs.insert(key, step);
+                                                    }
+                                                }
                                             }
                                             record_tool_outcome(
                                                 &self.db,
@@ -2606,7 +2643,7 @@ impl AgentLoop {
                                     "args_summary": guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
-                                let (input_summary, output) = execute_tool_guarded(
+                                let (input_summary, mut output) = execute_tool_guarded(
                                     func_name,
                                     &args_str,
                                     &allowed_tools,
@@ -2625,8 +2662,33 @@ impl AgentLoop {
                                         func_name,
                                         output.chars().take(240).collect::<String>()
                                     ));
+                                    if is_approval_denial_output(&output) {
+                                        let parsed_args = serde_json::from_str::<Value>(&args_str)
+                                            .unwrap_or_else(|_| json!({}));
+                                        step_denied_calls.push((
+                                            func_name.to_string(),
+                                            input_summary.clone(),
+                                            parsed_args,
+                                        ));
+                                    }
                                 } else {
                                     step_had_success = true;
+                                    let single_sig = format!("{func_name}:{args_str}");
+                                    if crate::loop_guard::is_mutating_call_batch(&single_sig) {
+                                        seen_turn_tool_outputs.clear();
+                                    } else if output.trim().len() >= 120 {
+                                        let ohash = hash_tool_output(&output);
+                                        step_output_sigs.push(format!("{func_name}:{ohash:016x}"));
+                                        let key = (func_name.to_string(), ohash);
+                                        if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                            let orig_bytes = output.len();
+                                            output = format!(
+                                                "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                            );
+                                        } else {
+                                            seen_turn_tool_outputs.insert(key, step);
+                                        }
+                                    }
                                 }
                                 record_tool_outcome(
                                     &self.db,
@@ -2680,6 +2742,121 @@ impl AgentLoop {
                                 tc_idx += 1;
                             }
 
+                            // Phase 3 (Teil 2d): Strukturierte HIL-Eskalation bei >= 2 Ablehnungen derselben Aktion
+                            let mut hil_handled_denial = false;
+                            for (denied_tool, denied_summary, denied_args) in step_denied_calls {
+                                let deny_cnt =
+                                    loop_guard.record_approval_denial(&denied_tool, &denied_summary);
+                                if deny_cnt == 2 {
+                                    hil_handled_denial = true;
+                                    let denied_risk = approval::classify_risk(
+                                        &denied_tool,
+                                        &denied_args,
+                                        AgentLoop::check_read_only,
+                                    );
+                                    let is_live_host_req = denied_args
+                                        .get("execution_target")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|v| v.eq_ignore_ascii_case("live_host"));
+                                    let can_offer_pattern = denied_risk != approval::RiskLevel::Dangerous
+                                        && !is_live_host_req;
+                                    let preview: String = denied_summary.chars().take(120).collect();
+                                    let mut raw_choices = vec![
+                                        "Anderen Weg ohne dieses Tool wählen".to_string(),
+                                    ];
+                                    let pattern_opt =
+                                        "Session-Ausnahme für dieses Pattern freigeben".to_string();
+                                    if can_offer_pattern {
+                                        raw_choices.push(pattern_opt.clone());
+                                    }
+                                    let stop_opt =
+                                        "Aufgabe stoppen und Zwischenstand zusammenfassen".to_string();
+                                    raw_choices.push(stop_opt.clone());
+                                    let q_val = json!([{
+                                        "question": format!(
+                                            "Die Aktion `{denied_tool}` (`{preview}`) wurde 2× abgelehnt. Wie soll ich weitermachen?"
+                                        ),
+                                        "choices": raw_choices,
+                                        "multi_select": false
+                                    }]);
+                                    if let Ok(questions) = hermes_tools::normalize_questions(&q_val)
+                                        && let Some((answers, outcome)) =
+                                            request_hil_clarify(session_id, questions, approval_timeout_secs).await
+                                    {
+                                        let picked = answers
+                                            .get("q0")
+                                            .and_then(Value::as_str)
+                                            .map(hermes_tools::clarify::strip_recommended)
+                                            .unwrap_or_default();
+                                        if outcome == "submitted" && can_offer_pattern && picked == pattern_opt {
+                                            let pk = approval::pattern_key(&denied_tool, &denied_summary);
+                                            let db_cur = self.db.current();
+                                            hermes_state::sync_scope_profile_db(
+                                                std::sync::Arc::clone(&db_cur),
+                                                || approval::remember_pattern(session_id, pk.clone()),
+                                            );
+                                            let _ = db_cur.add_approved_pattern(
+                                                session_id,
+                                                &pk,
+                                                &denied_tool,
+                                                &denied_summary,
+                                            );
+                                            let _ = db_cur.record_audit_event(
+                                                Some(session_id),
+                                                "approval",
+                                                "approved_pattern_via_hil",
+                                                Some(&denied_tool),
+                                                Some(denied_risk.as_str()),
+                                                &pk,
+                                            );
+                                            emit_agent_event(json!({
+                                                "type": "approval_hil_escalated",
+                                                "session_id": session_id,
+                                                "tool": denied_tool,
+                                                "decision": "approve_pattern",
+                                                "pattern_key": pk,
+                                                "timestamp": chrono::Utc::now().to_rfc3339()
+                                            }));
+                                            api_messages.push(json!({
+                                                "role": "user",
+                                                "content": format!(
+                                                    "[HIL-ENTSCHEIDUNG: Nutzer hat über die Rückfrage eine Session-Ausnahme für `{denied_tool}` (`{pk}`) freigegeben. Du kannst den Schritt jetzt sauber ausführen.]"
+                                                )
+                                            }));
+                                        } else if outcome == "submitted" && picked == stop_opt {
+                                            force_summary_next_step = true;
+                                            api_messages.push(json!({
+                                                "role": "user",
+                                                "content": "[HIL-ENTSCHEIDUNG: Der Nutzer möchte die Aufgabe hier stoppen. Fasse den bisherigen Stand knapp und ehrlich zusammen.]"
+                                            }));
+                                        } else {
+                                            let note = if picked.is_empty() {
+                                                "Anderen Weg ohne dieses Tool wählen".to_string()
+                                            } else {
+                                                picked
+                                            };
+                                            api_messages.push(json!({
+                                                "role": "user",
+                                                "content": format!(
+                                                    "[HIL-ENTSCHEIDUNG ({outcome}): Nutzerhinweis: `{note}`. Wiederhole `{denied_tool}` für diese abgelehnte Aktion NICHT erneut.]"
+                                                )
+                                            }));
+                                        }
+                                    } else {
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[SYSTEM-HINWEIS: `{denied_tool}` wurde 2× abgelehnt. Wähle sofort einen alternativen Weg ohne dieses Tool oder liefere eine klare Abschlussantwort.]"
+                                            )
+                                        }));
+                                    }
+                                    break;
+                                }
+                            }
+                            if hil_handled_denial {
+                                continue;
+                            }
+
                             // A-17: Fehler-Signatur auch bei gemischten Batches (partial success) an LoopGuard weitergeben.
                             let error_sig = if !step_error_sigs.is_empty() {
                                 if !step_had_success {
@@ -2699,7 +2876,11 @@ impl AgentLoop {
                             } else if let Some((reps, sig)) = step_degenerate_hit.take() {
                                 loop_guard.record_degenerate_output(reps, sig)
                             } else {
-                                loop_guard.record_step(&call_sig, error_sig.as_deref())
+                                loop_guard.record_step_with_outputs(
+                                    &call_sig,
+                                    error_sig.as_deref(),
+                                    &step_output_sigs,
+                                )
                             };
                             match loop_action {
                                 crate::loop_guard::LoopAction::Continue => {}
