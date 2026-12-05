@@ -3094,7 +3094,7 @@ fn push_history_message_with_mode_builds_multimodal_or_text_parts() {
     };
 
     let mut native_msgs = Vec::new();
-    push_history_message_with_mode(&mut native_msgs, &msg, true);
+    push_history_message_with_mode(&mut native_msgs, &msg, true, false);
     let content = &native_msgs[0]["content"];
     assert!(content.is_array(), "native mode must build OpenAI parts array");
     assert_eq!(content[0]["type"], "text");
@@ -3103,7 +3103,7 @@ fn push_history_message_with_mode_builds_multimodal_or_text_parts() {
     assert_eq!(content[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/4AAQ");
 
     let mut text_msgs = Vec::new();
-    push_history_message_with_mode(&mut text_msgs, &msg, false);
+    push_history_message_with_mode(&mut text_msgs, &msg, false, false);
     let text_content = text_msgs[0]["content"].as_str().expect("text mode uses string");
     assert!(text_content.contains("und auf dem"));
     assert!(text_content.contains("regal.jpg"));
@@ -3154,7 +3154,7 @@ fn prepare_attachments_decodes_text_and_writes_binary_to_disk() {
         timestamp: chrono::Utc::now(),
     };
     let mut api_msgs = Vec::new();
-    push_history_message_with_mode(&mut api_msgs, &user_msg, true);
+    push_history_message_with_mode(&mut api_msgs, &user_msg, true, false);
     let rendered = api_msgs[0]["content"].as_str().expect("non-image attachments keep string content");
     assert!(rendered.contains("<attachment name=\"notes.md\" mime=\"text/markdown\">"));
     assert!(rendered.contains("Hallo Welt\nZeile 2"));

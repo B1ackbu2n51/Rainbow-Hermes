@@ -1027,6 +1027,13 @@ impl AgentLoop {
             .get("agent.image_input_mode")
             .map(|v| !v.trim().eq_ignore_ascii_case("text"))
             .unwrap_or(true);
+        // Reasoning-Echo für KV-Cache-Prefix-Stabilität (Parität zu upstream #76018):
+        // "auto" (Default) = an bei lokalen OpenAI-kompatiblen Endpoints, aus sonst.
+        let include_reasoning_echo = match configs.get("agent.reasoning_echo").map(|v| v.trim()) {
+            Some("true") | Some("1") => true,
+            Some("false") | Some("0") => false,
+            _ => hermes_providers::InferenceProvider::is_local_openai_url(&base_url),
+        };
         let api_max_retries: usize = configs
             .get("agent.api_max_retries")
             .or_else(|| configs.get("api_max_retries"))
@@ -1335,7 +1342,7 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i < plan.head_end || i >= plan.tail_start {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
                                 }
                             }
                         }
@@ -1363,7 +1370,7 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i < plan.head_end || i >= plan.tail_start {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
                                 }
                             }
                         }
@@ -1372,13 +1379,13 @@ impl AgentLoop {
                 None => {
                     // Unterhalb der Token-Schwelle → komplette History (kein 12-Nachrichten-Cap mehr)
                     for msg in &history_msgs {
-                        push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                        push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
                     }
                 }
             }
         } else {
             for msg in &history_msgs {
-                push_history_message_with_mode(&mut api_messages, msg, use_native_images);
+                push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
             }
         }
 
@@ -1762,7 +1769,7 @@ impl AgentLoop {
                         attachments: opt_atts.clone(),
                         timestamp: chrono::Utc::now(),
                     };
-                    push_history_message_with_mode(api_messages, &api_msg, use_native_images);
+                    push_history_message_with_mode(api_messages, &api_msg, use_native_images, false); // OOB-User-Nachricht: nie Reasoning-Echo
 
                     let persist_msg = Message {
                         reasoning: None,

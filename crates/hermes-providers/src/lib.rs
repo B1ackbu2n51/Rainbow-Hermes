@@ -34,6 +34,18 @@ pub struct InferenceProvider {
 }
 
 impl InferenceProvider {
+    /// Öffentliche Variante der Local-Erkennung für Config-Entscheidungen außerhalb des Providers
+    /// (z. B. `agent.reasoning_echo`-Default im Agent-Turn-Loop). Logik identisch zu vorher:
+    /// lokaler Host ODER bekannter Inferenz-Port (1234 LM Studio, 11434 Ollama, 8080/8000 llama.cpp/vLLM).
+    pub fn is_local_openai_url(base_url: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return false;
+        };
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let clean = host.trim_start_matches('[').trim_end_matches(']');
+        matches!(clean, "127.0.0.1" | "localhost" | "::1")
+            || matches!(url.port(), Some(1234 | 11434 | 8080 | 8000))
+    }
     /// Create with the default 600s idle-read timeout (matches streaming LLM workloads).
     pub fn new(base_url: String, api_key: Option<String>) -> Self {
         Self::new_with_timeout(base_url, api_key, 600)
@@ -183,13 +195,7 @@ impl InferenceProvider {
     }
 
     fn is_local_openai_endpoint(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(self.base_url.trim()) else {
-            return false;
-        };
-        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-        let clean = host.trim_start_matches('[').trim_end_matches(']');
-        matches!(clean, "127.0.0.1" | "localhost" | "::1")
-            || matches!(url.port(), Some(1234 | 11434 | 8080 | 8000))
+        Self::is_local_openai_url(&self.base_url)
     }
 
     fn is_anthropic_host(&self) -> bool {

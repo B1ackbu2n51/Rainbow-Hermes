@@ -333,13 +333,18 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
 
 #[allow(dead_code)]
 pub(crate) fn push_history_message(api_messages: &mut Vec<Value>, msg: &Message) {
-    push_history_message_with_mode(api_messages, msg, true);
+    push_history_message_with_mode(api_messages, msg, true, false);
 }
 
+/// `include_reasoning`: hängt bei Assistant-Nachrichten das persistierte Reasoning als
+/// `reasoning_content` an (KV-Cache-Prefix-Stabilität, Analogon zu upstream #76018).
+/// Byte-identische Weitergabe ohne trim/Normalisierung — der Whitespace im Cache muss exakt
+/// reproduziert werden (siehe llama.cpp #30357 zu Non-Canonical-Whitespace-Misses).
 pub(crate) fn push_history_message_with_mode(
     api_messages: &mut Vec<Value>,
     msg: &Message,
     use_native_images: bool,
+    include_reasoning: bool,
 ) {
     if msg.role == Role::System {
         let text = msg.content.as_deref().unwrap_or("").trim();
@@ -469,6 +474,11 @@ pub(crate) fn push_history_message_with_mode(
                 })
                 .collect(),
         );
+    }
+    if include_reasoning && msg.role == Role::Assistant {
+        if let Some(r) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
+            m["reasoning_content"] = Value::String(r.to_string());
+        }
     }
     api_messages.push(m);
 }
@@ -899,10 +909,89 @@ mod think_tests {
             timestamp: chrono::Utc::now(),
         };
         let mut api_msgs = Vec::new();
-        super::push_history_message_with_mode(&mut api_msgs, &msg, true);
+        super::push_history_message_with_mode(&mut api_msgs, &msg, true, false);
         let serialized = serde_json::to_string(&api_msgs).unwrap();
         assert!(serialized.contains("abgelehnt"), "{serialized}");
         assert!(serialized.len() < 1024, "oversized image data_url must never enter prompt");
     }
-}
 
+    #[test]
+    fn reasoning_echo_attaches_byte_identical_reasoning_content_for_assistant_only() {
+        // Whitespace absichtlich non-canonisch (Fuehrung + Doppel-Newline): muss byte-identisch
+        // weitergegeben werden — der KV-Cache-Prefix haengt am exakten String (llama.cpp #30357).
+        let raw_reasoning = "  \nGedanke\n\nmitLeerzeilen  ".to_string();
+
+        let assistant_msg = hermes_types::Message {
+            id: "msg_as".to_string(),
+            role: hermes_types::Role::Assistant,
+            content: Some("Antwort".to_string()),
+            reasoning: Some(raw_reasoning.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let mut msgs = Vec::new();
+        super::push_history_message_with_mode(&mut msgs, &assistant_msg, true, true);
+        assert_eq!(msgs.len(), 1);
+        let got = msgs[0]
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .expect("Assistant mit Reasoning muss reasoning_content tragen");
+        assert_eq!(got, raw_reasoning.as_str(), "reasoning_content muss byte-identisch sein (kein trim/Normalisierung)");
+
+        // User-Nachricht bekommt nie das Feld — auch nicht bei include_reasoning=true.
+        let user_msg = hermes_types::Message {
+            id: "msg_us".to_string(),
+            role: hermes_types::Role::User,
+            content: Some("Frage".to_string()),
+            reasoning: Some(raw_reasoning.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let mut msgs2 = Vec::new();
+        super::push_history_message_with_mode(&mut msgs2, &user_msg, true, true);
+        assert!(msgs2[0].get("reasoning_content").is_none(), "User darf kein reasoning_content erhalten");
+
+        // Tool-Nachricht bekommt nie das Feld.
+        let tool_msg = hermes_types::Message {
+            id: "msg_tl".to_string(),
+            role: hermes_types::Role::Tool,
+            content: Some("Ergebnis".to_string()),
+            reasoning: Some(raw_reasoning.clone()),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let mut msgs3 = Vec::new();
+        super::push_history_message_with_mode(&mut msgs3, &tool_msg, true, true);
+        assert!(msgs3[0].get("reasoning_content").is_none(), "Tool darf kein reasoning_content erhalten");
+
+        // Flag aus => Assistant ohne Feld (Strict-Provider-Pfad bleibt unveraendert).
+        let mut msgs4 = Vec::new();
+        super::push_history_message_with_mode(&mut msgs4, &assistant_msg, true, false);
+        assert!(msgs4[0].get("reasoning_content").is_none(), "include_reasoning=false darf kein Feld setzen");
+
+        // Leeres/Whitespace-only Reasoning => kein Feld (kein leerer String im Prompt).
+        let blank_msg = hermes_types::Message {
+            id: "msg_bl".to_string(),
+            role: hermes_types::Role::Assistant,
+            content: Some("x".to_string()),
+            reasoning: Some("   \n  ".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let mut msgs5 = Vec::new();
+        super::push_history_message_with_mode(&mut msgs5, &blank_msg, true, true);
+        assert!(msgs5[0].get("reasoning_content").is_none(), "Whitespace-only Reasoning darf kein leeres Feld erzeugen");
+    }
+}
