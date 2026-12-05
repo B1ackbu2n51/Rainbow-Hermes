@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod analytics;
 pub mod ledger;
 pub mod runtime_log;
 pub mod secrets;
@@ -22,6 +23,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use analytics::{
+    ApprovalFrictionSummary, ChatLogOptimizationReport, ConfigConflictItem, ModelPerfRow,
+    OptimizationFinding, ToolOptimizationRow,
+};
 pub use embeddings::{cosine_similarity, decode_f32_le, encode_f32_le};
 pub use goals::{CreateGoalInput, GoalRecord};
 pub use inbox_pairing::{InboxMessage, PAIRING_CODE_TTL_SECS, PairingRecord};

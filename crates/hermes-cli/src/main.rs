@@ -428,6 +428,11 @@ enum Commands {
         #[arg(long)]
         source: Option<String>,
     },
+    /// Phase 6: Streng lesende Optimierungsanalyse lokaler Chat-Logs (KV-Cache, Loops, Tool-Feedback, Approvals)
+    Analyze {
+        #[command(subcommand)]
+        action: Option<data_cli::AnalyzeAction>,
+    },
     /// Provider-Konten-Limits anzeigen (Quota-Fenster des konfigurierten Providers)
     Usage {
         /// Provider explizit wählen (Default: konfigurierter)
@@ -2704,6 +2709,17 @@ async fn async_main() -> Result<()> {
             None => data_cli::cmd_connectors(data_cli::ConnectorAction::List)?,
         }),
         Some(Commands::Insights { days, source }) => std::process::exit(data_cli::cmd_insights(&db, days, source)?),
+        Some(Commands::Analyze { action }) => match action {
+            Some(a) => std::process::exit(data_cli::cmd_analyze(&db, a)?),
+            None => std::process::exit(data_cli::cmd_analyze(
+                &db,
+                data_cli::AnalyzeAction::Logs {
+                    days: 30,
+                    json: false,
+                    markdown: None,
+                },
+            )?),
+        },
         Some(Commands::Usage { provider }) => std::process::exit(data_cli::cmd_usage(provider)?),
         Some(Commands::Monitoring { action }) => match action {
             Some(a) => std::process::exit(data_cli::cmd_monitoring_action(&db, a)?),

@@ -186,6 +186,10 @@ impl GatewayServer {
                 post(Self::platforms_pairing_revoke_handler),
             )
             .route("/api/analytics/usage", get(Self::analytics_usage_handler))
+            .route(
+                "/api/analytics/optimization",
+                get(Self::analytics_optimization_handler),
+            )
             .route("/api/chat", post(Self::chat_prompt_handler))
             // Phase 2.4: Stop-Generation & Mid-Turn-Steering
             .route("/api/chat/abort", post(Self::chat_abort_handler))

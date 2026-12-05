@@ -191,6 +191,35 @@ impl GatewayServer {
         }
     }
 
+    /// Phase 6: `GET /api/analytics/optimization?days=30` — Streng lesende Chat-Log-Optimierungsanalyse.
+    pub(super) async fn analytics_optimization_handler(
+        State(state): State<AppState>,
+        axum::extract::Query(params): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> Json<serde_json::Value> {
+        let days = params
+            .get("days")
+            .and_then(|d| d.parse::<i64>().ok())
+            .unwrap_or(30);
+        let include_markdown = params
+            .get("format")
+            .is_some_and(|f| f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md"))
+            || params
+                .get("include_markdown")
+                .is_some_and(|v| v == "true" || v == "1");
+        match state.db.get_chat_log_optimization_report(days) {
+            Ok(report) => {
+                let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+                if include_markdown && let Some(obj) = val.as_object_mut() {
+                    obj.insert("markdown".to_string(), json!(report.to_markdown()));
+                }
+                Json(val)
+            }
+            Err(e) => Json(json!({ "error": e.to_string() })),
+        }
+    }
+
     pub(super) async fn sessions_create_handler(
         State(state): State<AppState>,
         Json(req): Json<CreateSessionRequest>,

@@ -2903,6 +2903,54 @@ pub async fn cmd_verify(
     Ok(if ok { 0 } else { 1 })
 }
 
+// ─────────────────────────────── Phase 6: analyze logs ───────────────────────
+
+#[derive(Subcommand)]
+pub(crate) enum AnalyzeAction {
+    /// Analysiert lokale Chat-Logs (streng lesend) auf KV-Cache, Tool-Loops, Feedback & Config-Konflikte
+    Logs {
+        /// Zeitraum in Tagen (0 = gesamter Verlauf, Default: 30)
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Vollständigen Bericht als JSON ausgeben
+        #[arg(long)]
+        json: bool,
+        /// Optionaler Zielpfad für Markdown-Bericht
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+}
+
+pub(crate) fn cmd_analyze(db: &StateDb, action: AnalyzeAction) -> Result<i32> {
+    match action {
+        AnalyzeAction::Logs {
+            days,
+            json: as_json,
+            markdown,
+        } => {
+            let report = db.get_chat_log_optimization_report(days)?;
+            if let Some(md_path) = markdown {
+                if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&md_path, report.to_markdown())
+                    .with_context(|| format!("Konnte Markdown-Bericht nicht schreiben: {}", md_path.display()))?;
+                println!(
+                    "{} Markdown-Optimierungsbericht geschrieben: {}",
+                    "✓".green().bold(),
+                    md_path.display()
+                );
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.to_markdown());
+            }
+            Ok(0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

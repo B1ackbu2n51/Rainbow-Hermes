@@ -2618,10 +2618,15 @@
             pane.innerHTML = `<div style="color:var(--text-secondary); padding:2rem; text-align:center;">Lade Nutzungsanalysen aus SQLite-Datenbank...</div>`;
 
             try {
-                const res = await fetch(`${API_BASE}/api/analytics/usage?days=${activeCcDays}`);
+                const [res, optRes] = await Promise.all([
+                    fetch(`${API_BASE}/api/analytics/usage?days=${activeCcDays}`),
+                    fetch(`${API_BASE}/api/analytics/optimization?days=${activeCcDays}&include_markdown=true`).catch(() => null)
+                ]);
                 const data = await res.json();
+                const optData = optRes && optRes.ok ? await optRes.json().catch(() => null) : null;
+                window.__lastOptimizationMarkdown = optData && optData.markdown ? optData.markdown : '';
 
-                const sessCount = data.sessions || 49;
+                const sessCount = data.sessions ?? 0;
                 const apiCalls = data.api_calls > 1000 ? (data.api_calls / 1000).toFixed(1) + 'k' : data.api_calls;
                 const inTokensM = (data.input_tokens / 1000000).toFixed(1) + 'M';
                 const outTokensM = (data.output_tokens / 1000000).toFixed(1) + 'M';
@@ -2732,11 +2737,76 @@
                             ${topSkillsHtml}
                         </div>
                     </div>
+                    ${renderOptimizationCardHtml(optData)}
                 `;
                 // Phase 4: Maintenance-Karte (FTS-Reindex, Integrität, Session-Import)
                 if (typeof ccAppendMaintenanceCard === 'function') ccAppendMaintenanceCard(pane);
             } catch (e) {
                 pane.innerHTML = `<div style="color:var(--danger); padding:2rem;">Fehler beim Laden der Analysen: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        function renderOptimizationCardHtml(opt) {
+            if (!opt || opt.error) return '';
+            const cachePct = Number(opt.cache_hit_pct || 0).toFixed(1);
+            const reasonPct = Number(opt.reasoning_share_pct || 0).toFixed(1);
+            const dups = Number(opt.duplicate_tool_outputs || 0);
+            const calls = Number(opt.total_tool_calls || 0);
+            const fr = opt.approval_friction || {};
+            const recs = Array.isArray(opt.recommendations) ? opt.recommendations : [];
+            const cacheColor = Number(cachePct) >= 35 ? '#22c55e' : (Number(cachePct) >= 15 ? '#f59e0b' : '#ef4444');
+            const recHtml = recs.length === 0
+                ? `<div style="font-size:0.78rem; color:#22c55e; padding:0.35rem 0;">✓ Keine kritischen Engpässe im gewählten Zeitraum erkannt.</div>`
+                : recs.slice(0, 6).map(r => {
+                    const clr = r.severity === 'critical' ? '#ef4444' : (r.severity === 'warning' ? '#f59e0b' : '#38bdf8');
+                    const icon = r.severity === 'critical' ? '🔴' : (r.severity === 'warning' ? '🟡' : '🔵');
+                    return `
+                        <div style="border-left:3px solid ${clr}; background:rgba(255,255,255,0.03); padding:0.45rem 0.65rem; border-radius:4px; margin-bottom:0.45rem;">
+                            <div style="display:flex; justify-content:space-between; gap:0.5rem; font-size:0.8rem; font-weight:600;">
+                                <span>${icon} ${escapeHtml(r.title)}</span>
+                                <span style="font-family:monospace; color:${clr};">${escapeHtml(r.metric_value || '')}</span>
+                            </div>
+                            <div style="font-size:0.75rem; color:var(--text-secondary); margin-top:0.15rem;">${escapeHtml(r.detail)}</div>
+                            <div style="font-size:0.74rem; color:var(--text-primary); margin-top:0.15rem;">→ ${escapeHtml(r.recommendation)}</div>
+                        </div>`;
+                }).join('');
+            return `
+                <div class="cc-chart-card" id="cc-optimization-card" style="margin-top:1rem;">
+                    <div class="cc-chart-header" style="margin-bottom:0.65rem;">
+                        <span class="cc-chart-title">📈 CHAT-LOG-OPTIMIERUNG (READ-ONLY)</span>
+                        <div style="display:flex; gap:0.45rem; align-items:center;">
+                            <button type="button" class="cc-time-btn" data-on-click="copyOptimizationReportMarkdown()">📋 Markdown kopieren</button>
+                        </div>
+                    </div>
+                    <div class="cc-stat-cards" style="margin-bottom:0.75rem;">
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">KV-CACHE HIT</span>
+                            <span class="cc-stat-value" style="color:${cacheColor};">${cachePct} %</span>
+                        </div>
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">TOOL-DUPLIKATE</span>
+                            <span class="cc-stat-value">${dups} / ${calls}</span>
+                        </div>
+                        <div class="cc-stat-card">
+                            <span class="cc-stat-label">REASONING / APPROVALS</span>
+                            <span class="cc-stat-value" style="font-size:0.95rem;">${reasonPct}% · ${fr.denied || 0} Deny / ${fr.approved || 0} OK</span>
+                        </div>
+                    </div>
+                    <div>${recHtml}</div>
+                </div>`;
+        }
+
+        async function copyOptimizationReportMarkdown() {
+            const md = window.__lastOptimizationMarkdown || '';
+            if (!md) {
+                if (typeof showToast === 'function') showToast('Kein Optimierungsbericht geladen.', 'warn');
+                return;
+            }
+            try {
+                await navigator.clipboard.writeText(md);
+                if (typeof showToast === 'function') showToast('Optimierungsbericht (Markdown) kopiert.', 'success');
+            } catch (_e) {
+                if (typeof showToast === 'function') showToast('Zwischenablage nicht erreichbar.', 'warn');
             }
         }
 
