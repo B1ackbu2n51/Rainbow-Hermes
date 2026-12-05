@@ -1,8 +1,9 @@
 use crate::attachments::{
-    append_system_block, clean_generated_session_title, extract_think_blocks,
-    is_image_unsupported_error, is_parallel_safe_tool, prepare_attachments_for_turn,
-    push_history_message_with_mode, record_tool_outcome, resolve_tool_call_id,
-    sanitize_tool_call_arguments_json, strip_images_from_api_messages, text_call_to_json,
+    append_system_block, build_in_turn_assistant_tool_payload, clean_generated_session_title,
+    extract_think_blocks, is_image_unsupported_error, is_parallel_safe_tool,
+    prepare_attachments_for_turn, push_history_message_with_mode, record_tool_outcome,
+    resolve_tool_call_id, sanitize_tool_call_arguments_json, strip_images_from_api_messages,
+    text_call_to_json,
 };
 use crate::skills_runtime::{
     format_active_skills_prompt, primary_skills_dir, resolve_active_skills_with_paths,
@@ -2364,11 +2365,12 @@ impl AgentLoop {
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
                             }
-                            api_messages.push(json!({
-                                "role": "assistant",
-                                "content": &assistant_content,
-                                "tool_calls": &api_safe_tcs
-                            }));
+                            api_messages.push(build_in_turn_assistant_tool_payload(
+                                &assistant_content,
+                                &api_safe_tcs,
+                                &last_step_reasoning,
+                                include_reasoning_echo,
+                            ));
 
                             // M-12: Zwischenschritt (Assistant + Tool-Calls) wird mit validiertem JSON persistiert
                             let tcs_parsed: Option<Vec<ToolCall>> =

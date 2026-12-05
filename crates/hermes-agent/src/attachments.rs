@@ -475,12 +475,33 @@ pub(crate) fn push_history_message_with_mode(
                 .collect(),
         );
     }
-    if include_reasoning && msg.role == Role::Assistant {
-        if let Some(r) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
-            m["reasoning_content"] = Value::String(r.to_string());
-        }
+    if include_reasoning
+        && msg.role == Role::Assistant
+        && let Some(r) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty())
+    {
+        m["reasoning_content"] = Value::String(r.to_string());
     }
     api_messages.push(m);
+}
+
+/// Baut eine In-Turn-Assistant-Nachricht (mit `tool_calls`) für den laufenden ReAct-Loop.
+/// Bei aktiviertem `include_reasoning` wird `reasoning_content` byte-identisch angehängt,
+/// damit der lokale KV-Cache-Prefix ab Tool-Schritt 2 nicht bei jedem Zwischenschritt bricht (K4).
+pub(crate) fn build_in_turn_assistant_tool_payload(
+    assistant_content: &str,
+    api_safe_tcs: &[Value],
+    step_reasoning: &str,
+    include_reasoning: bool,
+) -> Value {
+    let mut payload = json!({
+        "role": "assistant",
+        "content": assistant_content,
+        "tool_calls": api_safe_tcs
+    });
+    if include_reasoning && !step_reasoning.trim().is_empty() {
+        payload["reasoning_content"] = Value::String(step_reasoning.to_string());
+    }
+    payload
 }
 
 /// Garantiert, dass `function.arguments` beim Senden an OpenAI-kompatible Server (insb. LM Studio Jinja `fromjson`)
@@ -993,5 +1014,28 @@ mod think_tests {
         let mut msgs5 = Vec::new();
         super::push_history_message_with_mode(&mut msgs5, &blank_msg, true, true);
         assert!(msgs5[0].get("reasoning_content").is_none(), "Whitespace-only Reasoning darf kein leeres Feld erzeugen");
+    }
+
+    #[test]
+    fn in_turn_assistant_tool_payload_preserves_byte_identical_reasoning_content() {
+        let raw_reasoning = "  \nSchritt 1: Datei pruefen\n\nSchritt 2: Tool aufrufen  ";
+        let tcs = vec![serde_json::json!({
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "fs_read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+        })];
+        let with_echo =
+            super::build_in_turn_assistant_tool_payload("", &tcs, raw_reasoning, true);
+        assert_eq!(
+            with_echo["reasoning_content"].as_str(),
+            Some(raw_reasoning),
+            "In-Turn-Tool-Call muss reasoning_content byte-identisch tragen (KV-Cache-Prefix)"
+        );
+        let without_echo =
+            super::build_in_turn_assistant_tool_payload("", &tcs, raw_reasoning, false);
+        assert!(without_echo.get("reasoning_content").is_none());
+        let blank_echo =
+            super::build_in_turn_assistant_tool_payload("", &tcs, "   \n  ", true);
+        assert!(blank_echo.get("reasoning_content").is_none());
     }
 }
