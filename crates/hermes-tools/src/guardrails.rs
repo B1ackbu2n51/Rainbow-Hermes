@@ -256,6 +256,13 @@ pub struct GuardrailConfig {
     pub allow_localhost: bool,
     /// Externe Domain-Whitelist (leer = alle öffentlichen Domains erlaubt) — `permissions.url_domain_whitelist`.
     pub url_domain_whitelist: Vec<String>,
+    /// Phase 1B (Opt-in, Default false): Erlaubt nicht-verkettete Projekt-Build-/Test-Befehle
+    /// (`cargo build/check/test/clippy`, `npm run build/test`, `dotnet build/test`, `pytest`, `go test`)
+    /// innerhalb des Projektverzeichnisses ohne wiederholte Einzel-Freigaben.
+    pub allow_workspace_builds: bool,
+    /// Phase 1B (Opt-in, Default false): Erlaubt nicht-verkettete Projekt-Skripte
+    /// (`./scripts/*.ps1|.sh|.py|.mjs`, `./build*.ps1`) deren kanonischer Zielpfad im Projekt liegt.
+    pub allow_workspace_scripts: bool,
 }
 
 impl Default for GuardrailConfig {
@@ -350,6 +357,239 @@ impl GuardrailConfig {
             allow_lan: bool_cfg("permissions.allow_lan", false),
             allow_localhost: bool_cfg("permissions.allow_localhost", false),
             url_domain_whitelist: list("permissions.url_domain_whitelist"),
+            allow_workspace_builds: bool_cfg("permissions.allow_workspace_builds", false),
+            allow_workspace_scripts: bool_cfg("permissions.allow_workspace_scripts", false),
+        }
+    }
+
+    fn has_shell_metacharacters(cmd: &str) -> bool {
+        cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>', '<'])
+            || cmd.contains("$(")
+            || cmd.contains("${")
+    }
+
+    fn path_inside_project(&self, candidate: &str) -> bool {
+        let Some(ref proj_raw) = self.project_dir else {
+            return false;
+        };
+        let proj_trim = proj_raw.trim();
+        if proj_trim.is_empty() {
+            return false;
+        }
+        let cand_path = std::path::Path::new(candidate);
+        let proj_path = std::path::Path::new(proj_trim);
+        if let (Ok(c_real), Ok(p_real)) = (
+            std::fs::canonicalize(cand_path),
+            std::fs::canonicalize(proj_path),
+        ) {
+            let c_norm = Self::normalize_path(&Self::strip_windows_verbatim(&c_real));
+            let p_norm = Self::normalize_path(&Self::strip_windows_verbatim(&p_real));
+            let c_low = c_norm.to_ascii_lowercase();
+            let p_low = p_norm.trim_end_matches('\\').to_ascii_lowercase();
+            return c_low == p_low || c_low.starts_with(&format!("{p_low}\\"));
+        }
+        // Lexical fallback when path doesn't exist yet on disk (never allow `..` escape)
+        let joined = if cand_path.is_absolute() {
+            candidate.to_string()
+        } else {
+            proj_path.join(cand_path).to_string_lossy().to_string()
+        };
+        let c_norm = Self::normalize_path(&joined).to_ascii_lowercase();
+        let p_norm = Self::normalize_path(proj_trim)
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        c_norm == p_norm || c_norm.starts_with(&format!("{p_norm}\\"))
+    }
+
+    /// Phase 1B: Prüft, ob `cmd` ein kuratierter, unverketteter Projekt-Build-/Test-Befehl ist
+    /// und `permissions.allow_workspace_builds = true` gesetzt wurde.
+    pub fn is_workspace_build_command(&self, cmd: &str, cwd: Option<&str>) -> bool {
+        if !self.allow_workspace_builds {
+            return false;
+        }
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() || Self::has_shell_metacharacters(trimmed) {
+            return false;
+        }
+        if self.command_blocked_reason(trimmed).is_some() {
+            return false;
+        }
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty())
+            && self.project_dir.is_some()
+            && !self.path_inside_project(dir)
+        {
+            return false;
+        }
+        let parts: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|s| s.trim_matches(['"', '\'']).to_ascii_lowercase())
+            .collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let bin = parts[0]
+            .strip_suffix(".exe")
+            .or_else(|| parts[0].strip_suffix(".cmd"))
+            .unwrap_or(&parts[0]);
+        let sub = parts.get(1).map(String::as_str).unwrap_or("");
+        let sub2 = parts.get(2).map(String::as_str).unwrap_or("");
+        // Reject explicit cargo config override flags that can inject arbitrary runners/linkers
+        if parts.iter().any(|p| p == "--config" || p.starts_with("--config=")) {
+            return false;
+        }
+        match bin {
+            "cargo" => matches!(
+                sub,
+                "build" | "check" | "test" | "clippy" | "fmt" | "doc" | "metadata" | "nextest"
+            ),
+            "npm" => {
+                matches!(sub, "test" | "ci")
+                    || (sub == "run" && matches!(sub2, "build" | "test" | "lint" | "check" | "typecheck"))
+            }
+            "pnpm" => {
+                matches!(sub, "build" | "test" | "lint" | "check" | "typecheck")
+                    || (sub == "run" && matches!(sub2, "build" | "test" | "lint" | "check" | "typecheck"))
+            }
+            "yarn" => matches!(sub, "build" | "test" | "lint" | "check" | "typecheck"),
+            "dotnet" => matches!(sub, "build" | "test" | "restore" | "format"),
+            "go" => matches!(sub, "build" | "test" | "vet"),
+            "pytest" => true,
+            "mvn" => matches!(sub, "compile" | "test" | "package" | "verify"),
+            "gradle" | "./gradlew" | ".\\gradlew" => matches!(sub, "build" | "test" | "check"),
+            _ => false,
+        }
+    }
+
+    /// Phase 1B: Prüft, ob `cmd` ein Projekt-Skript (`./scripts/*` oder `./build*.ps1`) ohne
+    /// Shell-Verkettung ausführt und der kanonische Skriptpfad strikt im Projektverzeichnis liegt.
+    pub fn is_workspace_script_command(&self, cmd: &str, cwd: Option<&str>) -> bool {
+        if !self.allow_workspace_scripts {
+            return false;
+        }
+        let Some(ref proj_raw) = self.project_dir else {
+            return false;
+        };
+        if proj_raw.trim().is_empty() {
+            return false;
+        }
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() || Self::has_shell_metacharacters(trimmed) {
+            return false;
+        }
+        if self.command_blocked_reason(trimmed).is_some() {
+            return false;
+        }
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty())
+            && !self.path_inside_project(dir)
+        {
+            return false;
+        }
+
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            return false;
+        }
+        let first_low = tokens[0]
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase();
+        let first_bin = first_low
+            .strip_suffix(".exe")
+            .unwrap_or(&first_low);
+
+        // Find the script file argument (reject inline code execution flags like -c / -e / -EncodedCommand)
+        let script_arg: Option<&str> = match first_bin {
+            "powershell" | "pwsh" => {
+                let mut i = 1usize;
+                let mut found = None;
+                while i < tokens.len() {
+                    let t = tokens[i].trim_matches(['"', '\'']);
+                    let tl = t.to_ascii_lowercase();
+                    if matches!(
+                        tl.as_str(),
+                        "-c" | "-command" | "-e" | "-ec" | "-enc" | "-encodedcommand"
+                    ) {
+                        return false;
+                    }
+                    if matches!(tl.as_str(), "-f" | "-file") {
+                        found = tokens.get(i + 1).map(|s| s.trim_matches(['"', '\'']));
+                        break;
+                    }
+                    if !tl.starts_with('-') && tl.ends_with(".ps1") {
+                        found = Some(t);
+                        break;
+                    }
+                    i += 1;
+                }
+                found
+            }
+            "bash" | "sh" | "node" | "python" | "python3" => {
+                let mut found = None;
+                for tok in tokens.iter().skip(1) {
+                    let t = tok.trim_matches(['"', '\'']);
+                    let tl = t.to_ascii_lowercase();
+                    if matches!(tl.as_str(), "-c" | "-e" | "--eval" | "-p" | "-m") {
+                        return false;
+                    }
+                    if !tl.starts_with('-') {
+                        found = Some(t);
+                        break;
+                    }
+                }
+                found
+            }
+            _ => Some(tokens[0].trim_matches(['"', '\''])),
+        };
+
+        let Some(script_raw) = script_arg.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let script_low = script_raw.replace('/', "\\").to_ascii_lowercase();
+        let allowed_ext = script_low.ends_with(".ps1")
+            || script_low.ends_with(".sh")
+            || script_low.ends_with(".py")
+            || script_low.ends_with(".mjs")
+            || script_low.ends_with(".js");
+        if !allowed_ext || script_low.contains("..") {
+            return false;
+        }
+        // Only allow project `scripts\` directory or root `build*.ps1` / `build*.sh`
+        let in_scripts_or_build = script_low.starts_with(r".\scripts\")
+            || script_low.starts_with(r"scripts\")
+            || script_low.contains(r"\scripts\")
+            || script_low.starts_with(r".\build")
+            || script_low.starts_with("build");
+        if !in_scripts_or_build {
+            return false;
+        }
+
+        // Resolve relative to cwd/project_dir and verify canonical containment (blocks symlinks escaping project)
+        let base_dir = cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(proj_raw.trim());
+        let full_candidate = if std::path::Path::new(script_raw).is_absolute() {
+            script_raw.to_string()
+        } else {
+            std::path::Path::new(base_dir)
+                .join(script_raw)
+                .to_string_lossy()
+                .to_string()
+        };
+        self.path_inside_project(&full_candidate)
+    }
+
+    /// Kombinierter Check für Phase-1B-Presets (Workspace-Builds & Workspace-Skripte).
+    pub fn is_scoped_build_or_script_allowed(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+    ) -> Option<&'static str> {
+        if self.is_workspace_build_command(cmd, cwd) {
+            Some("workspace_build")
+        } else if self.is_workspace_script_command(cmd, cwd) {
+            Some("workspace_script")
+        } else {
+            None
         }
     }
 
@@ -1429,6 +1669,16 @@ impl GuardrailConfig {
             } else {
                 self.url_domain_whitelist.clone()
             },
+            allow_workspace_builds: if live.contains_key("permissions.allow_workspace_builds") {
+                parsed.allow_workspace_builds
+            } else {
+                self.allow_workspace_builds
+            },
+            allow_workspace_scripts: if live.contains_key("permissions.allow_workspace_scripts") {
+                parsed.allow_workspace_scripts
+            } else {
+                self.allow_workspace_scripts
+            },
         }
     }
 }
@@ -1667,6 +1917,8 @@ mod tests {
             allow_lan: true,
             allow_localhost: true,
             url_domain_whitelist: vec![],
+            allow_workspace_builds: false,
+            allow_workspace_scripts: false,
         }
     }
 
@@ -2234,5 +2486,75 @@ mod tests {
         assert!(!redacted.contains("MIIEowIBAAKCAQEAsecretkeymaterial"), "{redacted}");
         assert!(redacted.contains("safe_line=keep_me_intact"), "{redacted}");
         assert!(redacted.contains("****REDACTED****"), "{redacted}");
+    }
+
+    #[test]
+    fn phase1b_workspace_build_and_script_presets_enforce_scope_and_reject_chaining() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "hermes-phase1b-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let proj = base_tmp.join("repo");
+        let scripts = proj.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let ok_script = scripts.join("verify.ps1");
+        std::fs::write(&ok_script, "Write-Host ok\n").unwrap();
+        let outside_script = base_tmp.join("evil.ps1");
+        std::fs::write(&outside_script, "Write-Host evil\n").unwrap();
+
+        let proj_str = proj.to_string_lossy().to_string();
+        let mut cfgs = HashMap::new();
+        cfgs.insert("terminal.cwd".to_string(), proj_str.clone());
+
+        // Disabled by default (fail-closed)
+        let g_off = GuardrailConfig::from_configs(&cfgs);
+        assert!(g_off.is_scoped_build_or_script_allowed("cargo test -p hermes-state", Some(&proj_str)).is_none());
+        assert!(g_off.is_scoped_build_or_script_allowed(r".\scripts\verify.ps1", Some(&proj_str)).is_none());
+
+        // Opt-in enabled
+        cfgs.insert("permissions.allow_workspace_builds".to_string(), "true".to_string());
+        cfgs.insert("permissions.allow_workspace_scripts".to_string(), "true".to_string());
+        let g = GuardrailConfig::from_configs(&cfgs);
+
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed("cargo test -p hermes-agent --lib", Some(&proj_str)),
+            Some("workspace_build")
+        );
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed("npm run build", Some(&proj_str)),
+            Some("workspace_build")
+        );
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed(r"powershell -NoProfile -File .\scripts\verify.ps1", Some(&proj_str)),
+            Some("workspace_script")
+        );
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed(r".\build.ps1 -Release", Some(&proj_str)),
+            Some("workspace_script")
+        );
+
+        // Chaining, command injection, inline -Command, config injection & outside-project MUST fail closed
+        for evil in [
+            "cargo test && rm -rf /",
+            "cargo build; whoami",
+            "cargo test | cat",
+            "cargo test $(id)",
+            "cargo test --config target.x86_64.runner=sh",
+            "cargo run --bin evil",
+            r"powershell -Command .\scripts\verify.ps1",
+            r"powershell -File ..\evil.ps1",
+            r#"node -e 'require("child_process").execSync("calc")'"#,
+        ] {
+            assert!(
+                g.is_scoped_build_or_script_allowed(evil, Some(&proj_str)).is_none(),
+                "evil command must NEVER pass workspace preset: {evil}"
+            );
+        }
+        assert!(
+            g.is_scoped_build_or_script_allowed("cargo test", Some(&base_tmp.to_string_lossy())).is_none(),
+            "build outside project_dir must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

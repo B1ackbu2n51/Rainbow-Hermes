@@ -230,10 +230,35 @@ pub fn classify_risk(
     is_read_only_cmd: impl Fn(&str) -> bool,
 ) -> RiskLevel {
     match tool_name {
-        // Reine Lese-/Such-Tools
-        "fs_read" | "search_files" | "session_search" | "web_search" | "web_extract" => {
-            RiskLevel::Safe
-        }
+        // Reine Lese-/Such-/Anzeige-/Workflow-Tools (explizite Safe-Liste — F10)
+        "fs_read"
+        | "fs_list"
+        | "search_files"
+        | "session_search"
+        | "web_search"
+        | "web_extract"
+        | "git_status"
+        | "clarify"
+        | "skill_view"
+        | "skills_list"
+        | "todo_list"
+        | "kanban_show"
+        | "kanban_list"
+        | "kanban_attachments"
+        | "kanban_heartbeat"
+        | "vision_analyze"
+        | "text_to_speech"
+        | "feishu_doc_read"
+        | "feishu_drive_list_comments"
+        | "yb_query_group_info"
+        | "read_terminal"
+        | "read_window_below"
+        | "show_tip"
+        | "gui_tour"
+        | "focus_pane"
+        | "annotate_preview"
+        | "desktop_preview"
+        | "x_search" => RiskLevel::Safe,
         // Datei-Mutationen & Computer/UI/Messenger/Browser/Inter-Agent-Eingriffe
         "fs_write"
         | "patch"
@@ -328,8 +353,8 @@ pub fn classify_risk(
                 RiskLevel::Mutating
             }
         }
-        // Alles andere (todo_list, clarify, …): keine Dateisystem-Mutation
-        _ => RiskLevel::Safe,
+        // Audit F10 (Fail-Closed): Unbekannte / künftige Tools standardmäßig als Mutating einstufen.
+        _ => RiskLevel::Mutating,
     }
 }
 
@@ -883,7 +908,62 @@ fn scoped_session_key(session_id: &str) -> String {
 }
 
 /// Pattern-Key für die Auto-Approve-Memory (Tool + normalisierter Eingabe-Prefix).
+/// Phase 1B: Unverkettete, nicht-destruktive Projekt-Build-/Test-Befehle (`cargo test ...`,
+/// `cargo clippy ...`, `npm run build ...`, `dotnet test ...`) werden auf ihre sichere Befehlsfamilie
+/// normalisiert, sodass Flag-Varianten in derselben Session abgedeckt sind, ohne Shell-Verkettungen zuzulassen.
 pub fn pattern_key(tool_name: &str, input_summary: &str) -> String {
+    if tool_name == "terminal_exec" {
+        let trimmed = input_summary.trim();
+        let has_meta = trimmed.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>', '<'])
+            || trimmed.contains("$(")
+            || trimmed.contains("${");
+        if !has_meta && !is_dangerous_command(trimmed) {
+            let parts: Vec<String> = trimmed
+                .split_whitespace()
+                .take(3)
+                .map(|s| s.trim_matches(['"', '\'']).to_ascii_lowercase())
+                .collect();
+            if !parts.is_empty() {
+                let bin = parts[0]
+                    .strip_suffix(".exe")
+                    .or_else(|| parts[0].strip_suffix(".cmd"))
+                    .unwrap_or(&parts[0]);
+                let sub = parts.get(1).map(String::as_str).unwrap_or("");
+                let sub2 = parts.get(2).map(String::as_str).unwrap_or("");
+                let normalized_family: Option<String> = match bin {
+                    "cargo"
+                        if matches!(
+                            sub,
+                            "build" | "check" | "test" | "clippy" | "fmt" | "doc" | "nextest"
+                        ) =>
+                    {
+                        Some(format!("build:cargo {sub}"))
+                    }
+                    "npm" if matches!(sub, "test" | "ci") => Some(format!("build:npm {sub}")),
+                    "npm"
+                        if sub == "run"
+                            && matches!(sub2, "build" | "test" | "lint" | "check") =>
+                    {
+                        Some(format!("build:npm run {sub2}"))
+                    }
+                    "pnpm" | "yarn" if matches!(sub, "build" | "test" | "lint" | "check") => {
+                        Some(format!("build:{bin} {sub}"))
+                    }
+                    "dotnet" if matches!(sub, "build" | "test" | "restore") => {
+                        Some(format!("build:dotnet {sub}"))
+                    }
+                    "go" if matches!(sub, "build" | "test" | "vet") => {
+                        Some(format!("build:go {sub}"))
+                    }
+                    "pytest" => Some("build:pytest".to_string()),
+                    _ => None,
+                };
+                if let Some(fam) = normalized_family {
+                    return format!("{tool_name}::{fam}");
+                }
+            }
+        }
+    }
     let prefix: String = input_summary.chars().take(80).collect();
     format!("{}::{}", tool_name, prefix)
 }
@@ -1751,5 +1831,32 @@ mod tests {
             ApprovalDecision::Approve
         ));
         assert_eq!(waiter.await.unwrap(), Some(ApprovalDecision::Approve));
+    }
+
+    #[test]
+    fn f10_unknown_tool_defaults_to_mutating_and_build_pattern_key_rejects_chaining() {
+        let ro = |_: &str| false;
+        // Audit F10: unknown/new tools fail closed to Mutating
+        assert_eq!(
+            classify_risk("unknown_future_tool_xyz", &json!({}), ro),
+            RiskLevel::Mutating
+        );
+        // Explicitly allowlisted safe built-ins remain Safe
+        for safe_tool in ["clarify", "fs_list", "git_status", "skill_view", "skills_list", "todo_list"] {
+            assert_eq!(
+                classify_risk(safe_tool, &json!({}), ro),
+                RiskLevel::Safe,
+                "safe built-in must stay Safe: {safe_tool}"
+            );
+        }
+        // Phase 1B: safe non-chained build variants share a normalized session pattern key
+        let k1 = pattern_key("terminal_exec", "cargo test -p hermes-agent --lib");
+        let k2 = pattern_key("terminal_exec", "cargo test -p hermes-state analytics");
+        assert_eq!(k1, "terminal_exec::build:cargo test");
+        assert_eq!(k1, k2);
+        // Shell chaining MUST NEVER match the normalized build key
+        let k_evil = pattern_key("terminal_exec", "cargo test && whoami");
+        assert_ne!(k_evil, k1);
+        assert!(k_evil.contains("&& whoami"));
     }
 }

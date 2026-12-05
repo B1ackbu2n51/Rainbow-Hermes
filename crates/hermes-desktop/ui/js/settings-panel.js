@@ -139,6 +139,8 @@
                     { id: 'approvals', title: 'Smart Approvals & Freigaben', fields: [
                         { key: 'permissions.approval_mode', label: 'Freigabemodus', hint: 'Wann der Agent vor Werkzeugausführung um Bestätigung fragen muss.', type: 'select', options: ['smart (kritische Aktionen)', 'immer (jede Aktion)', 'vertrauenswürdig (nur Warnungen)'], def: 'smart (kritische Aktionen)' },
                         { key: 'permissions.auto_approve_readonly', label: 'Leseoperationen automatisch erlauben', hint: 'Dateien lesen und Git Status ohne Nachfrage erlauben.', type: 'boolean', def: true },
+                        { key: 'permissions.allow_workspace_builds', label: 'Projekt-Builds & Tests automatisch erlauben', hint: 'Erlaubt unverkettete Build-/Test-Befehle (cargo build/test/clippy, npm run build/test, dotnet build/test, pytest) im aktiven Projektordner mit Audit-Protokoll (Standard: aus).', type: 'boolean', def: false },
+                        { key: 'permissions.allow_workspace_scripts', label: 'Projekt-Skripte (scripts/*, build*.ps1) erlauben', hint: 'Erlaubt unverkettete Ausführung von Skripten innerhalb des Projektordners (./scripts/*, ./build*.ps1) ohne Symlink-Ausbruch, mit Audit-Protokoll (Standard: aus).', type: 'boolean', def: false },
                         { key: 'permissions.command_allowlist', label: 'Befehls-Whitelist (Kommasepariert)', hint: 'Befehle, die stets ohne Rückfrage ausgeführt werden dürfen.', type: 'text', def: 'git status, git diff, cargo check, cargo test, dir, ls, pwd' }
                     ]},
                     { id: 'sandbox', title: 'Dateisystem & Sandboxing', fields: [

@@ -590,7 +590,33 @@ async fn execute_tool_guarded_inner(
             raw_risk
         };
         let mutating = risk != approval::RiskLevel::Safe;
-        if mutating {
+        // Phase 1B: Explizit aktivierte, unverkettete Projekt-Build-/Skript-Presets dürfen
+        // (sofern nicht Dangerous und nicht in strict-Profil ohne Opt-in) mit Audit-Log durchlaufen.
+        let workspace_preset_kind = if mutating
+            && name == "terminal_exec"
+            && risk != approval::RiskLevel::Dangerous
+            && (elevated_floor_reason.is_none()
+                || elevated_floor_reason == Some("windows_os_unisolated_shell"))
+        {
+            let cwd_hint = args["dir"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(guardrails.project_dir.as_deref());
+            guardrails.is_scoped_build_or_script_allowed(&input_summary, cwd_hint)
+        } else {
+            None
+        };
+        if let Some(preset_kind) = workspace_preset_kind {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "approval",
+                "approved_workspace_preset",
+                Some(name),
+                Some(risk.as_str()),
+                &format!("[{preset_kind}] {input_summary}"),
+            );
+        } else if mutating {
             if has_live_ui_hook {
                 if let Err(msg) = request_or_reuse_approval(
                     db,
