@@ -420,15 +420,17 @@
     async function renderLocalModelsManagerPanel(container) {
         if (!container) return;
         container.innerHTML = `
-            <div class="page-header" style="margin-bottom:1rem;">
-                <h1 class="page-title">🤗 Lokale GGUF-Modelle &amp; Hardware-Budget</h1>
-                <p class="page-desc">Verwalte lokale GGUF-Modelle, Hardware-VRAM-Schätzung, kuratierten Katalog, HuggingFace-Suche, Sideload und Download-Jobs (18 <code>/api/local-models/*</code> Routen).</p>
-            </div>
             <div id="local-models-hub-mount" style="display:flex; flex-direction:column; gap:0.75rem;">
-                <div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Lade Hardware- &amp; Modell-Status…</div></div></div></div>
+                <div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Lade Hardware- &amp; GGUF-Status…</div></div></div></div>
             </div>
         `;
         await refreshLocalModelsHub();
+    }
+
+    async function mountOptionalLocalModelsManager(targetId) {
+        const el = typeof document !== 'undefined' ? document.getElementById(targetId || 'local-gguf-optional-mount') : null;
+        if (!el) return;
+        await renderLocalModelsManagerPanel(el);
     }
 
     async function refreshLocalModelsHub() {
@@ -447,7 +449,13 @@
             const jobs = Array.isArray(jobsRes.data.jobs) ? jobsRes.data.jobs : (Array.isArray(jobsRes.data) ? jobsRes.data : []);
             const installed = Array.isArray(st.models) ? st.models : (Array.isArray(st.installed) ? st.installed : []);
 
-            const hwSummary = hw.summary || hw.gpu_name || `${hw.total_ram_gb || hw.ram_gb || '?'} GB RAM · ${hw.total_vram_gb || hw.vram_gb || '?'} GB VRAM`;
+            const ramGb = hw.total_ram_gb || hw.ram_gb || (hw.ram_total_bytes ? (Number(hw.ram_total_bytes) / (1024 ** 3)).toFixed(1) : null);
+            const vramStr = hw.vram_label || (hw.total_vram_gb || hw.vram_gb ? `${hw.total_vram_gb || hw.vram_gb} GB` : (hw.vram_total_bytes ? `${(Number(hw.vram_total_bytes) / (1024 ** 3)).toFixed(1)} GB` : null));
+            const hwParts = [];
+            if (hw.gpu_name) hwParts.push(hw.gpu_name);
+            if (ramGb) hwParts.push(`${ramGb} GB RAM`);
+            if (vramStr) hwParts.push(`${vramStr} VRAM${hw.uma ? ' (UMA)' : ''}`);
+            const hwSummary = hw.summary || (hwParts.length > 0 ? hwParts.join(' · ') : 'Externes Backend aktiv');
             const runtimeState = st.server_running ? '🟢 Läuft' : (st.runtime_installed ? '🟡 Bereit (gestoppt)' : '⚪ Extern (LM Studio / Ollama)');
 
             const installedHtml = installed.length === 0
@@ -513,11 +521,11 @@
                         </div>
                     </div>
                 </div>
-                <div class="card">
+                <div class="card" style="padding:0.85rem 1rem;">
                     <div style="font-weight:700; font-size:0.84rem; margin-bottom:0.45rem;">📦 Gestagte GGUF-Modelle (${installed.length})</div>
                     ${installedHtml}
                 </div>
-                <div class="card">
+                <div class="card" style="padding:0.85rem 1rem;">
                     <div style="font-weight:700; font-size:0.84rem; margin-bottom:0.45rem;">📥 Lokale GGUF-Datei einbinden (Sideload) &amp; HuggingFace-Suche</div>
                     <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:0.55rem;">
                         <input type="text" id="lm-sideload-path" class="input-text" style="flex:1; min-width:220px;" placeholder="Absoluter Pfad zur .gguf Datei (z. B. C:\\Models\\qwen.gguf)">
@@ -529,11 +537,11 @@
                     </div>
                     <div id="lm-hf-results" style="margin-top:0.5rem;"></div>
                 </div>
-                <div class="card">
+                <div class="card" style="padding:0.85rem 1rem;">
                     <div style="font-weight:700; font-size:0.84rem; margin-bottom:0.45rem;">⭐ Kuratierter Katalog</div>
                     ${catalogHtml}
                 </div>
-                <div class="card">
+                <div class="card" style="padding:0.85rem 1rem;">
                     <div style="font-weight:700; font-size:0.84rem; margin-bottom:0.45rem;">⏳ Download-Jobs (${jobs.length})</div>
                     ${jobsHtml}
                 </div>
@@ -1429,6 +1437,7 @@
         fillPromptGuardSample,
         runPromptGuardScan,
         renderLocalModelsManagerPanel,
+        mountOptionalLocalModelsManager,
         refreshLocalModelsHub,
         localModelAction,
         localModelServer,

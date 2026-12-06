@@ -3,18 +3,18 @@
   "desktop_csp_gates": {
     "csp_ast_validator_present": true,
     "csp_eval_or_function_found": false,
-    "delegated_data_on_handlers": 765,
+    "delegated_data_on_handlers": 766,
     "dompurify_missing_allow_data_attr_false": 0,
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "c25b610ec4",
+  "git_sha": "67243ab87a",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11837,
     "agents_md_under_ceiling": true,
     "checked_files": 284,
-    "hardcoded_paths_prod_src": 57,
+    "hardcoded_paths_prod_src": 58,
     "mixed_line_endings": 0
   },
   "prompt_guard_2": {
@@ -45,7 +45,7 @@
       "hermes-pm": 185,
       "hermes-providers": 341,
       "hermes-skills": 131,
-      "hermes-state": 245,
+      "hermes-state": 247,
       "hermes-testkit": 51,
       "hermes-tools": 1055,
       "hermes-tui": 158,
@@ -62,7 +62,7 @@
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5751
+    "total_literal_rust_tests": 5753
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -85,5 +85,5 @@
     "unsafe_fn": 13,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.4.8"
+  "workspace_version": "0.4.9"
 }

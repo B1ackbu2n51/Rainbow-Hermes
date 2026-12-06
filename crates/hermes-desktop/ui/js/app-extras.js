@@ -1825,8 +1825,8 @@ function wizardRenderStepContent(stepIdx, readiness) {
             ${wizardRenderToggle('agent.kv_cache_affinity', 'KV-/Prompt-Cache Slot-Affinität', 'Bindet jede Session deterministisch per prompt_cache_key / cache_prompt an denselben Cache-Slot.')}
             <div class="wizard-row">
                 <div class="wizard-row-col">
-                    <div class="wizard-label">Parallele KV-Slots am lokalen Server (<code>agent.kv_slots</code>)</div>
-                    <div class="wizard-hint">Standard 1; bei llama.cpp / LM Studio mit parallelen Slots z. B. 2–4 für mehrere gleichzeitige Sessions.</div>
+                    <div class="wizard-label">Parallele KV-Slots am lokalen Server — Anzahl (<code>agent.kv_slots</code>)</div>
+                    <div class="wizard-hint">Anzahl paralleler Slots (Slot-IDs sind 0-basiert: 1 = Server-Auto/Slot 0, 2 = id_slot 0..1). Bei LM Studio Unified KV Cache ist 1 (Auto) meist optimal.</div>
                 </div>
                 <input type="number" min="1" max="16" class="input-text" style="width:90px;" value="${wizardEscAttr(wizardVal('agent.kv_slots'))}" data-wiz-key="agent.kv_slots" data-on-input="wizardHandleControl(this)">
             </div>

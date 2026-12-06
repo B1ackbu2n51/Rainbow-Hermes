@@ -116,12 +116,87 @@ impl StateDb {
         Self::env_profile_file(fname)
     }
 
+    /// Baut den FTS5-Index (`messages_fts`) neu auf.
+    /// Schlägt der schnelle `VALUES('rebuild')`-Pfad wegen korrupter FTS5-Schattentabellen fehl
+    /// (z. B. `fts5: corruption found reading blob ...` nach unsauberem Herunterfahren), werden
+    /// View, FTS5-Tabelle und Trigger atomar neu erzeugt und aus der intakten `messages`-Tabelle
+    /// vollständig neu befüllt (kein Datenverlust).
     pub fn reindex_messages_fts(&self) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
-            [],
-        )?;
+        if conn
+            .execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+            .is_ok()
+        {
+            return Ok(());
+        }
+        Self::recreate_messages_fts_locked(&conn)
+    }
+
+    fn recreate_messages_fts_locked(conn: &rusqlite::Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS messages_fts_insert;
+            DROP TRIGGER IF EXISTS messages_fts_delete;
+            DROP TRIGGER IF EXISTS messages_fts_update;
+            DROP TABLE IF EXISTS messages_fts;
+            DROP VIEW IF EXISTS messages_fts_src;
+
+            CREATE VIEW messages_fts_src AS
+                SELECT id,
+                       CASE WHEN role = 'tool'
+                            THEN substr(COALESCE(content, ''), 1, 8192)
+                            ELSE content END AS content,
+                       tool_name, tool_calls
+                FROM messages;
+
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                content,
+                tool_name,
+                tool_calls,
+                content='messages_fts_src',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+            BEGIN
+                INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
+                VALUES (new.id,
+                        CASE WHEN new.role = 'tool' THEN substr(COALESCE(new.content, ''), 1, 8192) ELSE new.content END,
+                        new.tool_name, new.tool_calls);
+            END;
+
+            CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages
+            BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
+                VALUES ('delete', old.id,
+                        CASE WHEN old.role = 'tool' THEN substr(COALESCE(old.content, ''), 1, 8192) ELSE old.content END,
+                        old.tool_name, old.tool_calls);
+            END;
+
+            CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, tool_name, tool_calls, role ON messages
+            WHEN (old.content IS NOT new.content
+                OR old.tool_name IS NOT new.tool_name
+                OR old.tool_calls IS NOT new.tool_calls
+                OR old.role IS NOT new.role)
+            BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
+                VALUES ('delete', old.id,
+                        CASE WHEN old.role = 'tool' THEN substr(COALESCE(old.content, ''), 1, 8192) ELSE old.content END,
+                        old.tool_name, old.tool_calls);
+                INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
+                VALUES (new.id,
+                        CASE WHEN new.role = 'tool' THEN substr(COALESCE(new.content, ''), 1, 8192) ELSE new.content END,
+                        new.tool_name, new.tool_calls);
+            END;
+
+            INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+            COMMIT;
+            "#,
+        )
+        .inspect_err(|_| {
+            let _ = conn.execute_batch("ROLLBACK;");
+        })?;
         Ok(())
     }
 

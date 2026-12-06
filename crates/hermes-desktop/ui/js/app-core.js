@@ -1253,6 +1253,9 @@
                 item.classList.toggle('active', item.dataset.sid === curSid);
             });
             if (typeof updateTurnUiForActiveTab === 'function') updateTurnUiForActiveTab();
+            if (typeof refreshSessionLiveLeaseBar === 'function') {
+                refreshSessionLiveLeaseBar({ resetFirst: true });
+            }
             if (window.HermesQueue && typeof window.HermesQueue.rerender === 'function') {
                 window.HermesQueue.rerender();
             }

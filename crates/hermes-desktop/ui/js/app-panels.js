@@ -214,10 +214,6 @@
                 window.HermesBackendHub.renderEffectiveSecurityPanel(container);
                 return;
             }
-            if (type === 'localModelsManagerPanel' && window.HermesBackendHub) {
-                window.HermesBackendHub.renderLocalModelsManagerPanel(container);
-                return;
-            }
             if (type === 'providerOauthPortalPanel' && window.HermesBackendHub) {
                 window.HermesBackendHub.renderProviderOauthPortalPanel(container);
                 return;
@@ -514,22 +510,36 @@
                         </div>
                     </div>
                 `;
-            } else if (type === 'localInference' || type === 'customEndpoints') {
+            } else if (type === 'localInference' || type === 'customEndpoints' || type === 'localModelsManagerPanel') {
+                const scanType = type === 'localInference' ? 'localInference' : 'customEndpoints';
+                const optionalGgufHtml = type === 'localModelsManagerPanel'
+                    ? `
+                    <details class="card" style="margin-top:1.5rem; padding:0.75rem 1rem;">
+                        <summary style="cursor:pointer; font-weight:600; font-size:0.84rem; list-style-position:inside;">
+                            🤗 Optional: Interner GGUF-Manager (Download, Katalog &amp; Sideload)
+                        </summary>
+                        <div style="margin-top:0.65rem; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
+                            <span style="font-size:0.78rem; color:var(--text-secondary);">Wird erst bei Bedarf geladen, damit diese Ansicht sofort reagiert.</span>
+                            <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.mountOptionalLocalModelsManager('local-gguf-optional-mount')">📥 GGUF-Manager laden</button>
+                        </div>
+                        <div id="local-gguf-optional-mount" style="margin-top:0.75rem;"></div>
+                    </details>`
+                    : '';
                 container.innerHTML = `
                     <div class="page-header">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
                             <div>
-                                <h1 class="page-title">${type === 'localInference' ? '⚡ Lokale Inferenz-Server (:1234/:11434)' : '🌐 Benutzerdefinierte Endpunkte'}</h1>
+                                <h1 class="page-title">${scanType === 'localInference' ? '⚡ Lokale Inferenz-Server (:1234/:11434)' : '🌐 Benutzerdefinierte Endpunkte'}</h1>
                                 <p class="page-desc">Automatische Erkennung und Verwaltung lokaler LLM-Server (LM Studio, Ollama, vLLM, LocalAI) mit VRAM-Preload.</p>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button class="btn-send" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
-                                <button class="btn-outline" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
+                                <button class="btn-send" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
+                                <button class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
                             </div>
                         </div>
                         <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.75rem;">
-                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(type)}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
-                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(type)}" data-on-click="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
+                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(scanType)}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
+                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
                         </div>
                     </div>
 
@@ -578,10 +588,11 @@
                             </div>
                         </div>
                     </div>
+                    ${optionalGgufHtml}
                 `;
                 if (typeof syncCustomEndpointFormFields === 'function') syncCustomEndpointFormFields(null, { force: true });
                 if (typeof loadSavedCustomEndpoints === 'function') loadSavedCustomEndpoints();
-                scanLocalInferenceServers(type);
+                scanLocalInferenceServers(scanType);
             }
         }
 

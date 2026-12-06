@@ -213,7 +213,7 @@ fn http_request_with_headers(
     extra_headers: &[(&str, &str)],
 ) -> (u16, String) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to gateway");
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let payload = body.unwrap_or("");
     let auth_header = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))

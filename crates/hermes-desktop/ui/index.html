@@ -152,7 +152,7 @@
                                 </div>
                             </div>
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">
-                                <span title="Muss zu LM Studio 'Max Concurrent Predictions' passen (>1 aktiviert deterministische id_slot-Zuweisung)">KV-Slots (Server):</span>
+                                <span title="Anzahl paralleler Server-Slots (Slot-IDs sind 0-basiert: 1 = Server-Auto/Slot 0, 2 = id_slot 0..1, 4 = 0..3). Bei LM Studio 'Unified KV Cache' reicht meist 1 (Auto).">KV-Slots (Anzahl):</span>
                                 <input type="number" id="param-number-kv-slots" min="1" max="16" step="1" value="1" data-on-change="updateParam('kv_slots', this.value)" style="width:56px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
                             </div>
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">
@@ -354,7 +354,7 @@
                     <div id="chat-fork-provenance" class="chat-fork-provenance" style="display:none;"></div>
 
                     <!-- Chat Nachrichtenliste (Single-Mode) bzw. Split-Grid Container (Mehrfenster-Modus) -->
-                    <div id="chat-split-container" style="flex:1; min-height:0; display:flex; flex-direction:column;">
+                    <div id="chat-split-container" style="position:relative; flex:1; min-height:0; display:flex; flex-direction:column;">
                         <div class="chat-history" id="chat-messages">
                             <div class="hermes-empty-hero" id="empty-chat-hero">
                                 <div class="hermes-hero-title">RAINBOW HERMES</div>

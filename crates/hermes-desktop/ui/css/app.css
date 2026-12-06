@@ -3305,7 +3305,7 @@
     position: absolute;
     right: 6px;
     top: 48px;
-    bottom: 16px;
+    bottom: 52px;
     width: 14px;
     display: none;
     flex-direction: column;
@@ -3314,6 +3314,56 @@
     gap: 5px;
     z-index: 15;
     pointer-events: auto;
+}
+.h-scroll-bottom-btn {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(15, 23, 42, 0.92);
+    color: #e2e8f0;
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(6px);
+    z-index: 25;
+    opacity: 0;
+    transform: translateY(8px) scale(0.92);
+    pointer-events: none;
+    transition: opacity 0.16s ease, transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+.h-scroll-bottom-btn.is-visible {
+    opacity: 0.94;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+}
+.h-scroll-bottom-btn:hover {
+    opacity: 1;
+    border-color: #38bdf8;
+    background: rgba(30, 41, 59, 0.98);
+    color: #ffffff;
+}
+.h-scroll-bottom-btn.has-new {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35), 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+.h-scroll-bottom-btn.has-new::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #38bdf8;
 }
 .h-timeline-dot {
     width: 8px;

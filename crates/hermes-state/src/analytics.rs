@@ -393,7 +393,16 @@ impl StateDb {
                 total_tool_output_bytes += byte_len;
 
                 let is_err = looks_like_tool_error(&content);
-                let is_dup = content.trim().len() >= 24
+                let trimmed_out = content.trim();
+                let is_boilerplate_ok = !is_err
+                    && ((clean_tool == "patch" && trimmed_out.starts_with("Patch erfolgreich"))
+                        || (clean_tool == "fs_write" && trimmed_out.starts_with("Datei '") && trimmed_out.contains("erfolgreich geschrieben"))
+                        || (clean_tool == "browser_exec"
+                            && trimmed_out.len() < 160
+                            && trimmed_out.contains("\"success\":true")
+                            && (trimmed_out.contains("\"url\":") || trimmed_out.contains("\"readyState\":"))));
+                let is_dup = !is_boilerplate_ok
+                    && trimmed_out.len() >= 24
                     && !seen_outputs.insert((sid, clean_tool.clone(), hash_text(&content)));
                 if is_dup {
                     duplicate_tool_outputs += 1;
@@ -657,18 +666,35 @@ impl StateDb {
         };
 
         let mut recommendations = Vec::new();
+        let kv_affinity_enabled = !configs
+            .get("agent.kv_cache_affinity")
+            .is_some_and(|v| v == "false" || v == "0");
         if total_input_tokens >= 50_000 && cache_hit_pct < 15.0 {
-            recommendations.push(OptimizationFinding {
-                severity: "critical".to_string(),
-                category: "kv_cache".to_string(),
-                title: "Sehr niedrige KV-/Prefix-Cache-Trefferquote".to_string(),
-                detail: format!(
-                    "Nur {cache_hit_pct:.1} % von {} Input-Tokens kamen aus dem Cache ({} Cache-Read-Tokens).",
-                    total_input_tokens, total_cache_read_tokens
-                ),
-                recommendation: "`agent.kv_cache_affinity=true`, eingefrorener Session-System-Prompt und `agent.reasoning_echo=auto` sicherstellen.".to_string(),
-                metric_value: format!("{cache_hit_pct:.1} %"),
-            });
+            if total_cache_read_tokens == 0 && total_cache_write_tokens == 0 && kv_affinity_enabled {
+                recommendations.push(OptimizationFinding {
+                    severity: "info".to_string(),
+                    category: "kv_cache".to_string(),
+                    title: "Keine KV-Cache-Telemetrie vom Inferenz-Server gemeldet".to_string(),
+                    detail: format!(
+                        "Bei {} Input-Tokens wurden 0 Cache-Read-/Cache-Write-Tokens gemeldet. Lokale OpenAI-kompatible Server (z. B. LM Studio) senden oft kein `cached_tokens`-Feld, obwohl llama.cpp Prefix-Caching intern nutzt.",
+                        total_input_tokens
+                    ),
+                    recommendation: "Reale Cache-Wirkung anhand kurzer Schritt-Latenzen & `agent.freeze_session_system_prompt=true` prüfen; `compression.max_active_tokens` unter dem Slot-Limit halten.".to_string(),
+                    metric_value: "n/a (0/0)".to_string(),
+                });
+            } else {
+                recommendations.push(OptimizationFinding {
+                    severity: "critical".to_string(),
+                    category: "kv_cache".to_string(),
+                    title: "Sehr niedrige KV-/Prefix-Cache-Trefferquote".to_string(),
+                    detail: format!(
+                        "Nur {cache_hit_pct:.1} % von {} Input-Tokens kamen aus dem Cache ({} Cache-Read-Tokens).",
+                        total_input_tokens, total_cache_read_tokens
+                    ),
+                    recommendation: "`agent.kv_cache_affinity=true`, eingefrorener Session-System-Prompt und `agent.reasoning_echo=auto` sicherstellen.".to_string(),
+                    metric_value: format!("{cache_hit_pct:.1} %"),
+                });
+            }
         }
         if duplicate_tool_outputs >= 10 {
             let dup_pct = if total_tool_calls > 0 {
@@ -953,5 +979,108 @@ mod tests {
         let md = rep.to_markdown();
         assert!(md.contains("qwen4-35b"));
         assert!(md.contains("terminal_exec"));
+    }
+
+    #[test]
+    fn analytics_ignores_patch_boilerplate_and_reports_local_missing_cache_telemetry_as_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("test_clean.db")).unwrap();
+        db.set_config("agent.kv_cache_affinity", "true").unwrap();
+        db.ensure_session("sess-clean-1", "desktop", Some("qwen4-35b-a3b@q4_k_xl"))
+            .unwrap();
+        db.record_session_usage_with_cache(
+            "sess-clean-1",
+            "qwen4-35b-a3b@q4_k_xl",
+            200_000,
+            10_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // 15 successful patch edits to the same file return identical confirmation text — NOT a loop duplicate!
+        for i in 0..15 {
+            let m = Message {
+                id: format!("patch-{i}"),
+                role: Role::Tool,
+                content: Some("Patch erfolgreich: 1 Stelle(n) ersetzt in 'C:\\AI\\walking-cat\\cat.js'".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: Some(format!("pcall-{i}")),
+                name: Some("patch".into()),
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message("sess-clean-1", &m).unwrap();
+        }
+
+        let rep = db.get_chat_log_optimization_report(30).unwrap();
+        assert_eq!(rep.duplicate_tool_outputs, 0, "patch confirmations must not count as duplicates");
+        let kv_finding = rep
+            .recommendations
+            .iter()
+            .find(|r| r.category == "kv_cache")
+            .expect("kv_cache telemetry info expected");
+        assert_eq!(kv_finding.severity, "info");
+        assert!(kv_finding.title.contains("Telemetrie"));
+    }
+
+    #[test]
+    fn reindex_messages_fts_self_heals_corrupted_fts5_shadow_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("fts_heal.db")).unwrap();
+        db.ensure_session("s-fts", "desktop", Some("qwen4")).unwrap();
+        let m = Message {
+            id: "m-fts-1".into(),
+            role: Role::User,
+            content: Some("einzigartiger suchbegriff solingenregenbogen".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("s-fts", &m).unwrap();
+
+        // Delete FTS5 data blobs while index still references them (produces exact `fts5: corruption found reading blob`)
+        {
+            let conn = db.conn.lock();
+            conn.execute("DELETE FROM messages_fts_data WHERE id > 10", [])
+                .unwrap();
+            let broken_check =
+                conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')", []);
+            assert!(
+                broken_check.is_err(),
+                "deleted FTS5 data blob must fail FTS5 integrity-check"
+            );
+        }
+
+        // Self-healing reindex heals corrupted FTS5 blobs without losing messages
+        db.reindex_messages_fts().expect("self-healing FTS5 rebuild must succeed");
+        {
+            let conn = db.conn.lock();
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')", [])
+                .expect("FTS5 integrity-check must pass after self-heal");
+        }
+        let hits = db
+            .search_messages("solingenregenbogen", 10)
+            .expect("FTS search must work cleanly after self-heal");
+        assert_eq!(hits.len(), 1);
+
+        // Also verify full drop+recreate fallback path when messages_fts table itself is missing/unusable
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch("DROP TABLE messages_fts;").unwrap();
+        }
+        db.reindex_messages_fts()
+            .expect("fallback drop+recreate FTS5 rebuild must recover missing/broken table");
+        let hits2 = db
+            .search_messages("solingenregenbogen", 10)
+            .expect("FTS search must work cleanly after recreate fallback");
+        assert_eq!(hits2.len(), 1);
     }
 }

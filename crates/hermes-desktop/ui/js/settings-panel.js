@@ -34,7 +34,7 @@
                         { key: 'delegation.max_concurrent_children', label: 'Parallel Subagents', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
                         { key: 'delegation.child_timeout_seconds', label: 'Subagent Timeout', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
                     ]},
-                    { id: 'local-gguf', title: 'Lokale GGUF-Modelle & Hardware', customRenderer: 'localModelsManagerPanel' }
+                    { id: 'local-gguf', title: 'Benutzerdefinierte Endpunkte & Lokale Server', customRenderer: 'localModelsManagerPanel' }
                 ]
             },
             {
@@ -195,7 +195,7 @@
                         { key: 'compression.micro_compact_every_n_turns', label: 'Micro-Compact Intervall (Turns)', hint: 'Nach wie vielen User-Turns ein Micro-Compaction-Durchlauf prüft.', type: 'number', step: '1', min: '1', def: '1' },
                         { key: 'compression.micro_compact_defrag_threshold_tokens', label: 'Micro-Compact Defrag-Schwelle (Tokens)', hint: 'Ab dieser Größe wird die rollierende Micro-Summary neu defragmentiert.', type: 'number', step: '100', min: '200', def: '2000' },
                         { key: 'agent.kv_cache_affinity', label: 'KV-/Prompt-Cache Slot-Affinität', hint: 'Bindet Sessions über prompt_cache_key / cache_prompt an denselben Server-Cache-Slot.', type: 'boolean', def: true },
-                        { key: 'agent.kv_slots', label: 'Parallele Server KV-Slots (llama.cpp)', hint: 'Anzahl paralleler Slots am lokalen Server (>1 aktiviert deterministische id_slot-Zuweisung je Session).', type: 'number', step: '1', min: '1', def: '1' }
+                        { key: 'agent.kv_slots', label: 'Parallele Server KV-Slots — Anzahl (llama.cpp)', hint: 'Anzahl paralleler Slots (Slot-IDs sind 0-basiert: 1 = Server-Auto/Slot 0, 2 = id_slot 0..1, 4 = 0..3). Bei LM Studio Unified KV Cache ist 1 (Auto) meist optimal.', type: 'number', step: '1', min: '1', def: '1' }
                     ]}
                 ]
             },

@@ -392,7 +392,12 @@
                     refreshCommandCenterPermissionsCard();
                 }
             } else if (data.type === 'live_lease_changed') {
-                if (typeof refreshSessionLiveLeaseBar === 'function') refreshSessionLiveLeaseBar();
+                if (typeof refreshSessionLiveLeaseBar === 'function') {
+                    const activeSid = typeof currentLiveSessionId === 'function' ? currentLiveSessionId() : null;
+                    if (!data.session_id || !activeSid || String(data.session_id) === String(activeSid)) {
+                        refreshSessionLiveLeaseBar();
+                    }
+                }
                 if (window.HermesBackendHub && document.getElementById('effective-security-mount')) {
                     window.HermesBackendHub.refreshEffectiveSecurityPanel();
                 }
@@ -2921,9 +2926,10 @@
             }
         }
 
-        // ── Phase 4: Zero-Trust Sandbox → Live-PC UI Controller (Mechanismen A + B) ──
+        // ── Phase 4: Zero-Trust Sandbox → Live-PC UI Controller (Mechanismen A + B, strikt pro Session) ──
         let __liveLeaseState = { lease_active: false, remaining_secs: 0, allow_live_requests: false };
         let __liveLeaseTimer = null;
+        let __liveLeaseSessionId = null;
 
         function currentLiveSessionId() {
             if (typeof getActiveChatTab === 'function') {
@@ -2996,13 +3002,13 @@
                 const ss = String(st.remaining_secs % 60).padStart(2, '0');
                 bar.style.display = 'flex';
                 bar.innerHTML = `
-                    <span>⚡ <strong>Live-PC-Lease aktiv</strong> · noch <code>${mm}:${ss}</code> · Jede Aktion erfordert weiterhin manuelle Freigabe (RH-001 + Audit-Log)</span>
+                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${mm}:${ss}</code> · Jede Aktion erfordert weiterhin manuelle Freigabe (RH-001 + Audit-Log)</span>
                     <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
                 `;
             } else if (st.allow_live_requests) {
                 bar.style.display = 'flex';
                 bar.innerHTML = `
-                    <span>🎯 <strong>1-Shot Live-PC-Anfragen aktiv</strong> · Der Agent darf getestete Befehle für den echten PC vorschlagen (rote Einmal-Freigabe erforderlich)</span>
+                    <span>🎯 <strong>1-Shot Live-PC-Anfragen aktiv (nur dieser Chat)</strong> · Der Agent darf getestete Befehle für den echten PC vorschlagen (rote Einmal-Freigabe erforderlich)</span>
                     <button type="button" class="btn-outline" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">Deaktivieren</button>
                 `;
             } else {
@@ -3011,18 +3017,40 @@
             }
         }
 
-        async function refreshSessionLiveLeaseBar() {
+        async function refreshSessionLiveLeaseBar(opts) {
             const sid = currentLiveSessionId();
+            const switched = __liveLeaseSessionId !== sid;
+            if (switched || (opts && opts.resetFirst)) {
+                __liveLeaseSessionId = sid;
+                __liveLeaseState = { lease_active: false, remaining_secs: 0, allow_live_requests: false };
+                if (__liveLeaseTimer) {
+                    clearInterval(__liveLeaseTimer);
+                    __liveLeaseTimer = null;
+                }
+                renderLiveLeaseUi();
+            }
             try {
                 const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`);
                 if (!res.ok) return;
                 const d = await res.json();
+                // Race-Schutz: Falls der Nutzer während des Fetches auf einen anderen Tab gewechselt ist, verwerfen!
+                if (currentLiveSessionId() !== sid) return;
                 if (d && d.status) {
+                    __liveLeaseSessionId = sid;
                     __liveLeaseState = d.status;
                     renderLiveLeaseUi();
-                    if (__liveLeaseTimer) clearInterval(__liveLeaseTimer);
+                    if (__liveLeaseTimer) {
+                        clearInterval(__liveLeaseTimer);
+                        __liveLeaseTimer = null;
+                    }
                     if (__liveLeaseState.lease_active && __liveLeaseState.remaining_secs > 0) {
+                        const timerSid = sid;
                         __liveLeaseTimer = setInterval(() => {
+                            if (currentLiveSessionId() !== timerSid) {
+                                clearInterval(__liveLeaseTimer);
+                                __liveLeaseTimer = null;
+                                return;
+                            }
                             if (__liveLeaseState.remaining_secs > 0) {
                                 __liveLeaseState.remaining_secs -= 1;
                                 if (__liveLeaseState.remaining_secs <= 0) {

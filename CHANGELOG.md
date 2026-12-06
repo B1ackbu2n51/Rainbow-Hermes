@@ -3,6 +3,26 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.9] - 2026-12-06
+
+### Added & Improved (Desktop-UI)
+- **Direkte Endpunkt-Ansicht unter *Einstellungen → Modell* (`crates/hermes-desktop/ui/js/{app-panels.js, backend-hub.js, settings-panel.js}`):**
+  - *Modell → Benutzerdefinierte Endpunkte & Lokale Server* öffnet nun sofort die schnelle **„🌐 Benutzerdefinierte Endpunkte“**-Ansicht (Lokale Server scannen, LAN-/Tailscale-Scan, erkannte LM-Studio-/Ollama-/vLLM-Modelle & manuelle Endpunkt-Konfiguration).
+  - Der interne GGUF-Manager (Download, Katalog & Sideload) bleibt darunter als optional nachladbares `<details>`-Panel erreichbar (keine unnötigen `/api/local-models/*`-Abrufe beim Öffnen) und zeigt nun reale RAM-/VRAM-Werte statt `? GB RAM · ? GB VRAM`.
+- **Schwebender `↓`-Scroll-to-Bottom-Pfeil in langen Chats (`crates/hermes-desktop/ui/{index.html, css/app.css, js/timeline-rail.js}`):**
+  - Zeigt am unteren Ende der Chat-Scrollleiste einen kompakten `↓`-Sprungbutton an, sobald ein längerer Chat nach oben gescrollt wurde — inklusive blauem Neu-Indikator, wenn währenddessen neue Nachrichten oder Streaming-Chunks eintreffen.
+- **Klarere `KV-Slots (Anzahl)`-Beschriftung (`crates/hermes-desktop/ui/{index.html, js/settings-panel.js, js/app-extras.js}`):**
+  - Kennzeichnet `agent.kv_slots` eindeutig als Anzahl paralleler Slots mit Erläuterung der 0-basierten llama.cpp-Slot-IDs (`1` = Server-Auto/Slot `0`, `2` = `id_slot 0..1`).
+
+### Fixed (Session-Isolation, FTS5-Selbstheilung & Chat-Log-Optimizer)
+- **Strikt session-gebundene Live-PC-Lease-UI (`crates/hermes-desktop/ui/js/{app-core.js, app-events.js}`):**
+  - Setzt das Live-PC-Lease-Banner und den Countdown bei jedem Chat-/Tab-Wechsel sofort zurück, verwirft verspätete Async-Antworten fremder Sessions, filtert `live_lease_changed`-WebSocket-Events auf die aktive Session und weist im Banner explizit `(nur dieser Chat)` aus.
+- **Selbstheilender FTS5-Rebuild bei korrupten Shadow-Blobs (`crates/hermes-state/src/fts.rs`):**
+  - `reindex_messages_fts()` erkennt fehlerhafte `VALUES('rebuild')`-Läufe (z. B. `fts5: corruption found reading blob ... from table "messages_fts"`) und baut `messages_fts_src`, `messages_fts` sowie alle drei Sync-Trigger atomar in einer `BEGIN IMMEDIATE`-Transaktion verlustfrei aus `messages` neu auf (verifiziert via `reindex_messages_fts_self_heals_corrupted_fts5_shadow_blobs`).
+- **Ent-rauschter Chat-Log-Optimierungsbericht (`crates/hermes-state/src/analytics.rs`):**
+  - Schließt kurze Standard-Erfolgsbestätigungen (`patch` „Patch erfolgreich…“, `fs_write` „Datei … erfolgreich geschrieben“, kurze `browser_exec`-Status-JSONs) von Fehlalarm-Duplikaten aus.
+  - Meldet fehlende `0/0`-KV-Cache-Telemetrie bei aktivem `agent.kv_cache_affinity = true` als `info` (*Keine KV-Cache-Telemetrie vom Inferenz-Server gemeldet*) statt als falsches `critical`.
+
 ## [0.4.8] - 2026-12-06
 
 ### Fixed (KV-Cache, Langchat-Fortsetzung & Kontextfenster)
