@@ -30,6 +30,11 @@ impl AgentLoop {
                             "background": {
                                 "type": "boolean",
                                 "description": "true: Befehl im Hintergrund starten (liefert Job-ID; nur für Daemons/Endlos-Prozesse — bei Befehlen unter 60s wie 15s-Captures bevorzugt background=false nutzen oder direkt danach process_manage(action=wait) aufrufen)"
+                            },
+                            "execution_target": {
+                                "type": "string",
+                                "enum": ["sandbox", "live_host"],
+                                "description": "Standard: 'sandbox'. 'live_host' führt einen zuvor getesteten Befehl auf dem echten Host-PC aus — erfordert zwingend vorherige Aktivierung durch den Nutzer in der Chat-Leiste plus explizite 1-Shot-Freigabe."
                             }
                         },
                         "required": ["cmd"]

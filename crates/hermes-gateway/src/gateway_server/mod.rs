@@ -148,6 +148,15 @@ impl GatewayServer {
                 get(Self::security_effective_handler),
             )
             .route(
+                "/api/sessions/{id}/live-lease",
+                get(Self::session_live_lease_get_handler)
+                    .post(Self::session_live_lease_post_handler),
+            )
+            .route(
+                "/api/sessions/{id}/live-promote",
+                post(Self::session_live_promote_handler),
+            )
+            .route(
                 "/api/security/prompt-guard/scan",
                 post(Self::prompt_guard_scan_handler),
             )

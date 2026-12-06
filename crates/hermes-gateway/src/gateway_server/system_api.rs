@@ -52,6 +52,7 @@ impl AppState {
                     | "security.allow_auto_computer_use"
                     | "security.allow_auto_remote_exec"
                     | "security.allow_auto_windows_os_shell"
+                    | "security.allow_session_live_lease"
                     | "security.untrusted_stage2"
                     | "security.prompt_guard"
                     | "vault.locked"
@@ -1123,11 +1124,282 @@ impl GatewayServer {
             "blocked_paths_count": guardrails.blocked_paths.len(),
             "allowlist_count": guardrails.command_allowlist.len(),
             "approved_patterns_count": approved_patterns,
+            "live_leases_active": hermes_agent::approval::any_active_live_lease_count(),
             "active_toolsets": active_toolsets,
             "total_toolsets": TOOLSET_IDS.len(),
             "checks": checks,
             "recent_audit_events": recent_audit
         }))
+    }
+
+    /// Phase 4: `GET /api/sessions/{id}/live-lease` — Aktueller In-Memory Live-Host-Status der Session.
+    pub(super) async fn session_live_lease_get_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let profile = configs
+            .get("security.profile")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "standard".to_string());
+        let strict_allows_lease = configs
+            .get("security.allow_session_live_lease")
+            .is_some_and(|v| v == "true" || v == "1");
+        let strict_blocks_lease = profile == "strict" && !strict_allows_lease;
+        let db_cur = state.db.current();
+        let st = hermes_state::sync_scope_profile_db(db_cur, || {
+            hermes_agent::approval::live_lease_status(&session_id)
+        });
+        Json(json!({
+            "ok": true,
+            "status": st,
+            "strict_blocks_lease": strict_blocks_lease,
+            "max_duration_minutes": hermes_agent::approval::MAX_LIVE_LEASE_MINUTES
+        }))
+    }
+
+    /// Phase 4: `POST /api/sessions/{id}/live-lease` — Startet/beendet einen In-Memory Session-Live-Lease
+    /// (max. 30 Min., nur über menschliche UI-Bestätigung, niemals per Agenten-Tool).
+    pub(super) async fn session_live_lease_post_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+        let action = body["action"]
+            .as_str()
+            .unwrap_or("grant")
+            .trim()
+            .to_ascii_lowercase();
+        let db_cur = state.db.current();
+        match action.as_str() {
+            "revoke" | "stop" => {
+                let existed = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
+                    hermes_agent::approval::revoke_live_lease(&session_id)
+                });
+                let _ = db_cur.record_audit_event(
+                    Some(&session_id),
+                    "live_host",
+                    "lease_revoked",
+                    None,
+                    Some("mutating"),
+                    "Session-Live-Lease durch Nutzer beendet",
+                );
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "live_lease_changed",
+                        "session_id": session_id,
+                        "lease_active": false,
+                        "allow_live_requests": false,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+                (StatusCode::OK, Json(json!({ "ok": true, "revoked": existed })))
+            }
+            "set_requests" => {
+                let allowed = body["allow_requests"].as_bool().unwrap_or(false);
+                let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
+                    hermes_agent::approval::set_session_live_requests(&session_id, allowed)
+                });
+                let _ = db_cur.record_audit_event(
+                    Some(&session_id),
+                    "live_host",
+                    if allowed { "requests_enabled" } else { "requests_disabled" },
+                    None,
+                    Some("mutating"),
+                    "1-Shot Live-PC-Anfragen umgeschaltet",
+                );
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "live_lease_changed",
+                        "session_id": session_id,
+                        "lease_active": st.lease_active,
+                        "remaining_secs": st.remaining_secs,
+                        "allow_live_requests": st.allow_live_requests,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+                (StatusCode::OK, Json(json!({ "ok": true, "status": st })))
+            }
+            "grant" => {
+                if body["human_confirmed"].as_bool() != Some(true) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Menschliche Bestätigung (human_confirmed=true) erforderlich."
+                        })),
+                    );
+                }
+                let configs = db_cur.get_all_configs().unwrap_or_default();
+                let profile = configs
+                    .get("security.profile")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "standard".to_string());
+                let strict_allows_lease = configs
+                    .get("security.allow_session_live_lease")
+                    .is_some_and(|v| v == "true" || v == "1");
+                if profile == "strict" && !strict_allows_lease {
+                    let _ = db_cur.record_audit_event(
+                        Some(&session_id),
+                        "live_host",
+                        "lease_blocked_strict",
+                        None,
+                        Some("dangerous"),
+                        "Session-Live-Lease im Profil strict ohne CLI-Opt-in abgelehnt",
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Im Sicherheitsprofil 'strict' sind zeitliche Session-Live-Leases gesperrt. CLI-Opt-in: `rusty_hermes config set security.allow_session_live_lease true` (oder nutze 1-Shot Live-Anfragen)."
+                        })),
+                    );
+                }
+                let mins = body["duration_minutes"]
+                    .as_u64()
+                    .unwrap_or(15)
+                    .clamp(1, hermes_agent::approval::MAX_LIVE_LEASE_MINUTES);
+                let allow_req = body["allow_requests"].as_bool().unwrap_or(true);
+                let cwd = body["cwd"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| configs.get("terminal.cwd").cloned());
+                let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
+                    hermes_agent::approval::grant_live_lease(&session_id, mins, allow_req, cwd)
+                });
+                let _ = db_cur.record_audit_event(
+                    Some(&session_id),
+                    "live_host",
+                    "lease_granted",
+                    None,
+                    Some("dangerous"),
+                    &format!("Session-Live-Lease gestartet ({mins} Min., Manual-Approval-Floor aktiv)"),
+                );
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "live_lease_changed",
+                        "session_id": session_id,
+                        "lease_active": st.lease_active,
+                        "remaining_secs": st.remaining_secs,
+                        "allow_live_requests": st.allow_live_requests,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+                (StatusCode::OK, Json(json!({ "ok": true, "status": st })))
+            }
+            _ => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Unbekannte Aktion: {action}") })),
+            ),
+        }
+    }
+
+    /// Phase 4 (Mechanismus A): `POST /api/sessions/{id}/live-promote` — Führt einen zuvor in der Sandbox
+    /// getesteten Befehl nach expliziter menschlicher UI-Bestätigung 1-Shot auf dem Host-PC aus.
+    pub(super) async fn session_live_promote_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+        if body["human_confirmed"].as_bool() != Some(true) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Menschliche 1-Shot-Bestätigung (human_confirmed=true) erforderlich."
+                })),
+            );
+        }
+        let cmd = body["cmd"].as_str().unwrap_or("").trim();
+        if cmd.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Kein Befehl angegeben." })),
+            );
+        }
+        let db_cur = state.db.current();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        // Zero-Trust: DEFAULT_BLOCKED_PATHS, Credential-Store-Schutz & prevent_destructive bleiben IMMER aktiv!
+        if let Some(reason) = guardrails.command_blocked_reason(cmd) {
+            let _ = db_cur.record_audit_event(
+                Some(&session_id),
+                "live_host",
+                "promote_blocked",
+                Some("terminal_exec"),
+                Some("dangerous"),
+                &reason,
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": reason })),
+            );
+        }
+        let dir = body["dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| guardrails.project_dir.clone());
+        if let Some(ref d) = dir
+            && guardrails.path_blocked(d)
+        {
+            let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {d}");
+            let _ = db_cur.record_audit_event(
+                Some(&session_id),
+                "live_host",
+                "promote_blocked",
+                Some("terminal_exec"),
+                Some("dangerous"),
+                &msg,
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": msg })),
+            );
+        }
+
+        let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
+            .with_working_dir(dir.as_deref());
+        let _ = db_cur.record_audit_event(
+            Some(&session_id),
+            "live_host",
+            "promoted_from_sandbox",
+            Some("terminal_exec"),
+            Some("dangerous"),
+            cmd,
+        );
+        match hermes_tools::ToolExecutor::execute_sandboxed_command(
+            cmd,
+            dir.as_deref(),
+            &hermes_tools::sandbox::SandboxBackend::Os,
+            &sb_limits,
+            hermes_tools::DEFAULT_TIMEOUT_SECS,
+        )
+        .await
+        {
+            Ok(out) => {
+                let safe_out = guardrails.post_process(&out.output);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "exit_code": out.exit_code,
+                        "output": safe_out
+                    })),
+                )
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        }
     }
 
     /// `POST /api/security/prompt-guard/scan` — Klassifiziert externen/unvertrauenswürdigen Text.

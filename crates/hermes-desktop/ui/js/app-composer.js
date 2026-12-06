@@ -95,6 +95,7 @@
             { cmd: '/soul', label: 'SOUL.md Identität & Werte anzeigen', icon: '🧠' },
             { cmd: '/git', label: 'Git-Branch, Status & Diff prüfen', icon: '🌿' },
             { cmd: '/terminal', label: 'Terminal-Deck umschalten', icon: '💻' },
+            { cmd: '/live', label: 'Live-PC-Modus steuern (/live · /live 15 · /live off)', icon: '⚡' },
             { cmd: '/help', label: 'Rainbow Hermes Befehlsübersicht & Hilfe', icon: 'ℹ️' }
         ];
 
@@ -588,6 +589,19 @@
                     return;
                 } else if (command === '/terminal') {
                     toggleTerminalDeck();
+                    return;
+                } else if (command === '/live') {
+                    const subArg = (rest || '').trim().toLowerCase();
+                    if (subArg === 'off' || subArg === 'stop' || subArg === '0') {
+                        if (typeof revokeSessionLiveLease === 'function') await revokeSessionLiveLease();
+                    } else if (subArg === '1shot' || subArg === 'requests') {
+                        if (typeof toggleSessionLiveRequests === 'function') await toggleSessionLiveRequests();
+                    } else {
+                        const mins = parseInt(subArg, 10);
+                        if (typeof startSessionLiveLease === 'function') {
+                            await startSessionLiveLease(Number.isFinite(mins) && mins > 0 ? mins : 15);
+                        }
+                    }
                     return;
                 } else if (command === '/settings') {
                     // WP-8.2a: Optionaler Sektions-Sprung (/settings model)

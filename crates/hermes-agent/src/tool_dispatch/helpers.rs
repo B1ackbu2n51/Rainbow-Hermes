@@ -537,3 +537,72 @@ pub(super) async fn request_or_reuse_approval(
     }
 }
 
+/// Phase 4 (Mechanismus A): Erzwingt eine nicht-umgehbare 1-Shot Live-PC-Freigabe
+/// (ignoriert `APPROVED_PATTERNS`, speichert selbst bei `ApprovePattern` kein Pattern,
+/// und markiert das Approval-Payload mit `live_host: true, one_shot_only: true`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn request_live_host_one_shot_approval(
+    db: &Arc<StateDb>,
+    session_id: &str,
+    name: &str,
+    input_summary: &str,
+    args: &Value,
+    cwd: Option<&str>,
+    timeout_secs: u64,
+) -> std::result::Result<(), String> {
+    let mut details = build_approval_details(name, args).unwrap_or_else(|| json!({ "kind": "command" }));
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("live_host".to_string(), json!(true));
+        obj.insert("one_shot_only".to_string(), json!(true));
+        if let Some(d) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("cwd".to_string(), json!(d));
+        }
+    }
+    match approval::request_approval_with_details(
+        session_id,
+        name,
+        input_summary,
+        approval::RiskLevel::Dangerous,
+        timeout_secs,
+        Some(details),
+    )
+    .await
+    {
+        Some(approval::ApprovalDecision::Approve)
+        | Some(approval::ApprovalDecision::ApprovePattern) => {
+            // Niemals Pattern merken — Live-Host-Anfragen sind immer 1-Shot!
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "live_host",
+                "approved_one_shot",
+                Some(name),
+                Some("dangerous"),
+                input_summary,
+            );
+            Ok(())
+        }
+        Some(approval::ApprovalDecision::Deny) => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "live_host",
+                "denied_one_shot",
+                Some(name),
+                Some("dangerous"),
+                input_summary,
+            );
+            Err("Aktion abgelehnt: Der Nutzer hat die Livesystem-Ausführung verweigert. Führe keinen Live-PC-Befehl ohne erneute Bestätigung aus.".to_string())
+        }
+        None => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "live_host",
+                "timeout_one_shot",
+                Some(name),
+                Some("dangerous"),
+                input_summary,
+            );
+            Err("Aktion abgelehnt: Die Wartezeit für die Livesystem-Freigabe ist abgelaufen.".to_string())
+        }
+    }
+}
+

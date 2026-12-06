@@ -1860,6 +1860,11 @@
                 const previewHtml = previewShort
                     ? `<span class="tool-card-preview" title="${escapeHtml(previewRaw)}">${escapeHtml(previewShort)}</span>`
                     : '';
+                const livePromoteBtn = (done && tc.name === 'terminal_exec' && previewRaw && previewRaw.trim().length > 0)
+                    ? `<div style="margin-top:0.45rem; padding-top:0.35rem; border-top:1px solid rgba(255,255,255,0.06); display:flex; justify-content:flex-end;">
+                            <button type="button" class="btn-outline" style="font-size:0.71rem; padding:2px 8px; border-color:rgba(239,68,68,0.45); color:#fca5a5;" data-live-cmd="${escapeHtml(previewRaw)}" data-on-click="promoteSandboxCmdToLiveHost(this.dataset.liveCmd)">▶ Auf Live-PC ausführen</button>
+                       </div>`
+                    : '';
                 return `
                     <details class="tool-card tool-card-details" data-tc-idx="${tcIdx}"${tcOpenAttr}>
                         <summary class="tool-card-header">
@@ -1870,7 +1875,7 @@
                             </span>
                             <span style="font-size:0.7rem; color:${statusColor}; flex-shrink:0;">${statusText}</span>
                         </summary>
-                        <div class="tool-card-body">${done ? escapeHtml(tc.output) : '<em style="color:#64748b;">Wird ausgeführt…</em>'}${(!done && tc.args_summary) ? '<br><small style="color:#475569;">' + escapeHtml(tc.args_summary) + '</small>' : ''}${progressHtml}</div>
+                        <div class="tool-card-body">${done ? escapeHtml(tc.output) : '<em style="color:#64748b;">Wird ausgeführt…</em>'}${(!done && tc.args_summary) ? '<br><small style="color:#475569;">' + escapeHtml(tc.args_summary) + '</small>' : ''}${progressHtml}${livePromoteBtn}</div>
                     </details>
                 `;
             };

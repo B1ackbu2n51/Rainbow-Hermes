@@ -913,6 +913,132 @@ static APPROVAL_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Pe
 static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashSet<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Phase 4: Maximale Laufzeit eines In-Memory Session-Live-Leases (30 Minuten).
+pub const MAX_LIVE_LEASE_MINUTES: u64 = 30;
+
+#[derive(Debug, Clone)]
+struct SessionLiveHostState {
+    allow_live_requests: bool,
+    lease_expires_at: Option<std::time::Instant>,
+    lease_cwd: Option<String>,
+}
+
+/// Phase 4 (Zero-Trust): Ausschließlich im Speicher gehaltene Session-Live-Host-Freigaben
+/// (wird NIEMALS in SQLite persistiert, erlischt bei Restart/Timeout, profilisoliert).
+static LIVE_HOST_LEASES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, SessionLiveHostState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LiveLeaseStatus {
+    pub session_id: String,
+    pub lease_active: bool,
+    pub remaining_secs: u64,
+    pub allow_live_requests: bool,
+    pub lease_cwd: Option<String>,
+}
+
+/// Phase 4 (Mechanismus B): Aktiviert einen zeitlich begrenzten (1..=30 Min.) In-Memory Live-Lease
+/// für die aktive Session (darf ausschließlich durch menschliche UI-Bestätigung aufgerufen werden).
+pub fn grant_live_lease(
+    session_id: &str,
+    duration_minutes: u64,
+    allow_live_requests: bool,
+    cwd: Option<String>,
+) -> LiveLeaseStatus {
+    let clamped_mins = duration_minutes.clamp(1, MAX_LIVE_LEASE_MINUTES);
+    let expires = std::time::Instant::now() + std::time::Duration::from_secs(clamped_mins * 60);
+    let scoped = scoped_session_key(session_id);
+    let clean_cwd = cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    approval_lock(&LIVE_HOST_LEASES).insert(
+        scoped,
+        SessionLiveHostState {
+            allow_live_requests,
+            lease_expires_at: Some(expires),
+            lease_cwd: clean_cwd.clone(),
+        },
+    );
+    LiveLeaseStatus {
+        session_id: session_id.to_string(),
+        lease_active: true,
+        remaining_secs: clamped_mins * 60,
+        allow_live_requests,
+        lease_cwd: clean_cwd,
+    }
+}
+
+/// Phase 4 (Mechanismus A): Aktiviert/deaktiviert 1-Shot Live-PC-Anfragen des Agenten pro Session.
+pub fn set_session_live_requests(session_id: &str, allowed: bool) -> LiveLeaseStatus {
+    let scoped = scoped_session_key(session_id);
+    let mut guard = approval_lock(&LIVE_HOST_LEASES);
+    let entry = guard.entry(scoped).or_insert(SessionLiveHostState {
+        allow_live_requests: false,
+        lease_expires_at: None,
+        lease_cwd: None,
+    });
+    entry.allow_live_requests = allowed;
+    drop(guard);
+    live_lease_status(session_id)
+}
+
+/// Phase 4: Widerruft einen aktiven Live-Lease und Live-Anfragen einer Session sofort.
+pub fn revoke_live_lease(session_id: &str) -> bool {
+    let scoped = scoped_session_key(session_id);
+    approval_lock(&LIVE_HOST_LEASES).remove(&scoped).is_some()
+}
+
+/// Phase 4: Liefert den aktuellen In-Memory Live-Status einer Session (bereinigt abgelaufene Leases).
+pub fn live_lease_status(session_id: &str) -> LiveLeaseStatus {
+    let scoped = scoped_session_key(session_id);
+    let now = std::time::Instant::now();
+    let mut guard = approval_lock(&LIVE_HOST_LEASES);
+    if let Some(st) = guard.get_mut(&scoped) {
+        let remaining = match st.lease_expires_at {
+            Some(exp) if exp > now => exp.saturating_duration_since(now).as_secs(),
+            Some(_) => {
+                st.lease_expires_at = None;
+                0
+            }
+            None => 0,
+        };
+        let lease_active = remaining > 0;
+        let allow_req = st.allow_live_requests;
+        let cwd = if lease_active {
+            st.lease_cwd.clone()
+        } else {
+            None
+        };
+        if !lease_active && !allow_req {
+            guard.remove(&scoped);
+        }
+        LiveLeaseStatus {
+            session_id: session_id.to_string(),
+            lease_active,
+            remaining_secs: remaining,
+            allow_live_requests: allow_req,
+            lease_cwd: cwd,
+        }
+    } else {
+        LiveLeaseStatus {
+            session_id: session_id.to_string(),
+            lease_active: false,
+            remaining_secs: 0,
+            allow_live_requests: false,
+            lease_cwd: None,
+        }
+    }
+}
+
+/// Anzahl aktuell aktiver (nicht abgelaufener) Session-Live-Leases über alle Profile.
+pub fn any_active_live_lease_count() -> usize {
+    let now = std::time::Instant::now();
+    let guard = approval_lock(&LIVE_HOST_LEASES);
+    guard
+        .values()
+        .filter(|st| st.lease_expires_at.is_some_and(|exp| exp > now))
+        .count()
+}
+
 fn approval_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1897,5 +2023,25 @@ mod tests {
             classify_risk("fs_write", &json!({"path": "src/main.rs"}), ro),
             RiskLevel::Mutating
         );
+    }
+
+    #[test]
+    fn phase4_live_lease_is_clamped_profile_isolated_and_revocable() {
+        let sid = format!("sess-live-{}", uuid::Uuid::new_v4());
+        assert!(!live_lease_status(&sid).lease_active);
+        assert!(!live_lease_status(&sid).allow_live_requests);
+
+        // Requesting 999 minutes clamps strictly to MAX_LIVE_LEASE_MINUTES (30 min = 1800 s)
+        let st = grant_live_lease(&sid, 999, true, Some("C:\\work".to_string()));
+        assert!(st.lease_active);
+        assert!(st.allow_live_requests);
+        assert!(st.remaining_secs <= MAX_LIVE_LEASE_MINUTES * 60);
+        assert_eq!(st.lease_cwd.as_deref(), Some("C:\\work"));
+        assert!(any_active_live_lease_count() >= 1);
+
+        assert!(revoke_live_lease(&sid));
+        let after = live_lease_status(&sid);
+        assert!(!after.lease_active);
+        assert!(!after.allow_live_requests);
     }
 }

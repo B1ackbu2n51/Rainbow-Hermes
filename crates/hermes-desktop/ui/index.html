@@ -344,6 +344,7 @@
                         <div id="hermes-todo-bar" class="h-subagent-bar h-todo-bar" style="display:none;" data-slot="composer-todos"></div>
                         <div id="hermes-subagent-bar" class="h-subagent-bar" style="display:none;" data-slot="composer-subagents"></div>
                         <div id="hermes-queue-bar" class="h-queue-bar" style="display:none;"></div>
+                        <div id="hermes-live-lease-bar" style="display:none; align-items:center; justify-content:space-between; gap:0.6rem; padding:0.4rem 0.75rem; margin-bottom:0.35rem; border-radius:8px; border:1px solid #ef4444; background:rgba(239,68,68,0.12); color:#fecaca; font-size:0.78rem;"></div>
 
                         <div class="composer-box" id="composer-box">
                             <div id="composer-resize-handle" class="composer-resize-handle" title="Ziehen zum Vergrößern/Verkleinern (Doppelklick = Standard)"></div>
@@ -369,6 +370,20 @@
                                     <div class="composer-pill-btn" id="composer-reasoning-btn" data-on-click="toggleReasoningMenu(event)" title="Denkstufe / Reasoning Effort anpassen">
                                         <span>🧠</span>
                                         <span id="composer-reasoning-pill-name">Mittel</span>
+                                        <span style="font-size:0.65rem;">▼</span>
+                                    </div>
+                                </div>
+                                <div class="composer-reasoning-wrap" style="position:relative;">
+                                    <div class="dropdown-menu composer-reasoning-menu" id="composer-live-menu" style="min-width:255px;">
+                                        <div style="padding:0.25rem 0.55rem; font-size:0.68rem; font-weight:700; color:#f87171; text-transform:uppercase;">⚡ Live-PC-Ausführung (Zero-Trust)</div>
+                                        <div class="dropdown-item" data-on-click="toggleSessionLiveRequests()"><span>🎯 1-Shot Live-Anfragen umschalten</span><span id="live-menu-req-state">Aus</span></div>
+                                        <div class="dropdown-item" data-on-click="startSessionLiveLease(15)"><span>⚡ Live-Lease starten (15 Min.)</span><span style="font-size:0.7rem;color:var(--text-secondary);">Manual-Floor</span></div>
+                                        <div class="dropdown-item" data-on-click="startSessionLiveLease(30)"><span>⚡ Live-Lease starten (30 Min.)</span><span style="font-size:0.7rem;color:var(--text-secondary);">Max.</span></div>
+                                        <div class="dropdown-item" style="color:#f87171;" data-on-click="revokeSessionLiveLease()"><span>⛔ Live-Modus sofort beenden</span><span></span></div>
+                                    </div>
+                                    <div class="composer-pill-btn" id="composer-live-pill" data-on-click="toggleLivePcMenu(event)" title="Sandbox → Live-PC-Ausführung für diese Session steuern (/live)">
+                                        <span>⚡</span>
+                                        <span id="composer-live-pill-name">Sandbox</span>
                                         <span style="font-size:0.65rem;">▼</span>
                                     </div>
                                 </div>

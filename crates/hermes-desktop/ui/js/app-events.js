@@ -388,6 +388,11 @@
                 if (document.getElementById('cc-permissions-sync-card')) {
                     refreshCommandCenterPermissionsCard();
                 }
+            } else if (data.type === 'live_lease_changed') {
+                if (typeof refreshSessionLiveLeaseBar === 'function') refreshSessionLiveLeaseBar();
+                if (window.HermesBackendHub && document.getElementById('effective-security-mount')) {
+                    window.HermesBackendHub.refreshEffectiveSecurityPanel();
+                }
             } else if (data.type === 'skills_changed' || data.type === 'skills.changed') {
                 if (window.HermesCapabilities && document.getElementById('skills-panel-mount')) {
                     window.HermesCapabilities.refreshSkills();
@@ -738,23 +743,33 @@
                 } else {
                     const inlineHtml = activeSessionApprovals.map(a => {
                         const riskBadge = formatApprovalRiskBadge(a.risk_level);
-                        const dangerCls = a.risk_level === "dangerous" ? " risk-dangerous" : "";
+                        const isLiveHost = Boolean(a.details && a.details.live_host === true);
+                        const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
+                        const dangerCls = (a.risk_level === "dangerous" || isLiveHost) ? " risk-dangerous" : "";
+                        const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
+                        const liveBanner = isLiveHost
+                            ? `<div style="font-size:0.75rem; font-weight:700; color:#fecaca; background:rgba(239,68,68,0.28); padding:0.25rem 0.5rem; border-radius:5px; margin-bottom:0.35rem;">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
+                            : "";
                         const aid = escapeHtml(String(a.id || ""));
                         const asid = escapeHtml(String(a.session_id || curSid || ""));
                         const summaryHtml = isDuplicateApprovalCommandPreview(a)
                             ? ""
                             : `<div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>`;
-                        return `<div class="inline-approval-card${dangerCls}" data-approval-id="${aid}" data-approval-session="${asid}">
+                        const patternBtn = oneShotOnly
+                            ? ""
+                            : `<button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>`;
+                        return `<div class="inline-approval-card${dangerCls}"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
+                            ${liveBanner}
                             <div class="inline-approval-header">
-                                <span>🔐 <strong>Freigabe erforderlich</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
+                                <span>${isLiveHost ? '⚡' : '🔐'} <strong>${isLiveHost ? 'Live-PC-Freigabe erforderlich' : 'Freigabe erforderlich'}</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
                                 ${riskBadge}
                             </div>
                             ${renderApprovalExplanationHtml(a)}
                             ${summaryHtml}
                             ${renderApprovalDiffHtml(a.details)}
                             <div class="pending-actions">
-                                <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>
-                                <button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>
+                                <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC ausführen' : '✔ Freigeben'}</button>
+                                ${patternBtn}
                                 <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                             </div>
                         </div>`;
@@ -783,21 +798,27 @@
                 }
                 for (const a of otherApprovals) {
                     const risk = formatApprovalRiskBadge(a.risk_level);
+                    const isLiveHost = Boolean(a.details && a.details.live_host === true);
+                    const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
+                    const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
                     const aid = escapeHtml(String(a.id || ""));
                     const asid = escapeHtml(String(a.session_id || ""));
                     const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${asid})</span>` : "";
                     const summaryHtml = isDuplicateApprovalCommandPreview(a)
                         ? ""
                         : `<div class="pending-cmd">${escapeHtml(String(a.input_summary || ""))}</div>`;
-                    html += `<div class="pending-card" data-approval-id="${aid}" data-approval-session="${asid}">
-                        <div class="pending-card-title">🔐 Freigabe erforderlich ${risk}${sessHint}</div>
+                    const patternBtn = oneShotOnly
+                        ? ""
+                        : `<button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>`;
+                    html += `<div class="pending-card"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
+                        <div class="pending-card-title">${isLiveHost ? '⚠️ LIVESYSTEM-FREIGABE (1-Shot)' : '🔐 Freigabe erforderlich'} ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
                         ${renderApprovalExplanationHtml(a)}
                         ${summaryHtml}
                         ${renderApprovalDiffHtml(a.details)}
                         <div class="pending-actions">
-                            <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">✔ Freigeben</button>
-                            <button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>
+                            <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC' : '✔ Freigeben'}</button>
+                            ${patternBtn}
                             <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                         </div></div>`;
                 }
@@ -2880,6 +2901,203 @@
                 if (typeof showToast === 'function') showToast('Optimierungsbericht (Markdown) kopiert.', 'success');
             } catch (_e) {
                 if (typeof showToast === 'function') showToast('Zwischenablage nicht erreichbar.', 'warn');
+            }
+        }
+
+        // ── Phase 4: Zero-Trust Sandbox → Live-PC UI Controller (Mechanismen A + B) ──
+        let __liveLeaseState = { lease_active: false, remaining_secs: 0, allow_live_requests: false };
+        let __liveLeaseTimer = null;
+
+        function currentLiveSessionId() {
+            if (typeof getActiveChatTab === 'function') {
+                const t = getActiveChatTab();
+                if (t && t.sessionId) return String(t.sessionId);
+            }
+            return (typeof activeSessionId !== 'undefined' && activeSessionId) ? String(activeSessionId) : 'default_session';
+        }
+
+        function toggleLivePcMenu(e) {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            const menu = document.getElementById('composer-live-menu');
+            if (!menu) return;
+            const opening = !menu.classList.contains('open');
+            menu.classList.toggle('open', opening);
+            if (opening) refreshSessionLiveLeaseBar();
+        }
+
+        function renderLiveLeaseUi() {
+            const bar = document.getElementById('hermes-live-lease-bar');
+            const pillLbl = document.getElementById('composer-live-pill-name');
+            const reqStateEl = document.getElementById('live-menu-req-state');
+            const st = __liveLeaseState || {};
+            if (reqStateEl) reqStateEl.textContent = st.allow_live_requests ? 'An' : 'Aus';
+            if (pillLbl) {
+                if (st.lease_active && st.remaining_secs > 0) {
+                    const mm = Math.floor(st.remaining_secs / 60);
+                    const ss = String(st.remaining_secs % 60).padStart(2, '0');
+                    pillLbl.textContent = `Live ${mm}:${ss}`;
+                } else if (st.allow_live_requests) {
+                    pillLbl.textContent = 'Live 1-Shot';
+                } else {
+                    pillLbl.textContent = 'Sandbox';
+                }
+            }
+            if (!bar) return;
+            if (st.lease_active && st.remaining_secs > 0) {
+                const mm = Math.floor(st.remaining_secs / 60);
+                const ss = String(st.remaining_secs % 60).padStart(2, '0');
+                bar.style.display = 'flex';
+                bar.innerHTML = `
+                    <span>⚡ <strong>Live-PC-Lease aktiv</strong> · noch <code>${mm}:${ss}</code> · Jede Aktion erfordert weiterhin manuelle Freigabe (RH-001 + Audit-Log)</span>
+                    <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
+                `;
+            } else if (st.allow_live_requests) {
+                bar.style.display = 'flex';
+                bar.innerHTML = `
+                    <span>🎯 <strong>1-Shot Live-PC-Anfragen aktiv</strong> · Der Agent darf getestete Befehle für den echten PC vorschlagen (rote Einmal-Freigabe erforderlich)</span>
+                    <button type="button" class="btn-outline" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">Deaktivieren</button>
+                `;
+            } else {
+                bar.style.display = 'none';
+                bar.innerHTML = '';
+            }
+        }
+
+        async function refreshSessionLiveLeaseBar() {
+            const sid = currentLiveSessionId();
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`);
+                if (!res.ok) return;
+                const d = await res.json();
+                if (d && d.status) {
+                    __liveLeaseState = d.status;
+                    renderLiveLeaseUi();
+                    if (__liveLeaseTimer) clearInterval(__liveLeaseTimer);
+                    if (__liveLeaseState.lease_active && __liveLeaseState.remaining_secs > 0) {
+                        __liveLeaseTimer = setInterval(() => {
+                            if (__liveLeaseState.remaining_secs > 0) {
+                                __liveLeaseState.remaining_secs -= 1;
+                                if (__liveLeaseState.remaining_secs <= 0) {
+                                    __liveLeaseState.lease_active = false;
+                                    clearInterval(__liveLeaseTimer);
+                                    __liveLeaseTimer = null;
+                                }
+                                renderLiveLeaseUi();
+                            }
+                        }, 1000);
+                    }
+                }
+            } catch {}
+        }
+
+        async function toggleSessionLiveRequests() {
+            const menu = document.getElementById('composer-live-menu');
+            if (menu) menu.classList.remove('open');
+            const nextVal = !(__liveLeaseState && __liveLeaseState.allow_live_requests);
+            if (nextVal) {
+                const ok = typeof window.hermesConfirm === 'function'
+                    ? await window.hermesConfirm(
+                        '1-Shot Live-PC-Anfragen für diese Session erlauben?\n\nDer Agent darf getestete Befehle für den echten PC anfragen. Jeder einzelne Befehl erfordert weiterhin eine rote 1-Shot-Bestätigung (kein Auto-Approve, gesperrte Pfade bleiben aktiv).',
+                        { title: '1-Shot Live-PC-Anfragen aktivieren', okLabel: 'Aktivieren', danger: true }
+                    )
+                    : false;
+                if (!ok) return;
+            }
+            const sid = currentLiveSessionId();
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'set_requests', allow_requests: nextVal })
+                });
+                const d = await res.json().catch(() => ({}));
+                if (res.ok && d.status) {
+                    __liveLeaseState = d.status;
+                    renderLiveLeaseUi();
+                    if (typeof showToast === 'function') {
+                        showToast(nextVal ? '🎯 1-Shot Live-PC-Anfragen aktiviert.' : 'Live-PC-Anfragen deaktiviert.');
+                    }
+                }
+            } catch {}
+        }
+
+        async function startSessionLiveLease(minutes) {
+            const menu = document.getElementById('composer-live-menu');
+            if (menu) menu.classList.remove('open');
+            const mins = Math.max(1, Math.min(30, Number(minutes) || 15));
+            const ok = typeof window.hermesConfirm === 'function'
+                ? await window.hermesConfirm(
+                    `Zeitlich begrenzten Session-Live-Lease für ${mins} Minuten starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${mins} Min. oder Neustart)\n• Befehle laufen auf dem echten Host-PC (außerhalb wsl_bwrap/docker)\n• Harter Manual-Approval-Floor, gesperrte Pfade & Audit-Log bleiben zwingend aktiv.`,
+                    { title: `⚡ Live-PC-Lease (${mins} Min.)`, okLabel: 'Live-Lease starten', danger: true }
+                )
+                : false;
+            if (!ok) return;
+            const sid = currentLiveSessionId();
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'grant', duration_minutes: mins, allow_requests: true, human_confirmed: true })
+                });
+                const d = await res.json().catch(() => ({}));
+                if (res.ok && d.ok) {
+                    await refreshSessionLiveLeaseBar();
+                    if (typeof showToast === 'function') showToast(`⚡ Live-PC-Lease für ${mins} Min. aktiviert.`, 'warn');
+                } else {
+                    if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ ' + (d.error || 'Live-Lease abgelehnt'));
+                }
+            } catch (e) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ Live-Lease Fehler: ' + e.message);
+            }
+        }
+
+        async function revokeSessionLiveLease() {
+            const menu = document.getElementById('composer-live-menu');
+            if (menu) menu.classList.remove('open');
+            const sid = currentLiveSessionId();
+            try {
+                await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'revoke' })
+                });
+                __liveLeaseState = { lease_active: false, remaining_secs: 0, allow_live_requests: false };
+                if (__liveLeaseTimer) { clearInterval(__liveLeaseTimer); __liveLeaseTimer = null; }
+                renderLiveLeaseUi();
+                if (typeof showToast === 'function') showToast('⛔ Live-PC-Modus beendet (zurück in Sandbox).');
+            } catch {}
+        }
+
+        async function promoteSandboxCmdToLiveHost(rawCmd) {
+            const cmd = String(rawCmd || '').trim();
+            if (!cmd) return;
+            const ok = typeof window.hermesConfirm === 'function'
+                ? await window.hermesConfirm(
+                    `Diesen zuvor in der Sandbox getesteten Befehl einmalig auf dem ECHTEN LIVE-PC ausführen?\n\nBefehl:\n${cmd}\n\n(Gesperrte Pfade, Destruktiv-Schutz & Audit-Log bleiben aktiv.)`,
+                    { title: '⚠️ Einmalig auf Live-PC ausführen', okLabel: '⚡ Auf Live-PC ausführen', danger: true }
+                )
+                : false;
+            if (!ok) return;
+            const sid = currentLiveSessionId();
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-promote`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cmd, human_confirmed: true })
+                });
+                const d = await res.json().catch(() => ({}));
+                if (res.ok && d.ok) {
+                    const outText = String(d.output || '').trim() || '(keine Ausgabe)';
+                    if (typeof appendMessage === 'function') {
+                        appendMessage('assistant', `⚡ **Live-PC-Ausführung abgeschlossen** (Exit-Code: \`${d.exit_code}\`)\n\`\`\`text\n${outText.slice(0, 4000)}\n\`\`\``);
+                    } else if (typeof showToast === 'function') {
+                        showToast(`⚡ Live-PC Exit-Code ${d.exit_code}`);
+                    }
+                } else {
+                    if (typeof showButterbarNotice === 'function') showButterbarNotice('⛔ Live-PC blockiert: ' + (d.error || 'Unbekannter Fehler'));
+                }
+            } catch (e) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ Live-PC Fehler: ' + e.message);
             }
         }
 

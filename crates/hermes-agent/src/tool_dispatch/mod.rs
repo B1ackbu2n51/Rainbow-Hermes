@@ -383,9 +383,33 @@ async fn execute_tool_guarded_inner(
         raw_effective_yolo
     };
 
-    // Wave 2A: Elevated Manual Approval Floor for mutating computer_use, remote terminal
-    // backends (ssh/modal/daytona/vercel), and cloud browser providers.
-    let elevated_floor_reason = requires_elevated_manual_floor(name, &args, &all_configs);
+    // Phase 4 (Zero-Trust Sandbox → Live-PC): Session-In-Memory-Status prüfen
+    let is_live_host_request = name == "terminal_exec"
+        && args["execution_target"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("live_host"));
+    let live_host_state = if name == "terminal_exec" {
+        hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+            approval::live_lease_status(session_id)
+        })
+    } else {
+        approval::LiveLeaseStatus {
+            session_id: session_id.to_string(),
+            lease_active: false,
+            remaining_secs: 0,
+            allow_live_requests: false,
+            lease_cwd: None,
+        }
+    };
+    let use_live_host_backend = is_live_host_request || live_host_state.lease_active;
+
+    // Wave 2A + Phase 4: Elevated Manual Approval Floor for mutating computer_use, remote terminal
+    // backends (ssh/modal/daytona/vercel), cloud browser providers, AND active Session-Live-Leases.
+    let elevated_floor_reason = if name == "terminal_exec" && live_host_state.lease_active {
+        Some("session_live_host_lease")
+    } else {
+        requires_elevated_manual_floor(name, &args, &all_configs)
+    };
     let (parsed_mode, effective_yolo) = if let Some(reason) = elevated_floor_reason {
         hermes_state::runtime_log::append_log(
             "WARN",
@@ -575,10 +599,44 @@ async fn execute_tool_guarded_inner(
         }
     }
 
+    // Phase 4 (Mechanismus A): Explizite Live-PC-Anfrage (`execution_target: "live_host"`).
+    // Erfordert zwingend vorherige UI-Freischaltung für diese Session + einmalige rote Bestätigung
+    // (niemals durch yolo/auto/allowlist/ApprovePattern umgehbar; blocked_paths & prevent_destructive gelten!).
+    if is_live_host_request {
+        if !live_host_state.allow_live_requests && !live_host_state.lease_active {
+            let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Bitte schalte zuerst „⚡ Live-PC“ in der Chat-Leiste frei.".to_string();
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
+        }
+        if !has_live_ui_hook {
+            let msg = "Aktion blockiert: Livesystem-Ausführung erfordert eine aktive UI-Verbindung für die verpflichtende 1-Shot-Bestätigung.".to_string();
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
+        }
+        let cwd_hint = args["dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(guardrails.project_dir.as_deref());
+        if let Err(msg) = request_live_host_one_shot_approval(
+            db,
+            session_id,
+            name,
+            &input_summary,
+            &args,
+            cwd_hint,
+            approval_timeout_secs,
+        )
+        .await
+        {
+            return (name.to_string(), msg);
+        }
+    }
+
     // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
     // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per
     // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
-    let approval_always = !effective_yolo && is_always_mode;
+    let approval_always = !is_live_host_request && !effective_yolo && is_always_mode;
     if approval_always {
         // Single Source of Truth: alle als Mutating/Dangerous klassifizierten Tools (inkl. process_manage,
         // send_session_message, browser_exec/cdp) sowie erhöhte Sicherheitsgrenzen (computer_use / Remote-Backends)
@@ -663,7 +721,7 @@ async fn execute_tool_guarded_inner(
     }
 
     // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
-    if !effective_yolo {
+    if !is_live_host_request && !effective_yolo {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
         // WP-0.1: Allowlist-Befehle umgehen selbst Dangerous-Freigaben (permissions.command_allowlist)
         let allowlisted = name == "terminal_exec" && guardrails.is_allowlisted(&input_summary);
@@ -776,7 +834,23 @@ async fn execute_tool_guarded_inner(
                             format!("Fehler: {}", img_err),
                         );
                     }
-                    let sb_backend = hermes_tools::sandbox::SandboxBackend::from_configs(&configs);
+                    let sb_backend = if use_live_host_backend {
+                        let _ = db.record_audit_event(
+                            Some(session_id),
+                            "live_host",
+                            if is_live_host_request {
+                                "executed_one_shot"
+                            } else {
+                                "executed_under_lease"
+                            },
+                            Some(name),
+                            Some("dangerous"),
+                            raw_cmd,
+                        );
+                        hermes_tools::sandbox::SandboxBackend::Os
+                    } else {
+                        hermes_tools::sandbox::SandboxBackend::from_configs(&configs)
+                    };
                     let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                         .with_working_dir(dir);
                     if args["background"].as_bool() == Some(true) {
