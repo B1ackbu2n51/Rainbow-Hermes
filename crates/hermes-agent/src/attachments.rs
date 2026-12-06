@@ -349,8 +349,18 @@ pub(crate) fn push_history_message_with_mode(
     if msg.role == Role::System {
         let text = msg.content.as_deref().unwrap_or("").trim();
         if !text.is_empty() {
-            if text.starts_with(compression::COMPACTION_MARKER)
-                || !api_messages.iter().skip(1).any(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+            // Phase 5 (K5): Compaction-Checkpoints & System-Zwischennotizen mutieren `api_messages[0]`
+            // NIEMALS mehr (sonst wird bei jedem Provider 100 % des System+Tools Prefix-Caches zerstört).
+            // Stattdessen landen sie als stabile `role: "user"`-Checkpoint-Nachricht nach dem Prefix.
+            let is_compaction = text.starts_with(compression::COMPACTION_MARKER)
+                || text.starts_with(compression::FAZIT_CHECKPOINT_MARKER)
+                || text.starts_with(compression::MICRO_COMPACTION_MARKER);
+            if is_compaction {
+                api_messages.push(json!({ "role": "user", "content": text }));
+            } else if !api_messages
+                .iter()
+                .skip(1)
+                .any(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
             {
                 append_system_block(api_messages, text);
             } else {

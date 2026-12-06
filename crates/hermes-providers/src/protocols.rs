@@ -162,6 +162,12 @@ pub fn build_responses_request_body(
     if let Some(eff) = opts.reasoning_effort {
         body["reasoning"] = json!({ "effort": eff.as_openai_str() });
     }
+    if let Some(ref cache_key) = opts.prompt_cache_key {
+        let trimmed: String = cache_key.trim().chars().take(64).collect();
+        if !trimmed.is_empty() {
+            body["prompt_cache_key"] = json!(trimmed);
+        }
+    }
     if let Some(t) = tools
         && !t.is_empty()
     {
@@ -242,16 +248,24 @@ pub fn responses_json_to_openai(val: &Value, model: &str) -> Value {
     let u = &val["usage"];
     let prompt_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let completion_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = u["input_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let mut usage_obj = json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens
+    });
+    if cached_tokens > 0 {
+        usage_obj["cache_read_tokens"] = json!(cached_tokens);
+        usage_obj["prompt_tokens_details"] = json!({ "cached_tokens": cached_tokens });
+    }
     json!({
         "id": val["id"].as_str().unwrap_or("resp"),
         "object": "chat.completion",
         "model": val["model"].as_str().unwrap_or(model),
         "choices": [{ "message": message, "finish_reason": finish_reason }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens
-        }
+        "usage": usage_obj
     })
 }
 
@@ -413,13 +427,17 @@ pub fn build_bedrock_converse_body(
             "temperature": opts.temperature.unwrap_or(0.7),
         }
     });
+    let enable_cache_points = opts.cache_prompt.unwrap_or(true);
     if !system.is_empty() {
+        if enable_cache_points {
+            system.push(json!({ "cachePoint": { "type": "default" } }));
+        }
         body["system"] = Value::Array(system);
     }
     if let Some(t) = tools
         && !t.is_empty()
     {
-        let btools: Vec<Value> = t
+        let mut btools: Vec<Value> = t
             .iter()
             .filter_map(|tool| {
                 let f = tool.get("function")?;
@@ -435,6 +453,9 @@ pub fn build_bedrock_converse_body(
             })
             .collect();
         if !btools.is_empty() {
+            if enable_cache_points {
+                btools.push(json!({ "cachePoint": { "type": "default" } }));
+            }
             body["toolConfig"] = json!({ "tools": btools });
         }
     }
@@ -469,16 +490,25 @@ pub fn bedrock_converse_to_openai(val: &Value, model: &str) -> Value {
     };
     let in_t = val["usage"]["inputTokens"].as_u64().unwrap_or(0);
     let out_t = val["usage"]["outputTokens"].as_u64().unwrap_or(0);
+    let cache_read = val["usage"]["cacheReadInputTokens"].as_u64().unwrap_or(0);
+    let cache_write = val["usage"]["cacheWriteInputTokens"].as_u64().unwrap_or(0);
+    let mut usage_obj = json!({
+        "prompt_tokens": in_t,
+        "completion_tokens": out_t,
+        "total_tokens": in_t + out_t
+    });
+    if cache_read > 0 {
+        usage_obj["cache_read_tokens"] = json!(cache_read);
+    }
+    if cache_write > 0 {
+        usage_obj["cache_write_tokens"] = json!(cache_write);
+    }
     json!({
         "id": "bedrock",
         "object": "chat.completion",
         "model": model,
         "choices": [{ "message": msg, "finish_reason": finish }],
-        "usage": {
-            "prompt_tokens": in_t,
-            "completion_tokens": out_t,
-            "total_tokens": in_t + out_t
-        }
+        "usage": usage_obj
     })
 }
 
@@ -616,12 +646,19 @@ pub fn vertex_response_to_openai(val: &Value, model: &str) -> Value {
     };
     let pt = val["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
     let ct = val["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
+    let cached = val["usageMetadata"]["cachedContentTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+    let mut usage_obj = json!({ "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct });
+    if cached > 0 {
+        usage_obj["cache_read_tokens"] = json!(cached);
+    }
     json!({
         "id": "vertex",
         "object": "chat.completion",
         "model": model,
         "choices": [{ "message": msg, "finish_reason": finish }],
-        "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+        "usage": usage_obj
     })
 }
 
@@ -760,11 +797,19 @@ impl InferenceProvider {
                         if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
                             let pt = u["input_tokens"].as_u64().unwrap_or(0);
                             let ct = u["output_tokens"].as_u64().unwrap_or(0);
-                            usage = Some(json!({
+                            let cached = u["input_tokens_details"]["cached_tokens"]
+                                .as_u64()
+                                .unwrap_or(0);
+                            let mut uobj = json!({
                                 "prompt_tokens": pt,
                                 "completion_tokens": ct,
                                 "total_tokens": pt + ct
-                            }));
+                            });
+                            if cached > 0 {
+                                uobj["cache_read_tokens"] = json!(cached);
+                                uobj["prompt_tokens_details"] = json!({ "cached_tokens": cached });
+                            }
+                            usage = Some(uobj);
                         }
                     }
                 }
@@ -966,11 +1011,18 @@ impl InferenceProvider {
             if evt.get("usageMetadata").is_some() {
                 let pt = evt["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
                 let ct = evt["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
-                usage = Some(json!({
+                let cached = evt["usageMetadata"]["cachedContentTokenCount"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let mut uobj = json!({
                     "prompt_tokens": pt,
                     "completion_tokens": ct,
                     "total_tokens": pt + ct
-                }));
+                });
+                if cached > 0 {
+                    uobj["cache_read_tokens"] = json!(cached);
+                }
+                usage = Some(uobj);
             }
         })
         .await?;
@@ -1218,5 +1270,68 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(verr.kind, ProviderErrorKind::RateLimit);
+    }
+
+    #[test]
+    fn phase5_multi_provider_kv_cache_bindings_and_telemetry() {
+        let msgs = vec![
+            json!({"role": "system", "content": "Statischer System-Prompt"}),
+            json!({"role": "user", "content": "Hallo"}),
+        ];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {"name": "fs_read", "description": "Read", "parameters": {"type": "object", "properties": {}}}
+        })];
+        let opts = InferenceOptions {
+            prompt_cache_key: Some("hermes-sess-42".to_string()),
+            cache_prompt: Some(true),
+            ..Default::default()
+        };
+
+        // 1. OpenAI Responses forwards prompt_cache_key & parses input_tokens_details.cached_tokens
+        let resp_body = build_responses_request_body("gpt-5", &msgs, Some(&tools), &opts, false);
+        assert_eq!(resp_body["prompt_cache_key"], "hermes-sess-42");
+        let resp_parsed = responses_json_to_openai(
+            &json!({
+                "id": "r1",
+                "output_text": "ok",
+                "usage": {"input_tokens": 5000, "output_tokens": 100, "input_tokens_details": {"cached_tokens": 4200}}
+            }),
+            "gpt-5",
+        );
+        assert_eq!(resp_parsed["usage"]["cache_read_tokens"], 4200);
+
+        // 2. Bedrock Converse emits cachePoint on system + tools and parses cacheRead/Write
+        let bed_body = build_bedrock_converse_body(&msgs, Some(&tools), &opts);
+        assert!(bed_body["system"].as_array().unwrap().last().unwrap().get("cachePoint").is_some());
+        assert!(bed_body["toolConfig"]["tools"].as_array().unwrap().last().unwrap().get("cachePoint").is_some());
+        let bed_parsed = bedrock_converse_to_openai(
+            &json!({
+                "output": {"message": {"content": [{"text": "ok"}]}},
+                "usage": {"inputTokens": 3000, "outputTokens": 50, "cacheReadInputTokens": 2400, "cacheWriteInputTokens": 600}
+            }),
+            "anthropic.claude",
+        );
+        assert_eq!(bed_parsed["usage"]["cache_read_tokens"], 2400);
+        assert_eq!(bed_parsed["usage"]["cache_write_tokens"], 600);
+
+        // 3. Vertex / Gemini parses cachedContentTokenCount
+        let vtx_parsed = vertex_response_to_openai(
+            &json!({
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 4000, "candidatesTokenCount": 80, "cachedContentTokenCount": 3100}
+            }),
+            "gemini-2.5-pro",
+        );
+        assert_eq!(vtx_parsed["usage"]["cache_read_tokens"], 3100);
+
+        // 4. LM Studio / llama.cpp timings.cache_n normalization
+        let mut local_resp = json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 10000, "completion_tokens": 40},
+            "timings": {"cache_n": 9200}
+        });
+        InferenceProvider::normalize_local_cache_usage(&mut local_resp, None);
+        assert_eq!(local_resp["usage"]["cache_read_tokens"], 9200);
     }
 }

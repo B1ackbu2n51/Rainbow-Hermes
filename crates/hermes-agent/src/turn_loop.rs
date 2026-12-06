@@ -1,5 +1,5 @@
 use crate::attachments::{
-    append_system_block, build_in_turn_assistant_tool_payload, clean_generated_session_title,
+    build_in_turn_assistant_tool_payload, clean_generated_session_title,
     extract_think_blocks, is_image_unsupported_error, is_parallel_safe_tool,
     prepare_attachments_for_turn, push_history_message_with_mode, record_tool_outcome,
     resolve_tool_call_id, sanitize_tool_call_arguments_json, strip_images_from_api_messages,
@@ -1087,6 +1087,20 @@ impl AgentLoop {
             );
         }
 
+        // Phase 5 (K2/K3): Session-System-Prompt einfrieren, damit `api_messages[0]` über
+        // die gesamte Session byte-identisch bleibt (kein Cache-Bruch durch MEMORY.md-Updates).
+        let freeze_prompt_enabled = configs
+            .get("agent.freeze_session_system_prompt")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        if freeze_prompt_enabled && config_overrides.is_empty() {
+            if let Ok(Some(frozen)) = self.db.get_session_system_prompt(session_id) {
+                system_prompt = frozen;
+            } else {
+                let _ = self.db.freeze_session_system_prompt(session_id, &system_prompt);
+            }
+        }
+
         let mut api_messages = Vec::new();
         api_messages.push(json!({
             "role": "system",
@@ -1100,6 +1114,7 @@ impl AgentLoop {
             .unwrap_or_default();
         let mut history_msgs: Vec<Message> = history_ids.iter().map(|(_, m)| m.clone()).collect();
         let comp_cfg = compression::CompressionConfig::from_configs(&configs);
+        let comp_mode = compression::CompressionMode::from_configs(&configs);
         let micro_cfg = compression::MicroCompactionConfig::from_configs(&configs);
         let context_engine = configs
             .get("context.engine")
@@ -1129,8 +1144,21 @@ impl AgentLoop {
                         .to_string()
                 });
             let exchange_slice = &history_msgs[mplan.exchange_start..mplan.exchange_end];
-            let exchange_text = compression::render_turns(exchange_slice);
-            let micro_prompt = if mplan.needs_defrag {
+            let exchange_text = if comp_mode == compression::CompressionMode::Fazit {
+                compression::render_turns_visible_fazit(exchange_slice)
+            } else {
+                compression::render_turns(exchange_slice)
+            };
+            let micro_prompt = if comp_mode == compression::CompressionMode::Fazit {
+                if mplan.needs_defrag {
+                    compression::build_fazit_summary_prompt(
+                        None,
+                        &format!("{}\n\n{}", prev_micro.as_deref().unwrap_or(""), exchange_text),
+                    )
+                } else {
+                    compression::build_fazit_summary_prompt(prev_micro.as_deref(), &exchange_text)
+                }
+            } else if mplan.needs_defrag {
                 compression::build_summary_prompt(None, &format!(
                     "{}\n\n{}",
                     prev_micro.as_deref().unwrap_or(""),
@@ -1217,24 +1245,34 @@ impl AgentLoop {
             && context_engine != "none"
             && !turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
         {
-            match compression::plan_compression(&history_msgs, &system_prompt, &comp_cfg) {
+            match compression::plan_compression_with_reasoning(
+                &history_msgs,
+                &system_prompt,
+                &comp_cfg,
+                include_reasoning_echo,
+            ) {
                 Some(plan) => {
                     // Vorherige Summary (iteratives Update wie im Original)
                     let prev_summary = plan
                         .summary_index
                         .and_then(|i| history_msgs[i].content.as_deref())
                         .map(|c| {
-                            c.trim_start_matches(compression::COMPACTION_MARKER)
+                            c.trim_start_matches(compression::FAZIT_CHECKPOINT_MARKER)
+                                .trim_start_matches(compression::COMPACTION_MARKER)
                                 .trim()
                                 .to_string()
                         });
 
-                    // Mittelteil rendern (ohne die Summary selbst)
+                    // Mittelteil rendern (im Fazit-Modus ausschließlich sichtbarer Inhalt ohne Denkblöcke!)
                     let middle: Vec<Message> = (plan.head_end..plan.tail_start)
                         .filter(|&i| Some(i) != plan.summary_index)
                         .map(|i| history_msgs[i].clone())
                         .collect();
-                    let turns_text = compression::render_turns(&middle);
+                    let turns_text = if comp_mode == compression::CompressionMode::Fazit {
+                        compression::render_turns_visible_fazit(&middle)
+                    } else {
+                        compression::render_turns(&middle)
+                    };
 
                     let llm_summary = if context_engine == "default" {
                         // Sliding-Window / Preview-Modus ohne LLM-Komprimierungsaufruf
@@ -1246,8 +1284,11 @@ impl AgentLoop {
                             .filter(|m| !m.trim().is_empty())
                             .cloned()
                             .unwrap_or_else(|| model.clone());
-                        let prompt =
-                            compression::build_summary_prompt(prev_summary.as_deref(), &turns_text);
+                        let prompt = if comp_mode == compression::CompressionMode::Fazit {
+                            compression::build_fazit_summary_prompt(prev_summary.as_deref(), &turns_text)
+                        } else {
+                            compression::build_summary_prompt(prev_summary.as_deref(), &turns_text)
+                        };
                         let comp_timeout_secs = Self::resolve_timeout_secs(
                             &configs,
                             &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
@@ -1338,24 +1379,46 @@ impl AgentLoop {
                                 "timestamp": chrono::Utc::now().to_rfc3339()
                             }));
 
-                            // api_messages: Summary direkt in System-Block[0] mergen (kein zweites role:"system" für Jinja-Templates)
-                            append_system_block(&mut api_messages, &format!("{}{}", compression::COMPACTION_MARKER, summary_text));
+                            // Phase 5 (K5): `api_messages[0]` (System-Prompt) bleibt 100 % unveränderlich!
+                            // Der Fazit-/Compaction-Checkpoint wird sauber nach dem Kopf-Anker als `role: "user"` eingefügt.
+                            let marker = if comp_mode == compression::CompressionMode::Fazit {
+                                compression::FAZIT_CHECKPOINT_MARKER
+                            } else {
+                                compression::COMPACTION_MARKER
+                            };
                             for (i, msg) in history_msgs.iter().enumerate() {
                                 if Some(i) == plan.summary_index {
                                     continue;
                                 }
-                                if i < plan.head_end || i >= plan.tail_start {
+                                if i < plan.head_end {
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                }
+                            }
+                            api_messages.push(json!({
+                                "role": "user",
+                                "content": format!("{marker}\n{summary_text}")
+                            }));
+                            for (i, msg) in history_msgs.iter().enumerate() {
+                                if Some(i) == plan.summary_index {
+                                    continue;
+                                }
+                                if i >= plan.tail_start {
                                     push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
                                 }
                             }
                         }
                         None => {
-                            // LLM-Fehler → Preview-basierte Fallback-Zusammenfassung (nur für diesen Turn, kein Persist)
+                            // LLM-Fehler → Preview-basierte Fallback-Zusammenfassung (nur für diesen Turn, kein Persist;
+                            // `api_messages[0]` bleibt auch hier 100 % unveränderlich für den Prefix-Cache!).
                             let mut summary_lines = Vec::new();
                             for m in &middle {
                                 if let Some(c) = &m.content {
+                                    let visible = compression::strip_think_blocks_for_fazit(c);
+                                    if visible.is_empty() {
+                                        continue;
+                                    }
                                     // H-01: UTF-8-sichere Vorschau statt harter Byte-Slice (Panic-Fix)
-                                    let preview = Self::safe_preview(c, 120);
+                                    let preview = Self::safe_preview(&visible, 120);
                                     summary_lines.push(format!(
                                         "{:?}: {}",
                                         m.role,
@@ -1363,16 +1426,28 @@ impl AgentLoop {
                                     ));
                                 }
                             }
-                            append_system_block(&mut api_messages, &format!(
-                                "[Kontext-Komprimierung aktiv (Fallback: LLM-Zusammenfassung fehlgeschlagen) – Zusammenfassung früherer Gesprächsabschnitte ({} Nachrichten)]:\n{}",
-                                middle.len(),
-                                summary_lines.join("\n")
-                            ));
                             for (i, msg) in history_msgs.iter().enumerate() {
                                 if Some(i) == plan.summary_index {
                                     continue;
                                 }
-                                if i < plan.head_end || i >= plan.tail_start {
+                                if i < plan.head_end {
+                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                }
+                            }
+                            api_messages.push(json!({
+                                "role": "user",
+                                "content": format!(
+                                    "{}\n[Fallback-Zusammenfassung früherer Abschnitte ({} Nachrichten)]:\n{}",
+                                    compression::FAZIT_CHECKPOINT_MARKER,
+                                    middle.len(),
+                                    summary_lines.join("\n")
+                                )
+                            }));
+                            for (i, msg) in history_msgs.iter().enumerate() {
+                                if Some(i) == plan.summary_index {
+                                    continue;
+                                }
+                                if i >= plan.tail_start {
                                     push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
                                 }
                             }
@@ -1848,7 +1923,11 @@ impl AgentLoop {
                         .filter(|m| !m.trim().is_empty())
                         .cloned()
                         .unwrap_or_else(|| active_model.clone());
-                    let prompt = compression::build_summary_prompt(None, &turns_text);
+                    let prompt = if comp_mode == compression::CompressionMode::Fazit {
+                        compression::build_fazit_summary_prompt(None, &turns_text)
+                    } else {
+                        compression::build_summary_prompt(None, &turns_text)
+                    };
                     let comp_timeout_secs = Self::resolve_timeout_secs(
                         &configs,
                         &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],

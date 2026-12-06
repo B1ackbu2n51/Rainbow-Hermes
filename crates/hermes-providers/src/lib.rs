@@ -284,6 +284,9 @@ impl InferenceProvider {
             "max_tokens": max_tokens.unwrap_or(2048),
         });
 
+        if self.is_local_openai_endpoint() && opts.cache_prompt.unwrap_or(true) {
+            body["cache_prompt"] = json!(true);
+        }
         if let Some(t) = tools
             && !t.is_empty()
         {
@@ -306,7 +309,9 @@ impl InferenceProvider {
             req = req.bearer_auth(key);
         }
 
-        self.send_and_check(req, "Inferenz").await
+        let mut val = self.send_and_check(req, "Inferenz").await?;
+        Self::normalize_local_cache_usage(&mut val, None);
+        Ok(val)
     }
 
     /// WP-5.1: SSE-Streaming-Variante von `chat_completion_typed` (Content-Callback-Kurzform).
@@ -483,6 +488,7 @@ impl InferenceProvider {
         let mut splitter = ThinkStreamSplitter::default();
         let mut stream_err: Option<ProviderCallError> = None;
         let mut done = false;
+        let mut provider_cache_n: Option<u64> = None;
 
         Self::consume_sse_lines(resp, status_u16, "Inferenz", |line| {
             if done || stream_err.is_some() {
@@ -514,6 +520,9 @@ impl InferenceProvider {
                 if let Some(ttft) = st.get("time_to_first_token").and_then(|v| v.as_f64()).filter(|v| *v >= 0.0) {
                     provider_ttft_secs = Some(ttft);
                 }
+                if let Some(cn) = st.get("cached_prompt_tokens").and_then(|v| v.as_u64()).filter(|v| *v > 0) {
+                    provider_cache_n = Some(cn);
+                }
             }
             if let Some(tm) = evt.get("timings").and_then(|v| v.as_object()) {
                 if let Some(tps) = tm.get("predicted_per_second").and_then(|v| v.as_f64()).filter(|v| *v > 0.0) {
@@ -524,6 +533,10 @@ impl InferenceProvider {
                 }
                 if let Some(pms) = tm.get("prompt_ms").and_then(|v| v.as_f64()).filter(|v| *v >= 0.0) {
                     provider_ttft_secs = Some(pms / 1000.0);
+                }
+                // Phase 5 (K6): llama.cpp / LM Studio meldet wiederverwendete Prefix-Tokens in `timings.cache_n`
+                if let Some(cn) = tm.get("cache_n").and_then(|v| v.as_u64()).filter(|v| *v > 0) {
+                    provider_cache_n = Some(cn);
                 }
             }
             if let Some(delta) = evt["choices"].get(0).and_then(|c| c.get("delta")) {
@@ -637,13 +650,39 @@ impl InferenceProvider {
             finish_reason,
             usage,
         );
+        Self::normalize_local_cache_usage(&mut out, provider_cache_n);
         out["_stream_metrics"] = json!({
             "ttft_secs": ttft_secs,
             "decode_secs": decode_secs,
             "provider_tps": provider_tps,
             "prefill_tps": provider_prefill_tps,
+            "cache_n": provider_cache_n,
         });
         Ok(out)
+    }
+
+    /// Phase 5 (K6): Normalisiert llama.cpp-/LM-Studio-Cache-Telemetrie (`timings.cache_n` /
+    /// `stats.cached_prompt_tokens`) in `usage.cache_read_tokens`, falls der Server es nicht bereits
+    /// über `usage.prompt_tokens_details.cached_tokens` ausweist.
+    pub fn normalize_local_cache_usage(resp: &mut Value, streamed_cache_n: Option<u64>) {
+        let already = resp["usage"]["cache_read_tokens"]
+            .as_u64()
+            .or_else(|| resp["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| resp["usage"]["prompt_cache_hit_tokens"].as_u64())
+            .unwrap_or(0);
+        if already > 0 {
+            return;
+        }
+        let cache_n = streamed_cache_n
+            .or_else(|| resp["timings"]["cache_n"].as_u64())
+            .or_else(|| resp["stats"]["cached_prompt_tokens"].as_u64())
+            .unwrap_or(0);
+        if cache_n > 0 {
+            if !resp["usage"].is_object() {
+                resp["usage"] = json!({});
+            }
+            resp["usage"]["cache_read_tokens"] = json!(cache_n);
+        }
     }
 
     fn assemble_stream_response(
@@ -1052,7 +1091,7 @@ impl InferenceProvider {
         if let Some(t) = tools
             && !t.is_empty()
         {
-            let atools: Vec<Value> = t
+            let mut atools: Vec<Value> = t
                 .iter()
                 .map(|tool| {
                     let f = &tool["function"];
@@ -1063,6 +1102,14 @@ impl InferenceProvider {
                     })
                 })
                 .collect();
+            // Phase 5: Anthropic Prompt-Cache-Breakpoint auf das letzte Tool setzen,
+            // damit System-Prompt + statische Tool-Schemata vollständig gecacht werden.
+            if let Some(last_tool) = atools.last_mut().and_then(|v| v.as_object_mut()) {
+                last_tool.insert(
+                    "cache_control".to_string(),
+                    json!({ "type": "ephemeral" }),
+                );
+            }
             if !atools.is_empty() {
                 body["tools"] = Value::Array(atools);
             }

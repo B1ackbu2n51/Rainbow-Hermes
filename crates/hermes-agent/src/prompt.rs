@@ -351,14 +351,17 @@ impl AgentLoop {
             "6" => "Samstag",
             _ => "Sonntag",
         };
+        // Phase 5 (K2): Keine minütliche `%H:%M`-Uhr im System-Prompt (`api_messages[0]`) —
+        // stabile Datumsangabe hält den KV-/Prefix-Cache bei LM Studio, Anthropic, OpenAI & Gemini
+        // über Minuten und Stunden byte-identisch intakt.
         let now_str = if let Some(tz) = configured_tz {
             let dt = chrono::Utc::now().with_timezone(&tz);
             let wd = weekday_de_name(&dt.format("%u").to_string());
-            format!("{}, {} ({} Uhr, {})", wd, dt.format("%d.%m.%Y"), dt.format("%H:%M"), tz)
+            format!("{}, {} ({})", wd, dt.format("%d.%m.%Y"), tz)
         } else {
             let local_now = chrono::Local::now();
             let wd = weekday_de_name(&local_now.format("%u").to_string());
-            format!("{}, {}", wd, local_now.format("%d.%m.%Y (%H:%M Uhr)"))
+            format!("{}, {}", wd, local_now.format("%d.%m.%Y"))
         };
         let runtime_block = format_runtime_os_block(
             std::env::consts::OS,

@@ -89,6 +89,44 @@ impl StateDb {
         Ok(())
     }
 
+    /// Phase 5 (K2/K3): Liest den eingefrorenen System-Prompt-Snapshot einer Session für
+    /// byte-identische KV-/Prefix-Cache-Stabilität über alle Turns derselben Session.
+    pub fn get_session_system_prompt(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let prompt: Option<String> = conn
+            .query_row(
+                "SELECT system_prompt FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        Ok(prompt.filter(|p| !p.trim().is_empty()))
+    }
+
+    /// Phase 5 (K2/K3): Friert den System-Prompt beim ersten Turn einer Session ein (sofern noch leer),
+    /// damit nachträgliche Änderungen an `MEMORY.md` oder Uhrzeit den KV-Prefix nicht invalidieren.
+    pub fn freeze_session_system_prompt(&self, session_id: &str, prompt: &str) -> Result<()> {
+        if prompt.trim().is_empty() {
+            return Ok(());
+        }
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        prompt.hash(&mut h);
+        let hash_hex = format!("{:016x}", h.finish());
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO system_prompts (hash, prompt) VALUES (?1, ?2)",
+            params![hash_hex, prompt],
+        );
+        conn.execute(
+            "UPDATE sessions SET system_prompt = ?2, system_prompt_hash = ?3
+             WHERE id = ?1 AND (system_prompt IS NULL OR system_prompt = '')",
+            params![session_id, prompt, hash_hex],
+        )?;
+        Ok(())
+    }
+
     // ── Stage B: Session-Setter für JSON-RPC (tui_gateway-Parität) ─────────
 
     /// Stage B: Session-Titel setzen (`session.title`).
