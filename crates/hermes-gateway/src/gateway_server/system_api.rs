@@ -39,6 +39,7 @@ impl AppState {
                     | "browser.command"
                     | "terminal.ssh_command"
                     | "terminal.cwd"
+                    | "sessions.export_dir"
                     | "artifacts.registered_paths"
                     | "python.executable"
                     | "platforms.python"
@@ -1323,6 +1324,12 @@ impl GatewayServer {
                 Json(json!({ "ok": false, "error": "Kein Befehl angegeben." })),
             );
         }
+        if cmd.len() > 16_384 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Befehl überschreitet das Sicherheitslimit von 16 KiB." })),
+            );
+        }
         let db_cur = state.db.current();
         let configs = db_cur.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
@@ -1367,13 +1374,14 @@ impl GatewayServer {
 
         let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
             .with_working_dir(dir.as_deref());
+        let redacted_cmd = guardrails.redact_output(cmd);
         let _ = db_cur.record_audit_event(
             Some(&session_id),
             "live_host",
             "promoted_from_sandbox",
             Some("terminal_exec"),
             Some("dangerous"),
-            cmd,
+            &redacted_cmd,
         );
         match hermes_tools::ToolExecutor::execute_sandboxed_command(
             cmd,

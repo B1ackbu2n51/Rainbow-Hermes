@@ -211,7 +211,42 @@ impl InferenceProvider {
         (t.starts_with("AKIA") || t.starts_with("ASIA")) && t.split(':').count() >= 3
     }
 
-    fn apply_reasoning_options(&self, body: &mut Value, effort: Option<ReasoningEffort>) {
+    fn is_qwen4_model(model: &str) -> bool {
+        model.trim().to_ascii_lowercase().contains("qwen4")
+    }
+
+    fn apply_reasoning_options(
+        &self,
+        body: &mut Value,
+        model: &str,
+        effort: Option<ReasoningEffort>,
+    ) {
+        if self.is_local_openai_endpoint() && Self::is_qwen4_model(model) {
+            // Qwen4 GGUF Jinja template accepts ONLY `('xhigh', 'high', 'low', 'off')` and
+            // throws on `enable_thinking=false` paired with `reasoning_effort != 'off'`.
+            // Explicitly set `preserve_thinking: true` so multi-turn KV-cache prefixes stay intact.
+            match effort {
+                Some(ReasoningEffort::None) => {
+                    body["reasoning_effort"] = json!("off");
+                    body["chat_template_kwargs"] = json!({
+                        "enable_thinking": false,
+                        "preserve_thinking": true
+                    });
+                }
+                Some(ReasoningEffort::Minimal | ReasoningEffort::Low) => {
+                    body["reasoning_effort"] = json!("low");
+                    body["chat_template_kwargs"] = json!({ "preserve_thinking": true });
+                }
+                Some(ReasoningEffort::Medium | ReasoningEffort::High) => {
+                    body["reasoning_effort"] = json!("high");
+                    body["chat_template_kwargs"] = json!({ "preserve_thinking": true });
+                }
+                None => {
+                    body["chat_template_kwargs"] = json!({ "preserve_thinking": true });
+                }
+            }
+            return;
+        }
         let Some(eff) = effort else { return; };
         match eff {
             ReasoningEffort::None => {
@@ -425,7 +460,7 @@ impl InferenceProvider {
         {
             body["service_tier"] = json!(api_tier);
         }
-        self.apply_reasoning_options(&mut body, opts.reasoning_effort);
+        self.apply_reasoning_options(&mut body, model, opts.reasoning_effort);
         if self.is_local_openai_endpoint() {
             if opts.cache_prompt.unwrap_or(true) {
                 body["cache_prompt"] = json!(true);

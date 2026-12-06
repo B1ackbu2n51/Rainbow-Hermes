@@ -107,6 +107,22 @@ impl StateDb {
     /// Phase 5 (K2/K3): Friert den System-Prompt beim ersten Turn einer Session ein (sofern noch leer),
     /// damit nachträgliche Änderungen an `MEMORY.md` oder Uhrzeit den KV-Prefix nicht invalidieren.
     pub fn freeze_session_system_prompt(&self, session_id: &str, prompt: &str) -> Result<()> {
+        self.write_session_system_prompt(session_id, prompt, false)
+    }
+
+    /// Audit-07: Ersetzt einen veralteten/inkompatiblen eingefrorenen System-Prompt genau einmal
+    /// (z. B. nach Wechsel des `sandbox_backend` auf `wsl_bwrap`), damit alle Folgeturns wieder
+    /// einen stabilen, kompatiblen KV-Cache-Präfix besitzen.
+    pub fn refresh_session_system_prompt(&self, session_id: &str, prompt: &str) -> Result<()> {
+        self.write_session_system_prompt(session_id, prompt, true)
+    }
+
+    fn write_session_system_prompt(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        overwrite: bool,
+    ) -> Result<()> {
         if prompt.trim().is_empty() {
             return Ok(());
         }
@@ -119,11 +135,18 @@ impl StateDb {
             "INSERT OR IGNORE INTO system_prompts (hash, prompt) VALUES (?1, ?2)",
             params![hash_hex, prompt],
         );
-        conn.execute(
-            "UPDATE sessions SET system_prompt = ?2, system_prompt_hash = ?3
-             WHERE id = ?1 AND (system_prompt IS NULL OR system_prompt = '')",
-            params![session_id, prompt, hash_hex],
-        )?;
+        if overwrite {
+            conn.execute(
+                "UPDATE sessions SET system_prompt = ?2, system_prompt_hash = ?3 WHERE id = ?1",
+                params![session_id, prompt, hash_hex],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE sessions SET system_prompt = ?2, system_prompt_hash = ?3
+                 WHERE id = ?1 AND (system_prompt IS NULL OR system_prompt = '')",
+                params![session_id, prompt, hash_hex],
+            )?;
+        }
         Ok(())
     }
 

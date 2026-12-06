@@ -134,7 +134,41 @@
                                 <option value="high">Hoch (Tiefgründig)</option>
                             </select>
                         </div>
-                        <label style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; font-size:0.75rem; cursor:pointer; padding-top:0.25rem; border-top:1px dashed var(--border);">
+                        <div style="margin-top:0.55rem; padding-top:0.5rem; border-top:1px dashed var(--border); display:flex; flex-direction:column; gap:0.45rem;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
+                                <span style="font-weight:700; font-size:0.74rem; color:var(--accent);">⚡ KV-Cache &amp; Prompt-Caching</span>
+                                <button type="button" class="btn-outline" style="padding:1px 7px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyKvCacheOptimalPreset()" title="Aktiviert System-Prompt-Freeze, KV-Affinität, Reasoning-Echo (auto), Fazit-Compaction und 64k VRAM-Deckel">⚡ Qwen4 Optimal</button>
+                            </div>
+                            <div>
+                                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.72rem; margin-bottom:0.2rem;">
+                                    <span title="Begrenzt aktive Tokens vor Compaction (verhindert VRAM→RAM-Einbruch bei 1M-Modellen)">VRAM-Deckel (max_active):</span>
+                                    <input type="number" id="param-number-max-active" min="0" max="1048576" step="8192" value="0" data-on-change="updateParam('max_active_tokens', this.value)" style="width:74px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
+                                </div>
+                                <div style="display:flex; flex-wrap:wrap; gap:0.22rem;">
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 0)">Aus</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 65536)">64k</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 98304)">96k</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 131072)">128k</button>
+                                </div>
+                            </div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">
+                                <span title="Muss zu LM Studio 'Max Concurrent Predictions' passen (>1 aktiviert deterministische id_slot-Zuweisung)">KV-Slots (Server):</span>
+                                <input type="number" id="param-number-kv-slots" min="1" max="16" step="1" value="1" data-on-change="updateParam('kv_slots', this.value)" style="width:56px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-surface, rgba(15,23,42,0.8)); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
+                            </div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">
+                                <span title="Echo von reasoning_content für Qwen4/lokale Multi-Turn-KV-Cache-Präfixe">Reasoning-Echo:</span>
+                                <select id="param-select-reasoning-echo" class="input-select" style="width:118px; font-size:0.7rem; padding:0.15rem 0.35rem;" data-on-change="updateParam('reasoning_echo', this.value)">
+                                    <option value="auto" selected>Auto (Lokal an)</option>
+                                    <option value="true">Immer an</option>
+                                    <option value="false">Aus</option>
+                                </select>
+                            </div>
+                            <label style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; font-size:0.72rem; cursor:pointer;" title="Friert den System-Prompt pro Session byte-identisch ein">
+                                <span>System-Prompt einfrieren</span>
+                                <input type="checkbox" id="param-toggle-freeze-prompt" checked data-on-change="updateParam('freeze_prompt', this.checked)">
+                            </label>
+                        </div>
+                        <label style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; font-size:0.75rem; cursor:pointer; padding-top:0.35rem; margin-top:0.35rem; border-top:1px dashed var(--border);">
                             <span>Toolcalls als Bereich gruppieren</span>
                             <input type="checkbox" id="param-toggle-tool-group" checked data-on-change="updateParam('group_tool_calls', this.checked)">
                         </label>
@@ -158,8 +192,8 @@
                     </button>
                     <div class="dropdown-menu" id="notification-panel" style="top:38px; right:0; width:340px; max-height:420px; overflow-y:auto;"></div>
                 </div>
-                <!-- Phase 4: Tips / Onboarding -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="5" data-hdr-label="💡 Tipps &amp; Einführung" id="btn-header-tips" data-on-click="showOnboarding()" title="Tipps &amp; Einführung (Phase 4)">💡</button>
+                <!-- Phase 4: Interaktiver Sicherheits- & Setup-Assistent -->
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="5" data-hdr-label="🛡️ Sicherheits- &amp; Setup-Assistent" id="btn-header-tips" data-on-click="showOnboarding()" title="Interaktiver Sicherheits- &amp; Setup-Assistent">💡</button>
                 <!-- Phase 4: i18n DE/EN -->
                 <button class="btn-outline hdr-collapse-cand" data-hdr-prio="6" data-hdr-label="🌐 Sprache wechseln (DE/EN)" data-on-click="cycleLang()" id="lang-toggle-btn" title="Sprache wechseln (DE/EN)">🌐</button>
                 <!-- Remote Connect / Einmal-Token Support Button -->
@@ -208,6 +242,7 @@
                 <span id="butterbar-text">Rainbow Hermes ☤ Backend bereit • 100% Native Rust Core</span>
             </div>
             <div style="display:flex; align-items:center; gap:0.5rem;">
+                <button type="button" id="butterbar-open-export-btn" class="btn-outline" style="display:none; font-size:0.68rem; padding:1px 7px;" data-on-click="openLastExportDir()" title="Export-Ordner im Dateimanager öffnen">📂 Ordner öffnen</button>
                 <span style="font-size:0.7rem; opacity:0.8; cursor:pointer;" data-on-click="switchNav('about')">Details</span>
                 <span class="butterbar-close" data-on-click="dismissButterbar()" title="Hinweis schließen">✕</span>
             </div>
@@ -293,6 +328,7 @@
                                     <div class="dropdown-item" data-on-click="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
                                     <div class="dropdown-item" data-on-click="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
                                     <div class="dropdown-item" data-on-click="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
+                                    <div class="dropdown-item" style="border-top:1px solid rgba(255,255,255,0.08); color:var(--accent);" data-on-click="openLastExportDir(); closeChatExportMenu();">📂 Export-Ordner öffnen</div>
                                 </div>
                             </div>
                         </div>
@@ -374,16 +410,37 @@
                                     </div>
                                 </div>
                                 <div class="composer-reasoning-wrap" style="position:relative;">
-                                    <div class="dropdown-menu composer-reasoning-menu" id="composer-live-menu" style="min-width:255px;">
-                                        <div style="padding:0.25rem 0.55rem; font-size:0.68rem; font-weight:700; color:#f87171; text-transform:uppercase;">⚡ Live-PC-Ausführung (Zero-Trust)</div>
-                                        <div class="dropdown-item" data-on-click="toggleSessionLiveRequests()"><span>🎯 1-Shot Live-Anfragen umschalten</span><span id="live-menu-req-state">Aus</span></div>
-                                        <div class="dropdown-item" data-on-click="startSessionLiveLease(15)"><span>⚡ Live-Lease starten (15 Min.)</span><span style="font-size:0.7rem;color:var(--text-secondary);">Manual-Floor</span></div>
-                                        <div class="dropdown-item" data-on-click="startSessionLiveLease(30)"><span>⚡ Live-Lease starten (30 Min.)</span><span style="font-size:0.7rem;color:var(--text-secondary);">Max.</span></div>
-                                        <div class="dropdown-item" style="color:#f87171;" data-on-click="revokeSessionLiveLease()"><span>⛔ Live-Modus sofort beenden</span><span></span></div>
+                                    <div class="dropdown-menu composer-reasoning-menu" id="composer-live-menu" style="min-width:295px;" data-on-click="event.stopPropagation()">
+                                        <div style="padding:0.3rem 0.6rem; font-size:0.68rem; font-weight:700; color:#f87171; text-transform:uppercase; display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
+                                            <span>Ausführungsort (Sandbox / Live-PC)</span>
+                                            <span id="live-menu-status-badge" style="font-size:0.65rem; font-weight:600; color:#34d399; text-transform:none;">🛡️ Sandbox</span>
+                                        </div>
+                                        <div class="dropdown-item" data-on-click="toggleSessionLiveRequests()">
+                                            <span>🎯 Live-PC: je Befehl einzeln fragen</span>
+                                            <span id="live-menu-req-state" style="font-weight:700;">Aus</span>
+                                        </div>
+                                        <div style="padding:0.45rem 0.6rem; border-top:1px solid rgba(255,255,255,0.08); border-bottom:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:0.38rem;">
+                                            <div style="font-size:0.71rem; color:var(--text-secondary); display:flex; align-items:center; justify-content:space-between;">
+                                                <span>⏱️ Zeitlicher Live-PC-Lease (1–120 Min.)</span>
+                                                <span style="font-size:0.66rem; opacity:0.8;">Manual-Floor</span>
+                                            </div>
+                                            <div style="display:flex; align-items:center; gap:0.35rem;">
+                                                <input type="number" id="live-lease-minutes-input" min="1" max="120" value="15" style="width:68px; height:26px; padding:0 0.4rem; border-radius:6px; border:1px solid var(--border); background:var(--bg-input); color:var(--text-primary); font-size:0.76rem;" title="Laufzeit in Minuten (1 bis 120)" data-on-keydown="handleLiveLeaseInputKeydown(event)">
+                                                <span style="font-size:0.72rem; color:var(--text-secondary);">Min.</span>
+                                                <button type="button" class="composer-act-btn composer-act-danger" style="margin-left:auto; height:26px;" data-on-click="startSessionLiveLeaseFromInput()">▶ Starten</button>
+                                            </div>
+                                            <div style="display:flex; gap:0.25rem; flex-wrap:wrap;">
+                                                <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="setLiveLeaseMinutesInput(5, event)">5m</button>
+                                                <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="setLiveLeaseMinutesInput(15, event)">15m</button>
+                                                <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="setLiveLeaseMinutesInput(30, event)">30m</button>
+                                                <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="setLiveLeaseMinutesInput(60, event)">60m</button>
+                                            </div>
+                                        </div>
+                                        <div class="dropdown-item" style="color:#f87171;" data-on-click="revokeSessionLiveLease()"><span>⛔ Live-PC sofort beenden (nur Sandbox)</span><span></span></div>
                                     </div>
-                                    <div class="composer-pill-btn" id="composer-live-pill" data-on-click="toggleLivePcMenu(event)" title="Sandbox → Live-PC-Ausführung für diese Session steuern (/live)">
-                                        <span>⚡</span>
-                                        <span id="composer-live-pill-name">Sandbox</span>
+                                    <div class="composer-pill-btn live-pill-sandbox" id="composer-live-pill" data-on-click="toggleLivePcMenu(event)" title="Ausführungsort: Isolierte Sandbox (Standard). Klicken für Live-PC-Freigabe oder zeitlichen Lease (/live).">
+                                        <span id="composer-live-pill-icon">🛡️</span>
+                                        <span id="composer-live-pill-name">Sandbox-Modus</span>
                                         <span style="font-size:0.65rem;">▼</span>
                                     </div>
                                 </div>
@@ -1356,14 +1413,30 @@
         <div class="dropdown-item" style="color:#ef4444;" data-on-click="ctxMenuAction('delete')">🗑️ Delete message</div>
     </div>
 
-    <!-- Phase 4: Onboarding / Tips Overlay -->
-    <div id="onboarding-overlay" style="display:none; position:fixed; inset:0; z-index:999; background:rgba(2,6,23,0.85); backdrop-filter:blur(3px);">
-        <div style="max-width:480px; margin:12vh auto; background:var(--bg-card, #0f172a); border:1px solid var(--border); border-radius:12px; padding:1.5rem;">
-            <h3 id="onboarding-title" style="margin-bottom:0.75rem;"></h3>
-            <p id="onboarding-text" style="color:var(--text-secondary); font-size:0.85rem; line-height:1.5; margin-bottom:1.25rem;"></p>
-            <div style="display:flex; justify-content:space-between;">
-                <button class="btn-outline" data-on-click="closeOnboarding()">Überspringen</button>
-                <button class="btn-primary" id="onboarding-next-btn" data-on-click="nextOnboardingStep()">Weiter →</button>
+    <!-- Phase 4/5: Interaktiver Sicherheits- & Setup-Onboarding-Assistent -->
+    <div id="onboarding-overlay" class="onboarding-overlay" style="display:none;" data-on-click="if(event.target===this) closeOnboarding()">
+        <div class="onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+            <div class="onboarding-header">
+                <div class="onboarding-header-main">
+                    <h3 id="onboarding-title" class="onboarding-title">🛡️ Sicherheits- &amp; Setup-Assistent</h3>
+                    <p id="onboarding-text" class="onboarding-subtitle">Prüft Live-Status, füllt zentrale Sicherheits- &amp; Laufzeitparameter und macht Rainbow Hermes einsatzbereit.</p>
+                </div>
+                <div class="onboarding-header-actions">
+                    <button type="button" class="btn-outline" id="onboarding-refresh-btn" data-on-click="wizardRefreshLiveData()" title="Live-Status erneut vom Gateway laden">🔄 Prüfen</button>
+                    <button type="button" class="btn-outline" data-on-click="closeOnboarding()" title="Assistent schließen (Esc)">✕</button>
+                </div>
+            </div>
+            <div id="onboarding-stepper" class="onboarding-stepper"></div>
+            <div id="onboarding-body" class="onboarding-body"></div>
+            <div class="onboarding-footer">
+                <div class="onboarding-footer-left">
+                    <button type="button" class="btn-outline" id="onboarding-prev-btn" data-on-click="wizardPrevStep()" style="display:none;">← Zurück</button>
+                    <button type="button" class="btn-outline" data-on-click="closeOnboarding()">Später</button>
+                </div>
+                <div class="onboarding-footer-right">
+                    <span id="onboarding-dirty-hint" class="onboarding-dirty-hint"></span>
+                    <button type="button" class="btn-primary" id="onboarding-next-btn" data-on-click="wizardNextStep()">Weiter →</button>
+                </div>
             </div>
         </div>
     </div>

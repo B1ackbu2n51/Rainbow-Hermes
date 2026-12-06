@@ -1071,8 +1071,8 @@ static APPROVAL_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Pe
 static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashSet<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Phase 4: Maximale Laufzeit eines In-Memory Session-Live-Leases (30 Minuten).
-pub const MAX_LIVE_LEASE_MINUTES: u64 = 30;
+/// Phase 4: Maximale Laufzeit eines In-Memory Session-Live-Leases (120 Minuten, frei wählbar 1–120 Min.).
+pub const MAX_LIVE_LEASE_MINUTES: u64 = 120;
 
 #[derive(Debug, Clone)]
 struct SessionLiveHostState {

@@ -3,6 +3,37 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.7] - 2026-12-06
+
+### Added
+- **Interaktiver 5-Schritte Sicherheits- & Setup-Onboarding-Assistent (`crates/hermes-desktop/ui/{index.html, css/app.css, js/app-extras.js, js/backend-hub.js}`):**
+  - Ersetzt das bisherige reine Info-Modal durch einen interaktiven Live-Assistenten (auch jederzeit startbar über `💡` im Header oder **„🧭 Setup-Assistent“** unter *Einstellungen → Sicherheit → Effektive Sicherheitslage*): prüft live Gateway, lokale Inferenz-Backends, Modell, `terminal.cwd`, Sandbox-Isolation & RH-001, Prompt Guard 2 (mit 1-Klick-Download 86M/22M), At-Rest-Secret-Verschlüsselung (1-Klick-Migration), Freigabe-Vorlagen, KV-Cache/Fazit-Compaction und speichert alle ausgefüllten Parameter gebündelt in SQLite; CLI-gesperrte Zero-Trust-Schlüssel bieten 1-Klick-CLI-Kopierbuttons.
+- **KV-Cache & Prompt-Caching-Bereich im `🎛️ Parameter`-Popover (`crates/hermes-desktop/ui/{index.html, js/app-composer.js, js/settings-panel.js}`):**
+  - Direkter Zugriff auf `compression.max_active_tokens` (VRAM-Deckel mit `Aus`/`64k`/`96k`/`128k`-Chips), `agent.kv_slots`, `agent.reasoning_echo` (`auto`/`true`/`false`), `agent.freeze_session_system_prompt` sowie 1-Klick-Preset **„⚡ Qwen4 Optimal“**.
+- **Klarer Live-PC-Status & frei wählbare Lease-Dauer (`1–120 Min.`):**
+  - `MAX_LIVE_LEASE_MINUTES` auf `120` erhöht (`crates/hermes-agent/src/approval.rs`); eindeutige farbcodierte Status-Pills (`🛡️ Sandbox-Modus`, `⚡ Live-PC (je Befehl)`, `🔴 Live-PC aktiv (MM:SS)`) und freies Minuteneingabefeld (`1–120 Min.`) + Schnell-Chips (`5m/15m/30m/60m`) in `index.html`/`app-events.js`.
+- **Deterministischer Chat-Export-Pfad & „📂 Ordner öffnen“ (`crates/hermes-gateway/src/{phase45_api.rs, gateway_server/mod.rs}`, `crates/hermes-desktop/ui/`):**
+  - Neue Endpoints `POST /api/sessions/{id}/export/save` (speichert kollisionsfrei in `%USERPROFILE%\Downloads\Rainbow-Hermes-Exports` bzw. `sessions.export_dir` und liefert den exakten Zielpfad) und `POST /api/sessions/export/open-dir` (streng auf den Export-Ordner eingegrenzt, öffnet Explorer `/select,<file>` / `open -R` / `xdg-open`).
+- **Branch/Fork mit geteiltem KV-Cache-Präfix & Todos (`crates/hermes-state/src/messages.rs`, `crates/hermes-desktop/ui/js/app-extras.js`):**
+  - `fork_session_with_options` übernimmt `system_prompt`, `system_prompt_hash`, `cwd`, `last_prompt_tokens` und Session-`todos` vom Ursprungs-Chat, sodass Branch und Parent denselben KV-Cache-Präfix teilen.
+- **2-zeiliges Composer-Wrapping für schmale Fenster (`crates/hermes-desktop/ui/css/app.css`):**
+  - `.composer-textarea` behält stets volle Breite (`flex: 1 1 calc(100% - 48px)`), Pill- & Action-Buttons brechen bei schmalen Viewports sauber zweizeilig um.
+
+### Security & Reliability (Vollständiges Audit `v0.4.4` → `v0.4.7`, `reports/verification/security-audit-v0.4.4-to-v0.4.7.md`)
+- **AUDIT-01 (HIGH) — `sessions.export_dir` Zero-Trust-Sperre & Pfad-Eingrenzung (`system_api.rs`, `phase45_api.rs`):** `"sessions.export_dir"` in `is_http_blocked_config_key` aufgenommen; `resolve_chat_export_dir` blockt `blocked_paths`, Startup/Autostart, `.ssh`, `System32`/`Program Files`, `/etc`/`/usr`; `sessions_export_save_handler` verifiziert kanonische Eingrenzung & Symlink-Freiheit; `sanitize_export_filename` entfernt `,`/`;`/Steuerzeichen und erzwingt `.md`/`.html`/`.json`.
+- **AUDIT-02 (HIGH) — Bedingungsloser Destruktiv- & Credential-Store-Block auf `live_host` (`tool_dispatch/mod.rs`):** `is_live_host_request` und `is_credential_store_command` werden auch im Smart-Modus mit UI vorab hart blockiert.
+- **AUDIT-03 (HIGH) — Härtung von Workspace-Build-/Skript-Presets & Allowlist (`guardrails.rs`, `tool_dispatch/mod.rs`):** Erzwingt `!is_strict_profile && !is_external_boundary` + `merge_live`, Fail-Closed bei fehlendem `project_dir`, blockt Flag-RCEs (`dotnet /p:PreBuildEvent`, `go test -exec`, `cargo --manifest-path`, `gradle --init-script`, `mvn -f`, `npm --prefix`, `node -r/--import/--loader`, PowerShell-Abkürzungen `-co`/`-enco` sowie führende POSIX-`/`-Pfade unter Windows).
+- **AUDIT-04/05/06 (MEDIUM) — Live-PC & `strict`-Härtung (`tool_dispatch/mod.rs`, `system_api.rs`):** 1-Shot `live_host` lehnt `background: true` ab; im Profil `strict` umgeht `command_allowlist` keine `RiskLevel::Dangerous`-Freigaben; Live-PC-Befehle werden vor dem Schreiben in `audit_logs` per `redact_output` maskiert; `live-promote` begrenzt `cmd` auf 16 KiB.
+- **AUDIT-07 (MEDIUM) — Zuverlässiger Re-Freeze inkompatibler System-Prompts (`sessions_vault.rs`, `turn_loop.rs`):** `refresh_session_system_prompt` überschreibt veraltete/inkompatible eingefrorene System-Prompts (z. B. nach `sandbox_backend`-Wechsel) sauber genau einmalig statt auf jedem Folgeturn den KV-Cache zu brechen.
+- **AUDIT-08/09 (LOW-MED) — `security.profile` UI-Zero-Trust-Abgleich & Auth-Boundary-Tests (`settings-panel.js`, `app-panels.js`, `critical_boundaries_audit.rs`):** `security.profile` konsistent als `cliOnly` dargestellt; 401-Auth- & Boundary-Tests für alle neuen Endpunkte seit `v0.4.4`.
+
+### Fixed (Prompt Caching — speziell `Qwen4-35B-A3B` / LM Studio)
+- **Qwen4 GGUF `reasoning_effort` & `preserve_thinking` (`crates/hermes-providers/src/lib.rs`):** Verhindert Template-Konflikte bei `none` (`off` + `enable_thinking: false`), mappt Qwen4-konforme Stufen (`off`/`low`/`high`) und sendet explizit `chat_template_kwargs.preserve_thinking = true` für Multi-Turn-KV-Cache-Stabilität.
+- **Persistenter KV-Cache-Sync für Budget-Hinweis & Live-Steer (`crates/hermes-agent/src/turn_loop.rs`):** `build_step_budget_hint` hängt nun persistent am letzten `tool`-Ergebnis (inkl. SQLite-Sync) und Live-Steer (`[LIVE-KORREKTUR]`) persistiert exakt den gesendeten Text statt abweichendem Rohtext.
+
+### Verified
+- **`5.748` literale Rust-Tests** (`0` Makros, `0` failed, `0` Clippy-Warnungen), `ui_controllers_test.mjs` PASS (`0` inline `on*=`, `765` AST-validierte `data-on-*`), `hermes-dev-tools security-report` ✅ ALL GATES PASSED (`496` `unsafe`, `AGENTS.md` `11.837/12.000`), Audit-Bericht [security-audit-v0.4.4-to-v0.4.7.md](reports/verification/security-audit-v0.4.4-to-v0.4.7.md), Windows Standard + TL Release-Installer, Linux Docker Standard + TL Installer & `.deb`-Pakete sowie Ed25519-signierte `SHA256SUMS.txt`.
+
 ## [0.4.6] - 2026-12-06
 
 ### Added

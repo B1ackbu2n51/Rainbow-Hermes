@@ -427,13 +427,20 @@ async fn execute_tool_guarded_inner(
     let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
     let is_trust_mode = parsed_mode == approval::ApprovalMode::Auto;
     let is_smart_mode = parsed_mode == approval::ApprovalMode::Smart;
+    let is_strict_profile = all_configs
+        .get("security.profile")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
 
     // WP-0.1 Guardrails: destruktive Blockade + Pfad-/URL-Guards vor der Ausführung.
     // Im Modus „Smart Approval" (!effective_yolo && is_smart_mode) mit aktiver Desktop-UI werden
-    // destruktive Befehle nicht vorab stumm abgeblockt, sondern interaktiv per
-    // `approval::request_approval` beim Nutzer angefragt.
+    // destruktive Sandbox-Befehle interaktiv per `approval::request_approval` beim Nutzer angefragt.
+    // Audit-02 (Zero-Trust): OS-Credential-Store-Dumps sowie `execution_target: "live_host"` werden
+    // IMMER hart vorab blockiert (niemals durch Smart-Mode-Freigabe umgehbar!).
     if name == "terminal_exec" {
-        if !(is_smart_mode && !effective_yolo && has_live_ui_hook)
+        let hard_enforce_destructive = is_live_host_request
+            || hermes_tools::guardrails::is_credential_store_command(&input_summary).is_some()
+            || !(is_smart_mode && !effective_yolo && has_live_ui_hook);
+        if hard_enforce_destructive
             && let Some(reason) = guardrails.destructive_block_reason(&input_summary)
         {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
@@ -653,10 +660,14 @@ async fn execute_tool_guarded_inner(
             raw_risk
         };
         let mutating = risk != approval::RiskLevel::Safe;
-        // Phase 1B: Explizit aktivierte, unverkettete Projekt-Build-/Skript-Presets dürfen
-        // (sofern nicht Dangerous und nicht in strict-Profil ohne Opt-in) mit Audit-Log durchlaufen.
+        // Phase 1B + Audit-03: Explizit aktivierte, unverkettete Projekt-Build-/Skript-Presets dürfen
+        // (sofern nicht Dangerous, nicht im strict-Profil und nicht über externe Kanal-Grenzen)
+        // mit live synchronisierten Guardrails + Audit-Log durchlaufen.
+        let live_preset_guard = guardrails.merge_live(&all_configs);
         let workspace_preset_kind = if mutating
             && name == "terminal_exec"
+            && !is_strict_profile
+            && !is_external_boundary
             && risk != approval::RiskLevel::Dangerous
             && (elevated_floor_reason.is_none()
                 || elevated_floor_reason == Some("windows_os_unisolated_shell"))
@@ -665,8 +676,8 @@ async fn execute_tool_guarded_inner(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or(guardrails.project_dir.as_deref());
-            guardrails.is_scoped_build_or_script_allowed(&input_summary, cwd_hint)
+                .or(live_preset_guard.project_dir.as_deref());
+            live_preset_guard.is_scoped_build_or_script_allowed(&input_summary, cwd_hint)
         } else {
             None
         };
@@ -728,9 +739,12 @@ async fn execute_tool_guarded_inner(
     // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
     if !is_live_host_request && !effective_yolo {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
-        // WP-0.1 + Live-Reload: Allowlist-Befehle (inkl. im selben Turn per Freigabe ergänzter Einträge)
+        // WP-0.1 + Live-Reload + Audit-05: Allowlist-Befehle (inkl. im selben Turn per Freigabe
+        // ergänzter Einträge), jedoch im Profil `strict` niemals als Bypass für `RiskLevel::Dangerous`.
         let live_allowlist_guard = guardrails.merge_live(&all_configs);
-        let allowlisted = name == "terminal_exec" && live_allowlist_guard.is_allowlisted(&input_summary);
+        let allowlisted = !is_strict_profile
+            && name == "terminal_exec"
+            && live_allowlist_guard.is_allowlisted(&input_summary);
         let needs_prompt = if is_always_mode || is_trust_mode {
             false
         } else {
@@ -841,6 +855,12 @@ async fn execute_tool_guarded_inner(
                         );
                     }
                     let sb_backend = if use_live_host_backend {
+                        if is_live_host_request && args["background"].as_bool() == Some(true) {
+                            let msg = "Aktion blockiert: 1-Shot Live-PC-Befehle dürfen nicht als Hintergrundprozess (`background: true`) gestartet werden.".to_string();
+                            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                            return (name.to_string(), msg);
+                        }
+                        let safe_audit_cmd = guardrails.redact_output(raw_cmd);
                         let _ = db.record_audit_event(
                             Some(session_id),
                             "live_host",
@@ -851,7 +871,7 @@ async fn execute_tool_guarded_inner(
                             },
                             Some(name),
                             Some("dangerous"),
-                            raw_cmd,
+                            &safe_audit_cmd,
                         );
                         hermes_tools::sandbox::SandboxBackend::Os
                     } else {

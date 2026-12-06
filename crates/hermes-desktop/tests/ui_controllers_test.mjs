@@ -3980,7 +3980,7 @@ function loadController(ctx, filename) {
     assert.ok(profileField, 'safety -> privacy must expose security.profile');
     assert.equal(profileField.type, 'select');
     assert.deepEqual([...profileField.options], ['standard', 'strict']);
-    assert.equal(profileField.cliOnly, undefined, 'security.profile must be editable directly in Settings');
+    assert.equal(profileField.cliOnly, true, 'security.profile must be marked cliOnly to match Zero-Trust HTTP blocklist');
     assert.ok(fcField, 'safety -> privacy must expose security.prompt_guard.fail_closed');
     assert.equal(fcField.cliOnly, true);
 

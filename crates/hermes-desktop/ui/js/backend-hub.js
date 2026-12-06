@@ -112,6 +112,7 @@
                             <div class="card-hint">Toolsets: ${Number(d.active_toolsets || 0)}/${Number(d.total_toolsets || 0)} aktiv · Gesperrte Pfade: ${Number(d.blocked_paths_count || 0)} · Session-Patterns: ${Number(d.approved_patterns_count || 0)}</div>
                         </div>
                         <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                            <button type="button" class="btn-send" style="font-size:0.76rem; padding:0.35rem 0.75rem;" data-on-click="showOnboarding()">🧭 Setup-Assistent</button>
                             <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.refreshEffectiveSecurityPanel()">🔄 Aktualisieren</button>
                             <button type="button" class="btn-outline" data-on-click="openSettingsSection('security', 'prompt-guard')">🛡️ Prompt Guard</button>
                             <button type="button" class="btn-outline" data-on-click="switchNav('capabilities')">🛠️ Toolsets &amp; Audit</button>

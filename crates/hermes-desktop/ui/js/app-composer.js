@@ -2776,6 +2776,28 @@
             syncToolGroupToggle(grpTools);
             syncContextControlsUi(ctxVal > 0 ? ctxVal : undefined);
             syncReasoningPill(reasVal);
+
+            // KV-Cache & Prompt-Caching Controls im Parameter-Popover synchronisieren
+            const maxActEl = document.getElementById('param-number-max-active');
+            if (maxActEl) {
+                const ma = Math.max(0, Number(c['compression.max_active_tokens'] ?? 0) || 0);
+                maxActEl.value = String(ma);
+            }
+            const kvSlotsEl = document.getElementById('param-number-kv-slots');
+            if (kvSlotsEl) {
+                const sl = Math.max(1, Math.min(16, Number(c['agent.kv_slots'] ?? 1) || 1));
+                kvSlotsEl.value = String(sl);
+            }
+            const echoEl = document.getElementById('param-select-reasoning-echo');
+            if (echoEl) {
+                const ev = String(c['agent.reasoning_echo'] ?? 'auto').trim().toLowerCase();
+                echoEl.value = (ev === 'true' || ev === '1') ? 'true' : ((ev === 'false' || ev === '0') ? 'false' : 'auto');
+            }
+            const freezeEl = document.getElementById('param-toggle-freeze-prompt');
+            if (freezeEl) {
+                const fv = c['agent.freeze_session_system_prompt'];
+                freezeEl.checked = fv === undefined ? true : (fv !== 'false' && fv !== false && fv !== '0');
+            }
         }
 
         function syncToolGroupToggle(val) {
@@ -2792,6 +2814,10 @@
                 max_tokens: 'agent.max_tokens',
                 reasoning: 'agent.reasoning_effort',
                 group_tool_calls: 'display.group_tool_calls',
+                max_active_tokens: 'compression.max_active_tokens',
+                kv_slots: 'agent.kv_slots',
+                reasoning_echo: 'agent.reasoning_echo',
+                freeze_prompt: 'agent.freeze_session_system_prompt',
             };
             const targetKey = keyMap[param] || `agent.${param}`;
             if (param === 'temp') {
@@ -2822,10 +2848,45 @@
             } else if (param === 'group_tool_calls') {
                 const boolVal = val === true || val === 'true';
                 saveConfigField('display.group_tool_calls', boolVal);
+            } else if (param === 'max_active_tokens') {
+                const parsed = Math.max(0, Math.round(Number(val) || 0));
+                const inp = document.getElementById('param-number-max-active');
+                if (inp) inp.value = String(parsed);
+                saveConfigField('compression.max_active_tokens', String(parsed));
+            } else if (param === 'kv_slots') {
+                const parsed = Math.max(1, Math.min(16, Math.round(Number(val) || 1)));
+                const inp = document.getElementById('param-number-kv-slots');
+                if (inp) inp.value = String(parsed);
+                saveConfigField('agent.kv_slots', String(parsed));
+            } else if (param === 'freeze_prompt') {
+                const boolVal = val === true || val === 'true';
+                saveConfigField('agent.freeze_session_system_prompt', boolVal ? 'true' : 'false');
+            } else if (param === 'reasoning_echo') {
+                const clean = ['auto', 'true', 'false'].includes(String(val)) ? String(val) : 'auto';
+                saveConfigField('agent.reasoning_echo', clean);
             } else {
                 saveConfigField(targetKey, String(val));
             }
         }
+
+        async function applyKvCacheOptimalPreset() {
+            const updates = [
+                ['agent.freeze_session_system_prompt', 'true'],
+                ['agent.kv_cache_affinity', 'true'],
+                ['agent.reasoning_echo', 'auto'],
+                ['compression.enabled', 'true'],
+                ['compression.mode', 'fazit'],
+                ['compression.max_active_tokens', '65536'],
+            ];
+            for (const [k, v] of updates) {
+                await saveConfigField(k, v, { silent: true });
+            }
+            syncParamPopoverFromConfig(window.__configCache || {});
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice('⚡ KV-Cache Optimal aktiviert: System-Freeze, Affinität, Reasoning-Echo (auto), Fazit-Compaction & 64k VRAM-Deckel.');
+            }
+        }
+        window.applyKvCacheOptimalPreset = applyKvCacheOptimalPreset;
 
         /* ==========================================================================
            7. THEMES ENGINE (22 PRESETS: 8 HELL / 14 DUNKEL & DARK/LIGHT/SYSTEM)

@@ -1565,6 +1565,7 @@ mod tests {
 
     #[tokio::test]
     async fn openrpc_session_rollback_skills_mcp_profiles_smoke() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
         let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
         let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(db.clone()));
         let remote_manager = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());

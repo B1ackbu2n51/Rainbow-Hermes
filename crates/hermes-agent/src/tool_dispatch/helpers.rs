@@ -776,5 +776,61 @@ mod edge_case_tests {
         assert!(!ok_other, "arbitrary temp_dir image must stay blocked outside project sandbox");
         assert!(!ok_txt, "non-image file with hermes_cu_ prefix must stay blocked");
     }
+
+    #[tokio::test]
+    async fn audit02_and_audit03_live_host_credential_dump_and_strict_workspace_preset_are_blocked() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let sid = format!("s-audit-td-{}", uuid::Uuid::new_v4());
+        db.create_session(&sid, "desktop", Some("qwen4-35b-a3b")).unwrap();
+        db.set_config("security.profile", "strict").unwrap();
+        db.set_config("permissions.allow_workspace_builds", "true").unwrap();
+        db.set_config("permissions.sandbox_mode", "project").unwrap();
+        let proj = std::env::temp_dir().to_string_lossy().to_string();
+        db.set_config("terminal.cwd", &proj).unwrap();
+
+        let configs = db.get_all_configs().unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let allowed: std::collections::HashSet<String> =
+            std::collections::HashSet::from(["terminal_exec".to_string()]);
+
+        // Audit-02: Credential store dump on live_host MUST be hard-blocked before any approval
+        let (_, out_cred) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"cmdkey /list","execution_target":"live_host"}"#,
+            &allowed,
+            10_000,
+            "smart",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_cred.contains("OS-Credential-Store-Schutz") || out_cred.contains("blockiert"),
+            "Audit-02: live_host credential dump must be hard-blocked, got: {out_cred}"
+        );
+
+        // Audit-03: In `strict` profile (manual mode, no live UI hook), `allow_workspace_builds`
+        // MUST NOT auto-execute `cargo check` without approval.
+        let (_, out_strict) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"cargo check"}"#,
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_strict.contains("Aktion blockiert"),
+            "Audit-03: strict profile must block auto workspace build preset, got: {out_strict}"
+        );
+    }
 }
 

@@ -57,15 +57,21 @@ impl GatewayServer {
 
         // WP-4.2: Keepalive-Sweep — probe alle aktivierten MCP-Server alle 60 s (blockierend,
         // daher spawn_blocking), Ergebnis landet im mcp_keepalive-State für list_all_with_keepalive.
-        let keepalive_state = state.mcp_keepalive.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                let st = keepalive_state.clone();
-                let _ = tokio::task::spawn_blocking(move || McpManager::run_keepalive_sweep(&st)).await;
-            }
-        });
+        // In Unit-Tests überspringen: sonst startet jeder Router-Test bei t=0 einen Hintergrund-Thread
+        // ohne `ENV_LOCK`, der gegen isolierte `RUSTY_HERMES_HOME`-Tests (`mcp::tests::sec_709_*`)
+        // raced und deren `mcp.json` mit Defaults überschreibt.
+        #[cfg(not(test))]
+        {
+            let keepalive_state = state.mcp_keepalive.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let st = keepalive_state.clone();
+                    let _ = tokio::task::spawn_blocking(move || McpManager::run_keepalive_sweep(&st)).await;
+                }
+            });
+        }
 
         Router::new()
             .route("/api/status", get(Self::status_handler))
@@ -472,6 +478,14 @@ impl GatewayServer {
             .route(
                 "/api/sessions/{id}/export",
                 get(phase45_api::sessions_export_handler),
+            )
+            .route(
+                "/api/sessions/{id}/export/save",
+                post(phase45_api::sessions_export_save_handler),
+            )
+            .route(
+                "/api/sessions/export/open-dir",
+                post(phase45_api::sessions_export_open_dir_handler),
             )
             .route(
                 "/api/sessions/{id}/messages/{mid}",

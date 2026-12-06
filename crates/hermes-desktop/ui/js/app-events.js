@@ -2944,19 +2944,50 @@
 
         function renderLiveLeaseUi() {
             const bar = document.getElementById('hermes-live-lease-bar');
+            const pill = document.getElementById('composer-live-pill');
+            const pillIco = document.getElementById('composer-live-pill-icon');
             const pillLbl = document.getElementById('composer-live-pill-name');
+            const statusBadge = document.getElementById('live-menu-status-badge');
             const reqStateEl = document.getElementById('live-menu-req-state');
             const st = __liveLeaseState || {};
             if (reqStateEl) reqStateEl.textContent = st.allow_live_requests ? 'An' : 'Aus';
-            if (pillLbl) {
-                if (st.lease_active && st.remaining_secs > 0) {
-                    const mm = Math.floor(st.remaining_secs / 60);
-                    const ss = String(st.remaining_secs % 60).padStart(2, '0');
-                    pillLbl.textContent = `Live ${mm}:${ss}`;
-                } else if (st.allow_live_requests) {
-                    pillLbl.textContent = 'Live 1-Shot';
-                } else {
-                    pillLbl.textContent = 'Sandbox';
+            if (pill) {
+                pill.classList.remove('live-pill-sandbox', 'live-pill-oneshot', 'live-pill-active');
+            }
+            if (st.lease_active && st.remaining_secs > 0) {
+                const mm = Math.floor(st.remaining_secs / 60);
+                const ss = String(st.remaining_secs % 60).padStart(2, '0');
+                if (pillIco) pillIco.textContent = '🔴';
+                if (pillLbl) pillLbl.textContent = `Live-PC aktiv (${mm}:${ss})`;
+                if (pill) {
+                    pill.classList.add('live-pill-active');
+                    pill.title = `Zeitlich begrenzter Live-PC-Lease aktiv (noch ${mm}:${ss}). Klicken zum Beenden oder Anpassen.`;
+                }
+                if (statusBadge) {
+                    statusBadge.textContent = `🔴 Live aktiv (${mm}:${ss})`;
+                    statusBadge.style.color = '#f87171';
+                }
+            } else if (st.allow_live_requests) {
+                if (pillIco) pillIco.textContent = '⚡';
+                if (pillLbl) pillLbl.textContent = 'Live-PC (je Befehl)';
+                if (pill) {
+                    pill.classList.add('live-pill-oneshot');
+                    pill.title = 'Live-PC-Anfragen erlaubt: Der Agent darf Live-PC-Befehle vorschlagen; jeder einzelne Befehl erfordert eine rote Einmal-Bestätigung.';
+                }
+                if (statusBadge) {
+                    statusBadge.textContent = '⚡ Je Befehl fragen';
+                    statusBadge.style.color = '#fbbf24';
+                }
+            } else {
+                if (pillIco) pillIco.textContent = '🛡️';
+                if (pillLbl) pillLbl.textContent = 'Sandbox-Modus';
+                if (pill) {
+                    pill.classList.add('live-pill-sandbox');
+                    pill.title = 'Ausführungsort: Isolierte Sandbox (Standard). Klicken für Live-PC-Freigabe oder zeitlichen Lease (/live).';
+                }
+                if (statusBadge) {
+                    statusBadge.textContent = '🛡️ Sandbox';
+                    statusBadge.style.color = '#34d399';
                 }
             }
             if (!bar) return;
@@ -3038,10 +3069,36 @@
             } catch {}
         }
 
+        function setLiveLeaseMinutesInput(mins, e) {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            const inp = document.getElementById('live-lease-minutes-input');
+            if (inp) {
+                inp.value = String(Math.max(1, Math.min(120, Number(mins) || 15)));
+                inp.focus();
+            }
+        }
+
+        function handleLiveLeaseInputKeydown(e) {
+            if (!e) return;
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                startSessionLiveLeaseFromInput();
+            }
+        }
+
+        function startSessionLiveLeaseFromInput() {
+            const inp = document.getElementById('live-lease-minutes-input');
+            const raw = inp ? Number(inp.value) : 15;
+            const mins = Math.max(1, Math.min(120, Math.round(raw || 15)));
+            if (inp) inp.value = String(mins);
+            startSessionLiveLease(mins);
+        }
+
         async function startSessionLiveLease(minutes) {
             const menu = document.getElementById('composer-live-menu');
             if (menu) menu.classList.remove('open');
-            const mins = Math.max(1, Math.min(30, Number(minutes) || 15));
+            const mins = Math.max(1, Math.min(120, Number(minutes) || 15));
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
                     `Zeitlich begrenzten Session-Live-Lease für ${mins} Minuten starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${mins} Min. oder Neustart)\n• Befehle laufen auf dem echten Host-PC (außerhalb wsl_bwrap/docker)\n• Harter Manual-Approval-Floor, gesperrte Pfade & Audit-Log bleiben zwingend aktiv.`,

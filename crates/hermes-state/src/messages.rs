@@ -684,12 +684,30 @@ impl StateDb {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
 
-        let (source_title, source_model): (Option<String>, Option<String>) = match tx.query_row(
-            "SELECT title, model FROM sessions WHERE id = ?1",
+        struct SourceSessionMeta {
+            title: Option<String>,
+            model: Option<String>,
+            system_prompt: Option<String>,
+            system_prompt_hash: Option<String>,
+            cwd: Option<String>,
+            last_prompt_tokens: Option<i64>,
+        }
+
+        let src_meta: SourceSessionMeta = match tx.query_row(
+            "SELECT title, model, system_prompt, system_prompt_hash, cwd, last_prompt_tokens FROM sessions WHERE id = ?1",
             params![source_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok(SourceSessionMeta {
+                    title: row.get(0)?,
+                    model: row.get(1)?,
+                    system_prompt: row.get(2)?,
+                    system_prompt_hash: row.get(3)?,
+                    cwd: row.get(4)?,
+                    last_prompt_tokens: row.get(5)?,
+                })
+            },
         ) {
-            Ok(pair) => pair,
+            Ok(meta) => meta,
             Err(rusqlite::Error::QueryReturnedNoRows) => {
                 return Err(anyhow::anyhow!(
                     "Quell-Session existiert nicht: {}",
@@ -698,6 +716,12 @@ impl StateDb {
             }
             Err(e) => return Err(e.into()),
         };
+        let source_title = src_meta.title;
+        let source_model = src_meta.model;
+        let source_sys_prompt = src_meta.system_prompt;
+        let source_sys_hash = src_meta.system_prompt_hash;
+        let source_cwd = src_meta.cwd;
+        let source_last_pt = src_meta.last_prompt_tokens;
 
         let derived_title = custom_title
             .map(str::trim)
@@ -729,18 +753,32 @@ impl StateDb {
             .or(source_model);
 
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        // Übernimmt system_prompt + Hash + cwd + last_prompt_tokens vom Ursprungs-Chat,
+        // damit Branch & Parent denselben byte-identischen KV-Cache-Präfix teilen.
         tx.execute(
-            r#"INSERT INTO sessions (id, source, model, started_at, last_activity_at, parent_session_id, title)
-               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+            r#"INSERT INTO sessions (
+                   id, source, model, started_at, last_activity_at, parent_session_id, title,
+                   system_prompt, system_prompt_hash, cwd, last_prompt_tokens
+               ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
             params![
                 new_id,
                 session_source,
                 effective_model,
                 now,
                 source_id,
-                derived_title
+                derived_title,
+                source_sys_prompt,
+                source_sys_hash,
+                source_cwd,
+                source_last_pt.unwrap_or(0)
             ],
         )?;
+        // Übernimmt auch die offenen/erledigten Session-Todos am Verzweigungspunkt
+        let _ = tx.execute(
+            r#"INSERT INTO todos (session_id, text, done, created_at)
+               SELECT ?2, text, done, created_at FROM todos WHERE session_id = ?1 ORDER BY id ASC"#,
+            params![source_id, new_id],
+        );
 
         let rows: Vec<ForkMessageRow> = {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ForkMessageRow> {

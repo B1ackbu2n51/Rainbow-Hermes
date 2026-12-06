@@ -407,6 +407,13 @@ impl GuardrailConfig {
         if !self.allow_workspace_builds {
             return false;
         }
+        // Audit-03 (Fail-Closed): Ohne gesetztes Projektverzeichnis niemals Build-Preset erlauben.
+        let Some(ref proj_raw) = self.project_dir else {
+            return false;
+        };
+        if proj_raw.trim().is_empty() {
+            return false;
+        }
         let trimmed = cmd.trim();
         if trimmed.is_empty() || Self::has_shell_metacharacters(trimmed) {
             return false;
@@ -415,7 +422,6 @@ impl GuardrailConfig {
             return false;
         }
         if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty())
-            && self.project_dir.is_some()
             && !self.path_inside_project(dir)
         {
             return false;
@@ -433,9 +439,55 @@ impl GuardrailConfig {
             .unwrap_or(&parts[0]);
         let sub = parts.get(1).map(String::as_str).unwrap_or("");
         let sub2 = parts.get(2).map(String::as_str).unwrap_or("");
-        // Reject explicit cargo config override flags that can inject arbitrary runners/linkers
-        if parts.iter().any(|p| p == "--config" || p.starts_with("--config=")) {
+        // Audit-03: Reject build-tool flags that inject arbitrary runners, MSBuild events,
+        // external manifests/projects, or init scripts outside the trusted workspace.
+        let has_unsafe_build_flag = parts.iter().skip(1).any(|p| {
+            matches!(
+                p.as_str(),
+                "--config"
+                    | "--manifest-path"
+                    | "-exec"
+                    | "--exec"
+                    | "--prefix"
+                    | "--init-script"
+                    | "-i"
+                    | "--build-file"
+                    | "-b"
+                    | "-f"
+                    | "--file"
+                    | "--property"
+                    | "-o"
+                    | "--confcutdir"
+                    | "--rootdir"
+                    | "-c"
+            ) || p.starts_with("--config=")
+                || p.starts_with("--manifest-path=")
+                || p.starts_with("-exec=")
+                || p.starts_with("--exec=")
+                || p.starts_with("--prefix=")
+                || p.starts_with("--init-script=")
+                || p.starts_with("--build-file=")
+                || p.starts_with("-p:")
+                || p.starts_with("/p:")
+                || p.starts_with("--property:")
+                || p.starts_with("--property=")
+                || p.starts_with("/property:")
+                || p.contains("..")
+        });
+        if has_unsafe_build_flag {
             return false;
+        }
+        // Reject absolute or root-relative paths (Windows drive, UNC, or POSIX `/...` under wsl_bwrap/docker)
+        // outside project_dir passed as positional args (e.g., `pytest /tmp/evil.py`, `dotnet build C:\evil\x.csproj`)
+        for arg in parts.iter().skip(1) {
+            if !arg.starts_with('-')
+                && (std::path::Path::new(arg).is_absolute()
+                    || arg.starts_with('/')
+                    || arg.starts_with('\\'))
+                && !self.path_inside_project(arg)
+            {
+                return false;
+            }
         }
         match bin {
             "cargo" => matches!(
@@ -496,46 +548,64 @@ impl GuardrailConfig {
             .strip_suffix(".exe")
             .unwrap_or(&first_low);
 
-        // Find the script file argument (reject inline code execution flags like -c / -e / -EncodedCommand)
+        // Audit-03: Strict flag allowlist before the script argument (blocks PowerShell flag
+        // abbreviations like `-co`/`-enco` and Node/Python preload flags like `-r`/`--require`/`--import`).
         let script_arg: Option<&str> = match first_bin {
             "powershell" | "pwsh" => {
                 let mut i = 1usize;
                 let mut found = None;
+                let mut expect_ep_value = false;
                 while i < tokens.len() {
                     let t = tokens[i].trim_matches(['"', '\'']);
                     let tl = t.to_ascii_lowercase();
-                    if matches!(
-                        tl.as_str(),
-                        "-c" | "-command" | "-e" | "-ec" | "-enc" | "-encodedcommand"
-                    ) {
+                    if expect_ep_value {
+                        if matches!(
+                            tl.as_str(),
+                            "bypass" | "remotesigned" | "unrestricted" | "allsigned" | "default"
+                        ) {
+                            expect_ep_value = false;
+                            i += 1;
+                            continue;
+                        }
                         return false;
                     }
                     if matches!(tl.as_str(), "-f" | "-file") {
                         found = tokens.get(i + 1).map(|s| s.trim_matches(['"', '\'']));
                         break;
                     }
-                    if !tl.starts_with('-') && tl.ends_with(".ps1") {
+                    if matches!(tl.as_str(), "-executionpolicy" | "-ep") {
+                        expect_ep_value = true;
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        tl.as_str(),
+                        "-noprofile" | "-nop" | "-noninteractive" | "-noni" | "-nologo"
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    if tl.starts_with('-') || tl.starts_with('/') {
+                        return false;
+                    }
+                    if tl.ends_with(".ps1") {
                         found = Some(t);
                         break;
                     }
-                    i += 1;
+                    return false;
                 }
                 found
             }
             "bash" | "sh" | "node" | "python" | "python3" => {
-                let mut found = None;
-                for tok in tokens.iter().skip(1) {
-                    let t = tok.trim_matches(['"', '\'']);
-                    let tl = t.to_ascii_lowercase();
-                    if matches!(tl.as_str(), "-c" | "-e" | "--eval" | "-p" | "-m") {
-                        return false;
-                    }
-                    if !tl.starts_with('-') {
-                        found = Some(t);
-                        break;
-                    }
+                // Fail-closed: no interpreter flags (e.g. `-c`, `-e`, `-r`, `--require`, `--import`, `-m`)
+                // may precede the workspace script in auto-approved preset mode.
+                let Some(first_arg) = tokens.get(1).map(|s| s.trim_matches(['"', '\''])) else {
+                    return false;
+                };
+                if first_arg.starts_with('-') {
+                    return false;
                 }
-                found
+                Some(first_arg)
             }
             _ => Some(tokens[0].trim_matches(['"', '\''])),
         };
@@ -608,11 +678,37 @@ impl GuardrailConfig {
         let lower_cmd = cmd.to_ascii_lowercase();
         let has_dangerous_exec_flag = lower_cmd.split_whitespace().any(|tok| {
             let t = tok.trim_matches(['"', '\'']);
-            matches!(t, "--pre" | "--config" | "-c" | "--exec" | "--ext-diff" | "--upload-pack")
-                || t.starts_with("--pre=")
+            matches!(
+                t,
+                "--pre"
+                    | "--config"
+                    | "-c"
+                    | "--exec"
+                    | "-exec"
+                    | "-execdir"
+                    | "--exec-path"
+                    | "--ext-diff"
+                    | "--upload-pack"
+                    | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--init-script"
+                    | "--manifest-path"
+            ) || t.starts_with("--pre=")
                 || t.starts_with("--config=")
                 || t.starts_with("--exec=")
+                || t.starts_with("-exec=")
+                || t.starts_with("--exec-path=")
                 || t.starts_with("--upload-pack=")
+                || t.starts_with("--require=")
+                || t.starts_with("--import=")
+                || t.starts_with("--loader=")
+                || t.starts_with("--init-script=")
+                || t.starts_with("--manifest-path=")
+                || t.starts_with("-p:")
+                || t.starts_with("/p:")
+                || t.starts_with("--property:")
+                || t.starts_with("--property=")
                 || t.contains("core.pager")
                 || t.contains("core.sshcommand")
                 || t.contains("core.fsmonitor")
@@ -2591,6 +2687,91 @@ mod tests {
             g.is_scoped_build_or_script_allowed("cargo test", Some(&base_tmp.to_string_lossy())).is_none(),
             "build outside project_dir must be rejected"
         );
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn audit03_workspace_presets_and_allowlist_block_flag_rce_and_unset_project_dir() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "hermes-audit03-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let proj = base_tmp.join("repo");
+        let scripts = proj.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let ok_ps1 = scripts.join("verify.ps1");
+        let ok_js = scripts.join("verify.mjs");
+        std::fs::write(&ok_ps1, "Write-Host ok\n").unwrap();
+        std::fs::write(&ok_js, "console.log('ok');\n").unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+
+        // Fail-closed when project_dir is unset
+        let mut cfgs_no_proj = HashMap::new();
+        cfgs_no_proj.insert("permissions.allow_workspace_builds".into(), "true".into());
+        cfgs_no_proj.insert("permissions.allow_workspace_scripts".into(), "true".into());
+        let g_no_proj = GuardrailConfig::from_configs(&cfgs_no_proj);
+        assert!(!g_no_proj.is_workspace_build_command("cargo test", Some(&proj_str)));
+
+        let mut cfgs = cfgs_no_proj;
+        cfgs.insert("terminal.cwd".into(), proj_str.clone());
+        cfgs.insert(
+            "permissions.command_allowlist".into(),
+            "cargo test, go test, dotnet build, find, node".into(),
+        );
+        let g = GuardrailConfig::from_configs(&cfgs);
+
+        // Legitimate invocations still succeed
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed(
+                r"powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1",
+                Some(&proj_str)
+            ),
+            Some("workspace_script")
+        );
+        assert_eq!(
+            g.is_scoped_build_or_script_allowed(r"node .\scripts\verify.mjs", Some(&proj_str)),
+            Some("workspace_script")
+        );
+
+        // Audit-03: MSBuild property RCE, Go -exec RCE, external manifests/prefixes/init-scripts,
+        // PowerShell abbreviated flags, and Node preload flags MUST fail closed
+        for evil in [
+            "dotnet build /p:PreBuildEvent=calc.exe",
+            "dotnet build -p:PreBuildEvent=calc.exe",
+            "dotnet build --property:PreBuildEvent=calc.exe",
+            "go test -exec /bin/sh ./...",
+            "cargo test --manifest-path /tmp/evil/Cargo.toml",
+            "gradle build --init-script /tmp/evil.gradle",
+            "gradle build -I /tmp/evil.gradle",
+            "mvn -f /tmp/evil/pom.xml test",
+            "npm run build --prefix /tmp/evil",
+            "pytest /tmp/evil_test.py",
+            r"powershell -co .\scripts\verify.ps1",
+            r"powershell -enco SQBFAFgA",
+            r"node -r /tmp/evil.js .\scripts\verify.mjs",
+            r"node --import /tmp/evil.mjs .\scripts\verify.mjs",
+            r"python3 -m http.server",
+        ] {
+            assert!(
+                g.is_scoped_build_or_script_allowed(evil, Some(&proj_str)).is_none(),
+                "Audit-03: evil command must fail closed in workspace preset: {evil}"
+            );
+        }
+
+        for evil_allow in [
+            "dotnet build /p:PreBuildEvent=calc.exe",
+            "go test -exec /bin/sh",
+            "find . -exec id {}",
+            "cargo test --manifest-path /tmp/Cargo.toml",
+            "node --require /tmp/evil.js app.js",
+        ] {
+            assert!(
+                !g.is_allowlisted(evil_allow),
+                "Audit-03: flag-RCE command must NEVER match allowlist: {evil_allow}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

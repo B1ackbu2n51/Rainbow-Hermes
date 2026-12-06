@@ -1409,6 +1409,29 @@ use hermes_types::{Message, Role, ToolCall};
     }
 
     #[test]
+    fn fork_session_shares_frozen_system_prompt_and_todos_for_kv_cache_prefix_reuse() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s_kv_src", "chat", Some("qwen4-35b-a3b"))?;
+        db.freeze_session_system_prompt("s_kv_src", "FROZEN_KV_SYSTEM_PROMPT_V1")?;
+        let r1 = db.append_message("s_kv_src", &msg("m1", Role::User, "erste Frage"))?;
+        let _r2 = db.append_message("s_kv_src", &msg("m2", Role::Assistant, "erste Antwort"))?;
+        let _todo_id = db.todo_add("s_kv_src", "Geteilter Task")?;
+
+        let (copied, _) =
+            db.fork_session_with_options("s_kv_src", "s_kv_branch", Some(r1), None, None)?;
+        assert_eq!(copied, 1);
+        assert_eq!(
+            db.get_session_system_prompt("s_kv_branch")?.as_deref(),
+            Some("FROZEN_KV_SYSTEM_PROMPT_V1"),
+            "branched session must inherit parent frozen system_prompt for KV-cache prefix reuse"
+        );
+        let branch_todos = db.todo_list("s_kv_branch")?;
+        assert_eq!(branch_todos.len(), 1);
+        assert_eq!(branch_todos[0].text, "Geteilter Task");
+        Ok(())
+    }
+
+    #[test]
     fn delivery_ledger_roundtrip_and_failure_status() -> Result<()> {
         let db = StateDb::open_in_memory()?;
         let d_fail = db.record_platform_delivery("telegram", "chat-1", Some("u-1"), "msg1")?;
@@ -1708,6 +1731,26 @@ use hermes_types::{Message, Role, ToolCall};
         assert_eq!(ver_after_direct, 0);
         assert!(!table_has_column(&conn, "sessions", "pinned")?);
         conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
+        Ok(())
+    }
+
+    #[test]
+    fn audit07_refresh_session_system_prompt_overwrites_stale_frozen_prompt() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s-refresh-sys", "desktop", Some("qwen4-35b-a3b"))?;
+        db.freeze_session_system_prompt("s-refresh-sys", "Windows PowerShell prompt v1")?;
+        // Normal freeze must NOT overwrite an already-frozen prompt
+        db.freeze_session_system_prompt("s-refresh-sys", "Different prompt v2")?;
+        assert_eq!(
+            db.get_session_system_prompt("s-refresh-sys")?.as_deref(),
+            Some("Windows PowerShell prompt v1")
+        );
+        // Explicit refresh MUST replace an incompatible frozen snapshot cleanly
+        db.refresh_session_system_prompt("s-refresh-sys", "WSL2 Bubblewrap prompt v2")?;
+        assert_eq!(
+            db.get_session_system_prompt("s-refresh-sys")?.as_deref(),
+            Some("WSL2 Bubblewrap prompt v2")
+        );
         Ok(())
     }
 }

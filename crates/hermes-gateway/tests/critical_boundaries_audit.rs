@@ -2181,10 +2181,98 @@ fn attack_chain_c_http_config_blocks_all_audit_remediation_security_keys() {
         "plugins.sandbox.backend",
         "plugins.sandbox.allow_network",
         "plugins.sandbox.max_memory_mb",
+        "security.allow_session_live_lease",
+        "sessions.export_dir",
     ] {
         assert!(
             AppState::is_http_blocked_config_key(key),
             "Audit security key '{key}' MUST be blocked against HTTP/WS mutation"
         );
     }
+}
+
+/// Audit-01 / Audit-06 / Audit-09: Alle neuen Endpoints seit v0.4.4 (Export-Save/Open-Dir,
+/// Live-Lease, Live-Promote, Effective Security, Analytics Optimization) verlangen Authentifizierung,
+/// `sessions.export_dir` ist per HTTP gesperrt und `live-promote` blockiert Destruktiv-/Credential-Befehle.
+#[tokio::test]
+async fn audit_v044_to_v047_new_endpoints_enforce_auth_export_confinement_and_live_promote_guards() {
+    let (state, db) = make_state();
+    let tok = "audit-v047-boundary-token";
+    db.set_config("gateway.token", tok).unwrap();
+    db.set_config("gateway.require_loopback_token", "true")
+        .unwrap();
+    db.create_session("s-audit-47", "desktop", Some("qwen4-35b-a3b"))
+        .unwrap();
+    let (base, handle) = spawn_loopback_gateway(state).await;
+    let client = no_redirect_client();
+
+    // 1. All new routes MUST return 401 without bearer token
+    for (method, path) in [
+        ("GET", "/api/security/effective"),
+        ("GET", "/api/analytics/optimization"),
+        ("GET", "/api/sessions/s-audit-47/live-lease"),
+        ("POST", "/api/sessions/s-audit-47/live-lease"),
+        ("POST", "/api/sessions/s-audit-47/live-promote"),
+        ("POST", "/api/sessions/s-audit-47/export/save"),
+        ("POST", "/api/sessions/export/open-dir"),
+    ] {
+        let req = match method {
+            "POST" => client
+                .post(format!("{base}{path}"))
+                .json(&json!({})),
+            _ => client.get(format!("{base}{path}")),
+        };
+        let resp = req.send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "Audit-09: {method} {path} must reject unauthenticated callers with 401"
+        );
+    }
+
+    // 2. Audit-01: HTTP POST /api/config must refuse mutating `sessions.export_dir`
+    let cfg_resp = client
+        .post(format!("{base}/api/config"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "key": "sessions.export_dir",
+            "value": r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cfg_body: Value = cfg_resp.json().await.unwrap();
+    assert_eq!(cfg_body["ok"], false, "sessions.export_dir must be HTTP-blocked: {cfg_body}");
+    assert!(db.get_config("sessions.export_dir").unwrap().is_none());
+
+    // 3. Audit-06: live-promote rejects missing human_confirmed, >16KiB cmd, and credential dump
+    let no_confirm = client
+        .post(format!("{base}/api/sessions/s-audit-47/live-promote"))
+        .bearer_auth(tok)
+        .json(&json!({ "cmd": "whoami", "human_confirmed": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
+
+    let huge_cmd = "a".repeat(20_000);
+    let oversized = client
+        .post(format!("{base}/api/sessions/s-audit-47/live-promote"))
+        .bearer_auth(tok)
+        .json(&json!({ "cmd": huge_cmd, "human_confirmed": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+
+    let cred_dump = client
+        .post(format!("{base}/api/sessions/s-audit-47/live-promote"))
+        .bearer_auth(tok)
+        .json(&json!({ "cmd": "cmdkey /list", "human_confirmed": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cred_dump.status(), StatusCode::FORBIDDEN);
+
+    handle.abort();
 }

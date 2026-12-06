@@ -1441,6 +1441,258 @@ pub async fn sessions_export_handler(
     }
 }
 
+fn is_unsafe_export_dir(path_str: &str, guardrails: &hermes_tools::GuardrailConfig) -> bool {
+    if path_str.contains("..") || path_str.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if guardrails.path_blocked(path_str) {
+        return true;
+    }
+    let norm = path_str.replace('\\', "/").to_ascii_lowercase();
+    let sensitive_fragments = [
+        "/start menu/programs/startup",
+        "/autostart",
+        "/.ssh",
+        "/windows/system32",
+        "/windows/syswow64",
+        "/program files",
+        "/etc/",
+        "/usr/",
+    ];
+    if norm == "/etc" || norm == "/usr" || sensitive_fragments.iter().any(|f| norm.contains(f)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path_str) {
+        let canon_s = canon.to_string_lossy();
+        if guardrails.path_blocked(&canon_s) {
+            return true;
+        }
+        let canon_norm = canon_s.replace('\\', "/").to_ascii_lowercase();
+        if sensitive_fragments.iter().any(|f| canon_norm.contains(f)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_chat_export_dir(db: &hermes_state::StateDb) -> std::path::PathBuf {
+    let configs = db.get_all_configs().unwrap_or_default();
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+    if let Some(custom) = configs.get("sessions.export_dir") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && !is_unsafe_export_dir(trimmed, &guardrails) {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    if let Some(h) = home {
+        let downloads = h.join("Downloads");
+        if downloads.is_dir() {
+            return downloads.join("Rainbow-Hermes-Exports");
+        }
+    }
+    hermes_state::StateDb::state_root_dir().join("exports")
+}
+
+fn sanitize_export_filename(raw: &str, fallback_ext: &str) -> String {
+    let safe_ext = match fallback_ext.trim().to_ascii_lowercase().as_str() {
+        "html" => "html",
+        "json" => "json",
+        _ => "md",
+    };
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' | ',' | ';'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return format!("hermes-chat.{safe_ext}");
+    }
+    let stem = std::path::Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .unwrap_or("hermes-chat");
+    format!("{stem}.{safe_ext}")
+}
+
+/// POST /api/sessions/{id}/export/save?format=md|html|json — schreibt den Export direkt in den
+/// bekannten Export-Ordner (`Downloads\Rainbow-Hermes-Exports` bzw. `sessions.export_dir`) und liefert den echten Zielpfad.
+pub async fn sessions_export_save_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<SessionExportQuery>,
+) -> Json<Value> {
+    let fmt = q.format.unwrap_or_else(|| "md".to_string());
+    let opts = SessionExportOptions {
+        format: fmt.clone(),
+        include_tools: q.include_tools.unwrap_or(true),
+        include_reasoning: q.include_reasoning.unwrap_or(true),
+        redact: q.redact.unwrap_or(true),
+    };
+    let db = state.db.current();
+    let exported = match build_session_export(&db, &id, &opts) {
+        Ok(val) => val,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    let content = exported["content"].as_str().unwrap_or("");
+    let ext = exported["format"].as_str().unwrap_or("md");
+    let safe_name = sanitize_export_filename(exported["filename"].as_str().unwrap_or(""), ext);
+    let export_dir = resolve_chat_export_dir(&db);
+    if let Err(e) = std::fs::create_dir_all(&export_dir) {
+        return Json(json!({
+            "ok": false,
+            "error": format!("Export-Ordner konnte nicht erstellt werden ({}): {e}", export_dir.display())
+        }));
+    }
+    let dir_canon = match std::fs::canonicalize(&export_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Export-Ordner konnte nicht aufgelöst werden: {e}")
+            }));
+        }
+    };
+    let stem = std::path::Path::new(&safe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hermes-chat");
+    let file_ext = std::path::Path::new(&safe_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or(ext);
+    let mut final_name = safe_name.clone();
+    let mut target_path = dir_canon.join(&final_name);
+    let mut suffix = 2u32;
+    while (target_path.exists() || std::fs::symlink_metadata(&target_path).is_ok()) && suffix < 10_000 {
+        final_name = format!("{stem}-{suffix}.{file_ext}");
+        target_path = dir_canon.join(&final_name);
+        suffix += 1;
+    }
+    if target_path.parent() != Some(dir_canon.as_path())
+        || std::fs::symlink_metadata(&target_path).is_ok()
+    {
+        return Json(json!({
+            "ok": false,
+            "error": "Export-Zielpfad verletzt Verzeichnis-Eingrenzung oder existiert bereits."
+        }));
+    }
+    if let Err(e) = std::fs::write(&target_path, content.as_bytes()) {
+        return Json(json!({
+            "ok": false,
+            "error": format!("Export konnte nicht geschrieben werden ({}): {e}", target_path.display())
+        }));
+    }
+    let display_path = export_dir.join(&final_name);
+    Json(json!({
+        "ok": true,
+        "format": ext,
+        "session_id": id,
+        "filename": final_name,
+        "saved_path": display_path.to_string_lossy(),
+        "export_dir": export_dir.to_string_lossy(),
+        "bytes": content.len(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ExportOpenDirReq {
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+/// POST /api/sessions/export/open-dir — öffnet ausschließlich den konfigurierten Export-Ordner
+/// (oder markiert eine verifizierte Datei darin) im System-Dateimanager (kein beliebiger Host-Pfad).
+pub async fn sessions_export_open_dir_handler(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Json<Value> {
+    let req: ExportOpenDirReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ExportOpenDirReq::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let db = state.db.current();
+    let export_dir = resolve_chat_export_dir(&db);
+    if let Err(e) = std::fs::create_dir_all(&export_dir) {
+        return Json(json!({ "ok": false, "error": format!("Export-Ordner nicht verfügbar: {e}") }));
+    }
+    let dir_canon = match std::fs::canonicalize(&export_dir) {
+        Ok(p) => p,
+        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
+    };
+    let selected_file = req
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains(['/', '\\', '\0', ',', ';'])
+                && !s.chars().any(|c| c.is_control())
+                && !s.contains("..")
+        })
+        .and_then(|fname| {
+            let cand = dir_canon.join(fname);
+            std::fs::canonicalize(&cand)
+                .ok()
+                .filter(|c| c.is_file() && c.parent() == Some(dir_canon.as_path()))
+        });
+
+    #[cfg(target_os = "windows")]
+    let spawn_res = {
+        let strip_unc = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy().to_string();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if let Some(ref file) = selected_file {
+            cmd.arg(format!("/select,{}", strip_unc(file)));
+        } else {
+            cmd.arg(strip_unc(&dir_canon));
+        }
+        cmd.spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let spawn_res = {
+        let mut cmd = std::process::Command::new("open");
+        if let Some(ref file) = selected_file {
+            cmd.arg("-R").arg(file);
+        } else {
+            cmd.arg(&dir_canon);
+        }
+        cmd.spawn()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open").arg(&dir_canon).spawn();
+
+    match spawn_res {
+        Ok(_) => Json(json!({
+            "ok": true,
+            "export_dir": export_dir.to_string_lossy(),
+            "selected_file": selected_file.as_ref().map(|p| p.to_string_lossy().to_string()),
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": format!("Dateimanager konnte nicht gestartet werden: {e}"),
+            "export_dir": export_dir.to_string_lossy(),
+        })),
+    }
+}
+
 /// POST /api/sessions/import {path} — Sessions aus einer anderen state.db importieren.
 pub async fn sessions_import_handler(
     State(state): State<AppState>,
@@ -2098,5 +2350,35 @@ mod tests {
         assert_eq!(opt["ok"], true);
         assert!(opt["report"].as_str().unwrap().contains("SQLite optimiert"));
         assert!(opt["report"].as_str().unwrap().contains("FTS5"));
+    }
+
+    #[test]
+    fn audit01_export_dir_and_filename_reject_unsafe_targets_and_metachars() {
+        let db = StateDb::open_in_memory().unwrap();
+        for unsafe_dir in [
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+            r"C:\Windows\System32",
+            r"C:\Users\alice\.ssh",
+            "/etc/cron.d",
+            r"C:\safe\..\Windows",
+        ] {
+            db.set_config("sessions.export_dir", unsafe_dir).unwrap();
+            let resolved = resolve_chat_export_dir(&db);
+            assert_ne!(
+                resolved,
+                std::path::PathBuf::from(unsafe_dir),
+                "Audit-01: unsafe sessions.export_dir '{unsafe_dir}' must fall back to default"
+            );
+        }
+
+        assert_eq!(
+            sanitize_export_filename("evil,name;cmd.exe", "md"),
+            "evilnamecmd.md"
+        );
+        assert_eq!(
+            sanitize_export_filename("../../secret.bat", "json"),
+            "secret.json"
+        );
+        assert_eq!(sanitize_export_filename("...\0\n", "html"), "hermes-chat.html");
     }
 }

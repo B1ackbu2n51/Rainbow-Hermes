@@ -1,17 +1,17 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.6` | **Git SHA:** `41709825a7` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.7` | **Git SHA:** `630dacc8b8` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5741`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5748`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
 |---|---:|
 | `adversarial_redteam_suite` | 77 |
 | `alignment_gate` | 3 |
-| `critical_boundaries_audit` | 82 |
+| `critical_boundaries_audit` | 83 |
 | `memory_and_multiagent_reliability_suite` | 13 |
 | `prompt_guard_unit` | 28 |
 | `security_fuzz_differential_redteam_suite` | 20 |
@@ -23,7 +23,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `716` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `765` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -65,25 +65,25 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1025 |
+| `hermes-agent` | 1026 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 91 |
-| `hermes-gateway` | 1051 |
+| `hermes-gateway` | 1053 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 571 |
 | `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
-| `hermes-providers` | 340 |
+| `hermes-providers` | 341 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 243 |
+| `hermes-state` | 245 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1054 |
+| `hermes-tools` | 1055 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11837` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `55` | **Checked Files:** `284`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `57` | **Checked Files:** `284`

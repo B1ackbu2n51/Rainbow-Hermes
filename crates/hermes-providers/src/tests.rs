@@ -499,6 +499,68 @@ mod tests {
         assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], false);
     }
 
+    #[tokio::test]
+    async fn qwen4_local_reasoning_options_match_gguf_template_and_preserve_thinking_kv_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (effort, expected_effort, expected_enable) in [
+            (Some(ReasoningEffort::None), Some("off"), Some(false)),
+            (Some(ReasoningEffort::Low), Some("low"), None),
+            (Some(ReasoningEffort::Medium), Some("high"), None),
+            (Some(ReasoningEffort::High), Some("high"), None),
+            (None, None, None),
+        ] {
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+            let cap = captured.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = req_str.split_once("\r\n\r\n") {
+                    *cap.lock().unwrap() = serde_json::from_str::<Value>(body_str.trim()).ok();
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            let provider = InferenceProvider::new(format!("http://127.0.0.1:{port}/v1"), None);
+            let _ = provider
+                .chat_completion_stream_with_options(
+                    "qwen4-35b-a3b",
+                    &[json!({"role":"user","content":"hi"})],
+                    None,
+                    InferenceOptions {
+                        reasoning_effort: effort,
+                        ..Default::default()
+                    },
+                    StreamCallbacks::default(),
+                )
+                .await
+                .unwrap();
+            let sent = captured.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                sent.get("reasoning_effort").and_then(|v| v.as_str()),
+                expected_effort,
+                "qwen4 reasoning_effort mismatch for {effort:?}: {sent}"
+            );
+            assert_eq!(
+                sent["chat_template_kwargs"].get("enable_thinking").and_then(|v| v.as_bool()),
+                expected_enable,
+                "qwen4 enable_thinking mismatch for {effort:?}: {sent}"
+            );
+            assert_eq!(
+                sent["chat_template_kwargs"]["preserve_thinking"], true,
+                "qwen4 must explicitly keep preserve_thinking=true for multi-turn KV-cache: {sent}"
+            );
+        }
+    }
+
     #[test]
     fn normalize_openai_messages_enforces_single_leading_system() {
         let msgs = vec![

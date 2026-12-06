@@ -242,16 +242,22 @@ mod tests {
 
     #[test]
     fn list_catalog_marks_uninstalled() {
-        let views = list_catalog().unwrap();
-        assert_eq!(views.len(), 66);
-        // Fresh config: nothing installed unless the local mcp.json already has it.
-        for v in &views {
-            if v.installed {
-                // If installed, enabled must reflect the config entry.
-                let cfg = McpManager::load_config();
-                assert_eq!(v.enabled, cfg.mcp_servers.get(&v.name).is_some_and(|s| s.enabled));
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        crate::test_env::with_var("RUSTY_HERMES_HOME", tmp.path(), || {
+            let views = list_catalog().unwrap();
+            assert_eq!(views.len(), 66);
+            // Fresh isolated config: nothing from the remote catalog is pre-installed.
+            let cfg = McpManager::load_config();
+            for v in &views {
+                if v.installed {
+                    assert_eq!(
+                        v.enabled,
+                        cfg.mcp_servers.get(&v.name).is_some_and(|s| s.enabled)
+                    );
+                }
             }
-        }
+        });
     }
 
     #[test]

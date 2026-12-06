@@ -416,6 +416,23 @@ async function exportActiveSession(format, sessionIdOverride) {
         ? rawFmt
         : (rawFmt === 'markdown' ? 'md' : 'md');
     try {
+        // Primär: direkt im lokalen Export-Ordner speichern, damit der volle Pfad sichtbar & per Explorer öffenbar ist.
+        const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}`, {
+            method: 'POST'
+        });
+        const saved = await saveRes.json().catch(() => null);
+        if (saveRes.ok && saved && saved.ok && saved.saved_path) {
+            window.__lastExportedFilename = saved.filename || '';
+            window.__lastExportedPath = saved.saved_path;
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(`📥 Export gespeichert: ${saved.saved_path}`, { showOpenExport: true });
+            }
+            if (typeof showToast === 'function') {
+                showToast(`📥 Gespeichert in ${saved.export_dir || 'Downloads'}`);
+            }
+            return;
+        }
+        // Fallback (z. B. reiner Remote-Browser): klassischer Blob-Download
         const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}`);
         const d = await r.json();
         if (!d.ok) {
@@ -434,9 +451,29 @@ async function exportActiveSession(format, sessionIdOverride) {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1500);
-        if (typeof showButterbarNotice === 'function') showButterbarNotice(`📥 ${t('export_saved')}: ${a.download}`);
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(`📥 ${t('export_saved')}: ${a.download} (Browser-Download-Ordner)`);
     } catch (e) {
         if (typeof showButterbarNotice === 'function') showButterbarNotice('Export-Fehler: ' + (e.message || e));
+    }
+}
+
+async function openLastExportDir() {
+    try {
+        const res = await fetch(`${API_BASE}/api/sessions/export/open-dir`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: window.__lastExportedFilename || null })
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.ok) {
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice('Export-Ordner konnte nicht geöffnet werden: ' + (d.error || ('HTTP ' + res.status)));
+            }
+        }
+    } catch (e) {
+        if (typeof showButterbarNotice === 'function') {
+            showButterbarNotice('Export-Ordner-Fehler: ' + (e.message || e));
+        }
     }
 }
 
@@ -463,7 +500,9 @@ async function forkActiveSession(customTitle) {
             if (typeof loadSessions === 'function') await loadSessions();
             if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
             const title = d.title || bodyObj.title || d.session_id;
-            showToast(`⑂ ${t('fork_toast_done')}: ${title}`);
+            const copied = Number(d.copied_messages || 0);
+            const cntSuffix = copied > 0 ? ` (${copied} Nachrichten geteilt)` : '';
+            showToast(`⑂ ${t('fork_toast_done')}: ${title}${cntSuffix}`);
             return d;
         }
         if (typeof showButterbarNotice === 'function') {
@@ -496,7 +535,9 @@ async function forkFromMessageBtn(btn) {
         if (d && d.ok && d.session_id) {
             if (typeof loadSessions === 'function') await loadSessions();
             if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
-            showToast(`⑂ ${t('fork_from_msg_toast')}`);
+            const copied = Number(d.copied_messages || 0);
+            const cntSuffix = copied > 0 ? ` (${copied} Nachrichten geteilt)` : '';
+            showToast(`⑂ ${t('fork_from_msg_toast')}${cntSuffix}`);
             return d;
         }
         if (typeof showButterbarNotice === 'function') {
@@ -746,7 +787,9 @@ async function ctxMenuAction(action) {
                 if (typeof loadSessions === 'function') await loadSessions();
                 if (typeof switchNav === 'function') switchNav('chat');
                 if (typeof selectSession === 'function') selectSession(d.session_id, null, { inNewTab: true });
-                showToast('🌿 Branch erstellt: ' + (d.title || d.session_id));
+                const copied = Number(d.copied_messages || 0);
+                const cntSuffix = copied > 0 ? ` (${copied} Nachrichten geteilt)` : '';
+                showToast('🌿 Branch erstellt: ' + (d.title || d.session_id) + cntSuffix);
             }
             else showButterbarNotice('Branch fehlgeschlagen: ' + (d.error || '?'));
             return;
@@ -1262,26 +1305,898 @@ async function sendSessionInboxFromPanel() {
 }
 window.sendSessionInboxFromPanel = sendSessionInboxFromPanel;
 
-// ── Onboarding / Tips (4.5) ───────────────────────
-const ONBOARDING_STEPS = [
-    { title: '👋 Willkommen bei Rainbow Hermes', text: 'Dies ist dein Agent-Desktop: Chat, Sessions, Skills, Bots und Automation in einer nativen Rust-Anwendung.' },
-    { title: '💬 Chat & Sessions', text: 'Links siehst du deine Sessions. Oben kannst du Modell, Profil und Layout wechseln. Mit Ctrl+K öffnest du die Command Palette.' },
-    { title: '🤖 Agents', text: 'Das Agents-Panel zeigt Subagenten (Delegation) live pro Session.' },
-    { title: '🔐 Freigabemodus & Sandbox-Isolation', text: 'Smart Approval fragt bei riskanten Befehlen nach und erklärt dir vorab verständlich, was der Befehl tut. Unter Windows schützt der RH-001 Manual-Floor unisolierte Shell-Aufrufe — für stärkere Isolation nutze WSL2 Bubblewrap (wsl_bwrap) oder Docker per CLI.' },
-    { title: '🛡️ Prompt Guard 2 & Stage-2 Shield', text: 'Externe Web-, E-Mail-, Browser- und MCP-Daten werden lokal in Rust durch Stage-2 Shield und Llama Prompt Guard 2 geprüft. Im Profil "strict" greift automatisches Fail-Closed.' },
-    { title: '📊 Effektive Sicherheitslage & Live-Sync', text: 'Unter Einstellungen → Sicherheit → „Effektive Sicherheitslage“ sowie im Command Center siehst du jederzeit alle aktiven Schutzgrenzen, Toolsets, Build-/Skript-Freigaben und Session-Patterns synchron auf einen Blick.' },
-    { title: '⚡ Quick Entry & Suche', text: 'Ctrl+Shift+Space öffnet den Quick Entry für schnelle Prompts. 🔎 durchsucht alle Chat-Nachrichten (FTS5). Rechtsklick auf eine Message bietet Copy / Rewind / Branch / Delete.' },
+// ── Interaktiver Sicherheits- & Setup-Onboarding-Assistent (Phase 4/5) ──
+const WIZARD_STEPS = [
+    { id: 'system', short: '1. System & Modell', title: '🖥️ Schritt 1/5 — System, Modell & Arbeitsbereich', subtitle: 'Prüft Gateway, erkannte Inferenz-Server, Standardmodell und Projektordner.' },
+    { id: 'sandbox', short: '2. Sandbox & Profil', title: '📦 Schritt 2/5 — Sandbox-Isolation & Zero-Trust-Profil', subtitle: 'Zeigt ehrliche OS-/Namespace-Isolation, RH-001 Manual-Floor und CLI-Hardening-Befehle.' },
+    { id: 'shield', short: '3. Guard & Secrets', title: '🛡️ Schritt 3/5 — Prompt Guard 2, Stage-2 & Secrets', subtitle: 'Lädt lokale Prompt-Guard-2-Gewichte per 1-Klick und verschlüsselt API-Keys/Vault at-rest.' },
+    { id: 'approvals', short: '4. Freigaben', title: '⚖️ Schritt 4/5 — Freigaben, Guardrails & Build-Rechte', subtitle: 'Konfiguriert Smart Approval, Build-/Skript-Rechte, Destruktiv- & Loop-Schutz.' },
+    { id: 'cache', short: '5. KV-Cache & Start', title: '⚡ Schritt 5/5 — KV-Cache, Compaction & Einsatzbereitschaft', subtitle: 'Optimiert Prefix-Cache & Fazit-Compaction und übernimmt alle Parameter in SQLite.' },
 ];
-let onboardingStep = 0;
-function showOnboarding() { onboardingStep = 0; renderOnboardingStep(); const ov = document.getElementById('onboarding-overlay'); if (ov) ov.style.display = 'block'; }
-function renderOnboardingStep() {
-    const s = ONBOARDING_STEPS[onboardingStep]; if (!s) return;
-    document.getElementById('onboarding-title').textContent = s.title;
-    document.getElementById('onboarding-text').textContent = s.text;
-    document.getElementById('onboarding-next-btn').textContent = onboardingStep === ONBOARDING_STEPS.length - 1 ? 'Fertig ✔' : 'Weiter →';
+
+const WIZARD_DEFAULTS = {
+    'model': '',
+    'LMSTUDIO_BASE_URL': 'http://127.0.0.1:1234/v1',
+    'OLLAMA_BASE_URL': 'http://127.0.0.1:11434/v1',
+    'sessions.default_path': 'C:\\AI',
+    'permissions.sandbox_max_memory_mb': '2048',
+    'permissions.sandbox_max_processes': '64',
+    'checkpoints.enabled': 'true',
+    'security.redact_secrets': 'true',
+    'permissions.redact_api_keys': 'true',
+    'permissions.redact_passwords': 'true',
+    'security.enforce_fresh_deps': 'true',
+    'permissions.approval_mode': 'smart (kritische Aktionen)',
+    'permissions.auto_approve_readonly': 'true',
+    'permissions.allow_workspace_builds': 'false',
+    'permissions.allow_workspace_scripts': 'false',
+    'permissions.prevent_destructive': 'true',
+    'permissions.stagnation_detection': 'true',
+    'permissions.loop_recovery_attempts': '3',
+    'permissions.allow_localhost': 'true',
+    'permissions.allow_lan': 'true',
+    'browser.allow_private_urls': 'true',
+    'permissions.command_allowlist': 'git status, git diff, cargo check, cargo test, dir, ls, pwd',
+    'agent.freeze_session_system_prompt': 'true',
+    'agent.kv_cache_affinity': 'true',
+    'agent.kv_slots': '1',
+    'compression.enabled': 'true',
+    'compression.mode': 'fazit',
+    'compression.max_active_tokens': '65536',
+    'agent.reasoning_effort': 'medium',
+    'memory.memory_enabled': 'true',
+    'memory.auto_extract': 'true',
+};
+
+const wizardState = {
+    step: 0,
+    loading: false,
+    saving: false,
+    live: {
+        config: {},
+        cwd: { cwd: '', exists: false },
+        backends: [],
+        effective: {},
+        sandbox: {},
+        promptGuard: {},
+        secrets: {},
+    },
+    draft: {},
+    cwdDraft: '',
+    dirtyKeys: new Set(),
+};
+
+function wizardEscAttr(v) {
+    return escapeHtml(String(v ?? '')).replace(/`/g, '&#96;');
 }
-function nextOnboardingStep() { if (onboardingStep < ONBOARDING_STEPS.length - 1) { onboardingStep++; renderOnboardingStep(); } else closeOnboarding(); }
-function closeOnboarding() { const ov = document.getElementById('onboarding-overlay'); if (ov) ov.style.display = 'none'; localStorage.setItem('hermes_onboarded', '1'); }
+
+function wizardBool(key) {
+    const raw = wizardState.draft[key] !== undefined ? wizardState.draft[key] : WIZARD_DEFAULTS[key];
+    if (typeof raw === 'boolean') return raw;
+    const s = String(raw ?? '').trim().toLowerCase();
+    return s !== 'false' && s !== '0' && s !== 'off' && s !== '';
+}
+
+function wizardVal(key) {
+    if (wizardState.draft[key] !== undefined && wizardState.draft[key] !== null) {
+        return String(wizardState.draft[key]);
+    }
+    return String(WIZARD_DEFAULTS[key] ?? '');
+}
+
+function wizardInitDraftFromConfig(cfg) {
+    const map = (cfg && typeof cfg === 'object') ? cfg : {};
+    for (const [k, defVal] of Object.entries(WIZARD_DEFAULTS)) {
+        if (wizardState.dirtyKeys.has(k)) continue;
+        let v = map[k];
+        if ((v === undefined || v === null || String(v).trim() === '') && k === 'model') {
+            v = map['model.default'] || (typeof currentSelectedModel === 'string' ? currentSelectedModel : '');
+        }
+        if ((v === undefined || v === null || String(v).trim() === '') && k === 'permissions.approval_mode') {
+            const rawAp = map['security.approval_mode'] || map['approvals.mode'];
+            if (rawAp && window.HermesStatusMetrics && typeof window.HermesStatusMetrics.approvalModeToSettingsValue === 'function') {
+                v = window.HermesStatusMetrics.approvalModeToSettingsValue(window.HermesStatusMetrics.normalizeApprovalMode(rawAp));
+            }
+        }
+        if (v === undefined || v === null || (String(v).trim() === '' && defVal !== '')) {
+            wizardState.draft[k] = defVal;
+        } else {
+            wizardState.draft[k] = String(v);
+        }
+    }
+    if (!wizardState.dirtyKeys.has('terminal.cwd')) {
+        wizardState.cwdDraft = String((wizardState.live.cwd && wizardState.live.cwd.cwd) || map['terminal.cwd'] || '');
+    }
+}
+
+async function wizardFetchJsonSafe(path) {
+    try {
+        const res = await fetch(`${API_BASE}${path}`, { cache: 'no-store' });
+        if (!res.ok) return {};
+        return await res.json().catch(() => ({}));
+    } catch {
+        return {};
+    }
+}
+
+function wizardFindPgModel(pgStatus, variantId) {
+    const st = (pgStatus && pgStatus.status) ? pgStatus.status : (pgStatus || {});
+    const list = Array.isArray(st.models) ? st.models : [];
+    const found = list.find((m) => String(m.variant || '').toLowerCase() === variantId);
+    if (found) {
+        return { installed: Boolean(found.installed), sizeBytes: Number(found.weights_bytes || 0), path: found.path || '' };
+    }
+    const leg = st[`installed_${variantId}`] || {};
+    return { installed: Boolean(leg.installed), sizeBytes: Number(leg.size_bytes || leg.weights_bytes || 0), path: leg.dir || leg.path || '' };
+}
+
+function wizardCollectModels() {
+    const seen = new Set();
+    const list = [];
+    const add = (id, tag) => {
+        const clean = String(id || '').trim();
+        if (!clean || seen.has(clean)) return;
+        seen.add(clean);
+        list.push({ id: clean, tag: tag || '' });
+    };
+    for (const b of (wizardState.live.backends || [])) {
+        if (b && b.active_model) add(b.active_model, `${b.name || 'Lokal'} · aktiv`);
+        if (b && Array.isArray(b.models)) {
+            for (const m of b.models) {
+                const mid = typeof m === 'string' ? m : (m && (m.id || m.name));
+                if (mid) add(mid, b.name || 'Lokal');
+            }
+        }
+    }
+    if (typeof AVAILABLE_MODELS !== 'undefined' && Array.isArray(AVAILABLE_MODELS)) {
+        for (const m of AVAILABLE_MODELS) {
+            const mid = typeof m === 'string' ? m : (m && (m.id || m.name));
+            if (mid) add(mid, 'Erkannt');
+        }
+    }
+    const cur = wizardVal('model').trim();
+    if (cur) add(cur, 'Konfiguriert');
+    return list;
+}
+
+function wizardComputeReadiness() {
+    const eff = wizardState.live.effective || {};
+    const sb = wizardState.live.sandbox || {};
+    const sec = wizardState.live.secrets || {};
+    const pgSt = (wizardState.live.promptGuard && wizardState.live.promptGuard.status) || wizardState.live.promptGuard || {};
+    const m86 = wizardFindPgModel(wizardState.live.promptGuard, '86m');
+    const m22 = wizardFindPgModel(wizardState.live.promptGuard, '22m');
+    const anyPgModel = m86.installed || m22.installed;
+    const onlineBackends = (wizardState.live.backends || []).filter((b) => b && b.online);
+    const modelChosen = wizardVal('model').trim().length > 0;
+    const cwdOk = Boolean(wizardState.live.cwd && wizardState.live.cwd.exists && wizardState.cwdDraft.trim().length > 0);
+    const fsIso = Boolean(sb.filesystem_namespace_isolated);
+    const netIso = Boolean(sb.network_namespace_isolated);
+    const winFloor = Boolean(eff.windows_os_manual_floor);
+    const stage2 = sb.untrusted_stage2_enabled !== undefined ? Boolean(sb.untrusted_stage2_enabled) : Boolean(eff.stage2_enabled !== false);
+    const failClosed = Boolean(sb.prompt_guard_fail_closed || eff.prompt_guard_fail_closed);
+    const plaintextCount = Number(sec.plaintext_sensitive_keys || 0) + Number(sec.plaintext_vault_items || 0);
+    const secretsEncrypted = Boolean(sec.enabled) && plaintextCount === 0;
+    const guardrailsSafe = wizardBool('permissions.prevent_destructive') && wizardBool('permissions.stagnation_detection');
+    const kvOptimal = wizardBool('agent.freeze_session_system_prompt') && wizardBool('agent.kv_cache_affinity') && wizardVal('compression.mode') === 'fazit';
+
+    return {
+        system: {
+            level: modelChosen && cwdOk ? 'green' : (modelChosen || onlineBackends.length > 0 ? 'amber' : 'red'),
+            label: 'System, Modell & Arbeitsbereich',
+            detail: `${modelChosen ? wizardVal('model') : 'Kein Modell gewählt'} · ${onlineBackends.length} lokale Server online · CWD ${cwdOk ? 'OK' : 'prüfen'}`,
+        },
+        sandbox: {
+            level: (fsIso && netIso) ? 'green' : (winFloor ? 'amber' : 'red'),
+            label: 'Sandbox & Sicherheitsprofil',
+            detail: `Backend ${eff.sandbox_backend || sb.sandbox_backend || 'os'} · Profil ${eff.security_profile || 'standard'}${winFloor ? ' · RH-001 Manual-Floor aktiv' : ''}`,
+        },
+        shield: {
+            level: (stage2 && anyPgModel && secretsEncrypted) ? 'green' : (stage2 ? 'amber' : 'red'),
+            label: 'Prompt Guard 2, Stage-2 & Secrets',
+            detail: `PG2: ${anyPgModel ? (m86.installed ? '86M' : '22M') : 'nicht geladen'}${failClosed ? ' (Fail-Closed)' : ''} · Secrets: ${secretsEncrypted ? 'verschlüsselt' : `${plaintextCount} Klartext`}`,
+        },
+        approvals: {
+            level: (eff.yolo_mode) ? 'red' : (guardrailsSafe ? 'green' : 'amber'),
+            label: 'Freigaben & Guardrails',
+            detail: `Modus: ${wizardVal('permissions.approval_mode')} · Destruktiv-Block: ${wizardBool('permissions.prevent_destructive') ? 'An' : 'Aus'} · Builds: ${wizardBool('permissions.allow_workspace_builds') ? 'An' : 'Aus'}`,
+        },
+        cache: {
+            level: kvOptimal ? 'green' : 'amber',
+            label: 'KV-Cache & Fazit-Compaction',
+            detail: `Freeze: ${wizardBool('agent.freeze_session_system_prompt') ? 'An' : 'Aus'} · Modus: ${wizardVal('compression.mode')} · Deckel: ${Number(wizardVal('compression.max_active_tokens') || 0) > 0 ? `${wizardVal('compression.max_active_tokens')} tok` : 'Aus'}`,
+        },
+    };
+}
+
+async function wizardRefreshLiveData() {
+    wizardState.loading = true;
+    renderOnboardingStep();
+    const [cfg, cwd, backendsData, effective, sandbox, promptGuard, secrets] = await Promise.all([
+        wizardFetchJsonSafe('/api/config'),
+        wizardFetchJsonSafe('/api/system/cwd'),
+        wizardFetchJsonSafe('/api/lm-monitor/backends'),
+        wizardFetchJsonSafe('/api/security/effective'),
+        wizardFetchJsonSafe('/api/security/sandbox-status'),
+        wizardFetchJsonSafe('/api/security/prompt-guard/status'),
+        wizardFetchJsonSafe('/api/security/secrets/status'),
+    ]);
+    wizardState.live = {
+        config: cfg || {},
+        cwd: cwd || {},
+        backends: Array.isArray(backendsData && backendsData.backends) ? backendsData.backends : [],
+        effective: effective || {},
+        sandbox: sandbox || {},
+        promptGuard: promptGuard || {},
+        secrets: secrets || {},
+    };
+    wizardInitDraftFromConfig(wizardState.live.config);
+    // Erstes erreichbares Modell vorschlagen, falls bisher kein Modell gespeichert ist
+    if (!wizardVal('model').trim()) {
+        const models = wizardCollectModels();
+        if (models.length > 0) {
+            wizardState.draft['model'] = models[0].id;
+            wizardState.dirtyKeys.add('model');
+        }
+    }
+    wizardState.loading = false;
+    renderOnboardingStep();
+}
+
+function wizardRenderCliRow(cmd, label) {
+    return `
+        <div class="wizard-cli-row">
+            <div style="min-width:0; flex:1;">
+                ${label ? `<div style="font-size:0.7rem; color:var(--text-secondary); margin-bottom:2px;">${escapeHtml(label)}</div>` : ''}
+                <code class="wizard-cli-code">${escapeHtml(cmd)}</code>
+            </div>
+            <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 9px; flex-shrink:0;" data-cli-cmd="${wizardEscAttr(cmd)}" data-on-click="wizardCopyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+        </div>
+    `;
+}
+
+function wizardRenderToggle(key, label, hint) {
+    const checked = wizardBool(key) ? 'checked' : '';
+    return `
+        <div class="wizard-row">
+            <div class="wizard-row-col">
+                <div class="wizard-label">${escapeHtml(label)}</div>
+                <div class="wizard-hint">${escapeHtml(hint)}</div>
+            </div>
+            <label class="switch">
+                <input type="checkbox" data-wiz-key="${wizardEscAttr(key)}" ${checked} data-on-change="wizardHandleControl(this)">
+                <span class="slider"></span>
+            </label>
+        </div>
+    `;
+}
+
+function wizardRenderStepContent(stepIdx, readiness) {
+    const eff = wizardState.live.effective || {};
+    const sb = wizardState.live.sandbox || {};
+    const sec = wizardState.live.secrets || {};
+    const cfg = wizardState.live.config || {};
+
+    if (stepIdx === 0) {
+        const models = wizardCollectModels();
+        const curModel = wizardVal('model').trim();
+        const backends = wizardState.live.backends || [];
+        const onlineList = backends.filter((b) => b && b.online);
+        const backendBadges = backends.length
+            ? backends.map((b) => `<span class="wizard-badge ${b.online ? 'green' : 'neutral'}">${b.online ? '●' : '○'} ${escapeHtml(b.name || b.url || 'Server')}</span>`).join(' ')
+            : '<span class="wizard-badge neutral">Kein lokaler Server erkannt (Cloud/API möglich)</span>';
+        const cwdOk = Boolean(wizardState.live.cwd && wizardState.live.cwd.exists);
+        const exportDirDisplay = (cfg['sessions.export_dir'] && cfg['sessions.export_dir'].trim())
+            ? cfg['sessions.export_dir'].trim()
+            : '%USERPROFILE%\\Downloads\\Rainbow-Hermes-Exports';
+        const modelOptions = models.map((m) => `<option value="${wizardEscAttr(m.id)}" ${m.id === curModel ? 'selected' : ''}>${escapeHtml(m.id)}${m.tag ? ` (${escapeHtml(m.tag)})` : ''}</option>`).join('');
+        return `
+            <div class="wizard-card level-${readiness.system.level}">
+                <div class="wizard-card-title">
+                    📡 Erkannte Inferenz-Backends
+                    <span class="wizard-badge ${onlineList.length > 0 ? 'green' : 'amber'}">${onlineList.length} lokal erreichbar</span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:0.35rem; align-items:center;">${backendBadges}</div>
+                <div class="wizard-row" style="margin-top:0.25rem;">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Standardmodell für neue Chats</div>
+                        <div class="wizard-hint">Wähle ein erkanntes Modell oder gib eine beliebige Provider-/Modell-ID ein.</div>
+                    </div>
+                    <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+                        ${models.length ? `<select class="input-select" data-wiz-key="model" data-on-change="wizardHandleControl(this)" style="max-width:240px;">${modelOptions}</select>` : ''}
+                        <input type="text" class="input-text" style="width:210px;" placeholder="z. B. qwen4-35b-a3b" value="${wizardEscAttr(curModel)}" data-wiz-key="model" data-on-input="wizardHandleControl(this)">
+                        <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px;" data-on-click="wizardRefreshLiveData()">🔍 Neu scannen</button>
+                    </div>
+                </div>
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">🔗 Lokale Server-Endpunkte (LM Studio &amp; Ollama)</div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">LM Studio Base URL</div>
+                        <input type="text" class="input-text" value="${wizardEscAttr(wizardVal('LMSTUDIO_BASE_URL'))}" data-wiz-key="LMSTUDIO_BASE_URL" data-on-input="wizardHandleControl(this)">
+                    </div>
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Ollama Base URL</div>
+                        <input type="text" class="input-text" value="${wizardEscAttr(wizardVal('OLLAMA_BASE_URL'))}" data-wiz-key="OLLAMA_BASE_URL" data-on-input="wizardHandleControl(this)">
+                    </div>
+                </div>
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">
+                    📁 Arbeitsbereich &amp; Chat-Export-Ordner
+                    <span class="wizard-badge ${cwdOk ? 'green' : 'amber'}">${cwdOk ? '✔ CWD existiert' : '⚠ Pfad prüfen'}</span>
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Aktives Arbeitsverzeichnis (<code>terminal.cwd</code>)</div>
+                        <div class="wizard-hint">Prüft automatisch gegen <code>blocked_paths</code> und Ordnerexistenz über <code>/api/system/cwd</code>.</div>
+                    </div>
+                    <div style="display:flex; gap:0.4rem; flex:1; min-width:240px;">
+                        <input type="text" id="wizard-cwd-input" class="input-text" style="flex:1;" value="${wizardEscAttr(wizardState.cwdDraft)}" data-wiz-key="terminal.cwd" data-on-input="wizardHandleControl(this)">
+                        <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="wizardSetCwd()">✔ Setzen</button>
+                    </div>
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Standard-Projektordner (<code>sessions.default_path</code>)</div>
+                    </div>
+                    <input type="text" class="input-text" style="width:240px;" value="${wizardEscAttr(wizardVal('sessions.default_path'))}" data-wiz-key="sessions.default_path" data-on-input="wizardHandleControl(this)">
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Chat-Export-Zielordner</div>
+                        <div class="wizard-hint"><code>${escapeHtml(exportDirDisplay)}</code> (Zero-Trust: eigener Pfad per CLI <code>sessions.export_dir</code>)</div>
+                    </div>
+                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="openLastExportDir()">📂 Ordner öffnen</button>
+                </div>
+            </div>
+        `;
+    }
+
+    if (stepIdx === 1) {
+        const backend = String(eff.sandbox_backend || sb.sandbox_backend || 'os');
+        const mode = String(eff.sandbox_mode || 'project');
+        const profile = String(eff.security_profile || 'standard');
+        const fsIso = Boolean(sb.filesystem_namespace_isolated);
+        const netIso = Boolean(sb.network_namespace_isolated);
+        const winFloor = Boolean(eff.windows_os_manual_floor);
+        const winWarn = String(sb.windows_standard_mode_warning || '').trim();
+        return `
+            <div class="wizard-card level-${readiness.sandbox.level}">
+                <div class="wizard-card-title">
+                    📦 Aktive Host- &amp; Sandbox-Isolation
+                    <span class="wizard-badge ${profile === 'strict' ? 'green' : 'amber'}">Profil: ${escapeHtml(profile)}</span>
+                    <span class="wizard-badge neutral">Backend: ${escapeHtml(backend)}</span>
+                    <span class="wizard-badge neutral">Modus: ${escapeHtml(mode)}</span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
+                    <span class="wizard-badge ${fsIso ? 'green' : 'amber'}">${fsIso ? '✔ FS-Namespace isoliert' : '⚠ Keine FS-Namespace-Isolation'}</span>
+                    <span class="wizard-badge ${netIso ? 'green' : 'amber'}">${netIso ? '✔ Netzwerk-Namespace isoliert' : '⚠ Keine Netzwerk-Isolation'}</span>
+                    ${winFloor ? '<span class="wizard-badge green">🔒 RH-001 Windows Manual-Floor aktiv</span>' : ''}
+                </div>
+                ${winWarn ? `<div class="wizard-hint" style="color:#fbbf24;">⚠ ${escapeHtml(winWarn)}</div>` : ''}
+                <div class="wizard-hint">Zero-Trust-Prinzip: Sandbox-Backend, Sandbox-Modus und Sicherheitsprofil sind bewusst nicht über HTTP/UI änderbar, damit kein kompromittierter Browser-Tab die Isolation aufweichen kann.</div>
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">⌨️ Zero-Trust CLI-Hardening (1-Klick kopieren)</div>
+                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend wsl_bwrap', 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)')}
+                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend docker', 'Docker-Container-Sandbox (vollständige Container-Isolation)')}
+                ${wizardRenderCliRow('rusty_hermes config set security.profile strict', 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, keine zeitlichen Live-Leases)')}
+                ${wizardRenderCliRow('rusty_hermes config set security.allow_session_live_lease true', 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen')}
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">⚙️ Ressourcen-Limits &amp; Rollback-Schutz (direkt speicherbar)</div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Max. RAM pro Kindprozess (MB)</div>
+                        <div class="wizard-hint">Schützt vor Speicher-Leaks (Standard: 2048 MB).</div>
+                    </div>
+                    <input type="number" min="0" step="256" class="input-text" style="width:120px;" value="${wizardEscAttr(wizardVal('permissions.sandbox_max_memory_mb'))}" data-wiz-key="permissions.sandbox_max_memory_mb" data-on-input="wizardHandleControl(this)">
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Max. gleichzeitige Kindprozesse (PIDs)</div>
+                        <div class="wizard-hint">Fork-Bomb-Schutz für Shell-Ausführungen (Standard: 64).</div>
+                    </div>
+                    <input type="number" min="4" max="512" class="input-text" style="width:120px;" value="${wizardEscAttr(wizardVal('permissions.sandbox_max_processes'))}" data-wiz-key="permissions.sandbox_max_processes" data-on-input="wizardHandleControl(this)">
+                </div>
+                ${wizardRenderToggle('checkpoints.enabled', 'Dateisystem-Checkpoints vor Schreibzugriffen', 'Erstellt automatische Rollback-Snapshots, sodass Änderungen jederzeit per Rewind rückgängig gemacht werden können.')}
+            </div>
+        `;
+    }
+
+    if (stepIdx === 2) {
+        const m86 = wizardFindPgModel(wizardState.live.promptGuard, '86m');
+        const m22 = wizardFindPgModel(wizardState.live.promptGuard, '22m');
+        const stage2 = sb.untrusted_stage2_enabled !== undefined ? Boolean(sb.untrusted_stage2_enabled) : Boolean(eff.stage2_enabled !== false);
+        const failClosed = Boolean(sb.prompt_guard_fail_closed || eff.prompt_guard_fail_closed);
+        const secBackend = String(sec.backend || 'OS Keyring / DPAPI / AEAD');
+        const encCount = Number(sec.encrypted_config_keys || 0) + Number(sec.encrypted_vault_items || 0);
+        const plainCount = Number(sec.plaintext_sensitive_keys || 0) + Number(sec.plaintext_vault_items || 0);
+        const secEnabled = Boolean(sec.enabled);
+        return `
+            <div class="wizard-card level-${m86.installed || m22.installed ? 'green' : 'amber'}">
+                <div class="wizard-card-title">
+                    🛡️ Llama Prompt Guard 2 (Candle DeBERTa-v2 in Rust) &amp; Stage-2 Shield
+                    <span class="wizard-badge ${stage2 ? 'green' : 'red'}">Stage-2: ${stage2 ? 'Aktiv' : 'Aus'}</span>
+                    <span class="wizard-badge ${failClosed ? 'green' : 'amber'}">${failClosed ? '🔒 Fail-Closed' : '⚠ Fail-Open (Notice)'}</span>
+                </div>
+                <div class="wizard-hint">Scannt externe Web-, E-Mail-, Browser- und MCP-Daten lokal auf Prompt-Injection, bevor sie im Kontext des Hauptmodells landen.</div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Prompt Guard 2 — 86M (Empfohlen, mehrsprachig)</div>
+                        <div class="wizard-hint">${m86.installed ? `✔ Installiert (${(m86.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~330 MB, öffentlicher Mirror ohne Token)'}</div>
+                    </div>
+                    <button type="button" class="btn-send" style="font-size:0.75rem; padding:0.35rem 0.8rem;" data-pg-variant="86m" data-on-click="wizardDownloadPromptGuard('86m', this)">${m86.installed ? '🔄 86M prüfen' : '⬇ 86M jetzt laden'}</button>
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Prompt Guard 2 — 22M (Kompakt &amp; schnell)</div>
+                        <div class="wizard-hint">${m22.installed ? `✔ Installiert (${(m22.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~86 MB, ideal für schnelle Scans)'}</div>
+                    </div>
+                    <button type="button" class="btn-outline" style="font-size:0.75rem; padding:0.35rem 0.8rem;" data-pg-variant="22m" data-on-click="wizardDownloadPromptGuard('22m', this)">${m22.installed ? '🔄 22M prüfen' : '⬇ 22M jetzt laden'}</button>
+                </div>
+                ${!failClosed ? wizardRenderCliRow('rusty_hermes config set security.prompt_guard.fail_closed true', 'Optional: Fail-Closed auch im Standard-Profil aktivieren') : ''}
+            </div>
+            <div class="wizard-card level-${secEnabled && plainCount === 0 ? 'green' : 'amber'}">
+                <div class="wizard-card-title">
+                    🔐 At-Rest Secret-Verschlüsselung (${escapeHtml(secBackend)})
+                    <span class="wizard-badge ${secEnabled && plainCount === 0 ? 'green' : 'amber'}">${secEnabled ? `Aktiv · ${encCount} verschlüsselt` : 'Nicht migriert'}${plainCount > 0 ? ` · ${plainCount} Klartext` : ''}</span>
+                </div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-hint">Verschlüsselt gespeicherte API-Keys und Vault-Zugangsdaten atomar über ${escapeHtml(secBackend)}.</div>
+                    </div>
+                    <button type="button" class="btn-send" style="font-size:0.75rem; padding:0.35rem 0.8rem;" data-on-click="wizardMigrateSecrets(this)">${secEnabled && plainCount === 0 ? '✔ Neu prüfen' : '🔐 Secrets jetzt verschlüsseln'}</button>
+                </div>
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">🕵️ Secret-Maskierung &amp; CVE-Hygiene</div>
+                ${wizardRenderToggle('security.redact_secrets', 'Secrets vor Modell & Logs maskieren', 'Verhindert versehentliches Mitsenden erkannter Tokens, Passwörter und Schlüssel.')}
+                ${wizardRenderToggle('permissions.redact_api_keys', 'API-Keys & Bearer-Tokens maskieren', 'Erkennt sk-..., ghp_..., JWTs und Bearer-Header in Terminal-Ausgaben.')}
+                ${wizardRenderToggle('permissions.redact_passwords', 'Passwort-Flags in Befehlen maskieren', 'Maskiert -p, --password und Verbindungs-Passwörter in Audit-Logs.')}
+                ${wizardRenderToggle('security.enforce_fresh_deps', 'Aktuelle Versionen & CVE-Prüfhinweise', 'Weist den Agenten an, stabile Versionen zu prüfen und vor Updates nachzufragen.')}
+            </div>
+        `;
+    }
+
+    if (stepIdx === 3) {
+        const curMode = wizardVal('permissions.approval_mode');
+        const modeOpts = [
+            'smart (kritische Aktionen)',
+            'immer (jede Aktion)',
+            'vertrauenswürdig (nur Warnungen)',
+        ];
+        return `
+            <div class="wizard-card">
+                <div class="wizard-card-title">⚡ Schnell-Vorlagen (1-Klick füllt alle Schutzregeln)</div>
+                <div class="wizard-chip-row">
+                    <button type="button" class="wizard-chip" data-on-click="wizardApplyPreset('safe')">🛡️ Sicherer Standard (Empfohlen)</button>
+                    <button type="button" class="wizard-chip" data-on-click="wizardApplyPreset('dev')">🛠️ Entwickler-Preset (Builds + Skripte)</button>
+                    <button type="button" class="wizard-chip" data-on-click="wizardApplyPreset('strict')">🔒 Maximal streng (Immer fragen)</button>
+                </div>
+            </div>
+            <div class="wizard-card level-${readiness.approvals.level}">
+                <div class="wizard-card-title">⚖️ Freigabemodus &amp; Projekt-Automatisierung</div>
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Freigabemodus</div>
+                        <div class="wizard-hint">Steuert Rückfragen vor Shell-, Schreib- und Live-PC-Befehlen (synchron über Chat &amp; Command Center).</div>
+                    </div>
+                    <select class="input-select" data-wiz-key="permissions.approval_mode" data-on-change="wizardHandleControl(this)">
+                        ${modeOpts.map((opt) => `<option value="${wizardEscAttr(opt)}" ${curMode === opt ? 'selected' : ''}>${escapeHtml(opt)}</option>`).join('')}
+                    </select>
+                </div>
+                ${wizardRenderToggle('permissions.auto_approve_readonly', 'Leseoperationen automatisch erlauben', 'Dateien lesen, suchen und git status/diff ohne Rückfrage.')}
+                ${wizardRenderToggle('permissions.allow_workspace_builds', 'Projekt-Builds & Tests automatisch erlauben', 'Unverkettete cargo build/test/clippy, npm run build/test, dotnet test, pytest im Projektordner (mit Audit-Log).')}
+                ${wizardRenderToggle('permissions.allow_workspace_scripts', 'Projekt-Skripte (./scripts/*, ./build*.ps1) erlauben', 'Unverkettete Skripte innerhalb des Projektordners ohne Symlink-Ausbruch (mit Audit-Log).')}
+            </div>
+            <div class="wizard-card">
+                <div class="wizard-card-title">🧱 Guardrails, Loop-Schutz &amp; Netzwerk</div>
+                ${wizardRenderToggle('permissions.prevent_destructive', 'Zerstörerische Befehle blockieren', 'Blockiert rm -rf, del /f /s /q, format, diskpart — gilt auch bei aktivem Live-PC-Modus.')}
+                ${wizardRenderToggle('permissions.stagnation_detection', 'Loop- & Stagnations-Schutz', 'Erkennt identische Fehler- und Ping-Pong-Schleifen und lenkt den Agenten automatisch um.')}
+                <div class="wizard-row">
+                    <div class="wizard-row-col">
+                        <div class="wizard-label">Automatische Loop-Umlenkungen vor Stopp</div>
+                    </div>
+                    <input type="number" min="0" max="10" class="input-text" style="width:90px;" value="${wizardEscAttr(wizardVal('permissions.loop_recovery_attempts'))}" data-wiz-key="permissions.loop_recovery_attempts" data-on-input="wizardHandleControl(this)">
+                </div>
+                ${wizardRenderToggle('permissions.allow_localhost', 'Localhost & Loopback erlauben (:1234, :8080, :11434)', 'Wichtig für lokale Dev-Server, LM Studio und Ollama.')}
+                ${wizardRenderToggle('permissions.allow_lan', 'LAN-Zugriff erlauben (192.168.*, 10.*)', 'Für lokale Modelle oder Dienste im eigenen Netzwerk.')}
+                ${wizardRenderToggle('browser.allow_private_urls', 'Browser-Zugriff auf lokale Webserver erlauben', 'Damit das Browser-Tool deine lokalen Web-Apps testen kann.')}
+                <div class="wizard-row-col" style="margin-top:0.2rem;">
+                    <div class="wizard-label">Befehls-Whitelist (Kommasepariert)</div>
+                    <input type="text" class="input-text" value="${wizardEscAttr(wizardVal('permissions.command_allowlist'))}" data-wiz-key="permissions.command_allowlist" data-on-input="wizardHandleControl(this)">
+                </div>
+            </div>
+        `;
+    }
+
+    // Step 4 (index 4): KV-Cache, Compaction & Readiness Summary
+    const maxTok = Number(wizardVal('compression.max_active_tokens') || 0);
+    const compMode = wizardVal('compression.mode');
+    const effEffort = wizardVal('agent.reasoning_effort');
+    const readinessItems = [readiness.system, readiness.sandbox, readiness.shield, readiness.approvals, readiness.cache];
+    return `
+        <div class="wizard-card level-${readiness.cache.level}">
+            <div class="wizard-card-title">⚡ KV-Cache-Stabilität &amp; Fazit-Compaction</div>
+            ${wizardRenderToggle('agent.freeze_session_system_prompt', 'System-Prompt pro Session einfrieren (KV-Cache)', 'Hält den Prompt-Präfix über alle Turns byte-identisch — maximale KV-Cache-Trefferquote in LM Studio, Anthropic, OpenAI & Gemini.')}
+            ${wizardRenderToggle('agent.kv_cache_affinity', 'KV-/Prompt-Cache Slot-Affinität', 'Bindet jede Session deterministisch per prompt_cache_key / cache_prompt an denselben Cache-Slot.')}
+            <div class="wizard-row">
+                <div class="wizard-row-col">
+                    <div class="wizard-label">Parallele KV-Slots am lokalen Server (<code>agent.kv_slots</code>)</div>
+                    <div class="wizard-hint">Standard 1; bei llama.cpp / LM Studio mit parallelen Slots z. B. 2–4 für mehrere gleichzeitige Sessions.</div>
+                </div>
+                <input type="number" min="1" max="16" class="input-text" style="width:90px;" value="${wizardEscAttr(wizardVal('agent.kv_slots'))}" data-wiz-key="agent.kv_slots" data-on-input="wizardHandleControl(this)">
+            </div>
+            ${wizardRenderToggle('compression.enabled', 'Automatische Kontext-Komprimierung', 'Verhindert Kontext-Überlauf und VRAM-Spill bei langen Sessions.')}
+            <div class="wizard-row">
+                <div class="wizard-row-col">
+                    <div class="wizard-label">Komprimierungs-Modus</div>
+                    <div class="wizard-hint"><code>fazit</code> fasst nur sichtbare Antworten zwischen Denkblöcken zusammen (ohne alte &lt;think&gt;-Blöcke).</div>
+                </div>
+                <select class="input-select" data-wiz-key="compression.mode" data-on-change="wizardHandleControl(this)">
+                    <option value="fazit" ${compMode === 'fazit' ? 'selected' : ''}>fazit (Empfohlen)</option>
+                    <option value="checkpoint" ${compMode === 'checkpoint' ? 'selected' : ''}>checkpoint (Klassisch)</option>
+                </select>
+            </div>
+            <div class="wizard-row">
+                <div class="wizard-row-col">
+                    <div class="wizard-label">VRAM-Schutzdeckel (<code>compression.max_active_tokens</code>)</div>
+                    <div class="wizard-hint">Begrenzt aktive Tokens bei 1M-Modellen, damit der KV-Cache lokal im VRAM bleibt (0 = Aus).</div>
+                    <div class="wizard-chip-row" style="margin-top:0.25rem;">
+                        ${[0, 32768, 65536, 98304, 131072].map((n) => `<button type="button" class="wizard-chip ${maxTok === n ? 'active' : ''}" data-max-tok="${n}" data-on-click="wizardSetMaxTokens(this.dataset.maxTok)">${n === 0 ? 'Aus (0)' : `${Math.round(n / 1024)}k${n === 65536 ? ' ★' : ''}`}</button>`).join('')}
+                    </div>
+                </div>
+                <input type="number" min="0" step="4096" class="input-text" style="width:115px;" value="${wizardEscAttr(wizardVal('compression.max_active_tokens'))}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
+            </div>
+            <div class="wizard-row">
+                <div class="wizard-row-col">
+                    <div class="wizard-label">Standard-Denktiefe (<code>agent.reasoning_effort</code>)</div>
+                </div>
+                <select class="input-select" data-wiz-key="agent.reasoning_effort" data-on-change="wizardHandleControl(this)">
+                    ${['none', 'low', 'medium', 'high'].map((opt) => `<option value="${opt}" ${effEffort === opt ? 'selected' : ''}>${opt}</option>`).join('')}
+                </select>
+            </div>
+            ${wizardRenderToggle('memory.memory_enabled', 'Dauerhaftes Gedächtnis (MEMORY.md / USER.md)', 'Merkt sich projektübergreifende Präferenzen und Erkenntnisse.')}
+            ${wizardRenderToggle('memory.auto_extract', 'Automatischer Memory-Extraktor', 'Extrahiert relevante Fakten nach Chat-Turns im Hintergrund (schützt lokale/LAN KV-Caches automatisch).')}
+        </div>
+        <div class="wizard-card">
+            <div class="wizard-card-title">✅ Einsatzbereitschafts-Check (Live-Zusammenfassung)</div>
+            <div class="wizard-readiness-grid">
+                ${readinessItems.map((it) => `
+                    <div class="wizard-readiness-item">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem;">
+                            <span style="font-size:0.76rem; font-weight:700; color:var(--text-primary);">${escapeHtml(it.label)}</span>
+                            <span class="wizard-badge ${it.level}">${it.level === 'green' ? '✔ Bereit' : (it.level === 'amber' ? '⚠ Hinweis' : '✖ Offen')}</span>
+                        </div>
+                        <div class="wizard-hint" style="font-size:0.7rem;">${escapeHtml(it.detail)}</div>
+                    </div>
+                `).join('')}
+            </div>
+            <div class="wizard-hint">Klicke unten auf <b>„💾 Einstellungen übernehmen &amp; starten“</b>, um alle ausgefüllten Parameter dauerhaft in SQLite zu speichern.</div>
+        </div>
+    `;
+}
+
+function renderOnboardingStep() {
+    const stepMeta = WIZARD_STEPS[wizardState.step] || WIZARD_STEPS[0];
+    const titleEl = document.getElementById('onboarding-title');
+    const subEl = document.getElementById('onboarding-text');
+    const stepperEl = document.getElementById('onboarding-stepper');
+    const bodyEl = document.getElementById('onboarding-body');
+    const prevBtn = document.getElementById('onboarding-prev-btn');
+    const nextBtn = document.getElementById('onboarding-next-btn');
+    const dirtyEl = document.getElementById('onboarding-dirty-hint');
+    if (!bodyEl) return;
+
+    if (titleEl) titleEl.textContent = stepMeta.title;
+    if (subEl) subEl.textContent = stepMeta.subtitle;
+
+    const readiness = wizardComputeReadiness();
+    const stepReadiness = [readiness.system, readiness.sandbox, readiness.shield, readiness.approvals, readiness.cache];
+
+    if (stepperEl) {
+        stepperEl.innerHTML = WIZARD_STEPS.map((st, idx) => {
+            const stLevel = (stepReadiness[idx] && stepReadiness[idx].level) || 'neutral';
+            const cls = idx === wizardState.step ? 'active' : (stLevel === 'green' ? 'ready' : '');
+            return `<button type="button" class="onboarding-step-pill ${cls}" data-wiz-step="${idx}" data-on-click="wizardGoStep(this.dataset.wizStep)"><span class="onboarding-step-dot ${stLevel}"></span>${escapeHtml(st.short)}</button>`;
+        }).join('');
+    }
+
+    if (wizardState.loading) {
+        bodyEl.innerHTML = '<div class="wizard-card"><div class="wizard-card-title">⏳ Lade Live-Status, Modelle &amp; Sicherheitskonfiguration vom Gateway…</div></div>';
+    } else {
+        bodyEl.innerHTML = wizardRenderStepContent(wizardState.step, readiness);
+    }
+
+    if (prevBtn) prevBtn.style.display = wizardState.step > 0 ? 'inline-flex' : 'none';
+    if (nextBtn) {
+        nextBtn.disabled = wizardState.saving;
+        nextBtn.textContent = wizardState.saving
+            ? '⏳ Speichere…'
+            : (wizardState.step === WIZARD_STEPS.length - 1 ? '💾 Einstellungen übernehmen & starten' : 'Weiter →');
+    }
+    if (dirtyEl) {
+        const cnt = wizardState.dirtyKeys.size;
+        dirtyEl.textContent = cnt > 0 ? `${cnt} Änderung${cnt === 1 ? '' : 'en'} vorgemerkt` : '';
+    }
+}
+
+function showOnboarding() {
+    wizardState.step = 0;
+    wizardState.dirtyKeys.clear();
+    const ov = document.getElementById('onboarding-overlay');
+    if (ov) ov.style.display = 'flex';
+    wizardRefreshLiveData();
+}
+
+function wizardGoStep(idx) {
+    const n = Number(idx);
+    if (!Number.isFinite(n)) return;
+    wizardState.step = Math.max(0, Math.min(WIZARD_STEPS.length - 1, Math.trunc(n)));
+    renderOnboardingStep();
+}
+
+function wizardPrevStep() {
+    if (wizardState.step > 0) {
+        wizardState.step--;
+        renderOnboardingStep();
+    }
+}
+
+async function wizardNextStep() {
+    if (wizardState.step < WIZARD_STEPS.length - 1) {
+        wizardState.step++;
+        renderOnboardingStep();
+    } else {
+        await wizardSaveAndFinish();
+    }
+}
+const nextOnboardingStep = wizardNextStep;
+
+function wizardHandleControl(el) {
+    if (!el || !el.dataset || !el.dataset.wizKey) return;
+    const key = el.dataset.wizKey;
+    const val = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : String(el.value ?? '');
+    if (key === 'terminal.cwd') {
+        wizardState.cwdDraft = val;
+    } else {
+        wizardState.draft[key] = val;
+    }
+    wizardState.dirtyKeys.add(key);
+    const bodyEl = document.getElementById('onboarding-body');
+    if (bodyEl && (key === 'model' || key === 'compression.max_active_tokens')) {
+        bodyEl.querySelectorAll(`[data-wiz-key="${key}"]`).forEach((peer) => {
+            if (peer !== el && peer.value !== val) peer.value = val;
+        });
+    }
+    const dirtyEl = document.getElementById('onboarding-dirty-hint');
+    if (dirtyEl) {
+        const cnt = wizardState.dirtyKeys.size;
+        dirtyEl.textContent = cnt > 0 ? `${cnt} Änderung${cnt === 1 ? '' : 'en'} vorgemerkt` : '';
+    }
+}
+
+function wizardSetMaxTokens(val) {
+    const n = Math.max(0, Number(val) || 0);
+    wizardState.draft['compression.max_active_tokens'] = String(n);
+    wizardState.dirtyKeys.add('compression.max_active_tokens');
+    renderOnboardingStep();
+}
+
+function wizardApplyPreset(preset) {
+    const presets = {
+        safe: {
+            'permissions.approval_mode': 'smart (kritische Aktionen)',
+            'permissions.auto_approve_readonly': 'true',
+            'permissions.allow_workspace_builds': 'false',
+            'permissions.allow_workspace_scripts': 'false',
+            'permissions.prevent_destructive': 'true',
+            'permissions.stagnation_detection': 'true',
+            'permissions.loop_recovery_attempts': '3',
+        },
+        dev: {
+            'permissions.approval_mode': 'smart (kritische Aktionen)',
+            'permissions.auto_approve_readonly': 'true',
+            'permissions.allow_workspace_builds': 'true',
+            'permissions.allow_workspace_scripts': 'true',
+            'permissions.prevent_destructive': 'true',
+            'permissions.stagnation_detection': 'true',
+            'permissions.loop_recovery_attempts': '3',
+        },
+        strict: {
+            'permissions.approval_mode': 'immer (jede Aktion)',
+            'permissions.auto_approve_readonly': 'false',
+            'permissions.allow_workspace_builds': 'false',
+            'permissions.allow_workspace_scripts': 'false',
+            'permissions.prevent_destructive': 'true',
+            'permissions.stagnation_detection': 'true',
+            'permissions.loop_recovery_attempts': '2',
+        },
+    };
+    const chosen = presets[preset];
+    if (!chosen) return;
+    for (const [k, v] of Object.entries(chosen)) {
+        wizardState.draft[k] = v;
+        wizardState.dirtyKeys.add(k);
+    }
+    renderOnboardingStep();
+    if (typeof showButterbarNotice === 'function') {
+        showButterbarNotice(`✔ Vorlage „${preset}“ übernommen — zum Speichern abschließen.`);
+    }
+}
+
+async function wizardSetCwd() {
+    const target = String(wizardState.cwdDraft || '').trim();
+    if (!target) {
+        showButterbarNotice('⚠ Bitte einen gültigen Verzeichnispfad eingeben.');
+        return;
+    }
+    try {
+        const res = await fetch(`${API_BASE}/api/system/cwd`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cwd: target }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (d && d.ok) {
+            wizardState.live.cwd = { cwd: d.cwd || target, exists: true };
+            wizardState.cwdDraft = d.cwd || target;
+            wizardState.dirtyKeys.delete('terminal.cwd');
+            const sbCwd = document.getElementById('sb-cwd');
+            if (sbCwd) sbCwd.innerText = wizardState.cwdDraft;
+            showButterbarNotice(`✔ Arbeitsbereich gesetzt: ${wizardState.cwdDraft}`);
+            renderOnboardingStep();
+        } else {
+            showButterbarNotice(`⚠ ${(d && d.error) || 'Arbeitsbereich konnte nicht gesetzt werden.'}`);
+        }
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler beim Setzen des Arbeitsbereichs: ${e.message || e}`);
+    }
+}
+
+async function wizardDownloadPromptGuard(variant, btn) {
+    const v = String(variant || '86m').toLowerCase();
+    const orig = btn ? btn.textContent : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = `⏳ Lade ${v.toUpperCase()}…`;
+    }
+    showButterbarNotice(`⬇ Lade Llama Prompt Guard 2 (${v.toUpperCase()}) lokal herunter…`);
+    try {
+        const res = await fetch(`${API_BASE}/api/security/prompt-guard/download`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ variant: v }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (res.ok && d && d.ok) {
+            showButterbarNotice(`✔ Prompt Guard 2 (${v.toUpperCase()}) erfolgreich geladen!`);
+            await wizardRefreshLiveData();
+            return;
+        }
+        showButterbarNotice(`⚠ Prompt Guard Download fehlgeschlagen: ${(d && d.error) || ('HTTP ' + res.status)}`);
+    } catch (e) {
+        showButterbarNotice(`⚠ Download-Fehler: ${e.message || e}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = orig;
+        }
+    }
+}
+
+async function wizardMigrateSecrets(btn) {
+    const orig = btn ? btn.textContent : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Verschlüssele…';
+    }
+    try {
+        const res = await fetch(`${API_BASE}/api/security/secrets/migrate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ encrypt: true }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (res.ok && d && d.ok) {
+            showButterbarNotice(`🔐 Secrets at-rest verschlüsselt (${d.migrated ?? 0} Einträge migriert · ${d.backend || 'DPAPI/AEAD'}).`);
+            await wizardRefreshLiveData();
+            return;
+        }
+        showButterbarNotice(`⚠ Verschlüsselung fehlgeschlagen: ${(d && d.error) || ('HTTP ' + res.status)}`);
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler: ${e.message || e}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = orig;
+        }
+    }
+}
+
+function wizardCopyCli(cmd) {
+    if (!cmd) return;
+    if (window.HermesBackendHub && typeof window.HermesBackendHub.copyCli === 'function') {
+        window.HermesBackendHub.copyCli(cmd);
+        return;
+    }
+    if (typeof copyToClipboard === 'function') {
+        copyToClipboard(cmd);
+    } else if (navigator && navigator.clipboard) {
+        navigator.clipboard.writeText(cmd).catch(() => {});
+    }
+    showButterbarNotice(`📋 CLI-Befehl kopiert: ${cmd}`);
+}
+
+async function wizardSaveAndFinish() {
+    if (wizardState.saving) return;
+    wizardState.saving = true;
+    renderOnboardingStep();
+    let savedCount = 0;
+    const liveCfg = wizardState.live.config || {};
+    try {
+        if (wizardState.dirtyKeys.has('terminal.cwd') && wizardState.cwdDraft.trim()) {
+            await wizardSetCwd();
+        }
+        for (const [key, defVal] of Object.entries(WIZARD_DEFAULTS)) {
+            const val = wizardVal(key);
+            const curSaved = liveCfg[key];
+            const needsSave = wizardState.dirtyKeys.has(key)
+                || (curSaved === undefined && val !== '')
+                || (curSaved !== undefined && String(curSaved) !== String(val) && wizardState.dirtyKeys.has(key));
+            if (!needsSave) continue;
+            if (key === 'model' && !val.trim()) continue;
+            if (typeof saveConfigField === 'function') {
+                await saveConfigField(key, val, { silent: true });
+            } else {
+                await fetch(`${API_BASE}/api/config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ key, value: String(val) }),
+                });
+            }
+            savedCount++;
+        }
+        if (typeof loadSavedConfigs === 'function') {
+            await loadSavedConfigs();
+        }
+        if (window.HermesBackendHub && typeof window.HermesBackendHub.refreshEffectiveSecurityPanel === 'function') {
+            window.HermesBackendHub.refreshEffectiveSecurityPanel();
+        }
+        wizardState.dirtyKeys.clear();
+        closeOnboarding();
+        showButterbarNotice(`✔ Sicherheits- & Setup-Assistent abgeschlossen (${savedCount} Parameter in SQLite gespeichert).`);
+    } catch (e) {
+        showButterbarNotice(`⚠ Fehler beim Speichern der Setup-Parameter: ${e.message || e}`);
+    } finally {
+        wizardState.saving = false;
+    }
+}
+
+function closeOnboarding() {
+    const ov = document.getElementById('onboarding-overlay');
+    if (ov) ov.style.display = 'none';
+    localStorage.setItem('hermes_onboarded', '1');
+}
+
+window.showOnboarding = showOnboarding;
+window.closeOnboarding = closeOnboarding;
+window.nextOnboardingStep = nextOnboardingStep;
+window.wizardGoStep = wizardGoStep;
+window.wizardPrevStep = wizardPrevStep;
+window.wizardNextStep = wizardNextStep;
+window.wizardHandleControl = wizardHandleControl;
+window.wizardSetMaxTokens = wizardSetMaxTokens;
+window.wizardApplyPreset = wizardApplyPreset;
+window.wizardSetCwd = wizardSetCwd;
+window.wizardDownloadPromptGuard = wizardDownloadPromptGuard;
+window.wizardMigrateSecrets = wizardMigrateSecrets;
+window.wizardCopyCli = wizardCopyCli;
+window.wizardRefreshLiveData = wizardRefreshLiveData;
+window.wizardSaveAndFinish = wizardSaveAndFinish;
 
 // ── HUD Quick Entry (4.10) + WP-8.3a: Floating-HUD-Upgrades ───────────────────────
 function toggleHudQuickEntry() {
@@ -1694,6 +2609,8 @@ async function resetProviderHealth() {
                 if (typeof closeAllHeaderMenus === 'function') closeAllHeaderMenus();
                 const pm = document.getElementById('modal-profile-dialog');
                 if (pm && pm.classList.contains('open')) closeProfileModal();
+                const ob = document.getElementById('onboarding-overlay');
+                if (ob && ob.style.display !== 'none') closeOnboarding();
             }
             const hudMod = ((window.__configCache && window.__configCache['keybind.hud_modifier']) || 'Alt').toLowerCase();
             const hudModPressed = (hudMod === 'alt' && e.altKey && !e.ctrlKey && !e.metaKey)

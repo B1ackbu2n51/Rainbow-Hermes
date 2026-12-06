@@ -194,13 +194,14 @@
                                     <span class="badge-status" id="pg-effective-fail-closed-badge" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem; margin-left:0.35rem;">${escapeHtml(badge.text)}</span>
                                 </div>
                                 <div class="card-hint">
-                                    Im Profil <b>strict</b> ist Prompt Guard Fail-Closed direkt über die Einstellungen aktiv (ohne manuelles Bearbeiten von Konfigurationsdateien oder CLI). Im Profil <b>standard</b> greift der reguläre Schutz mit Hinweis bei Chunk-Limit.
+                                    Aktives Profil: <code>${escapeHtml(activeProfile)}</code> (Zero-Trust: Profilwechsel bewusst nur per CLI, damit kein Browser-Tab das Sicherheitsniveau absenken kann).
                                 </div>
                             </div>
-                            <select class="input-select" id="pg-security-profile-select" data-config-key="security.profile" data-on-change="saveConfigField('security.profile', this.value)">
-                                <option value="standard" ${activeProfile === 'standard' ? 'selected' : ''}>standard</option>
-                                <option value="strict" ${activeProfile === 'strict' ? 'selected' : ''}>strict (Fail-Closed)</option>
-                            </select>
+                            <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+                                <button type="button" class="btn-outline" style="font-size:0.75rem;" data-cli-cmd="rusty_hermes config set security.profile ${activeProfile === 'strict' ? 'standard' : 'strict'}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
+                                    📋 CLI: auf ${activeProfile === 'strict' ? 'standard' : 'strict'} stellen
+                                </button>
+                            </div>
                         </div>
                     </div>
                     <div id="pg-hub-inner-mount"></div>
@@ -3046,9 +3047,13 @@
         /* ==========================================================================
            10. BUTTERBAR, STATUSBAR TICKER & OVERLAYS ACTIONS
            ========================================================================== */
-        function showButterbarNotice(text) {
+        function showButterbarNotice(text, opts) {
             const bb = document.getElementById("butterbar");
             const lbl = document.getElementById("butterbar-text");
+            const expBtn = document.getElementById("butterbar-open-export-btn");
+            if (expBtn) {
+                expBtn.style.display = (opts && opts.showOpenExport) ? "inline-flex" : "none";
+            }
             if (bb && lbl) {
                 lbl.innerText = text;
                 bb.style.display = "flex";
