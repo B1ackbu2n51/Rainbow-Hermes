@@ -1165,7 +1165,7 @@
                     ? (isOllama ? 'local-ollama' : 'local-lmstudio')
                     : `lan-${isOllama ? 'ollama' : 'lmstudio'}${hostSlug ? '-' + hostSlug : ''}`);
             const ctxMeta = (typeof getModelContextMeta === 'function') ? getModelContextMeta(model) : null;
-            const ctxLen = (ctxMeta && (ctxMeta.max_context_length || ctxMeta.loaded_context_length))
+            const ctxLen = (ctxMeta && (ctxMeta.loaded_context_length || ctxMeta.max_context_length))
                 || (document.getElementById("ce-ctx")?.value || '').trim()
                 || '32768';
 

@@ -4994,3 +4994,212 @@ async fn long_horizon_30_step_agent_loop_recovers_from_errors_and_oscillation_an
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[tokio::test]
+async fn desktop_model_override_freezes_system_prompt_and_overflow_recovers_via_fazit_compaction() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Unit assertions for `overrides_preserve_frozen_system_prompt`
+    let mut benign = std::collections::HashMap::new();
+    benign.insert("model".to_string(), "qwen4-35b-a3b".to_string());
+    benign.insert("agent.reasoning_effort".to_string(), "high".to_string());
+    assert!(crate::turn_loop::overrides_preserve_frozen_system_prompt(&benign));
+
+    let mut prompt_shaping = benign.clone();
+    prompt_shaping.insert("toolset.terminal".to_string(), "false".to_string());
+    assert!(!crate::turn_loop::overrides_preserve_frozen_system_prompt(&prompt_shaping));
+
+    let mut cwd_override = std::collections::HashMap::new();
+    cwd_override.insert("terminal.cwd".to_string(), "/tmp/custom".to_string());
+    assert!(!crate::turn_loop::overrides_preserve_frozen_system_prompt(&cwd_override));
+
+    // 2. Live mock server verifying:
+    //    (a) Desktop `overrides = {"model": ...}` STILL freezes `session.system_prompt` in SQLite,
+    //    (b) SSE-wrapped `exceed_context_size_error` (`n_ctx: 8192`) triggers emergency Fazit
+    //        compaction (with `cache_prompt: false` on the summarizer call), persists deactivated
+    //        middle messages to SQLite, and retries cleanly to a successful answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let overflow_triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let summarizer_cache_false = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let main_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let ov_flag = Arc::clone(&overflow_triggered);
+    let sum_flag = Arc::clone(&summarizer_cache_false);
+    let mc_flag = Arc::clone(&main_calls);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ov = Arc::clone(&ov_flag);
+            let sf = Arc::clone(&sum_flag);
+            let mc = Arc::clone(&mc_flag);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut content_len: usize = 0;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && raw.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_str = header_end
+                    .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                    .unwrap_or_default();
+                let req_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                let is_stream = req_json["stream"].as_bool().unwrap_or(false);
+                let msg_count = req_json["messages"].as_array().map(|a| a.len()).unwrap_or(0);
+
+                if !is_stream {
+                    // Summarizer call from `request_compression_summary`: MUST send `cache_prompt: false`
+                    if req_json["cache_prompt"].as_bool() == Some(false) {
+                        sf.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let resp = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "## Ziel & Aktueller Stand\n- Alt-Chat erfolgreich zusammengefasst."
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    return;
+                }
+
+                mc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if msg_count > 8 && !ov.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Simulate LM Studio's exact SSE-wrapped HTTP 400 `exceed_context_size_error`
+                    let sse_err = concat!(
+                        "data: {\"error\":{\"message\":\"Engine protocol predict request returned 400: ",
+                        "{\\\"error\\\":{\\\"code\\\":400,\\\"message\\\":\\\"request (619691 tokens) exceeds the available context size (8192 tokens)\\\",",
+                        "\\\"type\\\":\\\"exceed_context_size_error\\\",\\\"n_prompt_tokens\\\":619691,\\\"n_ctx\\\":8192}}\"}}\n\n"
+                    );
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_err.len(),
+                        sse_err
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    return;
+                }
+
+                // Retried compacted call succeeds!
+                let sse_ok = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Erfolgreich nach Notfall-Kompression fortgesetzt.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":20}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_ok.len(),
+                    sse_ok
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("model.provider", "lmstudio")?;
+    db.set_config("LMSTUDIO_BASE_URL", &format!("http://127.0.0.1:{port}/v1"))?;
+    db.set_config("model", "qwen4-35b-a3b")?;
+    db.set_config("agent.freeze_session_system_prompt", "true")?;
+    db.set_config("compression.enabled", "true")?;
+    db.set_config("compression.context_length", "512000")?;
+    db.set_config("compression.threshold_percent", "0.85")?;
+    db.set_config("memory.auto_extract", "false")?;
+
+    let sid = "sess-overflow-freeze-test";
+    db.create_session(sid, "chat", Some("qwen4-35b-a3b"))?;
+    // Seed 14 prior turns (well below 512k estimate, so pre-turn compaction won't fire, forcing real overflow recovery)
+    for i in 0..7 {
+        let u = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::User,
+            content: Some(format!("Frage {i}: bitte analysieren")),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let a = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::Assistant,
+            content: Some(format!("Antwort {i}: erledigt {}", "z".repeat(120))),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message(sid, &u)?;
+        db.append_message(sid, &a)?;
+    }
+
+    let agent = AgentLoop::new(Arc::clone(&db));
+    let mut desktop_overrides = std::collections::HashMap::new();
+    desktop_overrides.insert("model".to_string(), "qwen4-35b-a3b".to_string());
+
+    let out = agent
+        .run_turn_with_overrides(sid, "weiter bitte", &desktop_overrides)
+        .await?;
+
+    srv.abort();
+    assert!(!out.aborted);
+    assert!(
+        out.response.contains("Erfolgreich nach Notfall-Kompression fortgesetzt"),
+        "expected recovered response, got: {}",
+        out.response
+    );
+    assert!(
+        overflow_triggered.load(std::sync::atomic::Ordering::SeqCst),
+        "mock server should have simulated overflow once"
+    );
+    assert!(
+        summarizer_cache_false.load(std::sync::atomic::Ordering::SeqCst),
+        "summarizer side-call MUST send cache_prompt=false to protect parallel KV slots"
+    );
+    assert_eq!(main_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Desktop model override MUST still freeze the session system prompt!
+    assert!(
+        db.get_session_system_prompt(sid)?.is_some(),
+        "system_prompt must be frozen even when Desktop UI passes model override"
+    );
+    // Persisted overflow compaction deactivated the old middle messages in SQLite
+    let active_after = db.get_messages_with_ids(sid)?.len();
+    assert!(
+        active_after < 14,
+        "expected persisted overflow compaction to shrink active messages below 14, got {active_after}"
+    );
+    Ok(())
+}

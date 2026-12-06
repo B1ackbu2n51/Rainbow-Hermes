@@ -540,25 +540,40 @@ pub(crate) async fn request_compression_summary(
         &[comp_model]
     };
 
+    let comp_opts = hermes_providers::InferenceOptions {
+        temperature: Some(0.2),
+        max_tokens: Some(max_tokens),
+        // Summarizer-Side-Call darf keinen fremden parallelen KV-Cache-Slot verdrängen
+        // und braucht kein langes Thinking (beschleunigt Fazit-Compaction auf Qwen4 massiv).
+        reasoning_effort: Some(hermes_providers::ReasoningEffort::None),
+        cache_prompt: Some(false),
+        kv_cache_slot: None,
+        ..Default::default()
+    };
+
     let mut last_err = String::new();
     for &candidate in candidates {
         let res = match turn_handle {
             Some(handle) => {
                 await_or_cancel(
                     handle,
-                    provider.chat_completion_typed(
+                    provider.chat_completion_typed_with_options(
                         candidate,
                         &messages,
                         None,
-                        Some(0.2),
-                        Some(max_tokens),
+                        comp_opts.clone(),
                     ),
                 )
                 .await
             }
             None => Some(
                 provider
-                    .chat_completion_typed(candidate, &messages, None, Some(0.2), Some(max_tokens))
+                    .chat_completion_typed_with_options(
+                        candidate,
+                        &messages,
+                        None,
+                        comp_opts.clone(),
+                    )
                     .await,
             ),
         };

@@ -159,8 +159,11 @@ pub fn plan_micro_compaction(
     })
 }
 
-/// Wie im Original (`model_metadata.py`): 4 Zeichen ≈ 1 Token.
+/// Wie im Original (`model_metadata.py`): 4 Zeichen ≈ 1 Token für Prosa.
 const CHARS_PER_TOKEN: usize = 4;
+/// Konservativere Schätzung für dichte Code-/JSON-/Tool-Payloads (~2,6–3,0 Zeichen/Token bei Qwen4/BPE),
+/// damit lange Tool-Verläufe rechtzeitig vor dem Server-`n_ctx`-Limit komprimiert werden.
+const TOOL_CHARS_PER_TOKEN: usize = 3;
 /// Pro-Nachricht-Overhead (Rollen, JSON-Rahmen) in Tokens.
 const MSG_OVERHEAD_TOKENS: usize = 4;
 /// Multimodales Budget pro Bildanhang in Vision-Turns.
@@ -252,31 +255,43 @@ pub fn message_tokens(msg: &Message) -> usize {
 }
 
 /// Phase 5 (K5): Token-Schätzung inkl. optionalem `msg.reasoning` (wenn `agent.reasoning_echo` aktiv ist).
+/// Tool-Outputs und `tool_calls`-JSON nutzen `TOOL_CHARS_PER_TOKEN` (3 Zeichen/Token), da Code/JSON
+/// real deutlich dichter tokenisieren als Prosa.
 pub fn message_tokens_with_reasoning(msg: &Message, include_reasoning: bool) -> usize {
-    let mut chars = msg
+    let content_chars = msg
         .content
         .as_deref()
         .map(|c| c.chars().count())
         .unwrap_or(0);
+    let mut prose_chars = 0usize;
+    let mut dense_chars = 0usize;
+    if msg.role == Role::Tool {
+        dense_chars += content_chars;
+    } else {
+        prose_chars += content_chars;
+    }
     if include_reasoning
         && msg.role == Role::Assistant
         && let Some(r) = msg.reasoning.as_deref()
     {
-        chars += r.chars().count();
+        prose_chars += r.chars().count();
     }
     if let Some(v) = msg
         .tool_calls
         .as_ref()
         .and_then(|tcs| serde_json::to_string(tcs).ok())
     {
-        chars += v.chars().count();
+        dense_chars += v.chars().count();
     }
     let image_count = msg
         .attachments
         .as_ref()
         .map(|atts| atts.iter().filter(|a| a.is_image()).count())
         .unwrap_or(0);
-    chars / CHARS_PER_TOKEN + MSG_OVERHEAD_TOKENS + (image_count * IMAGE_TOKEN_ESTIMATE)
+    prose_chars / CHARS_PER_TOKEN
+        + dense_chars / TOOL_CHARS_PER_TOKEN
+        + MSG_OVERHEAD_TOKENS
+        + (image_count * IMAGE_TOKEN_ESTIMATE)
 }
 
 /// Token-Schätzung für System-Prompt + komplette History.
@@ -469,7 +484,14 @@ fn api_msg_tokens(m: &Value) -> usize {
                 .count()
         })
         .unwrap_or(0);
-    (text_chars + tc_chars + reasoning_chars) / CHARS_PER_TOKEN
+    let is_tool_role = m["role"].as_str() == Some("tool");
+    let (prose_chars, dense_chars) = if is_tool_role {
+        (reasoning_chars, text_chars + tc_chars)
+    } else {
+        (text_chars + reasoning_chars, tc_chars)
+    };
+    prose_chars / CHARS_PER_TOKEN
+        + dense_chars / TOOL_CHARS_PER_TOKEN
         + MSG_OVERHEAD_TOKENS
         + (image_count * IMAGE_TOKEN_ESTIMATE)
 }
@@ -477,6 +499,178 @@ fn api_msg_tokens(m: &Value) -> usize {
 /// Schätzt die Tokenanzahl des laufenden OpenAI-`api_messages`-Vektors im ReAct-Loop.
 pub fn estimate_api_messages_tokens(api_messages: &[Value]) -> u64 {
     api_messages.iter().map(|m| api_msg_tokens(m) as u64).sum()
+}
+
+/// Packt gerenderte Einträge in `max_chars` Zeichen.
+/// Passt alles hinein, bleibt die Reihenfolge 1:1 erhalten; bei Überlänge werden 30 % Kopf
+/// (frühe Ziele/Entscheidungen) und 70 % Ende (jüngste abgeschlossene Schritte direkt vor dem Tail)
+/// behalten, damit große Alt-Chats nicht die aktuellsten Zwischenergebnisse verlieren.
+fn pack_rendered_entries_head_tail(entries: Vec<String>, max_chars: usize) -> String {
+    let total_chars: usize = entries.iter().map(|s| s.chars().count()).sum();
+    if total_chars <= max_chars || entries.len() <= 2 {
+        return entries.concat();
+    }
+
+    let head_budget = (max_chars * 3) / 10;
+    let tail_budget = max_chars.saturating_sub(head_budget);
+
+    let mut head_count = 0usize;
+    let mut head_used = 0usize;
+    for e in &entries {
+        let len = e.chars().count();
+        if head_count > 0 && head_used + len > head_budget {
+            break;
+        }
+        head_used += len;
+        head_count += 1;
+        if head_used >= head_budget {
+            break;
+        }
+    }
+
+    let mut tail_indices: Vec<usize> = Vec::new();
+    let mut tail_used = 0usize;
+    for i in (head_count..entries.len()).rev() {
+        let len = entries[i].chars().count();
+        if !tail_indices.is_empty() && tail_used + len > tail_budget {
+            break;
+        }
+        tail_used += len;
+        tail_indices.push(i);
+        if tail_used >= tail_budget {
+            break;
+        }
+    }
+    tail_indices.reverse();
+
+    let first_tail = tail_indices.first().copied().unwrap_or(entries.len());
+    let omitted = first_tail.saturating_sub(head_count);
+    let mut out = String::with_capacity(max_chars + 128);
+    for e in &entries[..head_count] {
+        out.push_str(e);
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "[… {omitted} ältere Zwischenschritte ausgelassen — Fokus auf Ziel-Anker & jüngsten Stand …]\n"
+        ));
+    }
+    for i in tail_indices {
+        out.push_str(&entries[i]);
+    }
+    out
+}
+
+/// Erkennt Kontextfenster-Überlauf-Fehler von llama.cpp, LM Studio, OpenAI, Anthropic & Gemini
+/// (sowohl bei direktem HTTP 400 als auch eingebettet in SSE-Stream-Fehlern).
+pub fn is_context_overflow_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("exceed_context_size_error")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("requested tokens exceed")
+        || (lower.contains("n_prompt_tokens") && lower.contains("n_ctx"))
+}
+
+/// Extrahiert das reale Server-Kontextlimit (`n_ctx`) aus typischen Overflow-Fehlermeldungen
+/// (z. B. `"n_ctx":506112`, `available context size (506112 tokens)`, `maximum context length is 131072`).
+pub fn parse_overflow_context_limit(err_msg: &str) -> Option<u64> {
+    let lower = err_msg.to_ascii_lowercase();
+    let parse_leading_u64 = |slice: &str| -> Option<u64> {
+        let trimmed = slice.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        digits.parse::<u64>().ok().filter(|&v| (2_048..=16_777_216).contains(&v))
+    };
+
+    for needle in [
+        "\"n_ctx\":",
+        "\\\"n_ctx\\\":",
+        "n_ctx\":",
+        "available context size (",
+        "maximum context length is ",
+        "context length of ",
+        "context window of ",
+    ] {
+        if let Some(pos) = lower.find(needle)
+            && let Some(n) = parse_leading_u64(&lower[pos + needle.len()..])
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Notfall-Kompressionsplan nach realem Server-Kontextüberlauf (`exceed_context_size_error`):
+/// greift unabhängig von der vorab geschätzten Token-Schwelle, schützt Kopf (`[0..head_end]`)
+/// sowie mindestens die letzte zusammenhängende Turn-Gruppe (ohne Tool-Call/Tool-Result zu trennen)
+/// und packt den Mittelteil mit Head+Tail-Fokus in `MAX_SUMMARY_INPUT_CHARS`.
+pub fn plan_emergency_overflow_compaction(
+    api_messages: &[Value],
+    target_ctx_tokens: u64,
+) -> Option<(usize, usize, String)> {
+    if api_messages.len() <= 4 {
+        return None;
+    }
+    let mut head_end = if api_messages.get(1).and_then(|m| m["role"].as_str()) == Some("user") {
+        2
+    } else {
+        1
+    };
+    while head_end < api_messages.len() && api_messages[head_end]["role"].as_str() == Some("tool") {
+        head_end += 1;
+    }
+
+    let tail_budget = (target_ctx_tokens / 5).clamp(1_024, 32_768) as usize;
+    let mut tail_start = api_messages.len();
+    let mut budget = tail_budget;
+    let mut groups = 0usize;
+    while tail_start > head_end && groups < 3 {
+        let mut gstart = tail_start - 1;
+        while gstart > head_end && api_messages[gstart]["role"].as_str() == Some("tool") {
+            gstart -= 1;
+        }
+        // Wenn letzter Eintrag ein Assistant/Tool-Block ist und direkt davor ein User-Turn liegt,
+        // diesen beim ersten Durchlauf mitnehmen, sofern noch genügend Mittelteil bleibt.
+        if groups == 0
+            && gstart > head_end + 1
+            && api_messages[gstart]["role"].as_str() == Some("assistant")
+            && api_messages[gstart - 1]["role"].as_str() == Some("user")
+        {
+            gstart -= 1;
+        }
+        let gtok: usize = (gstart..tail_start).map(|i| api_msg_tokens(&api_messages[i])).sum();
+        if groups > 0 && budget < gtok {
+            break;
+        }
+        budget = budget.saturating_sub(gtok);
+        tail_start = gstart;
+        groups += 1;
+    }
+
+    if tail_start <= head_end + 1 {
+        return None;
+    }
+
+    let entries: Vec<String> = api_messages[head_end..tail_start]
+        .iter()
+        .map(|m| {
+            let role = m["role"].as_str().unwrap_or("unknown");
+            let content = match &m["content"] {
+                Value::String(s) => strip_think_blocks_for_fazit(s),
+                _ => String::new(),
+            };
+            let snippet = truncate_chars(&content.replace('\n', " "), MAX_CHARS_PER_TURN);
+            format!("[{role}]: {snippet}\n")
+        })
+        .collect();
+    let turns_text = pack_rendered_entries_head_tail(entries, MAX_SUMMARY_INPUT_CHARS);
+    Some((head_end, tail_start, turns_text))
 }
 
 /// Plant eine In-Turn-Komprimierung für lange Tool-Loops (`api_messages[0]` System + `api_messages[1]` User bleiben stehen).
@@ -530,30 +724,27 @@ pub fn plan_in_turn_api_compaction_with_observed(
         return None;
     }
 
-    let mut turns_text = String::new();
-    for m in &api_messages[head_end..tail_start] {
-        if turns_text.chars().count() >= MAX_SUMMARY_INPUT_CHARS {
-            break;
-        }
-        let role = m["role"].as_str().unwrap_or("unknown");
-        let content = match &m["content"] {
-            Value::String(s) => s.as_str(),
-            _ => "",
-        };
-        let snippet: String = content.chars().take(MAX_CHARS_PER_TURN).collect();
-        turns_text.push_str(&format!("[{role}]: {snippet}\n"));
-    }
+    let entries: Vec<String> = api_messages[head_end..tail_start]
+        .iter()
+        .map(|m| {
+            let role = m["role"].as_str().unwrap_or("unknown");
+            let content = match &m["content"] {
+                Value::String(s) => s.as_str(),
+                _ => "",
+            };
+            let snippet: String = content.chars().take(MAX_CHARS_PER_TURN).collect();
+            format!("[{role}]: {snippet}\n")
+        })
+        .collect();
+    let turns_text = pack_rendered_entries_head_tail(entries, MAX_SUMMARY_INPUT_CHARS);
 
     Some((head_end, tail_start, turns_text))
 }
 
 /// Rendert einen Nachrichtenabschnitt als Quelltext für den Summarizer.
 pub fn render_turns(messages: &[Message]) -> String {
-    let mut out = String::new();
+    let mut entries = Vec::with_capacity(messages.len());
     for m in messages {
-        if out.chars().count() >= MAX_SUMMARY_INPUT_CHARS {
-            break;
-        }
         let role = match m.role {
             Role::System => "system",
             Role::User => "user",
@@ -599,9 +790,9 @@ pub fn render_turns(messages: &[Message]) -> String {
             let truncated: String = body.chars().take(MAX_CHARS_PER_TURN).collect();
             body = format!("{}…[gekürzt]", truncated);
         }
-        out.push_str(&format!("[{}] {}\n", role, body.replace('\n', " ")));
+        entries.push(format!("[{}] {}\n", role, body.replace('\n', " ")));
     }
-    out
+    pack_rendered_entries_head_tail(entries, MAX_SUMMARY_INPUT_CHARS)
 }
 
 /// Entfernt eingebettete `<think>...</think>`- / `<thought>...</thought>`-Blöcke aus Text,
@@ -632,16 +823,14 @@ pub fn strip_think_blocks_for_fazit(raw: &str) -> String {
 
 /// Phase 5 (Fazit-Modus): Rendert nur den sichtbaren Inhalt zwischen Denkblöcken
 /// (wirft `msg.reasoning` & `<think>` komplett ab und dedupliziert wiederholte Tool-Ausgaben).
+/// Bei langen Alt-Chats (> `MAX_SUMMARY_INPUT_CHARS`) bleibt das Head+Tail-Fenster (30 %/70 %) erhalten.
 pub fn render_turns_visible_fazit(messages: &[Message]) -> String {
     use std::collections::HashSet;
     use std::hash::{DefaultHasher, Hash, Hasher};
 
-    let mut out = String::new();
+    let mut entries: Vec<String> = Vec::with_capacity(messages.len());
     let mut seen_tools: HashSet<(String, u64)> = HashSet::new();
     for m in messages {
-        if out.chars().count() >= MAX_SUMMARY_INPUT_CHARS {
-            break;
-        }
         let visible = strip_think_blocks_for_fazit(m.content.as_deref().unwrap_or(""));
         match m.role {
             Role::Tool => {
@@ -655,35 +844,35 @@ pub fn render_turns_visible_fazit(messages: &[Message]) -> String {
                     continue; // Identische Tool-Ausgabe im Kompressionsblock überspringen
                 }
                 let snippet = truncate_chars(&visible.replace('\n', " "), 600);
-                out.push_str(&format!("[tool:{tname}] {snippet}\n"));
+                entries.push(format!("[tool:{tname}] {snippet}\n"));
             }
             Role::Assistant => {
                 if visible.is_empty() {
                     if let Some(tcs) = m.tool_calls.as_ref().filter(|v| !v.is_empty()) {
                         let names: Vec<&str> =
                             tcs.iter().map(|t| t.function.name.as_str()).collect();
-                        out.push_str(&format!("[assistant] (Tools aufgerufen: {})\n", names.join(", ")));
+                        entries.push(format!("[assistant] (Tools aufgerufen: {})\n", names.join(", ")));
                     }
                     continue;
                 }
                 let snippet = truncate_chars(&visible.replace('\n', " "), 1200);
-                out.push_str(&format!("[assistant] {snippet}\n"));
+                entries.push(format!("[assistant] {snippet}\n"));
             }
             Role::User => {
                 if !visible.is_empty() {
                     let snippet = truncate_chars(&visible.replace('\n', " "), 1200);
-                    out.push_str(&format!("[user] {snippet}\n"));
+                    entries.push(format!("[user] {snippet}\n"));
                 }
             }
             Role::System => {
                 if !visible.is_empty() {
                     let snippet = truncate_chars(&visible.replace('\n', " "), 1200);
-                    out.push_str(&format!("[system] {snippet}\n"));
+                    entries.push(format!("[system] {snippet}\n"));
                 }
             }
         }
     }
-    out
+    pack_rendered_entries_head_tail(entries, MAX_SUMMARY_INPUT_CHARS)
 }
 
 /// Phase 5: Erstellt den kompakten „Zwischenfazit“-Summarizer-Prompt (ausschließlich Fakten,
@@ -1065,5 +1254,69 @@ mod tests {
         cfgs_tiny.insert("compression.max_active_tokens".to_string(), "4096".to_string());
         let cc_tiny = CompressionConfig::from_configs(&cfgs_tiny);
         assert_eq!(cc_tiny.context_length, 16_384);
+    }
+
+    #[test]
+    fn overflow_detection_n_ctx_parser_head_tail_packing_and_tool_token_density() {
+        // 1. Real LM Studio / llama.cpp SSE-wrapped overflow error detection + n_ctx extraction
+        let lmstudio_err = r#"local-lmstudio: Inferenz-Stream-Fehler: {"message":"Engine protocol predict request returned 400: {\"error\":{\"code\":400,\"message\":\"request (619691 tokens) exceeds the available context size (506112 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":619691,\"n_ctx\":506112}}"}"#;
+        assert!(is_context_overflow_error(lmstudio_err));
+        assert_eq!(parse_overflow_context_limit(lmstudio_err), Some(506_112));
+        assert!(is_context_overflow_error("This model's maximum context length is 131072 tokens"));
+        assert_eq!(
+            parse_overflow_context_limit("This model's maximum context length is 131072 tokens"),
+            Some(131_072)
+        );
+        assert!(!is_context_overflow_error("Invalid API key"));
+
+        // 2. Dense tool/code payloads estimate more conservatively (3 chars/tok vs 4 for prose)
+        let prose = msg(Role::User, &"a".repeat(1200));
+        let tool_out = msg(Role::Tool, &"a".repeat(1200));
+        assert!(
+            message_tokens(&tool_out) > message_tokens(&prose),
+            "tool={} must exceed prose={}",
+            message_tokens(&tool_out),
+            message_tokens(&prose)
+        );
+
+        // 3. Head+Tail packing (>60k chars) preserves BOTH earliest goal AND newest steps right before tail
+        let mut big_middle = Vec::new();
+        big_middle.push(msg(Role::User, &format!("HEAD_ANCHOR_MARKER {}", "h".repeat(800))));
+        for i in 0..140 {
+            big_middle.push(msg(
+                Role::Assistant,
+                &format!("MID_STEP_{i:03} {}", "m".repeat(900)),
+            ));
+        }
+        big_middle.push(msg(
+            Role::Assistant,
+            &format!("RECENT_TAIL_MARKER {}", "t".repeat(800)),
+        ));
+        let packed = render_turns_visible_fazit(&big_middle);
+        assert!(packed.contains("HEAD_ANCHOR_MARKER"), "must keep early head context");
+        assert!(packed.contains("RECENT_TAIL_MARKER"), "must keep freshest pre-tail steps");
+        assert!(packed.contains("ältere Zwischenschritte ausgelassen"), "must emit omission notice");
+
+        // 4. Emergency overflow compaction ignores pre-turn threshold and preserves head + tool pairs
+        let mut api = vec![
+            serde_json::json!({"role": "system", "content": "SYS"}),
+            serde_json::json!({"role": "user", "content": "Initial goal"}),
+        ];
+        for i in 0..10 {
+            api.push(serde_json::json!({"role": "assistant", "content": format!("Step {i} {}", "x".repeat(400))}));
+            api.push(serde_json::json!({"role": "user", "content": format!("Next {i}")}));
+        }
+        api.push(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "tc_end", "type": "function", "function": {"name": "fs_read", "arguments": "{}"}}]
+        }));
+        api.push(serde_json::json!({"role": "tool", "tool_call_id": "tc_end", "content": "latest tool output"}));
+        let (head_end, tail_start, turns_text) =
+            plan_emergency_overflow_compaction(&api, 8_192).expect("must plan emergency compaction");
+        assert_eq!(head_end, 2);
+        assert!(tail_start > head_end + 1);
+        assert_ne!(api[tail_start]["role"].as_str(), Some("tool"));
+        assert!(turns_text.contains("Step 0"));
     }
 }

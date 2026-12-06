@@ -100,6 +100,41 @@ pub fn sanitize_oob_envelope_text(raw: &str) -> String {
     cleaned
 }
 
+/// Returns `true` when `config_overrides` only adjusts inference/runtime knobs
+/// (`model`, `model.default`, `model.provider`, `agent.reasoning*`, `agent.temperature`,
+/// `agent.top_p`, `agent.max_tokens`, `compression.*`, `agent.kv_*`) that do NOT alter the
+/// rendered session system prompt. Prompt-shaping overrides (e.g. `toolset.*`, `tool.disabled.*`,
+/// `terminal.cwd`, `security.approval_mode`, `_delegation.*`, `system_prompt`, `prompt.*`)
+/// return `false` so custom subagents / scoped profiles bypass freezing cleanly.
+pub(crate) fn overrides_preserve_frozen_system_prompt(
+    config_overrides: &std::collections::HashMap<String, String>,
+) -> bool {
+    config_overrides.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "model"
+                | "model.default"
+                | "model.provider"
+                | "agent.reasoning"
+                | "agent.reasoning_effort"
+                | "agent.reasoning_echo"
+                | "agent.temperature"
+                | "agent.top_p"
+                | "agent.topp"
+                | "agent.max_tokens"
+                | "agent.service_tier"
+                | "agent.kv_slots"
+                | "agent.kv_cache_affinity"
+                | "agent.kv_cache_slot"
+                | "agent.image_input_mode"
+                | "compression.max_active_tokens"
+                | "compression.mode"
+                | "compression.threshold_percent"
+                | "compression.context_length"
+        )
+    })
+}
+
 /// Returns `true` for external protocol/platform sessions (`mcp-server`, `acp*`,
 /// `telegram:`, `discord:`, `slack:`, `whatsapp:`, `email:`, `signal:`, `matrix:`, `webhook:`, etc.)
 /// that must never bypass toolset/approval boundaries via direct local shortcuts like `exec:`.
@@ -1125,11 +1160,14 @@ impl AgentLoop {
 
         // Phase 5 (K2/K3): Session-System-Prompt einfrieren, damit `api_messages[0]` über
         // die gesamte Session byte-identisch bleibt (kein Cache-Bruch durch MEMORY.md-Updates).
+        // Nur prompt-verändernde Overrides (z. B. Subagent-Toolsets, `terminal.cwd`, `_delegation.*`)
+        // überspringen das Einfrieren — normale Desktop-/API-Overrides wie `model` oder `agent.reasoning*`
+        // behalten den eingefrorenen Session-System-Prompt bei!
         let freeze_prompt_enabled = configs
             .get("agent.freeze_session_system_prompt")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
-        if freeze_prompt_enabled && config_overrides.is_empty() {
+        if freeze_prompt_enabled && overrides_preserve_frozen_system_prompt(config_overrides) {
             let active_backend = configs
                 .get("permissions.sandbox_backend")
                 .map(String::as_str)
@@ -2126,6 +2164,8 @@ impl AgentLoop {
                 for &cand_idx in &ordered_indices {
                     let (cand_provider_name, cand_provider, cand_model) = &candidates[cand_idx];
                     let mut vision_retried_for_cand = false;
+                    let mut overflow_retried_for_cand: u8 = 0;
+                    let mut step_inf_options = inf_options.clone();
                     let mut cand_terminal_err = false;
                     let mut cand_succeeded = false;
                     loop {
@@ -2144,7 +2184,7 @@ impl AgentLoop {
                                 cand_model,
                                 &api_messages,
                                 tools_to_pass,
-                                inf_options.clone(),
+                                step_inf_options.clone(),
                                 hermes_providers::StreamCallbacks {
                                     on_content: Some(Box::new(move |chunk: &str| {
                                         if let Ok(mut buf) = partial_cb.lock() {
@@ -2259,6 +2299,183 @@ impl AgentLoop {
                                             "model": cand_model,
                                             "stripped_images": stripped,
                                             "reason": e.message,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        continue;
+                                    }
+                                }
+                                // Automatische Kontextüberlauf-Recovery (z. B. LM Studio / llama.cpp HTTP 400
+                                // oder SSE `exceed_context_size_error`): komprimiert sofort im Fazit-Modus auf das
+                                // reale Server-`n_ctx`, persistiert bei Step 0 in SQLite und wiederholt den Call.
+                                if matches!(
+                                    e.kind,
+                                    hermes_providers::ProviderErrorKind::BadRequest
+                                        | hermes_providers::ProviderErrorKind::Other
+                                        | hermes_providers::ProviderErrorKind::Unavailable
+                                ) && overflow_retried_for_cand < 2
+                                    && compression::is_context_overflow_error(&e.message)
+                                {
+                                    let server_n_ctx =
+                                        compression::parse_overflow_context_limit(&e.message);
+                                    let pct: u64 = if overflow_retried_for_cand == 0 { 65 } else { 40 };
+                                    let base_ctx = server_n_ctx
+                                        .unwrap_or(comp_cfg.context_length)
+                                        .max(4_096);
+                                    let target_ctx =
+                                        (base_ctx.saturating_mul(pct) / 100).max(2_048);
+                                    if let Some((head_end, tail_start, turns_text)) =
+                                        compression::plan_emergency_overflow_compaction(
+                                            &api_messages,
+                                            target_ctx,
+                                        )
+                                    {
+                                        let orig_api_len = api_messages.len();
+                                        let summarized_count = tail_start.saturating_sub(head_end);
+                                        let comp_model = configs
+                                            .get("compression.model")
+                                            .filter(|m| !m.trim().is_empty())
+                                            .cloned()
+                                            .unwrap_or_else(|| cand_model.clone());
+                                        let comp_prompt = if comp_mode == compression::CompressionMode::Fazit {
+                                            compression::build_fazit_summary_prompt(None, &turns_text)
+                                        } else {
+                                            compression::build_summary_prompt(None, &turns_text)
+                                        };
+                                        let comp_timeout_secs = Self::resolve_timeout_secs(
+                                            &configs,
+                                            &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+                                            120,
+                                        );
+                                        let comp_provider = InferenceProvider::new_with_timeout(
+                                            base_url.clone(),
+                                            api_key.clone(),
+                                            comp_timeout_secs,
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "provider_wait",
+                                            "session_id": session_id,
+                                            "message": format!(
+                                                "🗜️ Kontextfenster überschritten{} — Notfall-Fazit-Kompression läuft ({})…",
+                                                server_n_ctx
+                                                    .map(|n| format!(" (Server-Limit: {n} Tokens)"))
+                                                    .unwrap_or_default(),
+                                                comp_model
+                                            ),
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        let mut overflow_cancelled = false;
+                                        let summary_opt = if context_engine == "default" {
+                                            None
+                                        } else {
+                                            match request_compression_summary(
+                                                &comp_provider,
+                                                &comp_model,
+                                                cand_model,
+                                                &comp_prompt,
+                                                2048,
+                                                Some(&turn_handle),
+                                            )
+                                            .await
+                                            {
+                                                CompSummaryOutcome::Summary(text) => Some(text),
+                                                CompSummaryOutcome::Cancelled => {
+                                                    overflow_cancelled = true;
+                                                    None
+                                                }
+                                                CompSummaryOutcome::Empty | CompSummaryOutcome::Failed(_) => None,
+                                            }
+                                        };
+                                        if overflow_cancelled {
+                                            aborted = true;
+                                            break 'retry_rounds;
+                                        }
+                                        let marker = if comp_mode == compression::CompressionMode::Fazit {
+                                            compression::FAZIT_CHECKPOINT_MARKER
+                                        } else {
+                                            compression::COMPACTION_MARKER
+                                        };
+                                        let summary_body = match summary_opt {
+                                            Some(s) => compression::truncate_chars(&s, comp_cfg.summary_max_chars),
+                                            None => format!(
+                                                "[Notfall-Zusammenfassung nach Kontextüberlauf ({summarized_count} Nachrichten)]:\n{}",
+                                                Self::safe_preview(&turns_text, 2400)
+                                            ),
+                                        };
+                                        let summary_block = format!("{marker}\n{summary_body}");
+
+                                        // Bei Step 0 (Fortsetzen eines bereits zu langen Alt-Chats) die Kompression
+                                        // direkt in SQLite persistieren, damit Folgeturns ebenfalls im Limit bleiben.
+                                        if step == 0
+                                            && overflow_retried_for_cand == 0
+                                            && let Ok(live_ids) = self.db.get_messages_with_ids(session_id)
+                                            && live_ids.len() >= 4
+                                        {
+                                            let hist_head = head_end.saturating_sub(1).min(live_ids.len());
+                                            let keep_tail = orig_api_len.saturating_sub(tail_start);
+                                            let mut hist_tail = live_ids.len().saturating_sub(keep_tail);
+                                            while hist_tail > hist_head
+                                                && live_ids
+                                                    .get(hist_tail)
+                                                    .is_some_and(|(_, m)| m.role == Role::Tool)
+                                            {
+                                                hist_tail -= 1;
+                                            }
+                                            if hist_tail > hist_head + 1 {
+                                                let summary_msg = Message {
+                                                    reasoning: None,
+                                                    id: uuid::Uuid::new_v4().to_string(),
+                                                    role: Role::System,
+                                                    content: Some(format!(
+                                                        "{}{}",
+                                                        compression::COMPACTION_MARKER,
+                                                        summary_body
+                                                    )),
+                                                    tool_calls: None,
+                                                    tool_call_id: None,
+                                                    name: None,
+                                                    attachments: None,
+                                                    timestamp: chrono::Utc::now(),
+                                                };
+                                                let _ = self.db.append_message(session_id, &summary_msg);
+                                                let deact_ids: Vec<i64> = live_ids[hist_head..hist_tail]
+                                                    .iter()
+                                                    .map(|(rid, _)| *rid)
+                                                    .collect();
+                                                let _ = self.db.deactivate_messages(session_id, &deact_ids);
+                                            }
+                                        }
+
+                                        let before_tok = compression::estimate_api_messages_tokens(&api_messages);
+                                        let mut compacted = Vec::with_capacity(
+                                            head_end + 1 + (orig_api_len - tail_start),
+                                        );
+                                        compacted.extend_from_slice(&api_messages[..head_end]);
+                                        compacted.push(json!({ "role": "user", "content": summary_block }));
+                                        compacted.extend_from_slice(&api_messages[tail_start..]);
+                                        let after_tok = compression::estimate_api_messages_tokens(&compacted);
+                                        api_messages = compacted;
+                                        let safe_max_out = ((base_ctx / 4).clamp(1_024, 32_768)) as u32;
+                                        if step_inf_options
+                                            .max_tokens
+                                            .is_some_and(|mt| mt > safe_max_out)
+                                        {
+                                            step_inf_options.max_tokens = Some(safe_max_out);
+                                        }
+                                        overflow_retried_for_cand += 1;
+                                        hermes_state::runtime_log::append_log(
+                                            "WARN",
+                                            "compression",
+                                            &format!(
+                                                "Kontextüberlauf abgefangen (Versuch {overflow_retried_for_cand}, n_ctx={server_n_ctx:?}): {summarized_count} Nachrichten komprimiert ({before_tok} -> {after_tok} geschätzte Tokens)"
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "context_compressed",
+                                            "session_id": session_id,
+                                            "overflow_recovery": true,
+                                            "server_n_ctx": server_n_ctx,
+                                            "summarized_messages": summarized_count,
+                                            "saved_tokens": before_tok.saturating_sub(after_tok),
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
                                         continue;

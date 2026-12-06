@@ -3,6 +3,28 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.8] - 2026-12-06
+
+### Fixed (KV-Cache, Langchat-Fortsetzung & Kontextfenster)
+- **Desktop-System-Prompt-Einfrieren repariert (`crates/hermes-agent/src/turn_loop.rs`):**
+  - `overrides_preserve_frozen_system_prompt()` lässt `agent.freeze_session_system_prompt` auch dann aktiv, wenn die Desktop-UI oder API Laufzeit-Overrides wie `model`, `model.default`, `agent.reasoning*`, `compression.*` oder `agent.kv_*` mitschickt — nur echte prompt-verändernde Overrides (`toolset.*`, `terminal.cwd`, `_delegation.*`, `tool.disabled.*`) umgehen das Einfrieren.
+- **Automatische Kontextüberlauf-Recovery (`exceed_context_size_error`) (`crates/hermes-agent/src/{compression.rs, turn_loop.rs}`):**
+  - Erkennt direkte HTTP-`400`- sowie SSE-eingebettete LM-Studio-/llama.cpp-Überläufe (`exceed_context_size_error`, `maximum context length`, `context_length_exceeded`), extrahiert das reale Server-`n_ctx`, führt sofort eine Notfall-Fazit-Kompression durch (max. 2 Retries, sichere `max_tokens`-Kappung), persistiert die Kompression bei Step 0 in SQLite und wiederholt den Call automatisch.
+- **Präzisere Code-/Tool-Token-Schätzung & Head+Tail-Compaction (`crates/hermes-agent/src/compression.rs`):**
+  - `TOOL_CHARS_PER_TOKEN = 3` für dichte Tool-Outputs & `tool_calls`-JSON verhindert verspätete Auto-Compaction bei Code-Chats; bei großen Mittelteilen (> 60.000 Zeichen) bewahrt `pack_rendered_entries_head_tail` jetzt 30 % Kopf + 70 % jüngstes Ende statt die aktuellsten Schritte vor dem Tail abzuschneiden.
+- **KV-Cache-schonender Summarizer-Call (`crates/hermes-providers/src/lib.rs`, `crates/hermes-agent/src/turn_runtime.rs`):**
+  - Neue Methode `InferenceProvider::chat_completion_typed_with_options`; `request_compression_summary` sendet nun `cache_prompt: Some(false)` und `reasoning_effort: Some(ReasoningEffort::None)`, sodass Zusammenfassungen keine fremden parallelen KV-Cache-Slots verdrängen und auf Qwen4 ohne Thinking-Monolog schnell abschließen.
+- **LM-Studio-Kontextlänge bevorzugt real geladenes Limit (`crates/hermes-desktop/ui/js/app-events.js`):**
+  - Übernimmt `loaded_context_length` vor dem theoretischen GGUF-`max_context_length`.
+
+### Security (Audit-Hardening S1, S6, C7)
+- **S1 — Gateway Auth-Rate-Limiter (`crates/hermes-gateway/src/gateway_server/state.rs`):**
+  - Begrenzter, OOM-sicherer Per-IP-In-Memory-Rate-Limiter (`AuthRateLimiter`, max. 4.096 IPs) in `token_gate`: drosselt nach 10 fehlgeschlagenen Login-/Auth-Versuchen pro 60 s mit `HTTP 429 Too Many Requests` + `Retry-After` und setzt bei erfolgreichem Login zurück.
+- **S6 — Kryptographisch gepinnter Windows-Python-Fallback-Installer (`crates/hermes-gateway/src/gateway_server/system_api.rs`):**
+  - `build_verified_python_install_script()` isoliert den Download in einem eindeutigen Temp-Verzeichnis (`[Guid]::NewGuid()`), prüft fail-closed gegen den offiziellen SHA-256-Pin (`PYTHON_3128_AMD64_SHA256`) sowie die Windows-Authenticode-Signatur (`Python Software Foundation`) und räumt im `finally`-Block auf.
+- **C7 — Doku-Präzisierung (`SECURITY.md`):**
+  - Präzisiert RH43-03 auf „0 post-spawn `assign_pid()` calls on Windows spawn paths“ (Unix registriert PIDs nach `pre_exec`).
+
 ## [0.4.7] - 2026-12-06
 
 ### Added

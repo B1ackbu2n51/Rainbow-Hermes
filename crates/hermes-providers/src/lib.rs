@@ -286,10 +286,24 @@ impl InferenceProvider {
             max_tokens,
             ..Default::default()
         };
+        self.chat_completion_typed_with_options(model, messages, tools, opts)
+            .await
+    }
+
+    /// Wie [`Self::chat_completion_typed`], erlaubt aber explizite `InferenceOptions`
+    /// (z. B. `cache_prompt: Some(false)` & `reasoning_effort: Some(ReasoningEffort::None)` für
+    /// Hintergrund-Summarizer, damit kein fremder KV-Cache-Slot verdrängt wird).
+    pub async fn chat_completion_typed_with_options(
+        &self,
+        model: &str,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        opts: InferenceOptions,
+    ) -> std::result::Result<Value, ProviderCallError> {
         match protocols::detect_protocol(&self.base_url) {
             ProviderProtocol::AnthropicMessages => {
                 return self
-                    .chat_completion_anthropic(model, messages, tools, temperature, max_tokens)
+                    .chat_completion_anthropic(model, messages, tools, opts.temperature, opts.max_tokens)
                     .await;
             }
             ProviderProtocol::OpenAiResponses => {
@@ -315,12 +329,24 @@ impl InferenceProvider {
         let mut body = json!({
             "model": model,
             "messages": normalized,
-            "temperature": temperature.unwrap_or(0.7),
-            "max_tokens": max_tokens.unwrap_or(2048),
+            "temperature": opts.temperature.unwrap_or(0.7),
+            "max_tokens": opts.max_tokens.unwrap_or(2048),
         });
+        if let Some(tp) = opts.top_p {
+            body["top_p"] = json!(tp);
+        }
+        if opts.reasoning_effort.is_some() {
+            self.apply_reasoning_options(&mut body, model, opts.reasoning_effort);
+        }
 
-        if self.is_local_openai_endpoint() && opts.cache_prompt.unwrap_or(true) {
-            body["cache_prompt"] = json!(true);
+        if self.is_local_openai_endpoint() {
+            match opts.cache_prompt {
+                Some(false) => body["cache_prompt"] = json!(false),
+                Some(true) | None => body["cache_prompt"] = json!(true),
+            }
+            if let Some(slot) = opts.kv_cache_slot {
+                body["id_slot"] = json!(slot);
+            }
         }
         if let Some(t) = tools
             && !t.is_empty()

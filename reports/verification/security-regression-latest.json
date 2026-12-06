@@ -8,7 +8,7 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "630dacc8b8",
+  "git_sha": "c25b610ec4",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11837,
@@ -33,12 +33,12 @@
   "schema_version": "1.1",
   "unified_tests": {
     "per_crate": {
-      "hermes-agent": 1026,
+      "hermes-agent": 1028,
       "hermes-auth": 147,
       "hermes-cli": 266,
       "hermes-desktop": 82,
       "hermes-dev-tools": 91,
-      "hermes-gateway": 1053,
+      "hermes-gateway": 1054,
       "hermes-installer": 106,
       "hermes-platforms": 571,
       "hermes-plugins": 180,
@@ -62,7 +62,7 @@
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5748
+    "total_literal_rust_tests": 5751
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -85,5 +85,5 @@
     "unsafe_fn": 13,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.4.7"
+  "workspace_version": "0.4.8"
 }

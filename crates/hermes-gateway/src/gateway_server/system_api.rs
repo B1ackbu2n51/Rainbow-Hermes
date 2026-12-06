@@ -7,6 +7,37 @@ use axum::{
 use serde_json::json;
 use super::types::ConfigSetRequest;
 
+/// Offizieller SHA-256-Hash des Python-3.12.8-Windows-64-Bit-Installers (`python-3.12.8-amd64.exe`).
+/// Audit-S6: Fail-Closed-Integritätsprüfung vor Ausführung im Fallback-Installationspfad.
+pub(crate) const PYTHON_3128_AMD64_SHA256: &str =
+    "71bd44e6b0e91c17558963557e4cdb80b483de9b0a0a9717f06cf896f95ab598";
+
+/// Erzeugt das gehärtete PowerShell-Skript für den Windows-Python-Fallback-Installer:
+/// isoliertes eindeutiges Temp-Verzeichnis, zwingender SHA-256-Pin (`PYTHON_3128_AMD64_SHA256`),
+/// Windows-Authenticode-Signaturprüfung (Python Software Foundation) und Aufräumen im `finally`-Block.
+pub(crate) fn build_verified_python_install_script() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $dir = Join-Path $env:TEMP ('hermes-py-' + [Guid]::NewGuid().ToString('N')); \
+         New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
+         try {{ \
+           $exe = Join-Path $dir 'python-3.12.8-amd64.exe'; \
+           Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $exe; \
+           $got = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant(); \
+           if ($got -ne '{sha256}') {{ throw ('SHA-256 mismatch: ' + $got) }}; \
+           $sig = Get-AuthenticodeSignature -FilePath $exe; \
+           if ($sig.Status -ne 'Valid' -or -not ($sig.SignerCertificate.Subject -like '*Python Software Foundation*')) {{ \
+             throw ('Authenticode verification failed: ' + $sig.Status) \
+           }}; \
+           Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait; \
+         }} finally {{ \
+           Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue \
+         }}",
+        sha256 = PYTHON_3128_AMD64_SHA256
+    )
+}
+
 impl AppState {
     /// Sicherheitskritische Konfigurationsschlüssel, die weder über HTTP (`POST /api/config`)
     /// noch über WebSocket-RPC (`config.set`) überschrieben werden dürfen.
@@ -767,9 +798,9 @@ impl GatewayServer {
                     .status();
             }
             if detect_py().is_none() {
-                let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;                                   $exe = Join-Path $env:TEMP 'python-3.12.8-amd64.exe';                                   Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $exe;                                   Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait;                                   Remove-Item $exe -Force -ErrorAction SilentlyContinue";
+                let script = build_verified_python_install_script();
                 let _ = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
                     .status();
             }
             crate::pty_api::enrich_console_process_path();

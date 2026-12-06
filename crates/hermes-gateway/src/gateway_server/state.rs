@@ -92,6 +92,64 @@ pub struct AppState {
     pub profile_pool: Arc<crate::profile_pool::ProfileRuntimePool>,
     /// Python-Plugin-Bridge-Manager (lädt/verwaltet Python-Plugins isoliert pro Prozess).
     pub plugin_runtime: Arc<hermes_plugins::runtime::PluginManager>,
+    /// Audit-S1: In-Memory-Rate-Limiter pro Peer-IP für Auth-/Login-Fehlversuche (bounded, OOM-sicher).
+    pub auth_rate_limiter: Arc<std::sync::Mutex<AuthRateLimiter>>,
+}
+
+/// Audit-S1: Leichtgewichtiger, begrenzter Per-IP-Rate-Limiter für fehlgeschlagene Gateway-Logins
+/// und wiederholte `401`-Token-Fehlversuche (verhindert lokales/LAN Brute-Force ohne OOM-Risiko).
+#[derive(Debug, Default)]
+pub struct AuthRateLimiter {
+    entries: std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>,
+}
+
+impl AuthRateLimiter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    const MAX_FAILURES_PER_WINDOW: u32 = 10;
+    const MAX_TRACKED_IPS: usize = 4_096;
+
+    pub fn check_blocked(&mut self, ip: std::net::IpAddr) -> Option<u64> {
+        let now = std::time::Instant::now();
+        if let Some((window_start, count)) = self.entries.get(&ip).copied() {
+            let elapsed = now.saturating_duration_since(window_start);
+            if elapsed >= Self::WINDOW {
+                self.entries.remove(&ip);
+                return None;
+            }
+            if count >= Self::MAX_FAILURES_PER_WINDOW {
+                let rem = Self::WINDOW.saturating_sub(elapsed).as_secs().max(1);
+                return Some(rem);
+            }
+        }
+        None
+    }
+
+    pub fn record_failure(&mut self, ip: std::net::IpAddr) {
+        let now = std::time::Instant::now();
+        if self.entries.len() >= Self::MAX_TRACKED_IPS && !self.entries.contains_key(&ip) {
+            self.entries
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Self::WINDOW);
+            if self.entries.len() >= Self::MAX_TRACKED_IPS
+                && let Some(oldest_ip) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_ip);
+            }
+        }
+        let entry = self.entries.entry(ip).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= Self::WINDOW {
+            *entry = (now, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    pub fn clear(&mut self, ip: std::net::IpAddr) {
+        self.entries.remove(&ip);
+    }
 }
 
 /// Phase 3: Laufender Zustand der Chat-Plattform-Runtimes (Telegram/Discord/Slack).
@@ -1013,6 +1071,7 @@ impl AppState {
             desktop_state,
             profile_pool,
             plugin_runtime: Arc::new(hermes_plugins::runtime::PluginManager::new()),
+            auth_rate_limiter: Arc::new(std::sync::Mutex::new(AuthRateLimiter::default())),
         }
     }
 
@@ -1544,7 +1603,19 @@ impl AppState {
                     return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
                 }
             }
-            if is_login_post || is_signed_external_ingress || is_staged_preview_render {
+            if is_login_post {
+                if let Some(retry_after) = state.auth_rate_limit_retry_after(peer.ip()) {
+                    return Self::too_many_requests_json(retry_after);
+                }
+                let resp = next.run(req).await;
+                if resp.status() == axum::http::StatusCode::UNAUTHORIZED {
+                    state.record_auth_failure(peer.ip());
+                } else if resp.status().is_success() {
+                    state.clear_auth_failures(peer.ip());
+                }
+                return resp;
+            }
+            if is_signed_external_ingress || is_staged_preview_render {
                 return next.run(req).await;
             }
             let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
@@ -1584,6 +1655,10 @@ impl AppState {
                         return next.run(req).await;
                     }
                 }
+                if let Some(retry_after) = state.auth_rate_limit_retry_after(peer.ip()) {
+                    return Self::too_many_requests_json(retry_after);
+                }
+                state.record_auth_failure(peer.ip());
                 let mut builder = axum::response::Response::builder()
                     .status(401)
                     .header("content-type", "application/json");
@@ -1606,7 +1681,19 @@ impl AppState {
             return resp;
         }
 
-        if is_signed_external_ingress || is_login_post || is_staged_preview_render {
+        if is_login_post {
+            if let Some(retry_after) = state.auth_rate_limit_retry_after(peer.ip()) {
+                return Self::too_many_requests_json(retry_after);
+            }
+            let resp = next.run(req).await;
+            if resp.status() == axum::http::StatusCode::UNAUTHORIZED {
+                state.record_auth_failure(peer.ip());
+            } else if resp.status().is_success() {
+                state.clear_auth_failures(peer.ip());
+            }
+            return resp;
+        }
+        if is_signed_external_ingress || is_staged_preview_render {
             return next.run(req).await;
         }
 
@@ -1643,6 +1730,10 @@ impl AppState {
             }
             resp
         } else {
+            if let Some(retry_after) = state.auth_rate_limit_retry_after(peer.ip()) {
+                return Self::too_many_requests_json(retry_after);
+            }
+            state.record_auth_failure(peer.ip());
             let mut builder = axum::response::Response::builder()
                 .status(401)
                 .header("content-type", "application/json");
@@ -1655,6 +1746,45 @@ impl AppState {
                 ))
                 .unwrap_or_default()
         }
+    }
+
+    pub(crate) fn auth_rate_limit_retry_after(&self, ip: std::net::IpAddr) -> Option<u64> {
+        self.auth_rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_blocked(ip)
+    }
+
+    pub(crate) fn record_auth_failure(&self, ip: std::net::IpAddr) {
+        self.auth_rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(ip);
+    }
+
+    pub(crate) fn clear_auth_failures(&self, ip: std::net::IpAddr) {
+        self.auth_rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(ip);
+    }
+
+    fn too_many_requests_json(retry_after_secs: u64) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(429)
+            .header("content-type", "application/json")
+            .header("retry-after", retry_after_secs.to_string())
+            .body(axum::body::Body::from(
+                json!({
+                    "ok": false,
+                    "error": format!(
+                        "Too Many Requests: zu viele fehlgeschlagene Auth-Versuche — bitte {retry_after_secs}s warten"
+                    ),
+                    "retry_after_secs": retry_after_secs
+                })
+                .to_string(),
+            ))
+            .unwrap_or_default()
     }
 
     /// F-15: Längen- und inhaltskonstanter Vergleich über SHA-256-Digests (kein Timing-/Längen-Orakel).
@@ -2011,6 +2141,71 @@ mod token_gate_tests {
         assert!(!state.is_auth_configured());
         db.set_config("gateway.trusted_proxy_header", "Remote-User").unwrap();
         assert!(state.is_auth_configured());
+    }
+
+    #[tokio::test]
+    async fn audit_s1_auth_rate_limiter_blocks_login_bruteforce_with_429_and_s6_python_script_pins_sha256() {
+        // 1. Audit-S6: Verified Python fallback script pins SHA-256 + Authenticode + isolated temp dir
+        let py_script = crate::gateway_server::system_api::build_verified_python_install_script();
+        assert!(py_script.contains(crate::gateway_server::system_api::PYTHON_3128_AMD64_SHA256));
+        assert!(py_script.contains("Get-FileHash"));
+        assert!(py_script.contains("Get-AuthenticodeSignature"));
+        assert!(py_script.contains("Python Software Foundation"));
+        assert!(py_script.contains("[Guid]::NewGuid()"));
+        assert!(py_script.contains("finally"));
+
+        // 2. Audit-S1: Per-IP login rate limiter blocks brute-force after 10 failures with HTTP 429 + Retry-After
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("gateway.token", "real-secret-token").unwrap();
+        let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+        let state = AppState::new(
+            agent,
+            Arc::clone(&db),
+            Arc::new(crate::RemoteSessionManager::new()),
+            0,
+        );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (base_attacker, h_att) = spawn_peer_router(state.clone(), [203, 0, 113, 9]).await;
+        let (base_other, h_oth) = spawn_peer_router(state, [203, 0, 113, 10]).await;
+
+        for attempt in 0..10 {
+            let r = client
+                .post(format!("{base_attacker}/api/auth/login"))
+                .json(&json!({ "token": format!("wrong-{attempt}") }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "attempt {attempt} should return 401"
+            );
+        }
+
+        // 11th attempt from same IP (even with correct token) MUST be rate-limited with 429 + Retry-After
+        let blocked = client
+            .post(format!("{base_attacker}/api/auth/login"))
+            .json(&json!({ "token": "real-secret-token" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().contains_key(reqwest::header::RETRY_AFTER));
+
+        // Unrelated peer IP is NOT blocked and succeeds cleanly with 200 OK
+        let other_ok = client
+            .post(format!("{base_other}/api/auth/login"))
+            .json(&json!({ "token": "real-secret-token" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other_ok.status(), reqwest::StatusCode::OK);
+
+        h_att.abort();
+        h_oth.abort();
     }
 }
 
