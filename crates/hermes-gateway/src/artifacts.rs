@@ -869,9 +869,9 @@ impl ArtifactsManager {
         if open_browser {
             #[cfg(target_os = "windows")]
             {
-                std::process::Command::new("explorer")
-                    .arg(&path)
-                    .spawn()
+                let mut cmd = std::process::Command::new("explorer");
+                cmd.arg(&path);
+                hermes_tools::sandbox::spawn_detached_child(&mut cmd)
                     .map_err(|e| e.to_string())?;
             }
             #[cfg(target_os = "macos")]
@@ -905,9 +905,9 @@ impl ArtifactsManager {
 
         #[cfg(target_os = "windows")]
         {
-            std::process::Command::new("explorer")
-                .arg(p)
-                .spawn()
+            let mut cmd = std::process::Command::new("explorer");
+            cmd.arg(p);
+            hermes_tools::sandbox::spawn_detached_child(&mut cmd)
                 .map_err(|e| e.to_string())?;
         }
         // L-03: Nicht-Windows-Fallback (best effort)

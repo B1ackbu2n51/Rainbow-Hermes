@@ -447,7 +447,7 @@ pub async fn profiles_switch_handler(
             }
             cmd.env("RUSTY_HERMES_PROFILE", &name);
             cmd.env("RUSTY_HERMES_NO_BROWSER", "1");
-            if let Err(e) = cmd.spawn() {
+            if let Err(e) = hermes_tools::sandbox::spawn_detached_child(&mut cmd) {
                 return Json(
                     json!({ "ok": false, "error": format!("Neustart fehlgeschlagen: {}", e) }),
                 );
@@ -999,6 +999,7 @@ pub struct SessionExportQuery {
     pub include_tools: Option<bool>,
     pub include_reasoning: Option<bool>,
     pub redact: Option<bool>,
+    pub message_id: Option<i64>,
 }
 
 /// Optionen für den gemeinsamen Session-Export (REST, JSON-RPC und Offline-CLI).
@@ -1061,27 +1062,72 @@ fn sanitize_export_slug(raw: &str) -> String {
     }
 }
 
-/// Gemeinsamer Session-Export (`md` | `markdown` | `json` | `html`) mit optionaler
+/// Escapet beliebigen UTF-8-Text sicher für RTF 1.5 (inkl. Umlaute & Unicode via `\uN?`).
+fn escape_rtf(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            '\r' => {}
+            '\n' => out.push_str("\\line\n"),
+            '\t' => out.push_str(r"\tab "),
+            c if c.is_ascii() && (c as u32) >= 0x20 => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for &unit in c.encode_utf16(&mut buf).iter() {
+                    let signed = unit as i16;
+                    out.push_str(&format!(r"\u{signed}?"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Gemeinsamer Session-Export (`md` | `markdown` | `json` | `html` | `txt` | `rtf`) mit optionaler
 /// Tool-/Reasoning-Filterung und Secret-Redaction (`GuardrailConfig::default().redact_output`).
 pub fn build_session_export(
     db: &StateDb,
     id: &str,
     opts: &SessionExportOptions,
 ) -> Result<Value, String> {
+    build_session_export_filtered(db, id, opts, None)
+}
+
+/// Exportiert die gesamte Session oder gezielt eine einzelne Nachricht (`message_id = Some(rowid)`)
+/// in `md`, `html`, `txt`, `rtf` oder `json`.
+pub fn build_session_export_filtered(
+    db: &StateDb,
+    id: &str,
+    opts: &SessionExportOptions,
+    message_id: Option<i64>,
+) -> Result<Value, String> {
     let raw_fmt = opts.format.trim().to_ascii_lowercase();
     let format = match raw_fmt.as_str() {
         "" | "md" | "markdown" => "md",
         "json" => "json",
         "html" => "html",
+        "txt" | "text" => "txt",
+        "rtf" | "word" | "doc" => "rtf",
         other => {
             return Err(format!(
-                "Nicht unterstütztes Export-Format '{}' (erlaubt: md, markdown, json, html)",
+                "Nicht unterstütztes Export-Format '{}' (erlaubt: md, html, txt, rtf, json)",
                 other
             ));
         }
     };
 
-    let messages = db.get_messages_with_ids(id).map_err(|e| e.to_string())?;
+    let mut messages = db.get_messages_with_ids(id).map_err(|e| e.to_string())?;
+    if let Some(target_mid) = message_id {
+        messages.retain(|(rid, _)| *rid == target_mid);
+        if messages.is_empty() {
+            return Err(format!(
+                "Nachricht #{target_mid} wurde in Session '{id}' nicht gefunden."
+            ));
+        }
+    }
     let metas = db.get_session_message_metas(id).unwrap_or_default();
     let session_summary = db.get_session_summary(id).ok().flatten();
     let title = session_summary
@@ -1097,6 +1143,10 @@ pub fn build_session_export(
         .get_session_token_details(id)
         .unwrap_or((0, 0, 0, 0));
     let slug = sanitize_export_slug(&title);
+    let file_base = match message_id {
+        Some(mid) => format!("hermes-{slug}-msg-{mid}"),
+        None => format!("hermes-{slug}"),
+    };
     let exported_at = chrono::Utc::now();
 
     let guard = hermes_tools::GuardrailConfig::default();
@@ -1107,6 +1157,133 @@ pub fn build_session_export(
             raw.to_string()
         }
     };
+
+    if format == "txt" {
+        let mut txt = String::with_capacity(2048);
+        txt.push_str(&format!("{title}\n"));
+        txt.push_str(&format!("{}\n", "=".repeat(title.chars().count().clamp(12, 72))));
+        txt.push_str(&format!("Session-ID : {id}\n"));
+        if let Some(mid) = message_id {
+            txt.push_str(&format!("Nachricht  : #{mid}\n"));
+        }
+        txt.push_str(&format!(
+            "Exportiert : {}\n\n",
+            exported_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        for (row_id, m) in &messages {
+            if !opts.include_tools && m.role == hermes_types::Role::Tool {
+                continue;
+            }
+            if m.role == hermes_types::Role::System {
+                continue;
+            }
+            let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+            let role_label = match m.role {
+                hermes_types::Role::User => "NUTZER",
+                hermes_types::Role::Assistant => "HERMES",
+                hermes_types::Role::Tool => "TOOL",
+                hermes_types::Role::System => "SYSTEM",
+            };
+            txt.push_str(&format!("[{role_label} | {ts}]\n"));
+            if m.role == hermes_types::Role::Assistant
+                && opts.include_reasoning
+                && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                txt.push_str("--- Denkprozess ---\n");
+                txt.push_str(&maybe_redact(r.trim()));
+                txt.push_str("\n-------------------\n");
+            }
+            if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                txt.push_str(&maybe_redact(c.trim()));
+                txt.push('\n');
+            }
+            if m.role == hermes_types::Role::Assistant
+                && opts.include_tools
+                && let Some(tcs) = &m.tool_calls
+                && !tcs.is_empty()
+            {
+                let names: Vec<&str> = tcs.iter().map(|tc| tc.function.name.as_str()).collect();
+                txt.push_str(&format!("Werkzeuge: {}\n", names.join(", ")));
+            }
+            if let Some(mt) = metas.get(row_id)
+                && let Some(ref model_name) = mt.model
+            {
+                txt.push_str(&format!("Modell: {model_name}\n"));
+            }
+            txt.push_str("\n----------------------------------------\n\n");
+        }
+        return Ok(json!({
+            "ok": true,
+            "format": "txt",
+            "session_id": id,
+            "message_id": message_id,
+            "filename": format!("{file_base}.txt"),
+            "content": txt,
+        }));
+    }
+
+    if format == "rtf" {
+        let mut rtf = String::with_capacity(4096);
+        rtf.push_str("{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}\n");
+        rtf.push_str("\\f0\\fs22\n");
+        rtf.push_str(&format!("{{\\b\\fs30 {}}}\\par\n", escape_rtf(&title)));
+        rtf.push_str(&format!(
+            "{{\\fs18 Session-ID: {}  |  Exportiert: {}{}}}\\par\\par\n",
+            escape_rtf(id),
+            exported_at.format("%Y-%m-%d %H:%M:%S UTC"),
+            message_id.map(|m| format!("  |  Nachricht #{m}")).unwrap_or_default()
+        ));
+        for (row_id, m) in &messages {
+            if !opts.include_tools && m.role == hermes_types::Role::Tool {
+                continue;
+            }
+            if m.role == hermes_types::Role::System {
+                continue;
+            }
+            let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+            let role_label = match m.role {
+                hermes_types::Role::User => "Nutzer",
+                hermes_types::Role::Assistant => "Hermes",
+                hermes_types::Role::Tool => "Tool",
+                hermes_types::Role::System => "System",
+            };
+            rtf.push_str(&format!(
+                "{{\\b {} ({})}}\\par\n",
+                escape_rtf(role_label),
+                ts
+            ));
+            if m.role == hermes_types::Role::Assistant
+                && opts.include_reasoning
+                && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                rtf.push_str(&format!(
+                    "{{\\i\\fs19 [Denkprozess]\\line {}}}\\par\n",
+                    escape_rtf(&maybe_redact(r.trim()))
+                ));
+            }
+            if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                rtf.push_str(&format!("{}\\par\n", escape_rtf(&maybe_redact(c.trim()))));
+            }
+            if let Some(mt) = metas.get(row_id)
+                && let Some(ref model_name) = mt.model
+            {
+                rtf.push_str(&format!(
+                    "{{\\fs17\\i Modell: {}}}\\par\n",
+                    escape_rtf(model_name)
+                ));
+            }
+            rtf.push_str("\\par\n");
+        }
+        rtf.push_str("}\n");
+        return Ok(json!({
+            "ok": true,
+            "format": "rtf",
+            "session_id": id,
+            "message_id": message_id,
+            "filename": format!("{file_base}.rtf"),
+            "content": rtf,
+        }));
+    }
 
     if format == "json" {
         let export_msgs: Vec<Value> = messages
@@ -1177,7 +1354,8 @@ pub fn build_session_export(
             "ok": true,
             "format": "json",
             "session_id": id,
-            "filename": format!("hermes-{}.json", slug),
+            "message_id": message_id,
+            "filename": format!("{file_base}.json"),
             "content": content,
         }));
     }
@@ -1330,7 +1508,8 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             "ok": true,
             "format": "html",
             "session_id": id,
-            "filename": format!("hermes-{}.html", slug),
+            "message_id": message_id,
+            "filename": format!("{file_base}.html"),
             "content": html,
         }));
     }
@@ -1417,12 +1596,13 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
         "ok": true,
         "format": "md",
         "session_id": id,
-        "filename": format!("hermes-{}.md", slug),
+        "message_id": message_id,
+        "filename": format!("{file_base}.md"),
         "content": md,
     }))
 }
 
-/// GET /api/sessions/{id}/export?format=md|markdown|json|html&include_tools=true&include_reasoning=true&redact=true
+/// GET /api/sessions/{id}/export?format=md|markdown|json|html|txt|rtf&message_id=<rowid>&include_tools=true&include_reasoning=true&redact=true
 pub async fn sessions_export_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1435,7 +1615,7 @@ pub async fn sessions_export_handler(
         redact: q.redact.unwrap_or(true),
     };
     let db = state.db.current();
-    match build_session_export(&db, &id, &opts) {
+    match build_session_export_filtered(&db, &id, &opts, q.message_id) {
         Ok(val) => Json(val),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -1500,6 +1680,8 @@ fn sanitize_export_filename(raw: &str, fallback_ext: &str) -> String {
     let safe_ext = match fallback_ext.trim().to_ascii_lowercase().as_str() {
         "html" => "html",
         "json" => "json",
+        "txt" => "txt",
+        "rtf" => "rtf",
         _ => "md",
     };
     let base = std::path::Path::new(raw)
@@ -1544,7 +1726,7 @@ pub async fn sessions_export_save_handler(
         redact: q.redact.unwrap_or(true),
     };
     let db = state.db.current();
-    let exported = match build_session_export(&db, &id, &opts) {
+    let exported = match build_session_export_filtered(&db, &id, &opts, q.message_id) {
         Ok(val) => val,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
@@ -1664,7 +1846,7 @@ pub async fn sessions_export_open_dir_handler(
         } else {
             cmd.arg(strip_unc(&dir_canon));
         }
-        cmd.spawn()
+        hermes_tools::sandbox::spawn_detached_child(&mut cmd)
     };
     #[cfg(target_os = "macos")]
     let spawn_res = {
@@ -2380,5 +2562,66 @@ mod tests {
             "secret.json"
         );
         assert_eq!(sanitize_export_filename("...\0\n", "html"), "hermes-chat.html");
+        assert_eq!(sanitize_export_filename("antwort.txt", "txt"), "antwort.txt");
+        assert_eq!(sanitize_export_filename("bericht.rtf", "rtf"), "bericht.rtf");
+    }
+
+    #[tokio::test]
+    async fn single_message_export_supports_md_html_txt_rtf_and_json_with_redaction() {
+        let db = std::sync::Arc::new(StateDb::open_in_memory().unwrap());
+        db.ensure_session("exp_msg_1", "desktop", Some("single-test")).unwrap();
+        let m1 = hermes_types::Message {
+            id: "u1".into(),
+            role: hermes_types::Role::User,
+            content: Some("Bitte fasse zusammen.".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let m2 = hermes_types::Message {
+            id: "a1".into(),
+            role: hermes_types::Role::Assistant,
+            content: Some("Hier ist die Lösung mit Umlauten äöü und Geheimnis sk-ant-api03-secret12345678901234567890.".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning: Some("Kurzer Gedankengang.".into()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let _r1 = db.append_message("exp_msg_1", &m1).unwrap();
+        let r2 = db.append_message("exp_msg_1", &m2).unwrap();
+
+        for (fmt, marker) in [
+            ("md", "Hier ist die Lösung"),
+            ("html", "<!DOCTYPE html>"),
+            ("txt", "[HERMES |"),
+            ("rtf", "{\\rtf1\\ansi"),
+            ("json", "\"messages\""),
+        ] {
+            let res = build_session_export_filtered(
+                &db,
+                "exp_msg_1",
+                &SessionExportOptions {
+                    format: fmt.to_string(),
+                    include_tools: true,
+                    include_reasoning: true,
+                    redact: true,
+                },
+                Some(r2),
+            )
+            .expect("single-message export must succeed");
+            assert_eq!(res["format"], fmt);
+            assert_eq!(res["message_id"], r2);
+            let fname = res["filename"].as_str().unwrap_or("");
+            assert!(fname.ends_with(&format!("-msg-{r2}.{fmt}")), "unexpected filename: {fname}");
+            let body = res["content"].as_str().unwrap_or("");
+            assert!(body.contains(marker), "missing marker {marker} in {fmt}: {body}");
+            assert!(!body.contains("Bitte fasse zusammen"), "must export only target message in {fmt}");
+            assert!(!body.contains("sk-ant-api03-secret"), "must redact secret in {fmt}");
+        }
     }
 }

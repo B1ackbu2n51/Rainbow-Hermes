@@ -748,14 +748,20 @@ impl AgentLoop {
                 } else {
                     "Befehl blockiert: Tool 'terminal_exec' ist im aktiven Toolset deaktiviert.".to_string()
                 };
-                let _ = self.db.current().record_audit_event(
+                if let Err(e) = self.db.current().record_audit_event(
                     Some(session_id),
                     "guardrail",
                     "blocked",
                     Some("terminal_exec"),
                     Some("dangerous"),
                     &response_text,
-                );
+                ) {
+                    hermes_state::runtime_log::append_log(
+                        "WARN",
+                        "audit_log",
+                        &format!("record_audit_event (exec-block, session={session_id}) fehlgeschlagen: {e}"),
+                    );
+                }
                 let assistant_msg = Message {
                     reasoning: None,
                     id: uuid::Uuid::new_v4().to_string(),
@@ -845,14 +851,20 @@ impl AgentLoop {
         {
             if !allowed_tools.contains("goal_manage") {
                 let response_text = "Aktion blockiert: '/goal' ist deaktiviert, da das Tool 'goal_manage' im aktiven Toolset nicht erlaubt ist.".to_string();
-                let _ = self.db.current().record_audit_event(
+                if let Err(e) = self.db.current().record_audit_event(
                     Some(session_id),
                     "guardrail",
                     "blocked",
                     Some("goal_manage"),
                     Some("mutating"),
                     &response_text,
-                );
+                ) {
+                    hermes_state::runtime_log::append_log(
+                        "WARN",
+                        "audit_log",
+                        &format!("record_audit_event (goal-block, session={session_id}) fehlgeschlagen: {e}"),
+                    );
+                }
                 let assistant_msg = Message {
                     reasoning: None,
                     id: uuid::Uuid::new_v4().to_string(),
@@ -1466,9 +1478,17 @@ impl AgentLoop {
                                 .deactivate_messages(session_id, &middle_ids)
                                 .unwrap_or(0);
 
+                            let configured_max_active_cap = configs
+                                .get("compression.max_active_tokens")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                .filter(|v| *v > 0);
                             emit_agent_event(json!({
                                 "type": "context_compressed",
                                 "session_id": session_id,
+                                "trigger": "pre_turn",
+                                "threshold_tokens": comp_cfg.threshold_tokens(),
+                                "effective_context_tokens": comp_cfg.context_length,
+                                "max_active_cap_tokens": configured_max_active_cap,
                                 "summarized_messages": middle_ids.len(),
                                 "deactivated": deactivated,
                                 "saved_tokens": plan.middle_tokens,
@@ -2094,10 +2114,18 @@ impl AgentLoop {
                 let before_tok = compression::estimate_api_messages_tokens(&api_messages);
                 let after_tok = compression::estimate_api_messages_tokens(&compacted);
                 api_messages = compacted;
+                let configured_max_active_cap = configs
+                    .get("compression.max_active_tokens")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v > 0);
                 emit_agent_event(json!({
                     "type": "context_compressed",
                     "session_id": session_id,
+                    "trigger": "in_turn",
                     "in_turn": true,
+                    "threshold_tokens": effective_in_turn_threshold,
+                    "effective_context_tokens": comp_cfg.context_length,
+                    "max_active_cap_tokens": configured_max_active_cap,
                     "summarized_messages": summarized_count,
                     "saved_tokens": before_tok.saturating_sub(after_tok),
                     "timestamp": chrono::Utc::now().to_rfc3339()
@@ -2472,6 +2500,7 @@ impl AgentLoop {
                                         emit_agent_event(json!({
                                             "type": "context_compressed",
                                             "session_id": session_id,
+                                            "trigger": "overflow_recovery",
                                             "overflow_recovery": true,
                                             "server_n_ctx": server_n_ctx,
                                             "summarized_messages": summarized_count,
@@ -2968,8 +2997,14 @@ impl AgentLoop {
                                                         "quarantined_count": scan.quarantined_count,
                                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                                     }));
-                                                    if let Some(rid) = last_step_tool_row_id {
-                                                        let _ = self.db.update_message_content(rid, &scan.sanitized_text);
+                                                    if let Some(rid) = last_step_tool_row_id
+                                                        && let Err(e) = self.db.update_message_content(rid, &scan.sanitized_text)
+                                                    {
+                                                        hermes_state::runtime_log::append_log(
+                                                            "WARN",
+                                                            "security_stage2",
+                                                            &format!("update_message_content (row={rid}, session={session_id}) fehlgeschlagen: {e}"),
+                                                        );
                                                     }
                                                     last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                                 }
@@ -2985,8 +3020,13 @@ impl AgentLoop {
                                             )
                                             .await
                                                 && let Some(rid) = last_step_tool_row_id
+                                                && let Err(e) = self.db.update_message_content(rid, &pg_sanitized)
                                             {
-                                                let _ = self.db.update_message_content(rid, &pg_sanitized);
+                                                hermes_state::runtime_log::append_log(
+                                                    "WARN",
+                                                    "prompt_guard",
+                                                    &format!("update_message_content (row={rid}, session={session_id}) fehlgeschlagen: {e}"),
+                                                );
                                             }
                                         }
                                         tc_idx = batch_end;
@@ -3117,8 +3157,14 @@ impl AgentLoop {
                                             "quarantined_count": scan.quarantined_count,
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
-                                        if let Some(rid) = last_step_tool_row_id {
-                                            let _ = self.db.update_message_content(rid, &scan.sanitized_text);
+                                        if let Some(rid) = last_step_tool_row_id
+                                            && let Err(e) = self.db.update_message_content(rid, &scan.sanitized_text)
+                                        {
+                                            hermes_state::runtime_log::append_log(
+                                                "WARN",
+                                                "security_stage2",
+                                                &format!("update_message_content (row={rid}, session={session_id}) fehlgeschlagen: {e}"),
+                                            );
                                         }
                                         last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                     }
@@ -3134,8 +3180,13 @@ impl AgentLoop {
                                 )
                                 .await
                                     && let Some(rid) = last_step_tool_row_id
+                                    && let Err(e) = self.db.update_message_content(rid, &pg_sanitized)
                                 {
-                                    let _ = self.db.update_message_content(rid, &pg_sanitized);
+                                    hermes_state::runtime_log::append_log(
+                                        "WARN",
+                                        "prompt_guard",
+                                        &format!("update_message_content (row={rid}, session={session_id}) fehlgeschlagen: {e}"),
+                                    );
                                 }
                                 tc_idx += 1;
                             }
@@ -3199,14 +3250,20 @@ impl AgentLoop {
                                                 &denied_tool,
                                                 &denied_summary,
                                             );
-                                            let _ = db_cur.record_audit_event(
+                                            if let Err(e) = db_cur.record_audit_event(
                                                 Some(session_id),
                                                 "approval",
                                                 "approved_pattern_via_hil",
                                                 Some(&denied_tool),
                                                 Some(denied_risk.as_str()),
                                                 &pk,
-                                            );
+                                            ) {
+                                                hermes_state::runtime_log::append_log(
+                                                    "WARN",
+                                                    "audit_log",
+                                                    &format!("record_audit_event (approved_pattern_via_hil, session={session_id}) fehlgeschlagen: {e}"),
+                                                );
+                                            }
                                             emit_agent_event(json!({
                                                 "type": "approval_hil_escalated",
                                                 "session_id": session_id,

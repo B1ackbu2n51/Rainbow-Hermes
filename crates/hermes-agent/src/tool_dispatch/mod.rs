@@ -616,7 +616,7 @@ async fn execute_tool_guarded_inner(
     // (niemals durch yolo/auto/allowlist/ApprovePattern umgehbar; blocked_paths & prevent_destructive gelten!).
     if is_live_host_request {
         if !live_host_state.allow_live_requests && !live_host_state.lease_active {
-            let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Bitte schalte zuerst „⚡ Live-PC“ in der Chat-Leiste frei.".to_string();
+            let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Versuche KEINE Umgehungen oder Workarounds in der Sandbox — halte jetzt an und bitte den Nutzer knapp, „⚡ Live-PC“ in der Chat-Leiste für diese Session freizuschalten.".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
             return (name.to_string(), msg);
         }

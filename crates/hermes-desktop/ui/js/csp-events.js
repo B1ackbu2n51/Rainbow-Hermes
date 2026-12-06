@@ -916,6 +916,10 @@
                             return function () {
                                 stopped = true;
                                 if (origStopProp) origStopProp();
+                                // Da Delegation auf `document` lauscht, muss stopPropagation() eines
+                                // Kind-Elements auch nachfolgende `document`-Listener (z. B. Menü-Schließer)
+                                // stoppen — exakt wie natives Bubble-Stoppen vor `document`.
+                                if (origStopImm) origStopImm();
                             };
                         }
                         if (prop === 'stopImmediatePropagation') {

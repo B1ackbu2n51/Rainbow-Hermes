@@ -220,9 +220,6 @@
             lastPoint: { x: Math.round(rect.left), y: Math.round(rect.top) }
         };
         el.style.cursor = 'grabbing';
-        if (typeof el.setPointerCapture === 'function' && e.pointerId !== undefined) {
-            try { el.setPointerCapture(e.pointerId); } catch {}
-        }
     }
 
     function onPointerMove(e) {
@@ -236,6 +233,9 @@
         if (!dragState.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
             dragState.moved = true;
             el.classList.add('pet-dragging');
+            if (typeof el.setPointerCapture === 'function' && dragState.pointerId !== undefined) {
+                try { el.setPointerCapture(dragState.pointerId); } catch {}
+            }
         }
         if (!dragState.moved) return;
 

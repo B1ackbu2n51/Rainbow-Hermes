@@ -3,6 +3,7 @@
             --bg-sidebar: #0f172a;
             --bg-card: #1e293b;
             --bg-input: #111827;
+            --bg-surface: #111827;
             --border: #334155;
             --text-primary: #f8fafc;
             --text-secondary: #94a3b8;
@@ -20,6 +21,7 @@
             --bg-sidebar: #f1f5f9;
             --bg-card: #ffffff;
             --bg-input: #ffffff;
+            --bg-surface: #ffffff;
             --border: #cbd5e1;
             --text-primary: #0f172a;
             --text-secondary: #475569;
@@ -187,8 +189,6 @@
             margin: 0;
             padding: 0;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            -webkit-user-select: none;
-            user-select: none;
         }
 
         html {
@@ -201,6 +201,30 @@
             display: flex;
             height: 100vh;
             overflow: hidden;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        /* Text-Auswahl & Kopieren in Antworten, Thinking-Blöcken, Tool-Karten & Codeblöcken explizit zulassen */
+        .msg-bubble, .msg-bubble *,
+        .msg-body, .msg-body *,
+        .md-content, .md-content *,
+        .msg-user-text, .msg-user-text *,
+        .reasoning-block-content, .reasoning-block-content *,
+        .reasoning-content, .reasoning-content *,
+        .tool-card-body, .tool-card-body *,
+        .tool-card-args, .tool-card-args *,
+        .tool-card-args-text, .tool-card-args-text *,
+        .tool-body, .tool-body *,
+        pre, pre *, code, code *,
+        input, textarea, [contenteditable="true"] {
+            -webkit-user-select: text;
+            user-select: text;
+        }
+        .msg-action-btn, .msg-actions, .tool-group-toggle-btn,
+        .msg-meta-footer, .msg-meta-footer *,
+        .reasoning-block > summary, .tool-card-header {
+            -webkit-user-select: none;
+            user-select: none;
         }
 
         /* 1. Kompakte horizontale Hauptnavigation (Bottom Bar über Statusbar) */
@@ -3365,6 +3389,27 @@
     border-radius: 999px;
     background: #38bdf8;
 }
+body.theme-light .h-scroll-bottom-btn {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border-color: var(--border);
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
+body.theme-light .h-scroll-bottom-btn:hover {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+body.theme-light .h-queue-pill {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border-color: var(--border);
+}
+body.theme-light #hermes-live-lease-bar {
+    background: rgba(239, 68, 68, 0.1) !important;
+    color: #991b1b !important;
+    border-color: #dc2626 !important;
+}
 .h-timeline-dot {
     width: 8px;
     height: 8px;
@@ -3818,6 +3863,40 @@ body.theme-light #desktop-pet-container #pet-speech-bubble {
     color: var(--text-primary) !important;
     box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18) !important;
 }
+.pet-actions-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.22rem;
+    margin-top: 0.25rem;
+}
+.pet-action-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-card, rgba(15, 23, 42, 0.92));
+    color: var(--text-primary);
+    font-size: 0.72rem;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+    transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+.pet-action-btn:hover {
+    transform: translateY(-1px) scale(1.08);
+    border-color: var(--accent);
+    background: var(--accent-dim);
+}
+body.theme-light #pet-name-tag {
+    background: var(--bg-card) !important;
+    color: var(--text-primary) !important;
+    border-color: var(--border) !important;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+}
 
 /* Cute Kawaii Pet & Continuous Running Status Animations */
 .pet-stage {
@@ -4155,14 +4234,16 @@ body.theme-light #onboarding-overlay > div, body.theme-light #session-picker-ove
     white-space: nowrap;
 }
 .h-queue-edit-input {
-    background: var(--bg-main, #0f172a);
+    flex: 1 1 280px;
+    width: 100%;
+    background: var(--bg-input, #0f172a);
     color: var(--text-primary, #f8fafc);
     border: 1px solid var(--accent, #38bdf8);
-    border-radius: 5px;
-    padding: 2px 6px;
+    border-radius: 6px;
+    padding: 4px 8px;
     font-size: 0.78rem;
-    min-width: 180px;
-    max-width: 340px;
+    min-width: 220px;
+    max-width: none;
     outline: none;
 }
 .h-queue-btn {
@@ -4595,6 +4676,19 @@ body.theme-light .chat-drop-overlay-card {
     padding: 0.35rem 0.55rem;
     background: rgba(15, 23, 42, 0.55);
     border: 1px solid rgba(148, 163, 184, 0.22);
+}
+body.theme-light .h-queue-row,
+body.theme-light .h-subagent-row-wrap {
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border-color: var(--border);
+}
+body.theme-light .h-queue-row.editing {
+    background: var(--bg-card);
+    border-color: var(--accent);
+}
+body.theme-light .h-subagent-header-toggle {
+    color: #7c3aed;
 }
 .h-queue-row-main {
     display: flex;

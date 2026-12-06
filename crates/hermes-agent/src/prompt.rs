@@ -247,12 +247,8 @@ impl AgentLoop {
             soul.push_str("\n\nLANGZEITGEDÄCHTNIS (`memory`-Tool):\nDu besitzt das eingebaute `memory`-Werkzeug (`action: add | replace | remove | list`, `target: memory | user`). Wichtige dauerhafte Fakten, Projekt-Konventionen oder Benutzerpräferenzen kannst du damit sessionübergreifend in `MEMORY.md` bzw. `USER.md` speichern.");
         }
 
-        let workspace_dir = self
-            .db
-            .current()
-            .get_config("terminal.cwd")
-            .ok()
-            .flatten()
+        let workspace_dir = cfg_map
+            .get("terminal.cwd")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
             .map(std::path::PathBuf::from)
@@ -327,9 +323,11 @@ impl AgentLoop {
 
         soul.push_str(tool_instruction);
 
-        let cwd_dir = std::env::current_dir()
+        let cwd_dir = workspace_dir
+            .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string());
+            .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| ".".to_string());
         let home_dir = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .unwrap_or_else(|_| cwd_dir.clone());
@@ -367,7 +365,13 @@ impl AgentLoop {
             .get("permissions.sandbox_backend")
             .map(String::as_str)
             .unwrap_or("os");
-        let runtime_block = format_runtime_os_block_with_backend(
+        let raw_sandbox_mode = cfg_map
+            .get("permissions.sandbox_mode")
+            .map(String::as_str)
+            .unwrap_or("");
+        let sandbox_mode = hermes_tools::sandbox::parse_sandbox_mode(raw_sandbox_mode.trim())
+            .unwrap_or("project");
+        let runtime_block = format_runtime_os_block_with_sandbox(
             std::env::consts::OS,
             std::env::consts::ARCH,
             &now_str,
@@ -375,6 +379,7 @@ impl AgentLoop {
             &cwd_dir,
             &scratch_dir.display().to_string(),
             sandbox_backend,
+            sandbox_mode,
         );
         soul.push_str(&runtime_block);
 
@@ -459,10 +464,10 @@ pub fn default_soul_for_os(target_os: &str) -> String {
         _ => "das lokale System, Dateisystem und die Shell",
     };
     format!(
-        "Du bist Hermes, ein autonomer AI Coding Assistant mit direktem Zugriff auf {sys_desc}. \
+        "Du bist Hermes, ein autonomer AI Coding Assistant für {sys_desc} (standardmäßig innerhalb der aktiven Sandbox). \
          Antworte stets auf Deutsch, präzise und lösungsorientiert. Nutze deine Werkzeuge \
-         (terminal_exec, fs_list, fs_read, fs_write), um echte Fakten auf dem System abzufragen \
-         und Aufgaben autonom zu lösen."
+         (terminal_exec, fs_list, fs_read, fs_write), um echte Fakten abzufragen \
+         und Aufgaben sauber zu lösen."
     )
 }
 
@@ -489,7 +494,38 @@ pub fn format_runtime_os_block_with_backend(
     scratch: &str,
     sandbox_backend: &str,
 ) -> String {
+    format_runtime_os_block_with_sandbox(
+        target_os,
+        arch,
+        now_str,
+        home,
+        cwd,
+        scratch,
+        sandbox_backend,
+        "project",
+    )
+}
+
+/// Baut den `# Laufzeitumgebung & Arbeitsweise`-Abschnitt inkl. Sandbox-Backend, `sandbox_mode`
+/// (`project` / `home` / `unrestricted`) sowie verbindlicher Live-PC-Rückfrage-Regel.
+#[allow(clippy::too_many_arguments)]
+pub fn format_runtime_os_block_with_sandbox(
+    target_os: &str,
+    arch: &str,
+    now_str: &str,
+    home: &str,
+    cwd: &str,
+    scratch: &str,
+    sandbox_backend: &str,
+    sandbox_mode: &str,
+) -> String {
     let backend_norm = sandbox_backend.trim().to_ascii_lowercase();
+    let backend_display = if backend_norm.is_empty() {
+        "os"
+    } else {
+        backend_norm.as_str()
+    };
+    let mode_norm = sandbox_mode.trim().to_ascii_lowercase();
     let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
         "windows" if backend_norm == "wsl_bwrap" => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: WSL2 Bubblewrap (Linux /bin/bash)"),
@@ -516,14 +552,28 @@ pub fn format_runtime_os_block_with_backend(
             "- `terminal_exec`: Führt `cmd` direkt in der System-Shell (UTF-8) aus.",
         ),
     };
+    let sandbox_scope_line = match mode_norm.as_str() {
+        "home" => format!(
+            "- **Sandbox-Grenzen (`home`, Backend: `{backend_display}`):** Dateizugriffe (`fs_list`, `fs_read`, `fs_write`, `patch`) und `terminal_exec` laufen standardmäßig isoliert innerhalb von Home (`{home}`), Workspace (`{cwd}`) und Scratch (`{scratch}`). Pfade außerhalb sowie sensible/destruktive Befehle werden von Guardrails blockiert."
+        ),
+        "unrestricted" => format!(
+            "- **Sandbox-Modus (`unrestricted`, Backend: `{backend_display}`):** Erweiterter lokaler Pfadzugriff aktiv; sensible System-/Credential-Pfade und destruktive Befehle bleiben geschützt, und isolierte Backends (`wsl_bwrap`/`docker`) trennen weiterhin die Shell-Umgebung vom Host."
+        ),
+        _ => format!(
+            "- **Sandbox-Grenzen (`project`, Backend: `{backend_display}`):** Du arbeitest standardmäßig in einer isolierten Sandbox. Dateizugriffe (`fs_list`, `fs_read`, `fs_write`, `patch`) und `terminal_exec` sind auf das Arbeitsverzeichnis (`{cwd}`) und Scratch (`{scratch}`) begrenzt — Zugriffe außerhalb sowie System-/Credential-Befehle werden blockiert."
+        ),
+    };
+    let live_host_rule = "- **Live-PC-Zugriff statt blinder Workarounds:** Wenn eine Aufgabe echten Host-Zugriff benötigt (z. B. Host-Apps, Systemdienste, Hardware-/GPU-Tools, Netzwerk-Diagnose oder Pfade außerhalb der Sandbox) oder ein Aufruf von der Sandbox blockiert wird: **probiere KEINE blinden Workarounds, Umgehungen oder wiederholten Fehlversuche** in der Sandbox. Nutze stattdessen gezielt `terminal_exec(execution_target: \"live_host\")` (nur falls `⚡ Live-PC` in dieser Session aktiviert ist) — oder **halte sofort an** und bitte den Nutzer knapp und konkret, **`⚡ Live-PC` in der Chat-Leiste freizuschalten** (bzw. das benötigte Verzeichnis als Arbeitsverzeichnis zu wählen).";
     format!(
         "\n\n# Laufzeitumgebung & Arbeitsweise\n\
         - Aktuelles Datum & Uhrzeit: {now_str}\n\
         - Betriebssystem: {os_label} | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
         {shell_line}\n\
+        {sandbox_scope_line}\n\
+        {live_host_rule}\n\
         - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
         - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
-        - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte (Daten abrufen, per Python verarbeiten, HTML/Code schreiben und im Preview prüfen) vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten."
+        - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte innerhalb der Sandbox-Grenzen vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten."
     )
 }
 
@@ -712,5 +762,52 @@ mod tests {
         assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&wsl_block, "windows", "os"));
         assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&docker_block, "windows", "docker"));
         assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&os_block, "windows", "docker"));
+    }
+
+    #[test]
+    fn runtime_os_block_communicates_sandbox_mode_live_host_rule_and_workspace_cwd() {
+        let proj = format_runtime_os_block_with_sandbox(
+            "windows",
+            "x86_64",
+            "Sonntag, 06.12.2026",
+            r"C:\Users\test",
+            r"C:\AI\MyProject",
+            r"C:\scratch",
+            "os",
+            "project",
+        );
+        assert!(proj.contains("Sandbox-Grenzen (`project`, Backend: `os`)"));
+        assert!(proj.contains(r"`C:\AI\MyProject`"));
+        assert!(proj.contains("Live-PC-Zugriff statt blinder Workarounds"));
+        assert!(proj.contains("execution_target: \"live_host\""));
+        assert!(proj.contains("⚡ Live-PC"));
+
+        let home_mode = format_runtime_os_block_with_sandbox(
+            "linux",
+            "x86_64",
+            "Sonntag, 06.12.2026",
+            "/home/test",
+            "/home/test/repo",
+            "/home/test/.hermes/scratch",
+            "os",
+            "home",
+        );
+        assert!(home_mode.contains("Sandbox-Grenzen (`home`, Backend: `os`)"));
+        assert!(!home_mode.contains("Windows"));
+        assert!(!home_mode.contains("PowerShell"));
+
+        let ws = std::env::temp_dir().join(format!("hermes_prompt_ws_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        db.set_config("terminal.cwd", &ws.display().to_string()).unwrap();
+        db.set_config("permissions.sandbox_mode", "project").unwrap();
+        let agent = crate::AgentLoop::new(db);
+        let prompt = agent.get_system_prompt();
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(
+            prompt.contains(&format!("Arbeitsverzeichnis: `{}`", ws.display())),
+            "System prompt must report configured terminal.cwd instead of process current_dir"
+        );
+        assert!(prompt.contains("Sandbox-Grenzen (`project`"));
     }
 }

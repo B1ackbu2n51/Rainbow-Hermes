@@ -2870,20 +2870,33 @@
         }
 
         async function applyKvCacheOptimalPreset() {
+            const cfg = window.__configCache || {};
+            const curCapRaw = cfg['compression.max_active_tokens'];
+            const curCap = Number(curCapRaw);
+            const curCtx = Number(cfg['compression.context_length'] || cfg['model_context_length'] || 0);
+            let nextCap = '65536';
+            let capLabel = '64k VRAM-Deckel';
+            if (Number.isFinite(curCap) && curCap > 65536) {
+                nextCap = String(Math.round(curCap));
+                capLabel = `${Math.round(curCap / 1024)}k VRAM-Deckel beibehalten`;
+            } else if (String(curCapRaw ?? '').trim() === '0' && Number.isFinite(curCtx) && curCtx >= 262144) {
+                nextCap = '0';
+                capLabel = 'VRAM-Deckel Aus beibehalten';
+            }
             const updates = [
                 ['agent.freeze_session_system_prompt', 'true'],
                 ['agent.kv_cache_affinity', 'true'],
                 ['agent.reasoning_echo', 'auto'],
                 ['compression.enabled', 'true'],
                 ['compression.mode', 'fazit'],
-                ['compression.max_active_tokens', '65536'],
+                ['compression.max_active_tokens', nextCap],
             ];
             for (const [k, v] of updates) {
                 await saveConfigField(k, v, { silent: true });
             }
             syncParamPopoverFromConfig(window.__configCache || {});
             if (typeof showButterbarNotice === 'function') {
-                showButterbarNotice('⚡ KV-Cache Optimal aktiviert: System-Freeze, Affinität, Reasoning-Echo (auto), Fazit-Compaction & 64k VRAM-Deckel.');
+                showButterbarNotice(`⚡ KV-Cache Optimal aktiviert: System-Freeze, Affinität, Reasoning-Echo (auto), Fazit-Compaction & ${capLabel}.`);
             }
         }
         window.applyKvCacheOptimalPreset = applyKvCacheOptimalPreset;

@@ -640,15 +640,18 @@ mod win_job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
-        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
-        JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
-        JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-        JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+        JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -666,7 +669,12 @@ mod win_job {
         active_process_limit: Option<u32>,
     }
 
+    // SAFETY: Ein Win32-Job-Object-HANDLE ist ein kernel-verwalteter Prozess-Handle ohne
+    // Thread-Affinität; es wird ausschließlich lesend für AssignProcessToJobObject genutzt
+    // und exakt einmal im exklusiven `Drop` geschlossen.
     unsafe impl Send for ChildJobGuard {}
+    // SAFETY: Alle `&self`-Methoden (`assign_pid`, `assign_handle`, Getter) übergeben das
+    // unveränderliche Kernel-Handle nur an thread-sichere Win32-APIs.
     unsafe impl Sync for ChildJobGuard {}
 
     impl ChildJobGuard {
@@ -771,6 +779,99 @@ mod win_job {
     impl Drop for ChildJobGuard {
         fn drop(&mut self) {
             if self.handle != 0 && self.handle != -1 {
+                // SAFETY: `self.handle` ist ein von `CreateJobObjectW` bezogenes gültiges Handle,
+                // das exklusiv diesem Guard gehört und hier exakt einmal geschlossen wird.
+                unsafe { CloseHandle(self.handle) };
+            }
+        }
+    }
+
+    /// Erstellt ein leichtgewichtiges Root-Job-Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`)
+    /// ohne Memory-/Prozess-/UI-Limits, sodass strengere verschachtelte `ChildJobGuard`-Jobs
+    /// darunter funktionieren und gewollt eigenständige Prozesse (Updater, Re-Exec, Explorer)
+    /// sauber per `CREATE_BREAKAWAY_FROM_JOB` ausbrechen können.
+    pub(super) fn create_root_tree_job_handle() -> std::io::Result<HANDLE> {
+        // SAFETY: Null-Attribute und anonymer Name sind laut Win32-API zulässig.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle == 0 || handle == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` ist eine reine C-POD-Struktur.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: `handle` ist ein gültiges Job-Handle, `info` zeigt auf gültigen Speicher korrekter Größe.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Aufräumen des gerade erzeugten gültigen Handles im Fehlerfall.
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+        Ok(handle)
+    }
+
+    static ROOT_TREE_JOB: std::sync::OnceLock<HANDLE> = std::sync::OnceLock::new();
+
+    /// Bindet den laufenden Prozess einmalig an ein Root-Job-Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`).
+    /// Das Handle bleibt bewusst bis zum Prozessende geöffnet, sodass der Windows-Kernel beim
+    /// normalen Beenden oder Crash/Kill atomar alle Kind- und Enkelprozesse abräumt, ohne den
+    /// eigenen Prozess vorzeitig während `Drop` zu terminieren.
+    pub fn attach_process_tree_root() -> std::io::Result<bool> {
+        if ROOT_TREE_JOB.get().is_some() {
+            return Ok(true);
+        }
+        let handle = create_root_tree_job_handle()?;
+        // SAFETY: `GetCurrentProcess()` liefert das gültige Pseudo-Handle des aktuellen Prozesses.
+        let assigned = unsafe { AssignProcessToJobObject(handle, GetCurrentProcess()) } != 0;
+        if !assigned {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Zuweisung fehlgeschlagen — Handle sofort freigeben.
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+        if ROOT_TREE_JOB.set(handle).is_err() {
+            // Konkurrierender Thread war schneller — eigenes Handle ist hier nicht mehr nötig,
+            // aber da unser Prozess nun bereits im Job hängt, darf es nicht geschlossen werden,
+            // falls es den Job halten würde; bei OnceLock-Rennen im Single-Thread-Start praktisch ausgeschlossen.
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) struct ScopedRootTreeJob {
+        handle: HANDLE,
+    }
+
+    #[cfg(test)]
+    impl ScopedRootTreeJob {
+        pub(super) fn try_new() -> std::io::Result<Self> {
+            Ok(Self {
+                handle: create_root_tree_job_handle()?,
+            })
+        }
+
+        pub(super) fn assign_handle(&self, proc_handle: HANDLE) -> bool {
+            if proc_handle == 0 || proc_handle == -1 {
+                return false;
+            }
+            // SAFETY: Beide Handles werden vor dem Aufruf auf Gültigkeit geprüft.
+            unsafe { AssignProcessToJobObject(self.handle, proc_handle) != 0 }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for ScopedRootTreeJob {
+        fn drop(&mut self) {
+            if self.handle != 0 && self.handle != -1 {
+                // SAFETY: Exklusives Test-Job-Handle schließen → KILL_ON_JOB_CLOSE für Test-Kinder.
                 unsafe { CloseHandle(self.handle) };
             }
         }
@@ -778,7 +879,55 @@ mod win_job {
 }
 
 #[cfg(windows)]
-pub use win_job::ChildJobGuard;
+pub use win_job::{ChildJobGuard, attach_process_tree_root};
+
+/// Bindet den Hauptprozess (z. B. `hermes-desktop`) an eine gemeinsame Root-Prozessstruktur:
+/// - **Windows:** Nested Root-Job-Object (`KILL_ON_JOB_CLOSE | BREAKAWAY_OK`) — alle Kind- &
+///   Enkelprozesse (WebView2, Chrome, MCP, PTY, Python-Kernel, `terminal_exec`, `llama-server`)
+///   erben diesen Job und werden beim Beenden/Absturz atomar vom Kernel aufgeräumt.
+/// - **Linux:** `prctl(PR_SET_CHILD_SUBREAPER, 1)` — verwaiste Enkelprozesse bleiben im
+///   Prozessbaum unter `hermes-desktop` statt zu PID 1 abzudriften.
+#[cfg(target_os = "linux")]
+pub fn attach_process_tree_root() -> std::io::Result<bool> {
+    // SAFETY: `PR_SET_CHILD_SUBREAPER` nimmt genau ein Integer-Flag (1 = aktiv) und hat keine Pointer-Argumente.
+    let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn attach_process_tree_root() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Startet einen Prozess, der den Hauptprozess bewusst überleben darf (z. B. Self-Updater,
+/// Profil-Wechsel Re-Exec oder Explorer/Dateimanager):
+/// - **Windows:** nutzt `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP` mit sauberem
+///   Fallback ohne Breakaway, falls ein äußerer Parent-Job (IDE/CI) keinen Ausbruch erlaubt.
+/// - **Unix:** startet direkt entkoppelt ohne `PR_SET_PDEATHSIG`.
+pub fn spawn_detached_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP);
+        match cmd.spawn() {
+            Ok(child) => Ok(child),
+            Err(e) if e.raw_os_error() == Some(5) => {
+                cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+                cmd.spawn()
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+    }
+}
 
 /// Win32 Restricted Process Token (`CreateRestrictedToken` + `DISABLE_MAX_PRIVILEGE` +
 /// `SANDBOX_INERT` + Builtin-Administrators-SID-Entzug + optional Low Mandatory Integrity Level).
@@ -3730,5 +3879,68 @@ print(json.dumps(res))
             !udp_hit.load(std::sync::atomic::Ordering::SeqCst),
             "RH43-02: UDP listener must receive ZERO datagrams (closes Landlock v4 TCP-only gap!)"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_process_tree_job_supports_nested_child_job_and_atomic_kill() {
+        use std::os::windows::io::AsRawHandle;
+
+        let root_job = win_job::ScopedRootTreeJob::try_new().expect("create root tree job");
+        let child_job = ChildJobGuard::try_new(&SandboxLimits {
+            sandbox_mode: Some("project".to_string()),
+            ..Default::default()
+        })
+        .expect("create nested child job");
+
+        // Spawn a short sleep child and attach it to BOTH the root tree job AND the nested sandbox job.
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "ping -n 15 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn test child");
+        let raw_handle = child.as_raw_handle() as isize;
+        assert!(
+            root_job.assign_handle(raw_handle),
+            "Root tree job must accept child process"
+        );
+        assert!(
+            child_job.assign_handle(raw_handle),
+            "Nested ChildJobGuard must attach cleanly inside Windows Root Job Object"
+        );
+
+        // Dropping root_job triggers KILL_ON_JOB_CLOSE and terminates the child immediately.
+        drop(root_job);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            exited,
+            "Child process must terminate immediately when RootProcessTreeJob closes"
+        );
+
+        // Verify spawn_detached_child succeeds cleanly (breakaway or outer-job fallback).
+        let mut detached_cmd = std::process::Command::new("cmd.exe");
+        detached_cmd.args(["/d", "/c", "exit 0"]);
+        let mut detached = spawn_detached_child(&mut detached_cmd).expect("spawn detached child");
+        let status = detached.wait().expect("wait detached child");
+        assert!(status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_root_process_tree_enables_subreaper_and_detached_spawn() {
+        assert_eq!(attach_process_tree_root().expect("enable PR_SET_CHILD_SUBREAPER"), true);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = spawn_detached_child(&mut cmd).expect("spawn detached child");
+        assert!(child.wait().expect("wait").success());
     }
 }

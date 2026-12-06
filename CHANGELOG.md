@@ -3,6 +3,35 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.10] - 2026-12-06
+
+### Added & Improved (Sandbox-Klarheit, Prozessstruktur & Kompressions-Transparenz)
+- **Klare Sandbox- & Live-PC-Anweisungen fürs Modell (`crates/hermes-agent/src/{prompt.rs, tool_schemas.rs, tool_dispatch/mod.rs}`):**
+  - System-Prompt meldet nun das echte konfigurierte Workspace-Verzeichnis `terminal.cwd` (statt `std::env::current_dir()`), den aktiven `permissions.sandbox_mode` (`project`/`home`/`unrestricted`) sowie eine verbindliche Regel gegen blinde Sandbox-Workarounds: bei Host-/Pfad-Grenzen gezielt `terminal_exec(execution_target: "live_host")` anfragen oder sofort anhalten und den Nutzer knapp um **`⚡ Live-PC`** bzw. den Ziel-Workspace bitten (KV-Cache-stabil).
+  - `adapt_tools_schema_for_configs` passt die `terminal_exec`-Schemabeschreibung automatisch an `wsl_bwrap`/`docker`/`podman` an (kein PowerShell-Widerspruch mehr im Tool-Schema).
+- **Gemeinsame Root-Prozessstruktur für `hermes-desktop` (`crates/hermes-tools/src/sandbox.rs`, `crates/hermes-desktop/src/main.rs`, `crates/hermes-gateway/src/{updater.rs, phase45_api.rs, artifacts.rs}`):**
+  - **Windows:** `attach_process_tree_root()` bindet `hermes-desktop.exe` an ein Root-Job-Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`, Nested-Job-kompatibel zu `ChildJobGuard`), sodass WebView2, Chrome/Edge, MCP-Server, PTY-Shells, Python-Kernel, `terminal_exec`, `llama-server` und TTS beim Beenden oder Crash atomar vom Kernel aufgeräumt werden.
+  - **Linux:** `prctl(PR_SET_CHILD_SUBREAPER, 1)` hält auch doppel-geforkte Enkel im Prozessbaum unter `hermes-desktop`.
+  - Gezielte Breakaway-Ausnahmen (`spawn_detached_child`) für Self-Updater, Profil-Wechsel Re-Exec und Explorer/Dateimanager.
+- **Kompressions-Banner mit Auslösegrund & `⚡ Qwen4 Optimal`-Deckelschutz (`crates/hermes-agent/src/turn_loop.rs`, `crates/hermes-desktop/ui/{index.html, js/chat-stream.js, js/app-composer.js}`):**
+  - `context_compressed`-Events tragen nun `trigger` (`pre_turn`/`in_turn`/`overflow_recovery`), `threshold_tokens` und `max_active_cap_tokens`; das Chat-Banner zeigt direkt an, *warum* komprimiert wurde (z. B. `In-Turn · Schwelle 59k · VRAM-Deckel 64k` oder `Notfall-Überlauf · Server-Limit 506k`).
+  - **„⚡ Qwen4 Optimal“** überschreibt einen bereits höher gesetzten `compression.max_active_tokens`-Wert (`> 64k`) oder bewusst auf `0` („Aus“) gesetzten Deckel bei `>= 256k` Kontextfenster nicht mehr still auf `65536`.
+- **Desktop-UI: Linksklick-Delegation, Text-Kopieren, Light-Mode-Skins, Pet-Interaktion & Aufgaben-Deduplizierung (`crates/hermes-desktop/ui/{index.html, css/app.css, js/{csp-events.js, pet-drag.js, app-core.js, app-events.js, app-extras.js}}`):**
+  - **Linksklick auf `⋯`- & Popover-Buttons repariert (`csp-events.js`):** `event.stopPropagation()` in delegierten `data-on-*`-Handlern ruft nun zusätzlich `stopImmediatePropagation()` auf `document` auf (exakte native Bubble-Semantik), sodass `document.addEventListener('click', ...)`-Schließer Menüs wie Session-`⋯`, Nachrichten-`⋯` und Export nicht mehr im selben Klick sofort schließen.
+  - **Text-Auswahl & Kopieren in Thinking-Blöcken, Antworten & Tool-Karten (`app.css`, `app-extras.js`, `index.html`):** `user-select: none` vom `*`-Selektor auf `body` verschoben und für `.msg-bubble *`, `.reasoning-block-content *`, `.tool-card-body *`, `pre *`/`code *` explizit auf `user-select: text` gesetzt; Rechtsklick-Menü bietet bei aktiver Markierung direkt **„✂️ Auswahl kopieren“** (inkl. Clipboard-Fallback).
+  - **Light-Mode / Theme-Anpassung (`app.css`, `index.html`, `app-extras.js`):** Behoben für Toasts (`showToast`: `var(--bg-card)`/`var(--text-primary)` statt hartem `#1e293b`), alle 4 Parameter-Popover-Zahlenfelder (`var(--bg-input)` + `--bg-surface`), Warteschlangen-Zeilen (`.h-queue-row`, `.h-queue-pill` + vollbreites Inline-Edit-Feld `.h-queue-edit-input`), Live-PC-Lease-Banner (`#hermes-live-lease-bar`), Subagenten-Leiste, `↓`-Scroll-Button und Pet-Tag.
+  - **Interaktive Begleiter-Buttons (`index.html`, `pet-drag.js`, `app-events.js`):** `setPointerCapture` greift erst nach Überschreiten der Drag-Schwelle (Klicks aufs Pet werden nicht mehr verschluckt) plus sichtbare Aktionsleiste (`❤️ Streicheln`, `🐟 Leckerli`, `🧶 Spielen`, `💬 Spruch`) mit Sprechblasen-Reaktionen.
+  - **Setup-Wizard Schritt 2 Aktiv/Inaktiv-Marker (`app-extras.js`):** Jede CLI-Hardening-Zeile (`wsl_bwrap`, `docker`, `security.profile strict`, `allow_session_live_lease`) zeigt nun live **`✔ Aktiv`** (grün) oder **`○ Inaktiv`**.
+  - **Keine doppelte Aufgabenliste mehr (`app-core.js`):** Wenn die untere angedockte `AUFGABEN`-Leiste (`#hermes-todo-bar`) vorhanden ist, wird keine doppelte Inline-`Aufgabenplan`-Karte mehr direkt darüber in der Chat-Nachricht gerendert.
+- **Einzel-Nachrichten- & Chat-Export in 5 Formaten (`crates/hermes-gateway/src/phase45_api.rs`, `crates/hermes-desktop/ui/{index.html, js/app-extras.js}`):**
+  - Sowohl ganze Chats (Header-Export & Session-Menü) als auch **einzelne Nachrichten/Antworten** (per `⋯`-Button oder Rechtsklick-Menü, `?message_id=<rowid>`) lassen sich jetzt direkt in **Markdown (`.md`), HTML (`.html`), Plaintext (`.txt`), Word/RTF (`.rtf`) und JSON (`.json`)** inklusive Secret-Redaction speichern (`Downloads\Rainbow-Hermes-Exports` + `📂 Ordner öffnen`).
+- **README-Aktualisierung (`README.md`):** Auf `v0.4.10` aktualisiert und ehrlich als **Fork & Rust-Rewrite** des Nous Research Hermes Agent mit eigenen Komponenten/Erweiterungen und vielen Original-Merkmalen beschrieben.
+
+### Security & Quality (Validierte Code-Audit-Härtungen)
+- **Per-IP-Rate-Limiting für `POST /api/pairing/approve` (`crates/hermes-gateway/src/pairing.rs`):** Bindet den Pairing-Approve-Endpunkt an `AuthRateLimiter` (`HTTP 429 Too Many Requests` + `Retry-After` nach 10 Fehlversuchen/60 s, Reset bei Erfolg).
+- **Sichtbare Fehlerprotokollierung bei Audit-/Quarantäne-DB-Schreibfehlern (`crates/hermes-agent/src/turn_loop.rs`):** Protokolliert Fehler von `record_audit_event` und `update_message_content` (Stage-2a/Prompt-Guard) als `WARN` in `runtime_log` statt sie stumm zu verwerfen.
+- **Code-Hygiene (`crates/hermes-gateway/src/git_review.rs`, `crates/hermes-tools/src/sandbox.rs`):** `s.chars().nth(1).unwrap()` durch sicheres `if let Some(drive)` ersetzt; explizite `// SAFETY:`-Kommentare für `Send`/`Sync` von `ChildJobGuard` ergänzt.
+
 ## [0.4.9] - 2026-12-06
 
 ### Added & Improved (Desktop-UI)

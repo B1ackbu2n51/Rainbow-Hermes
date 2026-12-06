@@ -238,6 +238,14 @@ async fn async_startup() -> Result<DesktopLaunchPlan> {
         }
     };
 
+    // Gemeinsame Root-Prozessstruktur (Windows Nested Job Object mit KILL_ON_JOB_CLOSE | BREAKAWAY_OK,
+    // Linux PR_SET_CHILD_SUBREAPER): alle Kind-/Enkelprozesse (Chrome, MCP, PTY, Python-Kernel,
+    // terminal_exec, llama-server, WebView2) bleiben unter einem Prozessbaum und werden beim
+    // Beenden oder Absturz atomar aufgeräumt (Updater/Re-Exec/Explorer nutzen spawn_detached_child).
+    if let Err(e) = hermes_tools::sandbox::attach_process_tree_root() {
+        eprintln!("⚠ Prozessbaum-Bindung (Root-Job/Subreaper) nicht aktiv: {e}");
+    }
+
     let db = match StateDb::open_default() {
         Ok(db) => Arc::new(db),
         Err(e) => {

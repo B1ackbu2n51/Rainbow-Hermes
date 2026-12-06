@@ -1419,8 +1419,9 @@ fn git_path(raw: &str, db: &hermes_state::StateDb) -> Result<PathBuf, String> {
         && s.as_bytes()[1].is_ascii_alphabetic()
     {
         // MEDIA links can reuse Git Bash paths; native Path would read /c/ as C:\c\.
-        let drive = s.chars().nth(1).unwrap().to_uppercase();
-        s = format!("{drive}:{}", &s[2..]);
+        if let Some(drive) = s.chars().nth(1) {
+            s = format!("{}:{}", drive.to_uppercase(), &s[2..]);
+        }
     }
     let candidate = PathBuf::from(&s);
     if crate::is_unsafe_unc_or_device_path(&candidate) {

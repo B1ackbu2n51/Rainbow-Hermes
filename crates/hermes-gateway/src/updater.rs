@@ -1111,7 +1111,7 @@ pub fn launch_staged_update(db: &hermes_state::StateDb, confirm: bool) -> Value 
                 cmd.args(["--cli", "--no-extras", "--dir"]).arg(dir);
             }
         }
-        match cmd.spawn() {
+        match hermes_tools::sandbox::spawn_detached_child(&mut cmd) {
             Ok(_) => true,
             Err(e) => {
                 return json!({

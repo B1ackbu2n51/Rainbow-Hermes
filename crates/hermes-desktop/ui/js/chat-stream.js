@@ -415,7 +415,25 @@
             case 'context_compressed': {
                 const cnt = data.summarized_messages || 0;
                 const saved = data.saved_tokens || 0;
-                const badgeText = `🗜️ Kontext komprimiert (${cnt} Nachrichten${saved ? ', ~' + saved + ' Tokens gespart' : ''})`;
+                const fmtTok = (n) => {
+                    const num = Number(n);
+                    if (!Number.isFinite(num) || num <= 0) return '';
+                    return num >= 1000 ? `${Math.round(num / 1000)}k` : String(Math.round(num));
+                };
+                const reasonParts = [];
+                if (data.overflow_recovery || data.trigger === 'overflow_recovery') {
+                    reasonParts.push('Notfall-Überlauf');
+                    const sCtx = fmtTok(data.server_n_ctx);
+                    if (sCtx) reasonParts.push(`Server-Limit ${sCtx}`);
+                } else {
+                    if (data.in_turn || data.trigger === 'in_turn') reasonParts.push('In-Turn');
+                    const thr = fmtTok(data.threshold_tokens);
+                    if (thr) reasonParts.push(`Schwelle ${thr}`);
+                    const cap = fmtTok(data.max_active_cap_tokens);
+                    if (cap) reasonParts.push(`VRAM-Deckel ${cap}`);
+                }
+                const reasonSuffix = reasonParts.length ? ` · ${reasonParts.join(' · ')}` : '';
+                const badgeText = `🗜️ Kontext komprimiert (${cnt} Nachrichten${saved ? ', ~' + saved + ' Tokens gespart' : ''}${reasonSuffix})`;
                 sealInterimSegment(placeholder, badgeText);
                 if (typeof global.showButterbarNotice === 'function') {
                     global.showButterbarNotice(badgeText);

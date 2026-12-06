@@ -131,7 +131,8 @@ function showToast(msg) {
         document.body.appendChild(el);
     }
     const tEl = document.createElement('div');
-    tEl.style.cssText = 'background:#1e293b; border:1px solid var(--border); border-left:3px solid var(--accent); color:var(--text); padding:0.5rem 0.8rem; border-radius:6px; font-size:0.78rem; box-shadow:0 4px 16px rgba(0,0,0,0.4);';
+    tEl.className = 'hermes-toast-item';
+    tEl.style.cssText = 'background:var(--bg-card); border:1px solid var(--border); border-left:3px solid var(--accent); color:var(--text-primary); padding:0.5rem 0.8rem; border-radius:6px; font-size:0.78rem; box-shadow:0 8px 24px rgba(0,0,0,0.24);';
     tEl.textContent = msg;
     el.appendChild(tEl);
     setTimeout(() => { tEl.style.opacity = '0'; tEl.style.transition = 'opacity 0.4s'; setTimeout(() => tEl.remove(), 450); }, 5000);
@@ -412,12 +413,15 @@ async function exportActiveSession(format, sessionIdOverride) {
         return;
     }
     const rawFmt = String(format || 'md').trim().toLowerCase();
-    const fmt = (rawFmt === 'json' || rawFmt === 'html' || rawFmt === 'md')
+    const fmt = (rawFmt === 'json' || rawFmt === 'html' || rawFmt === 'md' || rawFmt === 'txt' || rawFmt === 'rtf')
         ? rawFmt
-        : (rawFmt === 'markdown' ? 'md' : 'md');
+        : (rawFmt === 'markdown' ? 'md' : (rawFmt === 'text' ? 'txt' : 'md'));
+    const msgQuery = (arguments.length >= 3 && arguments[2] && Number.isFinite(Number(arguments[2])))
+        ? `&message_id=${encodeURIComponent(String(arguments[2]))}`
+        : '';
     try {
         // Primär: direkt im lokalen Export-Ordner speichern, damit der volle Pfad sichtbar & per Explorer öffenbar ist.
-        const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}`, {
+        const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}${msgQuery}`, {
             method: 'POST'
         });
         const saved = await saveRes.json().catch(() => null);
@@ -433,15 +437,20 @@ async function exportActiveSession(format, sessionIdOverride) {
             return;
         }
         // Fallback (z. B. reiner Remote-Browser): klassischer Blob-Download
-        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}`);
+        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}${msgQuery}`);
         const d = await r.json();
         if (!d.ok) {
             if (typeof showButterbarNotice === 'function') showButterbarNotice('Export fehlgeschlagen: ' + (d.error || '?'));
             return;
         }
-        const mime = fmt === 'html'
-            ? 'text/html;charset=utf-8'
-            : (fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8');
+        const mimeMap = {
+            html: 'text/html;charset=utf-8',
+            json: 'application/json;charset=utf-8',
+            txt: 'text/plain;charset=utf-8',
+            rtf: 'application/rtf;charset=utf-8',
+            md: 'text/markdown;charset=utf-8'
+        };
+        const mime = mimeMap[fmt] || 'text/markdown;charset=utf-8';
         const blob = new Blob([String(d.content || '')], { type: mime });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -693,23 +702,29 @@ function openMsgContextMenu(clientX, clientY, bubble) {
             attachments: []
         };
     const resolvedRowIdNum = Number(resolved.rowId);
+    const activeSel = (window.getSelection && typeof window.getSelection === 'function')
+        ? String(window.getSelection().toString() || '').trim()
+        : '';
     ctxMenuTarget = {
         rowId: Number.isFinite(resolvedRowIdNum) && resolvedRowIdNum > 0 ? resolvedRowIdNum : null,
         sessionId: curTab.sessionId,
         role: resolved.role,
         text: resolved.text,
+        selectedText: activeSel,
         attachments: Array.isArray(resolved.attachments) ? resolved.attachments : [],
         index: resolved.index
     };
     const menu = document.getElementById('msg-context-menu'); if (!menu) return;
+    const copySelItem = menu.querySelector('[data-ctx-action="copy-selection"]');
+    if (copySelItem) copySelItem.style.display = activeSel ? '' : 'none';
     // Rewind/Branch brauchen eine persistierte rowId → sonst ausblenden.
     ['rewind', 'branch'].forEach(a => {
         const item = menu.querySelector('[data-ctx-action="' + a + '"]');
         if (item) item.style.display = ctxMenuTarget.rowId ? '' : 'none';
     });
     menu.style.display = 'block';
-    menu.style.left = Math.min(clientX, window.innerWidth - 210) + 'px';
-    menu.style.top = Math.min(clientY, window.innerHeight - 200) + 'px';
+    menu.style.left = Math.min(clientX, window.innerWidth - 230) + 'px';
+    menu.style.top = Math.min(clientY, window.innerHeight - 360) + 'px';
 }
 document.addEventListener('contextmenu', (e) => {
     const sessEl = e.target.closest ? e.target.closest('.session-item[data-sid]') : null;
@@ -739,19 +754,90 @@ function openMsgContextMenuFromBtn(btn) {
     const r = btn.getBoundingClientRect();
     openMsgContextMenu(r.right - 180, r.bottom + 6, bubble);
 }
-document.addEventListener('click', () => {
-    const m = document.getElementById('msg-context-menu');
-    if (m && m.style.display === 'block') m.style.display = 'none';
-    const sm = document.getElementById('session-context-menu');
-    if (sm && sm.style.display === 'block') sm.style.display = 'none';
-    closeChatExportMenu();
+document.addEventListener('click', (e) => {
+    const tgt = e && e.target && e.target.closest ? e.target : null;
+    if (!tgt || !tgt.closest('#msg-context-menu, .msg-action-btn')) {
+        const m = document.getElementById('msg-context-menu');
+        if (m && m.style.display === 'block') m.style.display = 'none';
+    }
+    if (!tgt || !tgt.closest('#session-context-menu, .session-item-btn')) {
+        const sm = document.getElementById('session-context-menu');
+        if (sm && sm.style.display === 'block') sm.style.display = 'none';
+    }
+    if (!tgt || !tgt.closest('#chat-export-menu, #btn-chat-export')) {
+        closeChatExportMenu();
+    }
 });
+async function copyTextReliable(text) {
+    const str = String(text || '');
+    try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(str);
+            return true;
+        }
+    } catch {}
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = str;
+        ta.style.cssText = 'position:fixed; left:-9999px; top:-9999px; opacity:0;';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        ta.remove();
+        return !!ok;
+    } catch {
+        return false;
+    }
+}
 async function ctxMenuAction(action) {
     const menu = document.getElementById('msg-context-menu'); if (menu) menu.style.display = 'none';
     if (!ctxMenuTarget) return;
     const rowId = ctxMenuTarget.rowId, sessionId = ctxMenuTarget.sessionId;
     try {
-        if (action === 'copy') { await navigator.clipboard.writeText(ctxMenuTarget.text || ''); showToast('📋 In Zwischenablage kopiert'); return; }
+        if (action === 'copy-selection') {
+            await copyTextReliable(ctxMenuTarget.selectedText || '');
+            showToast('✂️ Auswahl kopiert');
+            return;
+        }
+        if (action === 'copy') {
+            await copyTextReliable(ctxMenuTarget.text || '');
+            showToast('📋 In Zwischenablage kopiert');
+            return;
+        }
+        if (action && action.startsWith('export-')) {
+            const fmt = action.slice('export-'.length);
+            if (rowId && sessionId) {
+                await exportActiveSession(fmt, sessionId, rowId);
+            } else {
+                // Fallback für noch nicht persistierte Live-Nachrichten: lokaler Datei-Download
+                const txt = String(ctxMenuTarget.text || '');
+                const roleLabel = ctxMenuTarget.role === 'user' ? 'Nutzer' : 'Hermes';
+                let payload = txt;
+                if (fmt === 'json') {
+                    payload = JSON.stringify({ session_id: sessionId, role: ctxMenuTarget.role, content: txt, exported_at: new Date().toISOString() }, null, 2);
+                } else if (fmt === 'html') {
+                    const esc = txt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    payload = `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Hermes Antwort</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;white-space:pre-wrap;line-height:1.55;}</style></head><body><h2>${roleLabel}</h2><div>${esc}</div></body></html>`;
+                } else if (fmt === 'rtf') {
+                    const rtfEsc = txt.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\line\n').replace(/[^\x20-\x7e\n]/g, c => `\\u${c.charCodeAt(0)}?`);
+                    payload = `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22{\\b ${roleLabel}}\\par\n${rtfEsc}\\par\n}`;
+                } else if (fmt === 'md') {
+                    payload = `## ${roleLabel}\n\n${txt}\n`;
+                }
+                const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `hermes-nachricht.${fmt}`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1500);
+                showToast(`📥 Nachricht als .${fmt} exportiert`);
+            }
+            return;
+        }
         if (action === 'edit') {
             // WP-8.2a: Original-Text & Anhänge in den Composer legen → Enter sendet sauber neu.
             const inp = document.getElementById('chat-input');
@@ -1543,11 +1629,20 @@ async function wizardRefreshLiveData() {
     renderOnboardingStep();
 }
 
-function wizardRenderCliRow(cmd, label) {
+function wizardRenderCliRow(cmd, label, activeState) {
+    const hasState = typeof activeState === 'boolean';
+    const statusBadge = hasState
+        ? (activeState
+            ? '<span class="wizard-badge green" style="margin-left:0.35rem;">✔ Aktiv</span>'
+            : '<span class="wizard-badge neutral" style="margin-left:0.35rem;">○ Inaktiv</span>')
+        : '';
+    const rowStyle = activeState === true
+        ? ' style="border-color:rgba(16,185,129,0.48); background:rgba(16,185,129,0.06);"'
+        : '';
     return `
-        <div class="wizard-cli-row">
+        <div class="wizard-cli-row"${rowStyle}>
             <div style="min-width:0; flex:1;">
-                ${label ? `<div style="font-size:0.7rem; color:var(--text-secondary); margin-bottom:2px;">${escapeHtml(label)}</div>` : ''}
+                ${(label || statusBadge) ? `<div style="font-size:0.7rem; color:var(--text-secondary); margin-bottom:2px; display:flex; align-items:center; flex-wrap:wrap; gap:0.2rem;"><span>${escapeHtml(label || '')}</span>${statusBadge}</div>` : ''}
                 <code class="wizard-cli-code">${escapeHtml(cmd)}</code>
             </div>
             <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 9px; flex-shrink:0;" data-cli-cmd="${wizardEscAttr(cmd)}" data-on-click="wizardCopyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
@@ -1680,10 +1775,10 @@ function wizardRenderStepContent(stepIdx, readiness) {
             </div>
             <div class="wizard-card">
                 <div class="wizard-card-title">⌨️ Zero-Trust CLI-Hardening (1-Klick kopieren)</div>
-                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend wsl_bwrap', 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)')}
-                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend docker', 'Docker-Container-Sandbox (vollständige Container-Isolation)')}
-                ${wizardRenderCliRow('rusty_hermes config set security.profile strict', 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, keine zeitlichen Live-Leases)')}
-                ${wizardRenderCliRow('rusty_hermes config set security.allow_session_live_lease true', 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen')}
+                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend wsl_bwrap', 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)', backend.toLowerCase() === 'wsl_bwrap')}
+                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend docker', 'Docker-Container-Sandbox (vollständige Container-Isolation)', backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman')}
+                ${wizardRenderCliRow('rusty_hermes config set security.profile strict', 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, keine zeitlichen Live-Leases)', profile.toLowerCase() === 'strict')}
+                ${wizardRenderCliRow('rusty_hermes config set security.allow_session_live_lease true', 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen', wizardBool('security.allow_session_live_lease'))}
             </div>
             <div class="wizard-card">
                 <div class="wizard-card-title">⚙️ Ressourcen-Limits &amp; Rollback-Schutz (direkt speicherbar)</div>
@@ -2598,7 +2693,7 @@ async function resetProviderHealth() {
             if (!e.target.closest('#profile-dropdown, .profile-picker-trigger, #popover-params, #btn-params-trigger, #layout-presets-dropdown, #btn-layout-trigger, #notification-panel, #btn-notif-trigger, #composer-reasoning-menu, #composer-reasoning-btn, #header-more-dropdown, #btn-header-more')) {
                 if (typeof closeAllHeaderMenus === 'function') closeAllHeaderMenus();
             }
-            if (!e.target.closest('#session-context-menu')) {
+            if (!e.target.closest('#session-context-menu, .session-item-btn')) {
                 const sm = document.getElementById('session-context-menu');
                 if (sm) sm.style.display = 'none';
             }

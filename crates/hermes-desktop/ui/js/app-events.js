@@ -24,7 +24,25 @@
             } catch {}
         }
 
-        function interactWithPet() {
+        let _petSpeechHideTimer = null;
+        function showPetReactionBubble(text) {
+            const bubble = document.getElementById("pet-speech-bubble");
+            const txt = document.getElementById("pet-speech-text");
+            if (!bubble || !txt) return;
+            txt.textContent = text;
+            bubble.style.display = "block";
+            bubble.style.opacity = "1";
+            if (window.HermesPetDrag && typeof window.HermesPetDrag.updateBubblePlacement === "function") {
+                window.HermesPetDrag.updateBubblePlacement();
+            }
+            if (_petSpeechHideTimer) clearTimeout(_petSpeechHideTimer);
+            _petSpeechHideTimer = setTimeout(() => {
+                if (bubble) bubble.style.display = "none";
+            }, 3800);
+        }
+
+        function interactWithPet(action) {
+            const kind = typeof action === 'string' && action ? action : 'pet';
             const wrap = document.getElementById("pet-avatar-wrap");
             if (wrap) {
                 wrap.classList.remove("pet-patted");
@@ -33,17 +51,56 @@
                 setTimeout(() => { if (wrap) wrap.classList.remove("pet-patted"); }, 480);
             }
 
+            const nameEl = document.getElementById("pet-name-label");
+            const petName = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : '') || 'Kira';
+            const reactions = {
+                pet: {
+                    particle: '❤️',
+                    lines: [
+                        `Mrrr~ ${petName} schnurrt zufrieden! ❤️`,
+                        `${petName} reibt sich am Fensterrahmen… 🐾`,
+                        `Purrr! Weiter so! ✨`
+                    ]
+                },
+                feed: {
+                    particle: '🐟',
+                    lines: [
+                        `Nom nom nom! Danke für das Leckerli! 🐟`,
+                        `${petName} hat neue Energie für lange Chats! ⚡`,
+                        `Lecker! ${petName} leckt sich die Pfoten. 😻`
+                    ]
+                },
+                play: {
+                    particle: '🧶',
+                    lines: [
+                        `Wusch! ${petName} jagt dem Wollknäuel hinterher! 🧶`,
+                        `Spielpause! Kurz durchatmen und weiter geht's! 🐾`,
+                        `${petName} macht einen kleinen Luftsprung! ✨`
+                    ]
+                },
+                talk: {
+                    particle: '💬',
+                    lines: [
+                        `Tipp von ${petName}: Mit /fork teilst du den KV-Cache-Präfix!`,
+                        `Alles unter Kontrolle — ${petName} passt auf deine Tasks auf! 🚀`,
+                        `Bereit für den nächsten Prompt! 💪`
+                    ]
+                }
+            };
+            const picked = reactions[kind] || reactions.pet;
+            const line = picked.lines[Math.floor(Math.random() * picked.lines.length)];
             playEventSound('pet');
-            spawnHeartParticle();
+            spawnHeartParticle(picked.particle);
+            showPetReactionBubble(line);
         }
 
-        function spawnHeartParticle() {
+        function spawnHeartParticle(emoji) {
             const cfg = window.__configCache || {};
             if (cfg['appearance.vibe_hearts'] === false || cfg['appearance.vibe_hearts'] === 'false') return;
             const container = document.getElementById("desktop-pet-container");
             if (!container) return;
             const heart = document.createElement("div");
-            heart.innerText = "❤️";
+            heart.innerText = emoji || "❤️";
             heart.style.position = "absolute";
             heart.style.right = (20 + Math.random() * 30) + "px";
             heart.style.bottom = "60px";
@@ -2472,7 +2529,10 @@
 
         function openSessionContextMenuFromBtn(e, sid) {
             if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-            const btn = e && e.currentTarget ? e.currentTarget : null;
+            if (e && typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+            const btn = (e && e.currentTarget && typeof e.currentTarget.getBoundingClientRect === 'function')
+                ? e.currentTarget
+                : (e && e.target && e.target.closest ? e.target.closest('button') : null);
             const r = btn ? btn.getBoundingClientRect() : { right: 200, bottom: 200 };
             openSessionContextMenu(r.right - 160, r.bottom + 4, sid, null);
         }

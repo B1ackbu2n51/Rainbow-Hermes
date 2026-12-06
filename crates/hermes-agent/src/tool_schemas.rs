@@ -34,7 +34,7 @@ impl AgentLoop {
                             "execution_target": {
                                 "type": "string",
                                 "enum": ["sandbox", "live_host"],
-                                "description": "Standard: 'sandbox'. 'live_host' führt einen zuvor getesteten Befehl auf dem echten Host-PC aus — erfordert zwingend vorherige Aktivierung durch den Nutzer in der Chat-Leiste plus explizite 1-Shot-Freigabe."
+                                "description": "Standard: 'sandbox' (isoliert auf Workspace + Scratch). 'live_host' führt einen Befehl auf dem echten Host-PC aus — erfordert vorherige Aktivierung von '⚡ Live-PC' durch den Nutzer in der Chat-Leiste plus explizite 1-Shot-Freigabe. Bei Sandbox-Blockade KEINE Workarounds probieren, sondern direkt um Freigabe bitten."
                             }
                         },
                         "required": ["cmd"]
@@ -834,13 +834,16 @@ impl AgentLoop {
         // `tool.disabled.goal_manage=true` applied to max-depth delegated subagents).
         allowed_tools.retain(|name| !is_tool_explicitly_disabled(configs, name));
 
-        let tools = Self::get_tools_schema()
-            .into_iter()
-            .filter(|t| {
-                let name = t["function"]["name"].as_str().unwrap_or("");
-                allowed_tools.contains(name)
-            })
-            .collect();
+        let tools = adapt_tools_schema_for_configs(
+            Self::get_tools_schema()
+                .into_iter()
+                .filter(|t| {
+                    let name = t["function"]["name"].as_str().unwrap_or("");
+                    allowed_tools.contains(name)
+                })
+                .collect(),
+            configs,
+        );
 
         Ok(RunToolSelection {
             tools,
@@ -1049,17 +1052,82 @@ impl AgentLoop {
 
         allowed_tools.retain(|name| !is_tool_explicitly_disabled(configs, name));
 
-        let tools = Self::get_tools_schema()
-            .into_iter()
-            .filter(|t| {
-                let name = t["function"]["name"].as_str().unwrap_or("");
-                allowed_tools.contains(name)
-            })
-            .collect();
+        let tools = adapt_tools_schema_for_configs(
+            Self::get_tools_schema()
+                .into_iter()
+                .filter(|t| {
+                    let name = t["function"]["name"].as_str().unwrap_or("");
+                    allowed_tools.contains(name)
+                })
+                .collect(),
+            configs,
+        );
 
         Ok(RunToolSelection {
             tools,
             allowed_tools,
         })
+    }
+}
+
+/// Passt `terminal_exec`-Schemabeschreibungen konsistent an das aktive `permissions.sandbox_backend`
+/// an (verhindert Widerspruch zwischen Windows-PowerShell-Schema und Linux-Sandbox bei `wsl_bwrap`/`docker`).
+pub(crate) fn adapt_tools_schema_for_configs(
+    mut tools: Vec<Value>,
+    configs: &HashMap<String, String>,
+) -> Vec<Value> {
+    let backend = configs
+        .get("permissions.sandbox_backend")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if cfg!(target_os = "windows") && matches!(backend.as_str(), "wsl_bwrap" | "docker" | "podman") {
+        let (fn_desc, cmd_desc) = if backend == "wsl_bwrap" {
+            (
+                "Führt `cmd` standardmäßig isoliert in der WSL2-Bubblewrap-Sandbox (Linux `/bin/bash`, `/mnt/c/...`-Pfade — KEINE PowerShell-Cmdlets) aus. Nur mit `execution_target: \"live_host\"` (nach Nutzerfreigabe) läuft `cmd` nativ in Windows PowerShell. Mit background=true startet der Befehl im Hintergrund.",
+                "Bei `execution_target: \"sandbox\"` (Standard): POSIX/Linux-Bash-Befehl (z. B. `ls -la`, `python3 ...`, `/mnt/c/...`). Nur bei `execution_target: \"live_host\"`: nativer Windows-PowerShell-Befehl.",
+            )
+        } else {
+            (
+                "Führt `cmd` standardmäßig isoliert im Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace` — KEINE PowerShell-Cmdlets) aus. Nur mit `execution_target: \"live_host\"` (nach Nutzerfreigabe) läuft `cmd` nativ in Windows PowerShell. Mit background=true startet der Befehl im Hintergrund.",
+                "Bei `execution_target: \"sandbox\"` (Standard): POSIX/Linux-Shell-Befehl im Container (`/workspace`). Nur bei `execution_target: \"live_host\"`: nativer Windows-PowerShell-Befehl.",
+            )
+        };
+        for tool in &mut tools {
+            if tool["function"]["name"].as_str() == Some("terminal_exec") {
+                tool["function"]["description"] = json!(fn_desc);
+                tool["function"]["parameters"]["properties"]["cmd"]["description"] = json!(cmd_desc);
+            }
+        }
+    }
+    tools
+}
+
+#[cfg(test)]
+mod schema_backend_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_exec_schema_matches_wsl_bwrap_and_docker_backends() {
+        let mut cfg_wsl = HashMap::new();
+        cfg_wsl.insert("permissions.sandbox_backend".to_string(), "wsl_bwrap".to_string());
+        let sel_wsl = AgentLoop::select_run_tools(&cfg_wsl).unwrap();
+        let term = sel_wsl
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"] == "terminal_exec")
+            .expect("terminal_exec present");
+        let desc = term["function"]["description"].as_str().unwrap_or("");
+        let cmd_desc = term["function"]["parameters"]["properties"]["cmd"]["description"]
+            .as_str()
+            .unwrap_or("");
+        let target_desc = term["function"]["parameters"]["properties"]["execution_target"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(target_desc.contains("⚡ Live-PC"));
+        if cfg!(target_os = "windows") {
+            assert!(desc.contains("WSL2-Bubblewrap"));
+            assert!(cmd_desc.contains("/mnt/c/"));
+            assert!(!cmd_desc.contains("Get-ChildItem"));
+        }
     }
 }

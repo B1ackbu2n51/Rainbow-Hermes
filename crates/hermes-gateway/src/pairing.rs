@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use axum::extract::Query;
+use axum::extract::{ConnectInfo, Query};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -431,12 +433,31 @@ async fn pairing_approved_handler(
     Json(json!({ "ok": true, "approved": approved }))
 }
 
-/// POST /api/pairing/approve — Code einlösen (File-Store + SQLite `platform_pairing`).
+/// POST /api/pairing/approve — Code einlösen (File-Store + SQLite `platform_pairing`),
+/// geschützt durch Per-IP-Rate-Limiting (`AuthRateLimiter`: 429 nach 10 Fehlversuchen / 60s).
 async fn pairing_approve_handler(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
+    extensions: axum::http::Extensions,
     Json(body): Json<ApproveBody>,
-) -> Json<Value> {
+) -> Response {
+    let peer_ip = extensions
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if let Some(retry_after) = state.auth_rate_limit_retry_after(peer_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", retry_after.to_string())],
+            Json(json!({
+                "ok": false,
+                "error": format!("Zu viele fehlgeschlagene Pairing-Versuche. Bitte in {retry_after}s erneut versuchen."),
+                "retry_after_secs": retry_after
+            })),
+        )
+            .into_response();
+    }
     if let Some(user) = store().approve_code(&body.platform, &body.code) {
+        state.clear_auth_failures(peer_ip);
         // A-19: File-Store-Freigabe auch in SQLite `platform_pairing` spiegeln (kein Split-Brain).
         let uid = user["user_id"].as_str().unwrap_or("").trim();
         let uname = user["user_name"].as_str();
@@ -458,7 +479,7 @@ async fn pairing_approve_handler(
             })
             .to_string(),
         );
-        return Json(json!({ "ok": true, "user": user }));
+        return Json(json!({ "ok": true, "user": user })).into_response();
     }
     let req_plat = body.platform.trim();
     let expected_plat = (!req_plat.is_empty()).then_some(req_plat);
@@ -466,6 +487,7 @@ async fn pairing_approve_handler(
         .db
         .approve_pairing_code_for_platform(&body.code, expected_plat)
     {
+        state.clear_auth_failures(peer_ip);
         let _ = state.event_bus.send(
             json!({
                 "type": "platform_pairing_approved",
@@ -484,17 +506,19 @@ async fn pairing_approve_handler(
                 "user_name": rec.username,
                 "approved_at": rec.created_at
             }
-        }));
+        }))
+        .into_response();
     }
+    state.record_auth_failure(peer_ip);
     if !req_plat.is_empty()
         && let Ok(pending_rows) = state.db.list_pending_pairings(None)
         && pending_rows
             .iter()
             .any(|r| r.code.eq_ignore_ascii_case(body.code.trim()) && !r.platform.eq_ignore_ascii_case(req_plat))
     {
-        return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" }));
+        return Json(json!({ "ok": false, "error": "platform mismatch for pairing code" })).into_response();
     }
-    Json(json!({ "ok": false, "error": "invalid or expired code" }))
+    Json(json!({ "ok": false, "error": "invalid or expired code" })).into_response()
 }
 
 /// POST /api/pairing/revoke — Nutzer in File-Store + SQLite entziehen.
@@ -678,14 +702,18 @@ mod tests {
         let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
         let app_state = crate::AppState::new(agent, std::sync::Arc::clone(&db), remote, 8808);
 
-        let Json(bad_resp) = pairing_approve_handler(
+        let bad_http = pairing_approve_handler(
             axum::extract::State(app_state.clone()),
+            axum::http::Extensions::new(),
             Json(ApproveBody {
                 platform: "discord".to_string(),
                 code: rec.code.clone(),
             }),
         )
         .await;
+        assert_eq!(bad_http.status(), StatusCode::OK);
+        let bad_bytes = axum::body::to_bytes(bad_http.into_body(), 16 * 1024).await.unwrap();
+        let bad_resp: Value = serde_json::from_slice(&bad_bytes).unwrap();
         assert_eq!(bad_resp["ok"], false, "{bad_resp}");
         assert!(
             bad_resp["error"]
@@ -698,15 +726,57 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].code, rec.code);
 
-        let Json(ok_resp) = pairing_approve_handler(
+        let ok_http = pairing_approve_handler(
             axum::extract::State(app_state),
+            axum::http::Extensions::new(),
             Json(ApproveBody {
                 platform: "telegram".to_string(),
                 code: rec.code.clone(),
             }),
         )
         .await;
+        assert_eq!(ok_http.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_http.into_body(), 16 * 1024).await.unwrap();
+        let ok_resp: Value = serde_json::from_slice(&ok_bytes).unwrap();
         assert_eq!(ok_resp["ok"], true, "{ok_resp}");
         assert!(db.is_platform_user_paired("telegram", "u_sql").unwrap());
+    }
+
+    #[tokio::test]
+    async fn pairing_approve_rate_limits_after_repeated_failures() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let app_state = crate::AppState::new(agent, db, remote, 8808);
+        let make_ext = || {
+            let mut ext = axum::http::Extensions::new();
+            ext.insert(ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 42], 54321))));
+            ext
+        };
+
+        for _ in 0..10 {
+            let resp = pairing_approve_handler(
+                axum::extract::State(app_state.clone()),
+                make_ext(),
+                Json(ApproveBody {
+                    platform: "telegram".to_string(),
+                    code: "ZZZZ9999".to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let limited = pairing_approve_handler(
+            axum::extract::State(app_state),
+            make_ext(),
+            Json(ApproveBody {
+                platform: "telegram".to_string(),
+                code: "ZZZZ9999".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().get("retry-after").is_some());
     }
 }

@@ -2037,7 +2037,8 @@
             let taskSectionHtml = '';
             let latestTodoCardHtml = '';
             let delegateCardsHtml = '';
-            if (latestTodoTc && window.HermesSubagents && typeof window.HermesSubagents.buildTodoToolCard === 'function') {
+            const hasDockedTodoBar = typeof document !== 'undefined' && !!document.getElementById('hermes-todo-bar');
+            if (!hasDockedTodoBar && latestTodoTc && window.HermesSubagents && typeof window.HermesSubagents.buildTodoToolCard === 'function') {
                 latestTodoCardHtml = window.HermesSubagents.buildTodoToolCard(latestTodoTc, { updateCount: todoUpdatesCount });
             }
             if (delegateCallsRaw.length > 0 && window.HermesSubagents && typeof window.HermesSubagents.buildDelegateToolCard === 'function') {
