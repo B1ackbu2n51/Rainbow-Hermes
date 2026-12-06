@@ -1779,9 +1779,93 @@
                         if (obj.goal) return String(obj.goal).trim();
                         if (obj.query) return String(obj.query).trim();
                     }
-                } catch (_) {}
+                } catch (_) {
+                    // Fallback bei langen/gekürzten JSON-Payloads (>2000 Zeichen): Hauptfeld sauber extrahieren
+                    const m = raw.match(/"(?:cmd|command|path|url|query|pattern|goal)"\s*:\s*"((?:[^"\\]|\\.)*)/);
+                    if (m && m[1]) {
+                        return m[1]
+                            .replace(/\\n/g, ' ')
+                            .replace(/\\"/g, '"')
+                            .replace(/\\\\/g, '\\')
+                            .replace(/\s+/g, ' ')
+                            .trim();
+                    }
+                }
             }
             return raw.replace(/\s+/g, ' ').trim();
+        }
+
+        function extractRawTerminalCmd(rawArgs) {
+            const raw = String(rawArgs || '').trim();
+            if (!raw) return '';
+            if (raw.startsWith('{')) {
+                try {
+                    const obj = JSON.parse(raw);
+                    if (obj && typeof obj === 'object') {
+                        return String(obj.cmd || obj.command || '').trim();
+                    }
+                } catch (_) {
+                    const m = raw.match(/"(?:cmd|command)"\s*:\s*"((?:[^"\\]|\\.)*)/);
+                    if (m && m[1]) {
+                        return m[1]
+                            .replace(/\\n/g, '\n')
+                            .replace(/\\r/g, '')
+                            .replace(/\\t/g, '\t')
+                            .replace(/\\"/g, '"')
+                            .replace(/\\\\/g, '\\')
+                            .trim();
+                    }
+                }
+            }
+            return raw;
+        }
+
+        function formatToolArgsFull(name, rawArgs) {
+            const raw = String(rawArgs || '').trim();
+            if (!raw) return '';
+            if (raw.startsWith('{')) {
+                try {
+                    const obj = JSON.parse(raw);
+                    if (obj && typeof obj === 'object') {
+                        if (name === 'terminal_exec') {
+                            const cmd = String(obj.cmd || obj.command || '').trim();
+                            const extras = [];
+                            if (obj.cwd) extras.push(`cwd=${obj.cwd}`);
+                            if (obj.execution_target && obj.execution_target !== 'sandbox') extras.push(`target=${obj.execution_target}`);
+                            if (obj.background) extras.push('background=true');
+                            const prefix = extras.length > 0 ? `[${extras.join(' · ')}]\n` : '';
+                            return cmd ? `${prefix}$ ${cmd}` : JSON.stringify(obj, null, 2);
+                        }
+                        if (name === 'execute_code' && typeof obj.code === 'string') {
+                            return obj.code;
+                        }
+                        const keys = Object.keys(obj);
+                        if (keys.length === 1 && typeof obj[keys[0]] === 'string' && obj[keys[0]].length <= 600) {
+                            return `${keys[0]}: ${obj[keys[0]]}`;
+                        }
+                        return JSON.stringify(obj, null, 2);
+                    }
+                } catch (_) {
+                    // Edge-Case #7: Bei abgeschnittenen >2000-Zeichen-JSONs (z. B. fs_write/execute_code)
+                    // Hauptfelder lesbar entescapen statt rohes JSON zu dumpen.
+                    const unesc = (s) => String(s || '')
+                        .replace(/\\n/g, '\n')
+                        .replace(/\\r/g, '')
+                        .replace(/\\t/g, '\t')
+                        .replace(/\\"/g, '"')
+                        .replace(/\\\\/g, '\\');
+                    const pathMatch = raw.match(/"path"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+                    const bodyMatch = raw.match(/"(?:cmd|command|code|content|new_string)"\s*:\s*"((?:[^"\\]|\\.)*)/);
+                    if (pathMatch || bodyMatch) {
+                        const parts = [];
+                        if (pathMatch && pathMatch[1]) parts.push(`path: ${unesc(pathMatch[1])}`);
+                        if (bodyMatch && bodyMatch[1]) parts.push(unesc(bodyMatch[1]));
+                        if (raw.length >= 1950) parts.push('… [Vorschau bei 2000 Zeichen gekürzt]');
+                        return parts.join('\n\n');
+                    }
+                }
+            }
+            return raw;
         }
 
         /* ── Vor-WP-8.4 (Flackern): Pro-Nachrichten-Markup als eigener Builder — geteilt vom Full-Render
@@ -1856,13 +1940,20 @@
                 } else if (done && tc.output) {
                     previewRaw = String(tc.output).split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
                 }
-                const previewShort = previewRaw.length > 72 ? previewRaw.slice(0, 70) + '…' : previewRaw;
+                const previewShort = previewRaw.length > 160 ? previewRaw.slice(0, 158) + '…' : previewRaw;
                 const previewHtml = previewShort
                     ? `<span class="tool-card-preview" title="${escapeHtml(previewRaw)}">${escapeHtml(previewShort)}</span>`
                     : '';
-                const livePromoteBtn = (done && tc.name === 'terminal_exec' && previewRaw && previewRaw.trim().length > 0)
+                const argsFullText = tc.args_summary ? formatToolArgsFull(tc.name, tc.args_summary) : '';
+                const argsBlockHtml = argsFullText
+                    ? `<div class="tool-card-args"><div class="tool-card-args-label">${tc.name === 'terminal_exec' ? 'Befehl' : 'Parameter'}</div><div class="tool-card-args-text">${escapeHtml(argsFullText)}</div></div>`
+                    : '';
+                const rawLiveCmd = tc.name === 'terminal_exec'
+                    ? (extractRawTerminalCmd(tc.args_summary) || previewRaw)
+                    : '';
+                const livePromoteBtn = (done && tc.name === 'terminal_exec' && rawLiveCmd && rawLiveCmd.trim().length > 0)
                     ? `<div style="margin-top:0.45rem; padding-top:0.35rem; border-top:1px solid rgba(255,255,255,0.06); display:flex; justify-content:flex-end;">
-                            <button type="button" class="btn-outline" style="font-size:0.71rem; padding:2px 8px; border-color:rgba(239,68,68,0.45); color:#fca5a5;" data-live-cmd="${escapeHtml(previewRaw)}" data-on-click="promoteSandboxCmdToLiveHost(this.dataset.liveCmd)">▶ Auf Live-PC ausführen</button>
+                            <button type="button" class="btn-outline" style="font-size:0.71rem; padding:2px 8px; border-color:rgba(239,68,68,0.45); color:#fca5a5;" data-live-cmd="${escapeHtml(rawLiveCmd)}" data-on-click="promoteSandboxCmdToLiveHost(this.dataset.liveCmd)">▶ Auf Live-PC ausführen</button>
                        </div>`
                     : '';
                 return `
@@ -1870,12 +1961,12 @@
                         <summary class="tool-card-header">
                             <span class="tool-card-title">
                                 <span class="tool-card-chevron"></span>
-                                <span>⚙️ Tool: ${escapeHtml(tc.name)}</span>
+                                <span style="flex-shrink:0;">⚙️ Tool: ${escapeHtml(tc.name)}</span>
                                 ${previewHtml}
                             </span>
                             <span style="font-size:0.7rem; color:${statusColor}; flex-shrink:0;">${statusText}</span>
                         </summary>
-                        <div class="tool-card-body">${done ? escapeHtml(tc.output) : '<em style="color:#64748b;">Wird ausgeführt…</em>'}${(!done && tc.args_summary) ? '<br><small style="color:#475569;">' + escapeHtml(tc.args_summary) + '</small>' : ''}${progressHtml}${livePromoteBtn}</div>
+                        <div class="tool-card-body">${argsBlockHtml}${done ? escapeHtml(tc.output) : '<em style="color:#64748b;">Wird ausgeführt…</em>'}${progressHtml}${livePromoteBtn}</div>
                     </details>
                 `;
             };

@@ -590,12 +590,17 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
-        } else if !img_ref.is_empty()
-            && !is_data
-            && let Err(e) = guardrails.read_allowed(img_ref)
-        {
-            audit_guardrail_block(db, session_id, name, "safe", &e);
-            return (name.to_string(), e);
+        } else if !img_ref.is_empty() && !is_data {
+            // Edge-Case #5: Eigene `computer_use`-/`screenshots/`-Bilder darf `vision_analyze`
+            // auch im `sandbox_mode=project` schreibgeschützt analysieren (kanonisiert, nur Bilddateien,
+            // niemals gesperrte Pfade).
+            let is_hermes_internal_shot = is_hermes_internal_screenshot_path(img_ref, guardrails);
+            if !is_hermes_internal_shot
+                && let Err(e) = guardrails.read_allowed(img_ref)
+            {
+                audit_guardrail_block(db, session_id, name, "safe", &e);
+                return (name.to_string(), e);
+            }
         }
     }
 
@@ -723,8 +728,9 @@ async fn execute_tool_guarded_inner(
     // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
     if !is_live_host_request && !effective_yolo {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
-        // WP-0.1: Allowlist-Befehle umgehen selbst Dangerous-Freigaben (permissions.command_allowlist)
-        let allowlisted = name == "terminal_exec" && guardrails.is_allowlisted(&input_summary);
+        // WP-0.1 + Live-Reload: Allowlist-Befehle (inkl. im selben Turn per Freigabe ergänzter Einträge)
+        let live_allowlist_guard = guardrails.merge_live(&all_configs);
+        let allowlisted = name == "terminal_exec" && live_allowlist_guard.is_allowlisted(&input_summary);
         let needs_prompt = if is_always_mode || is_trust_mode {
             false
         } else {
@@ -1044,6 +1050,11 @@ async fn execute_tool_guarded_inner(
                         .unwrap_or(0.0);
                     let mut out = String::new();
                     for j in &jobs {
+                        if j.status.is_finished() {
+                            // Edge-Case #6: Bereits beendete und per `list` eingesehene Jobs
+                            // als zugestellt markieren, damit sie nach Turn-Ende keinen Extra-Turn auslösen.
+                            clear_session_bg_job(session_id, &j.id);
+                        }
                         out.push_str(&format!(
                             "{} | {} | {} ({}s alt)\n",
                             j.id,
@@ -1072,18 +1083,26 @@ async fn execute_tool_guarded_inner(
                 }
                 match action {
                     "poll" => match hermes_tools::PROCESS_REGISTRY.poll(id) {
-                        Some((info, new_output)) => (
-                            format!("Job {} ({})", info.id, info.status.label()),
-                            if new_output.trim().is_empty() {
-                                "(keine neue Ausgabe)".to_string()
-                            } else {
-                                ToolExecutor::clip_tool_output(&new_output, max_bytes)
-                            },
-                        ),
-                        None => (
-                            "process_manage".to_string(),
-                            format!("Job '{}' nicht gefunden", id),
-                        ),
+                        Some((info, new_output)) => {
+                            if info.status.is_finished() {
+                                clear_session_bg_job(session_id, id);
+                            }
+                            (
+                                format!("Job {} ({})", info.id, info.status.label()),
+                                if new_output.trim().is_empty() {
+                                    "(keine neue Ausgabe)".to_string()
+                                } else {
+                                    ToolExecutor::clip_tool_output(&new_output, max_bytes)
+                                },
+                            )
+                        }
+                        None => {
+                            clear_session_bg_job(session_id, id);
+                            (
+                                "process_manage".to_string(),
+                                format!("Job '{}' nicht gefunden", id),
+                            )
+                        }
                     },
                     "wait" => {
                         let timeout = args["timeout_secs"]
@@ -1126,10 +1145,13 @@ async fn execute_tool_guarded_inner(
                                 format!("Job {} beendet (killed)", id),
                             )
                         }
-                        false => (
-                            "process_manage".to_string(),
-                            format!("Job '{}' nicht gefunden oder bereits fertig", id),
-                        ),
+                        false => {
+                            clear_session_bg_job(session_id, id);
+                            (
+                                "process_manage".to_string(),
+                                format!("Job '{}' nicht gefunden oder bereits fertig", id),
+                            )
+                        }
                     },
                     "log" => match hermes_tools::PROCESS_REGISTRY.log(id) {
                         Some(text) => {

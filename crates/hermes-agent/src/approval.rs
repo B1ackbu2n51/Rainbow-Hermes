@@ -388,6 +388,8 @@ pub enum ApprovalDecision {
     Deny,
     /// Freigibt dieses Pattern für die Session (Auto-Approve bei Wiederholung).
     ApprovePattern,
+    /// Genehmigt die Aktion UND ergänzt den geprüften sicheren Befehls-Präfix dauerhaft in `permissions.command_allowlist`.
+    ApproveAllowlist,
 }
 
 impl ApprovalDecision {
@@ -396,9 +398,165 @@ impl ApprovalDecision {
             "approve" | "once" => Some(ApprovalDecision::Approve),
             "deny" | "reject" => Some(ApprovalDecision::Deny),
             "approve_pattern" | "session" | "always" => Some(ApprovalDecision::ApprovePattern),
+            "approve_allowlist" | "whitelist" | "allowlist" => {
+                Some(ApprovalDecision::ApproveAllowlist)
+            }
             _ => None,
         }
     }
+}
+
+/// Schlägt für eine Freigabe-Anfrage einen sicheren, spezifischen Präfix für die
+/// persistente `permissions.command_allowlist` vor (Zero-Trust Fail-Closed).
+/// Liefert `None` für Nicht-Shell-Tools, `RiskLevel::Dangerous`, `live_host`,
+/// Shell-Verkettungen (`; | & $( > <`), gefährliche Binaries/Interpreter oder destruktive Subcommands.
+pub fn suggest_allowlist_entry(
+    tool_name: &str,
+    input_summary: &str,
+    args: &serde_json::Value,
+    risk: RiskLevel,
+) -> Option<String> {
+    if tool_name != "terminal_exec" || risk == RiskLevel::Dangerous {
+        return None;
+    }
+    let exec_target = args["execution_target"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("sandbox");
+    if !exec_target.is_empty() && !exec_target.eq_ignore_ascii_case("sandbox") {
+        return None;
+    }
+    let cmd = args["cmd"]
+        .as_str()
+        .or_else(|| args["command"].as_str())
+        .unwrap_or(input_summary)
+        .trim();
+    if cmd.is_empty()
+        || cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>', '<', ','])
+        || cmd.contains("$(")
+        || cmd.contains("${")
+        || is_dangerous_command(cmd)
+    {
+        return None;
+    }
+    let tokens: Vec<String> = cmd
+        .split_whitespace()
+        .take(4)
+        .map(|t| t.trim_matches(['"', '\'']).to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let raw_bin = tokens[0].as_str();
+    if raw_bin.contains(['/', '\\']) {
+        return None;
+    }
+    let bin_lower = raw_bin.to_ascii_lowercase();
+    let bin = bin_lower
+        .strip_suffix(".exe")
+        .or_else(|| bin_lower.strip_suffix(".cmd"))
+        .or_else(|| bin_lower.strip_suffix(".bat"))
+        .unwrap_or(&bin_lower);
+    if bin.is_empty()
+        || !bin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+
+    // Niemals Shells, Interpreter, Download-/Netzwerk-Tools, Rechte-Tools oder destruktive Binaries allowlisten
+    const NEVER_ALLOWLIST_BINS: &[&str] = &[
+        "rm", "del", "erase", "rd", "rmdir", "format", "diskpart", "shutdown", "reboot", "halt",
+        "sudo", "su", "doas", "runas", "chmod", "chown", "icacls", "takeown", "reg", "regedit",
+        "sc", "net", "netsh", "taskkill", "kill", "pkill", "killall", "powershell", "pwsh", "cmd",
+        "bash", "sh", "zsh", "dash", "fish", "wsl", "python", "python3", "py", "node", "deno",
+        "bun", "perl", "ruby", "php", "curl", "wget", "iwr", "irm", "invoke-webrequest",
+        "invoke-restmethod", "iex", "invoke-expression", "ssh", "scp", "sftp", "nc", "ncat",
+        "socat", "dd", "mkfs", "fdisk", "mount", "umount", "crontab", "schtasks", "eval", "exec",
+        "env", "xargs", "find",
+    ];
+    if NEVER_ALLOWLIST_BINS.contains(&bin) {
+        return None;
+    }
+
+    let is_safe_sub = |s: &str| -> bool {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.len() <= 40
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    };
+
+    const MULTI_SUBCOMMAND_BINS: &[&str] = &[
+        "git", "cargo", "npm", "pnpm", "yarn", "dotnet", "go", "docker", "podman", "kubectl",
+        "helm", "gh", "rustup", "pip", "pip3", "uv", "poetry", "winget", "choco", "apt",
+        "apt-get", "systemctl", "rusty_hermes",
+    ];
+    const BLOCKED_SUBCOMMANDS: &[&str] = &[
+        "push", "reset", "clean", "rebase", "force", "publish", "delete", "del", "rm", "rmi",
+        "prune", "exec", "install", "uninstall", "remove", "purge", "stop", "kill", "config",
+        "secret", "secrets", "token", "auth", "login", "logout", "passwd", "upgrade", "dist-upgrade",
+        "apply", "destroy", "system",
+    ];
+
+    if MULTI_SUBCOMMAND_BINS.contains(&bin) {
+        let sub = tokens.get(1)?.to_ascii_lowercase();
+        if !is_safe_sub(&sub) || BLOCKED_SUBCOMMANDS.contains(&sub.as_str()) {
+            return None;
+        }
+        if matches!(bin, "npm" | "pnpm" | "yarn") && sub == "run" {
+            let script = tokens.get(2)?.to_ascii_lowercase();
+            if !is_safe_sub(&script) || BLOCKED_SUBCOMMANDS.contains(&script.as_str()) {
+                return None;
+            }
+            return Some(format!("{bin} run {script}"));
+        }
+        if matches!(bin, "docker" | "podman") && sub == "run" {
+            return None;
+        }
+        return Some(format!("{bin} {sub}"));
+    }
+
+    const SAFE_SINGLE_BINS: &[&str] = &[
+        "rg", "grep", "fd", "ls", "dir", "tree", "cat", "head", "tail", "wc", "sort", "uniq",
+        "diff", "stat", "file", "which", "where", "whoami", "hostname", "uname", "pwd", "echo",
+        "date", "pytest", "jest", "vitest", "tsc", "eslint", "prettier", "ruff", "mypy", "flake8",
+        "black", "rustc", "rustfmt", "msbuild", "ninja", "cmake", "ctest", "make", "gradle", "mvn",
+    ];
+    if SAFE_SINGLE_BINS.contains(&bin) {
+        return Some(bin.to_string());
+    }
+
+    // Für sonstige unbekannte Tools: nur mit spezifischem sicherem Subcommand (nie pauschales Einzel-Binary)
+    if let Some(sub_raw) = tokens.get(1) {
+        let sub = sub_raw.to_ascii_lowercase();
+        if is_safe_sub(&sub) && !BLOCKED_SUBCOMMANDS.contains(&sub.as_str()) {
+            return Some(format!("{bin} {sub}"));
+        }
+    }
+    None
+}
+
+/// Fügt einen neuen Präfix-Eintrag dedupliziert (case-insensitiv) an eine kommaseparierte Allowlist an.
+/// Gibt `(aktualisierte_liste, wurde_neu_hinzugefuegt)` zurück.
+pub fn append_command_allowlist(existing: &str, entry: &str) -> (String, bool) {
+    let clean = entry.trim();
+    let mut items: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if clean.is_empty() || clean.contains([',', '\n', '\r', '\0']) {
+        return (items.join(", "), false);
+    }
+    if items.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+        return (items.join(", "), false);
+    }
+    items.push(clean.to_string());
+    (items.join(", "), true)
 }
 
 /// Menschenlesbare Kurzbeschreibung einer ausstehenden Freigabe-Aktion
@@ -2043,5 +2201,113 @@ mod tests {
         let after = live_lease_status(&sid);
         assert!(!after.lease_active);
         assert!(!after.allow_live_requests);
+    }
+
+    #[test]
+    fn approve_allowlist_suggest_and_append_enforce_zero_trust_boundaries() {
+        assert_eq!(
+            ApprovalDecision::parse("approve_allowlist"),
+            Some(ApprovalDecision::ApproveAllowlist)
+        );
+        assert_eq!(
+            ApprovalDecision::parse("whitelist"),
+            Some(ApprovalDecision::ApproveAllowlist)
+        );
+
+        // Safe / Mutating non-chained commands produce specific prefixes
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "git log --oneline -n 10",
+                &json!({"cmd": "git log --oneline -n 10"}),
+                RiskLevel::Mutating
+            )
+            .as_deref(),
+            Some("git log")
+        );
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "cargo clippy --workspace",
+                &json!({"cmd": "cargo clippy --workspace"}),
+                RiskLevel::Mutating
+            )
+            .as_deref(),
+            Some("cargo clippy")
+        );
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "npm run build -- --prod",
+                &json!({"cmd": "npm run build -- --prod"}),
+                RiskLevel::Mutating
+            )
+            .as_deref(),
+            Some("npm run build")
+        );
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "pytest tests/unit",
+                &json!({"cmd": "pytest tests/unit"}),
+                RiskLevel::Mutating
+            )
+            .as_deref(),
+            Some("pytest")
+        );
+
+        // Fail-Closed rejections: Dangerous, live_host, chaining, interpreters, destructive subcommands, non-shell
+        assert_eq!(
+            suggest_allowlist_entry("terminal_exec", "git log", &json!({"cmd": "git log"}), RiskLevel::Dangerous),
+            None
+        );
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "git log",
+                &json!({"cmd": "git log", "execution_target": "live_host"}),
+                RiskLevel::Mutating
+            ),
+            None
+        );
+        assert_eq!(
+            suggest_allowlist_entry(
+                "terminal_exec",
+                "git log && rm -rf /",
+                &json!({"cmd": "git log && rm -rf /"}),
+                RiskLevel::Mutating
+            ),
+            None
+        );
+        for blocked in [
+            "powershell -Command ls",
+            "python3 -c 'print(1)'",
+            "curl https://example.com",
+            "git push origin main",
+            "cargo publish",
+            "docker run alpine",
+            "rm foo.txt",
+        ] {
+            assert_eq!(
+                suggest_allowlist_entry("terminal_exec", blocked, &json!({"cmd": blocked}), RiskLevel::Mutating),
+                None,
+                "must refuse allowlist suggestion for: {blocked}"
+            );
+        }
+        assert_eq!(
+            suggest_allowlist_entry("fs_write", "src/main.rs", &json!({"path": "src/main.rs"}), RiskLevel::Mutating),
+            None
+        );
+
+        // Deduplicated append
+        let (csv1, added1) = append_command_allowlist("git status, cargo test", "git log");
+        assert!(added1);
+        assert_eq!(csv1, "git status, cargo test, git log");
+        let (csv2, added2) = append_command_allowlist(&csv1, "GIT LOG");
+        assert!(!added2);
+        assert_eq!(csv2, csv1);
+        let (csv3, added3) = append_command_allowlist(&csv1, "bad,entry");
+        assert!(!added3);
+        assert_eq!(csv3, csv1);
     }
 }

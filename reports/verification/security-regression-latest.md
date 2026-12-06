@@ -1,10 +1,10 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.5` | **Git SHA:** `23356f7d4a` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.6` | **Git SHA:** `41709825a7` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5737`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5741`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -23,7 +23,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `714` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `716` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -65,7 +65,7 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1021 |
+| `hermes-agent` | 1025 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
@@ -86,4 +86,4 @@
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11837` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `52` | **Checked Files:** `284`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `55` | **Checked Files:** `284`

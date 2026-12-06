@@ -363,13 +363,18 @@ impl AgentLoop {
             let wd = weekday_de_name(&local_now.format("%u").to_string());
             format!("{}, {}", wd, local_now.format("%d.%m.%Y"))
         };
-        let runtime_block = format_runtime_os_block(
+        let sandbox_backend = cfg_map
+            .get("permissions.sandbox_backend")
+            .map(String::as_str)
+            .unwrap_or("os");
+        let runtime_block = format_runtime_os_block_with_backend(
             std::env::consts::OS,
             std::env::consts::ARCH,
             &now_str,
             &home_dir,
             &cwd_dir,
             &scratch_dir.display().to_string(),
+            sandbox_backend,
         );
         soul.push_str(&runtime_block);
 
@@ -470,7 +475,30 @@ pub fn format_runtime_os_block(
     cwd: &str,
     scratch: &str,
 ) -> String {
+    format_runtime_os_block_with_backend(target_os, arch, now_str, home, cwd, scratch, "os")
+}
+
+/// Baut den `# Laufzeitumgebung & Arbeitsweise`-Abschnitt inkl. konkretem `terminal_exec`-Sandbox-Backend
+/// (z. B. `wsl_bwrap` / `docker` auf Windows, damit das Modell keine PowerShell-Cmdlets in Linux `/bin/bash` sendet).
+pub fn format_runtime_os_block_with_backend(
+    target_os: &str,
+    arch: &str,
+    now_str: &str,
+    home: &str,
+    cwd: &str,
+    scratch: &str,
+    sandbox_backend: &str,
+) -> String {
+    let backend_norm = sandbox_backend.trim().to_ascii_lowercase();
     let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
+        "windows" if backend_norm == "wsl_bwrap" => (
+            format!("Windows ({arch}) | terminal_exec-Sandbox: WSL2 Bubblewrap (Linux /bin/bash)"),
+            "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! Für native Windows-Befehle `execution_target: \"live_host\"` (mit einmaliger Nutzerfreigabe) oder `execute_code` (host-nahes Python) nutzen.",
+        ),
+        "windows" if matches!(backend_norm.as_str(), "docker" | "podman") => (
+            format!("Windows ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
+            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. Für native Windows-Befehle `execution_target: \"live_host\"` oder `execute_code` nutzen.",
+        ),
         "windows" => (
             format!("Windows ({arch}) | Shell: PowerShell (UTF-8)"),
             "- `terminal_exec`: Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus — verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
@@ -638,5 +666,51 @@ mod tests {
             !prompt.contains("# Benutzerprofil (USER.md)"),
             "Named profile must never fall back to global USER.md"
         );
+    }
+
+    #[test]
+    fn runtime_os_block_accurately_describes_wsl_bwrap_vs_native_windows_shell() {
+        let wsl_block = format_runtime_os_block_with_backend(
+            "windows",
+            "x86_64",
+            "Sonntag, 06.12.2026",
+            "C:\\Users\\test",
+            "C:\\AI",
+            "C:\\scratch",
+            "wsl_bwrap",
+        );
+        assert!(wsl_block.contains("WSL2 Bubblewrap (Linux /bin/bash)"));
+        assert!(wsl_block.contains("/mnt/c/"));
+        assert!(wsl_block.contains("KEINE Windows-PowerShell-Cmdlets"));
+
+        let docker_block = format_runtime_os_block_with_backend(
+            "windows",
+            "x86_64",
+            "Sonntag, 06.12.2026",
+            "C:\\Users\\test",
+            "C:\\AI",
+            "C:\\scratch",
+            "docker",
+        );
+        assert!(docker_block.contains("Linux-Container"));
+        assert!(docker_block.contains("/workspace"));
+
+        let os_block = format_runtime_os_block_with_backend(
+            "windows",
+            "x86_64",
+            "Sonntag, 06.12.2026",
+            "C:\\Users\\test",
+            "C:\\AI",
+            "C:\\scratch",
+            "os",
+        );
+        assert!(os_block.contains("Windows PowerShell (UTF-8)"));
+
+        // Edge-Case #3: Frozen-Prompt-Kompatibilitätscheck bei Sandbox-Backend-Wechsel
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&wsl_block, "windows", "wsl_bwrap"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&os_block, "windows", "wsl_bwrap"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&wsl_block, "windows", "os"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&docker_block, "windows", "docker"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&os_block, "windows", "docker"));
     }
 }

@@ -248,6 +248,38 @@ impl Drop for SteerDrainGuard {
     }
 }
 
+/// Edge-Case #3: Prüft, ob ein eingefrorener Session-System-Prompt noch zum aktiven
+/// `permissions.sandbox_backend` passt (z. B. nach Wechsel `os` ↔ `wsl_bwrap`/`docker`
+/// oder beim Fortsetzen älterer Sessions nach Upgrade). Bleibt sonst 100 % unverändert (KV-Cache).
+pub(crate) fn is_frozen_system_prompt_compatible(
+    frozen: &str,
+    target_os: &str,
+    sandbox_backend: &str,
+) -> bool {
+    if !target_os.eq_ignore_ascii_case("windows") {
+        return true;
+    }
+    match sandbox_backend.trim().to_ascii_lowercase().as_str() {
+        "wsl_bwrap" => {
+            if frozen.contains("Windows PowerShell (UTF-8)") && !frozen.contains("WSL2 Bubblewrap") {
+                return false;
+            }
+            true
+        }
+        "docker" | "podman" => {
+            if frozen.contains("Windows PowerShell (UTF-8)") && !frozen.contains("Linux-Container") {
+                return false;
+            }
+            true
+        }
+        "os" | "" => {
+            !frozen.contains("WSL2 Bubblewrap (Linux /bin/bash)")
+                && !frozen.contains("terminal_exec-Sandbox: Linux-Container")
+        }
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_prompt_guard_to_last_tool_msg(
     prompt_guard_cfg: &crate::prompt_guard::PromptGuardRuntimeConfig,
@@ -257,24 +289,18 @@ async fn apply_prompt_guard_to_last_tool_msg(
     session_id: &str,
     api_messages: &mut [Value],
     taint_tracker: &mut crate::untrusted_shield::TurnTaintTracker,
-) {
+) -> Option<String> {
     if !prompt_guard_cfg.should_attempt_scan() {
-        return;
+        return None;
     }
-    let Some(src_kind) = crate::prompt_guard::should_scan_tool_return(
+    let src_kind = crate::prompt_guard::should_scan_tool_return(
         func_name,
         args_str,
         pg_workspace_root,
         prompt_guard_cfg.scan_workspace_code,
-    ) else {
-        return;
-    };
-    let Some(last_tool_msg) = api_messages.last_mut() else {
-        return;
-    };
-    let Some(raw_owned) = last_tool_msg["content"].as_str().map(str::to_string) else {
-        return;
-    };
+    )?;
+    let last_tool_msg = api_messages.last_mut()?;
+    let raw_owned = last_tool_msg["content"].as_str().map(str::to_string)?;
 
     let pg_cfg_c = prompt_guard_cfg.clone();
     let src_label = format!("{}:{}", func_name, src_kind.as_str());
@@ -323,7 +349,9 @@ async fn apply_prompt_guard_to_last_tool_msg(
                 "latency_ms": pg_report.latency_ms,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             }));
-            last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+            let sanitized = pg_report.sanitized_text;
+            last_tool_msg["content"] = Value::String(sanitized.clone());
+            Some(sanitized)
         }
         Ok(Ok(Some(pg_report))) if pg_report.truncated => {
             hermes_state::runtime_log::append_log(
@@ -351,9 +379,11 @@ async fn apply_prompt_guard_to_last_tool_msg(
                 "latency_ms": pg_report.latency_ms,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             }));
-            last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+            let sanitized = pg_report.sanitized_text;
+            last_tool_msg["content"] = Value::String(sanitized.clone());
+            Some(sanitized)
         }
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => None,
         Ok(Err(err)) => {
             if prompt_guard_cfg.fail_closed {
                 let pg_report = crate::prompt_guard::PromptGuardScanReport::fail_closed_error(
@@ -384,7 +414,9 @@ async fn apply_prompt_guard_to_last_tool_msg(
                     "error": err.to_string(),
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 }));
-                last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+                let sanitized = pg_report.sanitized_text;
+                last_tool_msg["content"] = Value::String(sanitized.clone());
+                Some(sanitized)
             } else {
                 eprintln!("⚠ Prompt Guard 2 Scan-Fehler (fail_open): {err}");
                 hermes_state::runtime_log::append_log(
@@ -395,6 +427,7 @@ async fn apply_prompt_guard_to_last_tool_msg(
                         func_name
                     ),
                 );
+                None
             }
         }
         Err(join_err) => {
@@ -427,7 +460,9 @@ async fn apply_prompt_guard_to_last_tool_msg(
                     "error": join_err.to_string(),
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 }));
-                last_tool_msg["content"] = Value::String(pg_report.sanitized_text);
+                let sanitized = pg_report.sanitized_text;
+                last_tool_msg["content"] = Value::String(sanitized.clone());
+                Some(sanitized)
             } else {
                 eprintln!("⚠ Prompt Guard 2 Task-Fehler (fail_open): {join_err}");
                 hermes_state::runtime_log::append_log(
@@ -438,6 +473,7 @@ async fn apply_prompt_guard_to_last_tool_msg(
                         func_name
                     ),
                 );
+                None
             }
         }
     }
@@ -1094,7 +1130,13 @@ impl AgentLoop {
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
         if freeze_prompt_enabled && config_overrides.is_empty() {
-            if let Ok(Some(frozen)) = self.db.get_session_system_prompt(session_id) {
+            let active_backend = configs
+                .get("permissions.sandbox_backend")
+                .map(String::as_str)
+                .unwrap_or("os");
+            if let Ok(Some(frozen)) = self.db.get_session_system_prompt(session_id)
+                && is_frozen_system_prompt_compatible(&frozen, std::env::consts::OS, active_backend)
+            {
                 system_prompt = frozen;
             } else {
                 let _ = self.db.freeze_session_system_prompt(session_id, &system_prompt);
@@ -1899,14 +1941,24 @@ impl AgentLoop {
             );
 
             let is_final_summary_step = step == max_steps || force_summary_next_step;
-            // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen)
+            // In-Turn-Komprimierung bei langen Tool-Schleifen (damit große Tool-Outputs das Fenster nicht sprengen).
+            // Edge-Case #8: Schwellenwert liegt stets mindestens `sys_tokens + 4096` über dem System-Prompt,
+            // sodass sehr kleine `max_active_tokens`-Werte niemals zu einer Endlos-Compaction-Schleife führen.
+            let sys_prompt_tokens = api_messages
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .map(compression::estimate_tokens)
+                .unwrap_or(0) as u64;
+            let effective_in_turn_threshold = comp_cfg
+                .threshold_tokens()
+                .max(sys_prompt_tokens.saturating_add(4_096));
             if step > 0
                 && !is_final_summary_step
                 && comp_cfg.enabled
                 && context_engine != "off"
                 && context_engine != "none"
-                && (last_prompt_tokens > comp_cfg.threshold_tokens()
-                    || compression::estimate_api_messages_tokens(&api_messages) > comp_cfg.threshold_tokens())
+                && (last_prompt_tokens > effective_in_turn_threshold
+                    || compression::estimate_api_messages_tokens(&api_messages) > effective_in_turn_threshold)
                 && let Some((head_end, tail_start, turns_text)) =
                     compression::plan_in_turn_api_compaction_with_observed(
                         &api_messages,
@@ -2501,6 +2553,7 @@ impl AgentLoop {
                             let mut step_had_success = false;
                             let mut step_output_sigs: Vec<String> = Vec::new();
                             let mut step_denied_calls: Vec<(String, String, Value)> = Vec::new();
+                            let mut last_step_tool_row_id: Option<i64> = None;
                             let step_batch_calls: Vec<(String, String, String)> = tcs
                                 .iter()
                                 .enumerate()
@@ -2548,7 +2601,7 @@ impl AgentLoop {
                                                 "session_id": session_id,
                                                 "call_id": call_id,
                                                 "name": func_name,
-                                                "args_summary": guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
+                                                "args_summary": guardrails.redact_output(&args_str).chars().take(2000).collect::<String>(),
                                                 "timestamp": chrono::Utc::now().to_rfc3339()
                                             }));
                                             meta.push((offset, call_id, func_name.clone(), args_str.clone()));
@@ -2628,7 +2681,7 @@ impl AgentLoop {
                                                     }
                                                 }
                                             }
-                                            record_tool_outcome(
+                                            last_step_tool_row_id = record_tool_outcome(
                                                 &self.db,
                                                 session_id,
                                                 &call_id,
@@ -2664,10 +2717,13 @@ impl AgentLoop {
                                                         "quarantined_count": scan.quarantined_count,
                                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                                     }));
+                                                    if let Some(rid) = last_step_tool_row_id {
+                                                        let _ = self.db.update_message_content(rid, &scan.sanitized_text);
+                                                    }
                                                     last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                                 }
                                             }
-                                            apply_prompt_guard_to_last_tool_msg(
+                                            if let Some(pg_sanitized) = apply_prompt_guard_to_last_tool_msg(
                                                 &prompt_guard_cfg,
                                                 pg_workspace_root.as_deref(),
                                                 &func_name,
@@ -2676,7 +2732,11 @@ impl AgentLoop {
                                                 &mut api_messages,
                                                 &mut taint_tracker,
                                             )
-                                            .await;
+                                            .await
+                                                && let Some(rid) = last_step_tool_row_id
+                                            {
+                                                let _ = self.db.update_message_content(rid, &pg_sanitized);
+                                            }
                                         }
                                         tc_idx = batch_end;
                                         continue;
@@ -2705,7 +2765,8 @@ impl AgentLoop {
                                         attachments: None,
                                         timestamp: chrono::Utc::now(),
                                     };
-                                    self.db.append_message(session_id, &tool_step).ok();
+                                    last_step_tool_row_id =
+                                        self.db.append_message(session_id, &tool_step).ok();
                                     api_messages.push(json!({
                                         "role": "tool",
                                         "tool_call_id": call_id,
@@ -2719,7 +2780,7 @@ impl AgentLoop {
                                     "session_id": session_id,
                                     "call_id": call_id,
                                     "name": func_name,
-                                    "args_summary": guardrails.redact_output(&args_str).chars().take(200).collect::<String>(),
+                                    "args_summary": guardrails.redact_output(&args_str).chars().take(2000).collect::<String>(),
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
                                 let (input_summary, mut output) = execute_tool_guarded(
@@ -2769,7 +2830,7 @@ impl AgentLoop {
                                         }
                                     }
                                 }
-                                record_tool_outcome(
+                                last_step_tool_row_id = record_tool_outcome(
                                     &self.db,
                                     session_id,
                                     &call_id,
@@ -2805,10 +2866,13 @@ impl AgentLoop {
                                             "quarantined_count": scan.quarantined_count,
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
+                                        if let Some(rid) = last_step_tool_row_id {
+                                            let _ = self.db.update_message_content(rid, &scan.sanitized_text);
+                                        }
                                         last_tool_msg["content"] = Value::String(scan.sanitized_text);
                                     }
                                 }
-                                apply_prompt_guard_to_last_tool_msg(
+                                if let Some(pg_sanitized) = apply_prompt_guard_to_last_tool_msg(
                                     &prompt_guard_cfg,
                                     pg_workspace_root.as_deref(),
                                     func_name,
@@ -2817,7 +2881,11 @@ impl AgentLoop {
                                     &mut api_messages,
                                     &mut taint_tracker,
                                 )
-                                .await;
+                                .await
+                                    && let Some(rid) = last_step_tool_row_id
+                                {
+                                    let _ = self.db.update_message_content(rid, &pg_sanitized);
+                                }
                                 tc_idx += 1;
                             }
 
@@ -2981,10 +3049,29 @@ impl AgentLoop {
                                         "signature": signature,
                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                     }));
-                                    api_messages.push(json!({
-                                        "role": "user",
-                                        "content": message
-                                    }));
+                                    // KV-Cache-Fix: Hinweis direkt an das letzte Tool-Ergebnis anhängen
+                                    // und in SQLite synchronisieren, damit Turn N+1 byte-identisch bleibt
+                                    // (keine ephemeren user-Messages, die beim nächsten Turn verschwinden
+                                    // und 100k+ Tokens KV-Cache invalidieren).
+                                    let attached_to_tool = if let Some(last_msg) = api_messages.last_mut()
+                                        && last_msg["role"].as_str() == Some("tool")
+                                        && let Some(prev_content) = last_msg["content"].as_str()
+                                    {
+                                        let combined = format!("{prev_content}\n\n{message}");
+                                        last_msg["content"] = Value::String(combined.clone());
+                                        if let Some(row_id) = last_step_tool_row_id {
+                                            let _ = self.db.update_message_content(row_id, &combined);
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if !attached_to_tool {
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": message
+                                        }));
+                                    }
                                 }
                                 crate::loop_guard::LoopAction::HardStop {
                                     kind,
@@ -3008,10 +3095,25 @@ impl AgentLoop {
                                         "signature": signature,
                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                     }));
-                                    api_messages.push(json!({
-                                        "role": "user",
-                                        "content": system_message
-                                    }));
+                                    let attached_to_tool = if let Some(last_msg) = api_messages.last_mut()
+                                        && last_msg["role"].as_str() == Some("tool")
+                                        && let Some(prev_content) = last_msg["content"].as_str()
+                                    {
+                                        let combined = format!("{prev_content}\n\n{system_message}");
+                                        last_msg["content"] = Value::String(combined.clone());
+                                        if let Some(row_id) = last_step_tool_row_id {
+                                            let _ = self.db.update_message_content(row_id, &combined);
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if !attached_to_tool {
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": system_message
+                                        }));
+                                    }
                                 }
                             }
 
@@ -3174,6 +3276,13 @@ impl AgentLoop {
             && let Some(orig_title) = initial_auto_title
             && (orig_title.ends_with('…') || orig_title.split_whitespace().count() >= 7 || effective_prompt.contains('\n'))
             && let Some((cand_provider, cand_model)) = title_candidate
+            && !crate::memory_extract::should_protect_local_kv_from_side_call(
+                &base_url,
+                &active_model,
+                &cand_model,
+                &configs,
+                "session.auto_title_on_local_kv",
+            )
         {
             let db_clone = self.db.current();
             let sid_clone = session_id.to_string();

@@ -207,13 +207,15 @@ impl CompressionConfig {
             })
             .unwrap_or(32_768);
 
-        // Phase 5 (VRAM-Schutzdeckel): Optionales `compression.max_active_tokens` begrenzt das
-        // effektive Fenster für Compaction, damit 1M-Modelle lokal nicht aus dem VRAM kippen.
+        // Phase 5 + Edge-Case #8 (VRAM-Schutzdeckel mit Mindest-Floor): Optionales `compression.max_active_tokens`
+        // begrenzt das effektive Fenster für Compaction, klemmt aber auf mindestens 16.384 Tokens (sofern
+        // `raw_context_length` größer ist), damit ein zu klein gesetzter Wert niemals zu Endlos-Compaction führt.
+        let min_safe_cap = 16_384u64.min(raw_context_length);
         let context_length = configs
             .get("compression.max_active_tokens")
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|v| *v >= 2_048)
-            .map(|cap| raw_context_length.min(cap))
+            .filter(|v| *v > 0)
+            .map(|cap| raw_context_length.min(cap.max(min_safe_cap)))
             .unwrap_or(raw_context_length);
 
         let threshold_percent = configs
@@ -1056,5 +1058,12 @@ mod tests {
         assert_eq!(api[0]["content"], "IMMUTABLE_SYS_PROMPT");
         assert_eq!(api.len(), 2);
         assert_eq!(api[1]["role"], "user");
+
+        // 5. Edge-Case #8: Overly small max_active_tokens (e.g. 4096) clamps to 16384 floor
+        let mut cfgs_tiny = HashMap::new();
+        cfgs_tiny.insert("compression.context_length".to_string(), "1048576".to_string());
+        cfgs_tiny.insert("compression.max_active_tokens".to_string(), "4096".to_string());
+        let cc_tiny = CompressionConfig::from_configs(&cfgs_tiny);
+        assert_eq!(cc_tiny.context_length, 16_384);
     }
 }

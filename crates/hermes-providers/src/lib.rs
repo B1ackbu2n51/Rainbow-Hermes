@@ -520,7 +520,14 @@ impl InferenceProvider {
                 if let Some(ttft) = st.get("time_to_first_token").and_then(|v| v.as_f64()).filter(|v| *v >= 0.0) {
                     provider_ttft_secs = Some(ttft);
                 }
-                if let Some(cn) = st.get("cached_prompt_tokens").and_then(|v| v.as_u64()).filter(|v| *v > 0) {
+                if let Some(cn) = st
+                    .get("cached_prompt_tokens")
+                    .or_else(|| st.get("cachedTokensCount"))
+                    .or_else(|| st.get("cachedTokenCount"))
+                    .or_else(|| st.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|v| *v > 0)
+                {
                     provider_cache_n = Some(cn);
                 }
             }
@@ -676,6 +683,11 @@ impl InferenceProvider {
         let cache_n = streamed_cache_n
             .or_else(|| resp["timings"]["cache_n"].as_u64())
             .or_else(|| resp["stats"]["cached_prompt_tokens"].as_u64())
+            .or_else(|| resp["stats"]["cachedTokensCount"].as_u64())
+            .or_else(|| resp["stats"]["cachedTokenCount"].as_u64())
+            .or_else(|| resp["stats"]["cached_tokens"].as_u64())
+            .or_else(|| resp["usage"]["cachedTokensCount"].as_u64())
+            .or_else(|| resp["usage"]["cached_tokens"].as_u64())
             .unwrap_or(0);
         if cache_n > 0 {
             if !resp["usage"].is_object() {

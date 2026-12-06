@@ -130,7 +130,7 @@ impl GatewayServer {
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
-                    "error": "Unbekannte Entscheidung (erlaubt: approve|deny|approve_pattern)."
+                    "error": "Unbekannte Entscheidung (erlaubt: approve|deny|approve_pattern|approve_allowlist)."
                 })),
             );
         };

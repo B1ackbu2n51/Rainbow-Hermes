@@ -593,19 +593,43 @@ impl GuardrailConfig {
         }
     }
 
-    /// true, wenn der Befehl mit einem Allowlist-Eintrag beginnt (Prefix-Match, trimmt Whitespace).
-    /// Zusammengesetzte Befehle / Newlines / Redirections umgehen die Allowlist niemals.
+    /// true, wenn der Befehl mit einem Allowlist-Eintrag auf Wortgrenze beginnt (Prefix-Match, trimmt Whitespace).
+    /// Zusammengesetzte Befehle, Newlines, Redirections (`<`/`>`) sowie Flag-Injektionen (`--pre`, `--config`, `-c`,
+    /// `--exec`, `--ext-diff`) umgehen die Allowlist niemals.
     pub fn is_allowlisted(&self, cmd: &str) -> bool {
         let cmd = cmd.trim();
-        if cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>'])
+        if cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>', '<'])
             || cmd.contains("$(")
             || cmd.contains("${")
         {
             return false;
         }
+        // Verhindert Flag-basierte Code-Ausführung auch auf erlaubten Präfixen (z. B. `rg --pre=`, `cargo --config`, `git -c`)
+        let lower_cmd = cmd.to_ascii_lowercase();
+        let has_dangerous_exec_flag = lower_cmd.split_whitespace().any(|tok| {
+            let t = tok.trim_matches(['"', '\'']);
+            matches!(t, "--pre" | "--config" | "-c" | "--exec" | "--ext-diff" | "--upload-pack")
+                || t.starts_with("--pre=")
+                || t.starts_with("--config=")
+                || t.starts_with("--exec=")
+                || t.starts_with("--upload-pack=")
+                || t.contains("core.pager")
+                || t.contains("core.sshcommand")
+                || t.contains("core.fsmonitor")
+        });
+        if has_dangerous_exec_flag {
+            return false;
+        }
         self.command_allowlist.iter().any(|entry| {
             let e = entry.trim();
-            !e.is_empty() && (cmd == e || cmd.to_lowercase().starts_with(&e.to_lowercase()))
+            if e.is_empty() {
+                return false;
+            }
+            let e_lower = e.to_ascii_lowercase();
+            lower_cmd == e_lower
+                || lower_cmd
+                    .strip_prefix(&e_lower)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
         })
     }
 
@@ -1744,6 +1768,18 @@ mod tests {
         assert!(!g.is_allowlisted("git push origin main"));
         assert!(!g.is_allowlisted("dir; rm -rf /*"));
         assert!(!g.is_allowlisted("dir\nwhoami"));
+        // Edge-Case #1: Wortgrenze, Input-Redirection `<` & Flag-RCE-Schutz
+        assert!(!g.is_allowlisted("dirname /tmp"));
+        assert!(!g.is_allowlisted("dirac --help"));
+        assert!(!g.is_allowlisted("git status < /etc/passwd"));
+        assert!(!g.is_allowlisted("cargo test --config build.rustc-wrapper=evil"));
+        assert!(!g.is_allowlisted("git status -c core.pager=evil"));
+        let mut c_rg = HashMap::new();
+        c_rg.insert("permissions.command_allowlist".into(), "rg".into());
+        let g_rg = GuardrailConfig::from_configs(&c_rg);
+        assert!(g_rg.is_allowlisted("rg foo src/"));
+        assert!(!g_rg.is_allowlisted("rgedit foo"));
+        assert!(!g_rg.is_allowlisted("rg --pre=./evil.sh foo"));
     }
 
     #[test]

@@ -455,7 +455,25 @@ pub(super) async fn request_or_reuse_approval(
         );
         return Ok(());
     }
-    let details = build_approval_details(name, args);
+    let is_strict_profile = db
+        .get_config("security.profile")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    let allowlist_candidate = if is_strict_profile {
+        // Edge-Case #1 (Zero-Trust): Im strict-Profil niemals dauerhafte Whitelist-Einträge per Chat-UI anlegen
+        None
+    } else {
+        approval::suggest_allowlist_entry(name, input_summary, args, risk)
+    };
+    let mut details = build_approval_details(name, args);
+    if let Some(ref cand) = allowlist_candidate {
+        let mut obj = details.unwrap_or_else(|| json!({ "kind": "command" }));
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("allowlist_candidate".to_string(), json!(cand));
+        }
+        details = Some(obj);
+    }
     match approval::request_approval_with_details(
         session_id,
         name,
@@ -500,6 +518,71 @@ pub(super) async fn request_or_reuse_approval(
                 "approval",
                 &format!("Approved pattern {} in Session {}", name, session_id),
             );
+            Ok(())
+        }
+        Some(approval::ApprovalDecision::ApproveAllowlist) => {
+            hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+                approval::remember_pattern(session_id, pk.clone());
+            });
+            let _ = db.add_approved_pattern(session_id, &pk, name, input_summary);
+            if let Some(cand) = allowlist_candidate {
+                let current_raw = db
+                    .get_config("permissions.command_allowlist")
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.get_config("command_allowlist").ok().flatten())
+                    .unwrap_or_default();
+                let (updated_csv, added) = approval::append_command_allowlist(&current_raw, &cand);
+                if added {
+                    for (k, v) in
+                        hermes_state::StateDb::config_write_pairs("permissions.command_allowlist", &updated_csv)
+                    {
+                        let _ = db.set_config(&k, &v);
+                    }
+                    crate::emit_agent_event(json!({
+                        "type": "config_synced",
+                        "session_id": session_id,
+                        "keys": ["permissions.command_allowlist", "command_allowlist"],
+                        "added_allowlist_entry": cand,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "approval",
+                    "approved_allowlist",
+                    Some(name),
+                    Some(risk.as_str()),
+                    &format!("{} (whitelist+='{}', added={})", input_summary, cand, added),
+                );
+                hermes_state::runtime_log::append_log(
+                    "INFO",
+                    "approval",
+                    &format!(
+                        "Approved & allowlisted '{}' for {} in Session {} (added={})",
+                        cand, name, session_id, added
+                    ),
+                );
+            } else {
+                // Fail-Closed: nicht whitelisting-fähige Befehle niemals in command_allowlist aufnehmen
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "approval",
+                    "approved_allowlist_rejected_fallback_once",
+                    Some(name),
+                    Some(risk.as_str()),
+                    input_summary,
+                );
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "approval",
+                    &format!(
+                        "Whitelist-Erweiterung für {} ({}) abgelehnt (Fail-Closed); nur einmalig freigegeben",
+                        name,
+                        risk.as_str()
+                    ),
+                );
+            }
             Ok(())
         }
         Some(approval::ApprovalDecision::Deny) => {
@@ -569,8 +652,9 @@ pub(super) async fn request_live_host_one_shot_approval(
     .await
     {
         Some(approval::ApprovalDecision::Approve)
-        | Some(approval::ApprovalDecision::ApprovePattern) => {
-            // Niemals Pattern merken — Live-Host-Anfragen sind immer 1-Shot!
+        | Some(approval::ApprovalDecision::ApprovePattern)
+        | Some(approval::ApprovalDecision::ApproveAllowlist) => {
+            // Niemals Pattern oder Whitelist merken — Live-Host-Anfragen sind immer 1-Shot!
             let _ = db.record_audit_event(
                 Some(session_id),
                 "live_host",
@@ -603,6 +687,94 @@ pub(super) async fn request_live_host_one_shot_approval(
             );
             Err("Aktion abgelehnt: Die Wartezeit für die Livesystem-Freigabe ist abgelaufen.".to_string())
         }
+    }
+}
+
+/// Edge-Case #5: Prüft streng (kanonisiert, nur reguläre Bilddateien, keine gesperrten Pfade),
+/// ob `raw` auf einen Hermes-eigenen `computer_use`- oder `screenshots/`-Screenshot zeigt,
+/// den `vision_analyze` auch im `sandbox_mode=project` schreibgeschützt lesen darf.
+pub(crate) fn is_hermes_internal_screenshot_path(
+    raw: &str,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> bool {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("MEDIA:")
+        .or_else(|| raw.trim().strip_prefix("media:"))
+        .unwrap_or(raw.trim())
+        .trim();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(cleaned) else {
+        return false;
+    };
+    if !canon.is_file() {
+        return false;
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+        return false;
+    }
+    let canon_str = canon.to_string_lossy();
+    if guardrails.path_blocked(&canon_str) {
+        return false;
+    }
+    if let Ok(temp_canon) = std::fs::canonicalize(std::env::temp_dir())
+        && canon.parent() == Some(temp_canon.as_path())
+        && let Some(fname) = canon.file_name().and_then(|n| n.to_str())
+    {
+        let lower_name = fname.to_ascii_lowercase();
+        if lower_name.starts_with("hermes_cu_")
+            || lower_name.starts_with("hermes_browser_")
+            || lower_name.starts_with("hermes_shot_")
+        {
+            return true;
+        }
+    }
+    for root in [StateDb::state_root_dir(), wp12_state_root()] {
+        if let Ok(shots_canon) = std::fs::canonicalize(root.join("screenshots"))
+            && canon.starts_with(&shots_canon)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod edge_case_tests {
+    use super::*;
+
+    #[test]
+    fn internal_screenshot_path_allows_only_hermes_cu_images_and_blocks_arbitrary_temp_files() {
+        let tmp = std::env::temp_dir();
+        let cu_img = tmp.join(format!("hermes_cu_{}.png", uuid::Uuid::new_v4()));
+        let other_img = tmp.join(format!("other_user_{}.png", uuid::Uuid::new_v4()));
+        let non_img = tmp.join(format!("hermes_cu_{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&cu_img, b"\x89PNG").unwrap();
+        std::fs::write(&other_img, b"\x89PNG").unwrap();
+        std::fs::write(&non_img, b"secret").unwrap();
+
+        let mut cfgs = std::collections::HashMap::new();
+        cfgs.insert("permissions.sandbox_mode".into(), "project".into());
+        let g = hermes_tools::GuardrailConfig::from_configs(&cfgs);
+
+        let ok_cu = is_hermes_internal_screenshot_path(&cu_img.to_string_lossy(), &g);
+        let ok_other = is_hermes_internal_screenshot_path(&other_img.to_string_lossy(), &g);
+        let ok_txt = is_hermes_internal_screenshot_path(&non_img.to_string_lossy(), &g);
+
+        let _ = std::fs::remove_file(&cu_img);
+        let _ = std::fs::remove_file(&other_img);
+        let _ = std::fs::remove_file(&non_img);
+
+        assert!(ok_cu, "computer_use screenshot in temp_dir must be readable by vision_analyze");
+        assert!(!ok_other, "arbitrary temp_dir image must stay blocked outside project sandbox");
+        assert!(!ok_txt, "non-image file with hermes_cu_ prefix must stay blocked");
     }
 }
 

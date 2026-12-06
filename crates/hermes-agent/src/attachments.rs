@@ -660,7 +660,7 @@ pub fn record_tool_outcome(
     output: String,
     tool_records: &mut Vec<ToolCallRecord>,
     api_messages: &mut Vec<Value>,
-) {
+) -> Option<i64> {
     emit_agent_event(json!({
         "type": "tool_result",
         "session_id": session_id,
@@ -685,13 +685,14 @@ pub fn record_tool_outcome(
         attachments: None,
         timestamp: chrono::Utc::now(),
     };
-    db.append_message(session_id, &tool_step).ok();
+    let row_id = db.append_message(session_id, &tool_step).ok();
     api_messages.push(json!({
         "role": "tool",
         "tool_call_id": call_id,
         "name": func_name,
         "content": output
     }));
+    row_id
 }
 
 pub fn clean_generated_session_title(raw: &str) -> Option<String> {

@@ -375,6 +375,9 @@
             } else if (data.type === 'sessions_changed' || data.type === 'sessions.changed') {
                 if (typeof loadSessions === 'function') loadSessions();
             } else if (data.type === 'config_synced' || data.type === 'toolsets_updated') {
+                if (data.added_allowlist_entry && typeof showToast === 'function') {
+                    showToast(`📌 „${data.added_allowlist_entry}“ dauerhaft zur Befehls-Whitelist hinzugefügt`);
+                }
                 if (typeof loadSavedConfigs === 'function') loadSavedConfigs();
                 if (typeof loadToolsetsConfig === 'function' && document.getElementById('toolsets-status-badge')) {
                     loadToolsetsConfig();
@@ -758,6 +761,12 @@
                         const patternBtn = oneShotOnly
                             ? ""
                             : `<button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>`;
+                        const allowlistCand = (!oneShotOnly && a.details && typeof a.details.allowlist_candidate === "string" && a.details.allowlist_candidate.trim())
+                            ? a.details.allowlist_candidate.trim()
+                            : "";
+                        const allowlistBtn = allowlistCand
+                            ? `<button class="btn-secondary" style="border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Genehmigt diesen Befehl und ergänzt „${escapeHtml(allowlistCand)}“ dauerhaft in der Befehls-Whitelist (Einstellungen → Berechtigungen)" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_allowlist', this.dataset.approvalSession)">📌 + „${escapeHtml(allowlistCand)}“ in Whitelist</button>`
+                            : "";
                         return `<div class="inline-approval-card${dangerCls}"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
                             ${liveBanner}
                             <div class="inline-approval-header">
@@ -770,6 +779,7 @@
                             <div class="pending-actions">
                                 <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC ausführen' : '✔ Freigeben'}</button>
                                 ${patternBtn}
+                                ${allowlistBtn}
                                 <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                             </div>
                         </div>`;
@@ -810,6 +820,12 @@
                     const patternBtn = oneShotOnly
                         ? ""
                         : `<button class="btn-secondary" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_pattern', this.dataset.approvalSession)">🔁 Immer für dieses Pattern</button>`;
+                    const allowlistCand = (!oneShotOnly && a.details && typeof a.details.allowlist_candidate === "string" && a.details.allowlist_candidate.trim())
+                        ? a.details.allowlist_candidate.trim()
+                        : "";
+                    const allowlistBtn = allowlistCand
+                        ? `<button class="btn-secondary" style="border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Genehmigt diesen Befehl und ergänzt „${escapeHtml(allowlistCand)}“ dauerhaft in der Befehls-Whitelist" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_allowlist', this.dataset.approvalSession)">📌 + „${escapeHtml(allowlistCand)}“ in Whitelist</button>`
+                        : "";
                     html += `<div class="pending-card"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
                         <div class="pending-card-title">${isLiveHost ? '⚠️ LIVESYSTEM-FREIGABE (1-Shot)' : '🔐 Freigabe erforderlich'} ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
@@ -819,6 +835,7 @@
                         <div class="pending-actions">
                             <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC' : '✔ Freigeben'}</button>
                             ${patternBtn}
+                            ${allowlistBtn}
                             <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
                         </div></div>`;
                 }

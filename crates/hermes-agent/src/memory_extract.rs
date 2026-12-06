@@ -263,6 +263,100 @@ pub fn parse_memory_extraction_json(raw: &str) -> (Vec<String>, Vec<String>) {
     )
 }
 
+/// Erkennt lokale sowie LAN-/Private-Inferenz-Endpoints (Loopback, RFC1918, `.local`, Tailscale/CGNAT),
+/// bei denen ein Nebenaufruf auf dasselbe Modell typischerweise den Single-Slot-KV-Cache verdrängt.
+pub(crate) fn is_private_or_local_inference_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    // CGNAT / Tailscale (100.64.0.0/10)
+                    || (a == 100 && (64..=127).contains(&b))
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                    || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        };
+    }
+    false
+}
+
+/// Schützt lokale Single-Slot-KV-Caches (z. B. LM Studio / llama.cpp auf Loopback oder LAN-GPU-Host)
+/// vor Verdrängung durch Post-Turn-Nebenaufrufe (Memory-Extraktion, Auto-Titel), wenn
+/// `agent.kv_cache_affinity` explizit aktiviert ist, `agent.kv_slots <= 1` gilt und der
+/// Nebenaufruf dasselbe Modell wie der Haupt-Chat treffen würde.
+pub(crate) fn should_protect_local_kv_from_side_call(
+    base_url: &str,
+    main_model: &str,
+    side_model: &str,
+    configs: &HashMap<String, String>,
+    override_key: &str,
+) -> bool {
+    let kv_affinity_explicit_on = configs
+        .get("agent.kv_cache_affinity")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+        .unwrap_or(false);
+    if !kv_affinity_explicit_on {
+        return false;
+    }
+    let override_enabled = configs
+        .get(override_key)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+        .unwrap_or(false);
+    if override_enabled {
+        return false;
+    }
+    let kv_slots = configs
+        .get("agent.kv_slots")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    if kv_slots > 1 {
+        return false;
+    }
+    if !is_private_or_local_inference_url(base_url) {
+        return false;
+    }
+    let m1 = main_model.trim();
+    let m2 = side_model.trim();
+    !m1.is_empty() && m1.eq_ignore_ascii_case(m2)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_background_memory_extractor(
     db: &SwappedDb,
@@ -311,6 +405,23 @@ pub(crate) fn spawn_background_memory_extractor(
     let provider_clone =
         InferenceProvider::new_with_timeout(base_url.to_string(), api_key.clone(), 20);
     let extract_model = extract_model_override.unwrap_or_else(|| model.to_string());
+    if should_protect_local_kv_from_side_call(
+        base_url,
+        model,
+        &extract_model,
+        configs,
+        "memory.auto_extract_on_local_kv",
+    ) {
+        hermes_state::runtime_log::append_log(
+            "INFO",
+            "kv_cache",
+            &format!(
+                "Hintergrund-Memory-Extraktion übersprungen (schützt lokalen KV-Cache von '{}'; für parallele Extraktion separates memory.extract_model oder agent.kv_slots>1 setzen)",
+                extract_model
+            ),
+        );
+        return;
+    }
     let prompt_snippet: String = effective_prompt.chars().take(800).collect();
     let resp_snippet: String = final_response.chars().take(1000).collect();
     tokio::spawn(hermes_state::scope_profile_db(scoped_profile_db, async move {
@@ -549,5 +660,92 @@ mod tests {
                 "Mutating memory(action='{act}') should suppress background extraction"
             );
         }
+    }
+
+    #[test]
+    fn local_kv_protection_blocks_same_model_side_calls_and_allows_separate_or_cloud_models() {
+        let mut cfgs = HashMap::new();
+        // Default (unset kv_cache_affinity): does not block existing callers/tests
+        assert!(!should_protect_local_kv_from_side_call(
+            "http://127.0.0.1:1234/v1",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+
+        // Explicit kv_cache_affinity=true on local LM Studio with same model & single slot -> PROTECT
+        cfgs.insert("agent.kv_cache_affinity".into(), "true".into());
+        assert!(should_protect_local_kv_from_side_call(
+            "http://127.0.0.1:1234/v1",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+        assert!(should_protect_local_kv_from_side_call(
+            "http://localhost:1234/v1",
+            "qwen4-35b-a3b",
+            "QWEN4-35B-A3B",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+        // Edge-Case #4: LAN-GPU-Server (RFC1918 & .local) ebenfalls geschützt
+        for lan_url in [
+            "http://192.168.178.42:1234/v1",
+            "http://10.0.0.15:8080/v1",
+            "http://172.16.4.10:1234/v1",
+            "http://gpu-rig.local:1234/v1",
+        ] {
+            assert!(
+                should_protect_local_kv_from_side_call(
+                    lan_url,
+                    "qwen4-35b-a3b",
+                    "qwen4-35b-a3b",
+                    &cfgs,
+                    "memory.auto_extract_on_local_kv"
+                ),
+                "LAN host {lan_url} should be protected from same-model side-call KV eviction"
+            );
+        }
+
+        // Separate small extract model -> ALLOWED
+        assert!(!should_protect_local_kv_from_side_call(
+            "http://127.0.0.1:1234/v1",
+            "qwen4-35b-a3b",
+            "qwen3.5-2b",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+
+        // Remote cloud provider -> ALLOWED
+        assert!(!should_protect_local_kv_from_side_call(
+            "https://api.openai.com/v1",
+            "gpt-5",
+            "gpt-5",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+
+        // Multiple KV slots -> ALLOWED
+        cfgs.insert("agent.kv_slots".into(), "2".into());
+        assert!(!should_protect_local_kv_from_side_call(
+            "http://127.0.0.1:1234/v1",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
+
+        // Explicit opt-in override -> ALLOWED even with 1 slot
+        cfgs.insert("agent.kv_slots".into(), "1".into());
+        cfgs.insert("memory.auto_extract_on_local_kv".into(), "true".into());
+        assert!(!should_protect_local_kv_from_side_call(
+            "http://127.0.0.1:1234/v1",
+            "qwen4-35b-a3b",
+            "qwen4-35b-a3b",
+            &cfgs,
+            "memory.auto_extract_on_local_kv"
+        ));
     }
 }

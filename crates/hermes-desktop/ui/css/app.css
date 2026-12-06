@@ -131,6 +131,11 @@
             background: var(--bg-card);
             color: var(--text-primary);
         }
+        body.theme-light .tool-card-args {
+            background: rgba(15, 23, 42, 0.04);
+            border-bottom-color: var(--border);
+            color: var(--text-primary);
+        }
         body.theme-light .tool-group-toggle-btn {
             background: var(--bg-card);
             border-color: var(--border);
@@ -913,7 +918,9 @@
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
-            max-width: 340px;
+            flex: 1 1 auto;
+            min-width: 0;
+            max-width: none;
             opacity: 0.85;
         }
         details.tool-card-details[open] > summary.tool-card-header .tool-card-preview {
@@ -923,8 +930,31 @@
             padding: 0.5rem 0.75rem;
             color: #94a3b8;
             white-space: pre-wrap;
-            max-height: 200px;
+            max-height: 340px;
             overflow-y: auto;
+        }
+        .tool-card-args {
+            margin: -0.5rem -0.75rem 0.5rem -0.75rem;
+            padding: 0.45rem 0.75rem;
+            background: rgba(56, 189, 248, 0.05);
+            border-bottom: 1px solid rgba(56, 189, 248, 0.14);
+            color: #cbd5e1;
+        }
+        .tool-card-args-label {
+            font-size: 0.65rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--accent);
+            opacity: 0.85;
+            margin-bottom: 0.2rem;
+        }
+        .tool-card-args-text {
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 160px;
+            overflow-y: auto;
+            font-size: 0.75rem;
+            line-height: 1.4;
         }
 
         .msg-timeline {

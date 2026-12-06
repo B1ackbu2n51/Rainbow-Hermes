@@ -3,6 +3,32 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.6] - 2026-12-06
+
+### Added
+- **Build- & Release-Skript-Dokumentation (`docs/BUILD_SCRIPTS.md`):** Vollständige deutschsprachige Referenz für `build-all.ps1`, `build.ps1`, `build-linux.ps1`, `build-linux-inner.sh`, `bump-version.ps1`, `verify-release-v0.4.0.ps1`, Varianten (`Standard`/`TL`/`Both`), Ed25519-Signierung und Troubleshooting.
+- **Direkte Whitelist-Erweiterung aus Chat-Freigabekarten (`crates/hermes-agent/src/{approval.rs, tool_dispatch/helpers.rs, tool_dispatch/mod.rs}`, `crates/hermes-gateway/src/gateway_server/ws_control_api.rs`, `crates/hermes-desktop/ui/js/app-events.js`):**
+  - Neuer Zero-Trust-Button **„📌 + „<präfix>“ in Whitelist“** (`ApprovalDecision::ApproveAllowlist`) ergänzt geprüfte, unverkettete, nicht-gefährliche `terminal_exec`-Präfixe dauerhaft in `permissions.command_allowlist` & `command_allowlist`, wirkt per `merge_live` sofort noch im selben Turn, sendet `config_synced` (inkl. Live-Update geöffneter Settings + Toast) und protokolliert `approved_allowlist` im Audit-Log.
+  - Fail-Closed gesperrt im `security.profile = strict`, für `RiskLevel::Dangerous`, `live_host` (1-Shot), Shell-Verkettungen, Interpreter/Shells und destruktive Subcommands.
+
+### Security & Reliability (Edge-Case-Härtung #1–#8)
+- **Allowlist-Wortgrenzen-, `<`- & Flag-RCE-Schutz (`crates/hermes-tools/src/guardrails.rs`):** `is_allowlisted` verlangt nun echte Wortgrenzen (`rg` matcht kein `rgedit`, `dir` kein `dirname`), blockiert Input-Redirection `<` sowie Flag-RCEs (`--pre=`, `--config`, `-c`, `--exec`, `--ext-diff`, `core.pager`/`core.sshCommand`/`core.fsmonitor`).
+- **SQLite-Sync nach Stage-2- & Prompt-Guard-2-Quarantäne (`crates/hermes-agent/src/turn_loop.rs`):** Quarantänisierte Tool-Ausgaben werden direkt in SQLite zurückgeschrieben (`update_message_content`), was Prompt-Injection-Re-Injection über Turn-Grenzen **und** KV-Cache-Prefix-Brüche verhindert.
+- **Lokaler & LAN-Single-Slot-KV-Cache-Schutz (`crates/hermes-agent/src/{memory_extract.rs, turn_loop.rs, attachments.rs}`):**
+  - `should_protect_local_kv_from_side_call` schützt lokale Loopback- & LAN-Inferenzserver (RFC1918, `.local`, Tailscale/CGNAT) vor KV-Cache-Verdrängung durch Post-Turn-Memory-Extraktion und Auto-Titel auf demselben Modell (automatisch aktiv wieder bei separatem `memory.extract_model` oder `agent.kv_slots > 1`).
+  - `[SYSTEM-UMLENKUNG]`-Hinweise werden direkt an das letzte Tool-Ergebnis angehängt und in SQLite synchronisiert (eliminiert Cross-Turn-Prefix-Drift und mehrminütige Cold-Prefills).
+  - `crates/hermes-providers/src/lib.rs` wertet zusätzlich camelCase-Cache-Keys (`cachedTokensCount`, `cachedTokenCount`, `cached_tokens`) aus.
+- **Genauer `wsl_bwrap`/`docker`-Shell-Hinweis & intelligenter Frozen-Prompt-Refresh (`crates/hermes-agent/src/{prompt.rs, turn_loop.rs}`):** `format_runtime_os_block_with_backend` informiert das Modell unter Windows + `wsl_bwrap`/`docker` explizit über Linux `/bin/bash` (kein PowerShell/`cmd`/`Get-CimInstance`), und `is_frozen_system_prompt_compatible` aktualisiert eingefrorene Session-Prompts gezielt bei einem `sandbox_backend`-Wechsel.
+- **`vision_analyze`-Read-Only-Freigabe für eigene Screenshots (`crates/hermes-agent/src/tool_dispatch/{mod.rs, helpers.rs}`):** Kanonisierte, strikt auf `hermes_cu_*`/`hermes_browser_*`/`hermes_shot_*`-Bilddateien in `%TEMP%` bzw. `<state_root>/screenshots/` begrenzte Leseerlaubnis im `sandbox_mode = project`.
+- **Background-Job-Bereinigung (`crates/hermes-agent/src/tool_dispatch/mod.rs`):** `process_manage` (`list`, `poll`, `kill`) markiert bereits beendete Jobs per `clear_session_bg_job`, sodass nach Turn-Ende kein unnötiger Extra-Turn mehr ausgelöst wird.
+- **Compaction-Mindest-Floor (`crates/hermes-agent/src/{compression.rs, turn_loop.rs}`):** Klemmt `compression.max_active_tokens` auf mindestens `16.384` Tokens und hält die In-Turn-Schwelle stets mindestens `4.096` Tokens über dem System-Prompt.
+
+### Fixed (Desktop-UI)
+- **Vollständige Tool-Call-Beschreibungen (`crates/hermes-agent/src/turn_loop.rs`, `crates/hermes-desktop/ui/{js/app-core.js, js/chat-stream.js, css/app.css}`):** `args_summary`-Limit von `200` auf `2.000` Zeichen erhöht, Header nutzt volle Breite mit Regex-Fallback, aufgeklappte Tool-Karten zeigen immer den vollständigen Befehls-/Parameterblock (`.tool-card-args`), mehrzeilige Befehle bleiben bei **„▶ Auf Live-PC ausführen“** erhalten und große >2.000-Zeichen-Payloads werden lesbar entescaped.
+
+### Verified
+- **`5.741` literale Rust-Tests** (`0` Makros, `0` failed, `0` Clippy-Warnungen across alle 17 Crates), vollständiges 7-Gate-`verify-release-v0.4.0.ps1` (`ALL GATES PASSED`, `ui_controllers_test.mjs` PASS, `0` inline `on*=`, `0` mixed line endings, `496` `unsafe`-Einträge inventarisiert, `test-controller --verify-repro` PASS, 120-Turn-Multi-Profile-Soak PASS), Windows Standard + TL Release-Installer, Linux Docker Standard + TL Installer & `.deb`-Pakete inkl. Linux-Smoke-Tests sowie Ed25519-signierte `SHA256SUMS.txt`.
+
 ## [0.4.5] - 2026-12-06
 
 ### Added

@@ -681,7 +681,7 @@
                             typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
                         const card = {
                             name,
-                            args_summary: argsStr.slice(0, 200),
+                            args_summary: argsStr.slice(0, 2000),
                             call_id: callId,
                             output: null,
                             progress: null,
