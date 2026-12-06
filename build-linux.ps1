@@ -21,10 +21,14 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-docker info *> $null
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& docker info 2>&1 | Out-Null
+$dockerExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($dockerExit -ne 0) {
     Write-Host "Fehler: Docker Daemon reagiert nicht. Bitte Docker Desktop starten und erneut ausfuehren." -ForegroundColor Red
-    exit $LASTEXITCODE
+    exit $dockerExit
 }
 
 $imageTag = "rusty-hermes-linux-builder:latest"

@@ -1,10 +1,10 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.4.4` | **Git SHA:** `6f4cd9c662` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.4.5` | **Git SHA:** `23356f7d4a` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5726`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5737`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -23,7 +23,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `696` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `714` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -40,12 +40,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 333 |
+| Production `unsafe {` blocks | 334 |
 | Test `unsafe {` blocks | 116 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 13 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **495** |
+| **Total `unsafe` items** | **496** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -54,7 +54,7 @@
 | `hermes-cli` | 6 |
 | `hermes-desktop` | 34 |
 | `hermes-dev-tools` | 5 |
-| `hermes-gateway` | 144 |
+| `hermes-gateway` | 145 |
 | `hermes-installer` | 123 |
 | `hermes-pm` | 6 |
 | `hermes-state` | 22 |
@@ -65,7 +65,7 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1015 |
+| `hermes-agent` | 1021 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
@@ -75,15 +75,15 @@
 | `hermes-platforms` | 571 |
 | `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
-| `hermes-providers` | 339 |
+| `hermes-providers` | 340 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 240 |
+| `hermes-state` | 243 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1053 |
+| `hermes-tools` | 1054 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11837` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `52` | **Checked Files:** `283`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `52` | **Checked Files:** `284`

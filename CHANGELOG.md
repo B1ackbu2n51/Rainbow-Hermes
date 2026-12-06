@@ -3,6 +3,40 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.5] - 2026-12-06
+
+### Added
+- **Multi-Provider KV-Cache-Fixes (`K1`–`K6`) & Prefix-Cache-sichere „Fazit“-Compaction (`crates/hermes-providers/src/{lib.rs, protocols.rs}`, `crates/hermes-agent/src/{compression.rs, prompt.rs, attachments.rs, turn_loop.rs}`, `crates/hermes-state/src/sessions_vault.rs`):**
+  - LM-Studio/llama.cpp `timings.cache_n` & `stats.cached_prompt_tokens` werden im Streaming- und Non-Streaming-Pfad in `usage.cache_read_tokens` überführt; Non-Streaming lokale Requests senden `cache_prompt: true`.
+  - Anthropic setzt `cache_control: {"type": "ephemeral"}` zusätzlich auf dem letzten Element der Tool-Definitionen; OpenAI Responses übermittelt `prompt_cache_key` und parst `input_tokens_details.cached_tokens`; AWS Bedrock emittiert `cachePoint` auf `system` + `toolConfig.tools` inkl. Read/Write-Telemetrie; Google Gemini/Vertex parst `usageMetadata.cachedContentTokenCount`.
+  - Flüchtige `%H:%M`-Uhrzeit aus `api_messages[0]` entfernt (`K2`); Session-System-Prompt wird in `sessions.system_prompt` eingefroren (`agent.freeze_session_system_prompt = true`, `K3`); In-Turn-ReAct-Tool-Calls bewahren bei aktivem Reasoning-Echo byte-identischen `reasoning_content` (`K4`).
+  - Compaction mutiert `api_messages[0]` nicht mehr (`K5`), sondern fügt einen stabilen `role: "user"` `[CONTEXT-CHECKPOINT / FAZIT]` ein; neuer Modus `compression.mode = fazit` (strippt `<think>`/`reasoning`, dedupliziert identische Tool-Ausgaben), zählt Reasoning-Tokens im Kontext-Budget und begrenzt die aktive Kontextgröße über `compression.max_active_tokens`.
+- **Zero-Trust Sandbox → Live-PC-Ausführung (`Mechanismen A + B` — `crates/hermes-agent/src/{approval.rs, tool_schemas.rs, tool_dispatch/}`, `crates/hermes-gateway/src/gateway_server/{system_api.rs, mod.rs}`, `crates/hermes-desktop/ui/`):**
+  - **Mechanismus A:** Optionale `execution_target: "live_host"`-Ausführung für `terminal_exec` sowie Button **„▶ Auf Live-PC ausführen“** auf abgeschlossenen Sandbox-Karten — erzwingt eine rot gerahmte 1-Shot-Freigabekarte ohne `ApprovePattern`/`yolo`/Allowlist-Bypass.
+  - **Mechanismus B:** Rein In-Memory Session-Live-Lease (`MAX_LIVE_LEASE_MINUTES = 30`, profil- & sessiongebunden, nie in SQLite, `security.allow_session_live_lease` in `is_http_blocked_config_key` CLI-gesperrt) mit erzwungenem `manual`-Approval-Floor, Countdown-Leiste `#hermes-live-lease-bar`, Composer-Pill & `/live`-Slash-Command. `DEFAULT_BLOCKED_PATHS` und `prevent_destructive` bleiben immer aktiv.
+- **Read-Only Chat-Log-Optimierungs-Analyzer (`crates/hermes-state/src/analytics.rs`, `crates/hermes-gateway/src/gateway_server/chat_sessions_api.rs`, `crates/hermes-cli/src/data_cli.rs`, `crates/hermes-desktop/ui/js/app-events.js`):**
+  - Neuer strikt lesender Diagnose-Bericht (`GET /api/analytics/optimization`, CLI `rusty_hermes analyze logs [--days 30] [--json] [--markdown <pfad>]`, Command-Center-Karte **„📈 CHAT-LOG-OPTIMIERUNG (READ-ONLY)“**) mit Secret-Redaction für KV-Cache-Trefferquote, Reasoning-Anteil, doppelte Tool-Ausgaben, TPS-Einbrüche, Approval-Reibung & Config-Konflikte.
+- **Release-Orchestrator & Scoped Build-/Script-Presets (`scripts/build-all.ps1`, `crates/hermes-tools/src/guardrails.rs`, `crates/hermes-desktop/ui/js/settings-panel.js`):**
+  - Neues Orchestrierungsskript `scripts/build-all.ps1` (Standard: `-Variant Both`, Linux-Docker-Build mit Auto-Start, `verify-release-v0.4.0.ps1`, Publish + UTF-8-ohne-BOM `SHA256SUMS.txt` + Ed25519-Signierung, anschließendes `cargo clean`).
+  - Opt-in Presets `permissions.allow_workspace_builds` & `permissions.allow_workspace_scripts` (Standard `false`), die Shell-Chaining, `--config`, Inline-Skripte und Path-/Symlink-Escapes strikt ablehnen.
+- **Bidirektionaler Permissions-/Tool-Use-/Command-Center-Live-Sync & Security-Onboarding (`2c`/`2e` — `crates/hermes-state/src/configs.rs`, `crates/hermes-gateway/src/gateway_server/{system_api.rs, toolsets_connectors_api.rs}`, `crates/hermes-desktop/ui/js/{app-panels.js, settings-panel.js, app-extras.js}`):**
+  - Bidirektionale Synchronisierung aller Config-Aliase (`agent.reasoning_effort ↔ agent.reasoning`, `security.approval_mode ↔ approvals.mode ↔ permissions.approval_mode`, `permissions.stagnation_detection ↔ agent.stagnation_detection`, `permissions.output_clip_chars ↔ tool_output.max_bytes`, `command_allowlist ↔ permissions.command_allowlist`).
+  - Neuer Endpoint `GET /api/security/effective`, Live-SSE-Events (`config_synced`, `toolsets_updated`), Settings-Karte **„Effektive Sicherheitslage“**, Command-Center-Karte **„🛡️ TOOL-USE & BERECHTIGUNGEN (LIVE-SYNC)“** sowie 3 Sicherheits-Onboarding-Schritte.
+
+### Security (v0.4.4 Audit-Quick-Wins `F1`, `F4`, `F10`)
+- **`F1`:** Workspace-Dateien `AGENTS.md`/`AGENTS.<os>.md`/`CLAUDE.md` werden in `crates/hermes-agent/src/prompt.rs` durch `sanitize_memory_prompt_block` bereinigt; Schreibzugriffe auf `AGENTS*.md`/`CLAUDE.md`/`SOUL.md` eskalieren in `crates/hermes-agent/src/approval.rs` auf `RiskLevel::Dangerous`.
+- **`F4`:** `harden_process_dumpable()` setzt beim Gateway-Start unter Linux `prctl(PR_SET_DUMPABLE, 0, ...)` (`crates/hermes-gateway/src/gateway_server/lifecycle.rs`).
+- **`F10`:** `approval::classify_risk` fällt für unbekannte Tool-Namen fail-closed auf `RiskLevel::Mutating` zurück (explizite `Safe`-Allowlist).
+
+### Fixed
+- **LoopGuard-Härtung, Tool-Feedback-Deduplizierung & HIL-Eskalation (`2d` — `crates/hermes-agent/src/{loop_guard.rs, turn_runtime.rs, tool_dispatch/helpers.rs, turn_loop.rs}`):**
+  - Erkennt alternierende Read-Only-Shell-Loops und Polling-Schleifen trotz wechselnder `echo`/`Write-Host`/`date`-Banner und nicht-konsekutiver Wiederholungen (`>= 3`).
+  - Dedupliziert identische Read-Only-Tool-Ausgaben (`>= 120` Zeichen) innerhalb eines Turns und eskaliert nach 2× Approval-Ablehnung auf eine strukturierte HIL-Clarify-Karte.
+- **Desktop-UI:** Ungültige `ask_destructive`-Option aus dem Approval-Dropdown entfernt; fehlerhaften `data.sessions || 49`-Fallback im Command Center korrigiert.
+
+### Verified
+- **`5.737` literale Rust-Tests** (`0` Makros, `0` failed, `0` Clippy-Warnungen across alle 17 Crates), vollständiges 7-Gate-`verify-release-v0.4.0.ps1` (`ALL GATES PASSED`, `ui_controllers_test.mjs` PASS, `0` inline `on*=`, `0` mixed line endings, `496` `unsafe`-Einträge inventarisiert, `test-controller --verify-repro` PASS, 120-Turn-Multi-Profile-Soak PASS), Windows Standard + TL Release-Installer, Linux Docker Standard + TL Installer & `.deb`-Pakete inkl. Linux-Smoke-Tests sowie Ed25519-signierte `SHA256SUMS.txt`.
+
 ## [0.4.4] - 2026-12-02
 
 ### Security (Dritter Audit-Zyklus: Vollständige Behebung aller 4 Audit-Findings `RH43-01` bis `RH43-04` + P1-Ergänzung)

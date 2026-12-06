@@ -6,17 +6,18 @@
 
 .EXAMPLE
     .\scripts\build-all.ps1 -Version Skip -DryRun
-    .\scripts\build-all.ps1 -Version patch -Variant Both -CleanAfter
-    .\scripts\build-all.ps1 -Version 0.4.5 -SkipLinux -NoSign
+    .\scripts\build-all.ps1 -Version patch
+    .\scripts\build-all.ps1 -Version 0.4.5 -Variant Standard -SkipLinux -NoSign -NoClean
 #>
 param(
     [string]$Version = "Skip",
     [ValidateSet("Standard", "TL", "Both")]
-    [string]$Variant = "Standard",
+    [string]$Variant = "Both",
     [switch]$SkipLinux,
     [switch]$SkipVerify,
     [switch]$NoSign,
     [switch]$CleanAfter,
+    [switch]$NoClean,
     [switch]$DryRun,
     [string]$ReleaseRoot = "C:\AI\Hermes_releases",
     [string]$SigningKeyPath = ""
@@ -85,6 +86,7 @@ if ($signEnabled -and (-not $DryRun) -and (-not (Test-Path $resolvedKey))) {
     throw "Ed25519-Signing-Key fehlt (Fail-Closed): $resolvedKey. Nutze -SigningKeyPath <pfad>, setze HERMES_SIGNING_KEY oder uebergib explizit -NoSign."
 }
 
+$doCleanAfter = if ($NoClean) { $false } elseif ($CleanAfter) { $true } else { $true }
 $initialVer = Read-WorkspaceVersion
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  Rainbow Hermes Release-Orchestrator (build-all.ps1)     " -ForegroundColor Yellow
@@ -92,9 +94,10 @@ Write-Host "==========================================================" -Foregro
 Write-Host "  Aktuelle Version : v$initialVer"
 Write-Host "  Bump-Ziel        : $Version"
 Write-Host "  Variante         : $Variant"
-Write-Host "  Linux-Build      : $(if ($SkipLinux) { 'uebersprungen' } else { 'aktiv (wenn Docker laeuft)' })"
+Write-Host "  Linux-Build      : $(if ($SkipLinux) { 'uebersprungen' } else { 'aktiv (Docker Desktop Auto-Start)' })"
 Write-Host "  Verify-Gate      : $(if ($SkipVerify) { 'Schnell-Gate (Clippy + UI)' } else { 'Vollstaendig (verify-release-v0.4.0.ps1)' })"
 Write-Host "  Signierung       : $(if ($signEnabled) { $resolvedKey } else { 'DEAKTIVIERT (-NoSign)' })"
+Write-Host "  Cargo Clean      : $(if ($doCleanAfter) { 'aktiv (Standard, aus mit -NoClean)' } else { 'uebersprungen (-NoClean)' })"
 Write-Host "  Release-Ziel     : $ReleaseRoot"
 if ($DryRun) {
     Write-Host "`n[DryRun] Planung abgeschlossen — keine Skripte ausgefuehrt." -ForegroundColor Yellow
@@ -137,7 +140,20 @@ Write-Host "`n[3/6] Windows Release-Build (.\build.ps1 -Release -Variant $Varian
 & (Join-Path $repoRoot "build.ps1") -Release -Variant $Variant
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 4. Optionaler Linux-Build (Docker)
+function Test-DockerReady {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & docker info 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+# 4. Linux-Build (Docker, inkl. automatischem Docker-Desktop-Start falls beendet)
 $linuxBuilt = $false
 if ($SkipLinux) {
     Write-Host "`n[4/6] Linux-Build uebersprungen (-SkipLinux)." -ForegroundColor DarkGray
@@ -146,11 +162,38 @@ if ($SkipLinux) {
     $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     $dockerOk = $false
     if ($dockerCmd) {
-        docker info *> $null
-        $dockerOk = ($LASTEXITCODE -eq 0)
+        $dockerOk = Test-DockerReady
+        if (-not $dockerOk) {
+            Write-Host "  [DOCKER] Daemon inaktiv — starte Docker Desktop (docker desktop start)..." -ForegroundColor Yellow
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & docker desktop start 2>&1 | Out-Null
+            } catch { } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            $dockerOk = Test-DockerReady
+            if (-not $dockerOk) {
+                $dockerDesktopExe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
+                if (Test-Path $dockerDesktopExe) {
+                    Start-Process -FilePath $dockerDesktopExe | Out-Null
+                }
+                $deadline = (Get-Date).AddSeconds(120)
+                while ((Get-Date) -lt $deadline) {
+                    Start-Sleep -Seconds 3
+                    if (Test-DockerReady) {
+                        $dockerOk = $true
+                        break
+                    }
+                }
+            }
+            if ($dockerOk) {
+                Write-Host "  [DOCKER] Daemon bereit." -ForegroundColor Green
+            }
+        }
     }
     if (-not $dockerOk) {
-        Write-Host "  [WARN] Docker Daemon nicht aktiv — Linux-Build wird uebersprungen." -ForegroundColor Yellow
+        throw "Docker Daemon nicht aktiv (auch nach Auto-Start-Versuch). Starte Docker Desktop oder uebergib explizit -SkipLinux."
     } else {
         & (Join-Path $repoRoot "build-linux.ps1") -Variant $Variant
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -192,7 +235,7 @@ if ($linuxBuilt) {
     $linSrcDir = Join-Path $repoRoot "bin\linux"
     if (Test-Path $linSrcDir) {
         New-Item -ItemType Directory -Path $linReleaseDir -Force | Out-Null
-        $linPatterns = @("hermes-installer-linux-x86_64*", "rusty-hermes_${appVersion}*.deb")
+        $linPatterns = @("hermes-installer-linux-x86_64-v${appVersion}*", "rusty-hermes_${appVersion}*.deb")
         foreach ($pat in $linPatterns) {
             Get-ChildItem -Path $linSrcDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
                 Copy-Item $_.FullName (Join-Path $linReleaseDir $_.Name) -Force
@@ -203,8 +246,8 @@ if ($linuxBuilt) {
     }
 }
 
-if ($CleanAfter) {
-    Write-Host "`n[CLEAN] Fuehre cargo clean aus (-CleanAfter)..." -ForegroundColor Cyan
+if ($doCleanAfter) {
+    Write-Host "`n[CLEAN] Fuehre cargo clean aus..." -ForegroundColor Cyan
     cargo clean
 }
 
