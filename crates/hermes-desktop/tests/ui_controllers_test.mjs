@@ -4411,4 +4411,30 @@ function loadController(ctx, filename) {
     assert.equal(iCtx.sandbox.getLang(), 'de');
 }
 
+// ── v0.5.5: Single-Pass JSON-Unescape für abgeschnittene Tool-Argumente (Windows-Pfade mit \n / \t / \r) ──
+{
+    const appCoreSrc = fs.readFileSync(path.join(jsDir, 'app-core.js'), 'utf8');
+    const start = appCoreSrc.indexOf('function unescapeJsonStringFragment(');
+    const end = appCoreSrc.indexOf('function buildMessageHtml(', start);
+    assert.ok(start >= 0 && end > start, 'expected unescape/formatToolArgs block in app-core.js');
+    const sandbox = {};
+    vm.runInNewContext(appCoreSrc.slice(start, end), sandbox);
+    const truncatedFsWrite = '{"path":"C:\\\\Users\\\\ncorrens\\\\AppData\\\\Local\\\\rusty-hermes\\\\scratch\\\\fix_repdialog.py","content":"nl = \\"\\\\n\\"\\nlines = text.split(nl)\\n' + 'x'.repeat(2100);
+    const preview = sandbox.formatToolArgsPreview('fs_write', truncatedFsWrite);
+    assert.equal(
+        preview,
+        'C:\\Users\\ncorrens\\AppData\\Local\\rusty-hermes\\scratch\\fix_repdialog.py',
+        'formatToolArgsPreview must preserve \\n in Windows path C:\\Users\\ncorrens without turning it into whitespace'
+    );
+    const full = sandbox.formatToolArgsFull('fs_write', truncatedFsWrite);
+    assert.ok(
+        full.includes('path: C:\\Users\\ncorrens\\AppData\\Local\\rusty-hermes\\scratch\\fix_repdialog.py'),
+        `formatToolArgsFull must preserve full Windows path: ${full.slice(0, 200)}`
+    );
+    assert.ok(
+        full.includes('nl = "\\n"\nlines = text.split(nl)'),
+        `formatToolArgsFull must render escaped \\\\n literal cleanly without line break inside string: ${full.slice(0, 220)}`
+    );
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

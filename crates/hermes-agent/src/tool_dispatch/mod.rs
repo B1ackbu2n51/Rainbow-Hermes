@@ -407,12 +407,31 @@ async fn execute_tool_guarded_inner(
         raw_effective_yolo
     };
 
-    // Phase 4 (Zero-Trust Sandbox → Live-PC): Session-In-Memory-Status prüfen
+    // Phase 4 + v0.5.5 (Zero-Trust Sandbox → Live-PC): Session-In-Memory-Status prüfen.
+    // Toolset-Rechte (oben geprüft) greifen immer zuerst. Ohne aktiven Lease laufen alle Befehle
+    // & Dateizugriffe strikt in der Sandbox (mit optionaler roter 1-Shot-Anfrage für einzelne
+    // Befehle via `execution_target: "live_host"`). Bei manuell vom Menschen aktiviertem
+    // zeitlich begrenztem Live-PC-Lease dürfen lokale Shell- & Dateisystem-Tools (nur lokale
+    // Session, niemals externe Protokoll-Grenzen) direkt auf dem Host-Dateisystem nach dem
+    // eingestellten Freigabemodus (`Auto` / `Smart` / `Manual`) laufen — `blocked_paths`,
+    // `validate_windows_unsafe_path`, Destruktiv-/Credential-Schutz und Audit-Log bleiben aktiv.
     let is_live_host_request = name == "terminal_exec"
         && args["execution_target"]
             .as_str()
             .is_some_and(|v| v.eq_ignore_ascii_case("live_host"));
-    let live_host_state = if matches!(name, "terminal_exec" | "execute_code") {
+    let is_local_host_tool = matches!(
+        name,
+        "terminal_exec"
+            | "execute_code"
+            | "fs_read"
+            | "fs_write"
+            | "patch"
+            | "fs_list"
+            | "search_files"
+            | "git_status"
+            | "process_manage"
+    );
+    let live_host_state = if is_local_host_tool && !is_external_boundary {
         hermes_state::sync_scope_profile_db(Arc::clone(db), || {
             approval::live_lease_status(session_id)
         })
@@ -425,14 +444,44 @@ async fn execute_tool_guarded_inner(
             lease_cwd: None,
         }
     };
-    let use_live_host_backend = is_live_host_request || live_host_state.lease_active;
+    let live_lease_host_open =
+        live_host_state.lease_active && is_local_host_tool && !is_external_boundary;
+    let requires_one_shot_modal = is_live_host_request && !live_lease_host_open;
+    let use_live_host_backend = is_live_host_request || live_lease_host_open;
 
-    // Wave 2A + Phase 4: Elevated Manual Approval Floor for mutating computer_use, remote terminal
-    // backends (ssh/modal/daytona/vercel), cloud browser providers, AND active Session-Live-Leases.
-    let elevated_floor_reason = if name == "terminal_exec" && live_host_state.lease_active {
-        Some("session_live_host_lease")
+    // Effektive Guardrails: Bei aktivem Live-PC-Lease (oder für explizit erlaubte 1-Shot-Anfragen)
+    // wird der Verzeichnis-Zaun (`sandbox_mode=project|home`) auf `"unrestricted"` geöffnet;
+    // `blocked_paths` (inkl. Symlink-Kanonisierung), `prevent_destructive`, `redact_secrets`
+    // und `validate_windows_unsafe_path` bleiben vollständig unverändert aktiv!
+    let eff_guardrails_owned;
+    let eff_guardrails: &hermes_tools::GuardrailConfig = if live_lease_host_open
+        || (is_live_host_request && live_host_state.allow_live_requests && !is_external_boundary)
+    {
+        let mut g = guardrails.clone();
+        g.sandbox_mode = "unrestricted".to_string();
+        eff_guardrails_owned = g;
+        &eff_guardrails_owned
     } else {
-        requires_elevated_manual_floor(name, &args, &all_configs)
+        guardrails
+    };
+
+    // Wave 2A + Phase 4 + v0.5.5: Elevated Manual Approval Floor für mutierendes computer_use,
+    // Remote-Backends (ssh/modal/daytona/vercel), Cloud-Browser und Windows-OS-Shell im Sandbox-Modus.
+    // Bei einem manuell vom Menschen aktivierten Live-PC-Lease (`live_lease_host_open`) entfällt
+    // der pauschale Windows-OS-Sandbox-Manual-Floor, sodass der eingestellte Freigabemodus
+    // (`Auto` / `Smart` / `Manual`) direkt greift (ohne Lease bleibt sec_703 100% unverändert!).
+    let elevated_floor_reason = {
+        let raw_floor = requires_elevated_manual_floor(name, &args, &all_configs);
+        if live_lease_host_open
+            && matches!(
+                raw_floor,
+                Some("windows_os_unisolated_shell" | "windows_os_unisolated_code")
+            )
+        {
+            None
+        } else {
+            raw_floor
+        }
     };
     let (parsed_mode, effective_yolo) = if let Some(reason) = elevated_floor_reason {
         hermes_state::runtime_log::append_log(
@@ -478,26 +527,27 @@ async fn execute_tool_guarded_inner(
     // IMMER hart vorab blockiert (niemals durch Smart-Mode-Freigabe umgehbar!).
     if name == "terminal_exec" {
         let hard_enforce_destructive = is_live_host_request
+            || live_lease_host_open
             || hermes_tools::guardrails::is_credential_store_command(&input_summary).is_some()
             || !(is_smart_mode && !effective_yolo && has_live_ui_hook);
         if hard_enforce_destructive
-            && let Some(reason) = guardrails.destructive_block_reason(&input_summary)
+            && let Some(reason) = eff_guardrails.destructive_block_reason(&input_summary)
         {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
-        if let Some(reason) = guardrails.command_blocked_path_reason(&input_summary) {
+        if let Some(reason) = eff_guardrails.command_blocked_path_reason(&input_summary) {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
         if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if guardrails.path_blocked(dir) {
+            if eff_guardrails.path_blocked(dir) {
                 let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                 return (name.to_string(), msg);
             }
             if !AgentLoop::check_read_only(&input_summary)
-                && let Err(e) = guardrails.write_allowed(dir)
+                && let Err(e) = eff_guardrails.write_allowed(dir)
             {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
@@ -505,13 +555,13 @@ async fn execute_tool_guarded_inner(
         }
     } else if name == "execute_code" {
         let code = args["code"].as_str().unwrap_or("");
-        if let Some(reason) = guardrails.command_blocked_path_reason(code) {
+        if let Some(reason) = eff_guardrails.command_blocked_path_reason(code) {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
         if is_strict_profile
             && cfg!(windows)
-            && !live_host_state.lease_active
+            && !live_lease_host_open
             && matches!(
                 hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs),
                 hermes_tools::sandbox::SandboxBackend::Os
@@ -529,7 +579,7 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = guardrails.write_allowed(path) {
+            if let Err(e) = eff_guardrails.write_allowed(path) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
             }
@@ -546,7 +596,7 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = guardrails.read_allowed(check_target) {
+            if let Err(e) = eff_guardrails.read_allowed(check_target) {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
@@ -670,11 +720,13 @@ async fn execute_tool_guarded_inner(
         }
     }
 
-    // Phase 4 (Mechanismus A): Explizite Live-PC-Anfrage (`execution_target: "live_host"`).
-    // Erfordert zwingend vorherige UI-Freischaltung für diese Session + einmalige rote Bestätigung
-    // (niemals durch yolo/auto/allowlist/ApprovePattern umgehbar; blocked_paths & prevent_destructive gelten!).
-    if is_live_host_request {
-        if !live_host_state.allow_live_requests && !live_host_state.lease_active {
+    // Phase 4 (Mechanismus A): Explizite 1-Shot Live-PC-Anfrage (`execution_target: "live_host"`)
+    // im Sandbox-Modus (ohne aktiven Live-PC-Lease). Erfordert zwingend vorherige UI-Freischaltung
+    // für diese Session + einmalige rote Bestätigung (niemals durch yolo/auto/allowlist umgehbar;
+    // blocked_paths & prevent_destructive gelten!). Bei bereits aktivem Live-PC-Lease greift
+    // stattdessen der reguläre Freigabemodus weiter unten.
+    if requires_one_shot_modal {
+        if !live_host_state.allow_live_requests {
             let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Versuche KEINE Umgehungen oder Workarounds in der Sandbox — halte jetzt an und bitte den Nutzer knapp, „⚡ Live-PC“ in der Chat-Leiste für diese Session freizuschalten.".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
             return (name.to_string(), msg);
@@ -707,7 +759,7 @@ async fn execute_tool_guarded_inner(
     // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
     // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per
     // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
-    let approval_always = !is_live_host_request && !effective_yolo && is_always_mode;
+    let approval_always = !requires_one_shot_modal && !effective_yolo && is_always_mode;
     if approval_always {
         // Single Source of Truth: alle als Mutating/Dangerous klassifizierten Tools (inkl. process_manage,
         // send_session_message, browser_exec/cdp) sowie erhöhte Sicherheitsgrenzen (computer_use / Remote-Backends)
@@ -798,7 +850,7 @@ async fn execute_tool_guarded_inner(
     }
 
     // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
-    if !is_live_host_request && !effective_yolo {
+    if !requires_one_shot_modal && !effective_yolo {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
         // WP-0.1 + Live-Reload + Audit-05: Allowlist-Befehle (inkl. im selben Turn per Freigabe
         // ergänzter Einträge), jedoch im Profil `strict` niemals als Bypass für `RiskLevel::Dangerous`.
@@ -865,13 +917,13 @@ async fn execute_tool_guarded_inner(
             };
             let dir = resolved_cwd.as_deref();
             if let Some(d) = dir {
-                if guardrails.path_blocked(d) {
+                if eff_guardrails.path_blocked(d) {
                     return (
                         format!("Befehl blockiert: {}", raw_cmd),
                         format!("Pfad ist gesperrt (permissions.blocked_paths): {}", d),
                     );
                 }
-                if let Err(e) = guardrails.read_allowed(d) {
+                if let Err(e) = eff_guardrails.read_allowed(d) {
                     return (format!("Befehl blockiert: {}", raw_cmd), e);
                 }
             }
@@ -905,7 +957,8 @@ async fn execute_tool_guarded_inner(
                         .get("permissions.sandbox_backend")
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    if matches!(raw_sb_backend.as_str(), "docker" | "podman")
+                    if !use_live_host_backend
+                        && matches!(raw_sb_backend.as_str(), "docker" | "podman")
                         && let Some(raw_img) = configs.get("permissions.sandbox_image")
                         && let Err(img_err) =
                             hermes_tools::sandbox::validate_container_image(raw_img)
@@ -917,30 +970,33 @@ async fn execute_tool_guarded_inner(
                         );
                     }
                     let sb_backend = if use_live_host_backend {
-                        if is_live_host_request && args["background"].as_bool() == Some(true) {
+                        if requires_one_shot_modal && args["background"].as_bool() == Some(true) {
                             let msg = "Aktion blockiert: 1-Shot Live-PC-Befehle dürfen nicht als Hintergrundprozess (`background: true`) gestartet werden.".to_string();
                             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                             return (name.to_string(), msg);
                         }
-                        let safe_audit_cmd = guardrails.redact_output(raw_cmd);
+                        let safe_audit_cmd = eff_guardrails.redact_output(raw_cmd);
                         let _ = db.record_audit_event(
                             Some(session_id),
                             "live_host",
-                            if is_live_host_request {
+                            if requires_one_shot_modal {
                                 "executed_one_shot"
                             } else {
                                 "executed_under_lease"
                             },
                             Some(name),
-                            Some("dangerous"),
+                            Some(if requires_one_shot_modal { "dangerous" } else { "mutating" }),
                             &safe_audit_cmd,
                         );
                         hermes_tools::sandbox::SandboxBackend::Os
                     } else {
                         hermes_tools::sandbox::SandboxBackend::from_configs(&configs)
                     };
-                    let sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
+                    let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                         .with_working_dir(dir);
+                    if use_live_host_backend {
+                        sb_limits = sb_limits.with_live_host_execution();
+                    }
                     if args["background"].as_bool() == Some(true) {
                         match hermes_tools::PROCESS_REGISTRY.spawn_for_session_sandboxed(
                             &cmd_to_run,
@@ -978,7 +1034,7 @@ async fn execute_tool_guarded_inner(
                                         db,
                                         raw_cmd,
                                         dir,
-                                        Some(guardrails),
+                                        Some(eff_guardrails),
                                     );
                                 }
                                 let clipped = ToolExecutor::clip_tool_output(&out.output, max_bytes);
@@ -1423,6 +1479,22 @@ async fn execute_tool_guarded_inner(
             if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, &content) {
                 return (format!("fs_write: {}", path), degen_err);
             }
+            if live_lease_host_open {
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "live_host",
+                    "executed_under_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &resolved_path,
+                );
+            }
+            if let Some(parent) = std::path::Path::new(&resolved_path).parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
             match std::fs::write(&resolved_path, &content) {
                 Ok(_) => (
                     format!("fs_write: {}", path),
@@ -1518,7 +1590,7 @@ async fn execute_tool_guarded_inner(
                     .filter(|n| *n > 0)
                     .unwrap_or(50),
             };
-            let output = match hermes_tools::search_files_with_guardrails(&opts, guardrails) {
+            let output = match hermes_tools::search_files_with_guardrails(&opts, eff_guardrails) {
                 Ok(s) => s,
                 Err(e) => format!("Fehler: {}", e),
             };
@@ -1542,6 +1614,16 @@ async fn execute_tool_guarded_inner(
             }
             if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, new_s) {
                 return (format!("patch: {}", path), degen_err);
+            }
+            if live_lease_host_open {
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "live_host",
+                    "executed_under_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &resolved_path,
+                );
             }
             let output = match hermes_tools::patch_file(&resolved_path, old_s, new_s, replace_all) {
                 Ok(s) => s,
@@ -1649,16 +1731,40 @@ async fn execute_tool_guarded_inner(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "project".to_string());
             let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
-            if exec_mode == "strict" {
+            if live_lease_host_open {
+                sb_limits = sb_limits.with_live_host_execution();
+                if let Some(ref pdir) = guardrails.project_dir {
+                    sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
+                }
+                let safe_audit_code: String = eff_guardrails
+                    .redact_output(code)
+                    .chars()
+                    .take(300)
+                    .collect();
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "live_host",
+                    "executed_under_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &safe_audit_code,
+                );
+            } else if exec_mode == "strict" {
                 let tmp = std::env::temp_dir();
                 sb_limits = sb_limits.with_project_sandbox("strict", tmp);
             } else if let Some(ref pdir) = guardrails.project_dir {
                 sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
             }
             let prepared_code = code.to_string();
-            let reset = args["reset"].as_bool().unwrap_or(false) || exec_mode == "strict";
+            let reset = args["reset"].as_bool().unwrap_or(false)
+                || (!live_lease_host_open && exec_mode == "strict");
+            let kernel_session = if live_lease_host_open {
+                format!("{session_id}::live_host")
+            } else {
+                session_id.to_string()
+            };
             match hermes_tools::execute_code_with_limits(
-                session_id,
+                &kernel_session,
                 &prepared_code,
                 reset,
                 hermes_tools::code_kernel::CODE_TIMEOUT_SECS,

@@ -847,8 +847,8 @@
                         const dangerCls = (a.risk_level === "dangerous" || isLiveHost) ? " risk-dangerous" : "";
                         const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
                         const leaseBannerText = (typeof t === "function")
-                            ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl")
-                            : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl";
+                            ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)")
+                            : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)";
                         const liveBanner = isLiveHost
                             ? `<div class="approval-live-banner is-oneshot">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
                             : (isLiveLease
@@ -914,8 +914,8 @@
                     const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
                     const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
                     const leaseBannerText = (typeof t === "function")
-                        ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl")
-                        : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl";
+                        ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)")
+                        : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)";
                     const leaseBanner = isLiveLease ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>` : "";
                     const aid = escapeHtml(String(a.id || ""));
                     const asid = escapeHtml(String(a.session_id || ""));
@@ -3120,7 +3120,7 @@
                 const ss = String(st.remaining_secs % 60).padStart(2, '0');
                 bar.style.display = 'flex';
                 bar.innerHTML = `
-                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${mm}:${ss}</code> · Jede Aktion erfordert weiterhin manuelle Freigabe (RH-001 + Audit-Log)</span>
+                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${mm}:${ss}</code> · Host-Dateisystem &amp; Shell offen nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv)</span>
                     <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
                 `;
             } else if (st.allow_live_requests) {
@@ -3247,7 +3247,7 @@
             const mins = Math.max(1, Math.min(120, Number(minutes) || 15));
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
-                    `Zeitlich begrenzten Session-Live-Lease für ${mins} Minuten starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${mins} Min. oder Neustart)\n• Befehle laufen auf dem echten Host-PC (außerhalb wsl_bwrap/docker)\n• Harter Manual-Approval-Floor, gesperrte Pfade & Audit-Log bleiben zwingend aktiv.`,
+                    `Zeitlich begrenzten Session-Live-Lease für ${mins} Minuten starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${mins} Min. oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.`,
                     { title: `⚡ Live-PC-Lease (${mins} Min.)`, okLabel: 'Live-Lease starten', danger: true }
                 )
                 : false;

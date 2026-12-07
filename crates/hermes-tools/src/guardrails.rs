@@ -1185,6 +1185,46 @@ impl GuardrailConfig {
         Self::canonicalize_best_effort(path).unwrap_or_else(|| Self::normalize_path(path))
     }
 
+    /// Liefert Hermes' eigene Scratch-Verzeichnisse (passend zu `prompt.rs`), sodass der Agent
+    /// auch im `sandbox_mode=project` temporäre Skripte/Zwischendateien ablegen darf, während
+    /// `blocked_paths` (z. B. `hermes.db`, `vault`, `auth.json`, `.ssh`) stets gesperrt bleiben.
+    pub fn hermes_scratch_dirs() -> Vec<std::path::PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
+            let t = v.trim();
+            if !t.is_empty() {
+                dirs.push(std::path::PathBuf::from(t).join("scratch"));
+            }
+        } else if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
+            let t = v.trim();
+            if !t.is_empty()
+                && let Some(parent) = std::path::Path::new(t).parent()
+                && parent.parent().is_some()
+            {
+                dirs.push(parent.join("scratch"));
+            }
+        } else if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let t = v.trim();
+            if !t.is_empty() {
+                dirs.push(std::path::PathBuf::from(t).join("rusty-hermes").join("scratch"));
+            }
+        } else if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let t = v.trim();
+            if !t.is_empty() {
+                dirs.push(std::path::PathBuf::from(t).join(".hermes").join("scratch"));
+            }
+        }
+        dirs.push(std::env::temp_dir().join("rusty-hermes-scratch"));
+        dirs
+    }
+
+    fn path_in_hermes_scratch(target_real: &str) -> bool {
+        Self::hermes_scratch_dirs().into_iter().any(|dir| {
+            let scratch_real = Self::canonical_or_normalized(&dir.to_string_lossy());
+            Self::path_within_root(target_real, &scratch_real)
+        })
+    }
+
     fn check_sandbox_containment(&self, path: &str, verb: &str) -> Result<(), String> {
         let trimmed = path.trim();
         if trimmed.len() >= 2
@@ -1226,7 +1266,16 @@ impl GuardrailConfig {
             trimmed.to_string()
         };
         let target_real = Self::canonical_or_normalized(&effective_path);
+        // Defense-in-depth (v0.5.5): Kanonisiertes Ziel (z. B. Symlink-Ziel) in ALLEN Modi —
+        // einschließlich `unrestricted`, Live-PC-Lease und Scratch — gegen `blocked_paths` prüfen.
+        if self.path_blocked(&target_real) {
+            return Err(format!(
+                "Pfad ist gesperrt (permissions.blocked_paths): {}",
+                trimmed
+            ));
+        }
         let tmp_real = Self::canonical_or_normalized(&std::env::temp_dir().to_string_lossy());
+        let in_scratch_real = Self::path_in_hermes_scratch(&target_real);
         match self.sandbox_mode.as_str() {
             "project" => {
                 let Some(base) = &self.project_dir else {
@@ -1235,8 +1284,8 @@ impl GuardrailConfig {
                 let base_real = Self::canonical_or_normalized(base);
                 let target_real_in_base = Self::path_within_root(&target_real, &base_real);
                 let in_tmp_real = Self::path_within_root(&target_real, &tmp_real);
-                // Symlink-Escape: Kanonisches Ziel muss im Projektordner (oder Temp-Dir) liegen.
-                if in_tmp_real || target_real_in_base {
+                // Symlink-Escape: Kanonisches Ziel muss im Projektordner, Hermes-Scratch oder Temp-Dir liegen.
+                if in_tmp_real || in_scratch_real || target_real_in_base {
                     return Ok(());
                 }
                 Err(format!(
@@ -1252,8 +1301,14 @@ impl GuardrailConfig {
                     return Ok(());
                 }
                 let home_real = Self::canonical_or_normalized(&home);
+                let in_base_real = self
+                    .project_dir
+                    .as_deref()
+                    .is_some_and(|b| Self::path_within_root(&target_real, &Self::canonical_or_normalized(b)));
                 if Self::path_within_root(&target_real, &home_real)
                     || Self::path_within_root(&target_real, &tmp_real)
+                    || in_scratch_real
+                    || in_base_real
                 {
                     return Ok(());
                 }
@@ -2845,5 +2900,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn v055_scratch_dir_allowed_in_project_sandbox_and_blocked_paths_stay_blocked() {
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg.insert("terminal.cwd".into(), r"D:\mycode".into());
+        let g = GuardrailConfig::from_configs(&cfg);
+
+        // Hermes-Scratch muss im project-Modus erlaubt sein (passend zum System-Prompt)
+        let scratch_dirs = GuardrailConfig::hermes_scratch_dirs();
+        assert!(!scratch_dirs.is_empty());
+        let scratch_script = scratch_dirs[0].join("fix_repdialog.py");
+        let scratch_str = scratch_script.to_string_lossy().to_string();
+        assert!(
+            g.write_allowed(&scratch_str).is_ok(),
+            "Hermes-Scratch '{scratch_str}' muss im sandbox_mode=project schreibbar sein"
+        );
+        assert!(
+            g.read_allowed(&scratch_str).is_ok(),
+            "Hermes-Scratch '{scratch_str}' muss im sandbox_mode=project lesbar sein"
+        );
+
+        // Sensible Nachbarpfade neben scratch (hermes.db, vault, auth.json) & andere Pfade bleiben blockiert!
+        if let Some(parent) = scratch_dirs[0].parent() {
+            let db_path = parent.join("hermes.db").to_string_lossy().to_string();
+            assert!(
+                g.read_allowed(&db_path).is_err(),
+                "hermes.db neben scratch muss weiter gesperrt bleiben: {db_path}"
+            );
+            let vault_path = parent.join("vault").join("secret.bin").to_string_lossy().to_string();
+            assert!(
+                g.read_allowed(&vault_path).is_err(),
+                "vault neben scratch muss weiter gesperrt bleiben: {vault_path}"
+            );
+            let sibling_file = parent.join("random_outside.txt").to_string_lossy().to_string();
+            assert!(
+                g.write_allowed(&sibling_file).is_err(),
+                "Dateien direkt im rusty-hermes-Elternordner außerhalb von scratch müssen im project-Modus blockiert bleiben"
+            );
+        }
+
+        // Auch im unrestricted-/Live-Lease-Modus bleiben blocked_paths (.ssh, .env, hermes.db) blockiert!
+        let mut live_g = g.clone();
+        live_g.sandbox_mode = "unrestricted".to_string();
+        assert!(live_g.read_allowed(r"C:\Users\alice\.ssh\id_rsa").is_err());
+        assert!(live_g.write_allowed(r"D:\other\.env").is_err());
+        assert!(live_g.read_allowed(r"C:\data\hermes.db").is_err());
+        assert!(live_g.write_allowed(r"D:\other\notes.txt").is_ok());
     }
 }

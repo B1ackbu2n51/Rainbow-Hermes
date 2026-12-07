@@ -991,5 +991,211 @@ mod edge_case_tests {
             "Audit-03: strict profile must block auto workspace build preset, got: {out_strict}"
         );
     }
+
+    #[tokio::test]
+    async fn v055_live_lease_opens_host_fs_and_shell_respecting_approval_mode_and_blocked_paths() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let sid = format!("s-v055-live-lease-{}", uuid::Uuid::new_v4());
+        db.create_session(&sid, "desktop", Some("qwen4-35b-a3b")).unwrap();
+        db.set_config("security.profile", "strict").unwrap();
+        db.set_config("permissions.sandbox_mode", "project").unwrap();
+        db.set_config("permissions.sandbox_backend", "os").unwrap();
+        db.set_config("security.approval_mode", "auto").unwrap();
+
+        let base_tmp = std::env::temp_dir().join(format!("hermes-v055-lease-{}", uuid::Uuid::new_v4()));
+        let proj_dir = base_tmp.join("proj");
+        // Separate directory outside proj_dir AND outside temp_dir? Wait: temp_dir is allowed in project mode,
+        // so test a non-temp path for outside-project rejection vs lease allowance!
+        // Use proj_dir as project_dir and test both:
+        // (1) terminal_exec under strict profile fails WITHOUT lease and SUCCEEDS WITH lease in Auto mode!
+        // (2) fs_write to an outside non-temp path is blocked WITHOUT lease (or simulated via custom project_dir)
+        //     and blocked for .ssh / .env / hermes.db EVEN WITH lease!
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_str = proj_dir.to_string_lossy().to_string();
+        db.set_config("terminal.cwd", &proj_str).unwrap();
+
+        let configs = db.get_all_configs().unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let allowed: std::collections::HashSet<String> = [
+            "terminal_exec",
+            "fs_write",
+            "fs_read",
+            "fs_list",
+            "search_files",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // 1. Ohne Live-PC-Lease: terminal_exec im strict-Profil mit os-Backend schlägt Fail-Closed / Manual-Floor fehl
+        let (_, out_no_lease) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v055_probe"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_no_lease.contains("Fail-Closed") || out_no_lease.contains("blockiert"),
+            "Ohne Lease muss Strict/OS-Sandbox blockieren, erhalten: {out_no_lease}"
+        );
+
+        // 2. Ohne Live-PC-Lease: Schreibzugriff außerhalb von project_dir (und außerhalb temp/scratch) wird blockiert
+        let outside_non_tmp = if cfg!(windows) {
+            r"Z:\nonexistent_v055_dir\probe.txt"
+        } else {
+            "/var/tmp_v055_nonexistent/probe.txt"
+        };
+        let (_, out_fs_no_lease) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({"path": outside_non_tmp, "content": "hi"}).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_fs_no_lease.contains("außerhalb des Projektordners blockiert"),
+            "Ohne Lease muss fs_write außerhalb project_dir blockiert werden, erhalten: {out_fs_no_lease}"
+        );
+
+        // 3. Manuellen Live-PC-Lease starten -> Auto-Modus greift ohne Manual-Floor & ohne Fail-Closed!
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::grant_live_lease(&sid, 15, false, Some(proj_str.clone()))
+        });
+
+        let (_, out_with_lease) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v055_lease_ok"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_with_lease.contains("v055_lease_ok"),
+            "Mit aktivem Live-PC-Lease + Auto-Modus muss terminal_exec auch unter strict-Profil ausführen, erhalten: {out_with_lease}"
+        );
+
+        // 3b. Mit aktivem Live-PC-Lease ist der Projektordner-Zaun für lokale Datei-Tools offen
+        let (_, out_fs_with_lease) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({"path": outside_non_tmp, "content": "hi"}).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            !out_fs_with_lease.contains("außerhalb des Projektordners blockiert"),
+            "Mit aktivem Live-PC-Lease darf der Projektordner-Zaun nicht mehr blockieren, erhalten: {out_fs_with_lease}"
+        );
+
+        // 4. Mit aktivem Live-PC-Lease + Manual-Modus: mutierende Befehle werden weiterhin durch Manual gegated!
+        db.set_config("security.approval_mode", "manual").unwrap();
+        let (_, out_lease_manual) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"mkdir v055_should_prompt"}"#,
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_lease_manual.contains("Aktion blockiert"),
+            "Mit aktivem Live-PC-Lease + Manual-Modus muss mutierender Befehl ohne UI-Approval blockiert bleiben, erhalten: {out_lease_manual}"
+        );
+        db.set_config("security.approval_mode", "auto").unwrap();
+
+        // 5. Auch MIT aktivem Live-PC-Lease + Auto-Modus bleiben blocked_paths & Destruktiv-/Credential-Schutz hart aktiv!
+        let (_, out_ssh) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_read",
+            r#"{"path":"C:\\Users\\alice\\.ssh\\id_rsa"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_ssh.contains("permissions.blocked_paths"),
+            "blocked_paths (.ssh) muss auch mit Live-PC-Lease gesperrt bleiben, erhalten: {out_ssh}"
+        );
+
+        let (_, out_cred) = crate::tool_dispatch::execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"cmdkey /list"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_cred.contains("OS-Credential-Store-Schutz") || out_cred.contains("blockiert"),
+            "Credential-Store-Dump muss auch mit Live-PC-Lease blockiert bleiben, erhalten: {out_cred}"
+        );
+
+        // 6. Toolset-Gate greift auch bei aktivem Live-PC-Lease unverändert zuerst!
+        let no_fs_allowed: std::collections::HashSet<String> =
+            ["terminal_exec".to_string()].into_iter().collect();
+        let (_, out_disabled_toolset) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({"path": proj_dir.join("x.txt").to_string_lossy(), "content": "hi"}).to_string(),
+            &no_fs_allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_disabled_toolset.contains("Toolset-Toggle"),
+            "Deaktiviertes Toolset muss auch bei aktivem Live-PC-Lease blockieren, erhalten: {out_disabled_toolset}"
+        );
+
+        // Aufräumen
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::revoke_live_lease(&sid)
+        });
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
 }
 

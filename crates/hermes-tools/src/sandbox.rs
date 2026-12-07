@@ -236,6 +236,21 @@ impl SandboxLimits {
         self
     }
 
+    /// Aktiviert explizit vom Menschen freigegebene Live-PC-Ausführung (1-Shot oder zeitlich
+    /// begrenzter Live-PC-Lease). Hebt das Sandbox-Strict-/Namespace-Gate und Restricted-Token/
+    /// Landlock-Projektzaun für diesen direkten Host-Aufruf auf (`blocked_paths`,
+    /// `prevent_destructive`, `is_credential_store_command` und Audit-Log bleiben im Aufrufer
+    /// weiterhin vollständig aktiv; Job-Object/Process-Group-Cleanup bleibt bestehen).
+    pub fn with_live_host_execution(mut self) -> Self {
+        self.strict_profile = false;
+        self.require_network_isolation = false;
+        self.allow_network = true;
+        self.windows_restricted_token = false;
+        self.windows_low_integrity = false;
+        self.sandbox_mode = Some("unrestricted".to_string());
+        self
+    }
+
     /// Ergänzt/überschreibt das effektive Arbeitsverzeichnis (für Landlock `project`-Modus).
     pub fn with_working_dir(mut self, dir: Option<&str>) -> Self {
         if let Some(d) = dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3942,5 +3957,35 @@ print(json.dumps(res))
         cmd.args(["-c", "exit 0"]);
         let mut child = spawn_detached_child(&mut cmd).expect("spawn detached child");
         assert!(child.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn v055_live_host_execution_passes_validate_for_os_under_strict_profile() {
+        let mut cfg = HashMap::new();
+        cfg.insert("security.profile".into(), "strict".into());
+        cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg.insert("permissions.sandbox_require_network_isolation".into(), "true".into());
+        cfg.insert("permissions.windows_restricted_token".into(), "true".into());
+        cfg.insert("permissions.windows_low_integrity".into(), "true".into());
+
+        // Ohne Live-Host-Freigabe: Fail-Closed unter Backend::Os bei strict_profile
+        let sandbox_limits = SandboxLimits::from_configs(&cfg);
+        assert!(
+            sandbox_limits.validate_for_backend(&SandboxBackend::Os).is_err(),
+            "Strict-Sandbox muss ohne Live-Host-Freigabe weiterhin fail-closed gegen Backend::Os bleiben"
+        );
+
+        // Mit expliziter menschlicher Live-PC-Freigabe (Lease oder 1-Shot): direkte OS-Ausführung erlaubt
+        let live_limits = sandbox_limits.with_live_host_execution();
+        assert!(
+            live_limits.validate_for_backend(&SandboxBackend::Os).is_ok(),
+            "Explizite Live-Host-Freigabe darf unter Backend::Os nicht mit Fail-Closed (RH-001/RH-007) scheitern"
+        );
+        assert!(!live_limits.strict_profile);
+        assert!(!live_limits.require_network_isolation);
+        assert!(live_limits.allow_network);
+        assert!(!live_limits.windows_restricted_token);
+        assert!(!live_limits.windows_low_integrity);
+        assert_eq!(live_limits.sandbox_mode.as_deref(), Some("unrestricted"));
     }
 }

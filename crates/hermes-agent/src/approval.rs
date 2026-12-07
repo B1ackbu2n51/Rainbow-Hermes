@@ -1436,10 +1436,15 @@ pub fn explain_approval_action_with_risk(
                 );
             }
             _ if is_live_lease => {
-                push_reason(
-                    "Aktiver Live-PC-Lease: RH-001 erzwingt manuelle Bestätigung pro Befehl auf dem echten PC."
-                        .to_string(),
-                );
+                let rem_hint = d
+                    .get("live_lease_remaining_secs")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| s > 0)
+                    .map(|s| format!(" (noch {}:{:02} Min.)", s / 60, s % 60))
+                    .unwrap_or_default();
+                push_reason(format!(
+                    "Aktiver Live-PC-Lease{rem_hint}: Direkter Host-Zugriff aktiv — es gilt der eingestellte Freigabemodus (blocked_paths, Destruktiv-Schutz & Audit-Log aktiv)."
+                ));
             }
             _ => {}
         }

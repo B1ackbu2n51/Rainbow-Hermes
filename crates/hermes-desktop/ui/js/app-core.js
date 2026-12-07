@@ -1756,6 +1756,22 @@
             return `<div class="msg-meta-footer">${parts.join('')}</div>`;
         }
 
+        function unescapeJsonStringFragment(s, newlineReplacement = '\n') {
+            return String(s || '').replace(/\\(["\\/bfnrt])/g, (_, ch) => {
+                switch (ch) {
+                    case 'n': return newlineReplacement;
+                    case 'r': return '';
+                    case 't': return '\t';
+                    case 'b': return '\b';
+                    case 'f': return '\f';
+                    case '"': return '"';
+                    case '\\': return '\\';
+                    case '/': return '/';
+                    default: return '\\' + ch;
+                }
+            });
+        }
+
         function formatToolArgsPreview(name, rawArgs) {
             if (!rawArgs) return '';
             const raw = String(rawArgs).trim();
@@ -1785,10 +1801,7 @@
                     // Fallback bei langen/gekürzten JSON-Payloads (>2000 Zeichen): Hauptfeld sauber extrahieren
                     const m = raw.match(/"(?:cmd|command|path|url|query|pattern|goal)"\s*:\s*"((?:[^"\\]|\\.)*)/);
                     if (m && m[1]) {
-                        return m[1]
-                            .replace(/\\n/g, ' ')
-                            .replace(/\\"/g, '"')
-                            .replace(/\\\\/g, '\\')
+                        return unescapeJsonStringFragment(m[1], ' ')
                             .replace(/\s+/g, ' ')
                             .trim();
                     }
@@ -1809,13 +1822,7 @@
                 } catch (_) {
                     const m = raw.match(/"(?:cmd|command)"\s*:\s*"((?:[^"\\]|\\.)*)/);
                     if (m && m[1]) {
-                        return m[1]
-                            .replace(/\\n/g, '\n')
-                            .replace(/\\r/g, '')
-                            .replace(/\\t/g, '\t')
-                            .replace(/\\"/g, '"')
-                            .replace(/\\\\/g, '\\')
-                            .trim();
+                        return unescapeJsonStringFragment(m[1], '\n').trim();
                     }
                 }
             }
@@ -1848,20 +1855,13 @@
                         return JSON.stringify(obj, null, 2);
                     }
                 } catch (_) {
-                    // Edge-Case #7: Bei abgeschnittenen >2000-Zeichen-JSONs (z. B. fs_write/execute_code)
-                    // Hauptfelder lesbar entescapen statt rohes JSON zu dumpen.
-                    const unesc = (s) => String(s || '')
-                        .replace(/\\n/g, '\n')
-                        .replace(/\\r/g, '')
-                        .replace(/\\t/g, '\t')
-                        .replace(/\\"/g, '"')
-                        .replace(/\\\\/g, '\\');
+                    // Edge-Case #7 + v0.5.5: Single-Pass JSON-Unescape verhindert verstümmelte Windows-Pfade (z. B. \ncorrens)
                     const pathMatch = raw.match(/"path"\s*:\s*"((?:[^"\\]|\\.)*)"/);
                     const bodyMatch = raw.match(/"(?:cmd|command|code|content|new_string)"\s*:\s*"((?:[^"\\]|\\.)*)/);
                     if (pathMatch || bodyMatch) {
                         const parts = [];
-                        if (pathMatch && pathMatch[1]) parts.push(`path: ${unesc(pathMatch[1])}`);
-                        if (bodyMatch && bodyMatch[1]) parts.push(unesc(bodyMatch[1]));
+                        if (pathMatch && pathMatch[1]) parts.push(`path: ${unescapeJsonStringFragment(pathMatch[1], '\n')}`);
+                        if (bodyMatch && bodyMatch[1]) parts.push(unescapeJsonStringFragment(bodyMatch[1], '\n'));
                         if (raw.length >= 1950) parts.push('… [Vorschau bei 2000 Zeichen gekürzt]');
                         return parts.join('\n\n');
                     }

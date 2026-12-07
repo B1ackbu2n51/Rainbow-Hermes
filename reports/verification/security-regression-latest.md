@@ -1,10 +1,10 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.4` | **Git SHA:** `7dccb274bd` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.5.5` | **Git SHA:** `5be0c97074` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5770`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5773`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -65,7 +65,7 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1037 |
+| `hermes-agent` | 1038 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 266 |
 | `hermes-desktop` | 82 |
@@ -79,11 +79,11 @@
 | `hermes-skills` | 131 |
 | `hermes-state` | 247 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1060 |
+| `hermes-tools` | 1062 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11713` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `63` | **Checked Files:** `285`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `65` | **Checked Files:** `285`

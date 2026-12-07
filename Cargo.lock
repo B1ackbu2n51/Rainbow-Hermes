@@ -2219,7 +2219,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermes-agent"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-auth"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "chrono",
  "serde",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-cli"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-desktop"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-dev-tools"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-gateway"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-installer"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "colored",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-platforms"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-plugins"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-pm"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-providers"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-skills"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-state"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-testkit"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-tools"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-tui"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "crossterm 0.28.1",
@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-types"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "chrono",
  "serde",

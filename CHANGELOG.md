@@ -3,6 +3,20 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.5] - 2026-12-07
+
+### Fixed & Improved (Live-PC-Lease Host-Dateisystem & Freigabemodus, Strict-Profil Live-Host, Hermes-Scratch im Projekt-Modus & Single-Pass JSON-Unescape)
+- **Live-PC-Lease & 1-Shot laufen auch im Strict-Profil (`crates/hermes-tools/src/sandbox.rs`, `crates/hermes-agent/src/tool_dispatch/mod.rs`):**
+  - `SandboxLimits::with_live_host_execution()` hebt für explizit vom Menschen bestätigte Live-Host-Ausführungen (Live-PC-Lease oder 1-Shot `execution_target: "live_host"`) das Sandbox-Strict-/Namespace-Gate, `windows_restricted_token`/`windows_low_integrity` und den Landlock-Projektzaun gezielt auf, sodass bestätigte Live-PC-Befehle unter `security.profile=strict` nicht mehr fälschlich mit `Fail-Closed (RH-001/RH-007)` scheitern. Job-Object-/Process-Group-Cleanup bleibt aktiv.
+- **Saubere Architektur für Sandbox vs. 1-Shot vs. Live-PC-Lease (`crates/hermes-agent/src/{tool_dispatch/mod.rs, approval.rs}`, `crates/hermes-desktop/ui/{index.html, js/{app-events.js, i18n.js}}`):**
+  - **Toolset-Berechtigungen** greifen unverändert zuerst.
+  - **Ohne Lease (Sandbox-Modus):** Alle Shell- und Dateizugriffe bleiben strikt in der Sandbox (inkl. RH-001 Manual-Floor unter Windows-`os`). `1-Shot` (`allow_live_requests`) dient gezielt für einzelne angefragte Befehle außerhalb der Sandbox mit verpflichtender roter 1-Shot-Bestätigung.
+  - **Mit manuell aktiviertem Live-PC-Lease (1–120 Min., RAM-only, nur lokale Session):** Lokale Shell-, Code- und Datei-Tools (`terminal_exec`, `execute_code`, `fs_read`, `fs_write`, `patch`, `fs_list`, `search_files`, `git_status`, `process_manage`) dürfen direkt auf dem Host-Dateisystem nach dem **aktiven Freigabemodus** (`Auto` ohne Rückfragen, `Smart` nur bei `Dangerous`, `Manuell` bei Mutationen) laufen. `permissions.blocked_paths` (inkl. kanonisierter Symlinks auf `.ssh`, `.env`, `hermes.db`, Vault, Browser-Profile), `validate_windows_unsafe_path`, Destruktiv-/OS-Credential-Store-Schutz, externe Protokoll-Grenzen und Audit-Log bleiben 100 % aktiv. `execute_code` nutzt für Live-Lease einen getrennten Kernel-Slot (`::live_host`), damit nach Lease-Ende niemals ein unisolierter Kernel im Sandbox-Modus verbleibt.
+- **Hermes-Scratch-Ordner im `sandbox_mode=project` erlaubt (`crates/hermes-tools/src/guardrails.rs`, `crates/hermes-agent/src/tool_dispatch/mod.rs`):**
+  - `GuardrailConfig::hermes_scratch_dirs()` erlaubt Lese-/Schreibzugriffe im eigenen Hermes-Scratch-Verzeichnis (`%LOCALAPPDATA%\rusty-hermes\scratch`, `$RUSTY_HERMES_HOME\scratch`, `~/.hermes/scratch`, `temp_dir/rusty-hermes-scratch`) passend zum System-Prompt, während Nachbarpfade (`hermes.db`, `vault`, `auth.json`) und alle `blocked_paths` (inkl. Symlink-Kanonisierung in allen Modi) strikt gesperrt bleiben. `fs_write` legt fehlende Elternverzeichnisse nach bestandener Guardrail-Prüfung automatisch an.
+- **Single-Pass JSON-Unescape für gekürzte Tool-Vorschauen (`crates/hermes-desktop/ui/js/app-core.js`):**
+  - `unescapeJsonStringFragment()` ersetzt verkettete `.replace(/\\n/...)`-Ketten in `formatToolArgsPreview`, `extractRawTerminalCmd` und `formatToolArgsFull`, sodass Windows-Pfade wie `C:\Users\ncorrens\...` oder Literale wie `"\n"` in gekürzten >2000-Zeichen-Payloads nicht mehr verstümmelt werden.
+
 ## [0.5.4] - 2026-12-07
 
 ### Improved & Fixed (Multi-Skill-Auto-Preload, `TimeLine13`-Tokenizer, `patch` CRLF/BOM, `search_files` Einzeldatei-Fix & `***`-Code-Guard)
