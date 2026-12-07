@@ -168,11 +168,52 @@ $binaries = @(
     @{ Src = "WebView2Loader.dll"; Dests = @("WebView2Loader.dll"); SrcDir = (Join-Path $projectRoot 'dlls\x86_64-pc-windows-msvc') }
 )
 
-# Altlast hermes.exe in Projekt-/AppData-Deployordner entfernen, damit PATH-Befehl `hermes` nicht mehr kollidiert
+# Altlast hermes.exe sowie entsperrte *.old Hot-Swap-Reste in Projekt-/AppData-Deployordner entfernen
 foreach ($legacyDir in @($projectBinDir, $appDataBinDir)) {
     $legacyCli = Join-Path $legacyDir "hermes.exe"
     if (Test-Path $legacyCli) {
         Remove-Item $legacyCli -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $legacyDir) {
+        Get-ChildItem -Path $legacyDir -Filter "*.old" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Copy-WithHotSwap {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [ConsoleColor]$OkColor = [ConsoleColor]::Green
+    )
+    try {
+        Copy-Item $Source $Destination -Force -ErrorAction Stop
+        Write-Host "  [OK] [$Tag] $Destination" -ForegroundColor $OkColor
+        return
+    } catch {
+        if (-not (Test-Path $Destination)) {
+            Write-Host "  [BUSY] [$Tag] $Destination ($($_.Exception.Message))" -ForegroundColor Yellow
+            return
+        }
+        $oldPath = "$Destination.old"
+        if (Test-Path $oldPath) {
+            Remove-Item $oldPath -Force -ErrorAction SilentlyContinue
+            if (Test-Path $oldPath) {
+                $oldPath = "$Destination.$(Get-Date -Format 'yyyyMMddHHmmss').old"
+            }
+        }
+        try {
+            Move-Item -Path $Destination -Destination $oldPath -Force -ErrorAction Stop
+            Copy-Item $Source $Destination -Force -ErrorAction Stop
+            Write-Host "  [OK][HotSwap] [$Tag] $Destination (laufende Altdatei -> $(Split-Path -Leaf $oldPath); Neustart aktiviert v$appVersion)" -ForegroundColor Cyan
+        } catch {
+            if ((Test-Path $oldPath) -and (-not (Test-Path $Destination))) {
+                Move-Item -Path $oldPath -Destination $Destination -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "  [BUSY] [$Tag] $Destination (Prozess läuft gerade)" -ForegroundColor Yellow
+        }
     }
 }
 
@@ -182,32 +223,27 @@ foreach ($b in $binaries) {
     if (Test-Path $srcPath) {
         foreach ($destName in $b.Dests) {
             $destProj = Join-Path $projectBinDir $destName
-            try {
-                Copy-Item $srcPath $destProj -Force -ErrorAction Stop
-                Write-Host "  [OK] [Projekt] $destProj" -ForegroundColor Green
-            } catch {
-                Write-Host "  [BUSY] [Projekt] $destProj (Prozess läuft gerade)" -ForegroundColor Yellow
-            }
-            
+            Copy-WithHotSwap -Source $srcPath -Destination $destProj -Tag "Projekt" -OkColor Green
+
             $destApp = Join-Path $appDataBinDir $destName
-            try {
-                Copy-Item $srcPath $destApp -Force -ErrorAction Stop
-                Write-Host "  [OK] [AppData] $destApp" -ForegroundColor Gray
-            } catch {
-                Write-Host "  [BUSY] [AppData] $destApp (Prozess läuft gerade)" -ForegroundColor Yellow
-            }
+            Copy-WithHotSwap -Source $srcPath -Destination $destApp -Tag "AppData" -OkColor Gray
         }
         if ($b.VersionedProjDest) {
             $verProj = Join-Path $projectBinDir $b.VersionedProjDest
-            try {
-                Copy-Item $srcPath $verProj -Force -ErrorAction Stop
-                Write-Host "  [OK] [Release] $verProj" -ForegroundColor Green
-            } catch {
-                Write-Host "  [BUSY] [Release] $verProj (Prozess läuft gerade)" -ForegroundColor Yellow
-            }
+            Copy-WithHotSwap -Source $srcPath -Destination $verProj -Tag "Release" -OkColor Green
         }
     } else {
         Write-Host "  [WARN] Nicht gefunden: $srcPath" -ForegroundColor DarkYellow
+    }
+}
+
+# Windows Apps & Features DisplayVersion synchron halten, falls Rusty Hermes bereits registriert ist
+$uninstallReg = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
+    Where-Object { $_.PSChildName -like "*Rusty*" -or $_.PSChildName -like "*Hermes*" }
+foreach ($regItem in $uninstallReg) {
+    $props = Get-ItemProperty $regItem.PSPath -ErrorAction SilentlyContinue
+    if ($props -and $props.InstallLocation -and ($props.InstallLocation.TrimEnd('\') -ieq $appDataBinDir.TrimEnd('\'))) {
+        Set-ItemProperty -Path $regItem.PSPath -Name "DisplayVersion" -Value $appVersion -ErrorAction SilentlyContinue
     }
 }
 

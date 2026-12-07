@@ -3,6 +3,22 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-07
+
+### Added & Improved (Minor-Meilenstein: 1M-Kontext-UX, Plain-Language-README & Hot-Swap-Deploy)
+- **1M-Kontext-Slider & optionaler VRAM-Deckel bis 1M (standardmäßig Aus) (`crates/hermes-desktop/ui/{index.html, js/{app-composer.js, app-extras.js, app-panels.js, settings-panel.js, lm-monitor-panel.js}}`):**
+  - **Context Window (`#param-input-ctx`) & Max Output Tokens (`#param-input-max-tokens`):** Slider-Standardbereich direkt auf **`1M` (`1048576`)** erweitert (skaliert bei noch größeren Modellen automatisch mit) + neue Presets **`512k`** und **`1M`** im Inferenz-Parameter-Popover.
+  - **VRAM-Deckel (`compression.max_active_tokens`):** Neuer **Slider bis `1M`** (`0`–`1048576`, Zahleneingabe bis `2M`), Live-Anzeige (`Aus` / `512k` / `1M`) und Presets **`Aus`, `64k`, `128k`, `256k`, `512k`, `1M`** im Parameter-Popover sowie im **Setup-Assistenten Schritt 5**.
+  - **Standardmäßig deaktiviert (`0` = Aus):** `WIZARD_DEFAULTS['compression.max_active_tokens']` von `'65536'` auf `'0'` umgestellt; **`⚡ Qwen4 Optimal`** (`applyKvCacheOptimalPreset`) belässt den VRAM-Deckel nun standardmäßig auf `Aus` (`0`) bzw. behält ein bereits manuell gesetztes Limit (z. B. `512k`/`1M`) unverändert bei.
+  - **Settings-Sync & LM-Monitor:** Änderungen an `compression.max_active_tokens` in den Einstellungen synchronisieren live mit dem Parameter-Slider; der LM-Monitor formatiert 1M+-Kontextlängen sauber als `1M` statt `1024k`.
+- **README für Nicht-Entwickler & KI-Einsteiger (`README.md`):**
+  - Neuer, fachjargonfreier Abschnitt **„In Plain Language (No Tech Jargon)“** direkt vor den technischen Features inkl. Navigations-Sprunglink (**Plain-Language Guide**) und einklappbarer deutscher Fassung (**„🇩🇪 Auf Deutsch — einfach erklärt“**).
+- **Windows `.old`-Hot-Swap im lokalen Deploy (`build.ps1`):**
+  - Ersetzt laufende `hermes-desktop.exe` / `rusty_hermes.exe` unter Windows beim lokalen Deploy transaktional per `.old`-Umbenennung (inkl. Bereinigung alter `.old`-Dateien und Aktualisierung der Windows-Uninstall-Registry `DisplayVersion`), statt `[BUSY]`-Altversionen stehenzulassen.
+- **UI-Tests (`crates/hermes-desktop/tests/ui_controllers_test.mjs`):** Neuer Abschnitt 49 für 1M-Slider, Presets, Wizard-Default `0` und `applyKvCacheOptimalPreset`-Verhalten.
+
+> **Meilenstein-Überblick (`v0.4.0` → `v0.5.0`):** Fasst alle seit `v0.4.0` gereiften Features zusammen — darunter den interaktiven 5-Schritte-Sicherheits- & Setup-Assistenten, Zero-Trust-Live-PC-Leases, die gemeinsame Root-Prozessstruktur (Windows Nested Job Object / Linux `PR_SET_CHILD_SUBREAPER`), KV-Cache-System-Prompt-Freeze & Fazit-Compaction mit Trigger-Banner, 5-Format-Einzel- & Chat-Export, Light-Mode-Overhaul, interaktive Begleiter-Buttons, 176-Key-DE/EN-Übersetzung sowie den vollständigen Lizenz- & Sicherheits-Audit.
+
 ## [0.4.11] - 2026-12-07
 
 ### Added & Improved (README-Haltung, Lizenz-Transparenz & DE/EN-Übersetzung)

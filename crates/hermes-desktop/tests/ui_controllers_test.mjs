@@ -916,7 +916,9 @@ function loadController(ctx, filename) {
     const capJs = fs.readFileSync(path.resolve(__dirname, '../ui/js/capabilities-panel.js'), 'utf8');
 
     assert.doesNotMatch(indexHtml, /id="param-input-ctx"[^>]*max="131072"/);
-    assert.match(indexHtml, /id="param-input-ctx"[^>]*max="262144"/);
+    assert.match(indexHtml, /id="param-input-ctx"[^>]*max="1048576"/);
+    assert.match(indexHtml, /id="param-input-max-tokens"[^>]*max="1048576"/);
+    assert.match(indexHtml, /id="param-input-max-active"[^>]*max="1048576"[^>]*value="0"/);
     assert.match(indexHtml, /id="param-number-ctx"/);
     assert.match(indexHtml, /id="btn-ctx-model-max"/);
     assert.match(indexHtml, /id="btn-header-more"/);
@@ -4171,6 +4173,74 @@ function loadController(ctx, filename) {
     assert.equal(i18nCtx.elements.get('sctx-export-txt').textContent, '📝 Export (Text .txt)');
     assert.equal(i18nCtx.elements.get('sctx-export-rtf').textContent, '📘 Export (Word / RTF)');
     assert.match(i18nCtx.elements.get('chat-input').placeholder, /^Message Hermes/);
+}
+
+// ---------------------------------------------------------------------------
+// 49. 1M Context & Max-Tokens Sliders + VRAM-Deckel (1M Slider, Default Off)
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const composerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const extrasSrc = fs.readFileSync(path.join(jsDir, 'app-extras.js'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.join(jsDir, 'settings-panel.js'), 'utf8');
+
+    // 49a. 1M sliders & presets in Parameter Popover + Setup Wizard + Settings
+    assert.match(indexHtml, /data-on-click="updateParam\('ctx', 524288\)"/);
+    assert.match(indexHtml, /data-on-click="updateParam\('ctx', 1048576\)"/);
+    assert.match(indexHtml, /id="lbl-max-active"[^>]*>Aus</);
+    assert.match(indexHtml, /id="param-input-max-active"[^>]*min="0"[^>]*max="1048576"[^>]*value="0"/);
+    assert.match(indexHtml, /id="param-number-max-active"[^>]*min="0"[^>]*max="2097152"[^>]*value="0"/);
+    assert.match(indexHtml, /data-on-click="updateParam\('max_active_tokens', 524288\)"/);
+    assert.match(indexHtml, /data-on-click="updateParam\('max_active_tokens', 1048576\)"/);
+    assert.match(extrasSrc, /'compression\.max_active_tokens':\s*'0'/);
+    assert.match(extrasSrc, /\[0,\s*65536,\s*131072,\s*262144,\s*524288,\s*1048576\]/);
+    assert.match(settingsSrc, /key:\s*'compression\.max_active_tokens'[^}]*def:\s*'0'/);
+
+    // 49b. Behavioral verification of syncMaxActiveControlsUi & applyKvCacheOptimalPreset
+    const fnStart = composerSrc.indexOf('function formatCtxBadge(');
+    const fnEnd = composerSrc.indexOf('window.applyKvCacheOptimalPreset = applyKvCacheOptimalPreset;', fnStart);
+    assert.ok(fnStart !== -1 && fnEnd > fnStart, 'app-composer.js must define context & KV-cache helpers');
+
+    const pCtx = createSandbox();
+    const ctxSlider = createFakeElement('param-input-ctx', { max: '1048576', value: '32768' });
+    const ctxNum = createFakeElement('param-number-ctx', { max: '2097152', value: '32768' });
+    const mtSlider = createFakeElement('param-input-max-tokens', { max: '1048576', value: '32768' });
+    const mtNum = createFakeElement('param-number-max-tokens', { max: '2097152', value: '32768' });
+    const maSlider = createFakeElement('param-input-max-active', { max: '1048576', value: '0' });
+    const maNum = createFakeElement('param-number-max-active', { max: '2097152', value: '0' });
+    const maLbl = createFakeElement('lbl-max-active', { innerText: 'Aus' });
+    for (const el of [ctxSlider, ctxNum, mtSlider, mtNum, maSlider, maNum, maLbl]) {
+        pCtx.elements.set(el.id, el);
+    }
+    const saved = {};
+    pCtx.sandbox.window.__configCache = {};
+    pCtx.sandbox.currentSelectedModel = '';
+    pCtx.sandbox.syncToolGroupToggle = () => {};
+    pCtx.sandbox.syncReasoningPill = () => {};
+    pCtx.sandbox.showButterbarNotice = () => {};
+    pCtx.sandbox.saveConfigField = async (k, v) => {
+        saved[k] = String(v);
+        pCtx.sandbox.window.__configCache[k] = String(v);
+    };
+    vm.runInContext(composerSrc.slice(fnStart, fnEnd), pCtx.sandbox, { filename: 'app-composer-1m.js' });
+
+    // Default: applyKvCacheOptimalPreset keeps VRAM-Deckel disabled ('0' / Aus)
+    await pCtx.sandbox.applyKvCacheOptimalPreset();
+    assert.equal(saved['compression.max_active_tokens'], '0', 'applyKvCacheOptimalPreset must default VRAM cap to 0 (Off)');
+    assert.equal(maSlider.value, '0');
+    assert.equal(maNum.value, '0');
+    assert.equal(maLbl.innerText, 'Aus');
+
+    // Explicit 1M VRAM cap via updateParam & preserved by applyKvCacheOptimalPreset
+    pCtx.sandbox.updateParam('max_active_tokens', 1048576);
+    assert.equal(saved['compression.max_active_tokens'], '1048576');
+    assert.equal(maSlider.value, '1048576');
+    assert.equal(maNum.value, '1048576');
+    assert.equal(maLbl.innerText, '1M');
+
+    await pCtx.sandbox.applyKvCacheOptimalPreset();
+    assert.equal(saved['compression.max_active_tokens'], '1048576', 'applyKvCacheOptimalPreset must preserve explicit 1M VRAM cap');
+    assert.equal(maLbl.innerText, '1M');
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

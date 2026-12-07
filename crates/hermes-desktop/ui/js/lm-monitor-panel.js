@@ -740,11 +740,16 @@
             </tr>`;
         }).join('');
 
+        const fmtCtxTok = (n) => {
+            const v = Number(n || 0);
+            if (!v) return '';
+            return v >= 1048576 ? `${(v / 1048576).toFixed(2).replace(/\.?0+$/, '')}M` : `${Math.round(v / 1024)}k`;
+        };
         const modelDetailRows = modelsDetail.map(md => {
             const loaded = md.state === 'loaded';
             const ctxStr = md.loaded_context_length
-                ? `${Math.round(md.loaded_context_length / 1024)}k${md.max_context_length ? ' / ' + Math.round(md.max_context_length / 1024) + 'k' : ''}`
-                : (md.max_context_length ? Math.round(md.max_context_length / 1024) + 'k' : '–');
+                ? `${fmtCtxTok(md.loaded_context_length)}${md.max_context_length ? ' / ' + fmtCtxTok(md.max_context_length) : ''}`
+                : (md.max_context_length ? fmtCtxTok(md.max_context_length) : '–');
             return `<tr>
                 <td style="padding:0.3rem 0.45rem; font-family:monospace; font-size:0.71rem; max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(md.id)}">${esc(md.id)}</td>
                 <td style="padding:0.3rem 0.45rem; font-size:0.71rem;">${esc(md.arch || '–')}</td>

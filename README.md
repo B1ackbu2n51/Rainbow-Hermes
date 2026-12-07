@@ -5,6 +5,7 @@
 # Rainbow Hermes (Rusty Hermes) ☤
 
 <p align="center">
+  <a href="#in-plain-language-no-tech-jargon">Plain-Language Guide</a> |
   <a href="#features">Features</a> |
   <a href="#quick-install">Quick Install</a> |
   <a href="#what-the-installer-ships">Installer Scope</a> |
@@ -15,7 +16,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.11-blue?style=for-the-badge" alt="Version v0.4.11"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.5.0-blue?style=for-the-badge" alt="Version v0.5.0"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
@@ -28,6 +29,37 @@ It implements persistent **Memory Learning** (`MEMORY.md`/`USER.md` with atomic 
 Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **managed local GGUF models**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `rusty_hermes model` or directly in the Desktop UI — no code changes, no lock-in.
 
 > **Philosophy — Humanist Values & a Healthy Dose of *German Paranoia*:** While some post-trained US models and cloud-first agent stacks come pre-seasoned with Silicon Valley *"American values"* (looking at you with a wink, Nous Labs model post-training — huge respect for the MIT-licensed upstream agent, though!), **Rainbow Hermes** is built around **humanist values**, strict **user sovereignty**, and a healthy dose of ***German Paranoia*** regarding **Datenschutz (privacy) and security**: zero silent telemetry, auto-update pings disabled by default, local-first double-redacted diagnostics, honest OS-kernel sandbox boundaries (with loud warnings where Windows doesn't isolate filesystems), CLI-locked security toggles that a prompt or compromised WebView can never soften, and full model freedom so *you* decide which local or open weights run on your machine.
+
+---
+
+## In Plain Language (No Tech Jargon)
+
+Not a programmer or AI researcher? Here is what **Rainbow Hermes** actually is and why you might like it:
+
+- **Your private AI assistant — living on *your* computer:** Instead of locking your notes, files, and conversations into one big tech company's website, Rainbow Hermes is a fast desktop app for Windows and Linux that runs right on your PC.
+- **You pick the brain — no subscription trap:** You can run **100% free, private AI models directly on your own computer** (so your words never even leave your room), or connect any cloud AI service you already use (like OpenAI, Anthropic Claude, Google Gemini, and dozens more) and switch anytime with two clicks.
+- **Actually helps with everyday work:** Beyond chatting, Rainbow Hermes can search and summarize your documents, look things up on the web, draft texts and **export single answers or whole chats** as Word-compatible documents (`.rtf`), web pages (`.html`), plain text (`.txt`), or Markdown, listen to your microphone and read answers out loud, remember your preferences across conversations, and even reply to you on **Telegram, Signal, WhatsApp, Discord, Slack, or Email**. Oh — and if you like, an interactive little desktop cat sits in the corner of your screen to keep you company.
+- **Built with humanist values & *German Paranoia* about privacy:**
+  - **No spying, no phone-home:** Rainbow Hermes does not track you, does not send hidden usage statistics, and never quietly uploads your data.
+  - **Safety glass around risky actions:** Before touching important files or running actions on your real PC, it asks your permission first and puts untrusted web pages behind an extra safety shield so hidden tricks on websites cannot hijack your assistant.
+  - **Honest security, no hype:** When a safety feature has limits (for example on Windows without extra isolation), the app tells you plainly instead of pretending everything is magic.
+- **Easy to start — no coding needed:** Download the single installer from [Releases](https://github.com/B1ackbu2n51/Rainbow-Hermes/releases), double-click it, and follow the friendly 5-step setup wizard (available in German and English).
+
+<details>
+<summary><strong>🇩🇪 Auf Deutsch — einfach erklärt (ohne Fachchinesisch)</strong></summary>
+
+Du bist kein Entwickler und kein KI-Spezialist? Kein Problem — kurz gesagt ist **Rainbow Hermes** das hier:
+
+- **Dein eigener, privater KI-Assistent auf deinem Computer:** Statt deine Texte, Dateien und Fragen bei einem einzelnen Cloud-Konzern abzuladen, läuft Rainbow Hermes als schnelles Programm direkt auf deinem Windows- oder Linux-PC.
+- **Du wählst das „Gehirn“ selbst — kein Abo-Zwang:** Du kannst **komplett kostenlose, lokale KI-Modelle direkt auf deinem eigenen Rechner** nutzen (dann verlässt kein einziges Wort dein Zimmer) — oder jeden Cloud-Anbieter verbinden, dem du vertraust, und jederzeit mit zwei Klicks wechseln.
+- **Hilft wirklich im Alltag:** Rainbow Hermes kann nicht nur chatten, sondern auch deine Dateien durchsuchen, im Web recherchieren, Texte schreiben und **einzelne Antworten oder ganze Chats** direkt für Word (`.rtf`), als Webseite (`.html`), Textdatei (`.txt`) oder Markdown speichern. Es hört auf Wunsch per Mikrofon zu, liest Antworten vor, merkt sich deine Vorlieben über mehrere Gespräche hinweg und ist sogar über **Telegram, Signal, WhatsApp, Discord, Slack oder E-Mail** erreichbar. Wer mag, kann sich außerdem eine kleine interaktive Desktop-Katze in die Ecke holen.
+- **Humanistische Werte & eine gesunde Portion *German Paranoia* beim Datenschutz:**
+  - **Kein Ausspionieren:** Keine versteckte Telemetrie, kein heimliches „Nach-Hause-Telefonieren“, keine automatischen Hintergrund-Pings.
+  - **Du behältst immer das letzte Wort:** Bevor das Programm echte Änderungen auf deinem PC vornimmt, fragt es um Erlaubnis — und prüft fremde Webseiten extra, damit versteckte Tricks aus dem Internet deinen Assistenten nicht austricksen können.
+  - **Ehrlich statt Marketing-Blabla:** Wo Schutzgrenzen liegen (z. B. unter Windows ohne zusätzliche Abschottung), sagt dir das Programm das offen ins Gesicht.
+- **Einfach loslegen — ganz ohne Programmierkenntnisse:** Einfach den Installer aus den [Releases](https://github.com/B1ackbu2n51/Rainbow-Hermes/releases) herunterladen, starten und dem 5-Schritte-Einrichtungsassistenten folgen (auf Deutsch und Englisch).
+
+</details>
 
 ---
 
@@ -54,22 +86,22 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.4.11.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.5.0.exe`** from the latest Release.
 2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --with-prompt-guard --prompt-guard-fail-closed`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), includes a **Guided Security & Sandbox Setup Wizard** (detects WSL2/`bwrap`, Docker/Podman, and Prompt Guard 2; offers one-click WSL2 `bubblewrap` setup, Fail-Closed Prompt Guard, and Strict Profile hardening), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.4.11
-./hermes-installer-linux-x86_64-v0.4.11            # interactive CLI (guided Security Setup, Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.5.0
+./hermes-installer-linux-x86_64-v0.5.0            # interactive CLI (guided Security Setup, Prompt Guard 2 & optional tools)
 # or unattended with Prompt Guard 2 (86m | 22m | both) & Security Hardening:
-./hermes-installer-linux-x86_64-v0.4.11 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
+./hermes-installer-linux-x86_64-v0.5.0 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.4.11_amd64.deb
+sudo apt install ./rusty-hermes_0.5.0_amd64.deb
 ```
 
 ### What the Installer Ships
@@ -92,7 +124,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.4.11.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.5.0.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -205,7 +237,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.11` down to `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.5.0` down to `v0.1.0`) |
 | [`docs/BUILD_SCRIPTS.md`](docs/BUILD_SCRIPTS.md) | Complete reference for `build-all.ps1`, `build.ps1`, `build-linux.ps1`, `bump-version.ps1`, variants, signing &amp; troubleshooting |
 | [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated Security Regression, `unsafe` Inventory &amp; Unified Test Counts (JSON + Markdown) |
 | [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md) | `v0.4.0` `unsafe` Audit Inventory, 6 Fixed UB/Soundness Findings &amp; Remaining FFI Audit Scope |

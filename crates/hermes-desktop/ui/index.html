@@ -75,7 +75,7 @@
                         <span>🎛️</span>
                         <span class="hdr-label-opt">Parameter</span>
                     </button>
-                    <div class="popover-card" id="popover-params" style="top:36px; left:0; min-width:270px;">
+                    <div class="popover-card" id="popover-params" style="top:36px; left:0; min-width:295px;">
                         <div style="font-weight:700; font-size:0.85rem; margin-bottom:0.75rem; color:var(--accent);">Inferenz-Parameter</div>
                         <div style="margin-bottom:0.6rem;">
                             <div style="display:flex; justify-content:space-between; font-size:0.75rem; margin-bottom:0.2rem;">
@@ -98,14 +98,16 @@
                                 </span>
                             </div>
                             <div style="display:flex; gap:0.35rem; align-items:center; margin-bottom:0.35rem;">
-                                <input type="range" id="param-input-ctx" class="input-range" min="4096" max="262144" step="4096" value="32768" data-on-input="updateParam('ctx', this.value)" style="flex:1; min-width:0;">
-                                <input type="number" id="param-number-ctx" min="1024" max="2097152" step="1024" value="32768" data-on-change="updateParam('ctx', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Exaktes Context Window in Tokens">
+                                <input type="range" id="param-input-ctx" class="input-range" min="4096" max="1048576" step="4096" value="32768" data-on-input="updateParam('ctx', this.value)" style="flex:1; min-width:0;">
+                                <input type="number" id="param-number-ctx" min="1024" max="2097152" step="1024" value="32768" data-on-change="updateParam('ctx', this.value)" style="width:78px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Exaktes Context Window in Tokens">
                             </div>
                             <div id="param-ctx-presets" style="display:flex; flex-wrap:wrap; gap:0.25rem;">
                                 <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 32768)">32k</button>
                                 <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 65536)">64k</button>
                                 <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 131072)">128k</button>
                                 <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 262144)">256k</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 524288)">512k</button>
+                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 1048576)">1M</button>
                                 <button type="button" class="btn-outline" id="btn-ctx-model-max" style="padding:1px 6px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyActiveModelMaxContext()" title="Maximales Context Window des aktuellen Modells übernehmen">⚡ Modell-Max</button>
                             </div>
                         </div>
@@ -121,8 +123,8 @@
                                 </span>
                             </div>
                             <div style="display:flex; gap:0.35rem; align-items:center;">
-                                <input type="range" id="param-input-max-tokens" class="input-range" min="1024" max="262144" step="1024" value="32768" data-on-input="updateParam('max_tokens', this.value)" style="flex:1; min-width:0;">
-                                <input type="number" id="param-number-max-tokens" min="256" max="2097152" step="512" value="32768" data-on-change="updateParam('max_tokens', this.value)" style="width:74px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Maximale Ausgabe-Tokens pro Turn (agent.max_tokens)">
+                                <input type="range" id="param-input-max-tokens" class="input-range" min="1024" max="1048576" step="1024" value="32768" data-on-input="updateParam('max_tokens', this.value)" style="flex:1; min-width:0;">
+                                <input type="number" id="param-number-max-tokens" min="256" max="2097152" step="512" value="32768" data-on-change="updateParam('max_tokens', this.value)" style="width:78px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Maximale Ausgabe-Tokens pro Turn (agent.max_tokens)">
                             </div>
                         </div>
                         <div>
@@ -137,18 +139,24 @@
                         <div style="margin-top:0.55rem; padding-top:0.5rem; border-top:1px dashed var(--border); display:flex; flex-direction:column; gap:0.45rem;">
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
                                 <span style="font-weight:700; font-size:0.74rem; color:var(--accent);">⚡ KV-Cache &amp; Prompt-Caching</span>
-                                <button type="button" class="btn-outline" style="padding:1px 7px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyKvCacheOptimalPreset()" title="Aktiviert System-Prompt-Freeze, KV-Affinität, Reasoning-Echo (auto) &amp; Fazit-Compaction (setzt 64k VRAM-Deckel nur, falls noch kein größeres Limit/Aus bei >=256k aktiv ist)">⚡ Qwen4 Optimal</button>
+                                <button type="button" class="btn-outline" style="padding:1px 7px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyKvCacheOptimalPreset()" title="Aktiviert System-Prompt-Freeze, KV-Affinität, Reasoning-Echo (auto) &amp; Fazit-Compaction (VRAM-Deckel bleibt standardmäßig Aus bzw. unverändert)">⚡ Qwen4 Optimal</button>
                             </div>
                             <div>
-                                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.72rem; margin-bottom:0.2rem;">
-                                    <span title="Begrenzt aktive Tokens vor Compaction (verhindert VRAM→RAM-Einbruch bei 1M-Modellen)">VRAM-Deckel (max_active):</span>
-                                    <input type="number" id="param-number-max-active" min="0" max="1048576" step="8192" value="0" data-on-change="updateParam('max_active_tokens', this.value)" style="width:74px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.72rem; margin-bottom:0.25rem; gap:0.4rem;">
+                                    <span title="Optionales Limit aktiver Tokens vor Compaction (0 = Aus, Standard)">VRAM-Deckel (max_active):</span>
+                                    <strong id="lbl-max-active" style="font-size:0.72rem;">Aus</strong>
                                 </div>
-                                <div style="display:flex; flex-wrap:wrap; gap:0.22rem;">
+                                <div style="display:flex; gap:0.35rem; align-items:center; margin-bottom:0.3rem;">
+                                    <input type="range" id="param-input-max-active" class="input-range" min="0" max="1048576" step="8192" value="0" data-on-input="updateParam('max_active_tokens', this.value)" style="flex:1; min-width:0;" title="Optionaler VRAM-Deckel (0 = Aus, bis 1M Tokens)">
+                                    <input type="number" id="param-number-max-active" min="0" max="2097152" step="8192" value="0" data-on-change="updateParam('max_active_tokens', this.value)" style="width:78px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
+                                </div>
+                                <div id="param-max-active-presets" style="display:flex; flex-wrap:wrap; gap:0.22rem;">
                                     <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 0)">Aus</button>
                                     <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 65536)">64k</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 98304)">96k</button>
                                     <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 131072)">128k</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 262144)">256k</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 524288)">512k</button>
+                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 1048576)">1M</button>
                                 </div>
                             </div>
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">

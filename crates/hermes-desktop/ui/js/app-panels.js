@@ -728,6 +728,8 @@
                 }
             } else if (key === 'agent.max_tokens' || key === 'agent.max_tokens_sync_context') {
                 syncContextControlsUi();
+            } else if (key === 'compression.max_active_tokens') {
+                if (typeof syncMaxActiveControlsUi === 'function') syncMaxActiveControlsUi(Number(val) || 0);
             } else if (key === 'agent.temperature') {
                 const tEl = document.getElementById("param-input-temp");
                 const tLbl = document.getElementById("lbl-temp");

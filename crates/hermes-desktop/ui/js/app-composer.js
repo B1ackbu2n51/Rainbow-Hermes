@@ -2672,7 +2672,7 @@
             const mLbl = document.getElementById('lbl-ctx-model-max');
             const maxBtn = document.getElementById('btn-ctx-model-max');
 
-            const sliderMax = Math.max(262144, detectedMax, ctxVal);
+            const sliderMax = Math.max(1048576, detectedMax, ctxVal);
             if (cEl) {
                 cEl.max = String(sliderMax);
                 cEl.value = String(ctxVal);
@@ -2718,6 +2718,7 @@
                 mtNum.value = String(maxTokensVal);
             }
             if (mtLbl) mtLbl.innerText = formatCtxBadge(maxTokensVal);
+            syncMaxActiveControlsUi(undefined, sliderMax);
 
             const curTab = typeof chatTabs !== 'undefined' ? chatTabs[activeChatTabIndex] : null;
             if (window.HermesStatusMetrics) {
@@ -2739,6 +2740,28 @@
             syncContextControlsUi();
         }
 
+        function syncMaxActiveControlsUi(explicitVal, minSliderMax) {
+            const cfg = window.__configCache || {};
+            const rawVal = explicitVal !== undefined ? explicitVal : (cfg['compression.max_active_tokens'] ?? 0);
+            const ma = Math.max(0, Math.round(Number(rawVal) || 0));
+            const ctxSliderMax = Number(document.getElementById('param-input-ctx')?.max || 1048576);
+            const maSliderMax = Math.max(1048576, Number(minSliderMax || 0), ctxSliderMax, ma);
+            const sliderEl = document.getElementById('param-input-max-active');
+            const numEl = document.getElementById('param-number-max-active');
+            const lblEl = document.getElementById('lbl-max-active');
+            if (sliderEl) {
+                sliderEl.max = String(maSliderMax);
+                sliderEl.value = String(ma);
+            }
+            if (numEl) {
+                numEl.max = String(Math.max(2097152, maSliderMax));
+                numEl.value = String(ma);
+            }
+            if (lblEl) {
+                lblEl.innerText = ma > 0 ? formatCtxBadge(ma) : 'Aus';
+            }
+        }
+
         function applyActiveModelMaxContext() {
             const info = getDetectedModelContextInfo(currentSelectedModel);
             const maxCtx = info ? Number(info.max_context_length || info.loaded_context_length || 0) : 0;
@@ -2746,7 +2769,7 @@
                 updateParam('ctx', maxCtx);
                 showButterbarNotice(`✔ Context Window auf Modell-Maximum gesetzt: ${formatCtxBadge(maxCtx)} (${maxCtx.toLocaleString()} Tokens)`);
             } else {
-                const sliderMax = Number(document.getElementById('param-input-ctx')?.max || 262144);
+                const sliderMax = Number(document.getElementById('param-input-ctx')?.max || 1048576);
                 updateParam('ctx', sliderMax);
                 showButterbarNotice(`⚡ Kein explizites Modell-Maximum gemeldet — auf ${formatCtxBadge(sliderMax)} gesetzt`);
             }
@@ -2778,11 +2801,8 @@
             syncReasoningPill(reasVal);
 
             // KV-Cache & Prompt-Caching Controls im Parameter-Popover synchronisieren
-            const maxActEl = document.getElementById('param-number-max-active');
-            if (maxActEl) {
-                const ma = Math.max(0, Number(c['compression.max_active_tokens'] ?? 0) || 0);
-                maxActEl.value = String(ma);
-            }
+            const ma = Math.max(0, Number(c['compression.max_active_tokens'] ?? 0) || 0);
+            syncMaxActiveControlsUi(ma);
             const kvSlotsEl = document.getElementById('param-number-kv-slots');
             if (kvSlotsEl) {
                 const sl = Math.max(1, Math.min(16, Number(c['agent.kv_slots'] ?? 1) || 1));
@@ -2850,8 +2870,7 @@
                 saveConfigField('display.group_tool_calls', boolVal);
             } else if (param === 'max_active_tokens') {
                 const parsed = Math.max(0, Math.round(Number(val) || 0));
-                const inp = document.getElementById('param-number-max-active');
-                if (inp) inp.value = String(parsed);
+                syncMaxActiveControlsUi(parsed);
                 saveConfigField('compression.max_active_tokens', String(parsed));
             } else if (param === 'kv_slots') {
                 const parsed = Math.max(1, Math.min(16, Math.round(Number(val) || 1)));
@@ -2871,18 +2890,12 @@
 
         async function applyKvCacheOptimalPreset() {
             const cfg = window.__configCache || {};
-            const curCapRaw = cfg['compression.max_active_tokens'];
-            const curCap = Number(curCapRaw);
-            const curCtx = Number(cfg['compression.context_length'] || cfg['model_context_length'] || 0);
-            let nextCap = '65536';
-            let capLabel = '64k VRAM-Deckel';
-            if (Number.isFinite(curCap) && curCap > 65536) {
-                nextCap = String(Math.round(curCap));
-                capLabel = `${Math.round(curCap / 1024)}k VRAM-Deckel beibehalten`;
-            } else if (String(curCapRaw ?? '').trim() === '0' && Number.isFinite(curCtx) && curCtx >= 262144) {
-                nextCap = '0';
-                capLabel = 'VRAM-Deckel Aus beibehalten';
-            }
+            const curCap = Number(cfg['compression.max_active_tokens'] ?? 0);
+            const hasExplicitCap = Number.isFinite(curCap) && curCap > 0;
+            const nextCap = hasExplicitCap ? String(Math.round(curCap)) : '0';
+            const capLabel = hasExplicitCap
+                ? `${formatCtxBadge(curCap)} VRAM-Deckel beibehalten`
+                : 'VRAM-Deckel Aus (Standard)';
             const updates = [
                 ['agent.freeze_session_system_prompt', 'true'],
                 ['agent.kv_cache_affinity', 'true'],

@@ -1509,7 +1509,7 @@ const WIZARD_DEFAULTS = {
     'agent.kv_slots': '1',
     'compression.enabled': 'true',
     'compression.mode': 'fazit',
-    'compression.max_active_tokens': '65536',
+    'compression.max_active_tokens': '0',
     'agent.reasoning_effort': 'medium',
     'memory.memory_enabled': 'true',
     'memory.auto_extract': 'true',
@@ -2018,15 +2018,18 @@ function wizardRenderStepContent(stepIdx, readiness) {
                     <option value="checkpoint" ${compMode === 'checkpoint' ? 'selected' : ''}>checkpoint (Klassisch)</option>
                 </select>
             </div>
-            <div class="wizard-row">
+            <div class="wizard-row" style="align-items:flex-start;">
                 <div class="wizard-row-col">
-                    <div class="wizard-label">VRAM-Schutzdeckel (<code>compression.max_active_tokens</code>)</div>
-                    <div class="wizard-hint">Begrenzt aktive Tokens bei 1M-Modellen, damit der KV-Cache lokal im VRAM bleibt (0 = Aus).</div>
-                    <div class="wizard-chip-row" style="margin-top:0.25rem;">
-                        ${[0, 32768, 65536, 98304, 131072].map((n) => `<button type="button" class="wizard-chip ${maxTok === n ? 'active' : ''}" data-max-tok="${n}" data-on-click="wizardSetMaxTokens(this.dataset.maxTok)">${n === 0 ? 'Aus (0)' : `${Math.round(n / 1024)}k${n === 65536 ? ' ★' : ''}`}</button>`).join('')}
+                    <div class="wizard-label">VRAM-Schutzdeckel (<code>compression.max_active_tokens</code>) — <strong id="wizard-max-active-lbl">${maxTok > 0 ? (maxTok >= 1048576 ? `${(maxTok / 1048576).toFixed(2).replace(/\.?0+$/, '')}M` : `${Math.round(maxTok / 1024)}k`) : 'Aus'}</strong></div>
+                    <div class="wizard-hint">Optionales Limit aktiver Tokens bis 1M+ (standardmäßig deaktiviert: 0 = Aus).</div>
+                    <div style="display:flex; align-items:center; gap:0.5rem; margin-top:0.3rem;">
+                        <input type="range" min="0" max="${Math.max(1048576, maxTok)}" step="8192" class="input-range" style="flex:1; min-width:140px;" value="${wizardEscAttr(maxTok)}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
+                        <input type="number" min="0" max="2097152" step="8192" class="input-text" style="width:115px;" value="${wizardEscAttr(wizardVal('compression.max_active_tokens'))}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
+                    </div>
+                    <div class="wizard-chip-row" style="margin-top:0.3rem;">
+                        ${[0, 65536, 131072, 262144, 524288, 1048576].map((n) => `<button type="button" class="wizard-chip ${maxTok === n ? 'active' : ''}" data-max-tok="${n}" data-on-click="wizardSetMaxTokens(this.dataset.maxTok)">${n === 0 ? 'Aus (0) ★' : (n >= 1048576 ? '1M' : `${Math.round(n / 1024)}k`)}</button>`).join('')}
                     </div>
                 </div>
-                <input type="number" min="0" step="4096" class="input-text" style="width:115px;" value="${wizardEscAttr(wizardVal('compression.max_active_tokens'))}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
             </div>
             <div class="wizard-row">
                 <div class="wizard-row-col">
@@ -2148,6 +2151,11 @@ function wizardHandleControl(el) {
         bodyEl.querySelectorAll(`[data-wiz-key="${key}"]`).forEach((peer) => {
             if (peer !== el && peer.value !== val) peer.value = val;
         });
+        if (key === 'compression.max_active_tokens') {
+            const lbl = document.getElementById('wizard-max-active-lbl');
+            const n = Math.max(0, Math.round(Number(val) || 0));
+            if (lbl) lbl.textContent = n > 0 ? (n >= 1048576 ? `${(n / 1048576).toFixed(2).replace(/\.?0+$/, '')}M` : `${Math.round(n / 1024)}k`) : 'Aus';
+        }
     }
     const dirtyEl = document.getElementById('onboarding-dirty-hint');
     if (dirtyEl) {
