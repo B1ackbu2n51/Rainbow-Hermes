@@ -4249,4 +4249,166 @@ function loadController(ctx, filename) {
     assert.match(metricsSrc, /Auto-Kompression: ab/);
 }
 
+// ---------------------------------------------------------------------------
+// 50. Light-Mode Codeblock Contrast, Live Chat Refresh Race Fix & Full Extensible DE/EN Settings i18n
+// ---------------------------------------------------------------------------
+{
+    const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    const composerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const panelsSrc = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const streamSrc = fs.readFileSync(path.join(jsDir, 'chat-stream.js'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+    // 50a. Light-mode code block contrast (streaming + plain-text/ASCII diagrams + diff + preview)
+    assert.match(cssSrc, /\.md-content pre\s*\{[^}]*background:\s*#0d1117[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.md-content pre code\s*\{[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.codeblock-wrap\s*\{[^}]*background:\s*#0d1117[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.codeblock-wrap pre\s*\{[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.codeblock-wrap pre code\s*\{[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.codeblock-bar\s*\{[^}]*color:\s*#cbd5e1/);
+    assert.match(cssSrc, /\.codeblock-copy\s*\{[^}]*color:\s*#e2e8f0/);
+    assert.match(cssSrc, /\.hermes-inline-preview-code\s*\{[^}]*color:\s*#e6edf3/);
+    assert.match(cssSrc, /\.h-diff-code\s*\{[^}]*background:\s*#0b1120[^}]*color:\s*#e2e8f0/);
+
+    // 50b. Live chat update & export/reload race protections
+    assert.match(composerSrc, /curTab\._loadSeq\s*=\s*\(curTab\._loadSeq\s*\|\|\s*0\)\s*\+\s*1;[\s\S]{0,450}renderActiveTabMessages\(\{\s*forceBottom:\s*true\s*\}\)/);
+    assert.match(composerSrc, /window\.__deferredStreamTimer\s*=\s*setTimeout/);
+    assert.match(panelsSrc, /function showButterbarNotice[\s\S]{0,650}wasAtBottom/);
+    const finalizePos = streamSrc.indexOf("if (typeof c.onFinalize === 'function') c.onFinalize(data);");
+    const turnStopPos = streamSrc.indexOf("if (typeof c.setTurnRunning === 'function') c.setTurnRunning(false, { aborted: !!data.aborted });");
+    assert.ok(finalizePos !== -1 && turnStopPos !== -1 && finalizePos < turnStopPos, 'onFinalize must run before setTurnRunning(false) so queue drain cannot race finalization');
+
+    // Behavioral test: reloadActiveTabMessages never clobbers active stream or stale _loadSeq
+    const rCtx = createSandbox();
+    rCtx.sandbox.__HERMES_AUX_WIN = true;
+    let fetchResolve = null;
+    let fetchCalls = 0;
+    let renderCalls = 0;
+    const activeTab = {
+        sessionId: 'sess-large',
+        messages: [
+            { role: 'user', text: 'Turn 1', rowId: 10 },
+            { role: 'assistant', text: 'Live delta...', streaming: true },
+        ],
+        loadedFromDb: true,
+        _loadSeq: 1,
+    };
+    rCtx.sandbox.API_BASE = '';
+    rCtx.sandbox.chatTabs = [activeTab];
+    rCtx.sandbox.activeChatTabIndex = 0;
+    rCtx.sandbox.CHAT_RENDER_WINDOW_SIZE = 40;
+    rCtx.sandbox.loadTurnMetaCache = () => ({});
+    rCtx.sandbox.syncTabTurnMetaCache = () => {};
+    rCtx.sandbox.renderActiveTabMessages = () => { renderCalls++; };
+    rCtx.sandbox.renderSplitView = () => {};
+    rCtx.sandbox.window.HermesChatStream = {
+        isStreamActive: () => true,
+        normalizeSessionMessages: (m) => m,
+        computeReloadFingerprint: (m) => String(m.length),
+    };
+    rCtx.sandbox.fetch = () => {
+        fetchCalls++;
+        return new Promise((resolve) => {
+            fetchResolve = () => resolve({
+                json: async () => ({ ok: true, messages: [{ role: 'user', text: 'OLD DB SNAPSHOT', rowId: 1 }] }),
+            });
+        });
+    };
+    loadController(rCtx, 'i18n.js');
+    loadController(rCtx, 'app-extras.js');
+
+    // Guard 1: Active stream prevents reload fetch completely
+    rCtx.sandbox.reloadActiveTabMessages('sess-large');
+    assert.equal(fetchCalls, 0, 'reloadActiveTabMessages must skip while stream is active');
+
+    // Guard 2: Stale in-flight fetch discarded after _loadSeq increments (new message sent mid-fetch)
+    activeTab.messages[1].streaming = false;
+    rCtx.sandbox.window.HermesChatStream.isStreamActive = () => false;
+    rCtx.sandbox.reloadActiveTabMessages('sess-large');
+    assert.equal(fetchCalls, 1, 'reloadActiveTabMessages should fetch when idle');
+    activeTab._loadSeq += 1;
+    activeTab.messages.push({ role: 'user', text: 'Turn 2 sent while Turn 1 reload was in flight' });
+    fetchResolve();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(activeTab.messages.length, 3, 'stale /messages response must NOT overwrite newly sent Turn 2 message');
+    assert.equal(renderCalls, 0, 'stale /messages response must NOT trigger DOM rebuild');
+
+    // 50c. Full DE/EN UI & Settings i18n completeness + extensible multi-language registry
+    assert.match(indexHtml, /<script src="\/js\/i18n-settings\.js"><\/script>/);
+    const iCtx = createSandbox();
+    iCtx.sandbox.__HERMES_AUX_WIN = true;
+    iCtx.sandbox.showButterbarNotice = () => {};
+    iCtx.sandbox.updateForkProvenanceBanner = () => {};
+    loadController(iCtx, 'i18n.js');
+    loadController(iCtx, 'i18n-settings.js');
+    loadController(iCtx, 'settings-panel.js');
+    loadController(iCtx, 'app-extras.js');
+
+    const deKeys = Object.keys(iCtx.sandbox.window.HERMES_I18N.de);
+    const enKeys = Object.keys(iCtx.sandbox.window.HERMES_I18N.en);
+    assert.deepEqual(deKeys.slice().sort(), enKeys.slice().sort(), 'i18n.js DE and EN key sets must remain strictly identical');
+    assert.ok(deKeys.length >= 300, `expected >= 300 DE/EN UI shell keys, got ${deKeys.length}`);
+
+    const settingsI18n = iCtx.sandbox.window.HERMES_SETTINGS_I18N;
+    const secsDe = iCtx.sandbox.createSettingsSections(22, 'de');
+    const secsEn = iCtx.sandbox.createSettingsSections(22, 'en');
+    assert.equal(secsDe.length, secsEn.length, 'DE and EN settings section counts must match');
+    assert.ok(secsDe.length >= 18, `expected >= 18 settings sections, got ${secsDe.length}`);
+
+    let checkedFields = 0;
+    for (let si = 0; si < secsDe.length; si++) {
+        const sd = secsDe[si];
+        const se = secsEn[si];
+        assert.ok(sd.title && se.title, `section ${sd.id} must have DE & EN titles`);
+        assert.ok(settingsI18n.de.sections[sd.id], `missing DE section translation for ${sd.id}`);
+        assert.ok(settingsI18n.en.sections[sd.id], `missing EN section translation for ${sd.id}`);
+        for (let pi = 0; pi < sd.subpages.length; pi++) {
+            const pd = sd.subpages[pi];
+            const pe = se.subpages[pi];
+            const subKey = `${sd.id}.${pd.id}`;
+            assert.ok(settingsI18n.de.subpages[subKey], `missing DE subpage translation for ${subKey}`);
+            assert.ok(settingsI18n.en.subpages[subKey], `missing EN subpage translation for ${subKey}`);
+            assert.ok(pd.title && pe.title, `subpage ${subKey} must have non-empty DE & EN titles`);
+            if (Array.isArray(pd.fields)) {
+                for (let fi = 0; fi < pd.fields.length; fi++) {
+                    const fd = pd.fields[fi];
+                    const fe = pe.fields[fi];
+                    assert.ok(settingsI18n.de.fields[fd.key], `missing DE field translation for ${fd.key}`);
+                    assert.ok(settingsI18n.en.fields[fd.key], `missing EN field translation for ${fd.key}`);
+                    assert.ok(fd.label && fd.hint && fe.label && fe.hint, `field ${fd.key} must have non-empty label/hint in DE & EN`);
+                    checkedFields++;
+                }
+            }
+        }
+    }
+    assert.ok(checkedFields >= 100, `expected >= 100 translated settings fields, got ${checkedFields}`);
+
+    // Stored select values stay backward-compatible while display optionLabels translate
+    const permSecEn = secsEn.find((s) => s.id === 'permissions');
+    const approvalFieldEn = permSecEn.subpages.find((p) => p.id === 'approvals').fields.find((f) => f.key === 'permissions.approval_mode');
+    assert.ok(approvalFieldEn.options.includes('smart (kritische Aktionen)'), 'stored SQLite option value must remain backward-compatible');
+    assert.equal(approvalFieldEn.optionLabels['smart (kritische Aktionen)'], 'Smart (critical actions)');
+
+    // Security Fail-Closed badge localizes to DE & EN
+    const fcDe = iCtx.sandbox.HermesSecuritySettings.formatFailClosedBadge({ 'security.profile': 'strict' }, 'de');
+    const fcEn = iCtx.sandbox.HermesSecuritySettings.formatFailClosedBadge({ 'security.profile': 'strict' }, 'en');
+    assert.match(fcDe.text, /Effektiv: Fail-Closed AKTIV/);
+    assert.match(fcEn.text, /Effective: Fail-Closed ACTIVE/);
+
+    // Future language extensibility (registerHermesLocale + registerHermesSettingsLocale + cycleLang)
+    assert.equal(iCtx.sandbox.window.registerHermesLocale('fr', { name: 'Français', nativeName: 'Français', badge: 'FR' }, { rail_settings: 'Paramètres' }), true);
+    assert.equal(iCtx.sandbox.window.registerHermesSettingsLocale('fr', { sections: { model: 'Modèle' } }), true);
+    assert.equal(iCtx.sandbox.window.hermesTranslate('fr', 'rail_settings'), 'Paramètres');
+    const secsFr = iCtx.sandbox.createSettingsSections(22, 'fr');
+    assert.equal(secsFr.find((s) => s.id === 'model').title, 'Modèle');
+    iCtx.sandbox.setLanguage('de', { persistConfig: false, notify: false });
+    assert.equal(iCtx.sandbox.getLang(), 'de');
+    iCtx.sandbox.cycleLang();
+    assert.equal(iCtx.sandbox.getLang(), 'en');
+    iCtx.sandbox.cycleLang();
+    assert.equal(iCtx.sandbox.getLang(), 'fr');
+    iCtx.sandbox.cycleLang();
+    assert.equal(iCtx.sandbox.getLang(), 'de');
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

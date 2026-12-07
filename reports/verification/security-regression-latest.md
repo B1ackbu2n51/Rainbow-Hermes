@@ -1,6 +1,6 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.1` | **Git SHA:** `bd5f009b14` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.5.2` | **Git SHA:** `d36cc3b623` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
@@ -86,4 +86,4 @@
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11713` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `61` | **Checked Files:** `284`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `61` | **Checked Files:** `285`

@@ -1301,6 +1301,12 @@
                 }
                 const d = await res.json();
                 if (tab._loadSeq !== seq || tab.sessionId !== sid) return;
+                if (window.HermesChatStream && typeof window.HermesChatStream.isStreamActive === 'function' && window.HermesChatStream.isStreamActive(sid)) {
+                    return;
+                }
+                if (Array.isArray(tab.messages) && tab.messages.some(m => m && m.streaming === true)) {
+                    return;
+                }
                 if (!d.ok || !Array.isArray(d.messages)) {
                     tab.loadedFromDb = true;
                     return;
@@ -1425,6 +1431,8 @@
             persistOpenTabs();
             if (curTab && !curTab.loadedFromDb && curTab.messages.length === 0) {
                 hydrateTabMessages(curTab);
+            } else if (curTab && !curTab.ephemeral && curTab.sessionId && typeof reloadActiveTabMessages === 'function') {
+                reloadActiveTabMessages(curTab.sessionId);
             }
             if (window.HermesSubagents) {
                 window.HermesSubagents.setActiveSession(curTab ? curTab.sessionId : null);
@@ -1455,6 +1463,8 @@
             const curTab = chatTabs[activeChatTabIndex];
             if (curTab && !curTab.loadedFromDb && curTab.messages.length === 0) {
                 hydrateTabMessages(curTab);
+            } else if (curTab && !curTab.ephemeral && curTab.sessionId && typeof reloadActiveTabMessages === 'function') {
+                reloadActiveTabMessages(curTab.sessionId);
             }
             if (window.HermesSubagents) {
                 window.HermesSubagents.setActiveSession(curTab ? curTab.sessionId : null);
@@ -2294,10 +2304,13 @@
                 if (window.HermesSubagents && typeof window.HermesSubagents.syncTodosFromMessages === 'function') {
                     window.HermesSubagents.syncTodosFromMessages(curTab ? curTab.sessionId : null, []);
                 }
+                const heroSub = (typeof t === 'function')
+                    ? t('hero_subtitle', 'Code durchsuchen, Dateien bearbeiten, Tests ausführen, PRs öffnen. Nenne das Ziel und ich übernehme den mühsamen Teil.')
+                    : 'Code durchsuchen, Dateien bearbeiten, Tests ausführen, PRs öffnen. Nenne das Ziel und ich übernehme den mühsamen Teil.';
                 container.innerHTML = `
                     <div class="hermes-empty-hero" id="empty-chat-hero">
                         <div class="hermes-hero-title">RAINBOW HERMES</div>
-                        <div class="hermes-hero-subtitle">Code durchsuchen, Dateien bearbeiten, Tests ausführen, PRs öffnen. Nennen Sie das Ziel und ich übernehme den mühsamen Teil.</div>
+                        <div class="hermes-hero-subtitle">${escapeHtml(heroSub)}</div>
                     </div>
                 `;
                 return;
@@ -2315,12 +2328,16 @@
             let html = '';
             if (startIdx > 0) {
                 const nextBatch = Math.min(CHAT_RENDER_WINDOW_SIZE, startIdx);
+                const hiddenLbl = (typeof t === 'function') ? t('chat_older_hidden', 'ältere Nachricht(en) ausgeblendet') : 'ältere Nachricht(en) ausgeblendet';
+                const visLbl = (typeof t === 'function') ? t('chat_visible_of', 'sichtbar') : 'sichtbar';
+                const moreLbl = (typeof t === 'function') ? t('chat_load_more', '+ Weitere') : '+ Weitere';
+                const allLbl = (typeof t === 'function') ? t('chat_show_all', 'Alle anzeigen') : 'Alle anzeigen';
                 html += `
                     <div class="chat-load-older-bar">
-                        <span>⬆️ ${startIdx} ältere Nachricht(en) ausgeblendet (${curTab.messages.length - startIdx} von ${curTab.messages.length} sichtbar)</span>
+                        <span>⬆️ ${startIdx} ${escapeHtml(hiddenLbl)} (${curTab.messages.length - startIdx} / ${curTab.messages.length} ${escapeHtml(visLbl)})</span>
                         <span style="display:flex; gap:0.4rem;">
-                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-batch-size="${CHAT_RENDER_WINDOW_SIZE}" data-on-click="loadOlderChatMessages(Number(this.dataset.batchSize))">+ Weitere ${nextBatch}</button>
-                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-on-click="loadOlderChatMessages(Infinity)">Alle anzeigen</button>
+                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-batch-size="${CHAT_RENDER_WINDOW_SIZE}" data-on-click="loadOlderChatMessages(Number(this.dataset.batchSize))">${escapeHtml(moreLbl)} ${nextBatch}</button>
+                            <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.72rem;" data-on-click="loadOlderChatMessages(Infinity)">${escapeHtml(allLbl)}</button>
                         </span>
                     </div>
                 `;
@@ -2448,13 +2465,13 @@
         function decorateCodeBlocks(container, opts) {
             if (!container) return;
             const isStreaming = Boolean(opts && opts.streaming);
-            if (window.hljs) container.querySelectorAll('pre > code').forEach(codeEl => {
+            container.querySelectorAll('pre > code').forEach(codeEl => {
                 const pre = codeEl.parentElement;
-                if (pre.closest('.codeblock-wrap')) return; // bereits dekoriert
+                if (!pre || pre.closest('.codeblock-wrap')) return; // bereits dekoriert
                 let lang = '';
                 const m = (codeEl.className || '').match(/language-([\w+#.-]+)/);
                 if (m) lang = m[1];
-                if (!isStreaming) {
+                if (!isStreaming && window.hljs && lang) {
                     try {
                         if (hljs.getLanguage(lang)) hljs.highlightElement(codeEl);
                     } catch (e) { /* unbekanntes Language-Tag → ohne Highlighting */ }
@@ -2469,11 +2486,13 @@
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'codeblock-copy';
-                btn.textContent = '⧉ Copy';
+                const copyLbl = (typeof t === 'function') ? t('code_copy', '⧉ Kopieren') : '⧉ Kopieren';
+                const copiedLbl = (typeof t === 'function') ? t('code_copied', '✓ Kopiert') : '✓ Kopiert';
+                btn.textContent = copyLbl;
                 btn.addEventListener('click', () => {
                     navigator.clipboard.writeText(codeEl.innerText).then(() => {
-                        btn.textContent = '✓ Copied';
-                        setTimeout(() => { btn.textContent = '⧉ Copy'; }, 1200);
+                        btn.textContent = copiedLbl;
+                        setTimeout(() => { btn.textContent = copyLbl; }, 1200);
                     }).catch(() => {});
                 });
                 bar.appendChild(label);

@@ -73,6 +73,18 @@
             }
         }
 
+        function pnlSt(key, fallback, vars) {
+            if (typeof window.hermesSettingsText === 'function') {
+                return window.hermesSettingsText(key, fallback, vars);
+            }
+            if (vars && typeof vars === 'object') {
+                return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) =>
+                    Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m
+                );
+            }
+            return fallback;
+        }
+
         /* ── WP-8.2b: Browser Real-Profile-Panel gegen /api/browser/profile ───── */
         async function loadBrowserProfilePanel() {
             const panel = document.getElementById("browser-profile-panel");
@@ -85,50 +97,51 @@
                 const detected = d.detected || null;
                 const snap = d.snapshot || {};
                 const activeDir = d.active_user_data_dir || null;
+                const snapMb = (Number(snap.bytes || 0) / (1024 * 1024)).toFixed(1);
 
                 panel.innerHTML = `
                     <div class="card">
                         <div class="card-row has-switch">
                             <div class="card-info">
-                                <div class="card-label">Use My Real Browser Profile</div>
-                                <div class="card-hint">Browser-Sessions starten mit deinen echten Logins &amp; Cookies (Snapshot-Sandbox bevorzugt, sonst Live-Profil). Neue Sessions greifen ab sofort zu.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('browser_use_real_title', 'Echtes Browser-Profil verwenden'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('browser_use_real_hint', 'Browser-Sessions starten mit deinen echten Logins & Cookies (Snapshot-Sandbox bevorzugt, sonst Live-Profil). Neue Sessions greifen ab sofort zu.'))}</div>
                             </div>
                             <label class="switch"><input type="checkbox" ${d.enabled ? 'checked' : ''} data-on-change="toggleBrowserRealProfile(this.checked)"><span class="slider"></span></label>
                         </div>
                     </div>
                     <div class="card">
-                        <div style="font-weight:700; font-size:0.85rem; margin-bottom:0.4rem;">🔎 Erkanntes Browser-Profil</div>
+                        <div style="font-weight:700; font-size:0.85rem; margin-bottom:0.4rem;">${escapeHtml(pnlSt('browser_detected_title', '🔎 Erkanntes Browser-Profil'))}</div>
                         ${detected ? `
                             <div style="font-size:0.8rem; color:var(--text-primary);">
                                 <span class="badge-status">${escapeHtml(detected.browser === 'edge' ? 'Microsoft Edge' : 'Chrome')}</span>
                                 <code style="font-size:0.72rem; color:#94a3b8;">${escapeHtml(detected.data_dir)}</code>
-                            </div>` : `<div style="font-size:0.8rem; color:var(--text-secondary);">Kein Edge/Chrome-Profil unter %LOCALAPPDATA% gefunden.</div>`}
+                            </div>` : `<div style="font-size:0.8rem; color:var(--text-secondary);">${escapeHtml(pnlSt('browser_not_found', 'Kein Edge/Chrome-Profil unter %LOCALAPPDATA% gefunden.'))}</div>`}
                     </div>
                     <div class="card">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
                             <div>
-                                <div style="font-weight:700; font-size:0.85rem;">📸 Snapshot-Sandbox</div>
+                                <div style="font-weight:700; font-size:0.85rem;">${escapeHtml(pnlSt('browser_snapshot_title', '📸 Snapshot-Sandbox'))}</div>
                                 ${snap.exists ? `
                                     <div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.25rem;">
-                                        ✔ Vorhanden — ${snap.files ?? '?'} Dateien, ${(Number(snap.bytes || 0) / (1024 * 1024)).toFixed(1)} MB${snap.created_at ? `, erstellt ${escapeHtml(String(snap.created_at))}` : ''}<br>
+                                        ${escapeHtml(pnlSt('browser_snapshot_exists', `✔ Vorhanden — ${snap.files ?? '?'} Dateien, ${snapMb} MB`, { files: snap.files ?? '?', mb: snapMb }))}${snap.created_at ? `, ${escapeHtml(String(snap.created_at))}` : ''}<br>
                                         <code style="font-size:0.68rem;">${escapeHtml(snap.path || '')}</code>
-                                    </div>` : `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.25rem;">Kein Snapshot vorhanden — „Snapshot erstellen“ kopiert das Profil (ohne Caches) in eine Sandbox.</div>`}
+                                    </div>` : `<div style="font-size:0.72rem; color:var(--text-secondary); margin-top:0.25rem;">${escapeHtml(pnlSt('browser_snapshot_none', 'Kein Snapshot vorhanden — „Snapshot erstellen“ kopiert das Profil (ohne Caches) in eine Sandbox.'))}</div>`}
                             </div>
                             <div style="display:flex; gap:0.5rem;">
-                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('create')">📸 Snapshot erstellen</button>
-                                <button class="btn-outline" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('reset')">♻️ Zurücksetzen</button>
+                                <button class="btn-send" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('create')">${escapeHtml(pnlSt('browser_snapshot_create', '📸 Snapshot erstellen'))}</button>
+                                <button class="btn-outline" style="padding:0.4rem 1rem; font-size:0.78rem;" data-on-click="browserSnapshotAction('reset')">${escapeHtml(pnlSt('browser_snapshot_reset', '♻️ Zurücksetzen'))}</button>
                             </div>
                         </div>
                     </div>
                     <div class="card">
-                        <div style="font-weight:700; font-size:0.85rem;">⚡ Aktive User-Data-Dir-Override</div>
+                        <div style="font-weight:700; font-size:0.85rem;">${escapeHtml(pnlSt('browser_override_title', '⚡ Aktive User-Data-Dir-Override'))}</div>
                         <div style="font-size:0.78rem; color:${activeDir ? '#10b981' : 'var(--text-secondary)'}; margin-top:0.3rem;">
-                            ${activeDir ? `✔ Aktiv: <code style="font-size:0.72rem;">${escapeHtml(activeDir)}</code>` : 'Inaktiv — Browser-Sessions verwenden eine frische Temp-Dir.'}
+                            ${activeDir ? `✔ ${escapeHtml(typeof t === 'function' ? t('active') : 'Aktiv')}: <code style="font-size:0.72rem;">${escapeHtml(activeDir)}</code>` : escapeHtml(pnlSt('browser_override_inactive', 'Inaktiv — Browser-Sessions verwenden eine frische Temp-Dir.'))}
                         </div>
                     </div>
                 `;
             } catch (err) {
-                panel.innerHTML = `<div class="card"><div style="color:var(--danger); font-size:0.8rem;">Profil-Status nicht ladbar: ${escapeHtml(err.message)}</div></div>`;
+                panel.innerHTML = `<div class="card"><div style="color:var(--danger); font-size:0.8rem;">${escapeHtml(err.message)}</div></div>`;
             }
         }
 
@@ -183,23 +196,24 @@
             if (type === 'promptGuardPanel' && window.HermesBackendHub) {
                 const badge = window.HermesSecuritySettings
                     ? window.HermesSecuritySettings.formatFailClosedBadge(window.__configCache || {})
-                    : { text: 'Standardprofil', bg: 'rgba(245,158,11,0.14)', color: '#fbbf24', status: { profile: 'standard' } };
+                    : { text: 'Standard', bg: 'rgba(245,158,11,0.14)', color: '#fbbf24', status: { profile: 'standard' } };
                 const activeProfile = badge.status ? badge.status.profile : 'standard';
+                const targetProfile = activeProfile === 'strict' ? 'standard' : 'strict';
                 container.innerHTML = `
                     <div id="pg-security-profile-card" class="card" style="margin-bottom:0.85rem; border-left:4px solid ${badge.active ? '#22c55e' : '#38bdf8'};">
                         <div class="card-row" style="flex-wrap:wrap; gap:0.75rem; align-items:center;">
                             <div class="card-info" style="flex:1; min-width:240px;">
                                 <div class="card-label">
-                                    🛡️ Sicherheitsprofil &amp; Fail-Closed-Schutz
+                                    ${escapeHtml(pnlSt('pg_profile_title', '🛡️ Sicherheitsprofil & Fail-Closed-Schutz'))}
                                     <span class="badge-status" id="pg-effective-fail-closed-badge" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem; margin-left:0.35rem;">${escapeHtml(badge.text)}</span>
                                 </div>
                                 <div class="card-hint">
-                                    Aktives Profil: <code>${escapeHtml(activeProfile)}</code> (Zero-Trust: Profilwechsel bewusst nur per CLI, damit kein Browser-Tab das Sicherheitsniveau absenken kann).
+                                    ${escapeHtml(pnlSt('pg_profile_hint', `Aktives Profil: ${activeProfile} (Zero-Trust: Profilwechsel bewusst nur per CLI, damit kein Browser-Tab das Sicherheitsniveau absenken kann).`, { profile: activeProfile }))}
                                 </div>
                             </div>
                             <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
-                                <button type="button" class="btn-outline" style="font-size:0.75rem;" data-cli-cmd="rusty_hermes config set security.profile ${activeProfile === 'strict' ? 'standard' : 'strict'}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
-                                    📋 CLI: auf ${activeProfile === 'strict' ? 'standard' : 'strict'} stellen
+                                <button type="button" class="btn-outline" style="font-size:0.75rem;" data-cli-cmd="rusty_hermes config set security.profile ${targetProfile}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
+                                    ${escapeHtml(pnlSt('pg_profile_cli_btn', `📋 CLI: auf ${targetProfile} stellen`, { target: targetProfile }))}
                                 </button>
                             </div>
                         </div>
@@ -222,11 +236,11 @@
             if (type === 'browserProfilePanel') {
                 container.innerHTML = `
                     <div class="page-header" style="margin-bottom:1rem;">
-                        <h1 class="page-title">🌐 Browser → ${escapeHtml(sub.title)}</h1>
-                        <p class="page-desc">Echte Logins &amp; Cookies aus Microsoft Edge / Chrome — per Snapshot-Sandbox oder Live-Profil. Status wird live vom Gateway geladen.</p>
+                        <h1 class="page-title">${sec.icon} ${escapeHtml(sec.title)} → ${escapeHtml(sub.title)}</h1>
+                        <p class="page-desc">${escapeHtml(pnlSt('browser_desc', 'Echte Logins & Cookies aus Microsoft Edge / Chrome — per Snapshot-Sandbox oder Live-Profil. Status wird live vom Gateway geladen.'))}</p>
                     </div>
                     <div id="browser-profile-panel" style="display:flex; flex-direction:column; gap:0.75rem;">
-                        <div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Lade Profil-Status…</div></div></div></div>
+                        <div class="card"><div class="card-row"><div class="card-info"><div class="card-label">${escapeHtml(pnlSt('browser_loading', 'Lade Profil-Status…'))}</div></div></div></div>
                     </div>
                 `;
                 loadBrowserProfilePanel();
@@ -260,11 +274,11 @@
                 container.innerHTML = `
                     <div class="page-header" style="margin-bottom:1.5rem; display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
                         <div>
-                            <h1 class="page-title">🎨 Farbschema &amp; Themes</h1>
-                            <p class="page-desc">Wähle zwischen Hell-/Dunkelmodus oder aktiviere eines der ${themeEntries.length} verfügbaren Farbthemen (${lightEntries.length} hell, ${darkEntries.length} dunkel).</p>
+                            <h1 class="page-title">${escapeHtml(pnlSt('theme_title', '🎨 Farbschema & Themes'))}</h1>
+                            <p class="page-desc">${escapeHtml(pnlSt('theme_desc', `Wähle zwischen Hell-/Dunkelmodus oder aktiviere eines der ${themeEntries.length} verfügbaren Farbthemen (${lightEntries.length} hell, ${darkEntries.length} dunkel).`, { total: themeEntries.length, light: lightEntries.length, dark: darkEntries.length }))}</p>
                             
                             <div style="margin-top:1rem;">
-                                <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.4rem; font-weight:600;">Theme-Modus:</div>
+                                <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.4rem; font-weight:600;">${escapeHtml(pnlSt('theme_mode_label', 'Theme-Modus:'))}</div>
                                 <div class="profile-pills-row" style="margin:0;">
                                     <button class="profile-pill-btn ${currentThemeMode === 'Dark' ? 'active' : ''}" data-theme-mode-btn="Dark" data-on-click="applyThemeMode('Dark');">🌙 Dark</button>
                                     <button class="profile-pill-btn ${currentThemeMode === 'Light' ? 'active' : ''}" data-theme-mode-btn="Light" data-on-click="applyThemeMode('Light');">☀️ Light</button>
@@ -274,60 +288,61 @@
                         </div>
                     </div>
                     <div style="font-size:0.8rem; font-weight:700; color:var(--text-primary); text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.75rem;">
-                        ☀️ Helle Themes (${lightEntries.length})
+                        ${escapeHtml(pnlSt('theme_light_heading', `☀️ Helle Themes (${lightEntries.length})`, { count: lightEntries.length }))}
                     </div>
                     <div class="theme-grid" style="margin-bottom:1.5rem;">${renderCards(lightEntries)}</div>
                     <div style="font-size:0.8rem; font-weight:700; color:var(--text-primary); text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.75rem;">
-                        🌙 Dunkle Themes (${darkEntries.length})
+                        ${escapeHtml(pnlSt('theme_dark_heading', `🌙 Dunkle Themes (${darkEntries.length})`, { count: darkEntries.length }))}
                     </div>
                     <div class="theme-grid">${renderCards(darkEntries)}</div>
                 `;
             } else if (type === 'keybindsTable') {
                 container.innerHTML = `
                     <div class="page-header">
-                        <h1 class="page-title">⌨️ Tastaturkürzel (Keybindings)</h1>
-                        <p class="page-desc">Tastenkombinationen für schnelle Navigation und Aktionen.</p>
+                        <h1 class="page-title">${escapeHtml(pnlSt('kb_title', '⌨️ Tastaturkürzel (Keybindings)'))}</h1>
+                        <p class="page-desc">${escapeHtml(pnlSt('kb_desc', 'Tastenkombinationen für schnelle Navigation und Aktionen.'))}</p>
                     </div>
                     <div class="card" style="padding:0.5rem 1rem;">
-                        <div class="keybind-row"><span>Command Palette öffnen</span><kbd class="kbd-badge">Ctrl + K</kbd></div>
-                        <div class="keybind-row"><span>Session-Picker öffnen</span><kbd class="kbd-badge">Ctrl + P / Ctrl + Shift + K</kbd></div>
-                        <div class="keybind-row"><span>Quick-Entry HUD</span><kbd class="kbd-badge">Ctrl + Shift + Space</kbd></div>
-                        <div class="keybind-row"><span>Neuen Chat-Tab öffnen</span><kbd class="kbd-badge">Ctrl + T</kbd></div>
-                        <div class="keybind-row"><span>Aktiven Tab schließen</span><kbd class="kbd-badge">Ctrl + W</kbd></div>
-                        <div class="keybind-row"><span>Terminal Deck umschalten</span><kbd class="kbd-badge">Ctrl + \`</kbd></div>
-                        <div class="keybind-row"><span>Bild aus Zwischenablage anfügen</span><kbd class="kbd-badge">Ctrl + V</kbd></div>
-                        <div class="keybind-row"><span>Nachricht absenden</span><kbd class="kbd-badge">Enter</kbd></div>
-                        <div class="keybind-row"><span>Neue Zeile im Chat</span><kbd class="kbd-badge">Shift + Enter</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_palette', 'Command Palette öffnen'))}</span><kbd class="kbd-badge">Ctrl + K</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_picker', 'Session-Picker öffnen'))}</span><kbd class="kbd-badge">Ctrl + P / Ctrl + Shift + K</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_hud', 'Quick-Entry HUD'))}</span><kbd class="kbd-badge">Ctrl + Shift + Space</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_new_tab', 'Neuen Chat-Tab öffnen'))}</span><kbd class="kbd-badge">Ctrl + T</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_close_tab', 'Aktiven Tab schließen'))}</span><kbd class="kbd-badge">Ctrl + W</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_term', 'Terminal Deck umschalten'))}</span><kbd class="kbd-badge">Ctrl + \`</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_paste_img', 'Bild aus Zwischenablage anfügen'))}</span><kbd class="kbd-badge">Ctrl + V</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_send', 'Nachricht absenden'))}</span><kbd class="kbd-badge">Enter</kbd></div>
+                        <div class="keybind-row"><span>${escapeHtml(pnlSt('kb_newline', 'Neue Zeile im Chat'))}</span><kbd class="kbd-badge">Shift + Enter</kbd></div>
                     </div>
                 `;
             } else if (type === 'vaultCredentials') {
                 // WP-8.2b: Echter Vault-CRUD gegen /api/env (.env-Tresor) statt Demo-Karten.
+                const cancelLbl = (typeof t === 'function') ? t('cancel', 'Abbrechen') : 'Abbrechen';
                 container.innerHTML = `
                     <div class="page-header">
                         <div style="display:flex; justify-content:space-between; align-items:center;">
                             <div>
-                                <h1 class="page-title">🔑 Gespeicherte Zugangsdaten</h1>
-                                <p class="page-desc">Env-Vars &amp; Secrets aus dem lokalen .env-Tresor (At-Rest-Verschlüsselung: Windows DPAPI / Linux AEAD + OS-Keyring). Werte werden maskiert gelistet und erst beim Kopieren aufgelöst.</p>
+                                <h1 class="page-title">${escapeHtml(pnlSt('vault_title', '🔑 Gespeicherte Zugangsdaten'))}</h1>
+                                <p class="page-desc">${escapeHtml(pnlSt('vault_desc', 'Env-Vars & Secrets aus dem lokalen .env-Tresor (At-Rest-Verschlüsselung: Windows DPAPI / Linux AEAD + OS-Keyring). Werte werden maskiert gelistet und erst beim Kopieren aufgelöst.'))}</p>
                             </div>
-                            <button class="btn-send" data-on-click="vaultToggleAddForm()">➕ Neuer Eintrag</button>
+                            <button class="btn-send" data-on-click="vaultToggleAddForm()">${escapeHtml(pnlSt('vault_add_btn', '➕ Neuer Eintrag'))}</button>
                         </div>
                     </div>
                     <div id="vault-add-form" style="display:none;" class="card">
                         <div style="margin-bottom:0.6rem;">
-                            <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Key (A–Z, 0–9, _)</label>
-                            <input type="text" id="vault-new-key" class="input-text" placeholder="z. B. MY_API_KEY" style="width:100%; font-family:monospace;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
+                            <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">${escapeHtml(pnlSt('vault_key_label', 'Schlüssel (A–Z, 0–9, _)'))}</label>
+                            <input type="text" id="vault-new-key" class="input-text" placeholder="${escapeHtml(pnlSt('vault_key_ph', 'z. B. MY_API_KEY'))}" style="width:100%; font-family:monospace;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
                         </div>
                         <div style="margin-bottom:0.6rem;">
-                            <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Wert (leer = löschen)</label>
-                            <input type="password" id="vault-new-value" class="input-text" placeholder="Secret-Wert" style="width:100%;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
+                            <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">${escapeHtml(pnlSt('vault_val_label', 'Wert (leer = löschen)'))}</label>
+                            <input type="password" id="vault-new-value" class="input-text" placeholder="${escapeHtml(pnlSt('vault_val_ph', 'Secret-Wert'))}" style="width:100%;" data-on-keydown="if(event.key==='Enter') vaultSaveEntry()">
                         </div>
                         <div style="display:flex; gap:0.5rem;">
-                            <button class="btn-send" data-on-click="vaultSaveEntry()">💾 Speichern</button>
-                            <button class="btn-outline" data-on-click="document.getElementById('vault-add-form').style.display='none'">Abbrechen</button>
+                            <button class="btn-send" data-on-click="vaultSaveEntry()">${escapeHtml(pnlSt('vault_save_btn', '💾 Speichern'))}</button>
+                            <button class="btn-outline" data-on-click="document.getElementById('vault-add-form').style.display='none'">${escapeHtml(cancelLbl)}</button>
                         </div>
                     </div>
                     <div id="vault-list-container" style="display:flex; flex-direction:column; gap:0.5rem;">
-                        Lade Einträge aus dem .env-Tresor...
+                        ${escapeHtml(pnlSt('vault_loading', 'Lade Einträge aus dem .env-Tresor…'))}
                     </div>
                 `;
                 loadVaultEntries();
@@ -415,21 +430,21 @@
                     <div class="page-header">
                         <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
                             <div>
-                                <h1 class="page-title">ℹ️ Updates &amp; Version</h1>
-                                <p class="page-desc">Konfiguration von Update-Prüfungen und Release-Kanälen.</p>
+                                <h1 class="page-title">${escapeHtml(pnlSt('upd_sec_title', 'ℹ️ Updates & Version'))}</h1>
+                                <p class="page-desc">${escapeHtml(pnlSt('upd_sec_desc', 'Konfiguration von Update-Prüfungen und Release-Kanälen.'))}</p>
                             </div>
                             <span class="badge-status" style="background:rgba(239, 68, 68, 0.2); color:#ef4444; border:1px solid rgba(239, 68, 68, 0.4); padding:0.35rem 0.75rem; border-radius:6px; font-weight:600;">
-                                🚫 Updates Deaktiviert
+                                ${escapeHtml(pnlSt('upd_sec_badge', '🚫 Updates Deaktiviert'))}
                             </span>
                         </div>
                     </div>
                     <div class="card" style="border-left: 4px solid var(--danger);">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label" style="color:var(--accent); font-size:0.95rem;">Automatische Hintergrund-Updates deaktiviert</div>
+                                <div class="card-label" style="color:var(--accent); font-size:0.95rem;">${escapeHtml(pnlSt('upd_sec_bg_title', 'Automatische Hintergrund-Updates deaktiviert'))}</div>
                                 <div class="card-hint" style="line-height:1.6; margin-top:0.35rem;">
-                                    Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Updates (GitHub Releases mit Ed25519-Signatur &amp; Git-Kanal) können in der Ansicht <a href="#" data-on-click="event.preventDefault(); switchNav('about');" style="color:var(--accent);">Über</a> gestartet werden.<br>
-                                    Rainbow Hermes operiert als 100% autarke, lokale Rust-Binärdatei ohne externe Update-Server-Kommunikation.
+                                    ${escapeHtml(pnlSt('upd_sec_bg_hint', 'Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Updates (GitHub Releases mit Ed25519-Signatur & Git-Kanal) können in der Ansicht Über gestartet werden.'))}
+                                    <a href="#" data-on-click="event.preventDefault(); switchNav('about');" style="color:var(--accent); margin-left:0.35rem;">→ ${escapeHtml(typeof t === 'function' ? t('rail_about') : 'Über')}</a>
                                 </div>
                             </div>
                         </div>
@@ -437,8 +452,8 @@
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Automatisch nach Updates suchen</div>
-                                <div class="card-hint">Prüft beim Start auf neue Versionen (Derzeit gesperrt).</div>
+                                <div class="card-label">${escapeHtml(pnlSt('upd_sec_auto_label', 'Automatisch nach Updates suchen'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('upd_sec_auto_hint', 'Prüft beim Start auf neue Versionen (Derzeit gesperrt).'))}</div>
                             </div>
                             <label class="switch" style="opacity:0.5; pointer-events:none;">
                                 <input type="checkbox" disabled>
@@ -449,8 +464,8 @@
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Update-Kanal</div>
-                                <div class="card-hint">Versionskanal für Desktop-Builds.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('upd_sec_chan_label', 'Update-Kanal'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('upd_sec_chan_hint', 'Versionskanal für Desktop-Builds.'))}</div>
                             </div>
                             <select class="input-select" disabled style="opacity:0.6;">
                                 <option selected>Stable (Offline Lock)</option>
@@ -460,62 +475,62 @@
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Aktueller Release-Build</div>
+                                <div class="card-label">${escapeHtml(pnlSt('upd_sec_build_label', 'Aktueller Release-Build'))}</div>
                                 <div class="card-hint" id="settings-release-build">${window.__hermesVersionInfo && window.__hermesVersionInfo.version ? 'v' + window.__hermesVersionInfo.version + ' · build ' + (window.__hermesVersionInfo.git_sha || '?') : 'v—'} • Native Rust Workspace • 0 Electron / Python / Node</div>
                             </div>
-                            <span class="badge-status" style="background:rgba(56, 189, 248, 0.15); color:var(--accent); border:1px solid var(--accent);">Fixierter Stand</span>
+                            <span class="badge-status" style="background:rgba(56, 189, 248, 0.15); color:var(--accent); border:1px solid var(--accent);">${escapeHtml(pnlSt('upd_sec_pinned', 'Fixierter Stand'))}</span>
                         </div>
                     </div>
                     <div class="card" id="settings-license-link-card">
                         <div class="card-row" style="flex-wrap:wrap; gap:0.5rem;">
                             <div class="card-info">
-                                <div class="card-label">⚖️ Lizenz &amp; Drittanbieter-Hinweise</div>
-                                <div class="card-hint">MIT License — Copyright © 2025 Nous Research (Upstream Hermes Agent) &amp; Copyright © 2026 B1ackbu2n51 (Rainbow Hermes). Enthält Hinweise zu Frontend-Bibliotheken, Rust-Crates, Piper TTS (MIT / CC0-1.0) &amp; Prompt Guard 2 (Meta Llama 4 Community License).</div>
+                                <div class="card-label">${escapeHtml(pnlSt('upd_sec_lic_label', '⚖️ Lizenz & Drittanbieter-Hinweise'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('upd_sec_lic_hint', 'MIT License — Copyright © 2025 Nous Research (Upstream Hermes Agent) & Copyright © 2026 B1ackbu2n51 (Rainbow Hermes). Enthält Hinweise zu Frontend-Bibliotheken, Rust-Crates, Piper TTS (MIT / CC0-1.0) & Prompt Guard 2 (Meta Llama 4 Community License).'))}</div>
                             </div>
-                            <button type="button" class="btn-outline" data-on-click="switchNav('about')">📜 Lizenzen anzeigen</button>
+                            <button type="button" class="btn-outline" data-on-click="switchNav('about')">${escapeHtml(pnlSt('upd_sec_lic_btn', '📜 Lizenzen anzeigen'))}</button>
                         </div>
                     </div>
                 `;
             } else if (type === 'uninstallSection') {
                 container.innerHTML = `
                     <div class="page-header">
-                        <h1 class="page-title">🗑️ Deinstallation &amp; Reparatur</h1>
-                        <p class="page-desc">Datenbankwartung, Chatverlauf-Bereinigung und Artefakt-Reset.</p>
+                        <h1 class="page-title">${escapeHtml(pnlSt('uninst_title', '🗑️ Deinstallation & Reparatur'))}</h1>
+                        <p class="page-desc">${escapeHtml(pnlSt('uninst_desc', 'Datenbankwartung, Chatverlauf-Bereinigung und Artefakt-Reset.'))}</p>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">💬 Gesamten Chatverlauf löschen</div>
-                                <div class="card-hint">Löscht alle gespeicherten Sessions, Nachrichten, Token-Statistiken und den FTS5-Suchindex im aktiven Profil. Einstellungen, Modelle, Skills und Plugins bleiben erhalten.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('uninst_chat_label', '💬 Gesamten Chatverlauf löschen'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('uninst_chat_hint', 'Löscht alle gespeicherten Sessions, Nachrichten, Token-Statistiken und den FTS5-Suchindex im aktiven Profil. Einstellungen, Modelle, Skills und Plugins bleiben erhalten.'))}</div>
                             </div>
-                            <button class="btn-send" id="btn-clear-chat-history" style="background:#ef4444; color:#ffffff;" data-on-click="recoveryActionClearChatHistory()">🗑️ Chatverlauf löschen</button>
+                            <button class="btn-send" id="btn-clear-chat-history" style="background:#ef4444; color:#ffffff;" data-on-click="recoveryActionClearChatHistory()">${escapeHtml(pnlSt('uninst_chat_btn', '🗑️ Chatverlauf löschen'))}</button>
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">📦 Generierte Artefakte &amp; Vorschauen löschen</div>
-                                <div class="card-hint">Entfernt alle gespeicherten HTML-Vorschauen, generierten Dateien im Artefakt-Ordner und ausgeblendeten Session-Verweise.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('uninst_art_label', '📦 Generierte Artefakte & Vorschauen löschen'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('uninst_art_hint', 'Entfernt alle gespeicherten HTML-Vorschauen, generierten Dateien im Artefakt-Ordner und ausgeblendeten Session-Verweise.'))}</div>
                             </div>
-                            <button class="btn-outline" style="border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()">🗑️ Artefakte löschen</button>
+                            <button class="btn-outline" style="border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()">${escapeHtml(pnlSt('uninst_art_btn', '🗑️ Artefakte löschen'))}</button>
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">SQLite-Datenbank reparieren &amp; re-indizieren</div>
-                                <div class="card-hint">Führt PRAGMA integrity_check und VACUUM auf %LOCALAPPDATA%\\rusty-hermes\\hermes.db aus.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('uninst_db_label', 'SQLite-Datenbank reparieren & re-indizieren'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('uninst_db_hint', 'Führt PRAGMA integrity_check und VACUUM auf %LOCALAPPDATA%\\rusty-hermes\\hermes.db aus.'))}</div>
                             </div>
-                            <button class="btn-send" style="background:#3b82f6;" data-on-click="recoveryActionRepair()">Jetzt reparieren</button>
+                            <button class="btn-send" style="background:#3b82f6;" data-on-click="recoveryActionRepair()">${escapeHtml(pnlSt('uninst_db_btn', 'Jetzt reparieren'))}</button>
                         </div>
                     </div>
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Anwendungsdaten vollständig entfernen</div>
-                                <div class="card-hint">Löscht Konfigurationen, Chatverläufe und Caches.</div>
+                                <div class="card-label">${escapeHtml(pnlSt('uninst_wipe_label', 'Anwendungsdaten vollständig entfernen'))}</div>
+                                <div class="card-hint">${escapeHtml(pnlSt('uninst_wipe_hint', 'Löscht Konfigurationen, Chatverläufe und Caches.'))}</div>
                             </div>
-                            <button class="btn-outline" disabled style="opacity:0.5; cursor:not-allowed;" title="Aus Sicherheitsgründen nur manuell über %LOCALAPPDATA%\\rusty-hermes\\ verfügbar">Manuell bereinigen</button>
+                            <button class="btn-outline" disabled style="opacity:0.5; cursor:not-allowed;">${escapeHtml(pnlSt('uninst_wipe_btn', 'Manuell bereinigen'))}</button>
                         </div>
                     </div>
                 `;
@@ -525,11 +540,11 @@
                     ? `
                     <details class="card" style="margin-top:1.5rem; padding:0.75rem 1rem;">
                         <summary style="cursor:pointer; font-weight:600; font-size:0.84rem; list-style-position:inside;">
-                            🤗 Optional: Interner GGUF-Manager (Download, Katalog &amp; Sideload)
+                            ${escapeHtml(pnlSt('local_gguf_summary', '🤗 Optional: Interner GGUF-Manager (Download, Katalog & Sideload)'))}
                         </summary>
                         <div style="margin-top:0.65rem; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
-                            <span style="font-size:0.78rem; color:var(--text-secondary);">Wird erst bei Bedarf geladen, damit diese Ansicht sofort reagiert.</span>
-                            <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.mountOptionalLocalModelsManager('local-gguf-optional-mount')">📥 GGUF-Manager laden</button>
+                            <span style="font-size:0.78rem; color:var(--text-secondary);">${escapeHtml(pnlSt('local_gguf_hint', 'Wird erst bei Bedarf geladen, damit diese Ansicht sofort reagiert.'))}</span>
+                            <button type="button" class="btn-outline" data-on-click="window.HermesBackendHub.mountOptionalLocalModelsManager('local-gguf-optional-mount')">${escapeHtml(pnlSt('local_gguf_btn', '📥 GGUF-Manager laden'))}</button>
                         </div>
                         <div id="local-gguf-optional-mount" style="margin-top:0.75rem;"></div>
                     </details>`
@@ -538,62 +553,62 @@
                     <div class="page-header">
                         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
                             <div>
-                                <h1 class="page-title">${scanType === 'localInference' ? '⚡ Lokale Inferenz-Server (:1234/:11434)' : '🌐 Benutzerdefinierte Endpunkte'}</h1>
-                                <p class="page-desc">Automatische Erkennung und Verwaltung lokaler LLM-Server (LM Studio, Ollama, vLLM, LocalAI) mit VRAM-Preload.</p>
+                                <h1 class="page-title">${escapeHtml(scanType === 'localInference' ? pnlSt('local_title_inf', '⚡ Lokale Inferenz-Server (:1234/:11434)') : pnlSt('local_title_custom', '🌐 Benutzerdefinierte Endpunkte'))}</h1>
+                                <p class="page-desc">${escapeHtml(pnlSt('local_desc', 'Automatische Erkennung und Verwaltung lokaler LLM-Server (LM Studio, Ollama, vLLM, LocalAI) mit VRAM-Preload.'))}</p>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button class="btn-send" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType)">⚡ Lokale Server scannen</button>
-                                <button class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType, { lan: true })" title="Durchsucht das lokale Netzwerk (/24), ARP &amp; Tailscale nach LM Studio (:1234), Ollama (:11434) &amp; vLLM">📡 LAN scannen</button>
+                                <button class="btn-send" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType)">${escapeHtml(pnlSt('local_scan_btn', '⚡ Lokale Server scannen'))}</button>
+                                <button class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanLocalInferenceServers(this.dataset.scanType, { lan: true })">${escapeHtml(pnlSt('local_lan_btn', '📡 LAN scannen'))}</button>
                             </div>
                         </div>
                         <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-top:0.75rem;">
-                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)" data-scan-type="${escPanelsAttr(scanType)}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
-                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanDirectInferenceHost(this.dataset.scanType)">🔎 Host prüfen</button>
+                            <input type="text" id="lan-direct-host-input" class="input-text" style="flex:1; min-width:240px;" placeholder="${escapeHtml(pnlSt('local_direct_ph', 'Direkt-IP / Tailscale-Host prüfen (z. B. 192.168.178.130 oder 100.82.81.123:1234)'))}" data-scan-type="${escPanelsAttr(scanType)}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();scanDirectInferenceHost(this.dataset.scanType);}">
+                            <button type="button" class="btn-outline" data-scan-type="${escPanelsAttr(scanType)}" data-on-click="scanDirectInferenceHost(this.dataset.scanType)">${escapeHtml(pnlSt('local_check_host', '🔎 Host prüfen'))}</button>
                         </div>
                     </div>
 
                     <!-- External Inference Card (Commit a96b1ea6906 Parität) -->
                     <div id="local-inference-detected-card">
-                        <div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">Prüfe lokale Ports (:1234, :11434, :8000, :8080)...</div>
+                        <div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">${escapeHtml(pnlSt('local_checking_ports', 'Prüfe lokale Ports (:1234, :11434, :8000, :8080)…'))}</div>
                     </div>
 
                     <div style="margin-top:1.5rem;">
-                        <div class="card-label" style="margin-bottom:0.6rem;">Erkannte &amp; Gespeicherte Endpunkte</div>
+                        <div class="card-label" style="margin-bottom:0.6rem;">${escapeHtml(pnlSt('local_saved_heading', 'Erkannte & Gespeicherte Endpunkte'))}</div>
                         <div id="custom-endpoints-list">
-                            <div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">Lade gespeicherte Endpunkte aus SQLite…</div>
+                            <div style="color:var(--text-secondary); font-size:0.8rem; padding:0.5rem 0;">${escapeHtml(pnlSt('local_saved_loading', 'Lade gespeicherte Endpunkte aus SQLite…'))}</div>
                         </div>
                     </div>
 
                     <div style="margin-top:1.5rem;">
-                        <div class="card-label" style="margin-bottom:0.6rem;">Benutzerdefinierten Endpunkt manuell konfigurieren</div>
+                        <div class="card-label" style="margin-bottom:0.6rem;">${escapeHtml(pnlSt('local_manual_heading', 'Benutzerdefinierten Endpunkt manuell konfigurieren'))}</div>
                         <div class="card" style="padding:1.25rem;">
                             <div style="display:grid; grid-template-columns: 1fr 1fr; gap:0.75rem; margin-bottom:0.75rem;">
                                 <div>
-                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Name des Endpunkts:</label>
-                                    <input type="text" id="ce-name" class="input-text" placeholder="z. B. Mein LM Studio" style="width:100%;" value="LM Studio Local">
+                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${escapeHtml(pnlSt('local_ep_name', 'Name des Endpunkts:'))}</label>
+                                    <input type="text" id="ce-name" class="input-text" placeholder="LM Studio Local" style="width:100%;" value="LM Studio Local">
                                 </div>
                                 <div>
-                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Provider-ID:</label>
+                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${escapeHtml(pnlSt('local_ep_id', 'Provider-ID:'))}</label>
                                     <input type="text" id="ce-id" class="input-text" placeholder="local-proxy" style="width:100%;" value="local-lmstudio">
                                 </div>
                             </div>
                             <div style="margin-bottom:0.75rem;">
-                                <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Basis-URL (Endpoint URL):</label>
+                                <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${escapeHtml(pnlSt('local_ep_url', 'Basis-URL (Endpoint URL):'))}</label>
                                 <input type="text" id="ce-url" class="input-text" placeholder="http://127.0.0.1:1234/v1" style="width:100%;" value="http://127.0.0.1:1234/v1">
                             </div>
                             <div style="display:grid; grid-template-columns: 2fr 1fr; gap:0.75rem; margin-bottom:0.75rem;">
                                 <div>
-                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Standard-Modell (Model ID):</label>
+                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${escapeHtml(pnlSt('local_ep_model', 'Standard-Modell (Model ID):'))}</label>
                                     <input type="text" id="ce-model" class="input-text" placeholder="qwen3.5-9b-evil" style="width:100%;" value="qwen3.5-9b-evil">
                                 </div>
                                 <div>
-                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">Kontextfenster:</label>
+                                    <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem;">${escapeHtml(pnlSt('local_ep_ctx', 'Kontextfenster:'))}</label>
                                     <input type="number" id="ce-ctx" class="input-text" placeholder="32768" style="width:100%;" value="32768">
                                 </div>
                             </div>
                             <div style="display:flex; gap:0.65rem; margin-top:1rem;">
-                                <button class="btn-outline" data-on-click="testCustomEndpoint()">⚡ Verbindung testen</button>
-                                <button class="btn-send" data-on-click="saveCustomEndpointForm()">💾 Speichern &amp; Als Standard setzen</button>
+                                <button class="btn-outline" data-on-click="testCustomEndpoint()">${escapeHtml(pnlSt('local_test_btn', '⚡ Verbindung testen'))}</button>
+                                <button class="btn-send" data-on-click="saveCustomEndpointForm()">${escapeHtml(pnlSt('local_save_btn', '💾 Speichern & Als Standard setzen'))}</button>
                             </div>
                         </div>
                     </div>
@@ -626,8 +641,14 @@
         }
 
         function applySettingSideEffect(key, val) {
+            // 0. Oberflächensprache (i18n)
+            if (key === 'ui.language') {
+                if (typeof setLanguage === 'function') {
+                    setLanguage(String(val || 'de'), { persistConfig: false, notify: false });
+                }
+            }
             // 1. Theme Modus (Dark, Light, System)
-            if (key === 'appearance.mode') {
+            else if (key === 'appearance.mode') {
                 applyThemeMode(val, { persist: false, notify: false });
             }
             // 2. Theme Presets (22 Farbpaletten)
@@ -643,7 +664,9 @@
                 if (petContainer) {
                     petContainer.style.display = isEn ? "block" : "none";
                     if (sbPetBtn) sbPetBtn.style.color = isEn ? "#38bdf8" : "inherit";
-                    if (sbPetStatus) sbPetStatus.innerText = isEn ? "Pet: An" : "Pet: Aus";
+                    if (sbPetStatus) sbPetStatus.innerText = isEn
+                        ? (typeof t === 'function' ? t('sb_pet_on', 'Pet: An') : 'Pet: An')
+                        : (typeof t === 'function' ? t('sb_pet_off', 'Pet: Aus') : 'Pet: Aus');
                     if (isEn) {
                         if (window.HermesPetDrag) {
                             window.HermesPetDrag.init();
@@ -3082,12 +3105,19 @@
             const bb = document.getElementById("butterbar");
             const lbl = document.getElementById("butterbar-text");
             const expBtn = document.getElementById("butterbar-open-export-btn");
+            const chatEl = document.getElementById("chat-messages");
+            const wasAtBottom = !!(chatEl && (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 48));
             if (expBtn) {
                 expBtn.style.display = (opts && opts.showOpenExport) ? "inline-flex" : "none";
             }
             if (bb && lbl) {
                 lbl.innerText = text;
                 bb.style.display = "flex";
+                if (wasAtBottom && chatEl) {
+                    requestAnimationFrame(() => {
+                        chatEl.scrollTop = chatEl.scrollHeight;
+                    });
+                }
             }
         }
 

@@ -3,6 +3,23 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2026-12-07
+
+### Added & Fixed (Vollständige erweiterbare DE/EN-Übersetzung, Light-Mode-Codekontrast & Chat-Live-Aktualisierung)
+- **Light-Mode-Codeblock-Kontrast behoben (`crates/hermes-desktop/ui/{css/app.css, js/app-core.js}`):**
+  - Explizite helle Vordergrundfarben (`#e6edf3`) auf `.md-content pre`, `.md-content pre code`, `.codeblock-wrap`, `.codeblock-wrap pre`, `.codeblock-wrap pre code`, `.hermes-inline-preview-code` und `.h-diff-code` sowie kontrastreicher Codeblock-Header/Copy-Button (`#cbd5e1` / `#e2e8f0` auf `#161b22`) verhindern Schwarz-auf-Schwarz im Light-Mode sowohl während des Streamings als auch dauerhaft bei Plain-Text-/ASCII-Diagramm-Codeblöcken ohne Sprach-Tag.
+  - `decorateCodeBlocks()` dekoriert nun alle `pre > code`-Blöcke unabhängig von `highlight.js` und lokalisiert den Kopieren-Button (`⧉ Kopieren` / `⧉ Copy`).
+- **Chat-Live-Aktualisierung & Export-/Reload-Race behoben (`crates/hermes-desktop/ui/js/{app-extras.js, app-composer.js, app-core.js, app-panels.js, app-events.js, chat-stream.js}`):**
+  - `reloadActiveTabMessages()` und `hydrateTabMessages()` überschreiben keine laufenden SSE-/WS-Streams mehr und verwerfen verspätete `/api/sessions/{id}/messages`-Antworten per monotonem `_loadSeq`-Zähler (verhindert unsichtbare neue Antworten bei großen Sessions oder parallel laufendem Export).
+  - Fenster-Check (`CHAT_RENDER_WINDOW_SIZE`) und Prüfung des letzten gerenderten `data-row-id` in `reloadActiveTabMessages()` verhindern übersprungene DOM-Updates bei großen Chats.
+  - `sendChatMessage()` und `tryStreamChat()` übergeben `{ forceBottom: true }`, und `showButterbarNotice()` behält den Scroll-Anker bei eingeblendeter Export-Butterbar bei.
+  - `updateStreamingBubble()` sichert durch `__chatPointerActiveUntil` zurückgestellte Updates per Fallback-Timer (`__deferredStreamTimer`) gegen verlorene `pointerup`-Events (z. B. nach Rechtsklick-/Export-Kontextmenü) ab; `turn_complete` finalisiert vor `setTurnRunning(false)` (Queue-Drain); WebSocket-Reconnect und Tab-Wechsel synchronisieren verpasste Nachrichten automatisch nach.
+- **Vollständige, erweiterbare DE/EN-Übersetzung für gesamte Desktop-UI & alle Einstellungen (`crates/hermes-desktop/ui/{index.html, js/{i18n.js, i18n-settings.js, settings-panel.js, app-composer.js, app-panels.js, app-events.js, app-extras.js, backend-hub.js}}`):**
+  - `i18n.js` auf **400 DE ↔ 400 EN Schlüssel** ausgebaut + erweiterbare Locale-Registry (`registerHermesLocale`, `getHermesLocales`, `{var}`-Interpolation) für künftige Sprachen.
+  - Neuer Katalog `i18n-settings.js` mit **100 % DE/EN-Parität** für alle **19 Einstellungs-Sektionen**, **63 Subpages** (inkl. zweisprachiger DE+EN-Suche), **143 Feld-Labels & Hints**, lokalisierte `<select>`-Anzeigelabels (bei rückwärtskompatiblen SQLite-Speicherwerten), **224 UI-/Custom-Panel-Texte** (inkl. Hauptmodell, Profile/Persona, Themes, Tastaturkürzel, Vault, Browser-Profil, Updates, Deinstallation, Lokale Inferenz-Server, Sicherheitslage, Prompt Guard 2 & OAuth-Portal) sowie `registerHermesSettingsLocale()`.
+  - Neue Sprachauswahl unter **Einstellungen → Darstellung → Allgemein (`ui.language`)** synchron zum `🌐 DE`/`EN`-Schalter im Header + **254 deklarative `data-i18n*`-Bindings** in `index.html`.
+- **UI-Tests (`crates/hermes-desktop/tests/ui_controllers_test.mjs`):** Neuer Testblock 50 für Light-Mode-Codekontrast, Stream-/Reload-Race-Schutz, 100 % DE/EN-Settings-Parität und dynamische Drittsprache (`fr`).
+
 ## [0.5.1] - 2026-12-07
 
 ### Fixed & Improved (Qwen4 Auto-Kompression, Resume-Trigger & Dokumentations-Update)

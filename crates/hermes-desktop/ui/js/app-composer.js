@@ -499,6 +499,7 @@
 
             curTab.ephemeral = false;
             curTab.loadedFromDb = true;
+            curTab._loadSeq = (curTab._loadSeq || 0) + 1;
             const userMsg = {
                 role: 'user',
                 text: text,
@@ -512,7 +513,7 @@
                 pendingAttachments = [];
                 renderAttachmentPills();
             }
-            if (chatTabs[activeChatTabIndex] === curTab) renderActiveTabMessages();
+            if (chatTabs[activeChatTabIndex] === curTab) renderActiveTabMessages({ forceBottom: true });
             else refreshSplitPaneMessages(curTab);
 
             // Behandle Slash-Befehle direkt & nativ
@@ -945,10 +946,28 @@
             if (!container || !activeTab || activeTab !== streamTab) return;
             if (window.__chatPointerActiveUntil && Date.now() < window.__chatPointerActiveUntil) {
                 window.__deferredStreamUpdate = () => updateStreamingBubble(targetTab, targetPlaceholder);
+                // Fallback-Timer, falls pointerup durch Kontextmenü/Export-Klick oder Fensterwechsel verloren geht.
+                if (!window.__deferredStreamTimer) {
+                    const waitMs = Math.max(40, (window.__chatPointerActiveUntil - Date.now()) + 24);
+                    window.__deferredStreamTimer = setTimeout(() => {
+                        window.__deferredStreamTimer = null;
+                        if (window.__chatPointerActiveUntil && Date.now() >= window.__chatPointerActiveUntil) {
+                            window.__chatPointerActiveUntil = 0;
+                        }
+                        if (typeof window.__deferredStreamUpdate === 'function') {
+                            const fn = window.__deferredStreamUpdate;
+                            window.__deferredStreamUpdate = null;
+                            fn();
+                        }
+                    }, waitMs);
+                }
                 return;
             }
             const m = targetPlaceholder || streamTab.messages[streamTab.messages.length - 1];
             if (!m || m.role !== 'assistant') { renderActiveTabMessages(); return; }
+            if (targetPlaceholder && Array.isArray(streamTab.messages) && !streamTab.messages.includes(targetPlaceholder) && targetPlaceholder.streaming) {
+                streamTab.messages.push(targetPlaceholder);
+            }
             let bubble = null;
             if (m.rowId) {
                 bubble = Array.from(container.querySelectorAll('.msg-bubble')).find(el => el.dataset.rowId === String(m.rowId)) || null;
@@ -1085,8 +1104,9 @@
                 timestamp: new Date().toISOString(),
                 model: activeModelForTurn || null
             };
+            curTab._loadSeq = (curTab._loadSeq || 0) + 1;
             curTab.messages.push(placeholder);
-            if (chatTabs[activeChatTabIndex] === curTab) renderActiveTabMessages();
+            if (chatTabs[activeChatTabIndex] === curTab) renderActiveTabMessages({ forceBottom: true });
 
             const controller = new AbortController();
             if (window.HermesChatStream) window.HermesChatStream.registerStream(curTab.sessionId, controller);
@@ -1172,7 +1192,7 @@
                         : -1;
                     saveTurnMetaEntry(sessionId, assistantIdx, placeholder.rowId || null, placeholder.turnUsage || null, placeholder.timestamp || null);
                     updateStreamingBubble(streamTab, placeholder);
-                    reloadActiveTabMessages(sessionId);
+                    reloadActiveTabMessages(sessionId, { afterTurnComplete: true });
                     if (typeof loadSessions === 'function') loadSessions();
                 },
                 onError: () => {
@@ -3183,6 +3203,40 @@
            ========================================================================== */
         const SETTINGS_SECTIONS = window.createSettingsSections(Object.keys(THEMES).length);
 
+        function stx(key, fallback, vars) {
+            if (typeof window.hermesSettingsText === 'function') {
+                return window.hermesSettingsText(key, fallback, vars);
+            }
+            if (vars && typeof vars === 'object') {
+                return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) =>
+                    Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m
+                );
+            }
+            return fallback;
+        }
+
+        function rebuildSettingsSections(lang) {
+            const next = window.createSettingsSections(Object.keys(THEMES).length, lang);
+            const cfg = (window.__configCache && typeof window.__configCache === 'object') ? window.__configCache : {};
+            const activeLang = lang || (typeof getLang === 'function' ? getLang() : 'de');
+            next.forEach(sec => {
+                if (!sec || !Array.isArray(sec.subpages)) return;
+                sec.subpages.forEach(sub => {
+                    if (!sub || !Array.isArray(sub.fields)) return;
+                    sub.fields.forEach(f => {
+                        if (f.key === 'ui.language') {
+                            f.def = activeLang;
+                        } else if (Object.prototype.hasOwnProperty.call(cfg, f.key) && cfg[f.key] !== undefined && cfg[f.key] !== null) {
+                            const v = cfg[f.key];
+                            f.def = (f.type === 'boolean') ? (v === true || v === 'true') : v;
+                        }
+                    });
+                });
+            });
+            SETTINGS_SECTIONS.splice(0, SETTINGS_SECTIONS.length, ...next);
+        }
+        window.rebuildSettingsSections = rebuildSettingsSections;
+
         let activeSettingsSection = 'model';
         let activeSettingsSubpage = 'main';
         let settingsSearchQuery = '';
@@ -3395,7 +3449,7 @@
             const safeFk = escComposerAttr(fieldKey);
             const domKey = escComposerAttr(fieldKey.replace(/\./g, '-'));
             const chipsHtml = visible.length === 0
-                ? `<span style="font-size:0.72rem; color:var(--text-secondary); padding:2px 0;">${tab === 'fav' ? 'Noch keine Favoriten markiert (☆ klicken).' : (tab === 'blocked' ? 'Keine gesperrten Modelle.' : 'Keine passenden Modelle gefunden.')}</span>`
+                ? `<span style="font-size:0.72rem; color:var(--text-secondary); padding:2px 0;">${escapeHtml(tab === 'fav' ? stx('model_empty_fav', 'Noch keine Favoriten markiert (☆ klicken).') : (tab === 'blocked' ? stx('model_empty_blocked', 'Keine gesperrten Modelle.') : stx('model_empty_all', 'Keine passenden Modelle gefunden.')))}</span>`
                 : visible.map(m => {
                     const fmtVal = formatModelValueForField(fieldKey, m);
                     const safeVal = escComposerAttr(fmtVal);
@@ -3405,15 +3459,15 @@
                     const isSelected = selectedSet.has(fmtVal) || (!isMulti && selectedSet.has(m.id));
                     const cls = ['model-chip-wrap', isFav ? 'is-fav' : '', isSelected ? 'is-selected' : '', isBlocked ? 'is-locked' : ''].filter(Boolean).join(' ');
                     const titleAction = isMulti
-                        ? `${fmtVal} zur Liste hinzufügen/entfernen`
-                        : `Modell ${m.id} übernehmen`;
+                        ? stx('model_chip_add_rm_tip', `${fmtVal} zur Liste hinzufügen/entfernen`, { val: fmtVal })
+                        : stx('model_chip_use_tip', `Modell ${m.id} übernehmen`, { id: m.id });
                     return `
                         <span class="${cls}">
                             <button type="button" class="model-chip-btn" title="${escapeHtml(titleAction)}" data-field-key="${safeFk}" data-model-val="${safeVal}" data-on-click="toggleModelFieldSuggestion(this.dataset.fieldKey, this.dataset.modelVal)">
-                                ${isSelected ? '✓ ' : ''}Modell: ${escapeHtml(m.id)}
+                                ${isSelected ? '✓ ' : ''}${escapeHtml(stx('model_chip_prefix', 'Modell:'))} ${escapeHtml(m.id)}
                             </button>
-                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${isFav ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}" data-model-id="${safeId}" data-on-click="toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
-                            <button type="button" class="model-chip-act" title="${isBlocked ? 'Modell wieder freigeben' : 'Modell sperren (aus Vorschlägen ausblenden)'}" data-model-id="${safeId}" data-on-click="toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
+                            <button type="button" class="model-chip-act ${isFav ? 'fav-on' : ''}" title="${escapeHtml(isFav ? stx('model_fav_rm_tip', 'Aus Favoriten entfernen') : stx('model_fav_add_tip', 'Als Favorit markieren'))}" data-model-id="${safeId}" data-on-click="toggleFavoriteModel(this.dataset.modelId)">${isFav ? '⭐' : '☆'}</button>
+                            <button type="button" class="model-chip-act" title="${escapeHtml(isBlocked ? stx('model_unblock_tip', 'Modell wieder freigeben') : stx('model_block_tip', 'Modell sperren (aus Vorschlägen ausblenden)'))}" data-model-id="${safeId}" data-on-click="toggleBlockedModel(this.dataset.modelId)">${isBlocked ? '🔓' : '🔒'}</button>
                         </span>
                     `;
                 }).join('');
@@ -3421,10 +3475,10 @@
             return `
                 <div class="model-sugg-box" id="model-sugg-box-${domKey}">
                     <div class="model-sugg-toolbar">
-                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'all')">Alle (${activeModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'fav')">⭐ Favoriten (${favModels.length})</button>
-                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'blocked')">🔒 Gesperrt (${blockedModels.length})</button>
-                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="Modelle filtern..." value="${escapeHtml(state.q || '')}" data-field-key="${safeFk}" data-on-input="setModelSuggSearch(this.dataset.fieldKey, this.value)">` : ''}
+                        <button type="button" class="model-sugg-tab ${tab === 'all' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'all')">${escapeHtml(stx('model_tab_all', `Alle (${activeModels.length})`, { count: activeModels.length }))}</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'fav' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'fav')">${escapeHtml(stx('model_tab_fav', `⭐ Favoriten (${favModels.length})`, { count: favModels.length }))}</button>
+                        <button type="button" class="model-sugg-tab ${tab === 'blocked' ? 'active' : ''}" data-field-key="${safeFk}" data-on-click="setModelSuggTab(this.dataset.fieldKey, 'blocked')">${escapeHtml(stx('model_tab_blocked', `🔒 Gesperrt (${blockedModels.length})`, { count: blockedModels.length }))}</button>
+                        ${allEntries.length > 8 ? `<input type="text" id="model-sugg-search-${domKey}" class="model-sugg-search" placeholder="${escapeHtml(stx('model_filter_ph', 'Modelle filtern…'))}" value="${escapeHtml(state.q || '')}" data-field-key="${safeFk}" data-on-input="setModelSuggSearch(this.dataset.fieldKey, this.value)">` : ''}
                     </div>
                     <div class="field-quick-chips">${chipsHtml}</div>
                 </div>
@@ -3456,21 +3510,22 @@
 
         function renderSettingsNav() {
             const nav = document.getElementById("settings-nav-pane");
+            if (!nav) return;
             let html = `
                 <div class="settings-search-header">
                     <div class="settings-search-input-wrap">
                         <span style="font-size:0.8rem; color:var(--text-secondary);">🔍</span>
-                        <input type="text" id="settings-search-input" class="settings-search-input" placeholder="Einstellungen filtern & durchsuchen..." value="${escapeHtml(settingsSearchQuery)}" data-on-input="handleSettingsSearch(this.value)">
-                        ${settingsSearchQuery ? `<button class="settings-search-clear" data-on-click="clearSettingsSearch()" title="Suche leeren">✕</button>` : ''}
+                        <input type="text" id="settings-search-input" class="settings-search-input" placeholder="${escapeHtml(stx('search_placeholder', 'Einstellungen filtern & durchsuchen…'))}" value="${escapeHtml(settingsSearchQuery)}" data-on-input="handleSettingsSearch(this.value)">
+                        ${settingsSearchQuery ? `<button class="settings-search-clear" data-on-click="clearSettingsSearch()" title="${escapeHtml(stx('search_clear', 'Suche leeren'))}">✕</button>` : ''}
                     </div>
                     <div class="settings-quick-suggestions">
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Persona')">🧠 Profile &amp; Soul</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Inferenz')">⚡ Inferenz</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Themes')">🎨 Themes</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Vault')">🔑 Vault</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Terminal')">💻 Terminal</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Freigabe')">🛡️ Freigabe</div>
-                        <div class="sugg-tag" data-on-click="filterSettingsTag('Updates')">ℹ️ Updates</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_persona_q', 'Persona'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_persona', '🧠 Profile & Soul'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_inference_q', 'Inferenz'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_inference', '⚡ Inferenz'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_themes_q', 'Themes'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_themes', '🎨 Themes'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_vault_q', 'Vault'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_vault', '🔑 Vault'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_terminal_q', 'Terminal'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_terminal', '💻 Terminal'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_approvals_q', 'Freigabe'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_approvals', '🛡️ Freigabe'))}</div>
+                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_updates_q', 'Updates'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_updates', 'ℹ️ Updates'))}</div>
                     </div>
                 </div>
             `;
@@ -3480,7 +3535,7 @@
             let matchedSubpages = [];
 
             if (q) {
-                // Suche nach Feldern & Subpages (inkl. Keywords)
+                // Suche nach Feldern & Subpages (inkl. zweisprachiger DE/EN Keywords)
                 SETTINGS_SECTIONS.forEach(sec => {
                     if (sec.subpages) {
                         sec.subpages.forEach(sub => {
@@ -3490,7 +3545,8 @@
                             }
                             if (sub.fields) {
                                 sub.fields.forEach(f => {
-                                    if (f.label.toLowerCase().includes(q) || f.hint.toLowerCase().includes(q) || f.key.toLowerCase().includes(q)) {
+                                    const searchHay = String(f.searchText || `${f.label} ${f.hint} ${f.key}`).toLowerCase();
+                                    if (searchHay.includes(q)) {
                                         matchedFields.push({ secId: sec.id, secTitle: sec.title, secIcon: sec.icon, subId: sub.id, subTitle: sub.title, field: f });
                                     }
                                 });
@@ -3504,7 +3560,7 @@
                     html += `
                         <div class="settings-search-dropdown">
                             <div style="font-size:0.67rem; font-weight:700; color:var(--accent); text-transform:uppercase; padding:0.25rem 0.5rem;">
-                                💡 Vorgeschlagene Optionen (${totalMatches})
+                                ${escapeHtml(stx('sugg_header', `💡 Vorgeschlagene Optionen (${totalMatches})`, { count: totalMatches }))}
                             </div>
                     `;
                     const subSlice = matchedSubpages.slice(0, 4);
@@ -3515,7 +3571,7 @@
                                     <span>${m.secIcon}</span>
                                     <span>${escapeHtml(m.subTitle)}</span>
                                 </div>
-                                <div class="settings-sugg-sub">${escapeHtml(m.secTitle)} → Bereich öffnen</div>
+                                <div class="settings-sugg-sub">${escapeHtml(stx('sugg_open_section', `${m.secTitle} → Bereich öffnen`, { sec: m.secTitle }))}</div>
                             </div>
                         `;
                     });
@@ -3545,18 +3601,16 @@
                 html += `
                     <div class="nav-item ${isSecActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-on-click="selectSettingsSection(this.dataset.secId)">
                         <span>${sec.icon}</span>
-                        <span>${sec.title}</span>
+                        <span>${escapeHtml(sec.title)}</span>
                     </div>
                 `;
                 if (isSecActive && sec.subpages) {
                     sec.subpages.forEach(sub => {
                         const isSubActive = sub.id === activeSettingsSubpage;
-                        const subTitle = sub.customRenderer === 'themeGrid'
-                            ? `Design & ${Object.keys(THEMES).length} Theme-Presets`
-                            : sub.title;
+                        const subTitle = sub.title;
                         html += `
                             <div class="subpage-item ${isSubActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-sub-id="${escComposerAttr(sub.id)}" data-on-click="selectSettingsSubpage(this.dataset.secId, this.dataset.subId)">
-                                • ${subTitle}
+                                • ${escapeHtml(subTitle)}
                             </div>
                         `;
                     });
@@ -3609,7 +3663,7 @@
                     } else if (f.key === 'sessions.default_path') {
                         chips = `
                             <div class="field-quick-chips">
-                                <span class="field-chip" data-config-key="${escComposerAttr(f.key)}" data-on-click="applyFieldSuggestion(this.dataset.configKey, '.')">💡 Aktuelles Verzeichnis (.)</span>
+                                <span class="field-chip" data-config-key="${escComposerAttr(f.key)}" data-on-click="applyFieldSuggestion(this.dataset.configKey, '.')">${escapeHtml(stx('chip_cwd_current', '💡 Aktuelles Verzeichnis (.)'))}</span>
                             </div>
                         `;
                     }
@@ -3623,13 +3677,15 @@
                         || f.key === 'LMSTUDIO_BASE_URL'
                     );
                     const testBtnHtml = isTestableProviderField
-                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" data-config-key="${safeFieldKey}" data-field-id="${safeFieldId}" data-on-click="testProviderApiKey(this.dataset.configKey, this.dataset.fieldId)">⚡ Testen</button>`
+                        ? `<button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.38rem 0.65rem;" data-config-key="${safeFieldKey}" data-field-id="${safeFieldId}" data-on-click="testProviderApiKey(this.dataset.configKey, this.dataset.fieldId)">${escapeHtml(stx('provider_test_btn', '⚡ Testen'))}</button>`
                         : '';
                     const testStatusHtml = isTestableProviderField
                         ? `<div id="provider-test-status-${safeFieldId}" style="font-size:0.74rem; margin-top:0.35rem; min-height:1em;"></div>`
                         : '';
                     if (f.cliOnly) {
-                        const displayVal = f.type === 'boolean' ? (f.def ? 'aktiv (true)' : 'inaktiv (false)') : String(f.def ?? '');
+                        const rawDisplayVal = f.type === 'boolean'
+                            ? (f.def ? stx('bool_active', 'aktiv (true)') : stx('bool_inactive', 'inaktiv (false)'))
+                            : ((f.optionLabels && f.optionLabels[String(f.def ?? '')]) || String(f.def ?? ''));
                         const cliCmd = `rusty_hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
                         if (f.key === 'security.prompt_guard.fail_closed' && window.HermesSecuritySettings) {
                             const cfgSnapshot = Object.assign({}, window.__configCache || {}, {
@@ -3641,21 +3697,26 @@
                             control = `
                                 <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
                                     <span class="badge-status" id="settings-effective-fail-closed-badge" data-cli-only="true" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem;">${escapeHtml(badge.text)}</span>
-                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">${escapeHtml(stx('cli_copy', '📋 CLI kopieren'))}</button>
                                 </div>
                             `;
                         } else {
                             control = `
                                 <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
-                                    <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">🔒 CLI-geschützt (${escapeHtml(displayVal)})</span>
-                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI kopieren</button>
+                                    <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">${escapeHtml(stx('cli_protected', `🔒 CLI-geschützt (${rawDisplayVal})`, { val: rawDisplayVal }))}</span>
+                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">${escapeHtml(stx('cli_copy', '📋 CLI kopieren'))}</button>
                                 </div>
                             `;
                         }
                     } else if (f.type === 'boolean') {
                         control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} data-on-change="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
                     } else if (f.type === 'select') {
-                        let opts = f.options.map(opt => `<option value="${escComposerAttr(opt)}" ${String(opt).toLowerCase() === String(f.def).toLowerCase() ? 'selected' : ''}>${escapeHtml(opt)}</option>`).join('');
+                        let opts = f.options.map(opt => {
+                            const optDisp = (f.optionLabels && Object.prototype.hasOwnProperty.call(f.optionLabels, opt))
+                                ? f.optionLabels[opt]
+                                : opt;
+                            return `<option value="${escComposerAttr(opt)}" ${String(opt).toLowerCase() === String(f.def).toLowerCase() ? 'selected' : ''}>${escapeHtml(optDisp)}</option>`;
+                        }).join('');
                         control = `<select class="input-select" id="${safeFieldId}" data-config-key="${safeFieldKey}" data-on-change="saveConfigField(this.dataset.configKey, this.value)">${opts}</select>`;
                     } else if (f.type === 'number') {
                         const numAttrs = [
@@ -3668,7 +3729,7 @@
                         control = `
                             <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
                                 <input type="password" class="input-text" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escapeHtml(String(f.def || ''))}" placeholder="●●●●●●●●" data-on-change="saveConfigField(this.dataset.configKey, this.value)">
-                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" data-field-id="${safeFieldId}" data-on-click="togglePasswordVisibility(this.dataset.fieldId, this)" title="Klartext anzeigen / verbergen">👁</button>
+                                <button type="button" class="btn-outline" style="padding:0.38rem 0.55rem;" data-field-id="${safeFieldId}" data-on-click="togglePasswordVisibility(this.dataset.fieldId, this)" title="${escapeHtml(stx('pw_toggle_tip', 'Klartext anzeigen / verbergen'))}">👁</button>
                                 ${testBtnHtml}
                             </div>
                         `;
@@ -3702,23 +3763,25 @@
                     `;
                 });
             } else {
-                fieldsHtml = `<div class="card"><div class="card-row"><div class="card-info"><div class="card-label">Bereich leer</div></div></div></div>`;
+                fieldsHtml = `<div class="card"><div class="card-row"><div class="card-info"><div class="card-label">${escapeHtml(stx('section_empty', 'Bereich leer'))}</div></div></div></div>`;
             }
 
             let extraPetHtml = '';
             if (secId === 'appearance' && subId === 'pet') {
                 const posInfo = window.HermesPetDrag ? window.HermesPetDrag.getPosition() : null;
-                const posText = posInfo ? `Frei platziert (${posInfo.x}px, ${posInfo.y}px)` : 'Standard-Position (unten rechts)';
+                const posText = posInfo
+                    ? stx('pet_pos_free', `Frei platziert (${posInfo.x}px, ${posInfo.y}px)`, { x: posInfo.x, y: posInfo.y })
+                    : stx('pet_pos_default', 'Standard-Position (unten rechts)');
                 extraPetHtml = `
                     <div class="card">
                         <div class="card-row">
                             <div class="card-info">
-                                <div class="card-label">Begleiter-Position &amp; Fenster</div>
-                                <div class="card-hint">Ziehe den Begleiter per Maus/Touch frei im Fenster oder löse ihn in ein eigenes schwebendes Fenster. <span id="pet-position-readout" style="color:var(--accent); font-weight:600;">${posText}</span></div>
+                                <div class="card-label">${escapeHtml(stx('pet_pos_title', 'Begleiter-Position & Fenster'))}</div>
+                                <div class="card-hint">${escapeHtml(stx('pet_pos_hint', 'Ziehe den Begleiter per Maus/Touch frei im Fenster oder löse ihn in ein eigenes schwebendes Fenster.'))} <span id="pet-position-readout" style="color:var(--accent); font-weight:600;">${escapeHtml(posText)}</span></div>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" data-on-click="window.HermesPetDrag && window.HermesPetDrag.reset()">📍 Position zurücksetzen</button>
-                                <button type="button" class="btn-outline" data-on-click="window.HermesNative && window.HermesNative.openAuxWindow('pet-overlay')">↗ Eigenes Fenster</button>
+                                <button type="button" class="btn-outline" data-on-click="window.HermesPetDrag && window.HermesPetDrag.reset()">${escapeHtml(stx('pet_pos_reset', '📍 Position zurücksetzen'))}</button>
+                                <button type="button" class="btn-outline" data-on-click="window.HermesNative && window.HermesNative.openAuxWindow('pet-overlay')">${escapeHtml(stx('pet_pos_popout', '↗ Eigenes Fenster'))}</button>
                             </div>
                         </div>
                     </div>
@@ -3730,56 +3793,56 @@
                     <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
                         <div>
                             <h1 class="page-title">${sec.icon} ${escapeHtml(sec.title)} → ${escapeHtml(subTitle)}</h1>
-                            <p class="page-desc">Verwalte isolierte Profile (Datenbank + eigene Markdown-Dateien), die Assistenten-Persönlichkeit sowie <code>SOUL.md</code>, <code>AGENTS.md</code>, <code>USER.md</code> und <code>MEMORY.md</code> zentral an einem Ort.</p>
+                            <p class="page-desc">${escapeHtml(stx('beh_desc', 'Verwalte isolierte Profile (Datenbank + eigene Markdown-Dateien), die Assistenten-Persönlichkeit sowie SOUL.md, AGENTS.md, USER.md und MEMORY.md zentral an einem Ort.'))}</p>
                         </div>
                         <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
-                            <span>💾</span> Einstellungen speichern
+                            <span>💾</span> ${escapeHtml(stx('save_all_btn', 'Einstellungen speichern'))}
                         </button>
                     </div>
 
                     <div class="settings-section-heading">
-                        <span>👤 1. Profile (Isolierte Datenbank + Eigene Dateien)</span>
+                        <span>${escapeHtml(stx('beh_sec1', '👤 1. Profile (Isolierte Datenbank + Eigene Dateien)'))}</span>
                     </div>
                     <div class="card" id="settings-profile-manager-card">
                         <div class="card-row" style="margin-bottom:0.75rem; flex-wrap:wrap; gap:0.65rem;">
                             <div class="card-info">
-                                <div class="card-label">Aktives Profil: <span class="badge-status" id="settings-active-profile-pill">default (Standard)</span></div>
-                                <div class="card-hint">Wechseln, anlegen, umbenennen oder löschen. Grüne Badges zeigen profil-eigene <code>SOUL.md</code>-, <code>AGENTS.md</code>-, <code>USER.md</code>- und <code>MEMORY.md</code>-Dateien an.</div>
+                                <div class="card-label">${escapeHtml(stx('beh_active_profile', 'Aktives Profil:'))} <span class="badge-status" id="settings-active-profile-pill">default</span></div>
+                                <div class="card-hint">${escapeHtml(stx('beh_profile_hint', 'Wechseln, anlegen, umbenennen oder löschen. Grüne Badges zeigen profil-eigene SOUL.md-, AGENTS.md-, USER.md- und MEMORY.md-Dateien an.'))}</div>
                             </div>
                             <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" data-on-click="loadProfiles()">🔄 Aktualisieren</button>
-                                <button type="button" class="btn-send" style="padding:0.38rem 0.85rem; font-size:0.78rem;" data-on-click="createProfilePrompt()">➕ Neues Profil…</button>
+                                <button type="button" class="btn-outline" data-on-click="loadProfiles()">${escapeHtml(stx('beh_btn_refresh', '🔄 Aktualisieren'))}</button>
+                                <button type="button" class="btn-send" style="padding:0.38rem 0.85rem; font-size:0.78rem;" data-on-click="createProfilePrompt()">${escapeHtml(stx('beh_btn_new_profile', '➕ Neues Profil…'))}</button>
                             </div>
                         </div>
                         <div id="settings-profile-manager-list" class="settings-profile-grid">
-                            <div style="font-size:0.78rem; color:var(--text-secondary);">Lade Profile…</div>
+                            <div style="font-size:0.78rem; color:var(--text-secondary);">${escapeHtml(stx('beh_loading_profiles', 'Lade Profile…'))}</div>
                         </div>
                     </div>
 
                     <div class="settings-section-heading">
-                        <span>🎭 2. Verhalten &amp; Persönlichkeit</span>
+                        <span>${escapeHtml(stx('beh_sec2', '🎭 2. Verhalten & Persönlichkeit'))}</span>
                     </div>
                     ${fieldsHtml}
                     <div class="card persona-presets-editor" id="settings-persona-presets-card">
                         <div class="card-row" style="margin-bottom:0.55rem; flex-wrap:wrap; gap:0.5rem;">
                             <div class="card-info">
-                                <div class="card-label">🎭 Editierbare Persona-Vorlagen (<span id="persona-preset-active-label">Hermes</span>)</div>
-                                <div class="card-hint">Passe den Stil-Prompt der gewählten Persona an oder lege eigene Personas für das Dropdown oben an. (<code>Hermes</code> nutzt pur deine <code>SOUL.md</code>.)</div>
+                                <div class="card-label">${escapeHtml(stx('beh_persona_title', '🎭 Editierbare Persona-Vorlagen'))} (<span id="persona-preset-active-label">Hermes</span>)</div>
+                                <div class="card-hint">${escapeHtml(stx('beh_persona_hint', 'Passe den Stil-Prompt der gewählten Persona an oder lege eigene Personas für das Dropdown oben an. (Hermes nutzt pur deine SOUL.md.)'))}</div>
                             </div>
                             <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" id="btn-persona-preset-delete" data-on-click="deleteCurrentPersonalityPreset()">🗑️ Löschen</button>
-                                <button type="button" class="btn-send" id="btn-persona-preset-save" style="padding:0.35rem 0.8rem; font-size:0.78rem;" data-on-click="saveCurrentPersonalityPreset()">💾 Persona speichern</button>
+                                <button type="button" class="btn-outline" id="btn-persona-preset-delete" data-on-click="deleteCurrentPersonalityPreset()">${escapeHtml(stx('beh_btn_delete', '🗑️ Löschen'))}</button>
+                                <button type="button" class="btn-send" id="btn-persona-preset-save" style="padding:0.35rem 0.8rem; font-size:0.78rem;" data-on-click="saveCurrentPersonalityPreset()">${escapeHtml(stx('beh_btn_save_persona', '💾 Persona speichern'))}</button>
                             </div>
                         </div>
-                        <textarea id="persona-preset-prompt-input" class="persona-doc-editor" style="min-height:92px; height:105px; margin-bottom:0.6rem;" placeholder="Optionaler Stil-/Verhaltens-Prompt für diese Persona..." data-on-input="onPersonalityPresetPromptInput()"></textarea>
+                        <textarea id="persona-preset-prompt-input" class="persona-doc-editor" style="min-height:92px; height:105px; margin-bottom:0.6rem;" placeholder="${escapeHtml(stx('beh_persona_prompt_ph', 'Optionaler Stil-/Verhaltens-Prompt für diese Persona…'))}" data-on-input="onPersonalityPresetPromptInput()"></textarea>
                         <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
-                            <input type="text" class="input-text" id="persona-preset-new-name" placeholder="Neue Persona anlegen (z. B. Architekt, Reviewer)..." style="flex:1; min-width:200px;" data-on-keydown="if(event.key==='Enter'){event.preventDefault();addCustomPersonalityPreset();}">
-                            <button type="button" class="btn-outline" data-on-click="addCustomPersonalityPreset()">➕ Neue Persona</button>
+                            <input type="text" class="input-text" id="persona-preset-new-name" placeholder="${escapeHtml(stx('beh_persona_new_ph', 'Neue Persona anlegen (z. B. Architekt, Reviewer)…'))}" style="flex:1; min-width:200px;" data-on-keydown="if(event.key==='Enter'){event.preventDefault();addCustomPersonalityPreset();}">
+                            <button type="button" class="btn-outline" data-on-click="addCustomPersonalityPreset()">${escapeHtml(stx('beh_btn_new_persona', '➕ Neue Persona'))}</button>
                         </div>
                     </div>
 
                     <div class="settings-section-heading">
-                        <span>🧠 3. Persona-, Agent- &amp; Gedächtnis-Dateien</span>
+                        <span>${escapeHtml(stx('beh_sec3', '🧠 3. Persona-, Agent- & Gedächtnis-Dateien'))}</span>
                     </div>
                     <div class="card" id="settings-persona-files-card">
                         <div class="persona-editor-tabs">
@@ -3788,18 +3851,18 @@
                             <button type="button" class="btn-outline" id="btn-set-doc-user" data-on-click="loadSettingsPersonaFile('USER.md')">👤 USER.md</button>
                             <button type="button" class="btn-outline" id="btn-set-doc-memory" data-on-click="loadSettingsPersonaFile('MEMORY.md')">📚 MEMORY.md</button>
                             <div style="margin-left:auto; display:flex; gap:0.45rem; flex-wrap:wrap;">
-                                <button type="button" class="btn-outline" id="btn-set-doc-reload" data-on-click="reloadSettingsPersonaFileFromDisk()" title="Lokalen Entwurf verwerfen und Datei von Festplatte neu laden">🔄 Neu laden</button>
-                                <button type="button" class="btn-send" id="btn-set-doc-save" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-on-click="saveSettingsPersonaFile()">💾 Datei speichern</button>
+                                <button type="button" class="btn-outline" id="btn-set-doc-reload" data-on-click="reloadSettingsPersonaFileFromDisk()" title="${escapeHtml(stx('beh_btn_reload_tip', 'Lokalen Entwurf verwerfen und Datei von Festplatte neu laden'))}">${escapeHtml(stx('beh_btn_reload', '🔄 Neu laden'))}</button>
+                                <button type="button" class="btn-send" id="btn-set-doc-save" style="padding:0.35rem 0.85rem; font-size:0.78rem;" data-on-click="saveSettingsPersonaFile()">${escapeHtml(stx('beh_btn_save_file', '💾 Datei speichern'))}</button>
                             </div>
                         </div>
                         <div class="persona-meta-bar">
-                            <span>Profil: <strong id="settings-persona-profile-badge">default</strong></span>
-                            <span class="persona-scope-pill is-template" id="settings-persona-scope-badge">Lade…</span>
-                            <span class="persona-scope-pill is-inherited" id="settings-persona-dirty-badge" style="display:none;">● Ungespeichert</span>
+                            <span>${escapeHtml(stx('beh_meta_profile', 'Profil:'))} <strong id="settings-persona-profile-badge">default</strong></span>
+                            <span class="persona-scope-pill is-template" id="settings-persona-scope-badge">${escapeHtml(typeof t === 'function' ? t('loading') : 'Lade…')}</span>
+                            <span class="persona-scope-pill is-inherited" id="settings-persona-dirty-badge" style="display:none;">${escapeHtml(stx('beh_meta_unsaved', '● Ungespeichert'))}</span>
                             <code id="settings-persona-path" style="font-size:0.72rem; word-break:break-all;">…</code>
-                            <span id="settings-persona-charcount" style="margin-left:auto; font-size:0.72rem;">0 Zeichen</span>
+                            <span id="settings-persona-charcount" style="margin-left:auto; font-size:0.72rem;">0 ${escapeHtml(stx('beh_chars_unit', 'Zeichen'))}</span>
                         </div>
-                        <textarea id="settings-persona-textarea" class="persona-doc-editor" placeholder="Lade Markdown-Inhalt..." data-on-input="onSettingsPersonaInput(this.value)" data-on-keydown="if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveSettingsPersonaFile();}"></textarea>
+                        <textarea id="settings-persona-textarea" class="persona-doc-editor" placeholder="${escapeHtml(stx('beh_editor_ph', 'Lade Markdown-Inhalt…'))}" data-on-input="onSettingsPersonaInput(this.value)" data-on-keydown="if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveSettingsPersonaFile();}"></textarea>
                     </div>
                 `;
                 renderSettingsProfileManager();
@@ -3816,11 +3879,11 @@
             body.innerHTML = `
                 <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
                     <div>
-                        <h1 class="page-title">${sec.icon} ${sec.title} → ${subTitle}</h1>
-                        <p class="page-desc">Konfiguration für ${sec.title} (${subTitle}). Alle Änderungen werden nativ in der SQLite-Datenbank persistiert.</p>
+                        <h1 class="page-title">${sec.icon} ${escapeHtml(sec.title)} → ${escapeHtml(subTitle)}</h1>
+                        <p class="page-desc">${escapeHtml(stx('page_desc_tpl', `Konfiguration für ${sec.title} (${subTitle}). Alle Änderungen werden nativ in der SQLite-Datenbank persistiert.`, { sec: sec.title, sub: subTitle }))}</p>
                     </div>
                     <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
-                        <span>💾</span> Einstellungen speichern
+                        <span>💾</span> ${escapeHtml(stx('save_all_btn', 'Einstellungen speichern'))}
                     </button>
                 </div>
                 ${fieldsHtml}
@@ -3982,8 +4045,9 @@
             const listEl = document.getElementById('settings-profile-manager-list');
             const activePill = document.getElementById('settings-active-profile-pill');
             const activeName = getSettingsPersonaProfileKey();
+            const defaultLbl = (typeof t === 'function') ? t('profile_default', 'Standard') : 'Standard';
             if (activePill) {
-                activePill.textContent = activeName === 'default' ? 'default (Standard)' : activeName;
+                activePill.textContent = activeName === 'default' ? `default (${defaultLbl})` : activeName;
             }
             if (!listEl) return;
 
@@ -4000,6 +4064,8 @@
                 }];
             }
 
+            const activeWord = (typeof t === 'function') ? t('active', 'Aktiv') : 'Aktiv';
+            const inactiveWord = (typeof t === 'function') ? t('inactive', 'Inaktiv') : 'Inaktiv';
             listEl.innerHTML = profiles.map(p => {
                 const safeProfileName = escComposerAttr(p.name);
                 const docBadge = (present, label, title) =>
@@ -4010,20 +4076,20 @@
                     docBadge(p.has_user, 'USER', 'USER.md') +
                     docBadge(p.has_memory, 'MEMORY', 'MEMORY.md');
                 const renameDeleteHtml = p.is_default ? '' : (
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="renameProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil erst wechseln zum Umbenennen"' : 'title="Profil umbenennen"'}>✏️</button>` +
-                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="deleteProfile(this.dataset.profileName)" ${p.active ? 'disabled title="Aktives Profil kann nicht gelöscht werden"' : 'title="Profil löschen"'}>🗑️</button>`
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="renameProfile(this.dataset.profileName)" ${p.active ? `disabled title="${escapeHtml(stx('beh_prof_rename_dis', 'Aktives Profil erst wechseln zum Umbenennen'))}"` : `title="${escapeHtml(stx('beh_prof_rename_tip', 'Profil umbenennen'))}"`}>✏️</button>` +
+                    `<button type="button" class="btn-outline" style="padding:0.2rem 0.45rem; font-size:0.72rem;" data-profile-name="${safeProfileName}" data-on-click="deleteProfile(this.dataset.profileName)" ${p.active ? `disabled title="${escapeHtml(stx('beh_prof_del_dis', 'Aktives Profil kann nicht gelöscht werden'))}"` : `title="${escapeHtml(stx('beh_prof_del_tip', 'Profil löschen'))}"`}>🗑️</button>`
                 );
                 return `
                     <div class="settings-profile-item ${p.active ? 'is-active' : ''}">
                         <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
                             <div style="font-weight:700; font-size:0.84rem; color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                                ${p.active ? '🟢' : '⚪'} ${escapeHtml(p.name)}${p.is_default ? ' (Standard)' : ''}
+                                ${p.active ? '🟢' : '⚪'} ${escapeHtml(p.name)}${p.is_default ? ` (${escapeHtml(defaultLbl)})` : ''}
                             </div>
-                            <span class="badge-status" style="font-size:0.66rem; ${p.active ? 'background:rgba(34,197,94,0.18); color:#4ade80;' : ''}">${p.active ? 'Aktiv' : 'Inaktiv'}</span>
+                            <span class="badge-status" style="font-size:0.66rem; ${p.active ? 'background:rgba(34,197,94,0.18); color:#4ade80;' : ''}">${escapeHtml(p.active ? activeWord : inactiveWord)}</span>
                         </div>
                         <div class="profile-doc-badges">${badgesHtml}</div>
                         <div style="display:flex; align-items:center; gap:0.35rem; margin-top:auto; flex-wrap:wrap;">
-                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" data-profile-name="${safeProfileName}" data-on-click="switchProfile(this.dataset.profileName)" ${p.active ? 'disabled' : ''}>${p.active ? '✓ Aktiv' : 'Aktivieren'}</button>
+                            <button type="button" class="${p.active ? 'btn-outline' : 'btn-send'}" style="padding:0.24rem 0.65rem; font-size:0.74rem;" data-profile-name="${safeProfileName}" data-on-click="switchProfile(this.dataset.profileName)" ${p.active ? 'disabled' : ''}>${escapeHtml(p.active ? stx('beh_prof_active_btn', '✓ Aktiv') : stx('beh_prof_activate', 'Aktivieren'))}</button>
                             ${renameDeleteHtml}
                         </div>
                     </div>
@@ -4032,15 +4098,15 @@
         }
 
         function formatPersonaScopeBadge(scope, exists) {
-            if (scope === 'profile') return { text: 'Profil-Datei', cls: 'is-profile' };
-            if (scope === 'global') return { text: 'Globale Datei', cls: 'is-global' };
-            if (scope === 'inherited') return { text: 'Geerbt (noch nicht im Profil)', cls: 'is-inherited' };
+            if (scope === 'profile') return { text: stx('scope_profile', 'Profil-Datei'), cls: 'is-profile' };
+            if (scope === 'global') return { text: stx('scope_global', 'Globale Datei'), cls: 'is-global' };
+            if (scope === 'inherited') return { text: stx('scope_inherited', 'Geerbt (noch nicht im Profil)'), cls: 'is-inherited' };
             if (scope === 'workspace') {
                 return exists
-                    ? { text: 'Workspace-Datei', cls: 'is-global' }
-                    : { text: 'Workspace (noch nicht im Profil)', cls: 'is-inherited' };
+                    ? { text: stx('scope_workspace', 'Workspace-Datei'), cls: 'is-global' }
+                    : { text: stx('scope_workspace_new', 'Workspace (noch nicht im Profil)'), cls: 'is-inherited' };
             }
-            return { text: 'Vorlage (ungespeichert)', cls: 'is-template' };
+            return { text: stx('scope_template', 'Vorlage (ungespeichert)'), cls: 'is-template' };
         }
 
         function applySettingsPersonaMeta(meta, charLen) {
@@ -4059,13 +4125,14 @@
                 const srcPath = m.path || '';
                 const savePath = m.save_path || '';
                 if (savePath && srcPath && savePath !== srcPath && (m.scope === 'inherited' || (m.scope === 'workspace' && !m.exists))) {
-                    pathEl.textContent = `Quelle: ${srcPath} → Ziel: ${savePath}`;
+                    pathEl.textContent = stx('scope_src_dst', `Quelle: ${srcPath} → Ziel: ${savePath}`, { src: srcPath, dst: savePath });
                 } else {
                     pathEl.textContent = srcPath || savePath || '—';
                 }
             }
             if (countEl) {
-                countEl.textContent = `${Number(charLen || 0).toLocaleString('de-DE')} Zeichen`;
+                const localeFmt = (typeof getLang === 'function' && getLang() === 'en') ? 'en-US' : 'de-DE';
+                countEl.textContent = `${Number(charLen || 0).toLocaleString(localeFmt)} ${stx('beh_chars_unit', 'Zeichen')}`;
             }
         }
 

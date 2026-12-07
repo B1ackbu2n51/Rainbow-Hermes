@@ -601,8 +601,8 @@
                 if (global.HermesStatusMetrics) {
                     global.HermesStatusMetrics.onTurnComplete(sessionId, data, global.document);
                 }
-                if (typeof c.setTurnRunning === 'function') c.setTurnRunning(false, { aborted: !!data.aborted });
                 if (typeof c.onFinalize === 'function') c.onFinalize(data);
+                if (typeof c.setTurnRunning === 'function') c.setTurnRunning(false, { aborted: !!data.aborted });
                 break;
             }
 

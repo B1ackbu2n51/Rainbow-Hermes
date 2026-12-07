@@ -2,9 +2,9 @@
 (function (global) {
     'use strict';
 
-    function createSettingsSections(themeCount) {
+    function createSettingsSections(themeCount, lang) {
         const count = Number.isFinite(Number(themeCount)) ? Number(themeCount) : 12;
-        return [
+        const sections = [
             {
                 id: 'model', title: 'Modell', icon: '📦',
                 subpages: [
@@ -60,6 +60,7 @@
                 id: 'appearance', title: 'Darstellung', icon: '🎨',
                 subpages: [
                     { id: 'general', title: 'Allgemein & UI-Skalierung', fields: [
+                        { key: 'ui.language', label: 'Oberflächensprache (Language)', hint: 'Sprache der Desktop-Oberfläche (Deutsch / Englisch; über Locale-Registry für weitere Sprachen erweiterbar).', type: 'select', options: ['de', 'en'], def: 'de' },
                         { key: 'appearance.mode', label: 'Theme-Modus', hint: 'Farbschema der Desktop-Oberfläche.', type: 'select', options: ['Dark', 'Light', 'System'], def: 'Dark' },
                         { key: 'appearance.vibrancy', label: 'Glass & Vibrancy Transparenz', hint: 'Aero/Mica Fenstertransparenz-Effekt.', type: 'boolean', def: true }
                     ]},
@@ -361,9 +362,25 @@
                 ]
             }
         ];
+        if (typeof global.localizeSettingsSections === 'function') {
+            return global.localizeSettingsSections(sections, lang, count);
+        }
+        return sections;
     }
 
-    function resolveFailClosedStatus(cfg) {
+    function settingsTxt(key, fallback, vars, lang) {
+        if (typeof global.hermesSettingsText === 'function') {
+            return global.hermesSettingsText(key, fallback, vars, lang);
+        }
+        if (vars && typeof vars === 'object') {
+            return String(fallback).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) =>
+                Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m
+            );
+        }
+        return fallback;
+    }
+
+    function resolveFailClosedStatus(cfg, lang) {
         const map = (cfg && typeof cfg === 'object') ? cfg : {};
         const rawProfile = String(map['security.profile'] || 'standard').trim().toLowerCase();
         const profile = rawProfile === 'strict' ? 'strict' : 'standard';
@@ -373,12 +390,12 @@
             || String(rawExplicit || '').trim() === '1';
         const effectiveFailClosed = profile === 'strict' || explicitFailClosed;
         const reason = explicitFailClosed && profile === 'strict'
-            ? 'Profil "strict" + CLI-Override'
+            ? settingsTxt('fc_reason_both', 'Profil "strict" + CLI-Override', null, lang)
             : profile === 'strict'
-                ? 'Sicherheitsprofil "strict"'
+                ? settingsTxt('fc_reason_strict', 'Sicherheitsprofil "strict"', null, lang)
                 : explicitFailClosed
-                    ? 'CLI-Override (security.prompt_guard.fail_closed=true)'
-                    : 'Standardprofil (Fail-Open)';
+                    ? settingsTxt('fc_reason_cli', 'CLI-Override (security.prompt_guard.fail_closed=true)', null, lang)
+                    : settingsTxt('fc_reason_std', 'Standardprofil (Fail-Open)', null, lang);
         return {
             profile,
             explicitFailClosed,
@@ -387,19 +404,19 @@
         };
     }
 
-    function formatFailClosedBadge(cfg) {
-        const st = resolveFailClosedStatus(cfg);
+    function formatFailClosedBadge(cfg, lang) {
+        const st = resolveFailClosedStatus(cfg, lang);
         return st.effectiveFailClosed
             ? {
                 active: true,
-                text: `🔒 Effektiv: Fail-Closed AKTIV (${st.reason})`,
+                text: settingsTxt('fc_badge_active', `🔒 Effektiv: Fail-Closed AKTIV (${st.reason})`, { reason: st.reason }, lang),
                 bg: 'rgba(34,197,94,0.16)',
                 color: '#4ade80',
                 status: st,
             }
             : {
                 active: false,
-                text: `⚠ Effektiv: Fail-Open (${st.reason})`,
+                text: settingsTxt('fc_badge_open', `⚠ Effektiv: Fail-Open (${st.reason})`, { reason: st.reason }, lang),
                 bg: 'rgba(245,158,11,0.14)',
                 color: '#fbbf24',
                 status: st,

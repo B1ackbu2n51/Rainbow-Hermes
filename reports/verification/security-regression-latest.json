@@ -8,12 +8,12 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "bd5f009b14",
+  "git_sha": "d36cc3b623",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11713,
     "agents_md_under_ceiling": true,
-    "checked_files": 284,
+    "checked_files": 285,
     "hardcoded_paths_prod_src": 61,
     "mixed_line_endings": 0
   },
@@ -85,5 +85,5 @@
     "unsafe_fn": 13,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.5.1"
+  "workspace_version": "0.5.2"
 }

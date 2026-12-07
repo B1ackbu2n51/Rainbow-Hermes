@@ -1,6 +1,6 @@
 // ═══════════ Phase 4/5 UI Extensions (Notifications, Profiles, Chat-Suche, Context-Menü, Agents, Onboarding, HUD, i18n) ═══════════
 
-// ── i18n DE/EN Framework (4.8) ───────────────────────────────
+// ── i18n Multi-Language Framework (DE / EN + erweiterbar via registerHermesLocale) ───────────
 const I18N_STRINGS = window.HERMES_I18N || {
     de: {
         rail_chat: 'Chat', rail_center: 'Command Center', rail_skills: 'Fähigkeiten', rail_bots: 'Messaging',
@@ -13,15 +13,48 @@ const I18N_STRINGS = window.HERMES_I18N || {
         rail_settings: 'Settings', rail_info: 'About',
     },
 };
-function getLang() { return localStorage.getItem('hermes_lang') || 'de'; }
-function t(key) { const l = I18N_STRINGS[getLang()] || {}; return (l[key] !== undefined) ? l[key] : ((I18N_STRINGS.de && I18N_STRINGS.de[key]) || key); }
+function getLang() {
+    try { return (localStorage.getItem('hermes_lang') || 'de').trim().toLowerCase(); } catch { return 'de'; }
+}
+function t(key, fallback, vars) {
+    if (typeof window.hermesTranslate === 'function') {
+        return window.hermesTranslate(getLang(), key, fallback, vars);
+    }
+    const catalogs = window.HERMES_I18N || I18N_STRINGS || {};
+    const l = catalogs[getLang()] || {};
+    if (l[key] !== undefined) return l[key];
+    if (catalogs.de && catalogs.de[key] !== undefined) return catalogs.de[key];
+    if (catalogs.en && catalogs.en[key] !== undefined) return catalogs.en[key];
+    return fallback !== undefined && fallback !== null && fallback !== '' ? fallback : key;
+}
 function applyLanguage() {
     const lang = getLang();
     if (document.documentElement) document.documentElement.lang = lang;
+    const locales = (typeof window.getHermesLocales === 'function') ? window.getHermesLocales() : [{ code: 'de', badge: 'DE' }, { code: 'en', badge: 'EN' }];
+    const activeLoc = locales.find(l => l && l.code === lang) || { code: lang, badge: lang.slice(0, 2).toUpperCase() };
     const langCode = document.getElementById('lang-toggle-code');
-    if (langCode) langCode.textContent = lang.toUpperCase();
+    if (langCode) langCode.textContent = activeLoc.badge || lang.toUpperCase();
     const langBtn = document.getElementById('lang-toggle-btn');
     if (langBtn) langBtn.title = t('lang_toggle_tooltip');
+    // Deklarative data-i18n* Attribute im gesamten DOM aktualisieren
+    if (typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll('[data-i18n]').forEach(el => {
+            const k = el.getAttribute('data-i18n');
+            if (k) el.textContent = t(k);
+        });
+        document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+            const k = el.getAttribute('data-i18n-placeholder');
+            if (k) el.placeholder = t(k);
+        });
+        document.querySelectorAll('[data-i18n-title]').forEach(el => {
+            const k = el.getAttribute('data-i18n-title');
+            if (k) el.title = t(k);
+        });
+        document.querySelectorAll('[data-i18n-aria-label]').forEach(el => {
+            const k = el.getAttribute('data-i18n-aria-label');
+            if (k) el.setAttribute('aria-label', t(k));
+        });
+    }
     const map = [
         ['#rail-chat .label', 'rail_chat'], ['#rail-command-center .label', 'rail_center'],
         ['#cc-nav-capabilities .cc-nav-label', 'rail_skills'], ['#cc-nav-messaging .cc-nav-label', 'rail_bots'],
@@ -87,6 +120,17 @@ function applyLanguage() {
     if (livePillName && /^(Sandbox-Modus|Sandbox mode)$/i.test(String(livePillName.textContent || '').trim())) {
         livePillName.textContent = t('live_sandbox_mode');
     }
+    const rPill = document.getElementById('composer-reasoning-pill-name');
+    if (rPill) {
+        const rawEff = String((window.__configCache && window.__configCache['agent.reasoning_effort']) || 'medium').toLowerCase();
+        const effKeyMap = { none: 'reasoning_none_short', low: 'reasoning_low_short', medium: 'reasoning_medium_short', high: 'reasoning_high_short' };
+        if (effKeyMap[rawEff]) rPill.textContent = t(effKeyMap[rawEff]);
+    }
+    const petStatus = document.getElementById('sb-pet-status');
+    if (petStatus && /^Pet:\s*(An|Aus|On|Off)$/i.test(String(petStatus.textContent || '').trim())) {
+        const isOn = /\b(An|On)$/i.test(String(petStatus.textContent || '').trim());
+        petStatus.textContent = isOn ? t('sb_pet_on') : t('sb_pet_off');
+    }
     const fb = document.getElementById('chat-fork-btn');
     if (fb) {
         fb.title = t('chat_fork_tooltip');
@@ -129,13 +173,48 @@ function applyLanguage() {
         const el = document.getElementById(id);
         if (el) el.textContent = icon + t(key);
     });
+    // Einstellungen-Katalog live auf aktuelle Sprache aktualisieren & bei Bedarf neu rendern
+    if (typeof window.rebuildSettingsSections === 'function') {
+        window.rebuildSettingsSections(lang);
+        const navPane = document.getElementById('settings-nav-pane');
+        if (navPane && typeof renderSettingsNav === 'function') {
+            renderSettingsNav();
+        }
+    }
+    if (typeof syncSecurityFailClosedBadges === 'function') syncSecurityFailClosedBadges();
     if (typeof updateForkProvenanceBanner === 'function') updateForkProvenanceBanner();
 }
-function cycleLang() {
-    const next = getLang() === 'de' ? 'en' : 'de';
-    localStorage.setItem('hermes_lang', next);
+function setLanguage(code, opts) {
+    const o = opts || {};
+    const locales = (typeof window.getHermesLocales === 'function')
+        ? window.getHermesLocales()
+        : [{ code: 'de', name: 'Deutsch', badge: 'DE' }, { code: 'en', name: 'English', badge: 'EN' }];
+    const norm = String(code || 'de').trim().toLowerCase();
+    const matched = locales.find(l => l && l.code === norm) || locales[0] || { code: 'de', name: 'Deutsch', badge: 'DE' };
+    try { localStorage.setItem('hermes_lang', matched.code); } catch {}
+    if (window.__configCache && typeof window.__configCache === 'object') {
+        window.__configCache['ui.language'] = matched.code;
+    }
+    if (o.persistConfig !== false && typeof saveConfigField === 'function') {
+        saveConfigField('ui.language', matched.code, { silent: true, skipSideEffect: true });
+    }
     applyLanguage();
-    showButterbarNotice(next === 'de' ? '🌐 Sprache: Deutsch' : '🌐 Language: English');
+    if (o.notify !== false && typeof showButterbarNotice === 'function') {
+        const customNotice = (window.HERMES_I18N && window.HERMES_I18N[matched.code] && window.HERMES_I18N[matched.code].lang_switched_notice)
+            || `🌐 ${matched.nativeName || matched.name || matched.code.toUpperCase()}`;
+        showButterbarNotice(customNotice);
+    }
+    return matched.code;
+}
+window.setLanguage = setLanguage;
+function cycleLang() {
+    const locales = (typeof window.getHermesLocales === 'function')
+        ? window.getHermesLocales()
+        : [{ code: 'de' }, { code: 'en' }];
+    const cur = getLang();
+    const idx = locales.findIndex(l => l && l.code === cur);
+    const nextEntry = locales[(idx + 1) % locales.length] || { code: cur === 'de' ? 'en' : 'de' };
+    setLanguage(nextEntry.code, { persistConfig: true, notify: true });
 }
 
 // ── Notification Center + Toasts (4.3) ───────────────────────
@@ -191,9 +270,9 @@ function toggleNotificationPanel(e) {
 function renderNotificationPanel() {
     const p = document.getElementById('notification-panel'); if (!p) return;
     if (NotifCenter.items.length === 0) {
-        p.innerHTML = '<div style="padding:1rem; font-size:0.8rem; color:var(--text-secondary); text-align:center;">Keine Benachrichtigungen</div>';
+        p.innerHTML = `<div style="padding:1rem; font-size:0.8rem; color:var(--text-secondary); text-align:center;">${escapeHtml(t('notif_empty', 'Keine Benachrichtigungen'))}</div>`;
     } else {
-        p.innerHTML = '<div style="display:flex; justify-content:space-between; padding:0.35rem 0.6rem; border-bottom:1px solid var(--border); font-size:0.7rem; color:var(--text-secondary);"><span>Benachrichtigungen</span><span data-on-click="clearNotifications()" style="cursor:pointer;">Alle gelesen</span></div>' +
+        p.innerHTML = `<div style="display:flex; justify-content:space-between; padding:0.35rem 0.6rem; border-bottom:1px solid var(--border); font-size:0.7rem; color:var(--text-secondary);"><span>${escapeHtml(t('notif_header', 'Benachrichtigungen'))}</span><span data-on-click="clearNotifications()" style="cursor:pointer;">${escapeHtml(t('notif_mark_read', 'Alle gelesen'))}</span></div>` +
             NotifCenter.items.slice(0, 30).map((n, i) => '<div class="dropdown-item" style="white-space:normal; line-height:1.3;" data-notif-idx="' + Number(i) + '" data-on-click="openNotification(Number(this.dataset.notifIdx))"><strong>' + escapeHtml(n.icon) + ' ' + escapeHtml(n.title) + '</strong><br><span style="font-size:0.72rem; color:var(--text-secondary);">' + escapeHtml(n.body) + '</span></div>').join('');
     }
     NotifCenter.unread = 0; updateNotifBadge();
@@ -979,41 +1058,75 @@ async function ctxMenuAction(action) {
     } catch (e) { showButterbarNotice('Fehler: ' + e.message); }
 }
 function reloadActiveTabMessages(sessionId, opts) {
+    if (!sessionId) return;
     const forceReload = !!(opts && opts.force);
+    const afterTurnComplete = !!(opts && opts.afterTurnComplete);
+    const hasLiveStream = () => {
+        const httpStream = !!(window.HermesChatStream && typeof window.HermesChatStream.isStreamActive === 'function' && window.HermesChatStream.isStreamActive(sessionId));
+        const wsStream = (typeof wsBackgroundPlaceholders !== 'undefined' && wsBackgroundPlaceholders && typeof wsBackgroundPlaceholders.has === 'function' && wsBackgroundPlaceholders.has(sessionId));
+        const tabRef = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sessionId) : null;
+        const tailStreaming = !!(tabRef && Array.isArray(tabRef.messages) && tabRef.messages.some(m => m && m.streaming === true));
+        return httpStream || wsStream || tailStreaming;
+    };
+    if (!forceReload && !afterTurnComplete && hasLiveStream()) return;
+    const startTab = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sessionId) : null;
+    if (startTab) {
+        startTab._loadSeq = (startTab._loadSeq || 0) + 1;
+    }
+    const seq = startTab ? startTab._loadSeq : 0;
     fetch(API_BASE + '/api/sessions/' + encodeURIComponent(sessionId) + '/messages').then(r => r.json()).then(d => {
         if (!d.ok || !Array.isArray(d.messages)) return;
         if (d.usage && window.HermesStatusMetrics) {
             window.HermesStatusMetrics.setSessionUsage(sessionId, d.usage);
         }
         const curTab = chatTabs.find(t => t.sessionId === sessionId) || chatTabs[activeChatTabIndex];
-        if (curTab && curTab.sessionId === sessionId) {
-            let msgs = window.HermesChatStream
-                ? window.HermesChatStream.normalizeSessionMessages(d.messages)
-                : d.messages;
-            if (window.HermesChatStream && typeof window.HermesChatStream.mergePreservedTurnMeta === 'function') {
-                msgs = window.HermesChatStream.mergePreservedTurnMeta(msgs, curTab.messages, loadTurnMetaCache(), sessionId);
-            }
-            syncTabTurnMetaCache(sessionId, msgs);
-            const key = window.HermesChatStream
-                ? window.HermesChatStream.computeReloadFingerprint(msgs)
-                : String(msgs.length);
-            if (!window.__reloadFp) window.__reloadFp = {};
-            const prev = window.__reloadFp[sessionId];
-            if (!forceReload && prev && prev.key === key && Date.now() - prev.t < 2000) return;
-            const container = document.getElementById('chat-messages');
-            const domCount = container ? container.querySelectorAll('.msg-bubble').length : 0;
-            const prevLast = Array.isArray(curTab.messages) && curTab.messages.length ? curTab.messages[curTab.messages.length - 1] : null;
-            const nextLast = msgs.length ? msgs[msgs.length - 1] : null;
-            const sameTurnMeta = Boolean(prevLast && nextLast && !!prevLast.turnUsage === !!nextLast.turnUsage && prevLast.timestamp === nextLast.timestamp);
-            const skipDomRebuild = !forceReload && prev && prev.key === key && curTab.loadedFromDb && domCount === msgs.length && sameTurnMeta;
-            window.__reloadFp[sessionId] = { key, t: Date.now() };
-            curTab.messages = msgs;
-            curTab.loadedFromDb = true;
-            if (chatTabs[activeChatTabIndex] === curTab) {
-                if (!skipDomRebuild) renderActiveTabMessages();
-            } else {
-                renderSplitView();
-            }
+        if (!curTab || curTab.sessionId !== sessionId) return;
+        // Verhindert, dass ein verspäteter /messages-Fetch (z. B. nach Turn N oder großem Export)
+        // eine inzwischen gestartete neue Nachricht / einen aktiven Live-Stream (Turn N+1) überschreibt.
+        if (startTab && curTab === startTab && curTab._loadSeq !== seq) return;
+        const isTailStreaming = () => {
+            const tabRef = Array.isArray(chatTabs) ? chatTabs.find(t => t && t.sessionId === sessionId) : null;
+            return !!(tabRef && Array.isArray(tabRef.messages) && tabRef.messages.some(m => m && m.streaming === true));
+        };
+        if (!forceReload && (afterTurnComplete ? isTailStreaming() : hasLiveStream())) return;
+        let msgs = window.HermesChatStream
+            ? window.HermesChatStream.normalizeSessionMessages(d.messages)
+            : d.messages;
+        if (window.HermesChatStream && typeof window.HermesChatStream.mergePreservedTurnMeta === 'function') {
+            msgs = window.HermesChatStream.mergePreservedTurnMeta(msgs, curTab.messages, loadTurnMetaCache(), sessionId);
+        }
+        syncTabTurnMetaCache(sessionId, msgs);
+        const key = window.HermesChatStream
+            ? window.HermesChatStream.computeReloadFingerprint(msgs)
+            : String(msgs.length);
+        if (!window.__reloadFp) window.__reloadFp = {};
+        const prev = window.__reloadFp[sessionId];
+        const isActiveTab = chatTabs[activeChatTabIndex] === curTab;
+        const container = document.getElementById('chat-messages');
+        const domBubbles = container ? container.querySelectorAll('.msg-bubble') : [];
+        const domCount = domBubbles.length;
+        const lastDomBubble = domCount > 0 ? domBubbles[domCount - 1] : null;
+        const renderLimit = (typeof CHAT_RENDER_WINDOW_SIZE === 'number')
+            ? Math.max(CHAT_RENDER_WINDOW_SIZE, Number(curTab.visibleCount) || CHAT_RENDER_WINDOW_SIZE)
+            : msgs.length;
+        const expectedVisibleCount = Math.min(msgs.length, renderLimit);
+        const prevLast = Array.isArray(curTab.messages) && curTab.messages.length ? curTab.messages[curTab.messages.length - 1] : null;
+        const nextLast = msgs.length ? msgs[msgs.length - 1] : null;
+        const domHasLatestTail = !nextLast || (
+            domCount === expectedVisibleCount &&
+            lastDomBubble &&
+            (!nextLast.rowId || lastDomBubble.dataset.rowId === String(nextLast.rowId))
+        );
+        if (!forceReload && prev && prev.key === key && Date.now() - prev.t < 2000 && (!isActiveTab || domHasLatestTail)) return;
+        const sameTurnMeta = Boolean(prevLast && nextLast && !!prevLast.turnUsage === !!nextLast.turnUsage && prevLast.timestamp === nextLast.timestamp);
+        const skipDomRebuild = !forceReload && prev && prev.key === key && curTab.loadedFromDb && domHasLatestTail && sameTurnMeta;
+        window.__reloadFp[sessionId] = { key, t: Date.now() };
+        curTab.messages = msgs;
+        curTab.loadedFromDb = true;
+        if (isActiveTab) {
+            if (!skipDomRebuild) renderActiveTabMessages();
+        } else {
+            renderSplitView();
         }
     }).catch(() => undefined);
 }
@@ -2745,6 +2858,10 @@ async function resetProviderHealth() {
             const clearPointerActive = () => {
                 if (!window.__chatPointerActiveUntil) return;
                 window.__chatPointerActiveUntil = 0;
+                if (window.__deferredStreamTimer) {
+                    clearTimeout(window.__deferredStreamTimer);
+                    window.__deferredStreamTimer = null;
+                }
                 if (typeof window.__deferredStreamUpdate === 'function') {
                     const fn = window.__deferredStreamUpdate;
                     window.__deferredStreamUpdate = null;

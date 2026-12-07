@@ -124,6 +124,7 @@
         let eventSocket = null;
         let wsReconnectTimer = null;
         let wsReconnectDelay = 1000; // F-09: Backoff-Start (exponentiell, Cap 30s)
+        let wsHasConnectedOnce = false;
 
         function initEventWebSocket(force) {
             if (!force && eventSocket && (eventSocket.readyState === WebSocket.OPEN || eventSocket.readyState === WebSocket.CONNECTING)) {
@@ -149,6 +150,8 @@
                 eventSocket = new WebSocket(wsUrl);
 
                 eventSocket.onopen = () => {
+                    const isReconnect = wsHasConnectedOnce;
+                    wsHasConnectedOnce = true;
                     console.log("✔ WebSocket Realtime Bus verbunden:", wsUrl);
                     wsReconnectDelay = 1000; // F-09: Backoff bei erfolgreicher Verbindung zurücksetzen
                     if (window.HermesConnectivity) {
@@ -156,6 +159,12 @@
                     } else {
                         const wsDot = document.getElementById("sb-gateway");
                         if (wsDot) wsDot.innerText = `Online :${window.location.port || '8808'} (WS Push)`;
+                    }
+                    if (isReconnect && typeof reloadActiveTabMessages === 'function' && Array.isArray(chatTabs)) {
+                        const activeTab = chatTabs[activeChatTabIndex];
+                        if (activeTab && !activeTab.ephemeral && activeTab.sessionId) {
+                            reloadActiveTabMessages(activeTab.sessionId);
+                        }
                     }
                 };
 
@@ -1940,6 +1949,8 @@
            7. SCREENSHOT 1 PARITÄT: HAUPTMODELL EINSTELLUNGEN
            ========================================================================== */
         function renderMainModelPage(body) {
+            const st = (k, fb, vars) => (typeof window.hermesSettingsText === 'function' ? window.hermesSettingsText(k, fb, vars) : fb);
+            const tx = (k, fb) => (typeof t === 'function' ? t(k, fb) : fb);
             const cfg = window.__configCache || {};
             const savedProvider = cfg['model.provider'] || 'lmstudio';
             const savedModel = cfg['model'] || cfg['model.default'] || currentSelectedModel;
@@ -1966,27 +1977,28 @@
             const profiles = (Array.isArray(window.__profiles) && window.__profiles.length > 0)
                 ? window.__profiles
                 : [{ name: 'default', is_default: true, active: true }];
+            const defaultProfileLbl = tx('profile_default', 'Standard');
             const profilePillsHtml = profiles.map(p => {
-                const label = p.is_default ? 'Standard' : p.name;
+                const label = p.is_default ? defaultProfileLbl : p.name;
                 return `<button type="button" class="profile-pill-btn ${p.active ? 'active' : ''}" data-profile-name="${escapeHtml(p.name)}" data-on-click="switchProfile(this.dataset.profileName)">${escapeHtml(label)}</button>`;
             }).join('')
-                + `<button type="button" class="profile-pill-btn" data-on-click="createProfilePrompt()" title="Neues Profil anlegen">➕ Neu</button>`
-                + `<button type="button" class="profile-pill-btn" data-on-click="openProfilePersonaSettings()" title="Profile, SOUL.md &amp; AGENTS.md in Einstellungen verwalten">🧠 Persona…</button>`;
+                + `<button type="button" class="profile-pill-btn" data-on-click="createProfilePrompt()" title="${escapeHtml(st('mm_btn_new_profile_tip', 'Neues Profil anlegen'))}">${escapeHtml(st('mm_btn_new_profile', '➕ Neu'))}</button>`
+                + `<button type="button" class="profile-pill-btn" data-on-click="openProfilePersonaSettings()" title="${escapeHtml(st('mm_btn_persona_tip', 'Profile, SOUL.md & AGENTS.md in Einstellungen verwalten'))}">${escapeHtml(st('mm_btn_persona', '🧠 Persona…'))}</button>`;
 
             const providers = [
-                ['lmstudio', 'LM Studio (Lokal :1234)'],
-                ['ollama', 'Ollama (Lokal :11434)'],
+                ['lmstudio', 'LM Studio (Local :1234)'],
+                ['ollama', 'Ollama (Local :11434)'],
                 ['openrouter', 'OpenRouter (Multi-Provider Aggregator)'],
                 ['deepseek', 'DeepSeek AI (api.deepseek.com)'],
                 ['anthropic', 'Anthropic (Claude 4 / 3.7)'],
                 ['openai', 'OpenAI (GPT-4.1 / GPT-4o / o3-mini)'],
                 ['gemini', 'Google Gemini (Gemini 2.5 / 2.0)'],
-                ['groq', 'Groq (Ultra-Fast LPU Inferenz)'],
+                ['groq', 'Groq (Ultra-Fast LPU Inference)'],
                 ['mistral', 'Mistral AI (Large / Codestral)'],
                 ['together', 'Together AI'],
                 ['xai', 'xAI (Grok)'],
                 ['vllm', 'vLLM / llama.cpp (:8000/:8080)'],
-                ['custom', 'Benutzerdefiniert (Eigener Endpoint)']
+                ['custom', st('mm_provider_custom', 'Benutzerdefiniert (Eigener Endpoint)')]
             ];
             if (Array.isArray(window.__savedCustomEndpoints)) {
                 window.__savedCustomEndpoints.forEach(ep => {
@@ -2005,33 +2017,38 @@
                 `<option value="${escapeHtml(val)}" ${savedProvider === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
             ).join('');
 
-            const efforts = [['none', 'Aus'], ['low', 'Niedrig'], ['medium', 'Mittel'], ['high', 'Hoch']];
+            const efforts = [
+                ['none', tx('reasoning_none_short', 'Aus')],
+                ['low', tx('reasoning_low_short', 'Niedrig')],
+                ['medium', tx('reasoning_medium_short', 'Mittel')],
+                ['high', tx('reasoning_high_short', 'Hoch')]
+            ];
             const effortOptsHtml = efforts.map(([val, lbl]) =>
-                `<option value="${val}" ${savedEffort === val ? 'selected' : ''}>${lbl}</option>`
+                `<option value="${val}" ${savedEffort === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
             ).join('');
 
             body.innerHTML = `
                 <div class="page-header" style="margin-bottom:1.5rem; display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
                     <div>
                         <div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.5rem;">
-                            Einstellungen &gt; Modell &gt; <strong style="color:var(--text-primary);">Hauptmodell</strong>
+                            ${escapeHtml(st('mm_breadcrumb_settings', 'Einstellungen'))} &gt; ${escapeHtml(st('mm_breadcrumb_model', 'Modell'))} &gt; <strong style="color:var(--text-primary);">${escapeHtml(st('mm_breadcrumb_main', 'Hauptmodell'))}</strong>
                         </div>
-                        <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.35rem;">Gilt für Profil:</div>
+                        <div style="font-size:0.75rem; color:var(--text-secondary); margin-bottom:0.35rem;">${escapeHtml(st('mm_applies_profile', 'Gilt für Profil:'))}</div>
                         <div class="profile-pills-row">${profilePillsHtml}</div>
                         <p style="font-size:0.75rem; color:var(--text-secondary); line-height:1.5; margin-top:0.35rem;">
-                            Gilt für neue Sessions. Verwenden Sie die Modellauswahl im Composer, um im aktiven Chat schnell zu wechseln.
+                            ${escapeHtml(st('mm_applies_hint', 'Gilt für neue Sessions. Verwende die Modellauswahl im Composer, um im aktiven Chat schnell zu wechseln.'))}
                         </p>
                     </div>
                     <button class="btn-send" style="padding:0.5rem 1.2rem; font-size:0.85rem; display:flex; align-items:center; gap:0.4rem; background:#38bdf8; color:#041019; font-weight:700;" data-on-click="saveAllSettingsInCurrentView()">
-                        <span>💾</span> Einstellungen speichern
+                        <span>💾</span> ${escapeHtml(st('save_all_btn', 'Einstellungen speichern'))}
                     </button>
                 </div>
 
                 <div class="card">
                     <div class="card-row">
                         <div class="card-info">
-                            <div class="card-label">Anbieter</div>
-                            <div class="card-hint">Inferenz-Backend für das primäre Sprachmodell.</div>
+                            <div class="card-label">${escapeHtml(st('mm_provider_label', 'Anbieter'))}</div>
+                            <div class="card-hint">${escapeHtml(st('mm_provider_hint', 'Inferenz-Backend für das primäre Sprachmodell.'))}</div>
                         </div>
                         <select class="input-select" id="setting-input-model-provider" data-config-key="model.provider" data-on-change="saveConfigField('model.provider', this.value)" style="min-width:240px;">
                             ${providerOptsHtml}
@@ -2042,18 +2059,18 @@
                 <div class="card">
                     <div class="card-row">
                         <div class="card-info">
-                            <div class="card-label">Modell</div>
-                            <div class="card-hint">Das Hauptmodell, das standardmäßig für Agenten-Entwicklungsaufgaben ausgeführt wird.</div>
+                            <div class="card-label">${escapeHtml(st('mm_model_label', 'Modell'))}</div>
+                            <div class="card-hint">${escapeHtml(st('mm_model_hint', 'Das Hauptmodell, das standardmäßig für Agenten-Entwicklungsaufgaben ausgeführt wird.'))}</div>
                         </div>
                         <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                             <select class="input-select" id="setting-input-model" data-config-key="model" data-on-change="changeMainModel(this.value)" style="min-width:300px; font-family:monospace; font-size:0.78rem;">
                                 ${modelOptionsHtml}
                             </select>
-                            <button type="button" class="btn-outline" id="btn-refresh-models-settings" data-on-click="refreshAllModels({ notify: true })" style="white-space:nowrap;">↻ Aktualisieren</button>
+                            <button type="button" class="btn-outline" id="btn-refresh-models-settings" data-on-click="refreshAllModels({ notify: true })" style="white-space:nowrap;">${escapeHtml(tx('modal_model_picker_refresh', '↻ Aktualisieren'))}</button>
                         </div>
                     </div>
                     <div style="margin-top:0.55rem; padding-top:0.55rem; border-top:1px solid var(--border);">
-                        <div style="font-size:0.72rem; color:var(--text-secondary); margin-bottom:0.2rem;">Schnellauswahl, ⭐ Favoriten &amp; 🔒 Modell-Freigaben:</div>
+                        <div style="font-size:0.72rem; color:var(--text-secondary); margin-bottom:0.2rem;">${escapeHtml(st('mm_quick_fav_label', 'Schnellauswahl, ⭐ Favoriten & 🔒 Modell-Freigaben:'))}</div>
                         ${buildModelSuggestionChipsHtml('model')}
                     </div>
                 </div>
@@ -2061,8 +2078,8 @@
                 <div class="card">
                     <div class="card-row">
                         <div class="card-info">
-                            <div class="card-label">Voreinstellungen</div>
-                            <div class="card-hint">System-Prompt Preset oder Verhaltensrichtlinien.</div>
+                            <div class="card-label">${escapeHtml(st('mm_preset_label', 'Voreinstellungen'))}</div>
+                            <div class="card-hint">${escapeHtml(st('mm_preset_hint', 'System-Prompt Preset oder Verhaltensrichtlinien.'))}</div>
                         </div>
                         <input type="text" class="input-text" id="setting-input-model-preset" data-config-key="model.preset" value="${escapeHtml(savedPreset)}" data-on-change="saveConfigField('model.preset', this.value)" style="min-width:240px;">
                     </div>
@@ -2071,8 +2088,8 @@
                 <div class="card">
                     <div class="card-row">
                         <div class="card-info">
-                            <div class="card-label">Denken</div>
-                            <div class="card-hint">Denkaufwand und CoT-Reflexion für unterstützte Modelle.</div>
+                            <div class="card-label">${escapeHtml(st('mm_thinking_label', 'Denken'))}</div>
+                            <div class="card-hint">${escapeHtml(st('mm_thinking_hint', 'Denkaufwand und CoT-Reflexion für unterstützte Modelle.'))}</div>
                         </div>
                         <select class="input-select" id="setting-input-agent-reasoning-effort" data-config-key="agent.reasoning_effort" data-on-change="saveConfigField('agent.reasoning_effort', this.value)" style="min-width:180px;">
                             ${effortOptsHtml}
@@ -2083,8 +2100,8 @@
                 <div class="card">
                     <div class="card-row has-switch">
                         <div class="card-info">
-                            <div class="card-label">Kontextfenster</div>
-                            <div class="card-hint">Aktivieren, um das erkannte Kontextfenster des gewählten Modells zu verwenden.</div>
+                            <div class="card-label">${escapeHtml(st('mm_ctx_label', 'Kontextfenster'))}</div>
+                            <div class="card-hint">${escapeHtml(st('mm_ctx_hint', 'Aktivieren, um das erkannte Kontextfenster des gewählten Modells zu verwenden.'))}</div>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} data-on-change="saveConfigField('model.auto_context_window', this.checked)">

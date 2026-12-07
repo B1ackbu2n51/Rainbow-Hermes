@@ -851,8 +851,20 @@
             background: rgba(148, 163, 184, 0.15);
             padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.82em;
         }
-        .md-content pre { margin: 0.55rem 0; }
-        .md-content pre code { background: transparent; padding: 0; font-size: 0.78rem; }
+        .md-content pre {
+            margin: 0.55rem 0;
+            background: #0d1117;
+            color: #e6edf3;
+            padding: 0.6rem 0.75rem;
+            border-radius: 8px;
+            overflow: auto;
+        }
+        .md-content pre code {
+            background: transparent;
+            color: #e6edf3;
+            padding: 0;
+            font-size: 0.78rem;
+        }
         .md-content blockquote {
             border-left: 3px solid var(--accent); margin: 0.5rem 0; padding: 0.2rem 0.8rem; color: var(--text-secondary);
         }
@@ -860,19 +872,56 @@
         .md-content th, .md-content td { border: 1px solid var(--border); padding: 0.3rem 0.6rem; }
         .md-content hr { border: none; border-top: 1px solid var(--border); margin: 0.8rem 0; }
 
-        /* WP-8.2a: Code-Blöcke mit Kopier-Button + Syntax-Highlighting (github-dark) */
-        .codeblock-wrap { margin: 0.55rem 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0d1117; }
+        /* WP-8.2a: Code-Blöcke mit Kopier-Button + Syntax-Highlighting (github-dark).
+           Explizite helle Vordergrundfarbe verhindert Schwarz-auf-Schwarz im Light-Mode
+           sowohl während des Streamings als auch dauerhaft bei Plain-Text-/ASCII-Blöcken. */
+        .codeblock-wrap {
+            margin: 0.55rem 0;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            overflow: hidden;
+            background: #0d1117;
+            color: #e6edf3;
+        }
+        body.theme-light .codeblock-wrap {
+            border-color: #334155;
+        }
         .codeblock-bar {
             display: flex; align-items: center; justify-content: space-between;
-            padding: 0.25rem 0.6rem; background: rgba(148, 163, 184, 0.08);
-            border-bottom: 1px solid var(--border); font-size: 0.68rem; color: var(--text-secondary);
+            padding: 0.25rem 0.6rem;
+            background: #161b22;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+            font-size: 0.68rem;
+            color: #cbd5e1;
         }
         .codeblock-copy {
-            background: transparent; border: 1px solid var(--border); border-radius: 4px;
-            color: var(--text-secondary); font-size: 0.65rem; padding: 0.1rem 0.45rem; cursor: pointer;
+            background: rgba(148, 163, 184, 0.08);
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            border-radius: 4px;
+            color: #e2e8f0;
+            font-size: 0.65rem;
+            padding: 0.1rem 0.45rem;
+            cursor: pointer;
         }
-        .codeblock-copy:hover { color: var(--accent); border-color: var(--accent); }
-        .codeblock-wrap pre { margin: 0; max-height: 380px; overflow: auto; padding: 0.6rem 0.75rem; }
+        .codeblock-copy:hover {
+            color: #38bdf8;
+            border-color: #38bdf8;
+            background: rgba(56, 189, 248, 0.12);
+        }
+        .codeblock-wrap pre {
+            margin: 0;
+            max-height: 380px;
+            overflow: auto;
+            padding: 0.6rem 0.75rem;
+            background: #0d1117;
+            color: #e6edf3;
+            border-radius: 0;
+        }
+        .codeblock-wrap pre code {
+            background: transparent;
+            color: #e6edf3;
+            padding: 0;
+        }
 
         /* WP-8.2a: Streaming-Cursor während inkrementeller Deltas */
         @keyframes streamBlink { 0%,100% { opacity: 1; } 50% { opacity: 0; } }
@@ -1217,7 +1266,7 @@
             max-height: 360px;
             overflow: auto;
             font-size: 0.75rem;
-            color: var(--text-primary);
+            color: #e6edf3;
             background: #060911;
         }
         .tool-calls-group-list {
@@ -3313,6 +3362,7 @@
     max-height: 280px;
     overflow: auto;
     background: #0b1120;
+    color: #e2e8f0;
     border-top: 1px solid rgba(148,163,184,0.12);
     font-family: var(--font-mono, monospace);
     font-size: 0.75rem;
