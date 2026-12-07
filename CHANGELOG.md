@@ -3,6 +3,24 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.4.11] - 2026-12-07
+
+### Added & Improved (README-Haltung, Lizenz-Transparenz & DE/EN-Übersetzung)
+- **README — Humanistische Werte & *German Paranoia* (`README.md`):**
+  - Neuer Philosophie-Abschnitt mit augenzwinkerndem Seitenhieb auf US-Corporate-*„American values“* in nachtrainierten US-/Nous-Labs-Modellen (bei vollem MIT-Upstream-Credit) sowie klarer Positionierung von Rainbow Hermes auf **humanistische Werte, Nutzersouveränität und *German Paranoia* bei Datenschutz & Sicherheit** (null stille Telemetrie, Auto-Update-Pings aus, lokale doppelt redigierte Diagnose, ehrliche Sandbox-Grenzen, CLI-gesperrte Sicherheitsflags, volle Modellfreiheit).
+  - Korrekte Zuordnung der optionalen Offline-Stimme `de_DE-thorsten-medium.onnx` (Piper TTS, CC0-1.0) unter *Optional Setup Downloads (`--with-voice`)* sowie Aktualisierung auf `176-key DE/EN i18n` und `/export [md|html|txt|rtf|json]`.
+- **Lizenzprüfung & Verweise in UI und Dokumentation (`crates/hermes-desktop/ui/{index.html, js/{backend-hub.js, app-extras.js, app-panels.js}}`, `THIRD_PARTY_NOTICES.md`):**
+  - **`Über`-Ansicht (`#about-license-card`):** Klickbare Links zu `LICENSE` (MIT), `NousResearch/hermes-agent`, `B1ackbu2n51/Rainbow-Hermes`, `THIRD_PARTY_NOTICES.md` und zur **Meta Llama 4 Community License** für optionales Prompt Guard 2 (`86M`/`22M`) ergänzt; **Piper TTS** (`piper-tts`, MIT) + deutsche Offline-Stimme `de_DE-thorsten-medium` (Thorsten-Voice, **CC0-1.0**), Edge TTS (LGPL-3.0, isoliertes Python-venv) und optionale externe Tools (Wireshark/tshark GPL-2.0, Ghidra Apache-2.0) transparent dokumentiert; Beschreibung ehrlich auf *Fork & nativer Rust-Rewrite* aktualisiert.
+  - **Prompt-Guard-Panel (`backend-hub.js`) & Setup-Assistent Schritt 3 (`app-extras.js`):** Fehlerhaften Hinweis `Apache-2.0/MIT-Codes` auf `MIT-lizenzierten Codes` korrigiert, klickbaren `https://`-Lizenzlink ergänzt, veraltete Größenangaben im Wizard (`~330 MB`/`~86 MB`) auf `~1,06 GB`/`~270 MB` korrigiert und direkten **Meta Llama 4 Community License**-Hinweis vor dem Download ergänzt.
+  - **Einstellungen → Version & Updates (`app-panels.js`):** Englischen `About`-Link auf `Über` korrigiert und neue Karte **„⚖️ Lizenz & Drittanbieter-Hinweise“** mit Direktbutton zu `Über` ergänzt.
+  - **`THIRD_PARTY_NOTICES.md`:** Fork-&-Rust-Rewrite-Einleitung, Piper TTS / Thorsten-Voice (`CC0-1.0`), Edge TTS, Wireshark/Ghidra ergänzt und veralteten CLI-Befehl auf `rusty_hermes security prompt-guard download` aktualisiert.
+- **DE/EN-Übersetzungs-Audit & vollständiger Sprachumschalter (`crates/hermes-desktop/ui/{index.html, js/{i18n.js, app-extras.js, app-events.js, app-core.js, settings-panel.js}}`):**
+  - Sichtbares aktives Sprach-Badge **`🌐 DE`** / **`🌐 EN`** im Header (`#lang-toggle-code`), damit sofort erkennbar ist, welche Sprache aktiv ist.
+  - `i18n.js` von 139 auf **176 streng symmetrische DE/EN-Keys** erweitert (inkl. aller 5 Export-Formate, Export-Ordner, Session- & Nachrichten-Kontextmenüs, Composer-Buttons, Suche und Über-Ansicht); `applyLanguage()` übersetzt nun konsistent alle sichtbaren Shell-, Menü- und Composer-Elemente.
+  - Fehlerhaften Composer-Platzhalter (`+ Sichern Sie Hermes…`), englisches `+ NEW SESSION` und englische Reste im Nachrichten-Kontextmenü (`Edit & Resend`, `Rewind to here`, `Branch from here`, `Delete message`) auf saubere deutsche Defaults umgestellt und an DE ↔ EN angebunden.
+  - ~45 englische Feld-Labels in `settings-panel.js` (`Default Model`, `Fallback Models`, `Persistent Memory`, `User Profile`, `Read Responses Aloud`, `Working Directory`, `File Checkpoints` u. a.) konsistent ins Deutsche übersetzt (Config-Keys und Optionswerte unverändert).
+  - Neue Regressionstests (Abschnitt 48) in `crates/hermes-desktop/tests/ui_controllers_test.mjs` für UI-Lizenzhinweise und Live-DE/EN-Umschaltung.
+
 ## [0.4.10] - 2026-12-06
 
 ### Added & Improved (Sandbox-Klarheit, Prozessstruktur & Kompressions-Transparenz)

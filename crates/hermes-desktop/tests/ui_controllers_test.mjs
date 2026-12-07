@@ -4105,4 +4105,72 @@ function loadController(ctx, filename) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 48. License Notices (UI + Prompt Guard + Piper TTS) & Full DE/EN i18n Switch
+// ---------------------------------------------------------------------------
+{
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const hubSrc = fs.readFileSync(path.join(jsDir, 'backend-hub.js'), 'utf8');
+    const extrasSrc = fs.readFileSync(path.join(jsDir, 'app-extras.js'), 'utf8');
+    const panelsSrc = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.join(jsDir, 'settings-panel.js'), 'utf8');
+
+    // 48a. License notices & links in About view, Settings, Backend Hub, and Setup Wizard
+    for (const needle of [
+        'https://github.com/B1ackbu2n51/Rainbow-Hermes/blob/main/LICENSE',
+        'https://github.com/B1ackbu2n51/Rainbow-Hermes/blob/main/THIRD_PARTY_NOTICES.md',
+        'https://github.com/NousResearch/hermes-agent',
+        'Meta Llama 4 Community License',
+        'de_DE-thorsten-medium',
+        'CC0-1.0',
+    ]) {
+        assert.ok(indexHtml.includes(needle), `index.html #about-license-card must include ${needle}`);
+    }
+    assert.ok(panelsSrc.includes('id="settings-license-link-card"'), 'Settings Version & Updates must link to Licenses');
+    assert.ok(extrasSrc.includes('Meta Llama 4 Community License'), 'Setup Wizard Step 3 must disclose Meta Llama 4 Community License');
+    assert.doesNotMatch(hubSrc, /Apache-2\.0\/MIT-Codes von Rainbow Hermes/, 'backend-hub.js must state Rainbow Hermes is MIT-licensed');
+    assert.match(hubSrc, /<a href="\$\{escAttr\(licenseUrl\)\}"/, 'backend-hub.js must render clickable Prompt Guard license URL');
+
+    // 48b. No German/English mix or broken placeholders in default DE markup
+    assert.doesNotMatch(indexHtml, /Sichern Sie Hermes/, 'index.html composer must not contain broken placeholder');
+    assert.ok(indexHtml.includes('id="mctx-edit"') && indexHtml.includes('Bearbeiten &amp; neu senden'));
+    assert.ok(indexHtml.includes('id="mctx-rewind"') && indexHtml.includes('Bis hierher zurückspulen'));
+    assert.ok(indexHtml.includes('id="mctx-branch"') && indexHtml.includes('Ab hier verzweigen'));
+    assert.ok(indexHtml.includes('id="mctx-delete"') && indexHtml.includes('Nachricht löschen'));
+    assert.ok(indexHtml.includes('id="lang-toggle-code"'), 'header language toggle must display active DE/EN code');
+    assert.doesNotMatch(settingsSrc, /label:\s*'(Default Model|Fallback Models|Persistent Memory|User Profile|Read Responses Aloud)'/);
+
+    // 48c. Behavioral DE <-> EN applyLanguage & cycleLang test
+    const i18nCtx = createSandbox();
+    i18nCtx.sandbox.__HERMES_AUX_WIN = true;
+    const ids = [
+        'lang-toggle-code', 'lang-toggle-btn', 'chat-input', 'sctx-rename', 'sctx-pin',
+        'sctx-export-txt', 'sctx-export-rtf', 'mctx-edit', 'mctx-rewind', 'mctx-branch',
+        'mctx-delete', 'mctx-copy-sel', 'about-page-title',
+    ];
+    for (const id of ids) i18nCtx.elements.set(id, createFakeElement(id));
+    i18nCtx.sandbox.showButterbarNotice = () => {};
+    i18nCtx.sandbox.updateForkProvenanceBanner = () => {};
+    loadController(i18nCtx, 'i18n.js');
+    loadController(i18nCtx, 'app-extras.js');
+
+    const deKeys = Object.keys(i18nCtx.sandbox.window.HERMES_I18N.de);
+    const enKeys = Object.keys(i18nCtx.sandbox.window.HERMES_I18N.en);
+    assert.deepEqual(deKeys.slice().sort(), enKeys.slice().sort(), 'i18n DE and EN key sets must match identically');
+    assert.ok(deKeys.length >= 170, `expected >= 170 i18n keys, got ${deKeys.length}`);
+
+    i18nCtx.sandbox.applyLanguage();
+    assert.equal(i18nCtx.elements.get('lang-toggle-code').textContent, 'DE');
+    assert.equal(i18nCtx.elements.get('mctx-edit').textContent, '✏️ Bearbeiten & neu senden');
+    assert.equal(i18nCtx.elements.get('sctx-export-rtf').textContent, '📘 Exportieren (Word / RTF)');
+
+    i18nCtx.sandbox.cycleLang();
+    assert.equal(i18nCtx.elements.get('lang-toggle-code').textContent, 'EN');
+    assert.equal(i18nCtx.elements.get('mctx-edit').textContent, '✏️ Edit & Resend');
+    assert.equal(i18nCtx.elements.get('mctx-delete').textContent, '🗑️ Delete message');
+    assert.equal(i18nCtx.elements.get('sctx-export-txt').textContent, '📝 Export (Text .txt)');
+    assert.equal(i18nCtx.elements.get('sctx-export-rtf').textContent, '📘 Export (Word / RTF)');
+    assert.match(i18nCtx.elements.get('chat-input').placeholder, /^Message Hermes/);
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

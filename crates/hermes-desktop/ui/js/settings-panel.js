@@ -9,30 +9,30 @@
                 id: 'model', title: 'Modell', icon: '📦',
                 subpages: [
                     { id: 'main', title: 'Hauptmodell', fields: [
-                        { key: 'model', label: 'Default Model', hint: 'Wird für neue Konversationen verwendet.', type: 'text', def: '' },
-                        { key: 'model_context_length', label: 'Main model context window (override)', hint: 'Überschreibt das Kontextfenster (0 für automatische Erkennung).', type: 'number', def: '0' },
+                        { key: 'model', label: 'Standard-Modell', hint: 'Wird für neue Konversationen verwendet.', type: 'text', def: '' },
+                        { key: 'model_context_length', label: 'Kontextfenster des Hauptmodells (Überschreibung)', hint: 'Überschreibt das Kontextfenster (0 für automatische Erkennung).', type: 'number', def: '0' },
                         { key: 'agent.max_tokens_sync_context', label: 'Max Tokens an Kontextlänge koppeln (max_tokens = Kontextlänge)', hint: 'Gleicht max_tokens standardmäßig automatisch mit der eingestellten Kontextlänge ab.', type: 'boolean', def: true },
-                        { key: 'agent.max_tokens', label: 'Max Output Tokens (agent.max_tokens)', hint: 'Maximale Ausgabe-Tokens pro Turn (wird bei aktiver Kopplung automatisch gleich der Kontextlänge gesetzt).', type: 'number', def: '32768' },
-                        { key: 'agent.reasoning_effort', label: 'Reasoning Effort', hint: 'Denktiefe für Denkmodelle.', type: 'select', options: ['none', 'low', 'medium', 'high'], def: 'medium' },
-                        { key: 'agent.service_tier', label: 'Service Tier', hint: 'Prioritätsstufe beim Anbieter.', type: 'select', options: ['auto', 'default', 'flex'], def: 'auto' }
+                        { key: 'agent.max_tokens', label: 'Max. Ausgabe-Tokens (agent.max_tokens)', hint: 'Maximale Ausgabe-Tokens pro Turn (wird bei aktiver Kopplung automatisch gleich der Kontextlänge gesetzt).', type: 'number', def: '32768' },
+                        { key: 'agent.reasoning_effort', label: 'Denktiefe (Reasoning Effort)', hint: 'Denktiefe für Denkmodelle.', type: 'select', options: ['none', 'low', 'medium', 'high'], def: 'medium' },
+                        { key: 'agent.service_tier', label: 'Service-Stufe (Service Tier)', hint: 'Prioritätsstufe beim Anbieter.', type: 'select', options: ['auto', 'default', 'flex'], def: 'auto' }
                     ]},
                     { id: 'fallbacks', title: 'Fallback-Modelle', fields: [
-                        { key: 'fallback_providers', label: 'Fallback Models', hint: 'Kommaseparierte Liste von provider:model Backups bei Ausfall.', type: 'text', def: 'local:qwen3.5-9b-evil,ollama:qwen2.5-coder' }
+                        { key: 'fallback_providers', label: 'Fallback-Modelle', hint: 'Kommaseparierte Liste von provider:model Backups bei Ausfall.', type: 'text', def: 'local:qwen3.5-9b-evil,ollama:qwen2.5-coder' }
                     ]},
                     { id: 'auxiliary', title: 'Hilfsmodelle', fields: [
-                        { key: 'auxiliary.compression.timeout', label: 'Compression model timeout (s)', hint: 'Sekunden Wartezeit für Kontextkomprimierung.', type: 'number', def: '120' }
+                        { key: 'auxiliary.compression.timeout', label: 'Timeout für Komprimierungs-Modell (s)', hint: 'Sekunden Wartezeit für Kontextkomprimierung.', type: 'number', def: '120' }
                     ]},
                     { id: 'moa', title: 'Mixture of Agents (MoA)', fields: [
                         { key: 'moa.enabled', label: 'MoA aktivieren', hint: 'Kombiniert Antworten mehrerer spezialisierter Modelle.', type: 'boolean', def: false },
-                        { key: 'moa.reference_models', label: 'Reference Models (Advisors)', hint: 'Kommaseparierte Liste provider:model — werden pro /moa-Turn parallel befragt. Ohne Eintrag bleibt /moa inaktiv.', type: 'text', def: 'local:qwen3.5-9b-evil,ollama:qwen2.5-coder' },
-                        { key: 'moa.layers', label: 'MoA Layer Tiefe', hint: 'Anzahl synthetisierender Schichten.', type: 'number', def: '2' }
+                        { key: 'moa.reference_models', label: 'Referenz-Modelle (Berater)', hint: 'Kommaseparierte Liste provider:model — werden pro /moa-Turn parallel befragt. Ohne Eintrag bleibt /moa inaktiv.', type: 'text', def: 'local:qwen3.5-9b-evil,ollama:qwen2.5-coder' },
+                        { key: 'moa.layers', label: 'MoA Layer-Tiefe', hint: 'Anzahl synthetisierender Schichten.', type: 'number', def: '2' }
                     ]},
                     { id: 'delegation', title: 'Subagenten-Delegation', fields: [
-                        { key: 'delegation.model', label: 'Subagent Model', hint: 'Modell für delegierte Unteragenten.', type: 'text', def: 'qwen3.5-9b-evil' },
-                        { key: 'delegation.provider', label: 'Subagent Provider', hint: 'Anbieter für Unteragenten.', type: 'select', options: ['local', 'anthropic', 'openai', 'custom_endpoint'], def: 'local' },
-                        { key: 'delegation.max_iterations', label: 'Subagent Turn Limit', hint: 'Maximale Schritte eines Unteragenten.', type: 'number', def: '25' },
-                        { key: 'delegation.max_concurrent_children', label: 'Parallel Subagents', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
-                        { key: 'delegation.child_timeout_seconds', label: 'Subagent Timeout', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
+                        { key: 'delegation.model', label: 'Subagent-Modell', hint: 'Modell für delegierte Unteragenten.', type: 'text', def: 'qwen3.5-9b-evil' },
+                        { key: 'delegation.provider', label: 'Subagent-Anbieter', hint: 'Anbieter für Unteragenten.', type: 'select', options: ['local', 'anthropic', 'openai', 'custom_endpoint'], def: 'local' },
+                        { key: 'delegation.max_iterations', label: 'Max. Schritte pro Subagent', hint: 'Maximale Schritte eines Unteragenten.', type: 'number', def: '25' },
+                        { key: 'delegation.max_concurrent_children', label: 'Parallele Subagenten', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
+                        { key: 'delegation.child_timeout_seconds', label: 'Subagent-Timeout (s)', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
                     ]},
                     { id: 'local-gguf', title: 'Benutzerdefinierte Endpunkte & Lokale Server', customRenderer: 'localModelsManagerPanel' }
                 ]
@@ -45,14 +45,14 @@
                         title: 'Profile, Persona & Verhalten',
                         keywords: 'profile profil soul soul.md agents agents.md user user.md memory memory.md persona persönlichkeit',
                         fields: [
-                            { key: 'display.personality', label: 'Personality', hint: 'Standard-Assistenten-Stil für neue Konversationen.', type: 'select', options: ['Hermes', 'Helpful', 'Concise', 'Curious', 'Academic'], def: 'Hermes' },
-                            { key: 'timezone', label: 'Timezone', hint: 'IANA-Zeitzone. Leer nutzt System-Zeitzone.', type: 'text', def: 'Europe/Berlin' },
-                            { key: 'display.show_reasoning', label: 'Reasoning Blocks', hint: 'Denkprozesse und CoT-Blöcke im Chat anzeigen.', type: 'boolean', def: true },
+                            { key: 'display.personality', label: 'Persönlichkeit (Stil)', hint: 'Standard-Assistenten-Stil für neue Konversationen.', type: 'select', options: ['Hermes', 'Helpful', 'Concise', 'Curious', 'Academic'], def: 'Hermes' },
+                            { key: 'timezone', label: 'Zeitzone', hint: 'IANA-Zeitzone. Leer nutzt System-Zeitzone.', type: 'text', def: 'Europe/Berlin' },
+                            { key: 'display.show_reasoning', label: 'Denkblöcke (Reasoning) anzeigen', hint: 'Denkprozesse und CoT-Blöcke im Chat anzeigen.', type: 'boolean', def: true },
                             { key: 'display.group_tool_calls', label: 'Toolcalls als Bereich gruppieren', hint: 'Fasst Tool-Aufrufe pro Antwort in einem einklappbaren Bereich vor dem Ergebnis zusammen.', type: 'boolean', def: true }
                         ]
                     },
                     { id: 'attachments', title: 'Dateianhänge & Bilder', fields: [
-                        { key: 'agent.image_input_mode', label: 'Image Attachments', hint: 'Wie Bildanhänge an das Modell gesendet werden.', type: 'select', options: ['auto', 'native', 'text'], def: 'auto' }
+                        { key: 'agent.image_input_mode', label: 'Bildanhänge', hint: 'Wie Bildanhänge an das Modell gesendet werden.', type: 'select', options: ['auto', 'native', 'text'], def: 'auto' }
                     ]}
                 ]
             },
@@ -87,16 +87,16 @@
                 id: 'workspace', title: 'Arbeitsbereich', icon: '🖥️',
                 subpages: [
                     { id: 'projects', title: 'Projekte & Git-Erkennung', fields: [
-                        { key: 'terminal.cwd', label: 'Working Directory', hint: 'Standard-Arbeitsverzeichnis für Terminal & Dateitools (leer = aktuelles Verzeichnis).', type: 'text', def: '' },
-                        { key: 'desktop.repo_scan_enabled', label: 'Automatic Repository Discovery', hint: 'Sucht lokale Ordner automatisch nach Git-Repositories ab.', type: 'boolean', def: true }
+                        { key: 'terminal.cwd', label: 'Arbeitsverzeichnis', hint: 'Standard-Arbeitsverzeichnis für Terminal & Dateitools (leer = aktuelles Verzeichnis).', type: 'text', def: '' },
+                        { key: 'desktop.repo_scan_enabled', label: 'Automatische Git-Repository-Erkennung', hint: 'Sucht lokale Ordner automatisch nach Git-Repositories ab.', type: 'boolean', def: true }
                     ]},
                     { id: 'shell', title: 'Shell-Umgebung & ConPTY', fields: [
-                        { key: 'terminal.persistent_shell', label: 'Persistent Shell', hint: 'Variablen und Zustand zwischen Befehlen beibehalten.', type: 'boolean', def: true },
-                        { key: 'terminal.env_passthrough', label: 'Environment Passthrough', hint: 'An den ConPTY-Runner weiterzureichende Umgebungsvariablen.', type: 'text', def: 'PATH,LOCALAPPDATA,TEMP' }
+                        { key: 'terminal.persistent_shell', label: 'Persistente Shell', hint: 'Variablen und Zustand zwischen Befehlen beibehalten.', type: 'boolean', def: true },
+                        { key: 'terminal.env_passthrough', label: 'Umgebungsvariablen weiterreichen', hint: 'An den ConPTY-Runner weiterzureichende Umgebungsvariablen.', type: 'text', def: 'PATH,LOCALAPPDATA,TEMP' }
                     ]},
                     { id: 'files', title: 'Dateien & Ausführungslimits', fields: [
-                        { key: 'code_execution.mode', label: 'Code Execution Mode', hint: 'Sicherheits-Geltungsbereich der Code-Ausführung.', type: 'select', options: ['project', 'strict'], def: 'project' },
-                        { key: 'file_read_max_chars', label: 'File Read Limit', hint: 'Maximale Zeichenzahl pro Leseanforderung.', type: 'number', def: '128000' }
+                        { key: 'code_execution.mode', label: 'Code-Ausführungsmodus', hint: 'Sicherheits-Geltungsbereich der Code-Ausführung.', type: 'select', options: ['project', 'strict'], def: 'project' },
+                        { key: 'file_read_max_chars', label: 'Dateilese-Limit (Zeichen)', hint: 'Maximale Zeichenzahl pro Leseanforderung.', type: 'number', def: '128000' }
                     ]}
                 ]
             },
@@ -105,21 +105,21 @@
                 subpages: [
                     { id: 'effective-security', title: 'Effektive Sicherheitslage', keywords: 'ampel security status sandbox floor audit effective', customRenderer: 'effectiveSecurityPanel' },
                     { id: 'approvals', title: 'Freigaben & Approvals', fields: [
-                        { key: 'approvals.mode', label: 'Approval Mode', hint: 'Freigabeverhalten für Shell- und Toolbefehle.', type: 'select', options: ['smart', 'manual', 'off'], def: 'smart' },
-                        { key: 'approvals.timeout', label: 'Approval Timeout', hint: 'Wartezeit für manuelle Freigaben in Sekunden.', type: 'number', def: '120' },
-                        { key: 'command_allowlist', label: 'Command Allowlist', hint: 'Kommaseparierte Liste immer erlaubter Befehle.', type: 'text', def: 'git status, cargo test, dir, ls' }
+                        { key: 'approvals.mode', label: 'Freigabemodus (Approvals)', hint: 'Freigabeverhalten für Shell- und Toolbefehle.', type: 'select', options: ['smart', 'manual', 'off'], def: 'smart' },
+                        { key: 'approvals.timeout', label: 'Freigabe-Timeout (s)', hint: 'Wartezeit für manuelle Freigaben in Sekunden.', type: 'number', def: '120' },
+                        { key: 'command_allowlist', label: 'Befehls-Allowlist', hint: 'Kommaseparierte Liste immer erlaubter Befehle.', type: 'text', def: 'git status, cargo test, dir, ls' }
                     ]},
                     { id: 'privacy', title: 'Datenschutz & Privatsphäre', keywords: 'security profile strict standard prompt guard fail_closed fail-closed schutz', fields: [
                         { key: 'security.profile', label: 'Sicherheitsprofil (Prompt Guard Fail-Closed)', hint: 'Zero-Trust CLI-geschützt (`rusty_hermes config set security.profile strict`). Im Profil "strict" sind Prompt Guard Fail-Closed, strenge Allowlist-Sperre und Live-Lease-Schutz dauerhaft aktiv.', type: 'select', options: ['standard', 'strict'], def: 'standard', cliOnly: true },
                         { key: 'security.prompt_guard.fail_closed', label: 'Prompt Guard Fail-Closed (Effektiver Status & CLI-Override)', hint: 'Im Sicherheitsprofil "strict" ist Fail-Closed automatisch aktiv. Das explizite Einzel-Flag ist Zero-Trust CLI-geschützt — nutze das Sicherheitsprofil oben für die bequeme Aktivierung über die Einstellungen.', type: 'boolean', def: false, cliOnly: true },
-                        { key: 'security.redact_secrets', label: 'Redact Secrets', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
-                        { key: 'security.allow_private_urls', label: 'Allow Private URLs', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
+                        { key: 'security.redact_secrets', label: 'Secrets automatisch maskieren', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
+                        { key: 'security.allow_private_urls', label: 'Private/Lokale URLs erlauben', hint: 'Zugriff auf lokale IP-Adressen (127.0.0.1, LAN) gestatten (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
                         { key: 'security.encrypt_secrets', label: 'At-Rest Schlüssel-Verschlüsselung (DPAPI / AEAD + OS-Keyring)', hint: 'Verschlüsselt API-Keys und Vault-Einträge lokal (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: true, cliOnly: true },
                         { key: 'security.enforce_fresh_deps', label: 'Aktuelle Versionen & CVE-Hinweise aktivieren', hint: 'Weist das Modell im System-Prompt an, aktuelle stabile/LTS-Versionen zu prüfen, auf CVEs hinzuweisen, Konsequenzen abzuwägen und vor Updates immer nachzufragen (kein Auto-Patching).', type: 'boolean', def: true }
                     ]},
                     { id: 'prompt-guard', title: 'Prompt Guard 2 & Stage-2 Shield', customRenderer: 'promptGuardPanel' },
                     { id: 'checkpoints', title: 'Dateisystem-Checkpoints', fields: [
-                        { key: 'checkpoints.enabled', label: 'File Checkpoints', hint: 'Automatische Rollback-Snapshots vor Dateiänderungen anlegen.', type: 'boolean', def: true }
+                        { key: 'checkpoints.enabled', label: 'Datei-Checkpoints (Rollback)', hint: 'Automatische Rollback-Snapshots vor Dateiänderungen anlegen.', type: 'boolean', def: true }
                     ]}
                 ]
             },
@@ -129,8 +129,8 @@
                     // WP-8.2b: Echter Real-Profile-Panel (Status + Snapshot Create/Reset) statt Single-Boolean.
                     { id: 'profile', title: 'Browserprofil & Real Logins', customRenderer: 'browserProfilePanel' },
                     { id: 'network', title: 'Lokale & private URLs', fields: [
-                        { key: 'browser.allow_private_urls', label: 'Browser Private URLs', hint: 'Erlaubt dem Browser-Tool Zugriff auf lokale Webserver (:3000, :8080).', type: 'boolean', def: true },
-                        { key: 'browser.auto_local_for_private_urls', label: 'Local Browser For Private URLs', hint: 'Verwendet immer die lokale Chromium-Instanz für interne URLs.', type: 'boolean', def: true }
+                        { key: 'browser.allow_private_urls', label: 'Browser-Zugriff auf lokale/private URLs', hint: 'Erlaubt dem Browser-Tool Zugriff auf lokale Webserver (:3000, :8080).', type: 'boolean', def: true },
+                        { key: 'browser.auto_local_for_private_urls', label: 'Lokalen Browser für interne URLs nutzen', hint: 'Verwendet immer die lokale Chromium-Instanz für interne URLs.', type: 'boolean', def: true }
                     ]}
                 ]
             },
@@ -174,23 +174,23 @@
                 id: 'memory', title: 'Speicher & Kontext', icon: '🧠',
                 subpages: [
                     { id: 'persistent', title: 'Dauerhaftes Gedächtnis', fields: [
-                        { key: 'memory.memory_enabled', label: 'Persistent Memory', hint: 'Speichert wichtige Erkenntnisse dauerhaft für zukünftige Sessions.', type: 'boolean', def: true },
+                        { key: 'memory.memory_enabled', label: 'Dauerhaftes Gedächtnis', hint: 'Speichert wichtige Erkenntnisse dauerhaft für zukünftige Sessions.', type: 'boolean', def: true },
                         { key: 'memory.auto_extract', label: 'Automatischer Hintergrund-Extraktor', hint: 'Extrahiert nach jedem relevanten Chat-Turn automatisch dauerhafte Fakten & Präferenzen im Hintergrund nach MEMORY.md / USER.md.', type: 'boolean', def: true },
                         { key: 'memory.extract_model', label: 'Extraktor-Modell (Optional)', hint: 'Optionales leichtes Modell für die Memory-Extraktion (leer = aktives Hauptmodell).', type: 'text', def: '' },
-                        { key: 'memory.user_profile_enabled', label: 'User Profile', hint: 'Führt ein kompaktes Profil deiner Präferenzen.', type: 'boolean', def: true },
-                        { key: 'memory.memory_char_limit', label: 'Memory Budget', hint: 'Maximales Zeichenbudget für Erinnerungen.', type: 'number', def: '32000' }
+                        { key: 'memory.user_profile_enabled', label: 'Nutzerprofil (USER.md)', hint: 'Führt ein kompaktes Profil deiner Präferenzen.', type: 'boolean', def: true },
+                        { key: 'memory.memory_char_limit', label: 'Gedächtnis-Budget (Zeichen)', hint: 'Maximales Zeichenbudget für Erinnerungen.', type: 'number', def: '32000' }
                     ]},
                     { id: 'context', title: 'Kontext & Komprimierung', fields: [
-                        { key: 'context.engine', label: 'Context Engine', hint: 'Strategie: compressor (LLM-Summary), default (Vorschau-Fallback) oder off.', type: 'select', options: ['compressor', 'default', 'off'], def: 'compressor' },
-                        { key: 'compression.enabled', label: 'Auto-Compression', hint: 'Komprimiert ältere Nachrichten automatisch bei langem Kontextverlauf.', type: 'boolean', def: true },
+                        { key: 'context.engine', label: 'Kontext-Engine', hint: 'Strategie: compressor (LLM-Summary), default (Vorschau-Fallback) oder off.', type: 'select', options: ['compressor', 'default', 'off'], def: 'compressor' },
+                        { key: 'compression.enabled', label: 'Automatische Komprimierung', hint: 'Komprimiert ältere Nachrichten automatisch bei langem Kontextverlauf.', type: 'boolean', def: true },
                         { key: 'compression.mode', label: 'Komprimierungs-Modus (Fazit / Checkpoint)', hint: 'fazit = fasst ausschließlich sichtbare Antworten zwischen Denkblöcken + kompakte Tool-Ergebnisse zusammen (ohne alte <think>-Blöcke, Prefix-Cache-schonend).', type: 'select', options: ['fazit', 'checkpoint'], def: 'fazit' },
                         { key: 'compression.max_active_tokens', label: 'Max. aktive Tokens / VRAM-Schutzdeckel (0 = Aus)', hint: 'Begrenzt die Auto-Compaction-Schwelle (z. B. 65536), damit große 1M-Modelle lokal nicht aus dem VRAM in den RAM kippen.', type: 'number', step: '4096', min: '0', def: '0' },
                         { key: 'agent.freeze_session_system_prompt', label: 'System-Prompt pro Session einfrieren (KV-Cache)', hint: 'Hält api_messages[0] über die gesamte Session byte-identisch, damit LM Studio, Anthropic, OpenAI & Gemini hohe KV-Cache-Trefferquoten erreichen.', type: 'boolean', def: true },
                         { key: 'agent.reasoning_echo', label: 'Reasoning-Echo im Verlauf (KV-Cache-Präfix)', hint: 'auto = bei lokalen Servern (LM Studio / Qwen4) aktiv, damit <think>-Blöcke byte-identisch im KV-Cache-Präfix bleiben.', type: 'select', options: ['auto', 'true', 'false'], def: 'auto' },
-                        { key: 'compression.timeout', label: 'Context Compression Timeout (Sekunden)', hint: 'Maximale Wartezeit für Kontextkomprimierung (synchronisiert mit Hilfsmodell-Timeout).', type: 'number', step: '1', min: '5', def: '120' },
-                        { key: 'compression.context_length', label: 'Context Window (Tokens)', hint: 'Kontextfenster des Hauptmodells in Tokens — Basis für das Kompressions-Budget.', type: 'number', step: '1024', min: '1024', def: '32768' },
-                        { key: 'compression.threshold_percent', label: 'Compression Threshold (Anteil)', hint: 'Anteil am Kontextfenster, ab dem komprimiert wird (0.1–0.95).', type: 'number', step: '0.05', min: '0.1', max: '0.95', def: '0.5' },
-                        { key: 'compression.model', label: 'Compression Model', hint: 'Optionales Modell für die LLM-Zusammenfassung (leer = Hauptmodell).', type: 'text', def: '' },
+                        { key: 'compression.timeout', label: 'Komprimierungs-Timeout (Sekunden)', hint: 'Maximale Wartezeit für Kontextkomprimierung (synchronisiert mit Hilfsmodell-Timeout).', type: 'number', step: '1', min: '5', def: '120' },
+                        { key: 'compression.context_length', label: 'Kontextfenster (Tokens)', hint: 'Kontextfenster des Hauptmodells in Tokens — Basis für das Kompressions-Budget.', type: 'number', step: '1024', min: '1024', def: '32768' },
+                        { key: 'compression.threshold_percent', label: 'Komprimierungs-Schwelle (Anteil)', hint: 'Anteil am Kontextfenster, ab dem komprimiert wird (0.1–0.95).', type: 'number', step: '0.05', min: '0.1', max: '0.95', def: '0.5' },
+                        { key: 'compression.model', label: 'Komprimierungs-Modell', hint: 'Optionales Modell für die LLM-Zusammenfassung (leer = Hauptmodell).', type: 'text', def: '' },
                         { key: 'compression.micro_compact', label: 'Micro-Compaction aktivieren (Opt-in)', hint: 'Faltet ältere einzelne Exchanges rollierend vor dem Threshold zusammen (kann Provider-Präfix-Caches brechen).', type: 'boolean', def: false },
                         { key: 'compression.micro_compact_every_n_turns', label: 'Micro-Compact Intervall (Turns)', hint: 'Nach wie vielen User-Turns ein Micro-Compaction-Durchlauf prüft.', type: 'number', step: '1', min: '1', def: '1' },
                         { key: 'compression.micro_compact_defrag_threshold_tokens', label: 'Micro-Compact Defrag-Schwelle (Tokens)', hint: 'Ab dieser Größe wird die rollierende Micro-Summary neu defragmentiert.', type: 'number', step: '100', min: '200', def: '2000' },
@@ -203,17 +203,17 @@
                 id: 'voice', title: 'Sprache (Voice)', icon: '🎙️',
                 subpages: [
                     { id: 'conversation', title: 'Sprachunterhaltung & GPT-Live', fields: [
-                        { key: 'voice.voice_chat_mode', label: 'Voice Chat Mode', hint: 'Chained (STT -> Hermes -> TTS) oder GPT-Live Vollduplex.', type: 'select', options: ['chained', 'gpt-live'], def: 'chained' },
-                        { key: 'voice.max_recording_seconds', label: 'Max Recording Length', hint: 'Maximale Aufnahmedauer in Sekunden.', type: 'number', def: '60' }
+                        { key: 'voice.voice_chat_mode', label: 'Sprachchat-Modus', hint: 'Chained (STT -> Hermes -> TTS) oder GPT-Live Vollduplex.', type: 'select', options: ['chained', 'gpt-live'], def: 'chained' },
+                        { key: 'voice.max_recording_seconds', label: 'Max. Aufnahmedauer (s)', hint: 'Maximale Aufnahmedauer in Sekunden.', type: 'number', def: '60' }
                     ]},
                     { id: 'transcription', title: 'Sprache zu Text (STT)', fields: [
-                        { key: 'stt.enabled', label: 'Speech To Text', hint: 'Aktiviert Sprachaufnahme im Composer.', type: 'boolean', def: true },
-                        { key: 'stt.provider', label: 'Speech-To-Text Provider', hint: 'Transkriptionsdienst.', type: 'select', options: ['local', 'groq', 'openai', 'elevenlabs'], def: 'local' },
+                        { key: 'stt.enabled', label: 'Sprache zu Text (STT)', hint: 'Aktiviert Sprachaufnahme im Composer.', type: 'boolean', def: true },
+                        { key: 'stt.provider', label: 'STT-Anbieter', hint: 'Transkriptionsdienst.', type: 'select', options: ['local', 'groq', 'openai', 'elevenlabs'], def: 'local' },
                         { key: 'stt.local.model', label: 'Whisper-Modell (Lokal)', hint: 'Modellgröße für lokales faster-whisper (base wird vom Installer vorgeladen).', type: 'select', options: ['tiny', 'base', 'small', 'medium', 'large-v3'], def: 'base' }
                     ]},
                     { id: 'speech', title: 'Text zu Sprache (TTS)', fields: [
-                        { key: 'voice.auto_tts', label: 'Read Responses Aloud', hint: 'Antworten automatisch vorlesen.', type: 'boolean', def: false },
-                        { key: 'tts.provider', label: 'Text-To-Speech Provider', hint: 'Synthese-Dienst (edge/piper/windows ohne API-Key; piper komplett offline).', type: 'select', options: ['edge', 'piper', 'windows', 'openai', 'elevenlabs'], def: 'edge' }
+                        { key: 'voice.auto_tts', label: 'Antworten automatisch vorlesen (TTS)', hint: 'Antworten automatisch vorlesen.', type: 'boolean', def: false },
+                        { key: 'tts.provider', label: 'TTS-Anbieter', hint: 'Synthese-Dienst (edge/piper/windows ohne API-Key; piper komplett offline).', type: 'select', options: ['edge', 'piper', 'windows', 'openai', 'elevenlabs'], def: 'edge' }
                     ]}
                 ]
             },
@@ -221,18 +221,18 @@
                 id: 'advanced', title: 'Erweitert', icon: '🔧',
                 subpages: [
                     { id: 'desktop', title: 'Desktop & Start', fields: [
-                        { key: 'updates.non_interactive_local_changes', label: 'In-App Update Local Changes', hint: 'Verhalten bei Updates (stash oder discard).', type: 'select', options: ['stash', 'discard'], def: 'stash' }
+                        { key: 'updates.non_interactive_local_changes', label: 'Lokale Git-Änderungen bei Updates', hint: 'Verhalten bei Updates (stash oder discard).', type: 'select', options: ['stash', 'discard'], def: 'stash' }
                     ]},
                     { id: 'runtime', title: 'Agent-Limits & Retries', fields: [
-                        { key: 'agent.max_iterations', label: 'Max Agent Iterations (kanonisch)', hint: 'Kanonische Obergrenze der Werkzeug-Iterationen pro Turn.', type: 'number', def: '40' },
-                        { key: 'agent.max_turns', label: 'Max Agent Steps (Legacy-Alias)', hint: 'Maximale Werkzeug-Aufrufschritte pro Prompt.', type: 'number', def: '40' },
-                        { key: 'agent.api_max_retries', label: 'API Retries', hint: 'Wiederholungsversuche bei Verbindungsfehlern.', type: 'number', def: '3' }
+                        { key: 'agent.max_iterations', label: 'Max. Agent-Iterationen (kanonisch)', hint: 'Kanonische Obergrenze der Werkzeug-Iterationen pro Turn.', type: 'number', def: '40' },
+                        { key: 'agent.max_turns', label: 'Max. Agent-Schritte (Legacy-Alias)', hint: 'Maximale Werkzeug-Aufrufschritte pro Prompt.', type: 'number', def: '40' },
+                        { key: 'agent.api_max_retries', label: 'API-Wiederholungsversuche', hint: 'Wiederholungsversuche bei Verbindungsfehlern.', type: 'number', def: '3' }
                     ]},
                     { id: 'tools', title: 'Tool-Zugriff & Enforcement', fields: [
-                        { key: 'toolsets', label: 'Enabled Toolsets', hint: 'Aktivierte Werkzeuggruppen.', type: 'text', def: 'core, filesystem, terminal, web, git' }
+                        { key: 'toolsets', label: 'Aktivierte Toolsets', hint: 'Aktivierte Werkzeuggruppen.', type: 'text', def: 'core, filesystem, terminal, web, git' }
                     ]},
                     { id: 'terminal', title: 'Terminal-Backend', fields: [
-                        { key: 'terminal.backend', label: 'Execution Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh/modal/daytona/vercel).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },
+                        { key: 'terminal.backend', label: 'Ausführungs-Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh/modal/daytona/vercel).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },
                         { key: 'terminal.docker_container', label: 'Docker Container-Name / ID', hint: 'Pflichtfeld bei Backend "docker" (ausgeführt via docker exec -i).', type: 'text', def: '' },
                         { key: 'terminal.docker_workdir', label: 'Docker Arbeitsverzeichnis', hint: 'Optionaler Container-Pfad für docker exec -w.', type: 'text', def: '' },
                         { key: 'terminal.ssh_host', label: 'SSH Zielhost (user@host)', hint: 'Pflichtfeld bei Backend "ssh" (nicht-interaktives BatchMode=yes).', type: 'text', def: '' },
@@ -240,12 +240,12 @@
                         { key: 'terminal.ssh_identity_file', label: 'SSH Key-Datei (-i)', hint: 'Optionaler Pfad zum privaten SSH-Schlüssel.', type: 'text', def: '' }
                     ]},
                     { id: 'output', title: 'Ausgabelimits', fields: [
-                        { key: 'tool_output.max_bytes', label: 'Terminal Output Limit (Bytes)', hint: 'Puffergröße für Terminal-Ausgaben.', type: 'number', def: '100000' }
+                        { key: 'tool_output.max_bytes', label: 'Terminal-Ausgabelimit (Bytes)', hint: 'Puffergröße für Terminal-Ausgaben.', type: 'number', def: '100000' }
                     ]}
                 ]
             },
             {
-                id: 'providers', title: 'Anbieter (Providers)', icon: '⚡',
+                id: 'providers', title: 'Anbieter', icon: '⚡',
                 subpages: [
                     { id: 'oauth-portal', title: 'OAuth-Logins & Nous Portal', customRenderer: 'providerOauthPortalPanel' },
                     { id: 'accounts', title: 'Konten & Portal-Profil', fields: [
@@ -277,15 +277,15 @@
                         { key: 'gateway.ws_status', label: 'WebSocket Status', hint: 'Status des internen Nachrichtenbusses.', type: 'text', def: 'Verbunden (127.0.0.1)', cliOnly: true }
                     ]},
                     { id: 'devices', title: 'Gespeicherte Verbindungen', fields: [
-                        { key: 'gateway.remote_sync', label: 'Remote Gateway Sync', hint: 'Erlaubt Zugriff von anderen Geräten im LAN (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
+                        { key: 'gateway.remote_sync', label: 'Remote-Gateway-Sync (LAN)', hint: 'Erlaubt Zugriff von anderen Geräten im LAN (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
                     ]},
                     { id: 'managed-updates', title: 'Remote-Updates', fields: [
-                        { key: 'gateway.auto_restart', label: 'Auto-Restart bei Update (Deaktiviert)', hint: 'Startet den Dienst nach Updates automatisch neu (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
+                        { key: 'gateway.auto_restart', label: 'Auto-Neustart bei Update (Deaktiviert)', hint: 'Startet den Dienst nach Updates automatisch neu (Zero-Trust: Änderung nur per CLI).', type: 'boolean', def: false, cliOnly: true }
                     ]}
                 ]
             },
             {
-                id: 'web-access', title: 'Web Access', icon: '🔗',
+                id: 'web-access', title: 'Web-Zugriff (LAN)', icon: '🔗',
                 subpages: [
                     { id: 'sharing', title: 'Lokales Netzwerk Freigabe', fields: [
                         { key: 'webaccess.enabled', label: 'Web-App im LAN bereitstellen', hint: 'Erlaubt das Öffnen der UI von Telefon oder Zweit-PC aus.', type: 'boolean', def: false },

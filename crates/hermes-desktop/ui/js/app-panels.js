@@ -428,7 +428,7 @@
                             <div class="card-info">
                                 <div class="card-label" style="color:var(--accent); font-size:0.95rem;">Automatische Hintergrund-Updates deaktiviert</div>
                                 <div class="card-hint" style="line-height:1.6; margin-top:0.35rem;">
-                                    Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Git-Channel-Updates können in der Ansicht <a href="#" data-on-click="event.preventDefault(); switchNav('about');" style="color:var(--accent);">About</a> gestartet werden.<br>
+                                    Automatische Update-Pings beim Start sind abgeschaltet. Manuelle Updates (GitHub Releases mit Ed25519-Signatur &amp; Git-Kanal) können in der Ansicht <a href="#" data-on-click="event.preventDefault(); switchNav('about');" style="color:var(--accent);">Über</a> gestartet werden.<br>
                                     Rainbow Hermes operiert als 100% autarke, lokale Rust-Binärdatei ohne externe Update-Server-Kommunikation.
                                 </div>
                             </div>
@@ -464,6 +464,15 @@
                                 <div class="card-hint" id="settings-release-build">${window.__hermesVersionInfo && window.__hermesVersionInfo.version ? 'v' + window.__hermesVersionInfo.version + ' · build ' + (window.__hermesVersionInfo.git_sha || '?') : 'v—'} • Native Rust Workspace • 0 Electron / Python / Node</div>
                             </div>
                             <span class="badge-status" style="background:rgba(56, 189, 248, 0.15); color:var(--accent); border:1px solid var(--accent);">Fixierter Stand</span>
+                        </div>
+                    </div>
+                    <div class="card" id="settings-license-link-card">
+                        <div class="card-row" style="flex-wrap:wrap; gap:0.5rem;">
+                            <div class="card-info">
+                                <div class="card-label">⚖️ Lizenz &amp; Drittanbieter-Hinweise</div>
+                                <div class="card-hint">MIT License — Copyright © 2025 Nous Research (Upstream Hermes Agent) &amp; Copyright © 2026 B1ackbu2n51 (Rainbow Hermes). Enthält Hinweise zu Frontend-Bibliotheken, Rust-Crates, Piper TTS (MIT / CC0-1.0) &amp; Prompt Guard 2 (Meta Llama 4 Community License).</div>
+                            </div>
+                            <button type="button" class="btn-outline" data-on-click="switchNav('about')">📜 Lizenzen anzeigen</button>
                         </div>
                     </div>
                 `;

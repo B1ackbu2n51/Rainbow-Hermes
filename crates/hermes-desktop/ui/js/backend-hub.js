@@ -193,7 +193,10 @@
             const maxSeqLen = Number(st.max_seq_len || 512);
             const samplingStrategy = st.sampling_strategy || 'head_tail_75_25';
             const licenseName = st.license || 'Meta Llama 4 Community License';
-            const licenseUrl = st.license_url || 'https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE';
+            const rawLicenseUrl = String(st.license_url || 'https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE');
+            const licenseUrl = /^https:\/\//i.test(rawLicenseUrl)
+                ? rawLicenseUrl
+                : 'https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE';
             const sourceNote = st.source_note || 'Primär: meta-llama/Llama-Prompt-Guard-2-{22M,86M} (mit HF_TOKEN); Fallback ohne Token: öffentlicher Safetensors-Mirror gravitee-io/Llama-Prompt-Guard-2-{22M,86M}-onnx.';
 
             const sbOs = String(sb.os || 'unbekannt');
@@ -300,7 +303,7 @@
                             <div class="card-label">📜 Lizenz &amp; Download-Quelle (Prompt Guard 2) <span class="badge-status" style="background:rgba(56,189,248,0.16); color:var(--accent);">${escHtml(licenseName)}</span></div>
                             <div class="card-hint">
                                 ${escHtml(sourceNote)}<br>
-                                Lizenztext: <code>${escHtml(licenseUrl)}</code> (Eigenverantwortliche Prüfung bei kommerzieller Nutzung; Modellgewichte sind kein Teil des Apache-2.0/MIT-Codes von Rainbow Hermes).
+                                Lizenztext: <a href="${escAttr(licenseUrl)}" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">${escHtml(licenseUrl)} ↗</a> (Eigenverantwortliche Prüfung bei kommerzieller Nutzung; Modellgewichte sind kein Teil des MIT-lizenzierten Codes von Rainbow Hermes).
                             </div>
                         </div>
                     </div>

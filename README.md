@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.10-blue?style=for-the-badge" alt="Version v0.4.10"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.4.11-blue?style=for-the-badge" alt="Version v0.4.11"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
@@ -27,12 +27,14 @@ It implements persistent **Memory Learning** (`MEMORY.md`/`USER.md` with atomic 
 
 Use any model you want — local **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, **managed local GGUF models**, **Nous Portal**, OpenRouter, OpenAI, Anthropic, or any custom OpenAI-/Anthropic-compatible endpoint. Switch providers anytime with `rusty_hermes model` or directly in the Desktop UI — no code changes, no lock-in.
 
+> **Philosophy — Humanist Values & a Healthy Dose of *German Paranoia*:** While some post-trained US models and cloud-first agent stacks come pre-seasoned with Silicon Valley *"American values"* (looking at you with a wink, Nous Labs model post-training — huge respect for the MIT-licensed upstream agent, though!), **Rainbow Hermes** is built around **humanist values**, strict **user sovereignty**, and a healthy dose of ***German Paranoia*** regarding **Datenschutz (privacy) and security**: zero silent telemetry, auto-update pings disabled by default, local-first double-redacted diagnostics, honest OS-kernel sandbox boundaries (with loud warnings where Windows doesn't isolate filesystems), CLI-locked security toggles that a prompt or compromised WebView can never soften, and full model freedom so *you* decide which local or open weights run on your machine.
+
 ---
 
 ## Features
 
 <table>
-<tr><td><b>Strict-CSP Native Desktop App, Setup Wizard &amp; Backend Hub</b></td><td>Native <code>tao</code>/<code>wry</code> shell (WebView2 on Windows, WebKitGTK on Linux, <code>withGlobalTauri: false</code>) backed by an Axum HTTP/SSE/WS + JSON-RPC 2.0 gateway (<code>127.0.0.1:8808</code>) under <b>strict CSP without <code>'unsafe-inline'</code> or <code>'unsafe-eval'</code></b> (hardened <code>csp-events.js</code> AST interpreter with DoS/gadget guardrails + <code>DOMPurify ALLOW_DATA_ATTR: false</code>, <b>0</b> inline <code>on*=</code> attributes). Includes an <b>interactive 5-Step Security &amp; Setup Onboarding Wizard</b> (with live active/inactive CLI-hardening indicators), direct <b>Custom Endpoints &amp; Local/LAN/Tailscale Discovery</b> (with optional lazy-loaded Local GGUF Model Manager), <b>KV-Cache &amp; Prompt-Caching</b> popover controls (Qwen4/LM Studio system-prompt freeze, reasoning echo, Fazit compaction with trigger/cap badges &amp; automatic <code>exceed_context_size_error</code> recovery), sandboxed opaque-origin HTML/Canvas/Voxel previews (<code>POST /api/artifacts/preview-stage</code>, <code>connect-src 'none'</code>), session-bound Live-PC leases (1–120 min) &amp; 1-shot <code>live_host</code> requests, deterministic chat export + shared-KV-prefix forking, self-healing FTS5 search rebuild, 139-key <b>DE/EN i18n</b>, 22 dark/light themes, Split-View, ConPTY/POSIX PTY terminals, and interactive sitting-cat companions.</td></tr>
+<tr><td><b>Strict-CSP Native Desktop App, Setup Wizard &amp; Backend Hub</b></td><td>Native <code>tao</code>/<code>wry</code> shell (WebView2 on Windows, WebKitGTK on Linux, <code>withGlobalTauri: false</code>) backed by an Axum HTTP/SSE/WS + JSON-RPC 2.0 gateway (<code>127.0.0.1:8808</code>) under <b>strict CSP without <code>'unsafe-inline'</code> or <code>'unsafe-eval'</code></b> (hardened <code>csp-events.js</code> AST interpreter with DoS/gadget guardrails + <code>DOMPurify ALLOW_DATA_ATTR: false</code>, <b>0</b> inline <code>on*=</code> attributes). Includes an <b>interactive 5-Step Security &amp; Setup Onboarding Wizard</b> (with live active/inactive CLI-hardening indicators), direct <b>Custom Endpoints &amp; Local/LAN/Tailscale Discovery</b> (with optional lazy-loaded Local GGUF Model Manager), <b>KV-Cache &amp; Prompt-Caching</b> popover controls (Qwen4/LM Studio system-prompt freeze, reasoning echo, Fazit compaction with trigger/cap badges &amp; automatic <code>exceed_context_size_error</code> recovery), sandboxed opaque-origin HTML/Canvas/Voxel previews (<code>POST /api/artifacts/preview-stage</code>, <code>connect-src 'none'</code>), session-bound Live-PC leases (1–120 min) &amp; 1-shot <code>live_host</code> requests, deterministic chat export + shared-KV-prefix forking, self-healing FTS5 search rebuild, 176-key <b>DE/EN i18n</b>, 22 dark/light themes, Split-View, ConPTY/POSIX PTY terminals, and interactive sitting-cat companions.</td></tr>
 <tr><td><b>A real terminal, TUI &amp; multi-protocol Sprite Renderer</b></td><td>Full TUI (<code>hermes-tui</code> with <code>[HH:MM]</code> transcript timestamps &amp; <code>/fork</code>/<code>/export</code>) and 84-subcommand CLI (<code>rusty_hermes</code> / <code>hermes-cli</code> — collision-free with upstream Python/Electron <code>hermes</code>; incl. offline <code>rusty_hermes sessions export|fork</code> and <code>rusty_hermes security prompt-guard</code>) with dynamic <code>CommandRegistry</code> (<code>/api/commands</code>, Slack manifest, console <code>/ask</code>), multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, multi-protocol terminal <b>Sprite Renderer</b> (<code>rusty_hermes pets</code> — Unicode 24-bit half-block, Kitty chunked RGBA, iTerm2 OSC 1337, DEC Sixel + 6 built-in pixel pets), and <code>rusty_hermes pm</code> per-target artifact resolver &amp; Termux runtime pools.</td></tr>
 <tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, built-in <b>Local GGUF Model Manager &amp; HuggingFace Search</b> (<code>/api/local-models/*</code>), multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, Provider OAuth (Device-Code &amp; Auth-Code+PKCE), and Nous Portal (<code>/api/portal</code>), live tool-schema sanitization + Nous-Hermes <code>&lt;tools&gt;</code> XML injection, multi-provider Image/Video generation, circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
 <tr><td><b>77 registered tools, 59 toolsets &amp; per-platform filtering</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends, CDP headless &amp; Cloud Browser, native Windows UIA &amp; Linux Computer-Use, Python code kernel, FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover), <code>skills_*</code>, <code>email_*</code>/<code>sms_send</code>, <code>delegate_task</code>, <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), native <code>disk-cleanup</code> &amp; <code>security-guidance</code> plugins, and semantic <code>LoopGuard</code> (<code>RepeatedTargetFailure</code>, <code>ErrorStreak</code>, <code>RedundantReadOnlyProbe</code>, QLoRA <code>DegenerateOutputRepetition</code> + intra-batch read-only deduplication + <code>agent.max_iterations</code>). Per-platform toolset filtering (22 platforms, <code>platform.&lt;name&gt;.toolsets</code> in CLI &amp; Desktop UI) scopes schemas cleanly for 4B–27B models.</td></tr>
@@ -52,30 +54,30 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.4.10.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.4.11.exe`** from the latest Release.
 2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --with-prompt-guard --prompt-guard-fail-closed`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), includes a **Guided Security & Sandbox Setup Wizard** (detects WSL2/`bwrap`, Docker/Podman, and Prompt Guard 2; offers one-click WSL2 `bubblewrap` setup, Fail-Closed Prompt Guard, and Strict Profile hardening), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.4.10
-./hermes-installer-linux-x86_64-v0.4.10            # interactive CLI (guided Security Setup, Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.4.11
+./hermes-installer-linux-x86_64-v0.4.11            # interactive CLI (guided Security Setup, Prompt Guard 2 & optional tools)
 # or unattended with Prompt Guard 2 (86m | 22m | both) & Security Hardening:
-./hermes-installer-linux-x86_64-v0.4.10 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
+./hermes-installer-linux-x86_64-v0.4.11 --dir ~/.local/bin --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.4.10_amd64.deb
+sudo apt install ./rusty-hermes_0.4.11_amd64.deb
 ```
 
 ### What the Installer Ships
 
 | Category | Components | Offline / Delivery Behavior |
 | --- | --- | --- |
-| **100% Offline Embedded Core** | `hermes-desktop[.exe]` (`rusty-hermes-desktop[.exe]`), `rusty_hermes[.exe]` (`hermes-cli[.exe]` — CLI, TUI, Gateway, ACP, MCP, Candle Prompt Guard 2 engine; collision-free with upstream Python/Electron `hermes`), `hermes-uninstaller[.exe]` (+ Windows Apps &amp; Features, `rusty-hermes://` protocol &amp; Start-Menu entry), `WebView2Loader.dll` &amp; `liblzma-5.dll` (Windows), bundled German offline Piper TTS voice (`de_DE-thorsten-medium.onnx`, SHA-256 verified), default skills/plugins/MCP templates, `capability-seed.json`, `SOUL.md`, `AGENTS.md` | **Embedded directly inside the single installer binary.** Works 100% offline with zero network calls; installs to `%LOCALAPPDATA%\Rusty_Hermes\bin` (Windows) / `~/.local/bin` (Linux); upgrades and default uninstall preserve `hermes.db`, profiles, models, and custom `SOUL.md`/`AGENTS.md` (optional `--purge-data` deletes state). |
-| **Optional Setup Downloads** *(GUI checkboxes / `--with-*` CLI flags)* | **Llama Prompt Guard 2 (`86M` ~1.06 GB / `22M` ~270 MB Safetensors)** (`--with-prompt-guard`, `--prompt-guard-variant 86m\|22m\|both`), Python 3.14 (`--with-python`), Node.js LTS (`--with-node`), Faster-Whisper STT + Edge TTS venv (`--with-voice`), Graphify MCP (`--with-graphify`), Wireshark/tshark (`--with-wireshark`), Ghidra SRE (`--with-ghidra`) | Auto-detected if already installed (never re-downloaded). Downloads fail-soft when offline and can be installed anytime later in **Desktop Settings** (e.g. `🛡️ Sicherheit → Prompt Guard 2 & Shield`) or via CLI. |
+| **100% Offline Embedded Core** | `hermes-desktop[.exe]` (`rusty-hermes-desktop[.exe]`), `rusty_hermes[.exe]` (`hermes-cli[.exe]` — CLI, TUI, Gateway, ACP, MCP, Candle Prompt Guard 2 engine; collision-free with upstream Python/Electron `hermes`), `hermes-uninstaller[.exe]` (+ Windows Apps &amp; Features, `rusty-hermes://` protocol &amp; Start-Menu entry), `WebView2Loader.dll` &amp; `liblzma-5.dll` (Windows), default skills/plugins/MCP templates, `capability-seed.json`, `SOUL.md`, `AGENTS.md` | **Embedded directly inside the single installer binary.** Works 100% offline with zero network calls; installs to `%LOCALAPPDATA%\Rusty_Hermes\bin` (Windows) / `~/.local/bin` (Linux); upgrades and default uninstall preserve `hermes.db`, profiles, models, and custom `SOUL.md`/`AGENTS.md` (optional `--purge-data` deletes state). |
+| **Optional Setup Downloads** *(GUI checkboxes / `--with-*` CLI flags)* | **Llama Prompt Guard 2 (`86M` ~1.06 GB / `22M` ~270 MB Safetensors, Meta Llama 4 Community License)** (`--with-prompt-guard`, `--prompt-guard-variant 86m\|22m\|both`), Python 3.14 (`--with-python`), Node.js LTS (`--with-node`), Faster-Whisper STT + Edge/Piper offline German TTS (`de_DE-thorsten-medium.onnx`, CC0-1.0, SHA-256 verified) venv (`--with-voice`), Graphify MCP (`--with-graphify`), Wireshark/tshark (`--with-wireshark`), Ghidra SRE (`--with-ghidra`) | Auto-detected if already installed (never re-downloaded). Downloads fail-soft when offline and can be installed anytime later in **Desktop Settings** (e.g. `🛡️ Sicherheit → Prompt Guard 2 & Shield`) or via CLI. |
 | **External Runtime Prerequisites** | **Windows:** Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11; automatic standalone browser `--app` fallback if absent). **Linux:** WebKitGTK 4.1 + GTK 3 (declared in `.deb` `Depends`). **LLM Inference:** Local LM Studio / Ollama / vLLM / GGUF runtime or a cloud provider API key / OAuth login. | Not bundled inside the core installer binary; configure local or cloud models anytime via `rusty_hermes model` or **Settings → Modell / Anbieter**. |
 
 > **Safe Non-Destructive Upgrades:** Re-running the installer (or upgrading via `.deb`) updates binaries atomically, refreshes bundled plugins/skills/MCP templates while **backing up** any locally modified bundled skills to `backups/reinstall-<ts>/`, skips transient SQLite `.db-shm`/`.db-wal` sidecars, applies `capability-seed.json` via `INSERT OR IGNORE`, and **preserves** your existing `hermes.db`, settings, profile databases (`profiles/*/hermes.db`), `profiles.json`, `SOUL.md`, and `AGENTS.md`.
@@ -90,7 +92,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.4.10.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.4.11.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -144,7 +146,7 @@ rusty_hermes doctor         # Diagnose environment, DB, OS sandbox warnings, and
 | Switch profile / persona | Profile switcher or `/personality [name]` | `/personality [name]` |
 | Autonomous Goal | `/goal <objective>`, `goal_manage`, or `/api/goals` | `/goal <objective>` |
 | Live-steer active run | `/steer`, `/steer!`, or Composer `Steer`/`Interrupt` | Send DM while busy (`!` / `/steer! ` to interrupt) |
-| Fork or export conversation | `/fork`, `/export [md\|html\|json]`, `rusty_hermes sessions fork\|export`, or UI buttons | — |
+| Fork or export conversation | `/fork`, `/export [md\|html\|txt\|rtf\|json]`, `rusty_hermes sessions fork\|export`, or UI/message export menus | — |
 | Compress context / usage | `/compress`, `/usage` | `/compress`, `/usage` |
 | Browse &amp; invoke skills | `/skills` or `/<skill-name>` | `/<skill-name>` |
 | Interrupt active run | `Stop` button or `Ctrl+C` | `/stop` or `/abort` |
@@ -203,7 +205,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.10` down to `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.4.11` down to `v0.1.0`) |
 | [`docs/BUILD_SCRIPTS.md`](docs/BUILD_SCRIPTS.md) | Complete reference for `build-all.ps1`, `build.ps1`, `build-linux.ps1`, `bump-version.ps1`, variants, signing &amp; troubleshooting |
 | [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated Security Regression, `unsafe` Inventory &amp; Unified Test Counts (JSON + Markdown) |
 | [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md) | `v0.4.0` `unsafe` Audit Inventory, 6 Fixed UB/Soundness Findings &amp; Remaining FFI Audit Scope |

@@ -195,7 +195,7 @@
                 <!-- Phase 4: Interaktiver Sicherheits- & Setup-Assistent -->
                 <button class="btn-outline hdr-collapse-cand" data-hdr-prio="5" data-hdr-label="🛡️ Sicherheits- &amp; Setup-Assistent" id="btn-header-tips" data-on-click="showOnboarding()" title="Interaktiver Sicherheits- &amp; Setup-Assistent">💡</button>
                 <!-- Phase 4: i18n DE/EN -->
-                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="6" data-hdr-label="🌐 Sprache wechseln (DE/EN)" data-on-click="cycleLang()" id="lang-toggle-btn" title="Sprache wechseln (DE/EN)">🌐</button>
+                <button class="btn-outline hdr-collapse-cand" data-hdr-prio="6" data-hdr-label="🌐 Sprache wechseln (DE/EN)" data-on-click="cycleLang()" id="lang-toggle-btn" title="Sprache wechseln (aktuell: Deutsch → Englisch)">🌐 <span id="lang-toggle-code" style="font-size:0.68rem; font-weight:700; letter-spacing:0.02em;">DE</span></button>
                 <!-- Remote Connect / Einmal-Token Support Button -->
                 <button class="btn-outline hdr-collapse-cand" data-hdr-prio="4" data-hdr-label="🤝 Remote Agent" id="btn-header-remote" data-on-click="openRemoteConnectModal()" title="Einmal-Token &amp; Remote-Unterstützung für anderen Rechner generieren" style="border-color:#10b981; color:#10b981;">
                     <span>🤝</span>
@@ -306,15 +306,15 @@
                             <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
                             <div class="chat-tab active" data-on-click="switchChatTab(0)" id="chattab-0">
                                 <span>💬</span>
-                                <span class="tab-title">+ NEW SESSION</span>
+                                <span class="tab-title">+ Neue Session</span>
                             </div>
                             <div class="chat-tab" data-on-click="switchSideToolTab('review')" title="Git Diff / Code Review">
                                 <span>🔍</span>
-                                <span class="tab-title">REVIEW</span>
+                                <span class="tab-title" id="chattab-review-title">REVIEW</span>
                             </div>
                             <div class="chat-tab" data-on-click="applyPreset('terminal-deck')" title="Terminal (PTY)">
                                 <span>💻</span>
-                                <span class="tab-title">TERMINAL</span>
+                                <span class="tab-title" id="chattab-terminal-title">TERMINAL</span>
                             </div>
                             <button class="chat-tab-add" data-on-click="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>
                         </div>
@@ -325,12 +325,12 @@
                             <div class="chat-export-wrap" id="btn-chat-export">
                                 <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-export-btn" data-on-click="toggleChatExportMenu(event)" title="Aktiven Chat exportieren (Markdown, HTML, Text, Word/RTF, JSON)"><span>📥</span><span class="chat-hdr-action-label">Export</span><span style="font-size:0.58rem; opacity:0.8;">▼</span></button>
                                 <div class="dropdown-menu chat-export-menu" id="chat-export-menu">
-                                    <div class="dropdown-item" data-on-click="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
-                                    <div class="dropdown-item" data-on-click="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
-                                    <div class="dropdown-item" data-on-click="exportActiveSession('txt'); closeChatExportMenu();">📝 Text (.txt)</div>
-                                    <div class="dropdown-item" data-on-click="exportActiveSession('rtf'); closeChatExportMenu();">📘 Word / RTF (.rtf)</div>
-                                    <div class="dropdown-item" data-on-click="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
-                                    <div class="dropdown-item" style="border-top:1px solid var(--border); color:var(--accent);" data-on-click="openLastExportDir(); closeChatExportMenu();">📂 Export-Ordner öffnen</div>
+                                    <div class="dropdown-item" id="cexp-md" data-on-click="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
+                                    <div class="dropdown-item" id="cexp-html" data-on-click="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
+                                    <div class="dropdown-item" id="cexp-txt" data-on-click="exportActiveSession('txt'); closeChatExportMenu();">📝 Text (.txt)</div>
+                                    <div class="dropdown-item" id="cexp-rtf" data-on-click="exportActiveSession('rtf'); closeChatExportMenu();">📘 Word / RTF (.rtf)</div>
+                                    <div class="dropdown-item" id="cexp-json" data-on-click="exportActiveSession('json'); closeChatExportMenu();">🧾 JSON (.json)</div>
+                                    <div class="dropdown-item" id="cexp-dir" style="border-top:1px solid var(--border); color:var(--accent);" data-on-click="openLastExportDir(); closeChatExportMenu();">📂 Export-Ordner öffnen</div>
                                 </div>
                             </div>
                         </div>
@@ -389,7 +389,7 @@
                             <button class="btn-outline" style="border:none; padding:0.35rem; font-size:1rem;" data-on-click="triggerAttachClick()" title="Datei/Bild anhängen">➕</button>
                             <input type="file" id="file-attachment-input" style="display:none;" multiple data-on-change="handleFileAttachment(event)">
                             
-                            <textarea class="composer-textarea" id="chat-input" placeholder="+ Sichern Sie Hermes eine Aufgabe (/ für Befehle &amp; Vorschläge)" data-on-input="handleChatInput(this.value)" data-on-keydown="handleChatKeydown(event)"></textarea>
+                            <textarea class="composer-textarea" id="chat-input" placeholder="Nachricht an Hermes… (Enter senden, Shift+Enter Zeilenumbruch, / für Befehle)" data-on-input="handleChatInput(this.value)" data-on-keydown="handleChatKeydown(event)"></textarea>
                             
                             <div class="composer-bottom-pills">
                                 <div class="composer-pill-btn" data-on-click="openModelPickerModal()" title="Modell für diese Session wechseln">
@@ -549,8 +549,8 @@
             <div class="split-layout">
                 <div class="split-body">
                     <div class="page-header">
-                        <h1 class="page-title">Über Rainbow Hermes ☤</h1>
-                        <p class="page-desc">100% nativer Rust-Port des Hermes Desktop-Agenten für Windows &amp; Linux (x86_64).</p>
+                        <h1 class="page-title" id="about-page-title">Über Rainbow Hermes ☤</h1>
+                        <p class="page-desc" id="about-page-desc">Fork &amp; nativer Rust-Rewrite des Hermes Agent (Nous Research) für Windows &amp; Linux (x86_64) — mit eigenen Komponenten, Zero-Trust-Härtung und voller lokaler Kontrolle.</p>
                     </div>
                     <div class="card">
                         <div class="card-row">
@@ -581,19 +581,25 @@
                         </div>
                     </div>
                     <div class="card" id="about-license-card">
-                        <div class="card-row">
+                        <div class="card-row" style="flex-wrap:wrap; gap:0.5rem;">
                             <div class="card-info">
-                                <div class="card-label">⚖️ Lizenz, Autoren &amp; Drittanbieter</div>
-                                <div class="card-hint">MIT License — Copyright © 2025 Nous Research (Upstream Hermes Agent) · Copyright © 2026 B1ackbu2n51 (Rainbow Hermes / Rust-Port).<br>Autoren &amp; Mitwirkende: B1ackbu2n51 · Qwen 3.8 27B · Google Gemini · Nous Research · Hermes Rust Contributors.</div>
+                                <div class="card-label" id="about-license-title">⚖️ Lizenz, Autoren &amp; Drittanbieter</div>
+                                <div class="card-hint">
+                                    <a href="https://github.com/B1ackbu2n51/Rainbow-Hermes/blob/main/LICENSE" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">MIT License ↗</a>
+                                    — Copyright © 2025 <a href="https://github.com/NousResearch/hermes-agent" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">Nous Research ↗</a> (Upstream Hermes Agent) · Copyright © 2026 <a href="https://github.com/B1ackbu2n51/Rainbow-Hermes" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">B1ackbu2n51 ↗</a> (Rainbow Hermes / Fork &amp; Rust-Rewrite).<br>
+                                    Autoren &amp; Mitwirkende: B1ackbu2n51 · Qwen 3.8 27B · Google Gemini · Nous Research · Hermes Rust Contributors.<br>
+                                    Vollständige Übersicht: <a href="https://github.com/B1ackbu2n51/Rainbow-Hermes/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">THIRD_PARTY_NOTICES.md ↗</a>
+                                </div>
                             </div>
                             <span class="badge-status">MIT</span>
                         </div>
                         <details style="margin-top:0.55rem; padding:0.55rem 0.7rem; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; font-size:0.74rem; color:var(--text-secondary);">
-                            <summary style="cursor:pointer; font-weight:600; color:var(--text-primary);">Drittanbieter-Bibliotheken &amp; Runtimes anzeigen (THIRD_PARTY_NOTICES.md)</summary>
-                            <ul style="margin:0.5rem 0 0 1.1rem; padding:0; display:flex; flex-direction:column; gap:0.28rem; line-height:1.45;">
-                                <li><strong>Frontend-Vendor-Bibliotheken:</strong> DOMPurify 3.5.0 (Apache-2.0 / MPL-2.0), Highlight.js 11.9.0 (BSD-3-Clause), marked 12.0.2 (MIT), xterm.js &amp; xterm-addon-fit (MIT), qrcode.js (MIT).</li>
-                                <li><strong>Native Komponenten &amp; Rust-Crates:</strong> 17-Crate Rust-Workspace (100&nbsp;% permissive Lizenzen: MIT / Apache-2.0 / BSD / ISC / Zlib / MPL-2.0 / 0BSD; 0 reine GPL/AGPL-Crates), SQLite (Public Domain via <code>rusqlite</code>), <code>WebView2Loader.dll</code> (Microsoft Edge WebView2 SDK), <code>liblzma-5.dll</code> (0BSD).</li>
-                                <li><strong>Optionale externe Runtimes:</strong> Python 3.14 (PSF-2.0 — Code-Kernel, Faster-Whisper STT, Graphify MCP, Plugin-Bridge), Node.js (MIT — optionale MCP-Server), Faster-Whisper (MIT), PyAV (BSD-3-Clause), Graphify &amp; MCP SDK (MIT), lokale LLM-Backends (LM Studio, Ollama, vLLM).</li>
+                            <summary id="about-third-party-summary" style="cursor:pointer; font-weight:600; color:var(--text-primary);">Drittanbieter-Bibliotheken, Sicherheitsmodelle &amp; Runtimes anzeigen (THIRD_PARTY_NOTICES.md)</summary>
+                            <ul style="margin:0.5rem 0 0 1.1rem; padding:0; display:flex; flex-direction:column; gap:0.32rem; line-height:1.48;">
+                                <li><strong>Frontend-Vendor-Bibliotheken (offline gebündelt):</strong> DOMPurify 3.5.0 (Apache-2.0 / MPL-2.0), Highlight.js 11.9.0 (BSD-3-Clause), marked 12.0.2 (MIT), xterm.js &amp; xterm-addon-fit (MIT), qrcode.js (MIT).</li>
+                                <li><strong>Native Komponenten &amp; Rust-Crates:</strong> 17-Crate Rust-Workspace (100&nbsp;% permissive Lizenzen: MIT / Apache-2.0 / BSD / ISC / Zlib / MPL-2.0 / 0BSD / CC0-1.0; 0 reine GPL/AGPL-Crates), SQLite (Public Domain via <code>rusqlite</code>), <code>WebView2Loader.dll</code> (Microsoft Edge WebView2 SDK), <code>liblzma-5.dll</code> (0BSD).</li>
+                                <li><strong>Optionale Sicherheitsmodelle (Prompt Guard 2):</strong> <code>Llama-Prompt-Guard-2-86M</code> &amp; <code>22M</code> — <a href="https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">Meta Llama 4 Community License ↗</a> (optionaler On-Demand-Download; Modellgewichte sind kein Bestandteil des MIT-Codes von Rainbow Hermes).</li>
+                                <li><strong>Optionale Sprach-/TTS- &amp; externe Runtimes:</strong> Python 3.14 (PSF-2.0 — Code-Kernel, STT/TTS, Graphify MCP, Plugin-Bridge), Node.js (MIT — optionale MCP-Server), Faster-Whisper (MIT), PyAV (BSD-3-Clause), <strong>Piper TTS</strong> (<code>piper-tts</code>, MIT) &amp; deutsche Offline-Stimme <code>de_DE-thorsten-medium</code> (Thorsten-Voice, CC0-1.0, SHA-256-geprüft), Edge TTS (LGPL-3.0, isoliertes Python-venv), Graphify &amp; MCP SDK (MIT), optionale externe Tools (Wireshark/tshark GPL-2.0, Ghidra Apache-2.0 — nicht verlinkt), lokale LLM-Backends (LM Studio, Ollama, vLLM).</li>
                             </ul>
                         </details>
                     </div>
@@ -1415,20 +1421,20 @@
         <div class="session-ctx-sep"></div>
         <button type="button" class="session-ctx-item danger" id="sctx-delete" data-on-click="ctxDeleteSession()">🗑 Löschen</button>
     </div>
-    <div id="msg-context-menu" style="display:none; position:fixed; z-index:1000; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:210px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
-        <div class="dropdown-item" data-ctx-action="copy-selection" style="display:none;" data-on-click="ctxMenuAction('copy-selection')">✂️ Auswahl kopieren</div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('copy')">📋 Nachricht kopieren</div>
+    <div id="msg-context-menu" style="display:none; position:fixed; z-index:1000; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:225px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
+        <div class="dropdown-item" id="mctx-copy-sel" data-ctx-action="copy-selection" style="display:none;" data-on-click="ctxMenuAction('copy-selection')">✂️ Auswahl kopieren</div>
+        <div class="dropdown-item" id="mctx-copy" data-on-click="ctxMenuAction('copy')">📋 Nachricht kopieren</div>
         <div class="session-ctx-sep"></div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('export-md')">📄 Export: Markdown (.md)</div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('export-html')">🌐 Export: HTML (.html)</div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('export-txt')">📝 Export: Text (.txt)</div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('export-rtf')">📘 Export: Word / RTF (.rtf)</div>
-        <div class="dropdown-item" data-on-click="ctxMenuAction('export-json')">🧾 Export: JSON (.json)</div>
+        <div class="dropdown-item" id="mctx-export-md" data-on-click="ctxMenuAction('export-md')">📄 Export: Markdown (.md)</div>
+        <div class="dropdown-item" id="mctx-export-html" data-on-click="ctxMenuAction('export-html')">🌐 Export: HTML (.html)</div>
+        <div class="dropdown-item" id="mctx-export-txt" data-on-click="ctxMenuAction('export-txt')">📝 Export: Text (.txt)</div>
+        <div class="dropdown-item" id="mctx-export-rtf" data-on-click="ctxMenuAction('export-rtf')">📘 Export: Word / RTF (.rtf)</div>
+        <div class="dropdown-item" id="mctx-export-json" data-on-click="ctxMenuAction('export-json')">🧾 Export: JSON (.json)</div>
         <div class="session-ctx-sep"></div>
-        <div class="dropdown-item" data-ctx-action="edit" data-on-click="ctxMenuAction('edit')">✏️ Edit &amp; Resend</div>
-        <div class="dropdown-item" data-ctx-action="rewind" data-on-click="ctxMenuAction('rewind')">⏪ Rewind to here</div>
-        <div class="dropdown-item" data-ctx-action="branch" data-on-click="ctxMenuAction('branch')">🌿 Branch from here</div>
-        <div class="dropdown-item" style="color:#ef4444;" data-on-click="ctxMenuAction('delete')">🗑️ Delete message</div>
+        <div class="dropdown-item" id="mctx-edit" data-ctx-action="edit" data-on-click="ctxMenuAction('edit')">✏️ Bearbeiten &amp; neu senden</div>
+        <div class="dropdown-item" id="mctx-rewind" data-ctx-action="rewind" data-on-click="ctxMenuAction('rewind')">⏪ Bis hierher zurückspulen</div>
+        <div class="dropdown-item" id="mctx-branch" data-ctx-action="branch" data-on-click="ctxMenuAction('branch')">🌿 Ab hier verzweigen</div>
+        <div class="dropdown-item" id="mctx-delete" style="color:#ef4444;" data-on-click="ctxMenuAction('delete')">🗑️ Nachricht löschen</div>
     </div>
 
     <!-- Phase 4/5: Interaktiver Sicherheits- & Setup-Onboarding-Assistent -->

@@ -2235,14 +2235,22 @@
             const msgTs = formatChatTimestamp(m.timestamp, { fallbackNow: true });
             const roleLabelText = formatMessageRoleLabel(m.role);
             const msgHeaderHtml = `<div class="msg-header"><span class="msg-role-label">${escapeHtml(roleLabelText)}</span>${msgTs ? `<span class="msg-timestamp" title="${escapeHtml(msgTs.full)}">🕒 ${escapeHtml(msgTs.label)}</span>` : ''}</div>`;
+            const trMsg = (key, fallback) => {
+                if (typeof t === 'function') return t(key);
+                if (typeof window !== 'undefined' && typeof window.hermesTranslate === 'function') {
+                    const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('hermes_lang')) || 'de';
+                    return window.hermesTranslate(lang, key, fallback);
+                }
+                return fallback;
+            };
             const forkBtnHtml = m.rowId
-                ? `<button type="button" class="msg-action-btn msg-fork-btn" title="Chat ab dieser Nachricht forken (verzweigen)" data-on-click="event.stopPropagation(); forkFromMessageBtn(this)">⑂</button>`
+                ? `<button type="button" class="msg-action-btn msg-fork-btn" title="${escHtmlAttr(trMsg('fork_from_msg_tooltip', 'Chat ab dieser Nachricht forken (verzweigen)'))}" data-on-click="event.stopPropagation(); forkFromMessageBtn(this)">⑂</button>`
                 : '';
             return `
                 <div class="msg-bubble ${m.role}" data-row-id="${m.rowId || ''}" data-msg-idx="${msgIdxAttr}">
                     <div class="msg-avatar">${m.role === 'user' ? '👤' : (m.role === 'system' ? '⚙️' : '☤')}</div>
                     <div class="msg-body">
-                        <button type="button" class="msg-action-btn" title="Nachrichten-Aktionen (Copy / Edit & Resend / Delete / Rewind)" data-on-click="event.stopPropagation(); openMsgContextMenuFromBtn(this)">⋯</button>
+                        <button type="button" class="msg-action-btn" title="${escHtmlAttr(trMsg('msg_actions_tooltip', 'Nachrichten-Aktionen (Kopieren / Export / Bearbeiten / Zurückspulen / Löschen)'))}" data-on-click="event.stopPropagation(); openMsgContextMenuFromBtn(this)">⋯</button>
                         ${m.role === 'assistant' ? `<button type="button" class="msg-action-btn tts-always" title="Als Sprache abspielen (TTS)" data-on-click="event.stopPropagation(); speakAssistantMessage(this)">🔊</button>` : ''}
                         ${forkBtnHtml}
                         ${msgHeaderHtml}

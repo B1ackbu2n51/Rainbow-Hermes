@@ -1,6 +1,6 @@
 # Third-Party Notices & Runtime Documentation
 
-**Rainbow Hermes / Rusty Hermes** is a native Rust implementation based on the MIT-licensed *Hermes Agent* by Nous Research. This document lists the bundled third-party libraries, native binaries, optional external runtimes, and Rust crate licenses used in the workspace.
+**Rainbow Hermes / Rusty Hermes** is a **fork and Rust rewrite** based on the MIT-licensed *Hermes Agent* by Nous Research, preserving core workflows and skills while adding native Rust components and extensions. This document lists the bundled third-party libraries, native binaries, optional external runtimes, optional security/voice models, and Rust crate licenses used in the workspace.
 
 ---
 
@@ -43,15 +43,18 @@ Depending on selected installer options or user configuration, Rainbow Hermes in
 | **Python 3.14** | Optional `.venv` for `execute_code` kernel, Faster-Whisper STT, Graphify MCP & Python plugin bridge | PSF-2.0 |
 | **Node.js** (Active LTS fallback `v26.13.1`) | Optional external MCP servers (`npx`) and UI controller test runner (`ui_controllers_test.mjs`) | MIT |
 | **SQLite** (bundled via `rusqlite` / `libsqlite3-sys`) | Local WAL + FTS5 session, memory, and configuration storage | Public Domain |
-| **Faster-Whisper** & **PyAV** | Optional local speech-to-text transcription | MIT (`faster-whisper`), BSD-3-Clause (`av`) |
-| **Graphify** & **MCP Python SDK** | Optional knowledge-graph analysis and MCP stdio server | MIT |
+| **Faster-Whisper** & **PyAV** | Optional local speech-to-text transcription (`--with-voice`) | MIT (`faster-whisper`), BSD-3-Clause (`av`) |
+| **Piper TTS** & **Thorsten-Voice** (`de_DE-thorsten-medium`) | Optional local offline German text-to-speech (`--with-voice`, SHA-256 verified) | MIT (`piper-tts`), CC0-1.0 (`de_DE-thorsten-medium` / Thorsten-Voice) |
+| **Edge TTS** (`edge-tts`) | Optional cloud neural TTS inside the isolated voice Python `.venv` (`--with-voice`) | LGPL-3.0 (external Python package, not linked into Rust binaries) |
+| **Graphify** & **MCP Python SDK** | Optional knowledge-graph analysis and MCP stdio server (`--with-graphify`) | MIT |
+| **Wireshark / tshark** & **Ghidra** | Optional standalone security/reverse-engineering tools (`--with-wireshark`, `--with-ghidra`) | GPL-2.0 (`Wireshark`), Apache-2.0 (`Ghidra`) — external user-opted installs, never linked into Rainbow Hermes |
 | **Local LLM Backends** (optional, user-installed) | LM Studio (Proprietary / Freeware), Ollama (MIT), vLLM (Apache-2.0) | Respective vendor licenses |
 
 ---
 
 ## 5. Optional Neural Security Models — Llama Prompt Guard 2 (License & Download Sources)
 
-Rainbow Hermes does **not** bundle Prompt Guard 2 model weights inside its MIT-licensed source code or release archives. Model weights (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded on demand via `hermes security prompt-guard download`, the Desktop UI (`Einstellungen → Sicherheit → Prompt Guard 2`), or the installer (`--with-prompt-guard`).
+Rainbow Hermes does **not** bundle Prompt Guard 2 model weights inside its MIT-licensed source code or release archives. Model weights (`config.json`, `tokenizer.json`, `model.safetensors`) are downloaded on demand via `rusty_hermes security prompt-guard download`, the Desktop UI (`Einstellungen → Sicherheit → Prompt Guard 2`), or the installer (`--with-prompt-guard`).
 
 | Model | License | Primary Official Source (requires `HF_TOKEN` + Meta license acceptance) | Public Un-Gated Fallback Mirror (no token required) |
 |---|---|---|---|

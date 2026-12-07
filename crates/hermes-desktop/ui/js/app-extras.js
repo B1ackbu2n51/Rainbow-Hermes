@@ -16,16 +16,77 @@ const I18N_STRINGS = window.HERMES_I18N || {
 function getLang() { return localStorage.getItem('hermes_lang') || 'de'; }
 function t(key) { const l = I18N_STRINGS[getLang()] || {}; return (l[key] !== undefined) ? l[key] : ((I18N_STRINGS.de && I18N_STRINGS.de[key]) || key); }
 function applyLanguage() {
+    const lang = getLang();
+    if (document.documentElement) document.documentElement.lang = lang;
+    const langCode = document.getElementById('lang-toggle-code');
+    if (langCode) langCode.textContent = lang.toUpperCase();
+    const langBtn = document.getElementById('lang-toggle-btn');
+    if (langBtn) langBtn.title = t('lang_toggle_tooltip');
     const map = [
         ['#rail-chat .label', 'rail_chat'], ['#rail-command-center .label', 'rail_center'],
         ['#cc-nav-capabilities .cc-nav-label', 'rail_skills'], ['#cc-nav-messaging .cc-nav-label', 'rail_bots'],
         ['#cc-nav-artifacts .cc-nav-label', 'rail_artifacts'], ['#cc-nav-cron .cc-nav-label', 'rail_cron'],
         ['#cc-nav-agents .cc-nav-label', 'rail_agents'],
         ['#rail-settings .label', 'rail_settings'], ['#rail-about .label', 'rail_info'],
+        ['#btn-params-trigger .hdr-label-opt', 'param_trigger'],
+        ['#btn-toggle-sessions', 'sessions_tab'],
+        ['#chattab-review-title', 'chat_tab_review'],
+        ['#chattab-terminal-title', 'chat_tab_terminal'],
+        ['#empty-chat-hero .hermes-hero-subtitle', 'hero_subtitle'],
+        ['#about-page-title', 'about_title'],
+        ['#about-page-desc', 'about_desc'],
+        ['#about-license-title', 'about_license_title'],
+        ['#about-third-party-summary', 'about_third_party_summary'],
     ];
     map.forEach(([sel, key]) => { const el = document.querySelector(sel); if (el) el.textContent = t(key); });
+    const newSessBtn = document.querySelector('.btn-new-session-full span:first-child');
+    if (newSessBtn) newSessBtn.textContent = t('new_session');
+    const botsBtn = document.getElementById('btn-toggle-bots');
+    if (botsBtn) botsBtn.textContent = '🤖 ' + t('bots_tab');
+    const ssi = document.getElementById('session-search-input');
+    if (ssi) ssi.placeholder = t('sidebar_search_placeholder');
+    const csi = document.getElementById('chat-search-input');
+    if (csi) csi.placeholder = t('chat_search_placeholder');
+    const csScope = document.getElementById('chat-search-scope');
+    if (csScope && csScope.options && csScope.options.length >= 2) {
+        csScope.options[0].textContent = t('chat_search_current');
+        csScope.options[1].textContent = t('chat_search_all');
+    }
+    const tab0Title = document.querySelector('#chattab-0 .tab-title');
+    if (tab0Title && /^(\+\s*NEW SESSION|\+\s*Neue Session|\+\s*New Session)$/i.test(String(tab0Title.textContent || '').trim())) {
+        tab0Title.textContent = t('new_session');
+    }
     const ci = document.getElementById('chat-input'); if (ci) ci.placeholder = t('composer_placeholder');
-    const sb = document.getElementById('btn-stop-turn'); if (sb) sb.title = t('stop_btn');
+    const sb = document.getElementById('btn-stop-turn');
+    if (sb) {
+        sb.title = t('stop_btn');
+        const lbl = sb.querySelector('span:last-child');
+        if (lbl) lbl.textContent = t('stop_btn');
+    }
+    const sendBtn = document.getElementById('btn-send-msg');
+    if (sendBtn) {
+        const lbl = sendBtn.querySelector('span:first-child');
+        if (lbl) lbl.textContent = t('send_btn');
+    }
+    const steerBtn = document.getElementById('btn-steer-turn');
+    if (steerBtn) {
+        const lbl = steerBtn.querySelector('span:last-child');
+        if (lbl) lbl.textContent = t('btn_steer');
+    }
+    const intBtn = document.getElementById('btn-interrupt-steer');
+    if (intBtn) {
+        const lbl = intBtn.querySelector('span:last-child');
+        if (lbl) lbl.textContent = t('btn_interrupt');
+    }
+    const rewBtn = document.getElementById('btn-rewind-turn');
+    if (rewBtn) {
+        const lbl = rewBtn.querySelector('span:last-child');
+        if (lbl) lbl.textContent = t('btn_rewind');
+    }
+    const livePillName = document.getElementById('composer-live-pill-name');
+    if (livePillName && /^(Sandbox-Modus|Sandbox mode)$/i.test(String(livePillName.textContent || '').trim())) {
+        livePillName.textContent = t('live_sandbox_mode');
+    }
     const fb = document.getElementById('chat-fork-btn');
     if (fb) {
         fb.title = t('chat_fork_tooltip');
@@ -38,11 +99,31 @@ function applyLanguage() {
         const lbl = eb.querySelector('.chat-hdr-action-label');
         if (lbl) lbl.textContent = t('chat_export_btn');
     }
+    const cexpDir = document.getElementById('cexp-dir');
+    if (cexpDir) cexpDir.textContent = '📂 ' + t('export_open_dir');
+    const renameBtn = document.getElementById('sctx-rename');
+    if (renameBtn) renameBtn.innerHTML = `✎ ${escExtrasAttr(t('sctx_rename'))} <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span>`;
     const sctxMap = [
+        ['sctx-pin', '📌 ', 'sctx_pin'],
+        ['sctx-new-tab', '📑 ', 'sctx_new_tab'],
         ['sctx-fork', '⑂ ', 'fork_session_action'],
         ['sctx-export-md', '📥 ', 'export_markdown'],
         ['sctx-export-html', '🌐 ', 'export_html'],
+        ['sctx-export-txt', '📝 ', 'export_txt'],
+        ['sctx-export-rtf', '📘 ', 'export_rtf'],
         ['sctx-export-json', '🧾 ', 'export_json'],
+        ['sctx-delete', '🗑 ', 'sctx_delete'],
+        ['mctx-copy-sel', '✂️ ', 'msg_ctx_copy_selection'],
+        ['mctx-copy', '📋 ', 'msg_ctx_copy'],
+        ['mctx-export-md', '📄 ', 'msg_ctx_export_md'],
+        ['mctx-export-html', '🌐 ', 'msg_ctx_export_html'],
+        ['mctx-export-txt', '📝 ', 'msg_ctx_export_txt'],
+        ['mctx-export-rtf', '📘 ', 'msg_ctx_export_rtf'],
+        ['mctx-export-json', '🧾 ', 'msg_ctx_export_json'],
+        ['mctx-edit', '✏️ ', 'msg_ctx_edit_resend'],
+        ['mctx-rewind', '⏪ ', 'msg_ctx_rewind'],
+        ['mctx-branch', '🌿 ', 'msg_ctx_branch'],
+        ['mctx-delete', '🗑️ ', 'msg_ctx_delete'],
     ];
     sctxMap.forEach(([id, icon, key]) => {
         const el = document.getElementById(id);
@@ -1821,17 +1902,18 @@ function wizardRenderStepContent(stepIdx, readiness) {
                 <div class="wizard-row">
                     <div class="wizard-row-col">
                         <div class="wizard-label">Prompt Guard 2 — 86M (Empfohlen, mehrsprachig)</div>
-                        <div class="wizard-hint">${m86.installed ? `✔ Installiert (${(m86.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~330 MB, öffentlicher Mirror ohne Token)'}</div>
+                        <div class="wizard-hint">${m86.installed ? `✔ Installiert (${(m86.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~1,06 GB Safetensors, offizielles HF-Repo mit HF_TOKEN oder öffentlicher Mirror)'}</div>
                     </div>
                     <button type="button" class="btn-send" style="font-size:0.75rem; padding:0.35rem 0.8rem;" data-pg-variant="86m" data-on-click="wizardDownloadPromptGuard('86m', this)">${m86.installed ? '🔄 86M prüfen' : '⬇ 86M jetzt laden'}</button>
                 </div>
                 <div class="wizard-row">
                     <div class="wizard-row-col">
                         <div class="wizard-label">Prompt Guard 2 — 22M (Kompakt &amp; schnell)</div>
-                        <div class="wizard-hint">${m22.installed ? `✔ Installiert (${(m22.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~86 MB, ideal für schnelle Scans)'}</div>
+                        <div class="wizard-hint">${m22.installed ? `✔ Installiert (${(m22.sizeBytes / 1048576).toFixed(1)} MB)` : 'Noch nicht heruntergeladen (~270 MB Safetensors, ideal für schnelle Scans)'}</div>
                     </div>
                     <button type="button" class="btn-outline" style="font-size:0.75rem; padding:0.35rem 0.8rem;" data-pg-variant="22m" data-on-click="wizardDownloadPromptGuard('22m', this)">${m22.installed ? '🔄 22M prüfen' : '⬇ 22M jetzt laden'}</button>
                 </div>
+                <div class="wizard-hint" style="margin-top:0.2rem; font-size:0.71rem;">📜 <strong>Lizenzhinweis:</strong> Llama Prompt Guard 2 unterliegt der <a href="https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M/blob/main/LICENSE" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:underline;">Meta Llama 4 Community License ↗</a> (optionaler Download, kein Bestandteil des MIT-Codes von Rainbow Hermes).</div>
                 ${!failClosed ? wizardRenderCliRow('rusty_hermes config set security.prompt_guard.fail_closed true', 'Optional: Fail-Closed auch im Standard-Profil aktivieren') : ''}
             </div>
             <div class="wizard-card level-${secEnabled && plainCount === 0 ? 'green' : 'amber'}">

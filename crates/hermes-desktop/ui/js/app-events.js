@@ -2517,7 +2517,12 @@
             const dbEntry = allDbSessions.find(s => s && s.id === sid);
             sessionCtxTarget = { sid, tabIdx: Number.isInteger(tabIdx) ? tabIdx : null, pinned: !!(dbEntry && dbEntry.pinned) };
             const pinBtn = document.getElementById('sctx-pin');
-            if (pinBtn) pinBtn.textContent = sessionCtxTarget.pinned ? '📍 Aus angepinnt lösen' : '📌 Anpinnen';
+            if (pinBtn) {
+                const tr = (k, fb) => (typeof t === 'function' ? t(k) : fb);
+                pinBtn.textContent = sessionCtxTarget.pinned
+                    ? '📍 ' + tr('sctx_unpin', 'Aus angepinnt lösen')
+                    : '📌 ' + tr('sctx_pin', 'Anpinnen');
+            }
             const msgMenu = document.getElementById('msg-context-menu');
             if (msgMenu) msgMenu.style.display = 'none';
             const menu = document.getElementById('session-context-menu');
