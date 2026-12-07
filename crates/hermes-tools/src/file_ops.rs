@@ -143,17 +143,25 @@ fn search_files_mode(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if re.is_match(&name) {
-            hits.push(rel.to_string_lossy().replace('\\', "/"));
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let display_path = if rel_str.is_empty() { name.clone() } else { rel_str };
+            hits.push(display_path);
             if hits.len() >= opts.limit {
                 break;
             }
         }
     }
     if hits.is_empty() {
-        Ok(format!(
+        let mut msg = format!(
             "Keine Dateien gefunden für Pattern '{}' unter '{}'",
             opts.pattern, opts.path
-        ))
+        );
+        if opts.pattern.contains('|') || opts.pattern.contains('(') {
+            msg.push_str(
+                " (Hinweis: target='files' sucht nur nach Dateinamen/Globs — für Regex-Suche im Dateiinhalt bitte target='content' verwenden.)",
+            );
+        }
+        Ok(msg)
     } else {
         let mut out = format!(
             "{} Datei(en) gefunden (Pattern: {}):\n",
@@ -216,7 +224,16 @@ fn search_content_mode(
         let Ok(content) = std::fs::read_to_string(p) else {
             continue;
         };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_raw = rel.to_string_lossy().replace('\\', "/");
+        let rel_str = if rel_raw.is_empty() {
+            if name.is_empty() {
+                p.to_string_lossy().replace('\\', "/")
+            } else {
+                name.clone()
+            }
+        } else {
+            rel_raw
+        };
         for (idx, line) in content.lines().enumerate() {
             if re.is_match(line) {
                 if hits.len() >= opts.limit {
@@ -262,14 +279,150 @@ fn search_content_mode(
 /// Zählt die Anzahl der distinct Dateien in einer (file, line)-Hit-Liste.
 fn distinct_file_count(hits: &[(String, String)]) -> usize {
     let mut count = 0usize;
-    let mut last = String::new();
+    let mut last: Option<&str> = None;
     for (f, _) in hits {
-        if f != &last {
+        if last != Some(f.as_str()) {
             count += 1;
-            last = f.clone();
+            last = Some(f.as_str());
         }
     }
     count
+}
+
+fn normalize_line_endings(text: &str, use_crlf: bool) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if use_crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+/// Erkennt versehentliche LLM-Token-Degeneration (` *** ` außerhalb von Strings/Kommentaren)
+/// in Quellcode-Dateien (z. B. C#, Rust, Python, JS/TS — niemals Markdown/XML/JSON/Text),
+/// bevor kaputter Code auf die Festplatte geschrieben wird.
+pub fn detect_code_token_degeneration(path: &str, content: &str) -> Option<String> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_code_ext = matches!(
+        ext.as_str(),
+        "cs" | "rs"
+            | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "java"
+            | "kt"
+            | "go"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "c"
+            | "h"
+            | "hpp"
+            | "swift"
+            | "php"
+            | "rb"
+    );
+    if !is_code_ext || !content.contains("***") {
+        return None;
+    }
+    let uses_hash_comments = matches!(ext.as_str(), "py" | "rb");
+    let mut in_block_comment = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || (uses_hash_comments && trimmed.starts_with('#'))
+        {
+            if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        // String-Literale und Zeilenkommentare entfernen, um nur echten Code zu prüfen
+        let mut stripped = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !in_sq && !in_dq {
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    if !raw_line[i + 2..].contains("*/") {
+                        in_block_comment = true;
+                    }
+                    break;
+                }
+                if uses_hash_comments && b == b'#' {
+                    break;
+                }
+            }
+            if b == b'\'' && !in_dq {
+                let escaped = i > 0 && bytes[i - 1] == b'\\';
+                if !escaped {
+                    in_sq = !in_sq;
+                    stripped.push(' ');
+                    i += 1;
+                    continue;
+                }
+            } else if b == b'"' && !in_sq {
+                let escaped = i > 0 && bytes[i - 1] == b'\\';
+                if !escaped {
+                    in_dq = !in_dq;
+                    stripped.push(' ');
+                    i += 1;
+                    continue;
+                }
+            }
+            if !in_sq && !in_dq {
+                if let Some(ch) = raw_line[i..].chars().next() {
+                    stripped.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        // Genau 3 Sterne als eigenständiges Operator-Token (` *** `, nicht `****` und nicht `**`)
+        if let Some(pos) = stripped.find(" *** ") {
+            let before_star = pos > 0 && stripped.as_bytes()[pos - 1] == b'*';
+            let after_star = stripped.as_bytes().get(pos + 5) == Some(&b'*');
+            if !before_star && !after_star {
+                let preview: String = trimmed.chars().take(120).collect();
+                return Some(format!(
+                    "Fehler: Verdächtiges Token-Degenerationsmuster (`***` außerhalb von Strings/Kommentaren in Zeile {}) in Code-Datei '{}' erkannt: `{}`. Bitte prüfe die Syntax (z. B. fehlendes Schlüsselwort wie `in`, `if`, `out`, `var`) und wiederhole den Schreibvorgang sauber.",
+                    idx + 1,
+                    path,
+                    preview
+                ));
+            }
+        }
+    }
+    None
 }
 
 // ─────────────────────────────── patch_file ───────────────────────────────
@@ -301,16 +454,32 @@ pub fn patch_file(
         ));
     }
 
-    // 1) Exakter Match
-    let exact_count = content.matches(old_string).count();
-    if exact_count > 0 {
+    // Dateiformat-Treue: bestehende CRLF- vs. LF-Zeilenenden automatisch erhalten (UTF-8-BOM bleibt unangetastet).
+    let is_crlf = content.contains("\r\n");
+    let new_normalized = normalize_line_endings(new_string, is_crlf);
+
+    // 1) Exakter Match (inkl. automatischem CRLF-Abgleich für Windows-Dateien)
+    let exact_target: Option<String> = if content.contains(old_string) {
+        Some(old_string.to_string())
+    } else if is_crlf {
+        let crlf_old = normalize_line_endings(old_string, true);
+        if crlf_old != old_string && content.contains(&crlf_old) {
+            Some(crlf_old)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(ref matched_old) = exact_target {
+        let exact_count = content.matches(matched_old.as_str()).count();
         if !replace_all && exact_count > 1 {
             return Err(anyhow!(
                 "old_string kommt {}× vor — bitte mehr Kontext liefern oder replace_all=true setzen",
                 exact_count
             ));
         }
-        let replaced = content.replace(old_string, new_string);
+        let replaced = content.replace(matched_old.as_str(), &new_normalized);
         std::fs::write(path, &replaced)
             .with_context(|| format!("Schreiben fehlgeschlagen: {}", path))?;
         return Ok(format!(
@@ -398,10 +567,10 @@ pub fn patch_file(
             .chars()
             .take_while(|c| c.is_whitespace())
             .collect();
-        let replacement = if !indent.is_empty() && !new_string.starts_with(char::is_whitespace) {
-            format!("{}{}", indent, new_string)
+        let replacement = if !indent.is_empty() && !new_normalized.starts_with(char::is_whitespace) {
+            format!("{}{}", indent, new_normalized)
         } else {
-            new_string.to_string()
+            new_normalized.clone()
         };
         if new_content.is_char_boundary(start_byte)
             && new_content.is_char_boundary(end_byte)
@@ -608,5 +777,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v054_search_files_single_file_and_files_regex_hint() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let csproj = dir.join("Demo.csproj");
+        std::fs::write(
+            &csproj,
+            "<Project>\n  <LangVersion>5</LangVersion>\n  <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n</Project>\n",
+        )
+        .unwrap();
+
+        let out = search_files(&SearchOptions {
+            pattern: "LangVersion|TreatWarningsAsErrors".into(),
+            target: "content",
+            path: csproj.to_string_lossy().into_owned(),
+            file_glob: None,
+            limit: 20,
+        })
+        .unwrap();
+        assert!(out.contains("2 Treffer in 1 Datei(en):"), "got: {out}");
+        assert!(out.contains("Demo.csproj:2:"), "got: {out}");
+        assert!(out.contains("Demo.csproj:3:"), "got: {out}");
+
+        let hint = search_files(&SearchOptions {
+            pattern: "NotifyRetrieved|parsedData".into(),
+            target: "files",
+            path: dir.to_string_lossy().into_owned(),
+            file_glob: None,
+            limit: 20,
+        })
+        .unwrap();
+        assert!(hint.contains("target='content'"), "expected content hint, got: {hint}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v054_patch_file_preserves_crlf_and_utf8_bom() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("busDocCustom.cs");
+        let original = "\u{feff}public class Demo\r\n{\r\n    int a = 1;\r\n    int b = 2;\r\n}\r\n";
+        std::fs::write(&f, original).unwrap();
+
+        let res = patch_file(
+            &f.to_string_lossy(),
+            "    int a = 1;\n    int b = 2;",
+            "    int a = 10;\n    int b = 20;\n    int c = 30;",
+            false,
+        )
+        .unwrap();
+        assert!(res.contains("Patch erfolgreich"), "{res}");
+
+        let updated = std::fs::read_to_string(&f).unwrap();
+        assert!(updated.starts_with('\u{feff}'), "UTF-8 BOM must be preserved");
+        assert!(
+            updated.contains("    int a = 10;\r\n    int b = 20;\r\n    int c = 30;\r\n"),
+            "CRLF line endings must be preserved, got: {:?}",
+            updated
+        );
+        assert!(
+            !updated.replace("\r\n", "").contains('\n'),
+            "No stray bare LF should be introduced into CRLF file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v054_detect_code_token_degeneration_catches_stars_without_false_positives() {
+        // Catches Python `in` degeneration and C# `out` degeneration
+        let bad_py = detect_code_token_degeneration(
+            "check.py",
+            "for l in lines:\n    if 'error' *** l:\n        print(l)\n",
+        );
+        assert!(bad_py.is_some(), "must detect `***` degeneration in Python code");
+
+        let bad_cs = detect_code_token_degeneration(
+            "EInvoiceParser.cs",
+            "decimal val;\nif (decimal.TryParse(s, *** val)) { }\n",
+        );
+        assert!(bad_cs.is_some(), "must detect `***` degeneration in C# code");
+
+        // Ignores Markdown, strings, comments, C pointer-to-pointer, and ****REDACTED****
+        assert_eq!(
+            detect_code_token_degeneration("README.md", "Text *** bold italic *** text\n"),
+            None
+        );
+        assert_eq!(
+            detect_code_token_degeneration("demo.cs", "// *** Hinweis ***\nvar s = \"a *** b\";\n"),
+            None
+        );
+        assert_eq!(
+            detect_code_token_degeneration("demo.c", "void f(char ***argv) {}\n"),
+            None
+        );
+        assert_eq!(
+            detect_code_token_degeneration("demo.py", "x = 2 ** 3\n# *** comment\n"),
+            None
+        );
     }
 }

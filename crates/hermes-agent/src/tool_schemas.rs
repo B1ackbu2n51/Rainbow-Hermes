@@ -183,7 +183,7 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "patch",
-                    "description": "Findet und ersetzt Text in einer Datei (fuzzy: Whitespace-Toleranz). old_string muss eindeutig sein, sonst Fehler — dann mehr Kontext liefern. Für komplette Neuschreibungen fs_write nutzen.",
+                    "description": "Findet und ersetzt Text in einer Datei (fuzzy: Whitespace-Toleranz). Erhält bestehende Zeilenenden (CRLF/LF) und UTF-8-BOM automatisch — kein Python-Workaround nötig. old_string muss eindeutig sein, sonst Fehler — dann mehr Kontext liefern. Für komplette Neuschreibungen fs_write nutzen.",
                     "parameters": {
                         "type": "object",
                         "properties": {

@@ -1773,8 +1773,8 @@ impl AgentLoop {
         let auto_preload_max = configs
             .get("skills.auto_preload_max")
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
-            .min(5);
+            .unwrap_or(3)
+            .min(8);
         if auto_preload_skills_enabled
             && auto_preload_max > 0
             && !is_external_session

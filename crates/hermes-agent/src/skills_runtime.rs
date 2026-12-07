@@ -486,24 +486,34 @@ fn is_skill_stopword(tok: &str) -> bool {
     )
 }
 
-/// Zerlegt Text (inkl. CamelCase, Pfade `D:\mycode\TLCustom`, Bindestriche) in normalisierte
-/// Such-Tokens plus gezielte technische Synonyme (z. B. `v13` ↔ `13`, `anpassung` → `customizing`).
+/// Zerlegt Text (inkl. CamelCase, Buchstabe↔Ziffer-Grenzen wie `TimeLine13`, Pfade
+/// `D:\mycode\TLCustom`, Bindestriche) in normalisierte Such-Tokens plus gezielte technische
+/// Synonyme (z. B. `v13` ↔ `13`, `anpassung` → `customizing`).
 fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    // CamelCase-Grenzen sanft auftrennen (z. B. `TLCustom` -> `TL Custom`, `eInvoice` -> `e Invoice`)
+    // CamelCase-Grenzen (`TLCustom` -> `TL Custom`) und Buchstabe↔Ziffer-Grenzen
+    // (`TimeLine13` -> `TimeLine 13`, `eInvoice13` -> `eInvoice 13`) sauber auftrennen
     let chars: Vec<char> = text.chars().collect();
-    let mut split_buf = String::with_capacity(text.len() + 16);
+    let mut camel_buf = String::with_capacity(text.len() + 16);
+    let mut alnum_buf = String::with_capacity(text.len() + 16);
     for (i, &c) in chars.iter().enumerate() {
-        if i > 0
-            && c.is_uppercase()
-            && chars[i - 1].is_lowercase()
-        {
-            split_buf.push(' ');
+        if i > 0 {
+            let prev = chars[i - 1];
+            if c.is_uppercase() && prev.is_lowercase() {
+                camel_buf.push(' ');
+            }
+            if (prev.is_alphabetic() && c.is_ascii_digit())
+                || (prev.is_ascii_digit() && c.is_alphabetic())
+            {
+                alnum_buf.push(' ');
+                camel_buf.push(' ');
+            }
         }
-        split_buf.push(c);
+        camel_buf.push(c);
+        alnum_buf.push(c);
     }
 
-    for raw_seg in [text, split_buf.as_str()] {
+    for raw_seg in [text, alnum_buf.as_str(), camel_buf.as_str()] {
         for piece in raw_seg.split(|c: char| !c.is_alphanumeric()) {
             let t = piece.trim().to_ascii_lowercase();
             if t.len() < 2 || is_skill_stopword(&t) {
@@ -511,10 +521,16 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
             }
             out.insert(t.clone());
             // Kompakte Domain-Normalisierungen (DE/EN & Versions-Aliase)
-            if t == "v13" {
+            if t == "v13" || t == "tl13" {
                 out.insert("13".to_string());
-            } else if t == "v15" {
+                if t == "tl13" {
+                    out.insert("timeline".to_string());
+                }
+            } else if t == "v15" || t == "tl15" {
                 out.insert("15".to_string());
+                if t == "tl15" {
+                    out.insert("timeline".to_string());
+                }
             } else if t.starts_with("anpassung") || t.contains("customiz") || t == "tlcustom" {
                 out.insert("customizing".to_string());
                 out.insert("customization".to_string());
@@ -730,16 +746,16 @@ pub fn select_and_preload_skills_for_turn(
     scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
 
     const MAX_CHARS_PER_SKILL: usize = 5500;
-    const MAX_TOTAL_CHARS: usize = 9500;
+    let max_total_chars: usize = max_preload.saturating_mul(4800).clamp(9500, 32000);
 
     let mut plan = SkillPreloadPlan::default();
     let mut used_chars = 0usize;
     for candidate in scored {
         if plan.preloaded.len() < max_preload
-            && used_chars < MAX_TOTAL_CHARS
+            && used_chars < max_total_chars
             && let Ok(raw) = std::fs::read_to_string(&candidate.path)
         {
-            let remaining = MAX_TOTAL_CHARS.saturating_sub(used_chars);
+            let remaining = max_total_chars.saturating_sub(used_chars);
             let budget = remaining.min(MAX_CHARS_PER_SKILL);
             if budget >= 400 {
                 let trimmed = raw.trim();
@@ -758,7 +774,7 @@ pub fn select_and_preload_skills_for_turn(
                 continue;
             }
         }
-        if plan.recommended.len() < 3 {
+        if plan.recommended.len() < 4 {
             plan.recommended.push(candidate);
         }
     }
@@ -909,6 +925,22 @@ mod tests {
         let second_names: Vec<&str> = second.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
         assert!(second_names.contains(&"timeline-einvoice-13"), "{second_names:?}");
         assert!(!second_names.contains(&"timeline-13-customizing"), "must not duplicate already-loaded skill: {second_names:?}");
+
+        // 4. Zusammengeschriebenes "TimeLine13" (Buchstabe↔Ziffer-Grenze) trifft sofort V13-Skills
+        //    und lädt mit max_preload=3 auch 3 passende Skills gleichzeitig vor.
+        let joined_v13 = select_and_preload_skills_for_turn(
+            "kannst du die readme lesen, die TimeLine13 skills laden und eInvoice ZUGFeRD zum laufen bringen",
+            None,
+            &skills,
+            &empty_loaded,
+            3,
+        );
+        let joined_names: Vec<&str> = joined_v13.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(joined_names.len(), 3, "max_preload=3 must preload 3 matching V13 skills: {joined_names:?}");
+        assert!(
+            joined_names.iter().all(|n| n.contains("13")),
+            "TimeLine13 must only select V13 skills, got: {joined_names:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

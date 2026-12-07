@@ -1420,6 +1420,9 @@ async fn execute_tool_guarded_inner(
             // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
             let content =
                 ToolExecutor::recover_escaped_newlines(args["content"].as_str().unwrap_or(""));
+            if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, &content) {
+                return (format!("fs_write: {}", path), degen_err);
+            }
             match std::fs::write(&resolved_path, &content) {
                 Ok(_) => (
                     format!("fs_write: {}", path),
@@ -1536,6 +1539,9 @@ async fn execute_tool_guarded_inner(
                     "patch".to_string(),
                     "Fehler: 'path' und 'old_string' sind erforderlich".to_string(),
                 );
+            }
+            if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, new_s) {
+                return (format!("patch: {}", path), degen_err);
             }
             let output = match hermes_tools::patch_file(&resolved_path, old_s, new_s, replace_all) {
                 Ok(s) => s,

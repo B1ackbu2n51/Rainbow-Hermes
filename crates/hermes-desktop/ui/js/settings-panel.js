@@ -232,7 +232,7 @@
                     { id: 'tools', title: 'Tool-Zugriff & Enforcement', fields: [
                         { key: 'toolsets', label: 'Aktivierte Toolsets', hint: 'Aktivierte Werkzeuggruppen.', type: 'text', def: 'core, filesystem, terminal, web, git' },
                         { key: 'skills.auto_preload', label: 'Automatische Skill-Vorauswahl (Auto-Preload)', hint: 'Wählt passende Skills anhand von Prompt & Projektpfad automatisch vor dem ersten Modell-Aufruf aus und lädt sie kompakt vor (KV-Cache-schonend).', type: 'boolean', def: true },
-                        { key: 'skills.auto_preload_max', label: 'Max. vorgeladene Skills pro Turn', hint: 'Obergrenze automatisch vorgeladener Skills pro Nachricht (0–5, Standard: 2).', type: 'number', min: '0', max: '5', def: '2' }
+                        { key: 'skills.auto_preload_max', label: 'Max. vorgeladene Skills pro Turn', hint: 'Obergrenze automatisch vorgeladener Skills pro Nachricht (0–8, Standard: 3).', type: 'number', min: '0', max: '8', def: '3' }
                     ]},
                     { id: 'terminal', title: 'Terminal-Backend', fields: [
                         { key: 'terminal.backend', label: 'Ausführungs-Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh/modal/daytona/vercel).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },

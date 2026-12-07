@@ -3,6 +3,20 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] - 2026-12-07
+
+### Improved & Fixed (Multi-Skill-Auto-Preload, `TimeLine13`-Tokenizer, `patch` CRLF/BOM, `search_files` Einzeldatei-Fix & `***`-Code-Guard)
+- **Großzügigeres Multi-Skill-Auto-Preload & Buchstabe↔Ziffer-Tokenizer (`crates/hermes-agent/src/{skills_runtime.rs, turn_loop.rs}`, `crates/hermes-desktop/ui/js/{settings-panel.js, i18n-settings.js}`):**
+  - `skills.auto_preload_max` von Standard `2` (max. `5`) auf **Standard `3` (einstellbar `0–8`)** erhöht; das Zeichenbudget skaliert jetzt dynamisch mit `max_preload` (`max_preload × 4.800`, gedeckelt bei `32.000` Zeichen) statt fest bei `9.500` Zeichen, sodass größere Fach-Ökosysteme (z. B. 3–4 TimeLine-V13-Skills gleichzeitig) direkt geladen werden können.
+  - `tokenize_for_skill_match()` trennt jetzt neben CamelCase auch Buchstabe↔Ziffer-Grenzen (`TimeLine13` → `timeline` + `13`, `TL13` → `timeline` + `13`, `eInvoice13` → `einvoice` + `13`).
+- **`***`-Code-Degenerations-Schutz bei `fs_write` & `patch` (`crates/hermes-tools/src/{file_ops.rs, lib.rs}`, `crates/hermes-agent/src/tool_dispatch/mod.rs`):**
+  - `detect_code_token_degeneration()` fängt versehentliche LLM-Token-Degeneration (` *** ` außerhalb von Strings/Kommentaren) in Quellcode-Dateien (`.cs`, `.rs`, `.py`, `.ts`, `.js`, …) vor dem Schreiben ab, ohne Markdown, Kommentare, Strings, `**` oder C-Pointer (`char ***argv`) zu behindern.
+- **`search_files` Einzeldatei-Bug & Regex-Hinweis behoben (`crates/hermes-tools/src/file_ops.rs`):**
+  - Bei Suche in einer einzelnen Datei zeigt `search_files` nun korrekt den Dateinamen und `in 1 Datei(en)` statt `in 0 Datei(en)` mit leerem Präfix `:12:`.
+  - Bei `target="files"` mit 0 Treffern und Regex-Sonderzeichen (`|`/`(`) weist die Ausgabe gezielt auf `target="content"` hin.
+- **Automatische CRLF- & UTF-8-BOM-Erhaltung in `patch_file` (`crates/hermes-tools/src/file_ops.rs`, `crates/hermes-agent/src/tool_schemas.rs`):**
+  - `patch_file` erkennt bestehende Windows-`\r\n`-Zeilenenden automatisch, matcht auch bei `\n`-Eingabe exakt, schreibt konsequent mit dem Original-Zeilenende weiter und bewahrt UTF-8-BOMs (im `patch`-Tool-Schema explizit vermerkt).
+
 ## [0.5.3] - 2026-12-07
 
 ### Added, Hardened & Fixed (Transparente Freigabe-Gründe, Berechtigungs-Feedback-Schleife, Frühe Skill-Vorauswahl & Session-Härtung)
