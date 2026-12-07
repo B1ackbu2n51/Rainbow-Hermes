@@ -718,6 +718,15 @@
                 const parsed = Number(val);
                 if (parsed > 0) {
                     const cfg = window.__configCache || {};
+                    const peerKey = key === 'model_context_length' ? 'compression.context_length' : 'model_context_length';
+                    if (String(cfg[peerKey] || '') !== String(parsed)) {
+                        window.__configCache[peerKey] = String(parsed);
+                        syncFieldDef(peerKey, String(parsed));
+                        if (typeof saveConfigField === 'function') {
+                            saveConfigField(peerKey, String(parsed), { silent: true });
+                        }
+                    }
+                    window.__configCache['agent.ctx'] = String(parsed);
                     const syncRaw = cfg['agent.max_tokens_sync_context'];
                     const isMaxSynced = syncRaw === undefined ? true : (syncRaw !== 'false' && syncRaw !== false && syncRaw !== '0');
                     if (isMaxSynced) {

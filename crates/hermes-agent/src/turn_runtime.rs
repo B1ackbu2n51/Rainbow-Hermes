@@ -553,40 +553,57 @@ pub(crate) async fn request_compression_summary(
 
     let mut last_err = String::new();
     for &candidate in candidates {
-        let res = match turn_handle {
-            Some(handle) => {
-                await_or_cancel(
-                    handle,
-                    provider.chat_completion_typed_with_options(
-                        candidate,
-                        &messages,
-                        None,
-                        comp_opts.clone(),
-                    ),
-                )
-                .await
-            }
-            None => Some(
-                provider
-                    .chat_completion_typed_with_options(
-                        candidate,
-                        &messages,
-                        None,
-                        comp_opts.clone(),
+        let mut opts_for_attempt = comp_opts.clone();
+        for attempt in 0..2 {
+            let res = match turn_handle {
+                Some(handle) => {
+                    await_or_cancel(
+                        handle,
+                        provider.chat_completion_typed_with_options(
+                            candidate,
+                            &messages,
+                            None,
+                            opts_for_attempt.clone(),
+                        ),
                     )
-                    .await,
-            ),
-        };
-        match res {
-            None => return CompSummaryOutcome::Cancelled,
-            Some(Ok(v)) => {
-                return match compression::parse_summary_response(&v) {
-                    Some(text) => CompSummaryOutcome::Summary(text),
-                    None => CompSummaryOutcome::Empty,
-                };
-            }
-            Some(Err(e)) => {
-                last_err = e.message;
+                    .await
+                }
+                None => Some(
+                    provider
+                        .chat_completion_typed_with_options(
+                            candidate,
+                            &messages,
+                            None,
+                            opts_for_attempt.clone(),
+                        )
+                        .await,
+                ),
+            };
+            match res {
+                None => return CompSummaryOutcome::Cancelled,
+                Some(Ok(v)) => {
+                    return match compression::parse_summary_response(&v) {
+                        Some(text) => CompSummaryOutcome::Summary(text),
+                        None => CompSummaryOutcome::Empty,
+                    };
+                }
+                Some(Err(e)) => {
+                    let msg_lc = e.message.to_ascii_lowercase();
+                    let is_reasoning_param_err = attempt == 0
+                        && e.kind == hermes_providers::ProviderErrorKind::BadRequest
+                        && opts_for_attempt.reasoning_effort.is_some()
+                        && (msg_lc.contains("reasoning_effort")
+                            || msg_lc.contains("enable_thinking")
+                            || msg_lc.contains("chat_template_kwargs")
+                            || msg_lc.contains("invalid_value"));
+                    if is_reasoning_param_err {
+                        // Retry once without `reasoning_effort` if a local/custom server rejects it.
+                        opts_for_attempt.reasoning_effort = None;
+                        continue;
+                    }
+                    last_err = e.message;
+                    break;
+                }
             }
         }
     }
@@ -757,5 +774,80 @@ mod tests {
 
         unregister_turn(sid);
         assert!(!is_turn_active(sid));
+    }
+
+    #[tokio::test]
+    async fn request_compression_summary_retries_without_reasoning_effort_on_http_400() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let att_srv = Arc::clone(&attempts);
+        let bodies_srv = Arc::clone(&seen_bodies);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = req.split_once("\r\n\r\n")
+                    && let Ok(v) = serde_json::from_str::<Value>(body_str.trim())
+                {
+                    bodies_srv.lock().unwrap().push(v);
+                }
+                let call_idx = att_srv.fetch_add(1, Ordering::SeqCst);
+                let (status_line, resp_body) = if call_idx == 0 {
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        r#"{"error":{"message":"Invalid 'reasoning_effort' value: 'none'.","type":"invalid_request_error","param":"reasoning_effort","code":"invalid_value"}}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"Kompaktes Zwischenfazit OK"}}]}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = InferenceProvider::new_with_timeout(
+            format!("http://127.0.0.1:{port}/v1"),
+            None,
+            10,
+        );
+        let outcome = request_compression_summary(
+            &provider,
+            "qwen4-35b-a3b@q4_k_xl",
+            "qwen4-35b-a3b@q4_k_xl",
+            "Fasse zusammen",
+            1024,
+            None,
+        )
+        .await;
+
+        match outcome {
+            CompSummaryOutcome::Summary(s) => assert_eq!(s, "Kompaktes Zwischenfazit OK"),
+            CompSummaryOutcome::Failed(e) => panic!("expected retry success, got Failed: {e}"),
+            CompSummaryOutcome::Empty => panic!("expected retry success, got Empty"),
+            CompSummaryOutcome::Cancelled => panic!("expected retry success, got Cancelled"),
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["reasoning_effort"], "none");
+        assert!(
+            bodies[1].get("reasoning_effort").is_none(),
+            "second attempt must omit reasoning_effort: {}",
+            bodies[1]
+        );
     }
 }

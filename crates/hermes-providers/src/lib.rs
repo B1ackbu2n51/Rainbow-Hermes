@@ -222,12 +222,14 @@ impl InferenceProvider {
         effort: Option<ReasoningEffort>,
     ) {
         if self.is_local_openai_endpoint() && Self::is_qwen4_model(model) {
-            // Qwen4 GGUF Jinja template accepts ONLY `('xhigh', 'high', 'low', 'off')` and
-            // throws on `enable_thinking=false` paired with `reasoning_effort != 'off'`.
-            // Explicitly set `preserve_thinking: true` so multi-turn KV-cache prefixes stay intact.
+            // LM Studio & OpenAI-compatible HTTP validators accept ONLY OpenAI-standard
+            // `reasoning_effort` values (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`)
+            // and reject `"off"` with HTTP 400 (`invalid_value`). Always send `"none"` at top
+            // level while keeping `enable_thinking: false` + `preserve_thinking: true` in
+            // `chat_template_kwargs` so multi-turn KV-cache prefixes stay intact.
             match effort {
                 Some(ReasoningEffort::None) => {
-                    body["reasoning_effort"] = json!("off");
+                    body["reasoning_effort"] = json!("none");
                     body["chat_template_kwargs"] = json!({
                         "enable_thinking": false,
                         "preserve_thinking": true
@@ -921,10 +923,15 @@ impl InferenceProvider {
         let status = resp.status();
         if !status.is_success() {
             let err_text = resp.text().await.unwrap_or_default();
+            let err_prefix = if label.eq_ignore_ascii_case("inferenz") {
+                "Inferenzfehler".to_string()
+            } else {
+                format!("{}-Inferenzfehler", label)
+            };
             return Err(ProviderCallError {
                 kind: ProviderErrorKind::from_status(status.as_u16()),
                 status: Some(status.as_u16()),
-                message: format!("{}-Inferenzfehler HTTP {}: {}", label, status, err_text),
+                message: format!("{} HTTP {}: {}", err_prefix, status, err_text),
             });
         }
 

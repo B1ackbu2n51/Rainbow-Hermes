@@ -4241,6 +4241,12 @@ function loadController(ctx, filename) {
     await pCtx.sandbox.applyKvCacheOptimalPreset();
     assert.equal(saved['compression.max_active_tokens'], '1048576', 'applyKvCacheOptimalPreset must preserve explicit 1M VRAM cap');
     assert.equal(maLbl.innerText, '1M');
+
+    // 49c. compression_failed banner shows threshold/VRAM-cap metadata & statusbar tooltip shows Auto-Kompression threshold
+    const streamSrc = fs.readFileSync(path.join(jsDir, 'chat-stream.js'), 'utf8');
+    const metricsSrc = fs.readFileSync(path.join(jsDir, 'status-metrics.js'), 'utf8');
+    assert.match(streamSrc, /case 'compression_failed':[\s\S]*?data\.threshold_tokens[\s\S]*?data\.max_active_cap_tokens/);
+    assert.match(metricsSrc, /Auto-Kompression: ab/);
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

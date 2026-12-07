@@ -3,6 +3,25 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-07
+
+### Fixed & Improved (Qwen4 Auto-Kompression, Resume-Trigger & Dokumentations-Update)
+- **Qwen4 + LM Studio `reasoning_effort`-Fix & Fehler-Prefix (`crates/hermes-providers/src/{lib.rs, tests.rs}`):**
+  - Top-Level `body["reasoning_effort"]` sendet bei Qwen4 + `ReasoningEffort::None` nun LM-Studio-/OpenAI-konformes **`"none"`** statt `"off"` (weiterhin mit `enable_thinking: false` + `preserve_thinking: true` in `chat_template_kwargs`) — behebt `HTTP 400 Invalid 'reasoning_effort' value: 'off'` bei Auto-Kompression und Denkstufe „Aus“.
+  - Doppeltes Fehler-Präfix `Inferenz-Inferenzfehler` auf sauberes `Inferenzfehler` bereinigt.
+- **Automatischer HTTP-400-Retry im Kompressions-Summarizer (`crates/hermes-agent/src/turn_runtime.rs`):**
+  - Lehnt ein lokaler oder benutzerdefinierter Endpoint `reasoning_effort` / `enable_thinking` / `chat_template_kwargs` mit `HTTP 400 Bad Request` ab, wiederholt `request_compression_summary` den Aufruf einmal automatisch ohne `reasoning_effort` (inkl. neuem Mock-Server-Unit-Test).
+- **Realer Kontext-Abgleich & kein vorzeitiger Fehl-Trigger beim Fortsetzen (`crates/hermes-agent/src/{compression.rs, turn_loop.rs}`):**
+  - `CompressionConfig::from_configs` löst nun `compression.context_length` → `model_context_length` → `agent.ctx` → `providers.local-lmstudio.context_length` auf (statt ohne explizite Kompressions-Länge auf `32k` zurückzufallen).
+  - `plan_compression_with_reasoning_and_observed` berücksichtigt beim Fortsetzen eines Chats den realen Provider-Messwert `sessions.last_prompt_tokens` zzgl. Delta des neuen Turns, sodass konservative `chars/3`- + Reasoning-Schätzungen einen 75k–80k-Chat nicht fälschlich über die Schwelle drücken (bei echtem Überschreiten oder großem neuem Prompt greift Kompression weiterhin sofort).
+  - `compression_failed`-Events liefern nun `threshold_tokens`, `effective_context_tokens`, `max_active_cap_tokens`, `observed_tokens` und `estimated_tokens` mit.
+- **UI-Transparenz & Settings-Synchronisation (`crates/hermes-desktop/ui/js/{chat-stream.js, status-metrics.js, app-panels.js}`):**
+  - Das `compression_failed`-Banner zeigt die aktive Schwelle, effektives Kontextfenster und einen ggf. gesetzten VRAM-Deckel direkt an.
+  - Der Statusbar-Kontext-Tooltip zeigt jetzt explizit `Auto-Kompression: ab … (% von … · VRAM-Deckel …)`.
+  - Änderungen an `model_context_length` und `compression.context_length` in den Einstellungen synchronisieren sich wechselseitig.
+- **Vollständiges Dokumentations-Update (`README.md`, `AGENTS.md`, `SECURITY.md`, `docs/BUILD_SCRIPTS.md`, `src/{introduction,architecture,implementation,operation,porting-status}.md`):**
+  - Alle Handbücher, mdBook-Kapitel, Build-Skript-Doku, Sicherheitskennzahlen (`5.762` literale Rust-Tests, `83` Critical-Boundaries, `176`-Key-i18n, 5-Format-Export, 1M-Slider, Root-Prozessbaum, Windows-`.old`-Hot-Swap) und die ehrliche Fork-&-Rust-Rewrite-Einordnung auf Stand `v0.5.1` aktualisiert.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added & Improved (Minor-Meilenstein: 1M-Kontext-UX, Plain-Language-README & Hot-Swap-Deploy)

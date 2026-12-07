@@ -20,10 +20,10 @@ Danach (bewusst **kein** Auto-Push in `build-all.ps1`):
 
 ```powershell
 git status
-git add Cargo.toml Cargo.lock crates/hermes-desktop/tauri.conf.json CHANGELOG.md reports/verification/
-git commit -m "Release v0.4.X: ..."
-git tag -a v0.4.X -m "Release v0.4.X"
-git push origin main v0.4.X
+git add -u
+git commit -m "Release v0.5.X: ..."
+git tag -a v0.5.X -m "Release v0.5.X"
+git push origin main v0.5.X
 # Hinweis: Falls der Pre-Commit-Hook `target/` neu befüllt hat, danach nochmals:
 cargo clean
 ```
@@ -87,7 +87,7 @@ flowchart LR
 - **Deterministischer Payload-Snapshot (`WP-9.1` & `WP-9.4`):** Da `hermes-installer` per `include_bytes!` einbettet, kopiert `build.ps1` `hermes-desktop.exe` und `hermes-cli.exe` zunächst in `crates\hermes-installer\payload\`, baut den Workspace und zieht nach dem Lauf via SHA-256-Post-Sync nach, falls sich ein Binary geändert hat.
 - **Lokale Deploy-Ziele:**
   - Projektordner: `C:\AI\Hermes_rust\bin\` (`rusty-hermes-desktop.exe`, `hermes-desktop.exe`, `rusty_hermes.exe`, `hermes-cli.exe`, `hermes-installer.exe`, `hermes-uninstaller.exe`, `hermes-remote-agent.exe`, `hermes-dev-tools.exe`, `WebView2Loader.dll`, `hermes-installer-v<VER>.exe`, bei `Both`/`TL` zusätzlich `hermes-installer-v<VER>-TL.exe`).
-  - AppData-Deploy: `%LOCALAPPDATA%\Rusty_Hermes\bin\`.
+  - AppData-Deploy: `%LOCALAPPDATA%\Rusty_Hermes\bin\` (inkl. transaktionalem **`.old`-Hot-Swap** über `Copy-WithHotSwap` bei laufender `hermes-desktop.exe` + automatischer Bereinigung alter `*.old`-Dateien + Synchronisation von `DisplayVersion` in der Windows-Uninstall-Registry).
   - Entfernt Altlasten wie `hermes.exe` (vermeidet PATH-Kollisionen mit anderen CLI-Tools).
 
 ### 4.3 `build-linux.ps1` & `scripts/build-linux-inner.sh` (Docker-Linux-Build)
@@ -135,7 +135,7 @@ Optionale Flags: `-IncludeOptionalCoverage` (`cargo-llvm-cov`), `-IncludeOptiona
   ```
 - **Manuell signieren:**
   ```powershell
-  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.4.5\windows\SHA256SUMS.txt
+  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.5.1\windows\SHA256SUMS.txt
   ```
 - **Release-Verzeichnisstruktur nach erfolgreichem Lauf:**
   ```text
@@ -158,8 +158,8 @@ Optionale Flags: `-IncludeOptionalCoverage` (`cargo-llvm-cov`), `-IncludeOptiona
 
 ## 7. Häufige Stolpersteine & Lösungen
 
-- **`[BUSY] [AppData] ...\hermes-desktop.exe (Prozess läuft gerade)`:**
-  Die laufende Desktop-App sperrt ihre eigene EXE und `WebView2Loader.dll` unter `%LOCALAPPDATA%\Rusty_Hermes\bin\`. `bin\` und die beiden Installer in `C:\AI\Hermes_releases\v<VER>\windows\` sind trotzdem vollständig aktuell. Zum Aktualisieren die laufende Desktop-App beenden und den neuen Installer starten.
+- **Laufende `hermes-desktop.exe` beim lokalen Deploy (`[OK][HotSwap]`):**
+  Seit `v0.5.0` benennt `build.ps1` gesperrte Binaries unter `%LOCALAPPDATA%\Rusty_Hermes\bin\` automatisch nach `*.old` um, legt die frische Version ab und aktualisiert `DisplayVersion` in *Apps & Features*. Ein einfacher Neustart der Desktop-App aktiviert sofort den neuen Stand; alte `*.old`-Dateien werden beim nächsten Build automatisch entfernt. Nur bei gesperrten DLLs (z. B. `WebView2Loader.dll`) erscheint ggf. `[BUSY]`.
 - **Docker-Daemon beim Linux-Build nicht aktiv:**
   `build-all.ps1` führt automatisch `docker desktop start` aus. Falls Docker Desktop dennoch nicht hochkommt, manuell `docker desktop start` prüfen oder explizit `-SkipLinux` übergeben.
 - **Speicherplatz nach `git commit` trotz `cargo clean`:**

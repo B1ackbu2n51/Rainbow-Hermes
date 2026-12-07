@@ -1353,11 +1353,23 @@ impl AgentLoop {
             && context_engine != "none"
             && !turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
         {
-            match compression::plan_compression_with_reasoning(
+            let session_last_prompt_tokens = self
+                .db
+                .get_session_token_details(session_id)
+                .ok()
+                .map(|(_, _, lpt, _)| lpt.max(0) as u64)
+                .filter(|&v| v > 0);
+            let pre_turn_estimated_tokens = compression::estimate_history_tokens_with_reasoning(
+                &system_prompt,
+                &history_msgs,
+                include_reasoning_echo,
+            ) as u64;
+            match compression::plan_compression_with_reasoning_and_observed(
                 &history_msgs,
                 &system_prompt,
                 &comp_cfg,
                 include_reasoning_echo,
+                session_last_prompt_tokens,
             ) {
                 Some(plan) => {
                     // Vorherige Summary (iteratives Update wie im Original)
@@ -1425,10 +1437,19 @@ impl AgentLoop {
                         {
                             CompSummaryOutcome::Summary(text) => Some(text),
                             CompSummaryOutcome::Failed(reason) => {
+                                let configured_max_active_cap = configs
+                                    .get("compression.max_active_tokens")
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                                    .filter(|v| *v > 0);
                                 emit_agent_event(json!({
                                     "type": "compression_failed",
                                     "session_id": session_id,
                                     "reason": reason,
+                                    "threshold_tokens": comp_cfg.threshold_tokens(),
+                                    "effective_context_tokens": comp_cfg.context_length,
+                                    "max_active_cap_tokens": configured_max_active_cap,
+                                    "observed_tokens": session_last_prompt_tokens,
+                                    "estimated_tokens": pre_turn_estimated_tokens,
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
                                 None

@@ -197,15 +197,27 @@ impl CompressionConfig {
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
 
-        // Kontextfenster: compression.context_length → model_context_length (UI) → Default 32k
+        // Kontextfenster: compression.context_length → model_context_length → agent.ctx → providers.local-lmstudio.context_length → Default 32k
         let raw_context_length = configs
             .get("compression.context_length")
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v > 0)
             .or_else(|| {
                 configs
                     .get("model_context_length")
-                    .and_then(|v| v.parse::<u64>().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+            })
+            .or_else(|| {
+                configs
+                    .get("agent.ctx")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+            })
+            .or_else(|| {
+                configs
+                    .get("providers.local-lmstudio.context_length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
                     .filter(|v| *v > 0)
             })
             .unwrap_or(32_768);
@@ -341,11 +353,53 @@ pub fn plan_compression_with_reasoning(
     cfg: &CompressionConfig,
     include_reasoning: bool,
 ) -> Option<CompressionPlan> {
+    plan_compression_with_reasoning_and_observed(messages, system_prompt, cfg, include_reasoning, None)
+}
+
+/// Plant die Kompression inkl. optionaler Reasoning-Token-Zählung und realem Provider-Messwert
+/// (`observed_last_prompt_tokens` aus der Session-DB). Verhindert vorzeitige Fehl-Auslösungen
+/// beim Fortsetzen eines Chats, wenn die konservative `chars/3`-Heuristik + Reasoning-Blöcke
+/// den echten Token-Stand des Modells deutlich überschätzt.
+pub fn plan_compression_with_reasoning_and_observed(
+    messages: &[Message],
+    system_prompt: &str,
+    cfg: &CompressionConfig,
+    include_reasoning: bool,
+    observed_last_prompt_tokens: Option<u64>,
+) -> Option<CompressionPlan> {
     if !cfg.enabled || messages.len() <= 4 {
         return None;
     }
 
-    let total = estimate_history_tokens_with_reasoning(system_prompt, messages, include_reasoning) as u64;
+    let estimated =
+        estimate_history_tokens_with_reasoning(system_prompt, messages, include_reasoning) as u64;
+    let total = if let Some(obs) = observed_last_prompt_tokens.filter(|&v| v > 0) {
+        // `last_prompt_tokens` entspricht dem Prompt-Stand beim letzten API-Call des vorherigen Turns
+        // (vor der finalen Assistant-Antwort und vor dem neu angehängten User-Prompt).
+        let mut delta = 0u64;
+        let mut idx = messages.len();
+        if idx > 0 && messages[idx - 1].role == Role::User {
+            delta = delta.saturating_add(
+                message_tokens_with_reasoning(&messages[idx - 1], include_reasoning) as u64,
+            );
+            idx -= 1;
+        }
+        if idx > 0 && messages[idx - 1].role == Role::Assistant {
+            delta = delta.saturating_add(
+                message_tokens_with_reasoning(&messages[idx - 1], include_reasoning) as u64,
+            );
+        }
+        let observed_total = obs.saturating_add(delta);
+        // Echten Provider-Messwert nutzen, solange er plausibel ist (>= 1/3 der Heuristik) oder selbst
+        // über der Schwelle liegt (z. B. bei dichtem Unicode/Code oder sehr großem neuem User-Prompt).
+        if observed_total > cfg.threshold_tokens() || observed_total.saturating_mul(3) >= estimated {
+            observed_total
+        } else {
+            estimated
+        }
+    } else {
+        estimated
+    };
     if total <= cfg.threshold_tokens() {
         return None;
     }
@@ -1318,5 +1372,60 @@ mod tests {
         assert!(tail_start > head_end + 1);
         assert_ne!(api[tail_start]["role"].as_str(), Some("tool"));
         assert!(turns_text.contains("Step 0"));
+    }
+
+    #[test]
+    fn from_configs_uses_agent_ctx_and_lmstudio_context_length_fallbacks() {
+        let mut cfgs = HashMap::new();
+        cfgs.insert("agent.ctx".to_string(), "599040".to_string());
+        assert_eq!(CompressionConfig::from_configs(&cfgs).context_length, 599_040);
+
+        let mut cfgs_lms = HashMap::new();
+        cfgs_lms.insert(
+            "providers.local-lmstudio.context_length".to_string(),
+            "1048576".to_string(),
+        );
+        assert_eq!(
+            CompressionConfig::from_configs(&cfgs_lms).context_length,
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn plan_compression_respects_observed_last_prompt_tokens_on_resume() {
+        // Simuliert einen fortgesetzten Chat mit 75k realen Tokens (`observed_last_prompt_tokens`),
+        // dessen konservative chars/3- + Reasoning-Heuristik >131k schätzt (Schwelle 128k bei 256k × 0.5).
+        let cfg = CompressionConfig {
+            enabled: true,
+            context_length: 256_000,
+            threshold_percent: 0.5,
+            protect_first_n: 2,
+            protect_last_groups: 4,
+            tail_budget_tokens: 10_000,
+            summary_max_chars: 12_000,
+        };
+        let mut msgs = Vec::new();
+        for i in 0..20 {
+            msgs.push(msg(Role::User, &format!("Turn {i}: {}", "a".repeat(2000))));
+            let mut a = msg(Role::Assistant, &format!("Reply {i}: {}", "b".repeat(2000)));
+            a.reasoning = Some("r".repeat(22_000));
+            msgs.push(a);
+        }
+        msgs.push(msg(Role::User, "Bitte kurz weiterarbeiten."));
+
+        // Ohne Provider-Messwert überschätzt die Heuristik (> 128k) und würde auslösen:
+        assert!(plan_compression_with_reasoning(&msgs, "sys", &cfg, true).is_some());
+
+        // Mit realem Provider-Messwert 75k (plausibel >= estimated/3) bleibt der Chat unter 128k:
+        assert!(
+            plan_compression_with_reasoning_and_observed(&msgs, "sys", &cfg, true, Some(75_000))
+                .is_none()
+        );
+
+        // Sobald der reale Messwert über der Schwelle liegt (140k), greift Auto-Kompression sofort:
+        assert!(
+            plan_compression_with_reasoning_and_observed(&msgs, "sys", &cfg, true, Some(140_000))
+                .is_some()
+        );
     }
 }

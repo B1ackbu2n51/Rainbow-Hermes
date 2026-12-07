@@ -503,7 +503,9 @@ mod tests {
     async fn qwen4_local_reasoning_options_match_gguf_template_and_preserve_thinking_kv_cache() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (effort, expected_effort, expected_enable) in [
-            (Some(ReasoningEffort::None), Some("off"), Some(false)),
+            // LM Studio validates top-level `reasoning_effort` strictly against
+            // OpenAI values (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+            (Some(ReasoningEffort::None), Some("none"), Some(false)),
             (Some(ReasoningEffort::Low), Some("low"), None),
             (Some(ReasoningEffort::Medium), Some("high"), None),
             (Some(ReasoningEffort::High), Some("high"), None),

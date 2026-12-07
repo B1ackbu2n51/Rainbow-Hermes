@@ -451,13 +451,32 @@
                 break;
             }
 
-            case 'compression_failed':
+            case 'compression_failed': {
+                const fmtTok = (n) => {
+                    const num = Number(n);
+                    if (!Number.isFinite(num) || num <= 0) return '';
+                    return num >= 1048576
+                        ? `${(num / 1048576).toFixed(2).replace(/\.?0+$/, '')}M`
+                        : (num >= 1000 ? `${Math.round(num / 1000)}k` : String(Math.round(num)));
+                };
+                const meta = [];
+                const thr = fmtTok(data.threshold_tokens);
+                const effCtx = fmtTok(data.effective_context_tokens);
+                if (thr) meta.push(`Schwelle ${thr}${effCtx ? ' / ' + effCtx : ''}`);
+                const cap = fmtTok(data.max_active_cap_tokens);
+                if (cap) meta.push(`VRAM-Deckel ${cap}`);
+                const obs = fmtTok(data.observed_tokens);
+                const est = fmtTok(data.estimated_tokens);
+                if (obs) meta.push(`Kontext ${obs}`);
+                else if (est) meta.push(`geschätzt ~${est}`);
+                const metaPrefix = meta.length ? `[${meta.join(' · ')}] ` : '';
                 sealInterimSegment(
                     placeholder,
-                    `⚠️ Auto-Kompression fehlgeschlagen (${data.reason || 'Fallback aktiv'})`
+                    `⚠️ Auto-Kompression fehlgeschlagen ${metaPrefix}(${data.reason || 'Fallback aktiv'})`
                 );
                 schedule();
                 break;
+            }
 
             case 'model_fallback': {
                 const target = `${data.active_provider || ''}${data.active_model ? '/' + data.active_model : ''}`.trim() || 'Fallback-Modell';

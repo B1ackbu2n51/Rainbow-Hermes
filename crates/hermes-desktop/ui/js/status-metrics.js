@@ -337,6 +337,19 @@
             }
             tooltipLines.push(`Modell-Kapazität: ${capParts.join(' · ')}`);
         }
+        const compEnabled = cfg['compression.enabled'] !== false && cfg['compression.enabled'] !== 'false' && cfg['compression.enabled'] !== '0';
+        if (compEnabled) {
+            const rawCompCtx = Number(cfg['compression.context_length'] || cfg['model_context_length'] || cfg['agent.ctx'] || resolvedLimit || 32768);
+            const rawCap = Math.max(0, Math.round(Number(cfg['compression.max_active_tokens'] || 0) || 0));
+            const effCompCtx = rawCap > 0 ? Math.min(rawCompCtx, Math.max(16384, rawCap)) : rawCompCtx;
+            const rawThr = Number(cfg['compression.threshold_percent']);
+            const thrPct = Number.isFinite(rawThr) && rawThr >= 0.1 && rawThr <= 0.95 ? rawThr : 0.5;
+            const thrTok = Math.round(effCompCtx * thrPct);
+            const capNote = rawCap > 0 ? ` · VRAM-Deckel ${formatTokensCompact(rawCap)}` : ' · VRAM-Deckel Aus';
+            tooltipLines.push(
+                `Auto-Kompression: ab ${formatTokensCompact(thrTok)} (${Math.round(thrPct * 100)}% von ${formatTokensCompact(effCompCtx)}${capNote})`
+            );
+        }
         if (stored && stored.total_tokens > 0) {
             const callsStr = stored.api_calls > 0 ? `, ${stored.api_calls} API-Calls` : '';
             tooltipLines.push(
