@@ -529,15 +529,15 @@ pub fn format_runtime_os_block_with_sandbox(
     let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
         "windows" if backend_norm == "wsl_bwrap" => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: WSL2 Bubblewrap (Linux /bin/bash)"),
-            "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! Für native Windows-Befehle `execution_target: \"live_host\"` (mit einmaliger Nutzerfreigabe) oder `execute_code` (host-nahes Python) nutzen.",
+            "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! Für native Windows-Befehle `execution_target: \"live_host\"` (mit einmaliger Nutzerfreigabe) nutzen — niemals blockierte Shell-Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
         "windows" if matches!(backend_norm.as_str(), "docker" | "podman") => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
-            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. Für native Windows-Befehle `execution_target: \"live_host\"` oder `execute_code` nutzen.",
+            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. Für native Windows-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen — niemals blockierte Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
         "windows" => (
             format!("Windows ({arch}) | Shell: PowerShell (UTF-8)"),
-            "- `terminal_exec`: Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus — verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
+            "- `terminal_exec`: Führt `cmd` direkt in Windows PowerShell (UTF-8) aus — nutze native Windows-Pfade (`D:\\...`) und PowerShell-Cmdlets (KEINE Linux-Pfade `/mnt/d/...` oder `/d/...` und kein `cat ... | head`) und verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
         ),
         "linux" => (
             format!("Linux ({arch}) | Shell: bash (UTF-8)"),
@@ -563,7 +563,7 @@ pub fn format_runtime_os_block_with_sandbox(
             "- **Sandbox-Grenzen (`project`, Backend: `{backend_display}`):** Du arbeitest standardmäßig in einer isolierten Sandbox. Dateizugriffe (`fs_list`, `fs_read`, `fs_write`, `patch`) und `terminal_exec` sind auf das Arbeitsverzeichnis (`{cwd}`) und Scratch (`{scratch}`) begrenzt — Zugriffe außerhalb sowie System-/Credential-Befehle werden blockiert."
         ),
     };
-    let live_host_rule = "- **Live-PC-Zugriff statt blinder Workarounds:** Wenn eine Aufgabe echten Host-Zugriff benötigt (z. B. Host-Apps, Systemdienste, Hardware-/GPU-Tools, Netzwerk-Diagnose oder Pfade außerhalb der Sandbox) oder ein Aufruf von der Sandbox blockiert wird: **probiere KEINE blinden Workarounds, Umgehungen oder wiederholten Fehlversuche** in der Sandbox. Nutze stattdessen gezielt `terminal_exec(execution_target: \"live_host\")` (nur falls `⚡ Live-PC` in dieser Session aktiviert ist) — oder **halte sofort an** und bitte den Nutzer knapp und konkret, **`⚡ Live-PC` in der Chat-Leiste freizuschalten** (bzw. das benötigte Verzeichnis als Arbeitsverzeichnis zu wählen).";
+    let live_host_rule = "- **Berechtigungs-Feedback-Schleife & Live-PC-Zugriff statt blinder Workarounds:** Wenn eine Aufgabe echten Host-Zugriff benötigt (z. B. Host-Apps, Systemdienste, Hardware-/GPU-Tools, Netzwerk-Diagnose oder Pfade außerhalb der Sandbox) oder **irgendein Tool durch Berechtigungen, Sandbox, `Fail-Closed`, gesperrte Pfade oder deaktivierte Toolsets blockiert wird**: **probiere KEINE stillen Workarounds, Umgehungen über andere Tools (insbesondere kein Ausweichen auf `execute_code`/`subprocess`) oder wiederholte Fehlversuche**! Halte stattdessen sofort an, erkläre knapp den Grund und **frage zuerst den Nutzer nach der passenden Berechtigung** (z. B. **`⚡ Live-PC` in der Chat-Leiste freischalten**, `execution_target: \"live_host\"` nutzen oder Arbeitsverzeichnis/Einstellung anpassen) bzw. schlage ihm zuerst sichere Alternativen zur Auswahl vor.";
     format!(
         "\n\n# Laufzeitumgebung & Arbeitsweise\n\
         - Aktuelles Datum & Uhrzeit: {now_str}\n\

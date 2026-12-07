@@ -108,37 +108,100 @@ pub const DEFAULT_BLOCKED_PATHS: &[&str] = &[
 
 /// Destruktive Terminal-Patterns (case-insensitive, Defense-in-Depth / Best-Effort).
 /// Die eigentliche Sicherheitsgrenze bilden `sandbox_mode`, `blocked_paths` und `manual` Approval.
-fn destructive_patterns() -> &'static [regex::Regex] {
-    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+fn destructive_patterns() -> &'static [(regex::Regex, &'static str)] {
+    static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
             // Jedes rekursive `rm` (z. B. `rm -rf .`, `rm -rf *`, `rm -rf /home`, `rm -r foo`),
             // während einfaches nicht-rekursives `rm file.txt` erlaubt bleibt.
-            r"(?i)\brm\s+(?:.*\s)?(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\b",
-            r"(?i)\brm\s+.*--no-preserve-root\b",
-            r"(?i)\bfind\s+.*\s-delete(?:\s|$)",
-            r"(?i)\bfind\s+.*-exec\s+rm\b",
-            r"(?i)\bdrop\s+(table|database|schema)\b",
-            r"(?i)\btruncate\s+table\b",
-            r"(?i)git\s+push\s+.*(--force|-f)(\s|$)",
-            r"(?i)git\s+reset\s+--hard\b",
-            r"(?i)\bgit\s+clean\s+.*(?:-[a-zA-Z]*f|--force)",
-            r"(?i)\bmkfs(\.[a-zA-Z0-9]+)?\b",
-            r"(?i)\bdd\s+if=",
-            r"(?i)\bformat\s+[a-z]:",
-            r"(?i)>\s*/dev/(sd|nvme|hd)",
-            r"(?i)\bdel(?:ete)?\b.*?\s/[sfq]\b",
-            r"(?i)\b(?:rmdir|rd)\s+.*?/s\b",
-            r"(?i)\b(?:remove-item|ri)\b.*(?:-recurse\b|\s-r\b)",
-            r"(?i)\bshutil\.rmtree\s*\(",
-            r"(?i)\b(?:rimraf|rmSync\s*\(.*recursive\s*:\s*true)\b",
-            r":\(\)\{",
-            r"(?i)\bchmod\s+(-[a-zA-Z]+\s+)*777\s+/",
-            r"(?i)\bdiskpart\b",
-            r"(?i)\bshutdown\b",
+            (
+                r"(?i)\brm\s+(?:.*\s)?(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\b",
+                "Rekursives Löschen (rm -r / -rf)",
+            ),
+            (
+                r"(?i)\brm\s+.*--no-preserve-root\b",
+                "Root-Löschung (rm --no-preserve-root)",
+            ),
+            (
+                r"(?i)\bfind\s+.*\s-delete(?:\s|$)",
+                "Dateisuche mit direktem Löschen (find -delete)",
+            ),
+            (
+                r"(?i)\bfind\s+.*-exec\s+rm\b",
+                "Dateisuche mit Löschbefehl (find -exec rm)",
+            ),
+            (
+                r"(?i)\bdrop\s+(table|database|schema)\b",
+                "Datenbank-/Tabellen-Löschung (DROP TABLE/DATABASE/SCHEMA)",
+            ),
+            (
+                r"(?i)\btruncate\s+table\b",
+                "Tabellen-Leeren (TRUNCATE TABLE)",
+            ),
+            (
+                r"(?i)git\s+push\s+.*(--force|-f)(\s|$)",
+                "Erzwungener Git-Push (git push --force / -f)",
+            ),
+            (
+                r"(?i)git\s+reset\s+--hard\b",
+                "Unwiderruflicher Git-Reset (git reset --hard)",
+            ),
+            (
+                r"(?i)\bgit\s+clean\s+.*(?:-[a-zA-Z]*f|--force)",
+                "Erzwungenes Löschen ungetrackter Dateien (git clean -f)",
+            ),
+            (
+                r"(?i)\bmkfs(\.[a-zA-Z0-9]+)?\b",
+                "Dateisystem-Formatierung (mkfs)",
+            ),
+            (
+                r"(?i)\bdd\s+if=",
+                "Direkter Block-/Rohdaten-Schreibzugriff (dd if=)",
+            ),
+            (
+                r"(?i)\bformat\s+[a-z]:",
+                "Laufwerks-Formatierung (format X:)",
+            ),
+            (
+                r"(?i)>\s*/dev/(sd|nvme|hd)",
+                "Direktes Überschreiben eines Blockgeräts (/dev/sd|/dev/nvme)",
+            ),
+            (
+                r"(?i)\bdel(?:ete)?\b.*?\s/[sfq]\b",
+                "Rekursives/erzwungenes Löschen unter Windows (del /s|/f|/q)",
+            ),
+            (
+                r"(?i)\b(?:rmdir|rd)\s+.*?/s\b",
+                "Rekursives Ordner-Löschen unter Windows (rmdir /s)",
+            ),
+            (
+                r"(?i)\b(?:remove-item|ri)\b.*(?:-recurse\b|\s-r\b)",
+                "Rekursives PowerShell-Löschen (Remove-Item -Recurse)",
+            ),
+            (
+                r"(?i)\bshutil\.rmtree\s*\(",
+                "Rekursives Python-Ordnerlöschen (shutil.rmtree)",
+            ),
+            (
+                r"(?i)\b(?:rimraf|rmSync\s*\(.*recursive\s*:\s*true)\b",
+                "Rekursives Node/JS-Löschen (rimraf / rmSync recursive)",
+            ),
+            (r":\(\)\{", "Fork-Bomb-Muster (:(){)"),
+            (
+                r"(?i)\bchmod\s+(-[a-zA-Z]+\s+)*777\s+/",
+                "Globale Rechteöffnung im Root-Dateisystem (chmod 777 /)",
+            ),
+            (r"(?i)\bdiskpart\b", "Datenträger-Partitionierung (diskpart)"),
+            (r"(?i)\bshutdown\b", "System-Herunterfahren (shutdown)"),
         ]
         .iter()
-        .map(|p| regex::Regex::new(p).expect("gültiges Destructive-Pattern"))
+        .map(|(p, label)| {
+            (
+                regex::Regex::new(p).expect("gültiges Destructive-Pattern"),
+                *label,
+            )
+        })
         .collect()
     })
 }
@@ -219,10 +282,16 @@ pub fn is_credential_store_command(cmd: &str) -> Option<&'static str> {
         .find_map(|(re, label)| re.is_match(cmd).then_some(*label))
 }
 
+/// Liefert den konkreten menschlich lesbaren Grund, welches destruktive Muster im Befehl erkannt wurde.
+pub fn destructive_pattern_reason(cmd: &str) -> Option<&'static str> {
+    destructive_patterns()
+        .iter()
+        .find_map(|(re, label)| re.is_match(cmd).then_some(*label))
+}
+
 /// true, wenn der Terminal-Befehl ein destruktives Pattern oder einen OS-Credential-Store-Dump enthält.
 pub fn is_destructive_command(cmd: &str) -> bool {
-    destructive_patterns().iter().any(|re| re.is_match(cmd))
-        || is_credential_store_command(cmd).is_some()
+    destructive_pattern_reason(cmd).is_some() || is_credential_store_command(cmd).is_some()
 }
 
 /// Config-gesteuerte Guardrails für einen Agent-Lauf (WP-0.1).
@@ -739,9 +808,12 @@ impl GuardrailConfig {
                 cmd.chars().take(120).collect::<String>()
             ));
         }
-        if self.prevent_destructive && is_destructive_command(cmd) {
+        if self.prevent_destructive
+            && let Some(pattern_label) = destructive_pattern_reason(cmd)
+        {
             Some(format!(
-                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt ({})",
+                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt — {} ({})",
+                pattern_label,
                 cmd.chars().take(120).collect::<String>()
             ))
         } else {

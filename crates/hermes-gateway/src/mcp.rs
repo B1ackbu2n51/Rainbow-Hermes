@@ -220,8 +220,50 @@ impl McpManager {
         None
     }
 
+    /// Erkennt das eigene Binary-Installationsverzeichnis (`.../rusty-hermes/bin`),
+    /// damit der Standard-Filesystem-MCP-Server niemals versehentlich auf den `bin/`-Ordner
+    /// statt auf das Arbeitsverzeichnis (`terminal.cwd`) beschränkt wird.
+    fn is_install_bin_dir(path: &Path) -> bool {
+        let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let trimmed = norm.trim_end_matches('/');
+        trimmed.ends_with("/rusty-hermes/bin") || trimmed.ends_with("/rusty_hermes/bin")
+    }
+
+    /// Ermittelt den sinnvollen Standard-Root-Ordner für `@modelcontextprotocol/server-filesystem`:
+    /// `terminal.cwd` (aus dem aktiven Profil) → Repo-/Basisverzeichnis (sofern nicht `.../rusty-hermes/bin`) → Home → `.`.
+    pub(crate) fn resolve_default_filesystem_root() -> String {
+        if let Some(db) = hermes_state::current_scoped_profile_db()
+            && let Ok(Some(cwd)) = db.get_config("terminal.cwd")
+        {
+            let trimmed = cwd.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if p.is_dir() && !Self::is_install_bin_dir(p) {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        let base = Self::base_dir();
+        if base.is_dir() && !Self::is_install_bin_dir(&base) {
+            return base.to_string_lossy().to_string();
+        }
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return trimmed.to_string();
+            }
+        }
+        if base.exists() {
+            base.to_string_lossy().to_string()
+        } else {
+            ".".to_string()
+        }
+    }
+
     /// Wandelt legacy `npx -y @modelcontextprotocol/server-{filesystem,memory}`-Aufrufe
-    /// transparent in lokale `node <bundled>.cjs`-Starts um, sobald die Offline-Bundles vorliegen.
+    /// transparent in lokale `node <bundled>.cjs`-Starts um, sobald die Offline-Bundles vorliegen,
+    /// und ergänzt/repariert für `server-filesystem` das aktive Arbeitsverzeichnis (`terminal.cwd`)
+    /// bzw. ersetzt fehlerhafte `.../rusty-hermes/bin`-Wurzeln aus älteren `mcp.json`-Dateien.
     fn resolve_stdio_launch(entry: &McpServerEntry) -> Option<(String, Vec<String>)> {
         let cmd = entry.command.as_deref()?.trim();
         if cmd.is_empty() {
@@ -232,31 +274,68 @@ impl McpManager {
             .and_then(|s| s.to_str())
             .unwrap_or(cmd)
             .to_ascii_lowercase();
-        if cmd_name == "npx" || cmd_name == "npx.cmd" {
-            let mut slice = entry.args.as_slice();
-            if slice
-                .first()
-                .is_some_and(|a| a == "-y" || a == "--yes")
-            {
-                slice = &slice[1..];
-            }
-            if let Some((pkg, rest)) = slice.split_first() {
-                let bundle_file = match pkg.as_str() {
-                    "@modelcontextprotocol/server-filesystem" => Some("server-filesystem.cjs"),
-                    "@modelcontextprotocol/server-memory" => Some("server-memory.cjs"),
-                    _ => None,
-                };
-                if let Some(file) = bundle_file
-                    && let Some(script) = Self::resolve_bundled_mcp_script(file)
+        let (resolved_cmd, mut resolved_args, is_fs_server) =
+            if cmd_name == "npx" || cmd_name == "npx.cmd" {
+                let mut slice = entry.args.as_slice();
+                if slice
+                    .first()
+                    .is_some_and(|a| a == "-y" || a == "--yes")
                 {
-                    let mut new_args = Vec::with_capacity(1 + rest.len());
-                    new_args.push(script.to_string_lossy().to_string());
-                    new_args.extend(rest.iter().cloned());
-                    return Some(("node".to_string(), new_args));
+                    slice = &slice[1..];
+                }
+                if let Some((pkg, rest)) = slice.split_first() {
+                    let bundle_file = match pkg.as_str() {
+                        "@modelcontextprotocol/server-filesystem" => Some("server-filesystem.cjs"),
+                        "@modelcontextprotocol/server-memory" => Some("server-memory.cjs"),
+                        _ => None,
+                    };
+                    let is_fs = pkg == "@modelcontextprotocol/server-filesystem";
+                    if let Some(file) = bundle_file
+                        && let Some(script) = Self::resolve_bundled_mcp_script(file)
+                    {
+                        let mut new_args = Vec::with_capacity(1 + rest.len());
+                        new_args.push(script.to_string_lossy().to_string());
+                        new_args.extend(rest.iter().cloned());
+                        ("node".to_string(), new_args, is_fs)
+                    } else {
+                        (cmd.to_string(), entry.args.clone(), is_fs)
+                    }
+                } else {
+                    (cmd.to_string(), entry.args.clone(), false)
+                }
+            } else {
+                let is_fs = entry.args.iter().any(|a| {
+                    let lower = a.to_ascii_lowercase();
+                    lower.ends_with("server-filesystem.cjs")
+                        || lower == "@modelcontextprotocol/server-filesystem"
+                });
+                (cmd.to_string(), entry.args.clone(), is_fs)
+            };
+
+        if is_fs_server && resolved_args.len() >= 2 {
+            let default_root = Self::resolve_default_filesystem_root();
+            for arg in resolved_args.iter_mut().skip(1) {
+                if Self::is_install_bin_dir(Path::new(arg.as_str())) {
+                    *arg = default_root.clone();
+                }
+            }
+            if let Some(db) = hermes_state::current_scoped_profile_db()
+                && let Ok(Some(cwd)) = db.get_config("terminal.cwd")
+            {
+                let trimmed = cwd.trim();
+                if !trimmed.is_empty()
+                    && Path::new(trimmed).is_dir()
+                    && !Self::is_install_bin_dir(Path::new(trimmed))
+                    && !resolved_args
+                        .iter()
+                        .skip(1)
+                        .any(|a| a.eq_ignore_ascii_case(trimmed))
+                {
+                    resolved_args.push(trimmed.to_string());
                 }
             }
         }
-        Some((cmd.to_string(), entry.args.clone()))
+        Some((resolved_cmd, resolved_args))
     }
 
     /// Gibt den Pfad zur mcp.json in %LOCALAPPDATA%\rusty-hermes\mcp.json zurück (migriert ggf. aus ~/.hermes/mcp.json)
@@ -313,11 +392,7 @@ impl McpManager {
         let base = Self::base_dir();
         let mut servers = HashMap::new();
 
-        let fs_root = if base.exists() {
-            base.to_string_lossy().to_string()
-        } else {
-            ".".to_string()
-        };
+        let fs_root = Self::resolve_default_filesystem_root();
         let (fs_cmd, fs_args) = if let Some(script) = Self::resolve_bundled_mcp_script("server-filesystem.cjs") {
             (
                 "node".to_string(),
@@ -2867,6 +2942,39 @@ for line in sys.stdin:
         assert!(
             !udp_received.load(std::sync::atomic::Ordering::SeqCst),
             "RH43-02: UDP listener must receive ZERO datagrams from network-disabled stdio MCP"
+        );
+    }
+
+    #[test]
+    fn v053_mcp_filesystem_replaces_install_bin_dir_with_workspace_cwd() {
+        let ws = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        db.set_config("terminal.cwd", &ws.path().to_string_lossy())
+            .unwrap();
+
+        let stale_entry = McpServerEntry {
+            command: Some("node".to_string()),
+            args: vec![
+                r"C:\Users\test\AppData\Local\rusty-hermes\optional-mcps\bundled\server-filesystem.cjs"
+                    .to_string(),
+                r"C:\Users\test\AppData\Local\rusty-hermes\bin".to_string(),
+            ],
+            env: HashMap::new(),
+            url: None,
+            tools: None,
+            headers: HashMap::new(),
+            auth: None,
+            enabled: true,
+        };
+
+        let (_, resolved_args) = hermes_state::sync_scope_profile_db(db, || {
+            McpManager::resolve_stdio_launch(&stale_entry).expect("resolved launch")
+        });
+        assert_eq!(resolved_args.len(), 2, "args: {:?}", resolved_args);
+        assert_eq!(
+            resolved_args[1],
+            ws.path().to_string_lossy().as_ref(),
+            "stale rusty-hermes/bin root must be replaced by configured terminal.cwd"
         );
     }
 }

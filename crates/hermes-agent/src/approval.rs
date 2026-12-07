@@ -178,32 +178,95 @@ fn normalize_shell_obfuscation(cmd: &str) -> String {
     out
 }
 
-fn obfuscated_dangerous_patterns() -> &'static [regex::Regex] {
-    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+fn obfuscated_dangerous_patterns() -> &'static [(regex::Regex, &'static str)] {
+    static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
             // Glued `$IFS` / `${IFS}` word-splitting evasion (e.g. `cat${IFS}/etc/passwd`).
-            r"\S\$(?:\{IFS(?::-[^}]*)?\}|IFS\b)\S",
+            (
+                r"\S\$(?:\{IFS(?::-[^}]*)?\}|IFS\b)\S",
+                "Shell-Obfuskierung über $IFS-Worttrennung erkannt",
+            ),
             // Base64-decoded payload piped into a shell or script interpreter.
-            r"(?i)\b(?:base64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)|openssl\s+(?:enc\s+)?base64\s+-d)\b[^|\n]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|eval|python3?|perl|ruby|pwsh|powershell(?:\.exe)?)\b",
+            (
+                r"(?i)\b(?:base64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)|openssl\s+(?:enc\s+)?base64\s+-d)\b[^|\n]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|eval|python3?|perl|ruby|pwsh|powershell(?:\.exe)?)\b",
+                "Base64-dekodierter Code wird direkt in eine Shell oder einen Interpreter gepiped",
+            ),
             // Shell/eval wrapping base64 decode via subshell or `-c`.
-            r"(?i)\b(?:eval|(?:ba|z|da|a|k)?sh\s+-c)\b[^\n]*\bbase64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b",
+            (
+                r"(?i)\b(?:eval|(?:ba|z|da|a|k)?sh\s+-c)\b[^\n]*\bbase64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b",
+                "Shell/eval führt eine Base64-dekodierte Nutzlast aus",
+            ),
             // PowerShell encoded command execution (`-EncodedCommand`, `-enc`, `-ec`, `-e`).
-            r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|enc|encoded|encodedcommand)\s+[A-Za-z0-9+/=]{8,}",
+            (
+                r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|enc|encoded|encodedcommand)\s+[A-Za-z0-9+/=]{8,}",
+                "Kodierter PowerShell-Befehl (-EncodedCommand / -enc) erkannt",
+            ),
             // PowerShell `Invoke-Expression` / `iex` with `FromBase64String`.
-            r"(?i)\b(?:invoke-expression|iex)\b[^\n]*FromBase64String\s*\(",
+            (
+                r"(?i)\b(?:invoke-expression|iex)\b[^\n]*FromBase64String\s*\(",
+                "Dynamische PowerShell-Ausführung aus Base64 (Invoke-Expression + FromBase64String)",
+            ),
             // `eval` executing command substitution (`eval "$(...)"`, `eval $(...)`, ``eval `...` ``).
-            r#"(?i)(?:^|[;&|\s])eval\s+["']?(?:\$\(|`)"#,
+            (
+                r#"(?i)(?:^|[;&|\s])eval\s+["']?(?:\$\(|`)"#,
+                "Dynamische Command-Substitution in eval erkannt",
+            ),
             // Subshell or piped `printf` with hex/octal escapes assembling obfuscated commands.
-            r"(?i)\$\(\s*printf\s+[^)]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^)]*\)",
-            r"(?i)\bprintf\b[^\n|]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^\n|]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|eval)\b",
+            (
+                r"(?i)\$\(\s*printf\s+[^)]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^)]*\)",
+                "Hex-/Oktal-kodierter printf-Befehl in einer Subshell erkannt",
+            ),
+            (
+                r"(?i)\bprintf\b[^\n|]*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3})[^\n|]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|eval)\b",
+                "Hex-/Oktal-kodierter printf-Output wird direkt in eine Shell gepiped",
+            ),
             // Remote fetch piped directly into a shell or script interpreter (`curl ... | sh`).
-            r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|python3?|perl|ruby|pwsh|powershell(?:\.exe)?)\b",
+            (
+                r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:/(?:usr/)?bin/)?(?:ba|z|da|a|k)?sh|python3?|perl|ruby|pwsh|powershell(?:\.exe)?)\b",
+                "Remote-Download wird direkt in eine Shell/einen Interpreter gepiped (curl/wget | sh)",
+            ),
         ]
         .iter()
-        .map(|p| regex::Regex::new(p).expect("valid obfuscated dangerous command regex"))
+        .map(|(p, label)| {
+            (
+                regex::Regex::new(p).expect("valid obfuscated dangerous command regex"),
+                *label,
+            )
+        })
         .collect()
     })
+}
+
+/// Liefert eine konkrete, menschlich lesbare Begründung, warum ein Shell-Befehl als
+/// kritisch (`RiskLevel::Dangerous`) eingestuft wurde (inkl. Obfuskierungs-Erkennung).
+pub fn dangerous_command_reason(cmd: &str) -> Option<String> {
+    if let Some(cred) = hermes_tools::guardrails::is_credential_store_command(cmd) {
+        return Some(format!("OS-Credential-Store-Zugriff erkannt: {cred}"));
+    }
+    if let Some(pat) = hermes_tools::guardrails::destructive_pattern_reason(cmd) {
+        return Some(format!("Destruktives Muster erkannt: {pat}"));
+    }
+    let normalized = normalize_shell_obfuscation(cmd);
+    if normalized != cmd {
+        if let Some(cred) = hermes_tools::guardrails::is_credential_store_command(&normalized) {
+            return Some(format!(
+                "Obfuskierter OS-Credential-Store-Zugriff erkannt (nach Dekodierung von Quotes/Escapes/$IFS): {cred}"
+            ));
+        }
+        if let Some(pat) = hermes_tools::guardrails::destructive_pattern_reason(&normalized) {
+            return Some(format!(
+                "Obfuskiertes destruktives Muster erkannt (nach Dekodierung von Quotes/Escapes/$IFS): {pat}"
+            ));
+        }
+    }
+    for (re, label) in obfuscated_dangerous_patterns() {
+        if re.is_match(cmd) || (normalized != cmd && re.is_match(&normalized)) {
+            return Some((*label).to_string());
+        }
+    }
+    None
 }
 
 /// true, wenn der Terminal-Befehl ein destruktives oder obfuskiertes gefährliches Pattern enthält.
@@ -211,16 +274,7 @@ fn obfuscated_dangerous_patterns() -> &'static [regex::Regex] {
 /// De-Obfuskierung (Quote-Splitting, Backslash-Escaping, `$IFS`, Base64-Pipe, `-EncodedCommand`,
 /// `eval "$(...)"` / `$(printf ...)`).
 pub fn is_dangerous_command(cmd: &str) -> bool {
-    if hermes_tools::guardrails::is_destructive_command(cmd) {
-        return true;
-    }
-    let normalized = normalize_shell_obfuscation(cmd);
-    if normalized != cmd && hermes_tools::guardrails::is_destructive_command(&normalized) {
-        return true;
-    }
-    obfuscated_dangerous_patterns()
-        .iter()
-        .any(|re| re.is_match(cmd) || (normalized != cmd && re.is_match(&normalized)))
+    dangerous_command_reason(cmd).is_some()
 }
 
 /// Ordnet einen Tool-Call in eine Risikostufe ein (Pattern-Klassifikation).
@@ -569,6 +623,212 @@ pub struct ApprovalExplanation {
     pub impact_tags: Vec<String>,
     /// Erkannte Zielpfade, Dateifilter oder URLs (maximal 4, dedupliziert).
     pub targets: Vec<String>,
+    /// Konkrete Begründungen, WARUM eine manuelle Freigabe ausgelöst oder die Aktion als
+    /// kritisch/verändernd eingestuft wurde (z. B. RH-001 Manual-Floor, Live-PC-Lease,
+    /// Shell-Verkettung `&&`/`|`, konkretes destruktives Muster).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Erkennt Shell-Verkettungs- und Metazeichen, wegen denen `AgentLoop::check_read_only`
+/// einen Befehl nicht als einzelnen reinen Lese-Befehl automatisch durchlässt.
+pub fn shell_chaining_operators(cmd: &str) -> Vec<&'static str> {
+    let mut ops = Vec::new();
+    let push_op = |ops: &mut Vec<&'static str>, op: &'static str| {
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    };
+    if cmd.contains("&&") {
+        push_op(&mut ops, "&&");
+    }
+    if cmd.contains("||") {
+        push_op(&mut ops, "||");
+    }
+    if cmd.contains(';') {
+        push_op(&mut ops, ";");
+    }
+    // Einzelne Pipe `|` (nicht `||`)
+    if cmd.replace("||", "").contains('|') {
+        push_op(&mut ops, "|");
+    }
+    // Einzelnes `&` (Hintergrund / Call-Operator `& '...'`) ohne `&&` und `2>&1`
+    if cmd.replace("&&", "").replace(">&", "").contains('&') {
+        push_op(&mut ops, "&");
+    }
+    if cmd.contains("$(") || cmd.contains('`') {
+        push_op(&mut ops, "$(…)");
+    }
+    if has_file_redirection_outside_quotes(cmd) {
+        push_op(&mut ops, ">");
+    }
+    if cmd.contains('<') {
+        push_op(&mut ops, "<");
+    }
+    if cmd.contains('\n') || cmd.contains('\r') {
+        push_op(&mut ops, "Mehrzeilig");
+    }
+    ops
+}
+
+/// Analysiert Python-Code für `execute_code` auf riskante Host-Operationen (Subprozess-Starts,
+/// Dateiänderungen/-löschungen, Netzwerkzugriffe) — dient sowohl für RH-001-Schutz als auch
+/// für transparente Freigabe-Begründungen.
+pub fn inspect_python_code_risk_reasons(code: &str) -> Vec<String> {
+    let lower = code.to_ascii_lowercase();
+    let mut reasons = Vec::new();
+    let has_subproc = [
+        "subprocess.",
+        "import subprocess",
+        "from subprocess",
+        "os.system(",
+        "os.popen(",
+        "os.spawn",
+        "os.exec",
+        "os.startfile(",
+        "pty.spawn(",
+        "ctypes.",
+        "win32process",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if has_subproc {
+        reasons.push(
+            "Python-Code startet externe System-/Shell-Prozesse (z. B. subprocess / os.system)"
+                .to_string(),
+        );
+    }
+    let has_delete = [
+        "shutil.rmtree(",
+        "os.remove(",
+        "os.unlink(",
+        "os.rmdir(",
+        "os.removedirs(",
+        ".unlink(",
+        ".rmdir(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if has_delete {
+        reasons.push("Python-Code löscht Dateien oder Verzeichnisse".to_string());
+    }
+    let has_write = [
+        "'w'",
+        "\"w\"",
+        "'wb'",
+        "\"wb\"",
+        "'a'",
+        "\"a\"",
+        "'ab'",
+        "\"ab\"",
+        "'x'",
+        "\"x\"",
+        "mode='w",
+        "mode=\"w",
+        "mode='a",
+        "mode=\"a",
+        ".write_text(",
+        ".write_bytes(",
+        "shutil.copy",
+        "shutil.move(",
+        "os.rename(",
+        "os.replace(",
+        "os.makedirs(",
+        "os.mkdir(",
+        ".mkdir(",
+        "os.chmod(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if has_write {
+        reasons.push("Python-Code erstellt, ändert oder kopiert Dateien auf dem Host".to_string());
+    }
+    let has_net = [
+        "urllib.request",
+        "requests.",
+        "httpx.",
+        "aiohttp.",
+        "socket.socket",
+        "socket.create_connection",
+        "http.client",
+        "ftplib.",
+        "smtplib.",
+        "paramiko",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if has_net {
+        reasons.push("Python-Code baut Netzwerkverbindungen auf".to_string());
+    }
+    reasons
+}
+
+/// Liefert `Some(category)`, wenn Python-Code in `execute_code` externe Prozesse startet oder
+/// Dateien mutiert/löscht (wichtig für RH-001 Manual-Floor unter Windows-`os` und Anti-Workaround).
+pub fn python_code_mutating_or_exec_kind(code: &str) -> Option<&'static str> {
+    let lower = code.to_ascii_lowercase();
+    if [
+        "subprocess.",
+        "import subprocess",
+        "from subprocess",
+        "os.system(",
+        "os.popen(",
+        "os.spawn",
+        "os.exec",
+        "os.startfile(",
+        "pty.spawn(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return Some("subprocess");
+    }
+    if [
+        "shutil.rmtree(",
+        "os.remove(",
+        "os.unlink(",
+        "os.rmdir(",
+        "os.removedirs(",
+        ".unlink(",
+        ".rmdir(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return Some("delete");
+    }
+    if [
+        "'w'",
+        "\"w\"",
+        "'wb'",
+        "\"wb\"",
+        "'a'",
+        "\"a\"",
+        "'ab'",
+        "\"ab\"",
+        "'x'",
+        "\"x\"",
+        "mode='w",
+        "mode=\"w",
+        "mode='a",
+        "mode=\"a",
+        ".write_text(",
+        ".write_bytes(",
+        "shutil.copy",
+        "shutil.move(",
+        "os.rename(",
+        "os.replace(",
+        "os.makedirs(",
+        "os.mkdir(",
+        ".mkdir(",
+        "os.chmod(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return Some("file_write");
+    }
+    None
 }
 
 fn contains_cmd_token(haystack_lower: &str, token: &str) -> bool {
@@ -891,6 +1151,8 @@ fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
         parts.push("führt Build-, Test- oder Git-Befehle aus");
     }
 
+    let chaining_ops = shell_chaining_operators(trimmed);
+    let has_chaining = !chaining_ops.is_empty();
     let is_pure_readonly = has_read_search
         && !has_delete
         && !has_system
@@ -901,6 +1163,9 @@ fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
 
     let summary = if is_pure_readonly {
         impact_tags.push("👁 Nur lesend".to_string());
+        if has_chaining {
+            impact_tags.push(format!("🔗 Verketteter Befehl ({})", chaining_ops.join(" ")));
+        }
         impact_tags.push("🔒 Kein Netzwerk erkannt".to_string());
         let is_search = contains_cmd_token(&lower, "select-string")
             || contains_cmd_token(&lower, "rg")
@@ -911,13 +1176,24 @@ fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
             || contains_cmd_token(&lower, "ls")
             || contains_cmd_token(&lower, "dir")
             || contains_cmd_token(&lower, "tree");
-        match (is_search, is_listing) {
-            (true, true) => "Durchsucht Dateien und Ordner lesend nach Textmustern und gibt Treffer auf der Konsole aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).".to_string(),
-            (true, false) => "Durchsucht Dateiinhalte lesend nach bestimmten Textmustern und zeigt Treffer an (keine Änderungen erkannt).".to_string(),
-            (false, true) => "Listet Dateien oder Verzeichnisstrukturen lesend auf (keine Änderungen erkannt).".to_string(),
-            (false, false) => "Liest Dateien oder Status-Informationen und gibt sie aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).".to_string(),
+        let base = match (is_search, is_listing) {
+            (true, true) => "Durchsucht Dateien und Ordner lesend nach Textmustern und gibt Treffer auf der Konsole aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).",
+            (true, false) => "Durchsucht Dateiinhalte lesend nach bestimmten Textmustern und zeigt Treffer an (keine Änderungen erkannt).",
+            (false, true) => "Listet Dateien oder Verzeichnisstrukturen lesend auf (keine Änderungen erkannt).",
+            (false, false) => "Liest Dateien oder Status-Informationen und gibt sie aus (keine Dateiänderungen oder Netzwerkzugriffe erkannt).",
+        };
+        if has_chaining {
+            format!(
+                "{base} Enthält Shell-Verkettung/Metazeichen ({}) und wird daher nicht automatisch als einfacher Lese-Befehl freigegeben.",
+                chaining_ops.join(", ")
+            )
+        } else {
+            base.to_string()
         }
     } else if !parts.is_empty() {
+        if has_chaining {
+            impact_tags.push(format!("🔗 Verketteter Befehl ({})", chaining_ops.join(" ")));
+        }
         if !has_network {
             impact_tags.push("🔒 Kein Netzwerk erkannt".to_string());
         }
@@ -929,6 +1205,9 @@ fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
         };
         format!("Dieser Shell-Befehl {joined}.")
     } else {
+        if has_chaining {
+            impact_tags.push(format!("🔗 Verketteter Befehl ({})", chaining_ops.join(" ")));
+        }
         impact_tags.push("💻 Shell-Befehl".to_string());
         "Führt einen lokalen Terminal-Befehl in der konfigurierten Shell aus — bitte Befehl unten vor Freigabe kurz prüfen.".to_string()
     };
@@ -937,6 +1216,7 @@ fn explain_shell_command(cmd: &str) -> ApprovalExplanation {
         summary,
         impact_tags,
         targets,
+        reasons: Vec::new(),
     }
 }
 
@@ -985,6 +1265,7 @@ pub fn explain_approval_action(
             ),
             impact_tags: vec!["🔌 Externes MCP-Tool".to_string()],
             targets,
+            reasons: Vec::new(),
         };
     }
 
@@ -993,56 +1274,81 @@ pub fn explain_approval_action(
             summary: "Erstellt oder überschreibt eine Datei auf der Festplatte (siehe Vorschau/Diff unten).".to_string(),
             impact_tags: vec!["✏ Ändert Dateien".to_string(), "🔒 Lokal".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "patch" | "edit_file" => ApprovalExplanation {
             summary: "Ändert gezielt Zeilen in einer bestehenden Datei anhand des gezeigten Diffs.".to_string(),
             impact_tags: vec!["✏ Ändert Dateien".to_string(), "🔒 Lokal".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "fs_delete" | "delete_file" => ApprovalExplanation {
             summary: "Löscht eine Datei oder ein Verzeichnis dauerhaft von der Festplatte.".to_string(),
             impact_tags: vec!["🗑 Löscht Dateien".to_string()],
             targets,
+            reasons: Vec::new(),
         },
-        "execute_code" | "code_exec" => ApprovalExplanation {
-            summary: "Führt erzeugten Programmcode lokal in der Sandbox/Laufzeitumgebung aus.".to_string(),
-            impact_tags: vec!["⚙ Führt Skript aus".to_string()],
-            targets,
-        },
+        "execute_code" | "code_exec" => {
+            let code_str = details
+                .and_then(|d| d.get("code"))
+                .and_then(|c| c.as_str())
+                .unwrap_or(input_summary);
+            let mut tags = vec!["⚙ Führt Skript aus".to_string()];
+            if python_code_mutating_or_exec_kind(code_str) == Some("subprocess") {
+                tags.push("⚠ System/Prozess".to_string());
+            } else if python_code_mutating_or_exec_kind(code_str) == Some("delete") {
+                tags.push("🗑 Löscht Dateien/Daten".to_string());
+            } else if python_code_mutating_or_exec_kind(code_str) == Some("file_write") {
+                tags.push("✏ Ändert Dateien".to_string());
+            }
+            ApprovalExplanation {
+                summary: "Führt erzeugten Python-Code lokal im Session-Kernel aus.".to_string(),
+                impact_tags: tags,
+                targets,
+                reasons: Vec::new(),
+            }
+        }
         "computer_use" => ApprovalExplanation {
             summary: "Steuert Maus, Tastatur oder Fenster direkt auf deinem Desktop.".to_string(),
             impact_tags: vec!["🖥 Desktop-Steuerung".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "browser_exec" | "cloud_browser" => ApprovalExplanation {
             summary: "Führt eine Webbrowser-Aktion aus (Seitenaufruf, Klick oder Formulareingabe).".to_string(),
             impact_tags: vec!["🌐 Browser/Netzwerk".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "browser_vault" => ApprovalExplanation {
             summary: "Greift auf gespeicherte Zugangsdaten oder Secrets im Browser-Vault zu.".to_string(),
             impact_tags: vec!["🔑 Zugangsdaten".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "email_send" | "send_message" | "sms_send" | "discord_admin" => ApprovalExplanation {
             summary: "Sendet eine Nachricht oder führt eine Verwaltungsaktion über einen externen Dienst aus.".to_string(),
             impact_tags: vec!["🌐 Externe Kommunikation".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "process_manage" => ApprovalExplanation {
             summary: "Steuert, beendet oder verwaltet einen laufenden Hintergrundprozess.".to_string(),
             impact_tags: vec!["⚠ System/Prozess".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "delegate_task" | "subagent" => ApprovalExplanation {
             summary: "Delegiert eine Teilaufgabe an einen eigenständigen Subagenten.".to_string(),
             impact_tags: vec!["🤖 Subagent".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         "memory" => ApprovalExplanation {
             summary: "Speichert, aktualisiert oder entfernt Einträge im dauerhaften Agenten-Gedächtnis.".to_string(),
             impact_tags: vec!["🧠 Gedächtnis".to_string()],
             targets,
+            reasons: Vec::new(),
         },
         _ => ApprovalExplanation {
             summary: format!(
@@ -1050,8 +1356,219 @@ pub fn explain_approval_action(
             ),
             impact_tags: vec!["🛠 Tool-Aufruf".to_string()],
             targets,
+            reasons: Vec::new(),
         },
     }
+}
+
+/// Erweitert `explain_approval_action` um konkrete, transparente Begründungen (`reasons`),
+/// **warum** die Freigabe ausgelöst wurde und **warum** die Aktion als `Mutating` oder `Dangerous`
+/// eingestuft wurde (inkl. Regel-/Muster-Treffer, Live-PC-Lease, RH-001 Manual-Floor, Shell-Verkettung).
+pub fn explain_approval_action_with_risk(
+    tool_name: &str,
+    input_summary: &str,
+    risk: RiskLevel,
+    details: Option<&Value>,
+) -> ApprovalExplanation {
+    let mut exp = explain_approval_action(tool_name, input_summary, details);
+    let mut reasons: Vec<String> = Vec::new();
+    let mut push_reason = |msg: String| {
+        let trimmed = msg.trim().to_string();
+        if !trimmed.is_empty() && !reasons.iter().any(|r| r == &trimmed) {
+            reasons.push(trimmed);
+        }
+    };
+
+    // 1. Auslöser aus dem Policy-/Approval-Kontext (`details`)
+    if let Some(d) = details {
+        let is_live_host = d.get("live_host").and_then(Value::as_bool) == Some(true);
+        let is_live_lease = d.get("live_lease_active").and_then(Value::as_bool) == Some(true);
+        let floor = d
+            .get("elevated_floor_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_live_host {
+            push_reason(
+                "Livesystem-Anfrage (`execution_target: live_host`): läuft außerhalb der Sandbox direkt auf deinem PC und erfordert immer eine einmalige Bestätigung."
+                    .to_string(),
+            );
+        }
+        match floor {
+            "session_live_host_lease" => {
+                let rem_hint = d
+                    .get("live_lease_remaining_secs")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| s > 0)
+                    .map(|s| format!(" (noch {}:{:02} Min.)", s / 60, s % 60))
+                    .unwrap_or_default();
+                push_reason(format!(
+                    "Aktiver Live-PC-Lease{rem_hint}: Befehle laufen auf dem echten Host-PC — RH-001 erzwingt weiterhin manuelle Freigabe je Befehl (auch wenn 1-Shot-Anfragen auf „Aus“ stehen)."
+                ));
+            }
+            "windows_os_unisolated_shell" => {
+                push_reason(
+                    "Windows-OS-Backend ohne Container-Isolation (RH-001 Manual-Floor): Nicht-triviale Shell-/Prozessbefehle erfordern unter `sandbox_backend=os` manuelle Freigabe."
+                        .to_string(),
+                );
+            }
+            "windows_os_unisolated_code" => {
+                push_reason(
+                    "Windows-OS-Backend ohne Container-Isolation (RH-001 Manual-Floor): Python-Code mit Prozess- oder Schreibzugriff (bzw. im Strict-Profil) erfordert manuelle Freigabe."
+                        .to_string(),
+                );
+            }
+            "computer_use_mutating" => {
+                push_reason(
+                    "Desktop-Steuerung (`computer_use`): Klick-/Tastatureingaben auf deinem Bildschirm erfordern aus Sicherheitsgründen manuelle Freigabe."
+                        .to_string(),
+                );
+            }
+            "remote_execution_backend" => {
+                push_reason(
+                    "Remote-Ausführungs-Backend (SSH/Modal/Daytona/Vercel): Befehle auf entfernten Systemen erfordern manuelle Freigabe."
+                        .to_string(),
+                );
+            }
+            "cloud_browser_remote" => {
+                push_reason(
+                    "Externes Cloud-Browser-Backend aktiv: Browser-Aktionen erfordern manuelle Freigabe."
+                        .to_string(),
+                );
+            }
+            _ if is_live_lease => {
+                push_reason(
+                    "Aktiver Live-PC-Lease: RH-001 erzwingt manuelle Bestätigung pro Befehl auf dem echten PC."
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+
+        if let Some(mode) = d.get("approval_mode").and_then(Value::as_str)
+            && mode == "manual"
+            && floor.is_empty()
+            && !is_live_host
+        {
+            push_reason(
+                "Freigabemodus „Immer fragen“ (manual) ist aktiv — alle verändernden Aktionen werden vorab bestätigt."
+                    .to_string(),
+            );
+        }
+        if d.get("auto_approve_readonly").and_then(Value::as_bool) == Some(false)
+            && risk == RiskLevel::Safe
+        {
+            push_reason(
+                "Einstellung „Nur-Lesen automatisch freigeben“ (`auto_approve_readonly`) ist deaktiviert."
+                    .to_string(),
+            );
+        }
+        if d.get("security_profile").and_then(Value::as_str) == Some("strict") {
+            push_reason(
+                "Sicherheitsprofil `strict` ist aktiv (keine stillen Allowlist-/Whitelist-Ausnahmen)."
+                    .to_string(),
+            );
+        }
+        if let Some(extra) = d.get("approval_reasons").and_then(Value::as_array) {
+            for item in extra {
+                if let Some(s) = item.as_str() {
+                    push_reason(s.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Konkrete Risikoeinstufung (WARUM als Dangerous / Mutating eingestuft?)
+    let tool_lower = tool_name.trim().to_ascii_lowercase();
+    let is_shell = matches!(
+        tool_lower.as_str(),
+        "terminal_exec" | "terminal" | "execute_command" | "shell" | "run_command" | "run_shell"
+    ) || details
+        .and_then(|d| d.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("command");
+
+    if is_shell {
+        let cmd = details
+            .and_then(|d| d.get("cmd"))
+            .and_then(|c| c.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(input_summary);
+        if risk == RiskLevel::Dangerous {
+            if let Some(reason) = dangerous_command_reason(cmd) {
+                push_reason(format!("Als kritisch (Dangerous) eingestuft: {reason}."));
+            } else {
+                push_reason(
+                    "Als kritisch (Dangerous) eingestuft: Potenziell destruktiver oder privilegierter Shell-Befehl."
+                        .to_string(),
+                );
+            }
+        }
+        let ops = shell_chaining_operators(cmd);
+        if !ops.is_empty() {
+            push_reason(format!(
+                "Shell-Verkettung/Metazeichen erkannt ({}): Verkettete Befehle gelten sicherheitshalber nicht als einfacher Read-Only-Aufruf und werden als verändernd (Mutating) eingestuft.",
+                ops.join(", ")
+            ));
+        } else if risk == RiskLevel::Mutating && !crate::AgentLoop::check_read_only(cmd) {
+            push_reason(
+                "Als verändernd (Mutating) eingestuft: Befehl steht nicht auf der strengen Read-Only-Liste und kann Dateien oder Systemzustand beeinflussen."
+                    .to_string(),
+            );
+        }
+    } else if matches!(tool_lower.as_str(), "fs_write" | "patch" | "write_file" | "edit_file") {
+        if risk == RiskLevel::Dangerous {
+            push_reason(
+                "Als kritisch (Dangerous) eingestuft: Schreibzugriff auf eine geschützte Agent-Instruktionsdatei (AGENTS.md / CLAUDE.md / SOUL.md)."
+                    .to_string(),
+            );
+        } else {
+            push_reason(
+                "Als verändernd (Mutating) eingestuft: Erstellt oder überschreibt eine Datei im Dateisystem."
+                    .to_string(),
+            );
+        }
+    } else if matches!(tool_lower.as_str(), "execute_code" | "code_exec") {
+        let code = details
+            .and_then(|d| d.get("code"))
+            .and_then(|c| c.as_str())
+            .unwrap_or(input_summary);
+        let py_reasons = inspect_python_code_risk_reasons(code);
+        if py_reasons.is_empty() {
+            push_reason(
+                "Python-Code läuft im lokalen Session-Kernel und kann Dateien sowie Systemzustand verändern."
+                    .to_string(),
+            );
+        } else {
+            for r in py_reasons {
+                push_reason(r);
+            }
+        }
+    } else if matches!(tool_lower.as_str(), "email_send" | "sms_send") {
+        push_reason(
+            "Als kritisch (Dangerous) eingestuft: Irreversibler Außenkontakt (Versand von E-Mail oder SMS)."
+                .to_string(),
+        );
+    } else if tool_name.starts_with("mcp__") {
+        push_reason(
+            "Externer MCP-Tool-Aufruf kann Seiteneffekte außerhalb der eingebauten Guardrails auslösen."
+                .to_string(),
+        );
+    } else if risk == RiskLevel::Dangerous {
+        push_reason(
+            "Als kritisch (Dangerous) eingestuft: Aktion hat weitreichende oder nicht umkehrbare Auswirkungen."
+                .to_string(),
+        );
+    }
+    drop(push_reason);
+    if risk == RiskLevel::Mutating && reasons.is_empty() {
+        reasons.push(
+            "Als verändernd (Mutating) eingestuft: Aktion verändert Zustand, Dateien oder Prozesse."
+                .to_string(),
+        );
+    }
+
+    exp.reasons = reasons;
+    exp
 }
 
 struct PendingApproval {
@@ -1346,6 +1863,7 @@ pub(crate) fn pending_approvals() -> Vec<Value> {
                 "explanation": p.explanation.summary,
                 "impact_tags": p.explanation.impact_tags,
                 "targets": p.explanation.targets,
+                "reasons": p.explanation.reasons,
                 "details": p.details,
             })
         })
@@ -1432,6 +1950,7 @@ pub fn pending_approvals_for_session(session_id: &str) -> Vec<Value> {
                 "explanation": p.explanation.summary,
                 "impact_tags": p.explanation.impact_tags,
                 "targets": p.explanation.targets,
+                "reasons": p.explanation.reasons,
                 "details": p.details,
             })
         })
@@ -1518,7 +2037,8 @@ pub async fn request_approval_with_details(
 ) -> Option<ApprovalDecision> {
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
-    let explanation = explain_approval_action(tool_name, input_summary, details.as_ref());
+    let explanation =
+        explain_approval_action_with_risk(tool_name, input_summary, risk, details.as_ref());
 
     {
         let mut guard = approval_lock(&APPROVAL_PENDING);
@@ -1547,6 +2067,7 @@ pub async fn request_approval_with_details(
         "explanation": explanation.summary,
         "impact_tags": explanation.impact_tags,
         "targets": explanation.targets,
+        "reasons": explanation.reasons,
         "details": details,
         "timestamp": chrono::Utc::now().to_rfc3339()
     }));
@@ -2309,5 +2830,146 @@ mod tests {
         let (csv3, added3) = append_command_allowlist(&csv1, "bad,entry");
         assert!(!added3);
         assert_eq!(csv3, csv1);
+    }
+
+    #[test]
+    fn v053_explain_approval_with_risk_explains_chained_readonly_and_live_lease() {
+        let cmd = "cd /d/mycode/TLCustom/Avcii/avci-merged && cat build_output.txt | head -50";
+        let details = json!({
+            "kind": "command",
+            "cmd": cmd,
+            "elevated_floor_reason": "session_live_host_lease",
+            "live_lease_active": true,
+            "live_lease_remaining_secs": 3480,
+            "approval_mode": "manual",
+            "security_profile": "standard"
+        });
+        let exp = explain_approval_action_with_risk(
+            "terminal_exec",
+            cmd,
+            RiskLevel::Mutating,
+            Some(&details),
+        );
+        assert!(
+            exp.impact_tags.iter().any(|t| t.contains("Verketteter Befehl")),
+            "chained read-only command must carry explicit chaining tag: {:?}",
+            exp.impact_tags
+        );
+        assert!(
+            exp.reasons.iter().any(|r| r.contains("Live-PC-Lease") && r.contains("RH-001")),
+            "reasons must explain active Live-PC-Lease RH-001 floor: {:?}",
+            exp.reasons
+        );
+        assert!(
+            exp.reasons.iter().any(|r| r.contains("&&") && r.contains('|')),
+            "reasons must explain shell chaining operators: {:?}",
+            exp.reasons
+        );
+    }
+
+    #[test]
+    fn v053_dangerous_command_reason_names_exact_pattern_and_obfuscation() {
+        let r_rm = dangerous_command_reason("rm -rf /tmp/foo").expect("rm -rf is dangerous");
+        assert!(r_rm.contains("Rekursives Löschen"), "{r_rm}");
+
+        let r_push =
+            dangerous_command_reason("git push origin main --force").expect("force push dangerous");
+        assert!(r_push.contains("Git-Push"), "{r_push}");
+
+        let r_enc = dangerous_command_reason("powershell -enc SQBFAFgAIAAoACkA")
+            .expect("encoded powershell dangerous");
+        assert!(r_enc.contains("EncodedCommand"), "{r_enc}");
+
+        let exp_agents = explain_approval_action_with_risk(
+            "fs_write",
+            "AGENTS.md",
+            RiskLevel::Dangerous,
+            Some(&json!({"kind": "write", "path": "AGENTS.md"})),
+        );
+        assert!(
+            exp_agents
+                .reasons
+                .iter()
+                .any(|r| r.contains("Instruktionsdatei") && r.contains("AGENTS.md")),
+            "AGENTS.md write must explain why it is Dangerous: {:?}",
+            exp_agents.reasons
+        );
+    }
+
+    #[test]
+    fn v053_python_code_risk_inspection_windows_floor_and_permission_classifier() {
+        assert_eq!(
+            python_code_mutating_or_exec_kind("import subprocess; subprocess.run(['pwsh'])"),
+            Some("subprocess")
+        );
+        assert_eq!(
+            python_code_mutating_or_exec_kind("open('a.txt', 'w').write('x')"),
+            Some("file_write")
+        );
+        assert_eq!(python_code_mutating_or_exec_kind("print(1 + 41)"), None);
+
+        let mut cfg = std::collections::HashMap::new();
+        cfg.insert("permissions.sandbox_backend".to_string(), "os".to_string());
+        assert_eq!(
+            crate::requires_windows_os_shell_manual_floor(
+                "execute_code",
+                &json!({"code": "import subprocess; subprocess.run(['ls'])"}),
+                &cfg
+            ),
+            Some("windows_os_unisolated_code")
+        );
+        assert_eq!(
+            crate::requires_windows_os_shell_manual_floor(
+                "execute_code",
+                &json!({"code": "print(1 + 41)"}),
+                &cfg
+            ),
+            None
+        );
+        cfg.insert("security.profile".to_string(), "strict".to_string());
+        assert_eq!(
+            crate::requires_windows_os_shell_manual_floor(
+                "execute_code",
+                &json!({"code": "print(1 + 41)"}),
+                &cfg
+            ),
+            Some("windows_os_unisolated_code")
+        );
+
+        assert_eq!(
+            crate::classify_permission_block(
+                "terminal_exec",
+                "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert."
+            ),
+            Some(crate::PermissionBlockKind::LiveHostDisabled)
+        );
+        assert_eq!(
+            crate::classify_permission_block(
+                "terminal_exec",
+                "Fehler: Fail-Closed (RH-001/RH-007): Windows-Standardmodus 'os' bietet im Strict-Profil keine Isolation."
+            ),
+            Some(crate::PermissionBlockKind::StrictSandboxBackend)
+        );
+        assert_eq!(
+            crate::classify_permission_block(
+                "mcp__filesystem__read_text_file",
+                r#"{"error":"Access denied - path outside allowed directories: D:\\proj not in C:\\bin"}"#
+            ),
+            Some(crate::PermissionBlockKind::PathOrWorkspace)
+        );
+        assert_eq!(
+            crate::classify_permission_block(
+                "execute_code",
+                "[Fehler] Traceback: FileNotFoundError: foo.txt"
+            ),
+            None
+        );
+        assert_eq!(
+            crate::classify_permission_block(
+                "terminal_exec",
+                "Aktion abgelehnt: Der Nutzer hat die Freigabe verweigert."
+            ),
+            None
+        );
     }
 }

@@ -78,6 +78,24 @@ pub fn requires_windows_os_shell_manual_floor(
                 Some("windows_os_unisolated_shell")
             }
         }
+        "execute_code" | "code_exec" => {
+            let code = parsed_args
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if code.is_empty() {
+                return None;
+            }
+            let is_strict = configs
+                .get("security.profile")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+            if is_strict || approval::python_code_mutating_or_exec_kind(code).is_some() {
+                Some("windows_os_unisolated_code")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -128,6 +146,12 @@ pub fn requires_elevated_manual_floor(
                     return Some("remote_execution_backend");
                 }
             }
+            if cfg!(windows) {
+                return requires_windows_os_shell_manual_floor(tool_name, parsed_args, configs);
+            }
+            None
+        }
+        "execute_code" | "code_exec" => {
             if cfg!(windows) {
                 return requires_windows_os_shell_manual_floor(tool_name, parsed_args, configs);
             }
@@ -388,7 +412,7 @@ async fn execute_tool_guarded_inner(
         && args["execution_target"]
             .as_str()
             .is_some_and(|v| v.eq_ignore_ascii_case("live_host"));
-    let live_host_state = if name == "terminal_exec" {
+    let live_host_state = if matches!(name, "terminal_exec" | "execute_code") {
         hermes_state::sync_scope_profile_db(Arc::clone(db), || {
             approval::live_lease_status(session_id)
         })
@@ -430,6 +454,22 @@ async fn execute_tool_guarded_inner(
     let is_strict_profile = all_configs
         .get("security.profile")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    let approval_trigger_ctx = ApprovalTriggerContext {
+        elevated_floor_reason,
+        live_lease_active: live_host_state.lease_active,
+        live_lease_remaining_secs: live_host_state.remaining_secs,
+        approval_mode: match parsed_mode {
+            approval::ApprovalMode::Manual => "manual",
+            approval::ApprovalMode::Smart => "smart",
+            approval::ApprovalMode::Auto => "auto",
+        },
+        security_profile: if is_strict_profile {
+            "strict"
+        } else {
+            "standard"
+        },
+        auto_approve_readonly: guardrails.auto_approve_readonly,
+    };
 
     // WP-0.1 Guardrails: destruktive Blockade + Pfad-/URL-Guards vor der Ausführung.
     // Im Modus „Smart Approval" (!effective_yolo && is_smart_mode) mit aktiver Desktop-UI werden
@@ -462,6 +502,25 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
             }
+        }
+    } else if name == "execute_code" {
+        let code = args["code"].as_str().unwrap_or("");
+        if let Some(reason) = guardrails.command_blocked_path_reason(code) {
+            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+            return (name.to_string(), reason);
+        }
+        if is_strict_profile
+            && cfg!(windows)
+            && !live_host_state.lease_active
+            && matches!(
+                hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs),
+                hermes_tools::sandbox::SandboxBackend::Os
+            )
+            && approval::python_code_mutating_or_exec_kind(code) == Some("subprocess")
+        {
+            let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows-`os` ohne isoliertes Sandbox-Backend keine externen Systemprozesse (`subprocess`/`os.system`) starten. Bitte frage zuerst den Nutzer, ob `permissions.sandbox_backend` auf `wsl_bwrap`/`docker` gestellt oder ein Live-PC-Lease aktiviert werden soll.".to_string();
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
         }
     } else if matches!(name, "fs_write" | "patch") {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
@@ -700,6 +759,7 @@ async fn execute_tool_guarded_inner(
                     &args,
                     risk,
                     approval_timeout_secs,
+                    &approval_trigger_ctx,
                 )
                 .await
                 {
@@ -729,6 +789,7 @@ async fn execute_tool_guarded_inner(
                 &args,
                 approval::RiskLevel::Safe,
                 approval_timeout_secs,
+                &approval_trigger_ctx,
             )
             .await
         {
@@ -759,6 +820,7 @@ async fn execute_tool_guarded_inner(
                 &args,
                 risk,
                 approval_timeout_secs,
+                &approval_trigger_ctx,
             )
             .await
         {

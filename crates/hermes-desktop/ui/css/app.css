@@ -5290,6 +5290,28 @@ body.theme-light .todo-item-desc {
     color: #fbbf24;
     border: 1px solid rgba(245, 158, 11, 0.4);
 }
+.pending-risk-badge.risk-safe {
+    background: rgba(34, 197, 94, 0.16);
+    color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.approval-live-banner {
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 0.28rem 0.55rem;
+    border-radius: 6px;
+    margin-bottom: 0.25rem;
+}
+.approval-live-banner.is-oneshot {
+    color: #fecaca;
+    background: rgba(239, 68, 68, 0.28);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+}
+.approval-live-banner.is-lease {
+    color: #fde68a;
+    background: rgba(217, 119, 6, 0.24);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+}
 .approval-explanation-box {
     background: rgba(56, 189, 248, 0.08);
     border: 1px solid rgba(56, 189, 248, 0.28);
@@ -5297,13 +5319,42 @@ body.theme-light .todo-item-desc {
     padding: 0.45rem 0.65rem;
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 0.38rem;
     font-size: 0.78rem;
     line-height: 1.42;
     color: #e2e8f0;
 }
 .approval-explanation-text strong {
     color: #7dd3fc;
+}
+.approval-reasons-box {
+    background: rgba(245, 158, 11, 0.11);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    border-radius: 6px;
+    padding: 0.38rem 0.55rem;
+    color: #fef3c7;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+.approval-reasons-box.is-danger {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fee2e2;
+}
+.approval-reasons-title {
+    font-weight: 700;
+    margin-bottom: 0.2rem;
+    color: #fcd34d;
+}
+.approval-reasons-box.is-danger .approval-reasons-title {
+    color: #fca5a5;
+}
+.approval-reasons-list {
+    margin: 0;
+    padding-left: 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.16rem;
 }
 .approval-impact-tags {
     display: flex;
@@ -5356,6 +5407,16 @@ body.theme-light .todo-item-desc {
     border: 1px solid rgba(148, 163, 184, 0.22);
     color: #cbd5e1;
 }
+body.theme-light .approval-live-banner.is-oneshot {
+    background: #fee2e2;
+    color: #991b1b;
+    border-color: #fca5a5;
+}
+body.theme-light .approval-live-banner.is-lease {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: #f59e0b;
+}
 body.theme-light .approval-explanation-box {
     background: #f0f9ff;
     border-color: #bae6fd;
@@ -5363,6 +5424,37 @@ body.theme-light .approval-explanation-box {
 }
 body.theme-light .approval-explanation-text strong {
     color: #0369a1;
+}
+body.theme-light .approval-reasons-box {
+    background: #fffbeb;
+    border-color: #f59e0b;
+    color: #78350f;
+}
+body.theme-light .approval-reasons-title {
+    color: #92400e;
+}
+body.theme-light .approval-reasons-box.is-danger {
+    background: #fef2f2;
+    border-color: #ef4444;
+    color: #7f1d1d;
+}
+body.theme-light .approval-reasons-box.is-danger .approval-reasons-title {
+    color: #991b1b;
+}
+body.theme-light .pending-risk-badge.risk-mutating {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: #f59e0b;
+}
+body.theme-light .pending-risk-badge.risk-dangerous {
+    background: #fee2e2;
+    color: #991b1b;
+    border-color: #ef4444;
+}
+body.theme-light .pending-risk-badge.risk-safe {
+    background: #dcfce7;
+    color: #166534;
+    border-color: #86efac;
 }
 body.theme-light .approval-impact-tag.tag-safe {
     background: #dcfce7;
@@ -5398,6 +5490,21 @@ body.theme-light .inline-approval-cmd,
 body.theme-light .approval-diff-preview {
     background: #ffffff;
     color: #0f172a;
+    border-color: #cbd5e1;
+}
+body.theme-light .approval-diff-line {
+    color: #0f172a;
+}
+body.theme-light .approval-diff-meta {
+    color: #0369a1;
+}
+body.theme-light .approval-diff-add {
+    background: #dcfce7;
+    color: #166534;
+}
+body.theme-light .approval-diff-del {
+    background: #fee2e2;
+    color: #991b1b;
 }
 .h-inline-clarify-bar {
     max-width: var(--chat-content-max-width, 100%);

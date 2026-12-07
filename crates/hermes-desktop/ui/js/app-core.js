@@ -1743,17 +1743,6 @@
                             `<span class="msg-meta-pill" title="${escapeHtml(titleTok)}">🪙 ${formatCompactTok(pt)} in / ${formatCompactTok(ct)} out · ${formatCompactTok(tt)} tok</span>`
                         );
                     }
-                } else if (ctx && ctx.isLastAssistant && ctx.sessionId && window.HermesStatusMetrics && typeof window.HermesStatusMetrics.getSessionUsage === 'function') {
-                    const su = window.HermesStatusMetrics.getSessionUsage(ctx.sessionId);
-                    if (su && Number(su.total_tokens || 0) > 0) {
-                        const inTok = Number(su.input_tokens || 0);
-                        const outTok = Number(su.output_tokens || 0);
-                        const totTok = Number(su.total_tokens || (inTok + outTok));
-                        const titleSes = `Session-Token gesamt: ${inTok.toLocaleString('de-DE')} Input + ${outTok.toLocaleString('de-DE')} Output = ${totTok.toLocaleString('de-DE')}`;
-                        parts.push(
-                            `<span class="msg-meta-pill" title="${escapeHtml(titleSes)}">🪙 Session: ${formatCompactTok(inTok)} in / ${formatCompactTok(outTok)} out · ${formatCompactTok(totTok)} tok</span>`
-                        );
-                    }
                 }
                 if (u && Number(u.tps || 0) > 0) {
                     parts.push(`<span class="msg-meta-pill" title="Generierungsgeschwindigkeit">⚡ ${Number(u.tps).toFixed(1)} tok/s</span>`);
@@ -1933,20 +1922,29 @@
             const showRCfg = window.__configCache ? window.__configCache['display.show_reasoning'] : undefined;
             const hideReasoningStyle = (showRCfg === false || showRCfg === 'false') ? ' style="display:none;"' : '';
 
+            const isMsgStillRunning = Boolean(m && m.streaming)
+                || Boolean(ctx && ctx.isLastAssistant && ctx.sessionId && typeof isSessionTurnRunning === 'function' && isSessionTurnRunning(ctx.sessionId));
+            const trTool = (key, fb) => (typeof t === 'function' ? t(key, fb) : fb);
+
             const renderToolCardHtml = (tc, tcIdx, isSoloInStep, autoOpenSolo) => {
                 const done = tc.output !== null && tc.output !== undefined;
+                const abortedNoOutput = !done && !isMsgStillRunning;
                 const failed = done && isToolOutputError(tc.output);
-                const prog = !done && tc.progress ? tc.progress : null;
+                const prog = (!done && isMsgStillRunning && tc.progress) ? tc.progress : null;
                 const statusText = done
                     ? (failed ? '⚠️ Fehlgeschlagen' : 'Erfolgreich')
-                    : prog
-                      ? ('⏳ ' + escapeHtml(prog.status || 'Läuft…') + (typeof prog.percent === 'number' ? ' (' + prog.percent + '%)' : ''))
-                      : '⏳ Läuft…';
-                const statusColor = !done ? '#f59e0b' : (failed ? '#f87171' : 'var(--success)');
+                    : abortedNoOutput
+                      ? escapeHtml(trTool('tool_status_aborted', '⏹ Abgebrochen'))
+                      : prog
+                        ? ('⏳ ' + escapeHtml(prog.status || 'Läuft…') + (typeof prog.percent === 'number' ? ' (' + prog.percent + '%)' : ''))
+                        : '⏳ Läuft…';
+                const statusColor = done
+                    ? (failed ? '#f87171' : 'var(--success)')
+                    : (abortedNoOutput ? '#94a3b8' : '#f59e0b');
                 const progressHtml = prog
                     ? `<div class="tool-card-progress">${escapeHtml(prog.status || 'Läuft…')}${typeof prog.percent === 'number' ? ' · ' + prog.percent + '%' : ''}</div>`
                     : '';
-                const tcOpenAttr = (!done || failed || (autoOpenSolo && isSoloInStep)) ? ' open' : '';
+                const tcOpenAttr = ((!done && isMsgStillRunning) || failed || (autoOpenSolo && isSoloInStep)) ? ' open' : '';
                 let previewRaw = '';
                 if (tc.args_summary) {
                     previewRaw = formatToolArgsPreview(tc.name, tc.args_summary);
@@ -1969,6 +1967,11 @@
                             <button type="button" class="btn-outline" style="font-size:0.71rem; padding:2px 8px; border-color:rgba(239,68,68,0.45); color:#fca5a5;" data-live-cmd="${escapeHtml(rawLiveCmd)}" data-on-click="promoteSandboxCmdToLiveHost(this.dataset.liveCmd)">▶ Auf Live-PC ausführen</button>
                        </div>`
                     : '';
+                const bodyOutputHtml = done
+                    ? escapeHtml(tc.output)
+                    : abortedNoOutput
+                      ? `<em style="color:#64748b;">${escapeHtml(trTool('tool_body_aborted', 'Abgebrochen / kein Ergebnis (Turn beendet).'))}</em>`
+                      : '<em style="color:#64748b;">Wird ausgeführt…</em>';
                 return `
                     <details class="tool-card tool-card-details" data-tc-idx="${tcIdx}"${tcOpenAttr}>
                         <summary class="tool-card-header">
@@ -1979,7 +1982,7 @@
                             </span>
                             <span style="font-size:0.7rem; color:${statusColor}; flex-shrink:0;">${statusText}</span>
                         </summary>
-                        <div class="tool-card-body">${argsBlockHtml}${done ? escapeHtml(tc.output) : '<em style="color:#64748b;">Wird ausgeführt…</em>'}${progressHtml}${livePromoteBtn}</div>
+                        <div class="tool-card-body">${argsBlockHtml}${bodyOutputHtml}${progressHtml}${livePromoteBtn}</div>
                     </details>
                 `;
             };
@@ -2000,7 +2003,9 @@
                     return cardsHtml;
                 }
                 const tcTotal = regularBatch.length;
-                const tcRunning = regularBatch.filter(tc => tc.output === null || tc.output === undefined).length;
+                const tcIncomplete = regularBatch.filter(tc => tc.output === null || tc.output === undefined).length;
+                const tcRunning = isMsgStillRunning ? tcIncomplete : 0;
+                const tcAborted = isMsgStillRunning ? 0 : tcIncomplete;
                 const toolOpenAttr = (tcRunning > 0 || (m.streaming && !hasAnswerText)) ? ' open' : '';
                 const countsMap = {};
                 regularBatch.forEach(tc => {
@@ -2016,9 +2021,11 @@
                     : '';
                 const statusBadge = tcRunning > 0
                     ? `<span style="margin-left:auto; font-size:0.68rem; color:#f59e0b;">⏳ ${tcRunning} aktiv…</span>`
-                    : (failedInBatch > 0
-                        ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${failedInBatch} fehlgeschlagen · ${tcTotal} gesamt</span>`
-                        : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`);
+                    : (tcAborted > 0
+                        ? `<span style="margin-left:auto; font-size:0.68rem; color:#94a3b8;">⏹ ${tcAborted} abgebrochen · ${tcTotal} gesamt</span>`
+                        : (failedInBatch > 0
+                            ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${failedInBatch} fehlgeschlagen · ${tcTotal} gesamt</span>`
+                            : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`));
                 const toggleAllBtn = tcTotal > 1
                     ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" data-on-click="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
                     : '';
@@ -2179,7 +2186,9 @@
                 if (toolCardsHtml) {
                     if (groupTools) {
                         const tcTotal = regularToolCalls.length;
-                        const tcRunning = regularToolCalls.filter(tc => tc.output === null || tc.output === undefined).length;
+                        const tcIncomplete = regularToolCalls.filter(tc => tc.output === null || tc.output === undefined).length;
+                        const tcRunning = isMsgStillRunning ? tcIncomplete : 0;
+                        const tcAborted = isMsgStillRunning ? 0 : tcIncomplete;
                         const toolOpenAttr = (tcRunning > 0 || (m.streaming && !(m.text && m.text.trim()))) ? ' open' : '';
                         const countsMap = {};
                         regularToolCalls.forEach(tc => {
@@ -2195,9 +2204,11 @@
                             : '';
                         const statusBadge = tcRunning > 0
                             ? `<span style="margin-left:auto; font-size:0.68rem; color:#f59e0b;">⏳ ${tcRunning} aktiv…</span>`
-                            : (tcFailedCount > 0
-                                ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${tcFailedCount} fehlgeschlagen · ${tcTotal} gesamt</span>`
-                                : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`);
+                            : (tcAborted > 0
+                                ? `<span style="margin-left:auto; font-size:0.68rem; color:#94a3b8;">⏹ ${tcAborted} abgebrochen · ${tcTotal} gesamt</span>`
+                                : (tcFailedCount > 0
+                                    ? `<span style="margin-left:auto; font-size:0.68rem; color:#f87171;">⚠️ ${tcFailedCount} fehlgeschlagen · ${tcTotal} gesamt</span>`
+                                    : `<span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">${tcTotal} abgeschlossen</span>`));
                         const toggleAllBtn = tcTotal > 1
                             ? `<button type="button" class="tool-group-toggle-btn" title="Alle Toolcalls auf- oder zuklappen" data-on-click="event.preventDefault(); event.stopPropagation(); toggleAllToolCards(this);">Auf-/Zuklappen</button>`
                             : '';

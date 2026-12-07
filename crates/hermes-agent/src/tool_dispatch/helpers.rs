@@ -60,6 +60,119 @@ pub fn is_approval_denial_output(out: &str) -> bool {
     out.trim().starts_with("Aktion abgelehnt:")
 }
 
+/// Klassifiziert, ob eine Tool-Fehlermeldung durch eine Berechtigungs-, Sandbox-, Pfad-,
+/// Toolset- oder Policy-Grenze ausgelöst wurde (für die Berechtigungs-Feedback-Schleife).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionBlockKind {
+    LiveHostDisabled,
+    StrictSandboxBackend,
+    PathOrWorkspace,
+    ManualApprovalRequired,
+    ToolsetDisabled,
+    UrlOrNetworkBlocked,
+    DestructiveOrCredential,
+}
+
+impl PermissionBlockKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LiveHostDisabled => "live_host_disabled",
+            Self::StrictSandboxBackend => "strict_sandbox_backend",
+            Self::PathOrWorkspace => "path_or_workspace",
+            Self::ManualApprovalRequired => "manual_approval_required",
+            Self::ToolsetDisabled => "toolset_disabled",
+            Self::UrlOrNetworkBlocked => "url_or_network_blocked",
+            Self::DestructiveOrCredential => "destructive_or_credential",
+        }
+    }
+
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::LiveHostDisabled => "Live-PC-Zugriff nicht freigeschaltet",
+            Self::StrictSandboxBackend => "Sandbox-Isolation (RH-001/RH-007 Strict-Profil)",
+            Self::PathOrWorkspace => "Pfad-/Workspace-Berechtigung",
+            Self::ManualApprovalRequired => "Manuelle Freigabe erforderlich",
+            Self::ToolsetDisabled => "Tool im aktiven Toolset deaktiviert",
+            Self::UrlOrNetworkBlocked => "Netzwerk-/URL-Guardrail",
+            Self::DestructiveOrCredential => "Destruktiver Befehl / Credential-Schutz",
+        }
+    }
+}
+
+/// Erkennt Berechtigungs- und Guardrail-Blockaden (im Unterschied zu normalen Laufzeitfehlern
+/// wie `FileNotFoundError` oder expliziten Nutzer-Ablehnungen `Aktion abgelehnt:`).
+pub fn classify_permission_block(tool_name: &str, out: &str) -> Option<PermissionBlockKind> {
+    let s = out.trim();
+    if s.is_empty() || is_approval_denial_output(s) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("live-pc-anfragen")
+        || (lower.contains("execution_target") && lower.contains("live_host") && lower.contains("nicht aktiviert"))
+        || lower.contains("livesystem-ausführung erfordert")
+    {
+        return Some(PermissionBlockKind::LiveHostDisabled);
+    }
+    if lower.contains("fail-closed (rh-001")
+        || lower.contains("fail-closed (rh-007")
+        || (lower.contains("sandbox_backend") && lower.contains("fail-closed"))
+    {
+        return Some(PermissionBlockKind::StrictSandboxBackend);
+    }
+    if lower.contains("os-credential-store-schutz")
+        || lower.contains("permissions.prevent_destructive")
+    {
+        return Some(PermissionBlockKind::DestructiveOrCredential);
+    }
+    if lower.contains("ist in den einstellungen deaktiviert (toolset-toggle)")
+        || lower.contains("ist im aktiven toolset deaktiviert")
+    {
+        return Some(PermissionBlockKind::ToolsetDisabled);
+    }
+    if lower.contains("erfordert manuelle freigabe (modus 'manual')")
+        || lower.contains("freigabemodus 'immer' aktiv")
+    {
+        return Some(PermissionBlockKind::ManualApprovalRequired);
+    }
+    if s.starts_with("Pfad ist gesperrt")
+        || lower.contains("access denied - path outside allowed directories")
+        || lower.contains("außerhalb des erlaubten")
+        || lower.contains("outside allowed directories")
+        || lower.contains("permissions.blocked_paths")
+        || lower.contains("permissions.sandbox_mode")
+    {
+        return Some(PermissionBlockKind::PathOrWorkspace);
+    }
+    if (lower.contains("url") || lower.contains("domain") || lower.contains("localhost") || lower.contains("lan"))
+        && (s.starts_with("Aktion blockiert")
+            || s.starts_with("Fehler:")
+            || lower.contains("blockiert")
+            || lower.contains("allow_private_urls")
+            || lower.contains("url_domain_whitelist"))
+        && matches!(
+            tool_name,
+            "web_extract" | "web_search" | "browser_exec" | "browser_cdp" | "kanban_attach_url" | "vision_analyze"
+        )
+    {
+        return Some(PermissionBlockKind::UrlOrNetworkBlocked);
+    }
+    None
+}
+
+/// Erzeugt eine verbindliche Feedback-Direktive für das Modell, sobald eine Aktion durch eine
+/// Berechtigungsgrenze blockiert wurde (Fragen statt stiller Workarounds).
+pub fn format_permission_feedback_directive(
+    tool_name: &str,
+    kind: PermissionBlockKind,
+) -> String {
+    format!(
+        "[BERECHTIGUNGS-FEEDBACK-SCHLEIFE ({label}): `{tool_name}` wurde durch eine Berechtigungs-/Sicherheitsgrenze blockiert. \
+STOPP — probiere KEINE stillen Umgehungen über andere Tools (z. B. kein Ausweichen auf `execute_code`/`subprocess` oder fremde Pfade). \
+Erkläre dem Nutzer jetzt knapp, welche Berechtigung fehlt, und frage ihn zuerst, ob er sie freischalten/anpassen möchte oder welche sichere Alternative er bevorzugt — erst nach seiner Rückmeldung weitermachen.]",
+        label = kind.label_de()
+    )
+}
+
 pub fn is_tool_error_output(out: &str) -> bool {
     let s = out.trim();
     if s.is_empty() {
@@ -374,6 +487,13 @@ fn build_approval_details(name: &str, args: &Value) -> Option<Value> {
                 "cmd": cap_chars(cmd, 800),
             }))
         }
+        "execute_code" => {
+            let code = args["code"].as_str().unwrap_or("");
+            Some(json!({
+                "kind": "code",
+                "code": cap_chars(code, 1200),
+            }))
+        }
         _ => None,
     }
 }
@@ -427,6 +547,18 @@ pub(super) fn audit_guardrail_block(
     );
 }
 
+/// Strukturierter Policy-Kontext für Freigabe-Dialoge: erklärt der UI transparent,
+/// *welche* Sicherheitsregel die Bestätigung ausgelöst hat (statt nur „Freigabe erforderlich“).
+#[derive(Debug, Clone, Default)]
+pub(super) struct ApprovalTriggerContext {
+    pub elevated_floor_reason: Option<&'static str>,
+    pub live_lease_active: bool,
+    pub live_lease_remaining_secs: u64,
+    pub approval_mode: &'static str,
+    pub security_profile: &'static str,
+    pub auto_approve_readonly: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn request_or_reuse_approval(
     db: &Arc<StateDb>,
@@ -436,6 +568,7 @@ pub(super) async fn request_or_reuse_approval(
     args: &Value,
     risk: approval::RiskLevel,
     timeout_secs: u64,
+    trigger: &ApprovalTriggerContext,
 ) -> std::result::Result<(), String> {
     let pk = approval::pattern_key(name, input_summary);
     let cached_approved = hermes_state::sync_scope_profile_db(Arc::clone(db), || {
@@ -466,14 +599,40 @@ pub(super) async fn request_or_reuse_approval(
     } else {
         approval::suggest_allowlist_entry(name, input_summary, args, risk)
     };
-    let mut details = build_approval_details(name, args);
-    if let Some(ref cand) = allowlist_candidate {
-        let mut obj = details.unwrap_or_else(|| json!({ "kind": "command" }));
-        if let Some(map) = obj.as_object_mut() {
+    let mut details_obj = build_approval_details(name, args).unwrap_or_else(|| json!({}));
+    if let Some(map) = details_obj.as_object_mut() {
+        if let Some(ref cand) = allowlist_candidate {
             map.insert("allowlist_candidate".to_string(), json!(cand));
         }
-        details = Some(obj);
+        if let Some(floor) = trigger.elevated_floor_reason {
+            map.insert("elevated_floor_reason".to_string(), json!(floor));
+        }
+        if trigger.live_lease_active {
+            map.insert("live_lease_active".to_string(), json!(true));
+            map.insert(
+                "live_lease_remaining_secs".to_string(),
+                json!(trigger.live_lease_remaining_secs),
+            );
+        }
+        if !trigger.approval_mode.is_empty() {
+            map.insert("approval_mode".to_string(), json!(trigger.approval_mode));
+        }
+        if !trigger.security_profile.is_empty() {
+            map.insert(
+                "security_profile".to_string(),
+                json!(trigger.security_profile),
+            );
+        }
+        map.insert(
+            "auto_approve_readonly".to_string(),
+            json!(trigger.auto_approve_readonly),
+        );
     }
+    let details = if details_obj.as_object().is_some_and(|m| !m.is_empty()) {
+        Some(details_obj)
+    } else {
+        None
+    };
     match approval::request_approval_with_details(
         session_id,
         name,

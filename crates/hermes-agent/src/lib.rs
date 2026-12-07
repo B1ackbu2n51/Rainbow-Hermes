@@ -74,12 +74,15 @@ pub use prompt::{
     inject_hermes_tools_into_prompt, resolve_personality_instruction, safe_tail_lines_preview,
 };
 pub use skills_runtime::{
-    extract_skill_description, format_active_skills_prompt, primary_skills_dir,
-    resolve_active_skills, resolve_active_skills_from_roots, resolve_active_skills_with_paths,
-    resolve_active_skills_with_paths_from_roots,
+    SkillMetadata, SkillPreloadMatch, SkillPreloadPlan, collect_already_loaded_skills,
+    extract_skill_description, format_active_skills_prompt, parse_skill_metadata,
+    primary_skills_dir, resolve_active_skills, resolve_active_skills_from_roots,
+    resolve_active_skills_with_paths, resolve_active_skills_with_paths_from_roots,
+    select_and_preload_skills_for_turn,
 };
 pub use tool_dispatch::{
-    closest_tool_names, execute_tool_guarded, is_known_tool_name, is_tool_error_output,
+    PermissionBlockKind, classify_permission_block, closest_tool_names, execute_tool_guarded,
+    format_permission_feedback_directive, is_known_tool_name, is_tool_error_output,
     is_tool_failure, requires_elevated_manual_floor, requires_windows_os_shell_manual_floor,
     run_native_plugin_post_hooks, tool_batch_signature, validate_windows_unsafe_path,
 };

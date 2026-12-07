@@ -6,10 +6,12 @@ use crate::attachments::{
     text_call_to_json,
 };
 use crate::skills_runtime::{
-    format_active_skills_prompt, primary_skills_dir, resolve_active_skills_with_paths,
+    collect_already_loaded_skills, format_active_skills_prompt, primary_skills_dir,
+    resolve_active_skills_with_paths, select_and_preload_skills_for_turn,
 };
 use crate::tool_dispatch::{
-    build_step_budget_hint, execute_tool_guarded, is_approval_denial_output, is_tool_failure,
+    PermissionBlockKind, build_step_budget_hint, classify_permission_block, execute_tool_guarded,
+    format_permission_feedback_directive, is_approval_denial_output, is_tool_failure,
     tool_batch_signature,
 };
 use crate::turn_runtime::{
@@ -1758,6 +1760,89 @@ impl AgentLoop {
             }));
         }
 
+        // v0.5.3: Frühe automatische Skill-Vorauswahl & Auto-Preload (vor dem 1. LLM-Call).
+        // KV-Cache-schonend: wird ausschließlich an die aktuelle User-Nachricht in `api_messages`
+        // angehängt (verändert niemals den eingefrorenen System-Prompt oder die DB-Nachricht).
+        let auto_preload_skills_enabled = configs
+            .get("skills.auto_preload")
+            .map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                !matches!(t.as_str(), "false" | "0" | "off" | "no")
+            })
+            .unwrap_or(true);
+        let auto_preload_max = configs
+            .get("skills.auto_preload_max")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .min(5);
+        if auto_preload_skills_enabled
+            && auto_preload_max > 0
+            && !is_external_session
+            && !mentions_blocked_by_policy
+            && allowed_tools.contains("skill_view")
+            && !active_skills.is_empty()
+        {
+            let already_loaded = collect_already_loaded_skills(&api_messages);
+            let ws_hint = configs
+                .get("terminal.cwd")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let preload_plan = select_and_preload_skills_for_turn(
+                effective_prompt,
+                ws_hint,
+                &active_skills,
+                &already_loaded,
+                auto_preload_max,
+            );
+            if !preload_plan.prompt_block.is_empty() {
+                if let Some(last_user) = api_messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m["role"].as_str() == Some("user"))
+                {
+                    match &mut last_user["content"] {
+                        Value::String(s) => {
+                            if !s.is_empty() {
+                                s.push_str("\n\n");
+                            }
+                            s.push_str(&preload_plan.prompt_block);
+                        }
+                        Value::Array(arr) => {
+                            arr.push(json!({ "type": "text", "text": preload_plan.prompt_block }));
+                        }
+                        _ => {}
+                    }
+                }
+                let preloaded_names: Vec<String> = preload_plan
+                    .preloaded
+                    .iter()
+                    .map(|(m, _)| m.name.clone())
+                    .collect();
+                let recommended_names: Vec<String> = preload_plan
+                    .recommended
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                for (m, _) in &preload_plan.preloaded {
+                    emit_agent_event(json!({
+                        "type": "skill_loaded",
+                        "session_id": session_id,
+                        "name": m.name,
+                        "path": m.path.to_string_lossy(),
+                        "source": "auto_preload",
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+                emit_agent_event(json!({
+                    "type": "skills_auto_selected",
+                    "session_id": session_id,
+                    "preloaded": preloaded_names,
+                    "recommended": recommended_names,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            }
+        }
+
         // Phase 2.5: MoA-Engine — Parallel-Advisor-Queries für /moa-Turns (oder moa.enabled)
         let moa_enabled = configs
             .get("moa.enabled")
@@ -1882,6 +1967,10 @@ impl AgentLoop {
         let mut hit_stagnation = false;
         let mut force_summary_next_step = false;
         let mut budget_hint_sent = false;
+        let mut asked_permission_blocks: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut blocked_terminal_permission: Option<(PermissionBlockKind, String)> = None;
+        let mut consecutive_exec_code_syntax_errors: usize = 0;
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
         let mut seen_turn_tool_outputs: std::collections::HashMap<(String, u64), usize> =
@@ -2854,6 +2943,12 @@ impl AgentLoop {
                             let mut step_had_success = false;
                             let mut step_output_sigs: Vec<String> = Vec::new();
                             let mut step_denied_calls: Vec<(String, String, Value)> = Vec::new();
+                            let mut step_permission_blocks: Vec<(
+                                String,
+                                String,
+                                PermissionBlockKind,
+                                String,
+                            )> = Vec::new();
                             let mut last_step_tool_row_id: Option<i64> = None;
                             let step_batch_calls: Vec<(String, String, String)> = tcs
                                 .iter()
@@ -2961,6 +3056,15 @@ impl AgentLoop {
                                                         func_name.clone(),
                                                         input_summary.clone(),
                                                         parsed_args,
+                                                    ));
+                                                } else if let Some(block_kind) =
+                                                    classify_permission_block(&func_name, &output)
+                                                {
+                                                    step_permission_blocks.push((
+                                                        func_name.clone(),
+                                                        input_summary.clone(),
+                                                        block_kind,
+                                                        output.chars().take(240).collect::<String>(),
                                                     ));
                                                 }
                                             } else {
@@ -3095,19 +3199,62 @@ impl AgentLoop {
                                     "args_summary": guardrails.redact_output(&args_str).chars().take(2000).collect::<String>(),
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
-                                let (input_summary, mut output) = execute_tool_guarded(
-                                    func_name,
-                                    &args_str,
-                                    &allowed_tools,
-                                    max_bytes,
-                                    &approval_mode,
-                                    &self.db.current(),
-                                    session_id,
-                                    yolo,
-                                    approval_timeout_secs,
-                                    &guardrails,
-                                )
-                                .await;
+                                // Anti-Workaround-Guard: Wurde `terminal_exec` in diesem Turn durch eine
+                                // Berechtigungsgrenze blockiert, darf das Modell nicht stillschweigend auf
+                                // `execute_code` mit Subprozess-/Schreib-/Lösch-Operationen ausweichen.
+                                let anti_workaround_block: Option<(String, String)> = if func_name == "execute_code"
+                                    && let Some((blocked_kind, _)) = &blocked_terminal_permission
+                                {
+                                    let parsed_py = serde_json::from_str::<Value>(&args_str)
+                                        .unwrap_or_else(|_| json!({}));
+                                    let py_code = parsed_py["code"].as_str().unwrap_or("");
+                                    approval::python_code_mutating_or_exec_kind(py_code).map(|py_kind| {
+                                        let msg = format!(
+                                            "Aktion blockiert (Berechtigungs-Feedback-Schleife / Anti-Workaround): `terminal_exec` wurde in diesem Turn durch `{}` blockiert. Weiche nicht still über `execute_code` ({py_kind}) aus — halte an, erkläre dem Nutzer die fehlende Berechtigung und frage zuerst nach Freigabe oder einer gewünschten Alternative.",
+                                            blocked_kind.label_de()
+                                        );
+                                        let _ = self.db.current().record_audit_event(
+                                            Some(session_id),
+                                            "guardrail",
+                                            "anti_workaround_blocked",
+                                            Some("execute_code"),
+                                            Some("dangerous"),
+                                            &msg,
+                                        );
+                                        force_summary_next_step = true;
+                                        ("execute_code".to_string(), msg)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let (input_summary, mut output) = if let Some(pair) = anti_workaround_block {
+                                    pair
+                                } else {
+                                    execute_tool_guarded(
+                                        func_name,
+                                        &args_str,
+                                        &allowed_tools,
+                                        max_bytes,
+                                        &approval_mode,
+                                        &self.db.current(),
+                                        session_id,
+                                        yolo,
+                                        approval_timeout_secs,
+                                        &guardrails,
+                                    )
+                                    .await
+                                };
+                                if func_name == "execute_code" && output.contains("SyntaxError:") {
+                                    consecutive_exec_code_syntax_errors += 1;
+                                    if consecutive_exec_code_syntax_errors >= 2 {
+                                        output.push_str(&format!(
+                                            "\n\n[SYNTAXERROR-SCHUTZ: `execute_code` ist {}× hintereinander mit `SyntaxError` gescheitert (mögliche Token-Degeneration bei langem Kontext). Wiederhole keinen weiteren ähnlichen Python-Code — nutze stattdessen direkt native Werkzeuge (`fs_read`, `search_files`, `fs_list`, `patch`) oder empfiehl dem Nutzer eine Kontext-Kompression.]",
+                                            consecutive_exec_code_syntax_errors
+                                        ));
+                                    }
+                                } else {
+                                    consecutive_exec_code_syntax_errors = 0;
+                                }
                                 if is_tool_failure(&input_summary, &output) {
                                     step_error_sigs.push(format!(
                                         "{}::{}",
@@ -3121,6 +3268,20 @@ impl AgentLoop {
                                             func_name.to_string(),
                                             input_summary.clone(),
                                             parsed_args,
+                                        ));
+                                    } else if let Some(block_kind) =
+                                        classify_permission_block(func_name, &output)
+                                    {
+                                        let preview: String = output.chars().take(240).collect();
+                                        if func_name == "terminal_exec" {
+                                            blocked_terminal_permission =
+                                                Some((block_kind, preview.clone()));
+                                        }
+                                        step_permission_blocks.push((
+                                            func_name.to_string(),
+                                            input_summary.clone(),
+                                            block_kind,
+                                            preview,
                                         ));
                                     }
                                 } else {
@@ -3330,6 +3491,160 @@ impl AgentLoop {
                                 }
                             }
                             if hil_handled_denial {
+                                continue;
+                            }
+
+                            // v0.5.3: Berechtigungs-Feedback-Schleife — wenn ein Tool durch eine
+                            // Berechtigungs-, Sandbox-, Pfad- oder Policy-Grenze blockiert wurde,
+                            // fragt Hermes den Nutzer ZUERST (per HIL-Clarify im UI oder per harter
+                            // Rückfrage-Direktive), bevor das Modell still Workarounds ausprobiert.
+                            let mut hil_handled_permission = false;
+                            for (blocked_tool, blocked_summary, block_kind, blocked_reason) in
+                                step_permission_blocks
+                            {
+                                let dedup_key = format!("{}::{}", block_kind.key(), blocked_tool);
+                                if !asked_permission_blocks.insert(dedup_key) {
+                                    continue;
+                                }
+                                emit_agent_event(json!({
+                                    "type": "permission_feedback_triggered",
+                                    "session_id": session_id,
+                                    "tool": blocked_tool,
+                                    "kind": block_kind.key(),
+                                    "label": block_kind.label_de(),
+                                    "timestamp": chrono::Utc::now().to_rfc3339()
+                                }));
+                                let can_unlock_live_1shot = !is_external_session
+                                    && matches!(
+                                        block_kind,
+                                        PermissionBlockKind::LiveHostDisabled
+                                            | PermissionBlockKind::StrictSandboxBackend
+                                    )
+                                    && matches!(blocked_tool.as_str(), "terminal_exec" | "execute_code");
+                                let unlock_live_opt = "⚡ 1-Shot Live-PC-Anfragen für diesen Chat freischalten & Aktion vorschlagen".to_string();
+                                let ask_grant_opt = "🔑 Ich passe die Berechtigung selbst an — sag mir kurz wo, und pausiere".to_string();
+                                let propose_alt_opt = "💡 Erst sichere Alternativen vorschlagen (noch nichts ausführen)".to_string();
+                                let proceed_alt_opt = "✅ Mit sicherer Alternative innerhalb der aktuellen Berechtigungen fortfahren".to_string();
+                                let stop_opt = "⛔ Aufgabe hier stoppen & Zwischenstand melden".to_string();
+                                let mut choices: Vec<String> = Vec::new();
+                                if can_unlock_live_1shot {
+                                    choices.push(unlock_live_opt.clone());
+                                }
+                                choices.push(ask_grant_opt.clone());
+                                choices.push(propose_alt_opt.clone());
+                                choices.push(proceed_alt_opt.clone());
+                                choices.push(stop_opt.clone());
+
+                                let action_preview: String = blocked_summary.chars().take(120).collect();
+                                let reason_preview: String = blocked_reason.chars().take(180).collect();
+                                let q_val = json!([{
+                                    "question": format!(
+                                        "Berechtigung erforderlich — `{blocked_tool}` (`{action_preview}`) wurde blockiert ({}): {reason_preview}\nWie soll ich vorgehen, bevor ich etwas anderes probiere?",
+                                        block_kind.label_de()
+                                    ),
+                                    "choices": choices,
+                                    "multi_select": false
+                                }]);
+
+                                if !is_external_session
+                                    && let Ok(questions) = hermes_tools::normalize_questions(&q_val)
+                                    && let Some((answers, outcome)) =
+                                        request_hil_clarify(session_id, questions, approval_timeout_secs).await
+                                {
+                                    hil_handled_permission = true;
+                                    let picked = answers
+                                        .get("q0")
+                                        .and_then(Value::as_str)
+                                        .map(hermes_tools::clarify::strip_recommended)
+                                        .unwrap_or_default();
+                                    if outcome == "submitted" && can_unlock_live_1shot && picked == unlock_live_opt {
+                                        let db_cur = self.db.current();
+                                        let st = hermes_state::sync_scope_profile_db(
+                                            std::sync::Arc::clone(&db_cur),
+                                            || approval::set_session_live_requests(session_id, true),
+                                        );
+                                        let _ = db_cur.record_audit_event(
+                                            Some(session_id),
+                                            "live_host",
+                                            "requests_enabled_via_permission_feedback",
+                                            Some(&blocked_tool),
+                                            Some("mutating"),
+                                            &format!("1-Shot Live-PC über Berechtigungs-Feedback aktiviert ({})", block_kind.key()),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "live_lease_changed",
+                                            "session_id": session_id,
+                                            "lease_active": st.lease_active,
+                                            "remaining_secs": st.remaining_secs,
+                                            "allow_live_requests": st.allow_live_requests,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        blocked_terminal_permission = None;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat 1-Shot Live-PC-Anfragen für diesen Chat freigeschaltet. Schlage den benötigten Befehl jetzt sauber über `terminal_exec` mit `execution_target: \"live_host\"` vor (es erscheint automatisch eine rote Einmal-Bestätigung).]"
+                                        }));
+                                    } else if outcome == "submitted" && picked == ask_grant_opt {
+                                        force_summary_next_step = true;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer möchte die Berechtigung für `{blocked_tool}` ({}) selbst anpassen. Führe KEINE weiteren Tools oder Workarounds aus — erkläre kurz und konkret, welche Einstellung/welcher Ordner oder CLI-Befehl nötig ist, und pausiere.]",
+                                                block_kind.label_de()
+                                            )
+                                        }));
+                                    } else if outcome == "submitted" && picked == propose_alt_opt {
+                                        force_summary_next_step = true;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer möchte ZUERST sichere Alternativen sehen, ohne dass jetzt weitere Tools ausgeführt werden. Führe KEINE Tools aus — schlage 1–3 konkrete, sichere Alternativen innerhalb der aktuellen Berechtigungen vor und frage nach seiner Wahl.]"
+                                        }));
+                                    } else if outcome == "submitted" && picked == proceed_alt_opt {
+                                        // Erlaubt Weiterarbeit mit sicheren nativen Tools, hält Anti-Workaround
+                                        // gegen heimliche subprocess-Umgehungen aber aktiv.
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer wünscht eine sichere Alternative innerhalb der aktuellen Berechtigungen (z. B. native `fs_read`/`search_files`/`fs_list`/`patch`). Umgehe die Blockade von `{blocked_tool}` NICHT heimlich über `execute_code`/`subprocess`.]"
+                                            )
+                                        }));
+                                    } else if outcome == "submitted" && picked == stop_opt {
+                                        force_summary_next_step = true;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer möchte die Aufgabe hier stoppen. Fasse den bisherigen Stand und die fehlende Berechtigung knapp und ehrlich zusammen.]"
+                                        }));
+                                    } else {
+                                        let note = if picked.is_empty() {
+                                            format_permission_feedback_directive(&blocked_tool, block_kind)
+                                        } else {
+                                            format!(
+                                                "[BERECHTIGUNGS-FEEDBACK ({outcome}): Nutzerhinweis: `{note}`. Halte dich strikt daran und umgehe keine Berechtigungen.]",
+                                                note = picked
+                                            )
+                                        };
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": note
+                                        }));
+                                    }
+                                } else {
+                                    // Headless / CLI / kein UI-Hook: Direktive KV-Cache-freundlich ans letzte Tool-Ergebnis anhängen
+                                    let directive = format_permission_feedback_directive(&blocked_tool, block_kind);
+                                    if let Some(last_msg) = api_messages.last_mut()
+                                        && last_msg["role"].as_str() == Some("tool")
+                                        && let Some(prev_content) = last_msg["content"].as_str()
+                                    {
+                                        let combined = format!("{prev_content}\n\n{directive}");
+                                        last_msg["content"] = Value::String(combined.clone());
+                                        if let Some(row_id) = last_step_tool_row_id {
+                                            let _ = self.db.update_message_content(row_id, &combined);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            if hil_handled_permission {
                                 continue;
                             }
 

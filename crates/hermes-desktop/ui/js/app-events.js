@@ -505,22 +505,38 @@
             const summary = typeof a.explanation === "string" ? a.explanation.trim() : "";
             const tags = Array.isArray(a.impact_tags) ? a.impact_tags.filter(t => typeof t === "string" && t.trim()) : [];
             const targets = Array.isArray(a.targets) ? a.targets.filter(t => typeof t === "string" && t.trim()) : [];
-            if (!summary && tags.length === 0 && targets.length === 0) return "";
+            const rawReasons = Array.isArray(a.reasons)
+                ? a.reasons
+                : (a.details && Array.isArray(a.details.approval_reasons) ? a.details.approval_reasons : []);
+            const reasons = rawReasons.filter(r => typeof r === "string" && r.trim());
+            if (!summary && tags.length === 0 && targets.length === 0 && reasons.length === 0) return "";
 
+            const tr = (key, fb) => (typeof t === "function" ? t(key, fb) : fb);
             const tagHtml = tags.length > 0
-                ? `<div class="approval-impact-tags">${tags.map(t => {
+                ? `<div class="approval-impact-tags">${tags.map(tg => {
                     let tone = "tag-neutral";
-                    if (t.includes("Nur lesend") || t.includes("Kein Netzwerk") || t.includes("Lokal")) tone = "tag-safe";
-                    else if (t.includes("Löscht") || t.includes("Netzwerk") || t.includes("System") || t.includes("Dynamische") || t.includes("Zugangsdaten")) tone = "tag-danger";
-                    else if (t.includes("Ändert") || t.includes("Skript") || t.includes("Desktop") || t.includes("MCP")) tone = "tag-warn";
-                    return `<span class="approval-impact-tag ${tone}">${escapeHtml(t)}</span>`;
+                    if (tg.includes("Nur lesend") || tg.includes("Kein Netzwerk") || tg.includes("Lokal")) tone = "tag-safe";
+                    else if (tg.includes("Löscht") || tg.includes("Netzwerk") || tg.includes("System") || tg.includes("Dynamische") || tg.includes("Zugangsdaten")) tone = "tag-danger";
+                    else if (tg.includes("Verketteter") || tg.includes("Ändert") || tg.includes("Skript") || tg.includes("Desktop") || tg.includes("MCP")) tone = "tag-warn";
+                    return `<span class="approval-impact-tag ${tone}">${escapeHtml(tg)}</span>`;
                 }).join("")}</div>`
                 : "";
+            const isDanger = a.risk_level === "dangerous" || Boolean(a.details && a.details.live_host === true);
+            const reasonsTitle = isDanger
+                ? tr("approval_why_critical_title", "Warum als kritisch eingestuft:")
+                : tr("approval_why_title", "Warum Freigabe erforderlich:");
+            const reasonsHtml = reasons.length > 0
+                ? `<div class="approval-reasons-box${isDanger ? " is-danger" : ""}">
+                    <div class="approval-reasons-title">${isDanger ? "🚨" : "ℹ️"} ${escapeHtml(reasonsTitle)}</div>
+                    <ul class="approval-reasons-list">${reasons.map(r => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+                </div>`
+                : "";
             const targetsHtml = targets.length > 0
-                ? `<div class="approval-targets-line"><span>Betrifft:</span> ${targets.map(t => `<code>${escapeHtml(t)}</code>`).join(" ")}</div>`
+                ? `<div class="approval-targets-line"><span>${escapeHtml(tr("approval_targets_label", "Betrifft:"))}</span> ${targets.map(tg => `<code>${escapeHtml(tg)}</code>`).join(" ")}</div>`
                 : "";
             return `<div class="approval-explanation-box">
-                ${summary ? `<div class="approval-explanation-text"><strong>💡 Grob erklärt:</strong> ${escapeHtml(summary)}</div>` : ""}
+                ${summary ? `<div class="approval-explanation-text"><strong>${escapeHtml(tr("approval_rough_explain", "💡 Grob erklärt:"))}</strong> ${escapeHtml(summary)}</div>` : ""}
+                ${reasonsHtml}
                 ${tagHtml}
                 ${targetsHtml}
             </div>`;
@@ -528,6 +544,9 @@
 
         function isDuplicateApprovalCommandPreview(a) {
             if (!a || !a.details || typeof a.details !== "object") return false;
+            if (a.details.kind === "code" && typeof a.details.code === "string" && a.details.code.trim()) {
+                return true;
+            }
             if (a.details.kind !== "command" || typeof a.details.cmd !== "string") return false;
             const detailCmd = a.details.cmd.trim();
             if (!detailCmd) return false;
@@ -555,12 +574,17 @@
             if (details.kind === "command" && typeof details.cmd === "string" && details.cmd.trim()) {
                 return `<pre class="approval-diff-preview"><div class="approval-diff-line approval-diff-meta">$ ${escapeHtml(details.cmd)}</div></pre>`;
             }
+            if (details.kind === "code" && typeof details.code === "string" && details.code.trim()) {
+                return `<pre class="approval-diff-preview"><div class="approval-diff-line">${escapeHtml(details.code)}</div></pre>`;
+            }
             return "";
         }
 
         function formatApprovalRiskBadge(riskLevel) {
-            if (riskLevel === "dangerous") return '<span class="pending-risk-badge risk-dangerous">⚠ Dangerous</span>';
-            if (riskLevel === "mutating") return '<span class="pending-risk-badge risk-mutating">✎ Mutating</span>';
+            const tr = (key, fb) => (typeof t === "function" ? t(key, fb) : fb);
+            if (riskLevel === "dangerous") return `<span class="pending-risk-badge risk-dangerous">${escapeHtml(tr("approval_risk_dangerous", "⚠ Kritisch (Dangerous)"))}</span>`;
+            if (riskLevel === "mutating") return `<span class="pending-risk-badge risk-mutating">${escapeHtml(tr("approval_risk_mutating", "✎ Verändernd (Mutating)"))}</span>`;
+            if (riskLevel === "safe") return `<span class="pending-risk-badge risk-safe">${escapeHtml(tr("approval_risk_safe", "👁 Nur lesend (Safe)"))}</span>`;
             return "";
         }
 
@@ -818,12 +842,18 @@
                     const inlineHtml = activeSessionApprovals.map(a => {
                         const riskBadge = formatApprovalRiskBadge(a.risk_level);
                         const isLiveHost = Boolean(a.details && a.details.live_host === true);
+                        const isLiveLease = !isLiveHost && Boolean(a.details && a.details.live_lease_active === true);
                         const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
                         const dangerCls = (a.risk_level === "dangerous" || isLiveHost) ? " risk-dangerous" : "";
                         const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
+                        const leaseBannerText = (typeof t === "function")
+                            ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl")
+                            : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl";
                         const liveBanner = isLiveHost
-                            ? `<div style="font-size:0.75rem; font-weight:700; color:#fecaca; background:rgba(239,68,68,0.28); padding:0.25rem 0.5rem; border-radius:5px; margin-bottom:0.35rem;">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
-                            : "";
+                            ? `<div class="approval-live-banner is-oneshot">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
+                            : (isLiveLease
+                                ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>`
+                                : "");
                         const aid = escapeHtml(String(a.id || ""));
                         const asid = escapeHtml(String(a.session_id || curSid || ""));
                         const summaryHtml = isDuplicateApprovalCommandPreview(a)
@@ -880,8 +910,13 @@
                 for (const a of otherApprovals) {
                     const risk = formatApprovalRiskBadge(a.risk_level);
                     const isLiveHost = Boolean(a.details && a.details.live_host === true);
+                    const isLiveLease = !isLiveHost && Boolean(a.details && a.details.live_lease_active === true);
                     const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
                     const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
+                    const leaseBannerText = (typeof t === "function")
+                        ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl")
+                        : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — RH-001 erzwingt manuelle Freigabe je Befehl";
+                    const leaseBanner = isLiveLease ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>` : "";
                     const aid = escapeHtml(String(a.id || ""));
                     const asid = escapeHtml(String(a.session_id || ""));
                     const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${asid})</span>` : "";
@@ -898,6 +933,7 @@
                         ? `<button class="btn-secondary" style="border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Genehmigt diesen Befehl und ergänzt „${escapeHtml(allowlistCand)}“ dauerhaft in der Befehls-Whitelist" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_allowlist', this.dataset.approvalSession)">📌 + „${escapeHtml(allowlistCand)}“ in Whitelist</button>`
                         : "";
                     html += `<div class="pending-card"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
+                        ${leaseBanner}
                         <div class="pending-card-title">${isLiveHost ? '⚠️ LIVESYSTEM-FREIGABE (1-Shot)' : '🔐 Freigabe erforderlich'} ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
                         ${renderApprovalExplanationHtml(a)}

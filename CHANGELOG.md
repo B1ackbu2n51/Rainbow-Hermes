@@ -3,6 +3,25 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] - 2026-12-07
+
+### Added, Hardened & Fixed (Transparente Freigabe-Gründe, Berechtigungs-Feedback-Schleife, Frühe Skill-Vorauswahl & Session-Härtung)
+- **Erklärende Freigabe-Karte („Warum Freigabe erforderlich / Warum kritisch?“) (`crates/hermes-tools/src/guardrails.rs`, `crates/hermes-agent/src/{approval.rs, tool_dispatch/{helpers.rs, mod.rs}}`, `crates/hermes-desktop/ui/{css/app.css, index.html, js/{app-events.js, i18n.js}}`):**
+  - `destructive_pattern_reason()` und `dangerous_command_reason()` liefern konkrete Muster-Treffer (z. B. `Rekursives Löschen (rm -r / -rf)`, `Erzwungener Git-Push`, `-EncodedCommand`, Base64-Pipe, `curl|sh`, OS-Credential-Store, `AGENTS.md`/`SOUL.md`-Schreibzugriff).
+  - `explain_approval_action_with_risk()` ergänzt `ApprovalExplanation` um ein strukturiertes `reasons`-Feld (Live-PC-Lease RH-001 Manual-Floor, Windows-OS Manual-Floor, Shell-Verkettung `&&`/`|`, Python-Subprozess-/Schreibzugriff, `manual`-Modus, `strict`-Profil) und markiert verkettete Befehle explizit mit `🔗 Verketteter Befehl`.
+  - Inline-Freigabe-Karte & Overlay rendern eine kontrastreiche Begründungs-Box (Dark & Light Mode inkl. verbessertem Light-Mode-Kontrast der Befehls-/Diff-Vorschau), zeigen das Live-PC-Lease-Banner auch bei zeitlichem Lease und präzisieren das Live-PC-Menü (`🎯 1-Shot Live-PC-Anfragen erlauben (ohne Lease)` + RH-001-Hinweis).
+- **Berechtigungs-Feedback-Schleife & Anti-Workaround-Guard (`crates/hermes-agent/src/{tool_dispatch/helpers.rs, turn_loop.rs, prompt.rs, lib.rs}`):**
+  - `classify_permission_block()` erkennt Berechtigungs-, Sandbox-, RH-001-, Pfad-, Live-PC-, Toolset- und MCP-Root-Blockaden und pausiert den Turn-Loop sofort vor weiteren Modell-Schritten: Im Desktop-UI erscheint direkt eine HIL-Rückfrage (`clarify`) mit konkreten Optionen (*1-Shot Live-PC freischalten*, *Berechtigung selbst anpassen*, *erst sichere Alternativen vorschlagen ohne Ausführung*, *mit sicherer Alternative fortfahren*, *stoppen*); headless/CLI erhält eine verbindliche Rückfrage-Direktive.
+  - **Anti-Workaround-Guard:** Wurde `terminal_exec` im laufenden Turn blockiert, werden stille Umgehungen über `execute_code` (`subprocess`/Dateischreiben/-Löschen) vor Ausführung abgefangen und im Audit-Log (`anti_workaround_blocked`) festgehalten.
+- **Frühe automatische Skill-Vorauswahl & Auto-Preloading (`crates/hermes-agent/src/{skills_runtime.rs, turn_loop.rs, lib.rs}`, `crates/hermes-desktop/ui/js/{settings-panel.js, i18n-settings.js}`):**
+  - `parse_skill_metadata()` liest vollständige YAML-Beschreibungen (bis 600 Zeichen inkl. `"Aufruf bei..."`-Trigger), `tags`, `related_skills` und `platforms`; OS-inkompatible Skills (z. B. macOS-only auf Windows) werden automatisch ausgefiltert.
+  - `select_and_preload_skills_for_turn()` wählt bereits vor dem ersten Modell-Aufruf passende Skills anhand von Prompt + Arbeitsverzeichnis (`terminal.cwd`) aus (inkl. V13/V15-Versionsschutz, Budget-Cap, Session-Deduplizierung und KV-Cache-schonender Injektion als `[AUTO-SKILL-PRELOAD]`), emittiert sofort `skill_loaded` (`source: "auto_preload"`) für die UI-Skill-Badges und ist über `skills.auto_preload` / `skills.auto_preload_max` (DE/EN) konfigurierbar.
+- **`execute_code` RH-001, `mcp__filesystem`-Root, `SyntaxError`-Schutz & UI-Fixes (`crates/hermes-agent/src/{tool_dispatch/mod.rs, turn_loop.rs}`, `crates/hermes-gateway/src/mcp.rs`, `crates/hermes-desktop/ui/js/app-core.js`):**
+  - `execute_code` prüft nun `blocked_paths`, unterliegt unter Windows-`os` bei Subprozess-/Schreib-/Lösch-Operationen sowie im `strict`-Profil dem RH-001 Manual-Floor und blockiert `subprocess` im `strict`-Profil fail-closed.
+  - `@modelcontextprotocol/server-filesystem` nutzt standardmäßig `terminal.cwd` und repariert veraltete `.../rusty-hermes/bin`-Wurzeln aus bestehenden `mcp.json`-Dateien automatisch.
+  - `[SYNTAXERROR-SCHUTZ]` lenkt nach 2× `SyntaxError` in Folge in `execute_code` gezielt auf native Werkzeuge (`fs_read`/`search_files`/`fs_list`/`patch`) oder Kontext-Kompression um.
+  - Unbeantwortete Tool-Calls nach Turn-Ende zeigen `⏹ Abgebrochen` statt ewigem `Wird ausgeführt…`, und die Nachrichten-Fußzeile zeigt ausschließlich echte Turn-Token-Metriken statt der kumulativen Session-Gesamtsumme.
+
 ## [0.5.2] - 2026-12-07
 
 ### Added & Fixed (Vollständige erweiterbare DE/EN-Übersetzung, Light-Mode-Codekontrast & Chat-Live-Aktualisierung)
