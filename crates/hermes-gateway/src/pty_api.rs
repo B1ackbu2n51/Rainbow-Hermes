@@ -669,6 +669,7 @@ impl PtySession {
             let mut h_in_write: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_out_read: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_out_write: HANDLE = INVALID_HANDLE_VALUE;
+            // SAFETY: Schließt ausschließlich lokal erzeugte, noch gültige Pipe-Handles im Fehlerpfad.
             let close_pipes = |h_in_r: HANDLE, h_in_w: HANDLE, h_out_r: HANDLE, h_out_w: HANDLE| unsafe {
                 for h in [h_in_r, h_in_w, h_out_r, h_out_w] {
                     if h != 0 && h != INVALID_HANDLE_VALUE {
@@ -708,10 +709,12 @@ impl PtySession {
             // Proc-Thread-Attribute mit PSEUDOCONSOLE (nur ConPTY-Pfad). Der Pipe-Modus nutzt ein
             // klassisches STARTUPINFOW mit expliziten std-Handles.
             let mut attr_size: usize = 0;
+            // SAFETY: Size-Query mit `null_mut()` ist der dokumentierte Win32-Aufruf zur Puffergrößen-Ermittlung.
             if use_conpty
                 && (unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) } != 0
                     || attr_size == 0)
             {
+                // SAFETY: `h_pc` wurde erfolgreich per CreatePseudoConsole erzeugt und noch nicht geschlossen.
                 unsafe {
                     if h_pc != 0 {
                         ClosePseudoConsole(h_pc);
@@ -725,6 +728,7 @@ impl PtySession {
             } else {
                 Vec::new()
             };
+            // SAFETY: Win32 C-POD-Strukturen `STARTUPINFOEXW` und `STARTUPINFOW` sind vollständig zero-initialisierbar.
             let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
             let mut si_pipe: STARTUPINFOW = unsafe { std::mem::zeroed() };
             if use_conpty {
@@ -768,6 +772,7 @@ impl PtySession {
 
             enrich_console_process_path();
 
+            // SAFETY: `PROCESS_INFORMATION` ist eine C-POD-Struktur ohne Nicht-Null-Invarianten.
             let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
             let mut cmd_wide = format!("{command}\0").encode_utf16().collect::<Vec<u16>>();
             let mut env_block = hermes_tools::build_sanitized_windows_env_block();
@@ -804,6 +809,7 @@ impl PtySession {
             };
             if created == 0 {
                 // Aufräumen + ehrlicher Fehler (z. B. pwsh nicht installiert).
+                // SAFETY: `attr_list` und `h_pc` wurden im ConPTY-Pfad initialisiert und genau einmal freigegeben.
                 unsafe {
                     if use_conpty {
                         DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -814,6 +820,7 @@ impl PtySession {
                 return Err(format!("Shell '{command}' konnte nicht gestartet werden (Profil '{profile}')"));
             }
 
+            // SAFETY: `CreateProcessW` war erfolgreich; `attr_list`, Thread-Handle und Kind-Pipe-Enden gehören lokal dem Parent.
             unsafe {
                 if use_conpty {
                     DeleteProcThreadAttributeList(attr_list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -945,6 +952,7 @@ impl PtySession {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: `master_raw >= 0` ist ein frisch geöffneter gültiger Dateideskriptor.
         unsafe {
             libc::fcntl(master_raw, libc::F_SETFD, libc::FD_CLOEXEC);
         }
@@ -980,6 +988,7 @@ impl PtySession {
             let err = std::io::Error::last_os_error();
             return Err(format!("PTY-Slave öffnen fehlgeschlagen: {err}"));
         }
+        // SAFETY: `slave_raw >= 0` ist exklusiv in unserem Besitz und wird sofort in RAII `OwnedFd` gekapselt.
         let slave_owned = unsafe { OwnedFd::from_raw_fd(slave_raw) };
         let slave_fd_num = slave_owned.as_raw_fd();
 
@@ -989,6 +998,7 @@ impl PtySession {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: `master_fd_num` ist ein offener PTY-Master-FD und `&ws` ein gültiger `libc::winsize`-Zeiger.
         unsafe {
             libc::ioctl(master_fd_num, libc::TIOCSWINSZ as _, &ws);
         }
@@ -1021,9 +1031,18 @@ impl PtySession {
             cmd.env("PATH", p);
         }
         hermes_tools::sanitize_std_child_env(&mut cmd);
-        cmd.stdin(unsafe { Stdio::from_raw_fd(fd_in) })
-            .stdout(unsafe { Stdio::from_raw_fd(fd_out) })
-            .stderr(unsafe { Stdio::from_raw_fd(fd_err) });
+        // SAFETY: `fd_in`, `fd_out` und `fd_err` sind frisch per `libc::dup` erzeugte exklusive FDs;
+        // `Stdio::from_raw_fd` übernimmt jeweils das Eigentum.
+        let (stdin_stdio, stdout_stdio, stderr_stdio) = unsafe {
+            (
+                Stdio::from_raw_fd(fd_in),
+                Stdio::from_raw_fd(fd_out),
+                Stdio::from_raw_fd(fd_err),
+            )
+        };
+        cmd.stdin(stdin_stdio)
+            .stdout(stdout_stdio)
+            .stderr(stderr_stdio);
 
         // SAFETY: setsid + TIOCSCTTY im frisch geforkten Kindprozess vor exec.
         unsafe {

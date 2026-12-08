@@ -759,15 +759,58 @@ async fn gateway_token_gate_enforces_bearer_auth_and_allows_health() {
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
-    // Browser-triggered remote endpoint accepts ?token= and sets Referrer-Policy: no-referrer
+    // v0.5.8 (Audit F8): Gateway master token MUST be rejected as ?token= on /api/remote/* routes!
+    assert_eq!(
+        client
+            .get(format!("{base}/api/remote/session?token=secret-tok-123"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/remote/installer.cmd?token=secret-tok-123"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    // Scoped remote one-time session token IS accepted on /api/remote/session and /api/remote/installer.cmd
+    // and sets Referrer-Policy: no-referrer.
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/remote/token/create"))
+        .bearer_auth("secret-tok-123")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_tok = created["token"].as_str().expect("remote session token");
     let remote_resp = client
-        .get(format!("{base}/api/remote/session?token=secret-tok-123"))
+        .get(format!("{base}/api/remote/session?token={remote_tok}"))
         .send()
         .await
         .unwrap();
-    assert_ne!(remote_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(remote_resp.status(), reqwest::StatusCode::OK);
     assert_eq!(
         remote_resp
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let installer_resp = client
+        .get(format!("{base}/api/remote/installer.cmd?token={remote_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(installer_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        installer_resp
             .headers()
             .get("referrer-policy")
             .and_then(|v| v.to_str().ok()),

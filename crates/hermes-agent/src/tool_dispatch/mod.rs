@@ -470,9 +470,17 @@ async fn execute_tool_guarded_inner(
     // Bei einem manuell vom Menschen aktivierten Live-PC-Lease (`live_lease_host_open`) entfällt
     // der pauschale Windows-OS-Sandbox-Manual-Floor, sodass der eingestellte Freigabemodus
     // (`Auto` / `Smart` / `Manual`) direkt greift (ohne Lease bleibt sec_703 100% unverändert!).
+    let lease_require_shell_approval = all_configs
+        .get("security.live_lease_require_shell_approval")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
     let elevated_floor_reason = {
         let raw_floor = requires_elevated_manual_floor(name, &args, &all_configs);
         if live_lease_host_open
+            && lease_require_shell_approval
+            && matches!(name, "terminal_exec" | "execute_code")
+        {
+            Some("live_lease_shell_approval_opt_in")
+        } else if live_lease_host_open
             && matches!(
                 raw_floor,
                 Some("windows_os_unisolated_shell" | "windows_os_unisolated_code")
@@ -988,7 +996,7 @@ async fn execute_tool_guarded_inner(
                             return (name.to_string(), msg);
                         }
                         let safe_audit_cmd = eff_guardrails.redact_output(raw_cmd);
-                        let _ = db.record_audit_event(
+                        if let Err(e) = db.record_audit_event(
                             Some(session_id),
                             "live_host",
                             if requires_one_shot_modal {
@@ -999,7 +1007,13 @@ async fn execute_tool_guarded_inner(
                             Some(name),
                             Some(if requires_one_shot_modal { "dangerous" } else { "mutating" }),
                             &safe_audit_cmd,
-                        );
+                        ) {
+                            hermes_state::runtime_log::append_log(
+                                "WARN",
+                                "audit",
+                                &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
+                            );
+                        }
                         hermes_tools::sandbox::SandboxBackend::Os
                     } else {
                         hermes_tools::sandbox::SandboxBackend::from_configs(&configs)
@@ -1755,14 +1769,20 @@ async fn execute_tool_guarded_inner(
                     .chars()
                     .take(300)
                     .collect();
-                let _ = db.record_audit_event(
+                if let Err(e) = db.record_audit_event(
                     Some(session_id),
                     "live_host",
                     "executed_under_lease",
                     Some(name),
                     Some("mutating"),
                     &safe_audit_code,
-                );
+                ) {
+                    hermes_state::runtime_log::append_log(
+                        "WARN",
+                        "audit",
+                        &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
+                    );
+                }
             } else if exec_mode == "strict" {
                 let tmp = std::env::temp_dir();
                 sb_limits = sb_limits.with_project_sandbox("strict", tmp);

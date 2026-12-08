@@ -47,3 +47,7 @@ tools/uv-*/
 !/default-state/skills/struktur-analyse/
 !/default-state/skills/subagent-delegation/
 !/default-state/skills/weather-visualizer/
+crates/hermes-gateway/_shots/cat-dash-textur-20261207.png
+crates/hermes-gateway/_shots/cat-hd-textur-20261207.png
+/crates/hermes-gateway/_shots/
+/hermes-*.json

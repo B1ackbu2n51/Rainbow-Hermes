@@ -359,6 +359,23 @@ impl SandboxBackend {
             "wsl-bwrap" | "wsl_bwrap" => Self::WslBwrap,
             "docker" => Self::Docker(image),
             "podman" => Self::Podman(image),
+            "auto" => {
+                #[cfg(target_os = "linux")]
+                {
+                    // v0.5.8 (Audit F4/F5): Auf Linux bevorzugt `auto` `bwrap` (echter PID-/Mount-/Net-Namespace),
+                    // sobald `bwrap` auf PATH verfügbar ist.
+                    static BWRAP_ON_PATH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let has_bwrap = *BWRAP_ON_PATH.get_or_init(|| {
+                        std::env::var_os("PATH").is_some_and(|paths| {
+                            std::env::split_paths(&paths).any(|dir| dir.join("bwrap").is_file())
+                        })
+                    });
+                    if has_bwrap {
+                        return Self::Bwrap;
+                    }
+                }
+                Self::Os
+            }
             _ => Self::Os,
         }
     }
@@ -2417,7 +2434,7 @@ mod linux_landlock {
     use super::{MINIMAL_LINUX_LANDLOCK_RO_PATHS, MINIMAL_LINUX_RW_DEV_FILES, SandboxLimits};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[repr(C)]
     struct LandlockRulesetAttrV1 {
@@ -2477,6 +2494,48 @@ mod linux_landlock {
         rw_cstrs: Vec<CString>,
         rw_file_cstrs: Vec<CString>,
         block_tcp_network: bool,
+        pub(super) private_tmp_dir: Option<PathBuf>,
+    }
+
+    /// v0.5.8 (Audit F5): Erstellt/verifiziert ein privates `0o700`-Temp-Verzeichnis für Landlock-
+    /// Sandboxes (bevorzugt `$XDG_RUNTIME_DIR/rusty-hermes-sb-tmp`, sonst `/tmp/rusty-hermes-sb-tmp-<uid>`),
+    /// statt das gemeinsame `/tmp` + `/var/tmp` RW freizugeben (verhindert Zugriff auf fremde `/tmp/*.sock`).
+    fn linux_private_sandbox_tmp_dir() -> Option<PathBuf> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+        let uid = unsafe { libc::geteuid() };
+        let candidate = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("rusty-hermes-sb-tmp"))
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/rusty-hermes-sb-tmp-{uid}")));
+        let ok = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && meta.uid() == uid
+                    && (meta.permissions().mode() & 0o077) == 0
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::create_dir(&candidate).is_ok() {
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    std::fs::symlink_metadata(&candidate).is_ok_and(|m| {
+                        !m.file_type().is_symlink()
+                            && m.is_dir()
+                            && m.uid() == uid
+                            && (m.permissions().mode() & 0o077) == 0
+                    })
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if ok { Some(candidate) } else { None }
     }
 
     impl PreparedLandlock {
@@ -2515,6 +2574,7 @@ mod linux_landlock {
                 rw_cstrs,
                 rw_file_cstrs,
                 block_tcp_network,
+                private_tmp_dir: None,
             }
         }
 
@@ -2567,13 +2627,13 @@ mod linux_landlock {
                     rw_cstrs.push(cs);
                 }
             }
-            for rw_dir in ["/tmp", "/var/tmp"] {
-                let p = Path::new(rw_dir);
-                if p.is_dir()
-                    && let Ok(cs) = CString::new(p.as_os_str().as_bytes())
-                {
-                    rw_cstrs.push(cs);
-                }
+            // v0.5.8 (Audit F5): Privates `0o700`-Per-UID-Tempdir statt globalem `/tmp` & `/var/tmp`,
+            // damit Landlock-Kindprozesse keine fremden `AF_UNIX`-Sockets in `/tmp` erreichen.
+            let private_tmp_dir = linux_private_sandbox_tmp_dir();
+            if let Some(ref ptmp) = private_tmp_dir
+                && let Ok(cs) = CString::new(ptmp.as_os_str().as_bytes())
+            {
+                rw_cstrs.push(cs);
             }
             let mut rw_file_cstrs = Vec::new();
             for dev_file in MINIMAL_LINUX_RW_DEV_FILES {
@@ -2590,6 +2650,7 @@ mod linux_landlock {
                 rw_cstrs,
                 rw_file_cstrs,
                 block_tcp_network: !limits.allow_network,
+                private_tmp_dir,
             })
         }
 
@@ -2871,6 +2932,13 @@ fn apply_unix_rlimits_in_child(
     if unsafe { libc::setpgid(0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    {
+        // v0.5.8 (Audit F4): `PR_SET_DUMPABLE=0` im Kindprozess verhindert `ptrace` sowie
+        // `/proc/<pid>/mem`- & `/proc/<pid>/environ`-Zugriffe zwischen Sandbox-Prozessen.
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` ist async-signal-safe und hat keine Pointer-Argumente.
+        let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
     if let Some(bytes) = mem_bytes {
         let mut cur = libc::rlimit {
             rlim_cur: 0,
@@ -2920,6 +2988,10 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
     let max_processes = limits.max_processes.filter(|&p| p > 0);
     #[cfg(target_os = "linux")]
     let prepared_landlock = linux_landlock::PreparedLandlock::from_limits(limits);
+    #[cfg(target_os = "linux")]
+    if let Some(ref ptmp) = prepared_landlock.as_ref().and_then(|ll| ll.private_tmp_dir.as_ref()) {
+        cmd.env("TMPDIR", ptmp).env("TEMP", ptmp).env("TMP", ptmp);
+    }
     #[cfg(target_os = "linux")]
     let block_inet_seccomp = !limits.allow_network && linux_seccomp::is_supported();
     unsafe {

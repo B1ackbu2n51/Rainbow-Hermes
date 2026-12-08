@@ -1398,8 +1398,6 @@ impl AppState {
             || (path.starts_with("/api/pty/") && path.ends_with("/ws"))
             || path == "/api/audio/transcribe-stream"
             || path == "/api/audio/speak-stream"
-            || path == "/api/remote/installer.cmd"
-            || path == "/api/remote/session"
             || path == "/api/auth/bootstrap"
     }
 
@@ -1504,6 +1502,9 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|(u, p)| state.verify_basic_credentials(u, p));
 
+        // v0.5.8 (Audit F7): Kein stiller Default `"X-Forwarded-User"` mehr — `gateway.trusted_proxy_header`
+        // muss im `self_hosted`-Modus explizit konfiguriert sein (Opt-in), damit lokale Prozesse ohne
+        // Proxy-Setup den Header nicht spoofen können.
         let trusted_proxy_header = state
             .db
             .current()
@@ -1511,16 +1512,39 @@ impl AppState {
             .ok()
             .flatten()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "X-Forwarded-User".to_string());
+            .filter(|s| !s.is_empty());
         // Trusted-Proxy-Header wird AUSSCHLIESSLICH auf Loopback-Peers akzeptiert (Anti-Spoofing).
         let has_trusted_proxy_user = peer.ip().is_loopback()
             && auth_mode == "self_hosted"
-            && req
-                .headers()
-                .get(trusted_proxy_header.as_str())
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| !v.trim().is_empty());
+            && trusted_proxy_header.as_deref().is_some_and(|hdr| {
+                req.headers()
+                    .get(hdr)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| !v.trim().is_empty())
+            });
+
+        // v0.5.8 (Audit F8): Fernwartungs-Endpunkte `/api/remote/installer.cmd` & `/api/remote/session`
+        // akzeptieren KEIN Gateway-Master-Token per URL-Query mehr, sondern authentifizieren Remote-Clients
+        // gezielt über ihr kurzlebiges Remote-Support-Einmal-Token (+ `Referrer-Policy: no-referrer`).
+        let is_remote_onetime_path = req_method == axum::http::Method::GET
+            && matches!(
+                req_path.as_str(),
+                "/api/remote/installer.cmd" | "/api/remote/session"
+            );
+        let has_valid_remote_onetime_token = if is_remote_onetime_path {
+            if let Some(rtok) = req.uri().query().and_then(|q| {
+                q.split('&').find_map(|kv| match kv.splitn(2, '=').collect::<Vec<_>>()[..] {
+                    ["token", v] if !v.is_empty() => Some(v.to_string()),
+                    _ => None,
+                })
+            }) {
+                state.remote_manager.get_session(&rtok).await.is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let has_valid_auth = match auth_mode.as_str() {
             "session" => {
@@ -1618,6 +1642,14 @@ impl AppState {
             if is_signed_external_ingress || is_staged_preview_render {
                 return next.run(req).await;
             }
+            if has_valid_remote_onetime_token {
+                let mut resp = next.run(req).await;
+                resp.headers_mut().insert(
+                    axum::http::header::REFERRER_POLICY,
+                    axum::http::HeaderValue::from_static("no-referrer"),
+                );
+                return resp;
+            }
             let require_loopback_token = std::env::var("HERMES_REQUIRE_TOKEN_ON_LOOPBACK")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
                 || state
@@ -1695,6 +1727,14 @@ impl AppState {
         }
         if is_signed_external_ingress || is_staged_preview_render {
             return next.run(req).await;
+        }
+        if has_valid_remote_onetime_token {
+            let mut resp = next.run(req).await;
+            resp.headers_mut().insert(
+                axum::http::header::REFERRER_POLICY,
+                axum::http::HeaderValue::from_static("no-referrer"),
+            );
+            return resp;
         }
 
         // Fail-Closed für Non-Loopback-Zugriffe: ohne konfiguriertes Token bzw. gültige Auth-Creds niemals öffnen!
@@ -1804,12 +1844,37 @@ fn write_loopback_token_file(token: &str) {
     let dir = hermes_state::StateDb::state_root_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("loopback.token");
-    if std::fs::write(&path, format!("{token}\n")).is_ok() {
-        #[cfg(unix)]
+    #[cfg(unix)]
+    {
+        // v0.5.8 (Audit F6): Atomare Erstellung direkt mit `0o600` (via `create_new` + `rename`)
+        // statt `fs::write` + nachträglichem `chmod` — eliminiert das TOCTOU-Fenster unter Unix.
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let tmp_name = format!("loopback.token.tmp.{}", uuid::Uuid::new_v4());
+        let tmp_path = dir.join(tmp_name);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            if file.write_all(format!("{token}\n").as_bytes()).is_ok()
+                && file.sync_all().is_ok()
+            {
+                drop(file);
+                if std::fs::rename(&tmp_path, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            } else {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(&path, format!("{token}\n"));
     }
 }
 
@@ -1986,7 +2051,9 @@ mod token_gate_tests {
         assert!(!state.verify_session_token("v1.1.bad_sig"));
         assert!(!state.verify_session_token(&format!("{}x", signed_cookie.trim_start_matches("hermes_session="))));
 
-        // 3) Self-hosted mode: LAN spoofed X-Forwarded-User MUST be ignored (401), loopback trusted proxy passes (200)
+        // 3) Self-hosted mode (Audit F7): Without explicit `gateway.trusted_proxy_header`,
+        //    `X-Forwarded-User` MUST be rejected even on loopback (401); once explicitly
+        //    configured, loopback trusted proxy passes (200) while LAN spoof stays 401.
         db.set_config("gateway.auth_mode", "self_hosted").unwrap();
         assert_eq!(
             client
@@ -1998,13 +2065,37 @@ mod token_gate_tests {
                 .status(),
             reqwest::StatusCode::UNAUTHORIZED
         );
-        h_lan.abort();
 
         let (lo_base, h_lo) = spawn_peer_router(state.clone(), [127, 0, 0, 1]).await;
         assert_eq!(
             client.get(format!("{lo_base}/api/status")).send().await.unwrap().status(),
             reqwest::StatusCode::UNAUTHORIZED
         );
+        // No silent default `X-Forwarded-User`!
+        assert_eq!(
+            client
+                .get(format!("{lo_base}/api/status"))
+                .header("X-Forwarded-User", "alice")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        // Explicitly configure trusted proxy header -> loopback passes, LAN stays blocked.
+        db.set_config("gateway.trusted_proxy_header", "X-Forwarded-User")
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{lan_base}/api/status"))
+                .header("X-Forwarded-User", "spoofed-admin")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        h_lan.abort();
         assert_eq!(
             client
                 .get(format!("{lo_base}/api/status"))
@@ -2015,6 +2106,9 @@ mod token_gate_tests {
                 .status(),
             reqwest::StatusCode::OK
         );
+        // Audit F8: Gateway master token MUST NOT be accepted as `?token=` on `/api/remote/*`
+        assert!(!AppState::path_allows_query_token("/api/remote/installer.cmd"));
+        assert!(!AppState::path_allows_query_token("/api/remote/session"));
 
         // 4) Basic mode: enforces even on loopback with WWW-Authenticate, accepts valid Basic + login
         db.set_config("gateway.auth_mode", "basic").unwrap();

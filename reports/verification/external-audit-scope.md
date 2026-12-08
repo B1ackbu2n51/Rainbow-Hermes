@@ -1,4 +1,4 @@
-# Rainbow Hermes — External Security Audit Readiness Scope (`v0.4.0`)
+# Rainbow Hermes — External Security Audit Readiness Scope (`v0.5.8`)
 
 This dossier defines the attack surfaces, security invariants, source entry points, `unsafe` inventory, and one-command reproducible verification proofs for an independent third-party security audit of **Rainbow Hermes (Rusty Hermes)** (Rust 17-crate core + 26-module WebView JS UI + optional Python/Node runtime extras & Python plugin bridge).
 
@@ -6,16 +6,17 @@ This dossier defines the attack surfaces, security invariants, source entry poin
 
 ## 1. Audit Surfaces & Exact Source Entry Points
 
-### 1.1 Windows & Cross-Platform Sandbox (`crates/hermes-tools`)
+### 1.1 Windows & Cross-Platform Sandbox, Multi-Workspace & Live-PC Leases (`crates/hermes-tools`, `crates/hermes-agent`)
 - **Primary Files:**
-  - `crates/hermes-tools/src/sandbox.rs` (Windows JobObject + Restricted Token / AppContainer / WSL `bwrap`, Linux `bwrap`/`firejail`, macOS `sandbox-exec`, memory/CPU/process-tree limits)
-  - `crates/hermes-tools/src/terminal.rs` (destructive command guards, env-var scrubbing, CWD containment, secret redaction)
-  - `crates/hermes-tools/src/fs_tools.rs` (canonical path containment, symlink escape prevention, protected path checks)
-  - `crates/hermes-tools/src/web_tools.rs` (SSRF private-IP / link-local / metadata endpoint blocking, redirect validation)
+  - `crates/hermes-tools/src/sandbox.rs` (Windows zero-race `CREATE_SUSPENDED` JobObject + `CreateRestrictedToken` / `wsl_bwrap`, Linux `bwrap` / Landlock LSM with private `0700` temp dir + `PR_SET_DUMPABLE=0` + `seccomp-bpf` / `docker` / `podman`, multi-workspace & subdirectory root mounting)
+  - `crates/hermes-tools/src/guardrails.rs` (destructive & credential-store guards, F3-hardened `blocked_paths` with quote-coalescing, backslash/backtick de-escaping & glob defense, Option-A multi-workspace & per-chat CWD containment, UID-verified scratch dir, secret redaction)
+  - `crates/hermes-tools/src/file_ops.rs` (canonical path containment, symlink escape prevention, protected path checks, CRLF/BOM-safe patching)
+  - `crates/hermes-tools/src/web.rs` (SSRF private-IP / link-local / metadata endpoint blocking, redirect validation)
+  - `crates/hermes-agent/src/approval.rs` & `crates/hermes-agent/src/tool_dispatch/mod.rs` (fail-closed `classify_risk`, session-bound approvals, RAM-only Live-PC Leases `1–720 min` & 1-shot `live_host` enforcement)
 - **Key Invariants to Audit:**
   - Restricted Token / JobObject termination guarantees child-process cleanup on timeout/kill.
-  - Protected security config keys (`security.*`, `permissions.*`, `gateway.*`) are read-only from HTTP APIs and modifiable only via local CLI/DB.
-  - `wsl_bwrap` backend rejects untrusted shell metacharacter injection across WSL boundary.
+  - Protected security config keys (`security.*`, `permissions.*`, `gateway.*`, `terminal.cwd`, `terminal.workspace_dirs`) are blocked on generic `/api/config` and modifiable only via local CLI/DB or strictly validated dedicated workspace endpoints (without process-global `set_current_dir`).
+  - `wsl_bwrap`/`bwrap` backends never bind `/` and reject broad host/system roots on extra workspace mounts.
 
 ### 1.2 Gateway Authentication, Transport & Session Isolation (`crates/hermes-gateway`)
 - **Primary Files:**
@@ -39,11 +40,11 @@ This dossier defines the attack surfaces, security invariants, source entry poin
 
 ### 1.4 Plugin Execution & Package Manager (`crates/hermes-plugins`, `crates/hermes-pm`)
 - **Primary Files:**
-  - `crates/hermes-plugins/src/wasm_runtime.rs` (Wasmtime WASI sandbox: fuel budget, linear memory limit, execution timeout, host-function capability gating)
-  - `crates/hermes-plugins/src/native_registry.rs` & `crates/hermes-plugins/src/manager.rs` (plugin manifest validation, lifecycle isolation)
+  - `crates/hermes-plugins/src/runtime.rs`, `crates/hermes-plugins/src/manifest.rs` & `python/bridge_shim.py` (Python plugin OS sandbox policy, Windows `CREATE_SUSPENDED` Restricted-Token + JobObject, Linux Landlock + `seccomp-bpf` + `bwrap`/`docker` isolation tiers, PEP-578 `sys.addaudithook` & native extension guardrails)
+  - `crates/hermes-plugins/src/native_registry.rs` & `crates/hermes-plugins/src/manager.rs` (native Rust plugins `disk-cleanup` & `security-guidance`, plugin manifest validation, lifecycle isolation)
   - `crates/hermes-pm/src/` (Ed25519 signature verification, SHA-256 checksum pinning, atomic staging)
 - **Key Invariants to Audit:**
-  - Untrusted WASM plugins cannot escape WASI preopened directories, exhaust CPU/RAM beyond configured fuel/memory ceilings, or forge native host capabilities.
+  - Untrusted third-party Python plugins without `network` capability fail closed on hosts lacking OS-level network enforcement unless explicitly trusted via CLI `plugins.trusted`, and cannot escape their isolated `work_dir` or load unauthorized native extensions.
   - Unsigned or tampered packages fail closed during verification.
 
 ### 1.5 Desktop UI, CSP Interpreter & Prompt Guard 2 (`crates/hermes-desktop`, `crates/hermes-agent`)

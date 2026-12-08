@@ -86,6 +86,7 @@ impl AppState {
                     | "security.allow_auto_remote_exec"
                     | "security.allow_auto_windows_os_shell"
                     | "security.allow_session_live_lease"
+                    | "security.live_lease_require_shell_approval"
                     | "security.untrusted_stage2"
                     | "security.prompt_guard"
                     | "vault.locked"
@@ -1201,14 +1202,35 @@ impl GatewayServer {
         }))
     }
 
-    /// Phase 4: `POST /api/sessions/{id}/live-lease` — Startet/beendet einen In-Memory Session-Live-Lease
-    /// (max. 30 Min., nur über menschliche UI-Bestätigung, niemals per Agenten-Tool).
+    /// Phase 4 / v0.5.8: `POST /api/sessions/{id}/live-lease` — Startet/beendet einen In-Memory Session-Live-Lease
+    /// (1–720 Min. / max. 12 h, nur über menschliche UI-Bestätigung, niemals per Agenten-Tool).
     pub(super) async fn session_live_lease_post_handler(
         State(state): State<AppState>,
         axum::extract::Path(session_id): axum::extract::Path<String>,
         Json(body): Json<serde_json::Value>,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
         use axum::http::StatusCode;
+        let record_live_audit = |db: &hermes_state::StateDb,
+                                 action_name: &str,
+                                 risk: &str,
+                                 detail: &str| {
+            if let Err(e) = db.record_audit_event(
+                Some(&session_id),
+                "live_host",
+                action_name,
+                None,
+                Some(risk),
+                detail,
+            ) {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "audit",
+                    &format!(
+                        "Live-Lease-Audit-Eintrag fehlgeschlagen (action='{action_name}', session='{session_id}'): {e}"
+                    ),
+                );
+            }
+        };
         let action = body["action"]
             .as_str()
             .unwrap_or("grant")
@@ -1220,12 +1242,10 @@ impl GatewayServer {
                 let existed = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
                     hermes_agent::approval::revoke_live_lease(&session_id)
                 });
-                let _ = db_cur.record_audit_event(
-                    Some(&session_id),
-                    "live_host",
+                record_live_audit(
+                    &db_cur,
                     "lease_revoked",
-                    None,
-                    Some("mutating"),
+                    "mutating",
                     "Session-Live-Lease durch Nutzer beendet",
                 );
                 let _ = state.event_bus.send(
@@ -1245,12 +1265,10 @@ impl GatewayServer {
                 let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
                     hermes_agent::approval::set_session_live_requests(&session_id, allowed)
                 });
-                let _ = db_cur.record_audit_event(
-                    Some(&session_id),
-                    "live_host",
+                record_live_audit(
+                    &db_cur,
                     if allowed { "requests_enabled" } else { "requests_disabled" },
-                    None,
-                    Some("mutating"),
+                    "mutating",
                     "1-Shot Live-PC-Anfragen umgeschaltet",
                 );
                 let _ = state.event_bus.send(
@@ -1285,12 +1303,10 @@ impl GatewayServer {
                     .get("security.allow_session_live_lease")
                     .is_some_and(|v| v == "true" || v == "1");
                 if profile == "strict" && !strict_allows_lease {
-                    let _ = db_cur.record_audit_event(
-                        Some(&session_id),
-                        "live_host",
+                    record_live_audit(
+                        &db_cur,
                         "lease_blocked_strict",
-                        None,
-                        Some("dangerous"),
+                        "dangerous",
                         "Session-Live-Lease im Profil strict ohne CLI-Opt-in abgelehnt",
                     );
                     return (
@@ -1301,6 +1317,16 @@ impl GatewayServer {
                         })),
                     );
                 }
+                let approval_mode = configs
+                    .get("security.approval_mode")
+                    .or_else(|| configs.get("permissions.approval_mode"))
+                    .or_else(|| configs.get("approvals.mode"))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "smart".to_string());
+                let shell_manual_opt_in = configs
+                    .get("security.live_lease_require_shell_approval")
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
                 let mins = body["duration_minutes"]
                     .as_u64()
                     .unwrap_or(15)
@@ -1314,13 +1340,13 @@ impl GatewayServer {
                 let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
                     hermes_agent::approval::grant_live_lease(&session_id, mins, allow_req, cwd)
                 });
-                let _ = db_cur.record_audit_event(
-                    Some(&session_id),
-                    "live_host",
+                record_live_audit(
+                    &db_cur,
                     "lease_granted",
-                    None,
-                    Some("dangerous"),
-                    &format!("Session-Live-Lease gestartet ({mins} Min., Manual-Approval-Floor aktiv)"),
+                    "dangerous",
+                    &format!(
+                        "Session-Live-Lease gestartet ({mins} Min., Profil={profile}, Freigabemodus={approval_mode}, Shell-Manual-OptIn={shell_manual_opt_in}, blocked_paths+Destruktivschutz aktiv)"
+                    ),
                 );
                 let _ = state.event_bus.send(
                     json!({

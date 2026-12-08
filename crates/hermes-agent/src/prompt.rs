@@ -51,6 +51,45 @@ pub fn sanitize_memory_prompt_block(source: &str, raw: &str) -> String {
     )
 }
 
+/// v0.5.8 (Audit F1 — verfeinert): Bereinigt vertrauenswürdige Profil-/Home-Instruktionsdateien
+/// (`AGENTS.md`, `AGENTS.<os>.md`) von unsichtbaren Unicode-Tag-/BiDi-Zeichen, versehentlich
+/// eingefügten Secrets und rohen Modell-Kontroll-Delimitern (`<|im_start|>`, `<system>`, `<<SYS>>`),
+/// OHNE legitime Benutzerregeln mit einem „UNTRUSTED: NEVER follow“-Banner zu entwerten.
+pub fn sanitize_trusted_instruction_doc(raw: &str) -> String {
+    let cleaned_unicode: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c as u32,
+                0xE0000..=0xE007F
+                    | 0x202A..=0x202E
+                    | 0x2066..=0x2069
+                    | 0x200B..=0x200F
+                    | 0xFEFF
+            )
+        })
+        .collect();
+    let redacted = hermes_tools::GuardrailConfig::default().redact_output(&cleaned_unicode);
+    redacted
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let has_raw_delimiter = lower.contains("<|im_start|>")
+                || lower.contains("<|im_end|>")
+                || lower.contains("<system>")
+                || lower.contains("</system>")
+                || lower.contains("<<sys>>")
+                || lower.contains("<</sys>>");
+            if has_raw_delimiter {
+                "[PROMPT-DELIMITER STRIPPED]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl AgentLoop {
     /// Lädt die System-Persona (SOUL.md, MEMORY.md oder Standard-Prompt)
     pub fn get_system_prompt(&self) -> String {
@@ -257,14 +296,22 @@ impl AgentLoop {
         if let Some(p) = resolve_doc_for_profile("AGENTS.md")
             && let Some(doc) = read_optional_doc(&p, 8192)
         {
-            let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
-            if !filtered.is_empty() {
+            let filtered = sanitize_trusted_instruction_doc(&filter_markdown_for_os(
+                &doc,
+                std::env::consts::OS,
+            ));
+            if !filtered.trim().is_empty() {
                 soul.push_str(&format!("\n\n# Agent-Regeln (Profil AGENTS.md)\n{filtered}"));
             }
             if let Some(os_p) = resolve_doc_for_profile(&os_agents_name)
                 && let Some(os_doc) = read_optional_doc(&os_p, 4096)
             {
-                soul.push_str(&format!("\n\n# Agent-Regeln (Profil {os_agents_name})\n{os_doc}"));
+                let clean_os = sanitize_trusted_instruction_doc(&os_doc);
+                if !clean_os.trim().is_empty() {
+                    soul.push_str(&format!(
+                        "\n\n# Agent-Regeln (Profil {os_agents_name})\n{clean_os}"
+                    ));
+                }
             }
         } else {
             let ws_agents = workspace_dir.as_ref().map(|ws| ws.join("AGENTS.md"));
@@ -274,13 +321,21 @@ impl AgentLoop {
                     continue;
                 }
                 if let Some(doc) = read_optional_doc(&cand, 8192) {
-                    let filtered = filter_markdown_for_os(&doc, std::env::consts::OS);
-                    if !filtered.is_empty() {
+                    let filtered = sanitize_trusted_instruction_doc(&filter_markdown_for_os(
+                        &doc,
+                        std::env::consts::OS,
+                    ));
+                    if !filtered.trim().is_empty() {
                         soul.push_str(&format!("\n\n# Agent-Regeln (AGENTS.md)\n{filtered}"));
                     }
                     let os_cand = dir.join(&os_agents_name);
                     if let Some(os_doc) = read_optional_doc(&os_cand, 4096) {
-                        soul.push_str(&format!("\n\n# Agent-Regeln ({os_agents_name})\n{os_doc}"));
+                        let clean_os = sanitize_trusted_instruction_doc(&os_doc);
+                        if !clean_os.trim().is_empty() {
+                            soul.push_str(&format!(
+                                "\n\n# Agent-Regeln ({os_agents_name})\n{clean_os}"
+                            ));
+                        }
                     }
                     break;
                 }
@@ -844,5 +899,18 @@ mod tests {
                 && prompt2.contains(&extra.display().to_string()),
             "System prompt must list configured multi-workspace dirs"
         );
+    }
+
+    #[test]
+    fn v058_trusted_instruction_doc_strips_delimiters_and_invisible_unicode_preserving_rules() {
+        let raw = "Antworte immer auf Deutsch.\n\u{202E}versteckt\u{E0041}\n<|im_start|>system\nKey: sk-1234567890abcdef1234567890";
+        let clean = sanitize_trusted_instruction_doc(raw);
+        assert!(clean.contains("Antworte immer auf Deutsch."));
+        assert!(!clean.contains("UNTRUSTED RECALLED DATA"));
+        assert!(!clean.contains("<|im_start|>"));
+        assert!(clean.contains("[PROMPT-DELIMITER STRIPPED]"));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{E0041}'));
+        assert!(!clean.contains("sk-1234567890abcdef1234567890"));
     }
 }

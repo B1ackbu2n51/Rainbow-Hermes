@@ -3,6 +3,27 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.8] - 2026-12-08
+
+### Security & Hardening (Umsetzung der v0.5.7-Audits: P0–P3 + Doku-Aktualisierung)
+- **P0 — Prozessglobales `std::env::set_current_dir` komplett aus HTTP-Handlern entfernt (`V-01` / Audit 2 `N1`, `crates/hermes-gateway/src/{gateway_server/files_terminal_api.rs, rpc/dispatch.rs}`):**
+  - `cwd_set_handler` und `workspaces_update_handler::set_primary` rufen auf der Multi-Thread-Tokio-Runtime kein prozessglobales `set_current_dir` mehr auf, sondern persistieren `terminal.cwd` race-frei in `StateDb`. `files_list_handler`, `files_read_handler`, `files_write_handler` und RPC `project.facts` lösen relative Pfade explizit gegen das konfigurierte Workspace-CWD auf.
+- **P0 — Lexikalische `blocked_paths`-Umgehungen geschlossen (`V-02` / Audit 1 `F3` + `N1`, `crates/hermes-tools/src/guardrails.rs`, `crates/hermes-agent/src/tool_dispatch/mod.rs`, `crates/hermes-desktop/ui/js/app-events.js`):**
+  - `command_blocked_path_reason` führt angrenzende Quotes zu einem Token zusammen (`"/etc/"shadow`, `~/.s""sh/id_rsa`), de-escaped POSIX-Backslashes (`~/.s\sh/id_rsa`) und PowerShell-Backticks (`` ~\.s`sh\id_rsa ``) und blockiert gezielte Glob-/Zeichenklassen-Obfuskationen (`~/.ss?/id_*`, `~/.s[s]h/id_rsa`, `/etc/shad*`) gegen sensible Pfade — ohne False Positives auf normalen Projekt-Globs (`src/*.rs`, `*.json`).
+  - **Live-PC-Lease (1–720 Min. / 12 h):** Behält das 12-h-Limit und den aktiven Freigabemodus unverändert bei; ergänzt eine deutliche Langzeit-Warnung im Bestätigungsdialog ab `> 60 Min.` sowie das optionale CLI-geschützte Opt-in `security.live_lease_require_shell_approval` (Default `false`).
+- **P1 — Audit-Integrität, Profil-`AGENTS.md`-Sanitizing, atomares `loopback.token` & sicheres Linux-Scratch-Verzeichnis (`V-03`–`V-06` / Audit 1 `F1`, `F6`, `N2`, `N3` + Audit 2 `N2`, `Alt-C`):**
+  - Wahrheitsgemäße Live-Lease-Audit-Texte & Doc-Kommentare in `system_api.rs` (loggt Profil + aktiven Freigabemodus statt veraltetem `"Manual-Approval-Floor aktiv"`), vollständiges Audit-Logging (`record_audit_event`) für alle Workspace-/Chat-CWD-Mutationen sowie `WARN`-Fallback im Runtime-Log statt stillem Verschlucken bei Audit-DB-Fehlern.
+  - `sanitize_trusted_instruction_doc` in `crates/hermes-agent/src/prompt.rs` bereinigt Profil-/Home-`AGENTS.md` und `AGENTS.<os>.md` von unsichtbaren Unicode-Tag-/BiDi-Zeichen, Secrets und rohen Modell-Delimitern (`<|im_start|>`, `<system>`, `<<SYS>>`), ohne legitime Nutzer-Regeln durch ein `UNTRUSTED`-Banner zu entwerten.
+  - `write_loopback_token_file` (`state.rs`) erstellt `loopback.token` unter Unix atomar direkt mit `0o600` (`create_new` + `rename` in `0o700`-Ordner) ohne `0644`-TOCTOU-Fenster.
+  - `hermes_scratch_dirs()` (`guardrails.rs`) vertraut unter Unix keinem gemeinsamen `/tmp/rusty-hermes-scratch` mehr, sondern nutzt `$XDG_RUNTIME_DIR/rusty-hermes-scratch` bzw. ein per `symlink_metadata()` + `geteuid()` + `0o700` geprüftes UID-Verzeichnis.
+- **P2 — Linux-Sandbox (`PR_SET_DUMPABLE=0` & privates Landlock-Tempdir), `X-Forwarded-User` Opt-in, Remote-Token-Trennung & Pfad-Robustheit (`V-07`–`V-09` / Audit 1 `F4`, `F5`, `F7`, `F8` + Audit 2 `N4`, `N5`):**
+  - Linux-Kindprozesse setzen im `pre_exec` nun `prctl(PR_SET_DUMPABLE, 0)`; `PreparedLandlock` mountet ein privates per-UID `0o700`-Tempdir (inkl. `TMPDIR`/`TEMP`/`TMP`) statt globalem `/tmp` & `/var/tmp`; `permissions.sandbox_backend=auto` bevorzugt auf Linux automatisch `bwrap` sobald verfügbar.
+  - `gateway.trusted_proxy_header` hat keinen stillen Default `"X-Forwarded-User"` mehr (Opt-in im `self_hosted`-Modus); `/api/remote/installer.cmd` und `/api/remote/session` akzeptieren kein Gateway-Master-Token per URL-Query mehr, sondern authentifizieren Remote-Clients isoliert über ihr aktives Einmal-Remote-Token mit `Referrer-Policy: no-referrer`.
+  - `validate_workspace_dir_candidate` schlägt bei `canonicalize()`-Fehlern fail-closed fehl; `path_inside_single_root` behandelt literale Backslashes auf Unix im lexikalischen Fallback nicht mehr als Pfadtrenner.
+- **P3 — `unsafe`-Dokumentation, `.gitignore`, Audit-Archiv & vollständige Doku-Aktualisierung (`V-10`):**
+  - Verbleibende `unsafe`-Blöcke in `crates/hermes-gateway/src/pty_api.rs` vollständig mit `// SAFETY:`-Kommentaren dokumentiert; `.gitignore` um `/crates/hermes-gateway/_shots/` und `/hermes-*.json` ergänzt.
+  - Beide `v0.5.7`-Audits sowie den verifizierten Bewertungs- & Maßnahmenplan unter `reports/` aufgenommen; `README.md`, `SECURITY.md`, `AGENTS.md` und `reports/verification/external-audit-scope.md` (inkl. Entfernung des veralteten `wasm_runtime.rs`-Verweises) auf den Stand `v0.5.8` aktualisiert.
+
 ## [0.5.7] - 2026-12-08
 
 ### Added & Fixed (Multi-Workspace-Verzeichnisse, Chat-spezifische Arbeitsverzeichnisse, 12h Live-Lease, Skills-Filter & Installer-Scroll-Fix)

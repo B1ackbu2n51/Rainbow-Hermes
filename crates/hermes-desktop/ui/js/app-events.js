@@ -3287,10 +3287,13 @@
             if (menu) menu.classList.remove('open');
             const mins = Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Number(minutes) || 15));
             const durLabel = formatLiveLeaseMinutesLabel(mins);
+            const longWarning = mins > 60
+                ? `\n\n⚠️ Langzeit-Lease (> 60 Min.): Dein Host-Dateisystem & deine Shell bleiben bis zu ${durLabel} geöffnet (jederzeit oben über „⛔ Live beenden“ stoppbar).`
+                : '';
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
-                    `Zeitlich begrenzten Session-Live-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.`,
-                    { title: `⚡ Live-PC-Lease (${durLabel})`, okLabel: 'Live-Lease starten', danger: true }
+                    `Zeitlich begrenzten Session-Live-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.${longWarning}`,
+                    { title: `⚡ Live-PC-Lease (${durLabel})`, okLabel: mins > 60 ? `Ja, ${durLabel} starten` : 'Live-Lease starten', danger: true }
                 )
                 : false;
             if (!ok) return;

@@ -66,11 +66,48 @@ impl GatewayServer {
         }
     }
 
+    fn record_workspace_audit(
+        state: &AppState,
+        session_id: Option<&str>,
+        action: &str,
+        detail: &str,
+    ) {
+        if let Err(e) = state.db.current().record_audit_event(
+            session_id,
+            "workspace",
+            action,
+            None,
+            Some("mutating"),
+            detail,
+        ) {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "audit",
+                &format!(
+                    "Workspace-Audit-Eintrag fehlgeschlagen (action='{action}', session={session_id:?}): {e}"
+                ),
+            );
+        }
+    }
+
     pub(super) async fn files_list_handler(
         State(state): State<AppState>,
         Query(query): Query<DirQuery>,
     ) -> Json<serde_json::Value> {
-        let root = query.path.unwrap_or_else(|| ".".to_string());
+        let root = match query.path.as_deref().map(str::trim) {
+            None | Some("") | Some(".") => Self::effective_global_cwd_and_extras(&state).0,
+            Some(p) => {
+                let path_obj = std::path::Path::new(p);
+                if path_obj.is_absolute() {
+                    p.to_string()
+                } else {
+                    std::path::PathBuf::from(Self::effective_global_cwd_and_extras(&state).0)
+                        .join(path_obj)
+                        .to_string_lossy()
+                        .to_string()
+                }
+            }
+        };
         let root_path = std::path::Path::new(&root);
         if crate::is_unsafe_unc_or_device_path(root_path) {
             return Json(json!({
@@ -113,11 +150,16 @@ impl GatewayServer {
         State(state): State<AppState>,
         Query(query): Query<FileQuery>,
     ) -> Json<serde_json::Value> {
-        let resolved_path = if query.path.trim().to_ascii_lowercase().starts_with("file:") {
+        let raw_path = if query.path.trim().to_ascii_lowercase().starts_with("file:") {
             hermes_tools::desktop_ui::local_fs_path(&query.path)
                 .unwrap_or_else(|| std::path::PathBuf::from(&query.path))
         } else {
             std::path::PathBuf::from(&query.path)
+        };
+        let resolved_path = if raw_path.is_absolute() || crate::is_unsafe_unc_or_device_path(&raw_path) {
+            raw_path
+        } else {
+            std::path::PathBuf::from(Self::effective_global_cwd_and_extras(&state).0).join(raw_path)
         };
         if crate::is_unsafe_unc_or_device_path(&resolved_path) {
             return Json(json!({
@@ -172,13 +214,24 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(req): Json<FileWriteRequest>,
     ) -> Json<serde_json::Value> {
-        let target = std::path::PathBuf::from(&req.path);
-        if crate::is_unsafe_unc_or_device_path(&target) {
+        let raw_target = std::path::PathBuf::from(&req.path);
+        if crate::is_unsafe_unc_or_device_path(&raw_target) {
             return Json(json!({
                 "ok": false,
                 "error": format!("UNC-/Device-Pfad nicht erlaubt: {}", req.path)
             }));
         }
+        let target = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            let base_dir = req
+                .session_id
+                .as_deref()
+                .and_then(|sid| state.db.get_session_cwd(sid).ok().flatten())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| Self::effective_global_cwd_and_extras(&state).0);
+            std::path::PathBuf::from(base_dir).join(raw_target)
+        };
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let path_or_stripped_blocked = |cp: &std::path::Path| -> bool {
@@ -323,7 +376,7 @@ impl GatewayServer {
         let canon = target
             .canonicalize()
             .map(|p| p.to_string_lossy().replace(r"\\?\", ""))
-            .unwrap_or_else(|_| trimmed.to_string());
+            .map_err(|e| format!("Pfad '{trimmed}' konnte nicht kanonisiert werden: {e}"))?;
         if guardrails.path_blocked(&canon) {
             return Err(format!(
                 "Kanonisches Ziel ist gesperrt (permissions.blocked_paths): {trimmed}"
@@ -385,33 +438,39 @@ impl GatewayServer {
             }
         };
 
-        match std::env::set_current_dir(&canon) {
-            Ok(_) => {
-                let _ = state.db.set_config("terminal.cwd", &canon);
-                let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
-                let _ = state.event_bus.send(
-                    json!({
-                        "type": "cwd_changed",
-                        "cwd": canon,
-                        "extra_dirs": extra_dirs,
-                        "all_dirs": all_dirs,
-                        "timestamp": chrono::Utc::now().to_rfc3339()
-                    })
-                    .to_string(),
-                );
-                Json(json!({
-                    "ok": true,
-                    "cwd": canon,
-                    "extra_dirs": extra_dirs,
-                    "all_dirs": all_dirs,
-                    "message": format!("Arbeitsverzeichnis erfolgreich auf '{}' gesetzt.", canon)
-                }))
-            }
-            Err(e) => Json(json!({
+        // v0.5.8 (V-01): Niemals prozessglobales `std::env::set_current_dir` auf der Multi-Thread-
+        // Tokio-Runtime aufrufen — das globale Standard-Arbeitsverzeichnis wird race-frei in StateDb
+        // persistiert und explizit an Tool-/Dateihandler weitergereicht.
+        if let Err(e) = state.db.set_config("terminal.cwd", &canon) {
+            return Json(json!({
                 "ok": false,
-                "error": format!("Konnte Arbeitsverzeichnis nicht wechseln: {}", e)
-            })),
+                "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {}", e)
+            }));
         }
+        Self::record_workspace_audit(
+            &state,
+            None,
+            "cwd_set",
+            &format!("Globales Arbeitsverzeichnis gesetzt: {canon}"),
+        );
+        let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        let _ = state.event_bus.send(
+            json!({
+                "type": "cwd_changed",
+                "cwd": canon,
+                "extra_dirs": extra_dirs,
+                "all_dirs": all_dirs,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        Json(json!({
+            "ok": true,
+            "cwd": canon,
+            "extra_dirs": extra_dirs,
+            "all_dirs": all_dirs,
+            "message": format!("Arbeitsverzeichnis erfolgreich auf '{}' gesetzt.", canon)
+        }))
     }
 
     /// v0.5.7: `GET /api/system/workspaces` — Primäres + alle allgemein freigegebenen Arbeitsverzeichnisse.
@@ -492,13 +551,13 @@ impl GatewayServer {
                     Ok(c) => c,
                     Err(e) => return Json(json!({ "ok": false, "error": e })),
                 };
-                if let Err(e) = std::env::set_current_dir(&canon) {
+                // v0.5.8 (V-01): Kein prozessglobales `set_current_dir`; atomar in StateDb persistieren.
+                if let Err(e) = state.db.set_config("terminal.cwd", &canon) {
                     return Json(json!({
                         "ok": false,
-                        "error": format!("Konnte Arbeitsverzeichnis nicht wechseln: {e}")
+                        "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {e}")
                     }));
                 }
-                let _ = state.db.set_config("terminal.cwd", &canon);
             }
             other => {
                 return Json(json!({
@@ -516,6 +575,12 @@ impl GatewayServer {
             }));
         }
         let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        Self::record_workspace_audit(
+            &state,
+            None,
+            &format!("workspaces_{action}"),
+            &format!("cwd={cwd}; extra_dirs={}", extra_dirs.join(", ")),
+        );
         let _ = state.event_bus.send(
             json!({
                 "type": "workspaces_changed",
@@ -588,6 +653,12 @@ impl GatewayServer {
                 }));
             }
             hermes_agent::set_session_shell_cwd(&session_id, Some(&canon));
+            Self::record_workspace_audit(
+                &state,
+                Some(&session_id),
+                "session_cwd_set",
+                &format!("Chat-Arbeitsverzeichnis gesetzt: {canon}"),
+            );
             let _ = state.event_bus.send(
                 json!({
                     "type": "session_cwd_changed",
@@ -612,6 +683,12 @@ impl GatewayServer {
         } else {
             let _ = state.db.clear_session_cwd(&session_id);
             hermes_agent::set_session_shell_cwd(&session_id, None);
+            Self::record_workspace_audit(
+                &state,
+                Some(&session_id),
+                "session_cwd_cleared",
+                &format!("Chat-Arbeitsverzeichnis zurückgesetzt auf globalen Standard ({global_cwd})"),
+            );
             let _ = state.event_bus.send(
                 json!({
                     "type": "session_cwd_changed",

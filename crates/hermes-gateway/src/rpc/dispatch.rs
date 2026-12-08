@@ -1145,18 +1145,30 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             }),
         ),
         "project.facts" => {
-            let (cwd, git_branch, git_repo) = tokio::task::spawn_blocking(|| {
-                let cwd = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            let configured_cwd = state
+                .db
+                .current()
+                .get_config("terminal.cwd")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir());
+            let (cwd, git_branch, git_repo) = tokio::task::spawn_blocking(move || {
+                let cwd = configured_cwd.unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
                 let git_branch = std::process::Command::new("git")
                     .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .current_dir(&cwd)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
                 let git_repo = std::process::Command::new("git")
                     .args(["rev-parse", "--show-toplevel"])
+                    .current_dir(&cwd)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())

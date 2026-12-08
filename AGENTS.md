@@ -89,5 +89,5 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 | `crates/hermes-skills/` | `src/lib.rs`, `store.rs`, `sources.rs`, `curator.rs` | Skill discovery, parsing, curator & Hub sync |
 | `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/js/*.js` (26 modules: `csp-events`, `backend-hub`, …), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, strict CSP (`0` inline `on*=`), Backend Hub, `SETTINGS_SECTIONS`, JS/XSS/CSP suites |
 | `crates/hermes-cli/`, `crates/hermes-tui/` | `hermes-cli/src/{main,*_cli}.rs`, `hermes-tui/src/*.rs` | CLI subcommands, REPL, doctor/ops, Ratatui terminal UI |
-| `crates/hermes-installer/` | `src/main.rs`, `payload/` | Self-contained Windows installer embedding `hermes-desktop.exe` + `hermes-cli.exe` |
+| `crates/hermes-installer/` | `src/{main,lib,gui}.rs`, `payload/` | Self-contained Windows (Win32 GUI + CLI) & Linux (CLI + `.deb`) installer with guided security profile & sandbox backend selection |
 | `skills/` | `skills/<name>/SKILL.md` | Built-in skills (`hermes-rust-port`, `subagent-delegation`, ...) |

@@ -542,7 +542,8 @@ impl GuardrailConfig {
             let p_low = p_norm.trim_end_matches('\\').to_ascii_lowercase();
             return c_low == p_low || c_low.starts_with(&format!("{p_low}\\"));
         }
-        // Lexical fallback when path doesn't exist yet on disk (never allow `..` escape)
+        // Lexical fallback when path doesn't exist yet on disk (never allow `..` escape).
+        // v0.5.8 (A2-N4): Auf Unix literale Backslashes in Dateinamen nicht als Trenner werten.
         let joined = if cand_path.is_absolute() {
             candidate.to_string()
         } else if let Some(fb) = fallback_base {
@@ -553,11 +554,42 @@ impl GuardrailConfig {
         } else {
             root_path.join(cand_path).to_string_lossy().to_string()
         };
-        let c_norm = Self::normalize_path(&joined).to_ascii_lowercase();
-        let p_norm = Self::normalize_path(root_trim)
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        c_norm == p_norm || c_norm.starts_with(&format!("{p_norm}\\"))
+        #[cfg(not(windows))]
+        {
+            let norm_unix = |raw: &str| -> String {
+                let mut out: Vec<&str> = Vec::new();
+                for seg in raw.trim().split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            if out.last().is_some_and(|last| *last != "..") {
+                                out.pop();
+                            } else {
+                                out.push("..");
+                            }
+                        }
+                        s => out.push(s),
+                    }
+                }
+                let joined = out.join("/");
+                if raw.trim().starts_with('/') {
+                    format!("/{joined}")
+                } else {
+                    joined
+                }
+            };
+            let c_norm = norm_unix(&joined);
+            let p_norm = norm_unix(root_trim).trim_end_matches('/').to_string();
+            return c_norm == p_norm || c_norm.starts_with(&format!("{p_norm}/"));
+        }
+        #[cfg(windows)]
+        {
+            let c_norm = Self::normalize_path(&joined).to_ascii_lowercase();
+            let p_norm = Self::normalize_path(root_trim)
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            c_norm == p_norm || c_norm.starts_with(&format!("{p_norm}\\"))
+        }
     }
 
     fn path_inside_project(&self, candidate: &str) -> bool {
@@ -930,44 +962,42 @@ impl GuardrailConfig {
             .or_else(|| self.command_blocked_path_reason(cmd))
     }
 
-    /// Glob-Match mit `*`-Wildcard (case-insensitive) — für blocked_paths-Einträge wie `C:\Users\*\*.ssh`.
+    /// Glob-Match mit `*`- und `?`-Wildcards (case-insensitive) — für blocked_paths-Einträge wie `C:\Users\*\*.ssh`.
     pub fn glob_match(pattern: &str, path: &str) -> bool {
         let p = pattern.trim().to_lowercase();
         let s = path.trim().to_lowercase();
         if p == s {
             return true;
         }
-        // Wildcard-Matcher: * = beliebig viele Zeichen. Terminiert garantiert — der Backtracking-
-        // Zweig erhöht si immer (niemals zurück), das Konsumieren von '*' erhöht pi.
-        fn match_here(p: &[u8], s: &[u8]) -> bool {
+        // Linearer Two-Pointer-Wildcard-Matcher (`*` = beliebig viele Zeichen, `?` = genau ein Zeichen).
+        fn match_here(p: &[char], s: &[char]) -> bool {
             let (mut pi, mut si) = (0usize, 0usize);
-            let mut star_pi: Option<usize> = None; // letztes gesehenes '*' in p
-            loop {
-                // aufeinanderfolgende '*' am aktuellen Pattern-Position konsumieren
-                while pi < p.len() && p[pi] == b'*' {
+            let mut star_pi: Option<usize> = None;
+            let mut star_si: usize = 0;
+            while si < s.len() {
+                if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+                    pi += 1;
+                    si += 1;
+                } else if pi < p.len() && p[pi] == '*' {
                     star_pi = Some(pi);
+                    star_si = si;
                     pi += 1;
-                }
-                if pi >= p.len() {
-                    // Pattern verbraucht: passt nur, wenn ein '*' den Rest schlucken kann
-                    return si == s.len() || star_pi.is_some();
-                }
-                if si >= s.len() {
-                    return false;
-                }
-                if p[pi] == s[si] {
-                    pi += 1;
-                    si += 1;
                 } else if let Some(sp) = star_pi {
-                    // '*' konsumiert ein Zeichen mehr: Rest des Patterns ab nächster String-Position
                     pi = sp + 1;
-                    si += 1;
+                    star_si += 1;
+                    si = star_si;
                 } else {
                     return false;
                 }
             }
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            pi == p.len()
         }
-        match_here(p.as_bytes(), s.as_bytes())
+        let p_chars: Vec<char> = p.chars().collect();
+        let s_chars: Vec<char> = s.chars().collect();
+        match_here(&p_chars, &s_chars)
     }
 
     /// F-02: Lexikalische Kanonisierung eines Pfads — löst `.`/`..`-Segmente auf und normalisiert
@@ -1064,8 +1094,12 @@ impl GuardrailConfig {
                 return false;
             }
             let e_slash_norm = e_raw.replace('/', "\\");
+            let e_slash_trimmed = e_slash_norm.trim_end_matches('\\');
             let path_norm = Self::normalize_path(path);
-            if Self::glob_match(&e_slash_norm, &path_norm) {
+            if Self::glob_match(e_slash_trimmed, &path_norm)
+                || (!e_slash_trimmed.ends_with('*')
+                    && Self::glob_match(&format!("{}\\*", e_slash_trimmed), &path_norm))
+            {
                 return true;
             }
             let en = Self::normalize_path(e_raw).to_lowercase();
@@ -1143,7 +1177,9 @@ impl GuardrailConfig {
             s
         };
 
-        // Tokenize preserving quoted spans and tracking leading-executable position per pipeline/command.
+        // Tokenize preserving adjacent quoted/unquoted word coalescing (v0.5.8 F3:
+        // `"/etc/"passwd`, `~/.s""sh/id_rsa` oder `'~'/.ssh/id_rsa` ergeben EIN zusammenhängendes
+        // Token statt getrennter Fragmente) und tracking leading-executable position per pipeline.
         let mut tokens: Vec<(String, bool, bool)> = Vec::new(); // (text, is_leading_cmd, was_quoted)
         let chars: Vec<char> = cmd.chars().collect();
         let mut i = 0usize;
@@ -1167,30 +1203,14 @@ impl GuardrailConfig {
                 continue;
             }
             let leading = expect_cmd && !after_redirect;
-            if c == '"' || c == '\'' {
-                let quote = c;
-                i += 1;
-                let mut buf = String::new();
-                while i < chars.len() && chars[i] != quote {
-                    buf.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() && chars[i] == quote {
-                    i += 1;
-                }
-                if !buf.is_empty() {
-                    tokens.push((buf, leading, true));
-                }
-                expect_cmd = false;
-                after_redirect = false;
-                continue;
-            }
             let mut buf = String::new();
+            let mut saw_quote = false;
             while i < chars.len()
                 && !chars[i].is_whitespace()
                 && !matches!(chars[i], ';' | '|' | '&' | '>' | '<')
             {
                 if chars[i] == '"' || chars[i] == '\'' {
+                    saw_quote = true;
                     let q = chars[i];
                     i += 1;
                     while i < chars.len() && chars[i] != q {
@@ -1206,11 +1226,178 @@ impl GuardrailConfig {
                 }
             }
             if !buf.is_empty() {
-                tokens.push((buf, leading, false));
+                tokens.push((buf, leading, saw_quote));
             }
             expect_cmd = false;
             after_redirect = false;
         }
+
+        // v0.5.8 (Audit F3): De-Escaping für POSIX-Inline-Backslashes (`~/.s\sh/id_rsa`, `/etc/p\asswd`)
+        // und PowerShell-Backtick-Escapes (`~\.s`sh\id_rsa`, `.e`nv`).
+        let deescape_posix_or_ps = |raw: &str| -> Option<String> {
+            let mut out = String::with_capacity(raw.len());
+            let mut changed = false;
+            let is_win_drive = raw.len() >= 2
+                && raw.as_bytes()[0].is_ascii_alphabetic()
+                && raw.as_bytes()[1] == b':';
+            let is_unc = raw.starts_with(r"\\");
+            let posix_style = !is_win_drive
+                && !is_unc
+                && (raw.starts_with('/')
+                    || raw.starts_with("~/")
+                    || raw.starts_with("./")
+                    || raw.starts_with("../")
+                    || raw.contains('/'));
+            let cs: Vec<char> = raw.chars().collect();
+            let mut idx = 0usize;
+            while idx < cs.len() {
+                let ch = cs[idx];
+                if ch == '`' && idx + 1 < cs.len() {
+                    // PowerShell-Escape-Backtick vor normalem Zeichen entfernen
+                    changed = true;
+                    out.push(cs[idx + 1]);
+                    idx += 2;
+                    continue;
+                }
+                if posix_style && ch == '\\' && idx + 1 < cs.len() {
+                    changed = true;
+                    out.push(cs[idx + 1]);
+                    idx += 2;
+                    continue;
+                }
+                out.push(ch);
+                idx += 1;
+            }
+            if changed { Some(out) } else { None }
+        };
+
+        // v0.5.8 (Audit F3): Prüft Shell-Globs (`~/.ss?/id_*`, `~/.s[s]h/id_rsa`, `/etc/shad*`,
+        // `~/*/.env`) gegen konfigurierte `blocked_paths` sowie hochsensible Ziel-Segmente, ohne
+        // harmlose Projekt-Globs (`src/*.rs`, `*.json`, `*.md`) fälschlich zu blockieren.
+        let expand_char_classes = |pat: &str| -> String {
+            let mut out = String::with_capacity(pat.len());
+            let cs: Vec<char> = pat.chars().collect();
+            let mut idx = 0usize;
+            while idx < cs.len() {
+                if cs[idx] == '['
+                    && let Some(end_rel) = cs[idx + 1..].iter().position(|&c| c == ']')
+                {
+                    let inner = &cs[idx + 1..idx + 1 + end_rel];
+                    if inner.len() == 1 && inner[0] != '!' && inner[0] != '^' {
+                        out.push(inner[0]);
+                    } else if !inner.is_empty() {
+                        out.push('?');
+                    }
+                    idx += end_rel + 2;
+                    continue;
+                }
+                out.push(cs[idx]);
+                idx += 1;
+            }
+            out
+        };
+
+        let concrete_blocked_targets: Vec<String> = self
+            .blocked_paths
+            .iter()
+            .filter_map(|entry| {
+                let e = entry.trim();
+                if e.is_empty() || e.contains('*') || e.contains('?') {
+                    return None;
+                }
+                Some(Self::normalize_path(&expand_aliases(e)).to_ascii_lowercase())
+            })
+            .collect();
+
+        let glob_hits_blocked = |expanded_path: &str| -> bool {
+            if !expanded_path.contains(['*', '?', '[']) {
+                return false;
+            }
+            let normalized_glob =
+                Self::normalize_path(&expand_char_classes(expanded_path)).to_ascii_lowercase();
+            let g_segs: Vec<&str> = normalized_glob.split('\\').filter(|s| !s.is_empty()).collect();
+            if g_segs.is_empty() {
+                return false;
+            }
+            let is_generic_ext_or_star = |seg: &str| -> bool {
+                seg == "*"
+                    || seg == "*.*"
+                    || (seg.starts_with("*.") && !seg[2..].contains('.'))
+            };
+            let literal_count = |seg: &str| -> usize {
+                seg.chars().filter(|c| !matches!(c, '*' | '?')).count()
+            };
+
+            // 1) Segmentweise Prüfung gegen konkrete `blocked_paths`-Einträge (verhindert,
+            //    dass `*` Pfadtrenner überspringt oder generisches `*.json` auf `auth.json` matcht).
+            for target in &concrete_blocked_targets {
+                let t_segs: Vec<&str> = target.split('\\').filter(|s| !s.is_empty()).collect();
+                if t_segs.is_empty() {
+                    continue;
+                }
+                if t_segs.len() == 1 {
+                    let t_seg = t_segs[0];
+                    if g_segs.iter().any(|&seg| {
+                        !is_generic_ext_or_star(seg)
+                            && (seg == t_seg
+                                || (seg.contains(['*', '?'])
+                                    && literal_count(seg) >= 2
+                                    && Self::glob_match(seg, t_seg)))
+                    }) {
+                        return true;
+                    }
+                } else {
+                    let same_root_anchor =
+                        normalized_glob.starts_with('\\') == target.starts_with('\\');
+                    if same_root_anchor
+                        && g_segs.len() >= t_segs.len()
+                        && t_segs
+                            .iter()
+                            .enumerate()
+                            .all(|(idx, t_seg)| Self::glob_match(g_segs[idx], t_seg))
+                    {
+                        return true;
+                    }
+                }
+            }
+            // 2) Gezielte Segment-Obfuskation gegen hochsensible Verzeichnisse/Dateien
+            //    (nur Segmente mit Wildcard UND mindestens 2 buchstäblichen Ankerzeichen, damit
+            //    generisches `src/*` oder `*.rs` / `*.json` niemals falsch anschlägt!).
+            const SENSITIVE_SEGMENTS: &[&str] = &[
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".kube",
+                ".env",
+                "hermes.db",
+                "vault.db",
+                "auth.json",
+                "loopback.token",
+                "shadow",
+                "id_rsa",
+                "id_ed25519",
+            ];
+            for (seg_idx, seg) in g_segs.iter().enumerate() {
+                if !seg.contains(['*', '?']) {
+                    continue;
+                }
+                if literal_count(seg) < 2 || is_generic_ext_or_star(seg) {
+                    continue;
+                }
+                for sens in SENSITIVE_SEGMENTS {
+                    if Self::glob_match(seg, sens) {
+                        // Für `shadow` nur in System-Pfadkontext (`/etc/shad*`), nicht im Projektordner.
+                        if *sens == "shadow"
+                            && !(seg_idx > 0 && g_segs[seg_idx - 1] == "etc")
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+            }
+            false
+        };
 
         let is_allowed_leading_exe = |expanded_path: &str, leading: bool| -> bool {
             if !leading {
@@ -1225,15 +1412,21 @@ impl GuardrailConfig {
         let mut scrubbed_for_space_scan = String::new();
         for (raw_tok, leading, was_quoted) in &tokens {
             let trimmed = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '`'));
-            let mut candidates: Vec<&str> = vec![trimmed];
+            let mut candidates: Vec<String> = vec![trimmed.to_string()];
+            if let Some(deescaped) = deescape_posix_or_ps(trimmed) {
+                candidates.push(deescaped);
+            }
             if let Some((_, rhs)) = trimmed.split_once('=') {
                 let rhs_clean = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
                 if !rhs_clean.is_empty() {
-                    candidates.push(rhs_clean);
+                    candidates.push(rhs_clean.to_string());
+                    if let Some(deescaped) = deescape_posix_or_ps(rhs_clean) {
+                        candidates.push(deescaped);
+                    }
                 }
             }
             let mut token_is_safe_exe = false;
-            for cand in candidates {
+            for cand in &candidates {
                 let expanded = expand_aliases(cand);
                 if is_allowed_leading_exe(&expanded, *leading) {
                     token_is_safe_exe = true;
@@ -1244,7 +1437,7 @@ impl GuardrailConfig {
                     || expanded.contains(':')
                     || (!*leading && !expanded.starts_with('-'))
                 {
-                    if self.path_blocked(&expanded) {
+                    if self.path_blocked(&expanded) || glob_hits_blocked(&expanded) {
                         return Some(format!(
                             "Befehl blockiert (permissions.blocked_paths): Zugriff auf gesperrten Pfad '{}' erkannt",
                             cand
@@ -1322,7 +1515,56 @@ impl GuardrailConfig {
                 dirs.push(std::path::PathBuf::from(t).join(".hermes").join("scratch"));
             }
         }
-        dirs.push(std::env::temp_dir().join("rusty-hermes-scratch"));
+        #[cfg(windows)]
+        {
+            dirs.push(std::env::temp_dir().join("rusty-hermes-scratch"));
+        }
+        #[cfg(unix)]
+        {
+            // v0.5.8 (Audit N3): Unter Linux niemals pauschal das vorhersehbare gemeinsame
+            // `/tmp/rusty-hermes-scratch` zulassen (Symlink-Precreate-Risiko durch andere lokale
+            // Benutzer). Nutze `$XDG_RUNTIME_DIR/rusty-hermes-scratch` oder ein strikt
+            // UID-gebundenes `0700`-Verzeichnis und lehne Symlinks / fremde Owner ab.
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            let candidate = std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|v| std::path::PathBuf::from(v).join("rusty-hermes-scratch"))
+                .unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("rusty-hermes-scratch-{uid}"))
+                });
+            let safe_dir = match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && meta.uid() == uid
+                        && (meta.permissions().mode() & 0o077) == 0
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if std::fs::create_dir(&candidate).is_ok() {
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                        std::fs::symlink_metadata(&candidate).is_ok_and(|m| {
+                            !m.file_type().is_symlink()
+                                && m.is_dir()
+                                && m.uid() == uid
+                                && (m.permissions().mode() & 0o077) == 0
+                        })
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if safe_dir {
+                dirs.push(candidate);
+            }
+        }
         dirs
     }
 
@@ -3117,5 +3359,76 @@ mod tests {
         // Blocked paths (.env, .ssh) stay strictly blocked even inside an allowed extra workspace dir!
         assert!(chat_g.read_allowed(r"D:\SharedDocs\.env").is_err());
         assert!(chat_g.write_allowed(r"D:\ProjectB\.ssh\id_rsa").is_err());
+    }
+
+    #[test]
+    fn v058_f3_blocks_backslash_quote_and_glob_evasions_without_false_positives() {
+        let g = GuardrailConfig::default();
+        // Audit 1 F3: POSIX-Backslash-Escapes, Quote-Splitting und Glob-Wildcards gegen blocked_paths
+        assert!(
+            g.command_blocked_path_reason(r"cat ~/.s\sh/id_rsa").is_some(),
+            "POSIX backslash escape in ~/.s\\sh/id_rsa must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r#"cat ~/.s""sh/id_rsa"#).is_some(),
+            "adjacent empty-quote split in ~/.s\"\"sh/id_rsa must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r#"cat "/etc/"shadow"#).is_some(),
+            "leading-quote word split in \"/etc/\"shadow must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r"cat ~/.ss?/id_rsa").is_some(),
+            "glob ~/.ss?/id_rsa must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r"cat ~/.s[s]h/id_rsa").is_some(),
+            "char-class glob ~/.s[s]h/id_rsa must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r"cat /etc/shad*").is_some(),
+            "glob /etc/shad* must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("type ~\\.s`sh\\id_rsa").is_some(),
+            "PowerShell backtick escape in .ssh must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r"cat ~/.ss?/config").is_some(),
+            "glob ~/.ss?/config (without id_rsa filename) must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason(r"cat ~/.s[s]h/known_hosts").is_some(),
+            "char-class glob ~/.s[s]h/known_hosts must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("cat auth.js?n").is_some(),
+            "targeted glob auth.js?n must be blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("cat /etc/sha[d]ow").is_some(),
+            "char-class /etc/sha[d]ow must be blocked"
+        );
+        // Keine False Positives auf normalen Projekt-Globs!
+        assert!(
+            g.command_blocked_path_reason("ls src/*.rs").is_none(),
+            "normal Rust glob must not be falsely blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("dir *.json").is_none(),
+            "normal *.json glob must not be falsely blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("ls src/*.json").is_none(),
+            "normal src/*.json glob must not be falsely blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("ls *").is_none(),
+            "generic wildcard ls * must not be falsely blocked"
+        );
+        assert!(
+            g.command_blocked_path_reason("cargo test --workspace").is_none(),
+            "normal cargo test must not be falsely blocked"
+        );
     }
 }
