@@ -774,7 +774,12 @@ async fn execute_tool_guarded_inner(
         // Phase 1B + Audit-03: Explizit aktivierte, unverkettete Projekt-Build-/Skript-Presets dürfen
         // (sofern nicht Dangerous, nicht im strict-Profil und nicht über externe Kanal-Grenzen)
         // mit live synchronisierten Guardrails + Audit-Log durchlaufen.
-        let live_preset_guard = guardrails.merge_live(&all_configs);
+        let live_preset_guard = guardrails.merge_live(&all_configs).with_session_workspace(
+            db.get_session_cwd(session_id)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
         let workspace_preset_kind = if mutating
             && name == "terminal_exec"
             && !is_strict_profile
@@ -908,6 +913,13 @@ async fn execute_tool_guarded_inner(
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .or_else(|| {
+                        db.get_session_cwd(session_id)
+                            .ok()
+                            .flatten()
+                            .filter(|s| std::path::Path::new(s).is_dir())
+                    })
+                    .or_else(|| guardrails.project_dir.clone())
+                    .or_else(|| {
                         db.get_config("terminal.cwd")
                             .ok()
                             .flatten()
@@ -993,7 +1005,8 @@ async fn execute_tool_guarded_inner(
                         hermes_tools::sandbox::SandboxBackend::from_configs(&configs)
                     };
                     let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
-                        .with_working_dir(dir);
+                        .with_working_dir(dir)
+                        .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs());
                     if use_live_host_backend {
                         sb_limits = sb_limits.with_live_host_execution();
                     }
@@ -1730,7 +1743,8 @@ async fn execute_tool_guarded_inner(
                 .get("code_execution.mode")
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "project".to_string());
-            let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs);
+            let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
+                .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs());
             if live_lease_host_open {
                 sb_limits = sb_limits.with_live_host_execution();
                 if let Some(ref pdir) = guardrails.project_dir {

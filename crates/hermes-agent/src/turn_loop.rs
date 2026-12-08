@@ -727,8 +727,19 @@ impl AgentLoop {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(approval::APPROVAL_TIMEOUT_SECS);
-        // WP-0.1: config-gesteuerte Guardrails für die Tool-Ausführung (Permissions/Security/Browser-Einstellungen)
-        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        // WP-0.1 + v0.5.7 (Option A): config-gesteuerte Guardrails für die Tool-Ausführung.
+        // Falls diesem Chat ein eigenes Arbeitsverzeichnis (`sessions.cwd`) zugewiesen ist,
+        // ersetzt es `project_dir`, während allgemein freigegebene `extra_workspace_dirs` erhalten bleiben.
+        let session_cwd_override = self
+            .db
+            .current()
+            .get_session_cwd(session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir());
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_workspace(session_cwd_override.as_deref());
         // M-07 + WP-1.1 + A-15a: Toolset-Toggles, optionales Upstream-Toolset und Plattform-Filterung
         let session_platform = crate::tool_schemas::infer_session_platform(session_id, &configs);
         let selection = Self::select_run_tools_for_platform(&configs, session_platform.as_deref())?;
@@ -1129,8 +1140,16 @@ impl AgentLoop {
             .unwrap_or(3)
             .min(10);
 
-        // 4. Nachrichten für Inferenz vorbereiten
-        let mut system_prompt = self.get_system_prompt_with_overrides(config_overrides);
+        // 4. Nachrichten für Inferenz vorbereiten (Chat-spezifisches Arbeitsverzeichnis in System-Prompt einblenden)
+        let mut prompt_overrides_buf: std::collections::HashMap<String, String>;
+        let effective_prompt_overrides = if let Some(ref scwd) = session_cwd_override {
+            prompt_overrides_buf = config_overrides.clone();
+            prompt_overrides_buf.insert("terminal.cwd".to_string(), scwd.clone());
+            &prompt_overrides_buf
+        } else {
+            config_overrides
+        };
+        let mut system_prompt = self.get_system_prompt_with_overrides(effective_prompt_overrides);
 
         // Aktive Skills erfassen (entdeckte SKILL.md inkl. exaktem Pfad + YAML-Beschreibung)
         let active_skills = resolve_active_skills_with_paths(&configs);
@@ -1186,13 +1205,21 @@ impl AgentLoop {
                 .get("permissions.sandbox_backend")
                 .map(String::as_str)
                 .unwrap_or("os");
+            let expected_cwd_line = session_cwd_override
+                .as_deref()
+                .or_else(|| configs.get("terminal.cwd").map(String::as_str))
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| format!("Arbeitsverzeichnis: {c}"));
             match self.db.get_session_system_prompt(session_id) {
                 Ok(Some(frozen))
                     if is_frozen_system_prompt_compatible(
                         &frozen,
                         std::env::consts::OS,
                         active_backend,
-                    ) =>
+                    ) && expected_cwd_line.as_ref().is_none_or(|line| {
+                        !frozen.contains("Arbeitsverzeichnis:") || frozen.contains(line.as_str())
+                    }) =>
                 {
                     system_prompt = frozen;
                 }
@@ -1783,9 +1810,10 @@ impl AgentLoop {
             && !active_skills.is_empty()
         {
             let already_loaded = collect_already_loaded_skills(&api_messages);
-            let ws_hint = configs
-                .get("terminal.cwd")
-                .map(|s| s.trim())
+            let ws_hint = guardrails
+                .project_dir
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty());
             let preload_plan = select_and_preload_skills_for_turn(
                 effective_prompt,

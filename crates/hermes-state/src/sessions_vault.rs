@@ -267,6 +267,17 @@ impl StateDb {
         Ok(())
     }
 
+    /// Entfernt das chat-spezifische Arbeitsverzeichnis (`cwd = NULL`), sodass die Session
+    /// wieder das globale Standard-Arbeitsverzeichnis (`terminal.cwd`) erbt.
+    pub fn clear_session_cwd(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET cwd = NULL WHERE id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
     /// Stage B: Session archivieren/entarchivieren (`session.archive`, `session.set_hidden`).
     pub fn set_session_archived(&self, session_id: &str, archived: bool) -> Result<()> {
         let conn = self.conn.lock();

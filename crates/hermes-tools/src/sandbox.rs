@@ -57,6 +57,8 @@ pub struct SandboxLimits {
     pub sandbox_mode: Option<String>,
     /// Projektverzeichnis für `sandbox_mode == "project"`.
     pub project_dir: Option<PathBuf>,
+    /// Zusätzliche allgemein freigegebene Arbeitsverzeichnisse (`terminal.workspace_dirs`, v0.5.7).
+    pub extra_workspace_dirs: Vec<PathBuf>,
     /// RH-007: Steuert, ob Netzwerkzugriff in der Sandbox erlaubt ist (`permissions.sandbox_allow_network`).
     /// Standardmäßig `false` im Strict-Profil (`security.profile = strict`), sonst `true`.
     /// Bei `false` blockiert Linux Landlock ABI >= 4 sämtliche TCP-Connect-/Bind-Syscalls im Kernel.
@@ -84,6 +86,7 @@ impl Default for SandboxLimits {
             max_processes: None,
             sandbox_mode: None,
             project_dir: None,
+            extra_workspace_dirs: Vec::new(),
             allow_network: true,
             require_network_isolation: false,
             strict_profile: false,
@@ -123,6 +126,15 @@ impl SandboxLimits {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let extra_workspace_dirs = configs
+            .get("terminal.workspace_dirs")
+            .map(|v| {
+                crate::guardrails::parse_workspace_dirs(v)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
         let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
             .ok()
             .as_deref()
@@ -150,6 +162,7 @@ impl SandboxLimits {
             max_processes,
             sandbox_mode,
             project_dir,
+            extra_workspace_dirs,
             allow_network,
             require_network_isolation,
             strict_profile,
@@ -258,6 +271,16 @@ impl SandboxLimits {
         } else if self.project_dir.is_none() {
             self.project_dir = std::env::current_dir().ok();
         }
+        self
+    }
+
+    /// Ergänzt zusätzliche freigegebene Arbeitsverzeichnisse für `bwrap`/`wsl_bwrap`/`docker`/Landlock.
+    pub fn with_extra_workspace_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.extra_workspace_dirs = dirs.into_iter().map(Into::into).collect();
         self
     }
 
@@ -566,30 +589,157 @@ pub fn bwrap_runtime_ro_root(executable: &std::path::Path) -> Option<PathBuf> {
     Some(candidate.to_path_buf())
 }
 
+fn is_broad_forbidden_extra_mount(posix_or_win: &str) -> bool {
+    let trimmed = posix_or_win.trim().trim_end_matches(['/', '\\']);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "/" | "/home" | "/root" | "/mnt" | "/media" | "/etc" | "/var" | "/usr" | "/bin" | "/proc" | "/sys" | "/dev"
+        )
+    {
+        return true;
+    }
+    // Reject bare drive roots (`C:`, `/mnt/c`) and Windows system roots
+    if lower.len() == 2 && lower.as_bytes()[0].is_ascii_alphabetic() && lower.as_bytes()[1] == b':' {
+        return true;
+    }
+    if lower.starts_with("/mnt/") && lower.len() == 6 {
+        return true;
+    }
+    if lower == r"c:\windows" || lower.starts_with(r"c:\windows\") || lower.starts_with("/mnt/c/windows") {
+        return true;
+    }
+    false
+}
+
 /// Baut eine gehärtete Wrapper-Kommandozeile für `bwrap`, `wsl-bwrap`, `docker` oder `podman`.
 pub fn wrap_command_for_backend(
     backend: &SandboxBackend,
     cmd: &str,
     project_dir: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
+    wrap_command_for_backend_with_extras(backend, cmd, project_dir, &[])
+}
+
+fn relative_subpath_if_strict_ancestor(ancestor: &str, child: &str) -> Option<String> {
+    let norm = |s: &str| {
+        s.trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let a = norm(ancestor);
+    let c = norm(child);
+    if a.is_empty() || c.len() <= a.len() {
+        return None;
+    }
+    let a_cmp = if cfg!(windows) {
+        a.to_ascii_lowercase()
+    } else {
+        a.clone()
+    };
+    let c_cmp = if cfg!(windows) {
+        c.to_ascii_lowercase()
+    } else {
+        c.clone()
+    };
+    let prefix = format!("{a_cmp}/");
+    if c_cmp.starts_with(&prefix) {
+        let rel = c[a.len() + 1..].trim_start_matches('/');
+        if !rel.is_empty() {
+            return Some(rel.to_string());
+        }
+    }
+    None
+}
+
+/// Wie [`wrap_command_for_backend`], bindet jedoch zusätzlich explizit freigegebene
+/// Mehrfach-Arbeitsverzeichnisse (`extra_dirs`) gehärtet ein (ohne breite Host-/Systemwurzeln).
+/// Läuft ein Befehl in einem Unterordner eines erlaubten Arbeitsverzeichnisses, wird die volle
+/// Workspace-Wurzel gemountet (alle Unterordner & Geschwister bleiben erreichbar) und per
+/// `--chdir`/`-w` direkt in den Unterordner gewechselt.
+pub fn wrap_command_for_backend_with_extras(
+    backend: &SandboxBackend,
+    cmd: &str,
+    project_dir: Option<&str>,
+    extra_dirs: &[PathBuf],
+) -> Option<(String, Vec<String>)> {
     if matches!(backend, SandboxBackend::Os) {
         return None;
     }
     let abs_dir = resolve_absolute_sandbox_dir(project_dir)?;
+    let mut candidate_extras: Vec<String> = Vec::new();
+    for ex in extra_dirs {
+        let Some(raw) = ex.to_str() else {
+            continue;
+        };
+        let Some(abs_ex) = resolve_absolute_sandbox_dir(Some(raw)) else {
+            continue;
+        };
+        if is_broad_forbidden_extra_mount(&abs_ex)
+            || candidate_extras.iter().any(|e| e.eq_ignore_ascii_case(&abs_ex))
+        {
+            continue;
+        }
+        if std::path::Path::new(&abs_ex).is_dir() {
+            candidate_extras.push(abs_ex);
+        }
+    }
+    // Falls `abs_dir` ein Unterordner eines erlaubten Workspace-Roots ist, den umfassendsten
+    // (flachsten) erlaubten Workspace-Root als Primär-Mount nutzen und per `--chdir`/`-w`
+    // in den Unterordner wechseln.
+    let mut mount_root = abs_dir.clone();
+    let mut workdir_rel: Option<String> = None;
+    for ex in &candidate_extras {
+        if let Some(rel) = relative_subpath_if_strict_ancestor(ex, &abs_dir)
+            && ex.len() < mount_root.len()
+        {
+            mount_root = ex.clone();
+            workdir_rel = Some(rel);
+        }
+    }
+    let mut resolved_extras: Vec<String> = Vec::new();
+    for ex in candidate_extras {
+        if ex.eq_ignore_ascii_case(&mount_root)
+            || relative_subpath_if_strict_ancestor(&mount_root, &ex).is_some()
+        {
+            // Bereits rekursiv über `mount_root` eingebunden
+            continue;
+        }
+        resolved_extras.push(ex);
+    }
     match backend {
         SandboxBackend::Os => None,
         SandboxBackend::WslBwrap => {
-            let wsl_dir = windows_path_to_wsl(&abs_dir)?;
+            let wsl_mount = windows_path_to_wsl(&mount_root)?;
+            let wsl_chdir = windows_path_to_wsl(&abs_dir)?;
             let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
             append_minimal_bwrap_fs_args(&mut args, false);
             args.extend([
                 "--dir".to_string(),
-                wsl_dir.clone(),
+                wsl_mount.clone(),
                 "--bind".to_string(),
-                wsl_dir.clone(),
-                wsl_dir.clone(),
+                wsl_mount.clone(),
+                wsl_mount.clone(),
+            ]);
+            for ex in &resolved_extras {
+                if let Some(wsl_ex) = windows_path_to_wsl(ex)
+                    && wsl_ex != wsl_mount
+                    && !is_broad_forbidden_extra_mount(&wsl_ex)
+                {
+                    args.extend([
+                        "--dir".to_string(),
+                        wsl_ex.clone(),
+                        "--bind".to_string(),
+                        wsl_ex.clone(),
+                        wsl_ex,
+                    ]);
+                }
+            }
+            args.extend([
                 "--chdir".to_string(),
-                wsl_dir,
+                wsl_chdir,
                 "--".to_string(),
                 "bash".to_string(),
                 "-c".to_string(),
@@ -602,10 +752,23 @@ pub fn wrap_command_for_backend(
             append_minimal_bwrap_fs_args(&mut args, false);
             args.extend([
                 "--dir".to_string(),
-                abs_dir.clone(),
+                mount_root.clone(),
                 "--bind".to_string(),
-                abs_dir.clone(),
-                abs_dir.clone(),
+                mount_root.clone(),
+                mount_root.clone(),
+            ]);
+            for ex in &resolved_extras {
+                if !is_broad_forbidden_extra_mount(ex) {
+                    args.extend([
+                        "--dir".to_string(),
+                        ex.clone(),
+                        "--bind".to_string(),
+                        ex.clone(),
+                        ex.clone(),
+                    ]);
+                }
+            }
+            args.extend([
                 "--chdir".to_string(),
                 abs_dir,
                 "--".to_string(),
@@ -622,7 +785,7 @@ pub fn wrap_command_for_backend(
                 "podman"
             };
             let safe_image = sanitize_container_image(image);
-            let args = vec![
+            let mut args = vec![
                 "run".to_string(),
                 "--rm".to_string(),
                 "--network=none".to_string(),
@@ -635,14 +798,24 @@ pub fn wrap_command_for_backend(
                 "--pids-limit=64".to_string(),
                 "--memory=1g".to_string(),
                 "-v".to_string(),
-                format!("{abs_dir}:/workspace"),
+                format!("{mount_root}:/workspace"),
+            ];
+            for (idx, ex) in resolved_extras.iter().enumerate() {
+                args.push("-v".to_string());
+                args.push(format!("{ex}:/workspaces/{}", idx + 1));
+            }
+            let container_wd = match workdir_rel {
+                Some(rel) => format!("/workspace/{rel}"),
+                None => "/workspace".to_string(),
+            };
+            args.extend([
                 "-w".to_string(),
-                "/workspace".to_string(),
+                container_wd,
                 safe_image,
                 "sh".to_string(),
                 "-c".to_string(),
                 cmd.to_string(),
-            ];
+            ]);
             Some((bin.to_string(), args))
         }
     }
@@ -2385,6 +2558,15 @@ mod linux_landlock {
             if let Ok(cs) = CString::new(canon_proj.as_os_str().as_bytes()) {
                 rw_cstrs.push(cs);
             }
+            for extra in &limits.extra_workspace_dirs {
+                if let Ok(canon_ex) = std::fs::canonicalize(extra)
+                    && canon_ex.is_dir()
+                    && canon_ex != canon_proj
+                    && let Ok(cs) = CString::new(canon_ex.as_os_str().as_bytes())
+                {
+                    rw_cstrs.push(cs);
+                }
+            }
             for rw_dir in ["/tmp", "/var/tmp"] {
                 let p = Path::new(rw_dir);
                 if p.is_dir()
@@ -3987,5 +4169,54 @@ print(json.dumps(res))
         assert!(!live_limits.windows_restricted_token);
         assert!(!live_limits.windows_low_integrity);
         assert_eq!(live_limits.sandbox_mode.as_deref(), Some("unrestricted"));
+    }
+
+    #[test]
+    fn v057_wrap_command_mounts_extra_workspace_dirs_safely() {
+        let base = std::env::temp_dir().join(format!("hermes-v057-sb-{}", std::process::id()));
+        let proj = base.join("proj_main");
+        let extra = base.join("shared_docs");
+        let _ = std::fs::create_dir_all(&proj);
+        let _ = std::fs::create_dir_all(&extra);
+        let proj_s = proj.to_string_lossy().to_string();
+
+        let (bin, args) = wrap_command_for_backend_with_extras(
+            &SandboxBackend::Docker("alpine:3".into()),
+            "ls",
+            Some(&proj_s),
+            &[extra.clone(), PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })],
+        )
+        .expect("docker wrapper");
+        assert_eq!(bin, "docker");
+        assert!(
+            args.iter().any(|a| a.ends_with(":/workspaces/1")),
+            "extra dir must be mounted as /workspaces/1: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.ends_with(":/workspaces/2")),
+            "broad root / or C:\\ must be rejected from extra mounts: {args:?}"
+        );
+
+        // Unterordner eines gewählten Workspace-Roots: Root wird gemountet, `-w` zeigt auf Unterordner!
+        let sub_deep = proj.join("packages").join("api");
+        let _ = std::fs::create_dir_all(&sub_deep);
+        let sub_s = sub_deep.to_string_lossy().to_string();
+        let (_, sub_args) = wrap_command_for_backend_with_extras(
+            &SandboxBackend::Docker("alpine:3".into()),
+            "pwd",
+            Some(&sub_s),
+            &[proj.clone(), extra.clone()],
+        )
+        .expect("docker sub wrapper");
+        assert!(
+            sub_args.iter().any(|a| a == "/workspace/packages/api"),
+            "working dir inside container must target nested subdirectory: {sub_args:?}"
+        );
+        assert!(
+            sub_args.iter().any(|a| a.ends_with("proj_main:/workspace")),
+            "workspace root must be mounted so sibling subdirectories remain accessible: {sub_args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

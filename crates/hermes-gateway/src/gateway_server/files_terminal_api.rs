@@ -5,7 +5,10 @@ use axum::{
     response::Json,
 };
 use serde_json::json;
-use super::types::{DirQuery, ExecRequest, FileQuery, FileWriteRequest, SetCwdRequest};
+use super::types::{
+    DirQuery, ExecRequest, FileQuery, FileWriteRequest, PickFolderRequest, SetCwdRequest,
+    SetSessionCwdRequest, WorkspacesUpdateRequest,
+};
 
 impl GatewayServer {
     pub(super) async fn terminal_exec_handler(
@@ -228,6 +231,16 @@ impl GatewayServer {
         if let Ok(Some(cfg_cwd)) = state.db.get_config("terminal.cwd") {
             allowed_roots.push(std::path::PathBuf::from(cfg_cwd));
         }
+        if let Ok(Some(raw_ws)) = state.db.get_config("terminal.workspace_dirs") {
+            for extra in hermes_tools::guardrails::parse_workspace_dirs(&raw_ws) {
+                allowed_roots.push(std::path::PathBuf::from(extra));
+            }
+        }
+        if let Some(ref sid) = req.session_id
+            && let Ok(Some(scwd)) = state.db.get_session_cwd(sid)
+        {
+            allowed_roots.push(std::path::PathBuf::from(scwd));
+        }
         if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
             allowed_roots.push(std::path::PathBuf::from(v));
         }
@@ -285,16 +298,74 @@ impl GatewayServer {
         }
     }
 
-    pub(super) async fn cwd_get_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    fn validate_workspace_dir_candidate(
+        guardrails: &hermes_tools::GuardrailConfig,
+        raw_path: &str,
+    ) -> Result<String, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+            return Err("Bitte einen gültigen Verzeichnispfad angeben.".to_string());
+        }
+        let target = std::path::Path::new(trimmed);
+        if crate::is_unsafe_unc_or_device_path(target) {
+            return Err(format!("UNC-/Device-Pfad nicht erlaubt: {trimmed}"));
+        }
+        if guardrails.path_blocked(trimmed) {
+            return Err(format!(
+                "Pfad ist gesperrt (permissions.blocked_paths): {trimmed}"
+            ));
+        }
+        if !target.exists() || !target.is_dir() {
+            return Err(format!(
+                "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
+            ));
+        }
+        let canon = target
+            .canonicalize()
+            .map(|p| p.to_string_lossy().replace(r"\\?\", ""))
+            .unwrap_or_else(|_| trimmed.to_string());
+        if guardrails.path_blocked(&canon) {
+            return Err(format!(
+                "Kanonisches Ziel ist gesperrt (permissions.blocked_paths): {trimmed}"
+            ));
+        }
+        Ok(canon)
+    }
+
+    fn effective_global_cwd_and_extras(state: &AppState) -> (String, Vec<String>, Vec<String>) {
         let current = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string());
-        let configured = state.db.get_config("terminal.cwd").unwrap_or(None);
+        let configured = state
+            .db
+            .get_config("terminal.cwd")
+            .unwrap_or(None)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let effective = configured.unwrap_or(current);
+        let extra_dirs = state
+            .db
+            .get_config("terminal.workspace_dirs")
+            .unwrap_or(None)
+            .map(|raw| hermes_tools::guardrails::parse_workspace_dirs(&raw))
+            .unwrap_or_default();
+        let mut all_dirs = vec![effective.clone()];
+        for d in &extra_dirs {
+            if !all_dirs.iter().any(|e| e.eq_ignore_ascii_case(d)) {
+                all_dirs.push(d.clone());
+            }
+        }
+        (effective, extra_dirs, all_dirs)
+    }
+
+    pub(super) async fn cwd_get_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+        let (effective, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
         Json(json!({
             "ok": true,
             "cwd": effective,
-            "exists": std::path::Path::new(&effective).exists()
+            "exists": std::path::Path::new(&effective).exists(),
+            "extra_dirs": extra_dirs,
+            "all_dirs": all_dirs,
         }))
     }
 
@@ -304,31 +375,26 @@ impl GatewayServer {
     ) -> Json<serde_json::Value> {
         let configs = state.db.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        if guardrails.path_blocked(&req.cwd) {
-            return Json(json!({
-                "ok": false,
-                "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", req.cwd)
-            }));
-        }
-        let target = std::path::Path::new(&req.cwd);
-        if !target.exists() || !target.is_dir() {
-            return Json(json!({
-                "ok": false,
-                "error": format!("Pfad '{}' existiert nicht oder ist kein Verzeichnis.", req.cwd)
-            }));
-        }
+        let canon = match Self::validate_workspace_dir_candidate(&guardrails, &req.cwd) {
+            Ok(c) => c,
+            Err(err) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": err
+                }));
+            }
+        };
 
-        match std::env::set_current_dir(target) {
+        match std::env::set_current_dir(&canon) {
             Ok(_) => {
-                let canon = target
-                    .canonicalize()
-                    .map(|p| p.to_string_lossy().replace(r"\\?\", ""))
-                    .unwrap_or_else(|_| req.cwd.clone());
                 let _ = state.db.set_config("terminal.cwd", &canon);
+                let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
                 let _ = state.event_bus.send(
                     json!({
                         "type": "cwd_changed",
                         "cwd": canon,
+                        "extra_dirs": extra_dirs,
+                        "all_dirs": all_dirs,
                         "timestamp": chrono::Utc::now().to_rfc3339()
                     })
                     .to_string(),
@@ -336,6 +402,8 @@ impl GatewayServer {
                 Json(json!({
                     "ok": true,
                     "cwd": canon,
+                    "extra_dirs": extra_dirs,
+                    "all_dirs": all_dirs,
                     "message": format!("Arbeitsverzeichnis erfolgreich auf '{}' gesetzt.", canon)
                 }))
             }
@@ -343,6 +411,328 @@ impl GatewayServer {
                 "ok": false,
                 "error": format!("Konnte Arbeitsverzeichnis nicht wechseln: {}", e)
             })),
+        }
+    }
+
+    /// v0.5.7: `GET /api/system/workspaces` — Primäres + alle allgemein freigegebenen Arbeitsverzeichnisse.
+    pub(super) async fn workspaces_get_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        Json(json!({
+            "ok": true,
+            "cwd": cwd,
+            "extra_dirs": extra_dirs,
+            "all_dirs": all_dirs,
+        }))
+    }
+
+    /// v0.5.7: `POST /api/system/workspaces` — Mehrfachauswahl allgemeiner Arbeitsverzeichnisse
+    /// (add / remove / set / set_primary), strikt gegen `blocked_paths`, UNC/Device & `is_dir()` validiert.
+    pub(super) async fn workspaces_update_handler(
+        State(state): State<AppState>,
+        Json(req): Json<WorkspacesUpdateRequest>,
+    ) -> Json<serde_json::Value> {
+        let configs = state.db.get_all_configs().unwrap_or_default();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let (_, mut extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
+        let action = req.action.trim().to_ascii_lowercase();
+
+        match action.as_str() {
+            "add" => {
+                let mut candidates = Vec::new();
+                if let Some(p) = req.path.as_deref() {
+                    candidates.push(p.to_string());
+                }
+                if let Some(ps) = req.paths {
+                    candidates.extend(ps);
+                }
+                if candidates.is_empty() {
+                    return Json(json!({
+                        "ok": false,
+                        "error": "Bitte mindestens einen Verzeichnispfad angeben."
+                    }));
+                }
+                for cand in candidates {
+                    let canon = match Self::validate_workspace_dir_candidate(&guardrails, &cand) {
+                        Ok(c) => c,
+                        Err(e) => return Json(json!({ "ok": false, "error": e })),
+                    };
+                    if !extra_dirs.iter().any(|e| e.eq_ignore_ascii_case(&canon)) {
+                        extra_dirs.push(canon);
+                    }
+                }
+            }
+            "remove" => {
+                let target = req.path.as_deref().unwrap_or("").trim();
+                let target_norm =
+                    hermes_tools::GuardrailConfig::normalize_path(target).to_ascii_lowercase();
+                extra_dirs.retain(|d| {
+                    hermes_tools::GuardrailConfig::normalize_path(d).to_ascii_lowercase()
+                        != target_norm
+                });
+            }
+            "set" => {
+                let list = req.paths.unwrap_or_default();
+                let mut next = Vec::new();
+                for cand in list {
+                    let canon = match Self::validate_workspace_dir_candidate(&guardrails, &cand) {
+                        Ok(c) => c,
+                        Err(e) => return Json(json!({ "ok": false, "error": e })),
+                    };
+                    if !next.iter().any(|e: &String| e.eq_ignore_ascii_case(&canon)) {
+                        next.push(canon);
+                    }
+                }
+                extra_dirs = next;
+            }
+            "set_primary" => {
+                let raw = req.path.as_deref().unwrap_or("");
+                let canon = match Self::validate_workspace_dir_candidate(&guardrails, raw) {
+                    Ok(c) => c,
+                    Err(e) => return Json(json!({ "ok": false, "error": e })),
+                };
+                if let Err(e) = std::env::set_current_dir(&canon) {
+                    return Json(json!({
+                        "ok": false,
+                        "error": format!("Konnte Arbeitsverzeichnis nicht wechseln: {e}")
+                    }));
+                }
+                let _ = state.db.set_config("terminal.cwd", &canon);
+            }
+            other => {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Unbekannte Aktion '{other}' (erlaubt: add, remove, set, set_primary).")
+                }));
+            }
+        }
+
+        let serialized = serde_json::to_string(&extra_dirs).unwrap_or_else(|_| "[]".to_string());
+        if let Err(e) = state.db.set_config("terminal.workspace_dirs", &serialized) {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Konnte Arbeitsverzeichnisse nicht speichern: {e}")
+            }));
+        }
+        let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        let _ = state.event_bus.send(
+            json!({
+                "type": "workspaces_changed",
+                "cwd": cwd,
+                "extra_dirs": extra_dirs,
+                "all_dirs": all_dirs,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        Json(json!({
+            "ok": true,
+            "cwd": cwd,
+            "extra_dirs": extra_dirs,
+            "all_dirs": all_dirs,
+        }))
+    }
+
+    /// v0.5.7: `GET /api/sessions/{id}/cwd` — Effektives Arbeitsverzeichnis eines Chats (Session-Override oder geerbter Standard).
+    pub(super) async fn session_cwd_get_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+    ) -> Json<serde_json::Value> {
+        let (global_cwd, extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
+        let session_cwd = state
+            .db
+            .get_session_cwd(&session_id)
+            .ok()
+            .flatten()
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let inherited = session_cwd.is_none();
+        let effective_cwd = session_cwd.clone().unwrap_or_else(|| global_cwd.clone());
+        Json(json!({
+            "ok": true,
+            "session_id": session_id,
+            "session_cwd": session_cwd,
+            "global_cwd": global_cwd,
+            "effective_cwd": effective_cwd,
+            "inherited": inherited,
+            "extra_dirs": extra_dirs,
+        }))
+    }
+
+    /// v0.5.7: `POST /api/sessions/{id}/cwd` — Weist einem Chat ein eigenes Arbeitsverzeichnis zu
+    /// (Option A: Chat-Ordner + allgemein freigegebene Extra-Workspaces) oder setzt auf Standard zurück (`cwd: null/""`).
+    pub(super) async fn session_cwd_set_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(req): Json<SetSessionCwdRequest>,
+    ) -> Json<serde_json::Value> {
+        let (global_cwd, extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
+        let raw_opt = req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(raw) = raw_opt {
+            let configs = state.db.get_all_configs().unwrap_or_default();
+            let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+            let canon = match Self::validate_workspace_dir_candidate(&guardrails, raw) {
+                Ok(c) => c,
+                Err(e) => return Json(json!({ "ok": false, "error": e })),
+            };
+            let _ = state.db.ensure_session(&session_id, "desktop", None);
+            if let Err(e) = state.db.update_session_cwd(&session_id, &canon) {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Konnte Chat-Arbeitsverzeichnis nicht speichern: {e}")
+                }));
+            }
+            hermes_agent::set_session_shell_cwd(&session_id, Some(&canon));
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "session_cwd_changed",
+                    "session_id": session_id,
+                    "session_cwd": canon,
+                    "effective_cwd": canon,
+                    "inherited": false,
+                    "global_cwd": global_cwd,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                })
+                .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "session_id": session_id,
+                "session_cwd": canon,
+                "effective_cwd": canon,
+                "inherited": false,
+                "global_cwd": global_cwd,
+                "extra_dirs": extra_dirs,
+            }))
+        } else {
+            let _ = state.db.clear_session_cwd(&session_id);
+            hermes_agent::set_session_shell_cwd(&session_id, None);
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "session_cwd_changed",
+                    "session_id": session_id,
+                    "session_cwd": serde_json::Value::Null,
+                    "effective_cwd": global_cwd,
+                    "inherited": true,
+                    "global_cwd": global_cwd,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                })
+                .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "session_id": session_id,
+                "session_cwd": serde_json::Value::Null,
+                "effective_cwd": global_cwd,
+                "inherited": true,
+                "global_cwd": global_cwd,
+                "extra_dirs": extra_dirs,
+            }))
+        }
+    }
+
+    /// v0.5.7: `POST /api/system/pick-folder` — Öffnet nativen OS-Ordnerauswahl-Dialog (Windows/Linux)
+    /// nicht-blockierend auf einem Worker-Thread und validiert die Auswahl gegen `blocked_paths`.
+    pub(super) async fn pick_folder_handler(
+        State(state): State<AppState>,
+        Json(req): Json<PickFolderRequest>,
+    ) -> Json<serde_json::Value> {
+        let initial_dir = req
+            .initial_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+            .map(ToString::to_string);
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Arbeitsverzeichnis wählen")
+            .replace(['\'', '"', '`', '$', '\r', '\n', '\0'], "");
+
+        let picked = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let init_ps = initial_dir
+                    .as_deref()
+                    .map(|p| {
+                        let safe = p.replace('\'', "''");
+                        format!("$dlg.SelectedPath = '{safe}';")
+                    })
+                    .unwrap_or_default();
+                let script = format!(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                     Add-Type -AssemblyName System.Windows.Forms; \
+                     $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; \
+                     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                     $dlg.Description = '{title}'; $dlg.UseDescriptionForTitle = $true; \
+                     $dlg.ShowNewFolderButton = $true; {init_ps} \
+                     if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+                       Write-Output $dlg.SelectedPath \
+                     }}; $owner.Dispose()"
+                );
+                let out = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &script])
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .map_err(|e| format!("Ordner-Dialog fehlgeschlagen: {e}"))?;
+                if !out.status.success() {
+                    return Ok(None);
+                }
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if text.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(text))
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Ok(out) = std::process::Command::new("zenity")
+                    .args(["--file-selection", "--directory", "--title", &title])
+                    .output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!text.is_empty()).then_some(text));
+                }
+                if let Ok(out) = std::process::Command::new("kdialog")
+                    .args([
+                        "--getexistingdirectory",
+                        initial_dir.as_deref().unwrap_or("."),
+                        "--title",
+                        &title,
+                    ])
+                    .output()
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!text.is_empty()).then_some(text));
+                }
+                Err("Kein nativer Ordner-Dialog (zenity/kdialog) installiert — bitte Pfad direkt eingeben.".to_string())
+            }
+        })
+        .await;
+
+        match picked {
+            Ok(Ok(Some(raw))) => {
+                let configs = state.db.get_all_configs().unwrap_or_default();
+                let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+                match Self::validate_workspace_dir_candidate(&guardrails, &raw) {
+                    Ok(canon) => Json(json!({ "ok": true, "path": canon, "cancelled": false })),
+                    Err(e) => Json(json!({ "ok": false, "error": e, "cancelled": false })),
+                }
+            }
+            Ok(Ok(None)) => Json(json!({ "ok": true, "path": serde_json::Value::Null, "cancelled": true })),
+            Ok(Err(e)) => Json(json!({ "ok": false, "error": e, "unsupported": true })),
+            Err(e) => Json(json!({ "ok": false, "error": format!("Dialog-Thread abgebrochen: {e}") })),
         }
     }
 

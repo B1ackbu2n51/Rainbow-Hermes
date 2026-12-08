@@ -335,7 +335,7 @@ pub fn describe_security_profile_choice(
     }
     let profile_text = match preset_id {
         "strict_lease" => {
-            "Profil Strict + Live-Lease: Maximale Sandbox-Isolation (Namespace-Sandbox Pflicht, Prompt Guard Fail-Closed, keine stillen Allowlist-Bypässe). Bei Bedarf darfst du im Chat manuell einen zeitlichen Live-PC-Lease (1–120 Min.) für direkten Host-Zugriff öffnen."
+            "Profil Strict + Live-Lease: Maximale Sandbox-Isolation (Namespace-Sandbox Pflicht, Prompt Guard Fail-Closed, keine stillen Allowlist-Bypässe). Bei Bedarf darfst du im Chat manuell einen zeitlichen Live-PC-Lease (1–720 Min. / max. 12 h) für direkten Host-Zugriff öffnen."
         }
         "strict" => {
             "Profil Strict / Zero-Trust: Maximale Isolation — Namespace-Sandbox Pflicht, Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals und keine zeitlichen Live-PC-Leases (Host-Befehle nur als rote 1-Shot-Einzelfreigabe)."

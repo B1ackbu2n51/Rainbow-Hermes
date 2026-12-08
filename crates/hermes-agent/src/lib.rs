@@ -54,6 +54,7 @@ mod delegation_matrix;
 mod memory_extract;
 mod prompt;
 mod shell_session;
+pub use shell_session::set_session_shell_cwd;
 mod skills_runtime;
 mod tool_dispatch;
 mod tool_schemas;

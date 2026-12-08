@@ -72,6 +72,32 @@ pub struct SetCwdRequest {
 }
 
 #[derive(Deserialize)]
+pub struct WorkspacesUpdateRequest {
+    /// "add" | "remove" | "set" | "set_primary"
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct SetSessionCwdRequest {
+    /// `None` oder leerer String setzt die Session zurück auf das globale Standard-Arbeitsverzeichnis.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct PickFolderRequest {
+    #[serde(default)]
+    pub initial_dir: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct RemoteTokenQuery {
     pub token: Option<String>,
 }
@@ -245,6 +271,8 @@ pub struct FileWriteRequest {
     pub content: String,
     #[serde(default)]
     pub expected_mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Deserialize)]

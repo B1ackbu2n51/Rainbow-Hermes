@@ -294,6 +294,51 @@ pub fn is_destructive_command(cmd: &str) -> bool {
     destructive_pattern_reason(cmd).is_some() || is_credential_store_command(cmd).is_some()
 }
 
+/// Parst eine Liste zusätzlicher Arbeitsverzeichnisse (`terminal.workspace_dirs`).
+/// Akzeptiert JSON-Arrays (`["D:\\code", "C:\\docs"]`) sowie zeilen- oder semikolongetrennte Pfade,
+/// bereinigt umschließende Anführungszeichen, verwirft NUL/Steuerzeichen und dedupliziert stabil.
+pub fn parse_workspace_dirs(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<String> = if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+            arr
+        } else {
+            trimmed
+                .split(['\n', '\r', ';'])
+                .map(ToString::to_string)
+                .collect()
+        }
+    } else {
+        trimmed
+            .split(['\n', '\r', ';'])
+            .map(ToString::to_string)
+            .collect()
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in candidates {
+        let clean = item
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if clean.is_empty() || clean.contains(['\0', '\n', '\r']) {
+            continue;
+        }
+        let norm_key = GuardrailConfig::normalize_path(&clean).to_ascii_lowercase();
+        let dup = out
+            .iter()
+            .any(|e| GuardrailConfig::normalize_path(e).to_ascii_lowercase() == norm_key);
+        if !dup {
+            out.push(clean);
+        }
+    }
+    out
+}
+
 /// Config-gesteuerte Guardrails für einen Agent-Lauf (WP-0.1).
 #[derive(Debug, Clone)]
 pub struct GuardrailConfig {
@@ -303,8 +348,10 @@ pub struct GuardrailConfig {
     pub blocked_paths: Vec<String>,
     /// "project" | "home" | "unrestricted" — `permissions.sandbox_mode` (UI-Labels werden gemappt).
     pub sandbox_mode: String,
-    /// Basisverzeichnis für sandbox_mode="project" — `terminal.cwd`.
+    /// Primäres Basisverzeichnis für sandbox_mode="project" — `terminal.cwd` (oder Chat-CWD).
     pub project_dir: Option<String>,
+    /// Zusätzliche allgemein freigegebene Arbeitsverzeichnisse — `terminal.workspace_dirs` (v0.5.7).
+    pub extra_workspace_dirs: Vec<String>,
     /// Destruktive Patterns hart blockieren — `permissions.prevent_destructive` (Default true).
     pub prevent_destructive: bool,
     /// Read-only-Operationen ohne Freigabe — `permissions.auto_approve_readonly` (Default true).
@@ -402,6 +449,10 @@ impl GuardrailConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()));
+        let extra_workspace_dirs = configs
+            .get("terminal.workspace_dirs")
+            .map(|v| parse_workspace_dirs(v))
+            .unwrap_or_default();
 
         let explicit_allow_private = bool_cfg("security.allow_private_urls", false)
             || bool_cfg("browser.allow_private_urls", false);
@@ -410,6 +461,7 @@ impl GuardrailConfig {
             blocked_paths,
             sandbox_mode,
             project_dir,
+            extra_workspace_dirs,
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
             auto_approve_readonly: bool_cfg("permissions.auto_approve_readonly", true),
             redact_secrets,
@@ -431,25 +483,58 @@ impl GuardrailConfig {
         }
     }
 
+    /// Option A (v0.5.7): Bindet diese Guardrail-Instanz an ein chat-spezifisches Arbeitsverzeichnis.
+    /// Wenn `session_cwd` gesetzt ist, ersetzt es `project_dir`, während allgemein freigegebene
+    /// `extra_workspace_dirs` erhalten bleiben (ein fremdes globales `terminal.cwd` wird NICHT
+    /// automatisch hinzugefügt).
+    pub fn with_session_workspace(mut self, session_cwd: Option<&str>) -> Self {
+        if let Some(dir) = session_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            self.project_dir = Some(dir.to_string());
+        }
+        self
+    }
+
+    /// Liefert alle aktiven Arbeitsverzeichnisse (primäres `project_dir` zuerst, danach deduplizierte `extra_workspace_dirs`).
+    pub fn all_workspace_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref p) = self.project_dir {
+            let clean = p.trim();
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+            }
+        }
+        for d in &self.extra_workspace_dirs {
+            let clean = d.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let norm = Self::normalize_path(clean).to_ascii_lowercase();
+            if !out
+                .iter()
+                .any(|e| Self::normalize_path(e).to_ascii_lowercase() == norm)
+            {
+                out.push(clean.to_string());
+            }
+        }
+        out
+    }
+
     fn has_shell_metacharacters(cmd: &str) -> bool {
         cmd.contains(['\n', '\r', '\0', ';', '|', '&', '`', '>', '<'])
             || cmd.contains("$(")
             || cmd.contains("${")
     }
 
-    fn path_inside_project(&self, candidate: &str) -> bool {
-        let Some(ref proj_raw) = self.project_dir else {
-            return false;
-        };
-        let proj_trim = proj_raw.trim();
-        if proj_trim.is_empty() {
+    fn path_inside_single_root(candidate: &str, root_raw: &str, fallback_base: Option<&str>) -> bool {
+        let root_trim = root_raw.trim();
+        if root_trim.is_empty() {
             return false;
         }
         let cand_path = std::path::Path::new(candidate);
-        let proj_path = std::path::Path::new(proj_trim);
+        let root_path = std::path::Path::new(root_trim);
         if let (Ok(c_real), Ok(p_real)) = (
             std::fs::canonicalize(cand_path),
-            std::fs::canonicalize(proj_path),
+            std::fs::canonicalize(root_path),
         ) {
             let c_norm = Self::normalize_path(&Self::strip_windows_verbatim(&c_real));
             let p_norm = Self::normalize_path(&Self::strip_windows_verbatim(&p_real));
@@ -460,14 +545,31 @@ impl GuardrailConfig {
         // Lexical fallback when path doesn't exist yet on disk (never allow `..` escape)
         let joined = if cand_path.is_absolute() {
             candidate.to_string()
+        } else if let Some(fb) = fallback_base {
+            std::path::Path::new(fb)
+                .join(cand_path)
+                .to_string_lossy()
+                .to_string()
         } else {
-            proj_path.join(cand_path).to_string_lossy().to_string()
+            root_path.join(cand_path).to_string_lossy().to_string()
         };
         let c_norm = Self::normalize_path(&joined).to_ascii_lowercase();
-        let p_norm = Self::normalize_path(proj_trim)
+        let p_norm = Self::normalize_path(root_trim)
             .trim_end_matches('\\')
             .to_ascii_lowercase();
         c_norm == p_norm || c_norm.starts_with(&format!("{p_norm}\\"))
+    }
+
+    fn path_inside_project(&self, candidate: &str) -> bool {
+        let primary = self.project_dir.as_deref();
+        if let Some(proj_raw) = primary
+            && Self::path_inside_single_root(candidate, proj_raw, primary)
+        {
+            return true;
+        }
+        self.extra_workspace_dirs
+            .iter()
+            .any(|extra| Self::path_inside_single_root(candidate, extra, primary))
     }
 
     /// Phase 1B: Prüft, ob `cmd` ein kuratierter, unverketteter Projekt-Build-/Test-Befehl ist
@@ -871,7 +973,7 @@ impl GuardrailConfig {
     /// F-02: Lexikalische Kanonisierung eines Pfads — löst `.`/`..`-Segmente auf und normalisiert
     /// Trenner zu `\`. Rein lexikalisch (kein Dateisystem-Zugriff); relative Escapes bleiben als
     /// `..` erhalten, damit sie nie gegen eine absolute Basis matchen können (fail-closed).
-    fn normalize_path(path: &str) -> String {
+    pub fn normalize_path(path: &str) -> String {
         let trimmed = path.trim();
         let stripped = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{rest}")
@@ -1178,7 +1280,13 @@ impl GuardrailConfig {
     fn path_within_root(candidate: &str, root: &str) -> bool {
         let root_l = Self::normalize_path(root).to_lowercase();
         let cand_l = Self::normalize_path(candidate).to_lowercase();
-        cand_l == root_l || cand_l.starts_with(&(root_l + "\\"))
+        if cand_l == root_l {
+            return true;
+        }
+        if root_l == "\\" {
+            return cand_l.starts_with('\\');
+        }
+        cand_l.starts_with(&(root_l + "\\"))
     }
 
     fn canonical_or_normalized(path: &str) -> String {
@@ -1276,6 +1384,14 @@ impl GuardrailConfig {
         }
         let tmp_real = Self::canonical_or_normalized(&std::env::temp_dir().to_string_lossy());
         let in_scratch_real = Self::path_in_hermes_scratch(&target_real);
+        let in_extra_workspace_real = self.extra_workspace_dirs.iter().any(|extra| {
+            let ex_trimmed = extra.trim();
+            if ex_trimmed.is_empty() || self.path_blocked(ex_trimmed) {
+                return false;
+            }
+            let extra_real = Self::canonical_or_normalized(ex_trimmed);
+            !self.path_blocked(&extra_real) && Self::path_within_root(&target_real, &extra_real)
+        });
         match self.sandbox_mode.as_str() {
             "project" => {
                 let Some(base) = &self.project_dir else {
@@ -1284,12 +1400,18 @@ impl GuardrailConfig {
                 let base_real = Self::canonical_or_normalized(base);
                 let target_real_in_base = Self::path_within_root(&target_real, &base_real);
                 let in_tmp_real = Self::path_within_root(&target_real, &tmp_real);
-                // Symlink-Escape: Kanonisches Ziel muss im Projektordner, Hermes-Scratch oder Temp-Dir liegen.
-                if in_tmp_real || in_scratch_real || target_real_in_base {
+                // Symlink-Escape: Kanonisches Ziel muss im Projektordner, einem freigegebenen
+                // Zusatz-Arbeitsverzeichnis, Hermes-Scratch oder Temp-Dir liegen.
+                if in_tmp_real || in_scratch_real || target_real_in_base || in_extra_workspace_real {
                     return Ok(());
                 }
+                let extra_note = if self.extra_workspace_dirs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" + {} weitere(s) Arbeitsverzeichnis(se)", self.extra_workspace_dirs.len())
+                };
                 Err(format!(
-                    "{verb} außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: {})",
+                    "{verb} außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: {}{extra_note})",
                     base
                 ))
             }
@@ -1309,6 +1431,7 @@ impl GuardrailConfig {
                     || Self::path_within_root(&target_real, &tmp_real)
                     || in_scratch_real
                     || in_base_real
+                    || in_extra_workspace_real
                 {
                     return Ok(());
                 }
@@ -1863,6 +1986,11 @@ impl GuardrailConfig {
             } else {
                 self.project_dir.clone()
             },
+            extra_workspace_dirs: if live.contains_key("terminal.workspace_dirs") {
+                parsed.extra_workspace_dirs
+            } else {
+                self.extra_workspace_dirs.clone()
+            },
             prevent_destructive: if live.contains_key("permissions.prevent_destructive") {
                 parsed.prevent_destructive
             } else {
@@ -2166,6 +2294,7 @@ mod tests {
             blocked_paths: blocked.iter().map(|s| s.to_string()).collect(),
             sandbox_mode: sandbox.to_string(),
             project_dir: project_dir.map(|s| s.to_string()),
+            extra_workspace_dirs: vec![],
             prevent_destructive: true,
             auto_approve_readonly: true,
             redact_secrets: false,
@@ -2949,5 +3078,44 @@ mod tests {
         assert!(live_g.write_allowed(r"D:\other\.env").is_err());
         assert!(live_g.read_allowed(r"C:\data\hermes.db").is_err());
         assert!(live_g.write_allowed(r"D:\other\notes.txt").is_ok());
+    }
+
+    #[test]
+    fn v057_multi_workspace_and_option_a_session_workspace_isolation() {
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg.insert("terminal.cwd".into(), r"D:\ProjectA".into());
+        cfg.insert(
+            "terminal.workspace_dirs".into(),
+            r#"["D:\\SharedDocs", "E:\\CommonLibs"]"#.into(),
+        );
+        assert_eq!(
+            parse_workspace_dirs(r"D:\SharedDocs;E:\CommonLibs;D:\SharedDocs"),
+            vec![r"D:\SharedDocs".to_string(), r"E:\CommonLibs".to_string()]
+        );
+        let global_g = GuardrailConfig::from_configs(&cfg);
+        assert_eq!(global_g.extra_workspace_dirs.len(), 2);
+        assert!(global_g.read_allowed(r"D:\ProjectA\src\lib.rs").is_ok());
+        assert!(global_g.write_allowed(r"D:\SharedDocs\spec.md").is_ok());
+        assert!(global_g.read_allowed(r"E:\CommonLibs\util.cs").is_ok());
+        assert!(global_g.read_allowed(r"D:\ProjectC\secret.txt").is_err());
+
+        // Option A: Chat with its own workspace `D:\ProjectB` accesses ProjectB (inkl. beliebiger
+        // Unterordner) + SharedDocs/CommonLibs (inkl. beliebiger Unterordner),
+        // but NOT the unrelated global default `D:\ProjectA`!
+        let chat_g = global_g.clone().with_session_workspace(Some(r"D:\ProjectB"));
+        assert!(chat_g.write_allowed(r"D:\ProjectB\app.rs").is_ok());
+        assert!(chat_g.write_allowed(r"D:\ProjectB\sub1\sub2\deep\new_file.rs").is_ok());
+        assert!(chat_g.read_allowed(r"D:\SharedDocs\spec.md").is_ok());
+        assert!(chat_g.read_allowed(r"D:\SharedDocs\nested\a\b\spec.md").is_ok());
+        assert!(chat_g.read_allowed(r"E:\CommonLibs\v2\core\util.cs").is_ok());
+        assert!(
+            chat_g.read_allowed(r"D:\ProjectA\src\lib.rs").is_err(),
+            "Option A: Chat with own workspace must not implicitly inherit foreign global terminal.cwd"
+        );
+
+        // Blocked paths (.env, .ssh) stay strictly blocked even inside an allowed extra workspace dir!
+        assert!(chat_g.read_allowed(r"D:\SharedDocs\.env").is_err());
+        assert!(chat_g.write_allowed(r"D:\ProjectB\.ssh\id_rsa").is_err());
     }
 }

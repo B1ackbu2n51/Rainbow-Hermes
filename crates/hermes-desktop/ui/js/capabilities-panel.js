@@ -9,6 +9,8 @@
         skillsSubTab: 'local', // 'local' | 'hub' | 'curator'
         skillsFilter: '',
         skillsProvenance: 'all',
+        skillsStatusFilter: 'all', // 'all' | 'active' | 'inactive'
+        skillsSort: 'name', // 'name' | 'active_first' | 'inactive_first' | 'provenance'
         localSkills: [],
         hubSources: [],
         hubOfficial: [],
@@ -118,6 +120,11 @@
         const res = await fetch(`${base()}/api/skills/list`);
         const data = await res.json();
         state.localSkills = Array.isArray(data.skills) ? data.skills : [];
+        const badge = document.getElementById('skills-count-badge');
+        if (badge) {
+            const activeCount = state.localSkills.filter(s => s.enabled !== false).length;
+            badge.textContent = `${state.localSkills.length} Skills (${activeCount} aktiv)`;
+        }
         return state.localSkills;
     }
 
@@ -173,7 +180,7 @@
                         </div>
                     </div>
                     <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                        <button class="topbar-btn" style="background:rgba(56,189,248,0.18); border-color:rgba(56,189,248,0.45); color:#e0f2fe;" data-on-click="window.HermesCapabilities.openNewSkillModal()">＋ Neuer Skill</button>
+                        <button class="topbar-btn" style="background:rgba(56,189,248,0.16); border-color:rgba(56,189,248,0.55); color:var(--accent, #0284c7); font-weight:600;" data-on-click="window.HermesCapabilities.openNewSkillModal()">＋ Neuer Skill</button>
                         <button class="topbar-btn" data-on-click="if(typeof toggleSkillImportPanel==='function') toggleSkillImportPanel(); else window.HermesCapabilities.promptSkillImport();">📥 Importieren</button>
                     </div>
                 </div>
@@ -204,41 +211,87 @@
         if (!subBody) return;
         const filterText = (state.skillsFilter || '').toLowerCase();
         const provFilter = state.skillsProvenance || 'all';
+        const statusFilter = state.skillsStatusFilter || 'all';
+        const sortMode = state.skillsSort || 'name';
+
+        const totalCount = state.localSkills.length;
+        const enabledCount = state.localSkills.filter(s => s.enabled !== false).length;
+        const disabledCount = totalCount - enabledCount;
+        const badge = document.getElementById('skills-count-badge');
+        if (badge) badge.textContent = `${totalCount} Skills (${enabledCount} aktiv)`;
 
         const filtered = state.localSkills.filter(s => {
+            const isEnabled = s.enabled !== false;
+            if (statusFilter === 'active' && !isEnabled) return false;
+            if (statusFilter === 'inactive' && isEnabled) return false;
             const p = (s.provenance || 'user').toLowerCase();
             if (provFilter !== 'all' && p !== provFilter) return false;
             if (filterText) {
-                const hay = `${s.name || ''} ${s.description || ''} ${s.path || ''}`.toLowerCase();
+                const hay = `${s.name || ''} ${s.description || ''} ${s.path || ''} ${p}`.toLowerCase();
                 if (!hay.includes(filterText)) return false;
             }
             return true;
         });
 
+        filtered.sort((a, b) => {
+            const aEn = a.enabled !== false ? 1 : 0;
+            const bEn = b.enabled !== false ? 1 : 0;
+            if (sortMode === 'active_first' && aEn !== bEn) return bEn - aEn;
+            if (sortMode === 'inactive_first' && aEn !== bEn) return aEn - bEn;
+            if (sortMode === 'provenance') {
+                const pa = String(a.provenance || 'user').localeCompare(String(b.provenance || 'user'));
+                if (pa !== 0) return pa;
+            }
+            return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
+        });
+
         const provenances = ['all', 'builtin', 'workspace', 'hub', 'user'];
-        const enabledCount = state.localSkills.filter(s => s.enabled !== false).length;
+        const hasAnyFilter = Boolean(filterText || provFilter !== 'all' || statusFilter !== 'all');
+        const statusPills = [
+            { id: 'all', label: `Alle (${totalCount})` },
+            { id: 'active', label: `✓ Aktiv (${enabledCount})` },
+            { id: 'inactive', label: `○ Inaktiv (${disabledCount})` },
+        ];
 
         subBody.innerHTML = `
             <div style="display:flex; flex-direction:column; gap:0.75rem;">
                 <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:space-between;">
-                    <div style="display:flex; gap:0.45rem; flex:1; min-width:220px; align-items:center;">
+                    <div style="display:flex; gap:0.45rem; flex:1; min-width:240px; align-items:center; flex-wrap:wrap;">
                         <input id="cap-skills-search" type="text" placeholder="Skills filtern (Name, Beschreibung, Pfad)…" value="${esc(state.skillsFilter)}"
-                            style="flex:1; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.7rem; color:var(--text-primary); font-size:0.82rem;">
-                        <select id="cap-skills-prov" style="background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.6rem; color:var(--text-secondary); font-size:0.8rem;">
+                            style="flex:1; min-width:190px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.7rem; color:var(--text-primary); font-size:0.82rem;">
+                        <select id="cap-skills-prov" style="background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.6rem; color:var(--text-primary); font-size:0.8rem;">
                             ${provenances.map(p => `<option value="${p}" ${provFilter === p ? 'selected' : ''}>Quelle: ${p === 'all' ? 'Alle' : p}</option>`).join('')}
+                        </select>
+                        <select id="cap-skills-sort" style="background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.6rem; color:var(--text-primary); font-size:0.8rem;">
+                            <option value="name" ${sortMode === 'name' ? 'selected' : ''}>Sortierung: Name A–Z</option>
+                            <option value="active_first" ${sortMode === 'active_first' ? 'selected' : ''}>Sortierung: Aktive zuerst</option>
+                            <option value="inactive_first" ${sortMode === 'inactive_first' ? 'selected' : ''}>Sortierung: Inaktive zuerst</option>
+                            <option value="provenance" ${sortMode === 'provenance' ? 'selected' : ''}>Sortierung: Quelle</option>
                         </select>
                     </div>
                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
-                        <span style="font-size:0.75rem; color:var(--text-secondary);">${enabledCount}/${state.localSkills.length} aktiv</span>
+                        <span style="font-size:0.75rem; color:var(--text-secondary);">${hasAnyFilter ? `Zeige ${filtered.length}/${totalCount} · ` : ''}${enabledCount}/${totalCount} aktiv</span>
                         <button class="topbar-btn" style="font-size:0.75rem;" data-on-click="window.HermesCapabilities.bulkToggleSkills(true)">✓ Alle an</button>
                         <button class="topbar-btn" style="font-size:0.75rem;" data-on-click="window.HermesCapabilities.bulkToggleSkills(false)">✕ Alle aus</button>
                         <button class="topbar-btn" style="font-size:0.75rem;" data-on-click="window.HermesCapabilities.refreshSkills()">↻</button>
                     </div>
                 </div>
+                <div style="display:flex; gap:0.35rem; flex-wrap:wrap; align-items:center;" id="cap-skills-status-bar">
+                    ${statusPills.map(sp => {
+                        const active = statusFilter === sp.id;
+                        const activeStyle = sp.id === 'active'
+                            ? 'background:rgba(16,185,129,0.16); border-color:#10b981; color:#10b981; font-weight:700;'
+                            : (sp.id === 'inactive'
+                                ? 'background:rgba(148,163,184,0.18); border-color:var(--text-secondary); color:var(--text-primary); font-weight:700;'
+                                : 'background:var(--accent-dim, rgba(56,189,248,0.16)); border-color:var(--accent, #0284c7); color:var(--accent, #0284c7); font-weight:700;');
+                        return `<button type="button" class="topbar-btn" style="font-size:0.74rem; padding:0.28rem 0.7rem; ${active ? activeStyle : 'opacity:0.85;'}" data-status-filter="${esc(sp.id)}" data-on-click="window.HermesCapabilities.setSkillsStatusFilter(this.dataset.statusFilter)">${esc(sp.label)}</button>`;
+                    }).join('')}
+                    ${hasAnyFilter ? `<button type="button" class="topbar-btn" style="font-size:0.73rem; padding:0.28rem 0.65rem; margin-left:auto;" data-on-click="window.HermesCapabilities.resetSkillsFilters()">✕ Filter zurücksetzen</button>` : ''}
+                </div>
 
                 ${filtered.length === 0 ? `
                     <div class="cap-card" style="text-align:center; padding:1.5rem; color:var(--text-secondary);">
-                        Keine Skills für diesen Filter gefunden. Lege mit „＋ Neuer Skill“ eine neue <code>SKILL.md</code> an oder durchsuche den Skills Hub.
+                        Keine Skills für diesen Filter gefunden. Lege mit „＋ Neuer Skill“ eine neue <code>SKILL.md</code> an oder setze den Filter zurück.
                     </div>
                 ` : `
                     <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:0.75rem;">
@@ -262,7 +315,7 @@
                                             </div>
                                             <div style="font-family:monospace; font-size:0.7rem; color:#64748b; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.path || '')}">${esc(s.path || 'Lokaler Skill')}</div>
                                         </div>
-                                        <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${isEnabled ? '#34d399' : '#94a3b8'}; white-space:nowrap;">
+                                        <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${isEnabled ? '#10b981' : '#94a3b8'}; white-space:nowrap;">
                                             <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${esc(s.name)}" data-on-change="window.HermesCapabilities.toggleSkill(this.dataset.skillName, this.checked)">
                                             ${isEnabled ? 'Aktiv' : 'Aus'}
                                         </label>
@@ -270,9 +323,9 @@
                                     <div style="font-size:0.79rem; color:var(--text-secondary); line-height:1.4; flex:1;">${esc(s.description || 'Keine Beschreibung hinterlegt.')}</div>
                                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
                                         <button class="topbar-btn" style="font-size:0.74rem;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, false)">👁️ Ansehen</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.4); color:#7dd3fc;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, true)">✏️ Bearbeiten</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#fbbf24;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, true)" title="In Curator-Archiv verschieben">📦</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#f87171;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, false)" title="Endgültig löschen">🗑️</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.45); color:var(--accent, #0284c7);" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, true)">✏️ Bearbeiten</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; color:#d97706;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, true)" title="In Curator-Archiv verschieben">📦</button>
+                                        <button class="topbar-btn" style="font-size:0.74rem; color:#ef4444;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, false)" title="Endgültig löschen">🗑️</button>
                                     </div>
                                 </div>
                             `;
@@ -298,6 +351,13 @@
         if (provEl) {
             provEl.onchange = (e) => {
                 state.skillsProvenance = e.target.value;
+                renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+            };
+        }
+        const sortEl = document.getElementById('cap-skills-sort');
+        if (sortEl) {
+            sortEl.onchange = (e) => {
+                state.skillsSort = e.target.value;
                 renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
             };
         }
@@ -2222,6 +2282,21 @@
         switchSkillsSubTab: (tab) => {
             state.skillsSubTab = tab;
             renderSkillsTab(state.skillsMount);
+        },
+        setSkillsStatusFilter: (status) => {
+            state.skillsStatusFilter = (status === 'active' || status === 'inactive') ? status : 'all';
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+        },
+        setSkillsSort: (sort) => {
+            state.skillsSort = sort || 'name';
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+        },
+        resetSkillsFilters: () => {
+            state.skillsFilter = '';
+            state.skillsProvenance = 'all';
+            state.skillsStatusFilter = 'all';
+            state.skillsSort = 'name';
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
         },
         openSkillDetails,
         openNewSkillModal,

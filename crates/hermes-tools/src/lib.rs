@@ -478,7 +478,12 @@ impl ToolExecutor {
             let use_restricted =
                 matches!(backend, sandbox::SandboxBackend::Os) && effective_limits.windows_restricted_token;
             let (prog, args, cwd_buf, run_limits) = if !matches!(backend, sandbox::SandboxBackend::Os) {
-                let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_extras(
+                    backend,
+                    cmd,
+                    working_dir,
+                    &effective_limits.extra_workspace_dirs,
+                )
                 else {
                     anyhow::bail!(
                         "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",
@@ -605,7 +610,12 @@ impl ToolExecutor {
             );
 
             let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
-                let Some((prog, args)) = sandbox::wrap_command_for_backend(backend, cmd, working_dir)
+                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_extras(
+                    backend,
+                    cmd,
+                    working_dir,
+                    &effective_limits.extra_workspace_dirs,
+                )
                 else {
                     anyhow::bail!(
                         "Sandbox-Backend ({:?}) konnte das Projektverzeichnis nicht sicher auflösen (Fail-Closed).",

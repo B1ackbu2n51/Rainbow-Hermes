@@ -70,6 +70,7 @@ impl AppState {
                     | "browser.command"
                     | "terminal.ssh_command"
                     | "terminal.cwd"
+                    | "terminal.workspace_dirs"
                     | "sessions.export_dir"
                     | "artifacts.registered_paths"
                     | "python.executable"

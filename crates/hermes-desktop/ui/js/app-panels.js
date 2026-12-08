@@ -695,8 +695,12 @@
                     body: JSON.stringify({ cwd: String(val) })
                 }).then(r => r.json()).then(data => {
                     if (data && data.ok) {
-                        const sbCwd = document.getElementById("sb-cwd");
-                        if (sbCwd) sbCwd.innerText = data.cwd;
+                        if (typeof applyGlobalWorkspacePayload === 'function') {
+                            applyGlobalWorkspacePayload(data);
+                        } else {
+                            const sbCwd = document.getElementById("sb-cwd");
+                            if (sbCwd) sbCwd.innerText = data.cwd;
+                        }
                         showButterbarNotice(`✔ Arbeitsverzeichnis gewechselt: ${data.cwd}`);
                     }
                 }).catch(() => {});
@@ -889,8 +893,12 @@
                     });
                     const cwdData = await cwdRes.json().catch(() => null);
                     if (cwdData && cwdData.ok) {
-                        const sbCwd = document.getElementById("sb-cwd");
-                        if (sbCwd) sbCwd.innerText = cwdData.cwd;
+                        if (typeof applyGlobalWorkspacePayload === 'function') {
+                            applyGlobalWorkspacePayload(cwdData);
+                        } else {
+                            const sbCwd = document.getElementById("sb-cwd");
+                            if (sbCwd) sbCwd.innerText = cwdData.cwd;
+                        }
                         const input = document.getElementById("cwd-input-field");
                         if (input) input.value = cwdData.cwd;
                         window.__configCache[key] = cwdData.cwd;
@@ -1036,8 +1044,13 @@
                         if (compModelEl) compModelEl.innerText = 'Kein Modell gewählt';
                     }
                     if (configs['terminal.cwd']) {
-                        const sbCwd = document.getElementById("sb-cwd");
-                        if (sbCwd) sbCwd.innerText = configs['terminal.cwd'];
+                        window.__globalCwdState = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+                        window.__globalCwdState.cwd = configs['terminal.cwd'];
+                        const hasSessionOverride = !!(window.__activeSessionCwdState && window.__activeSessionCwdState.session_cwd && !window.__activeSessionCwdState.inherited);
+                        if (!hasSessionOverride) {
+                            const sbCwd = document.getElementById("sb-cwd");
+                            if (sbCwd) sbCwd.innerText = configs['terminal.cwd'];
+                        }
                     }
                     // Parameter-Popover, Reasoning-Pill & Statusbar-Anzeigen aus gespeicherter Config initialisieren
                     syncParamPopoverFromConfig(configs);
@@ -4013,37 +4026,347 @@
         }
 
         /* ----------------------------------------------------------------------
-           WORKING DIRECTORY (CWD) MODAL & CONTROLLER
+           WORKING DIRECTORY (CWD), MULTI-WORKSPACE & PER-CHAT CWD CONTROLLER (v0.5.7)
            ---------------------------------------------------------------------- */
-        async function loadInitialCwd() {
-            try {
-                const res = await fetch(`${API_BASE}/api/system/cwd`);
-                const data = await res.json();
-                if (data.ok && data.cwd) {
-                    const sbCwd = document.getElementById("sb-cwd");
-                    if (sbCwd) sbCwd.innerText = data.cwd;
-                    const input = document.getElementById("cwd-input-field");
-                    if (input) input.value = data.cwd;
-                    if (typeof refreshGitStatusBar === "function") refreshGitStatusBar();
+        window.__globalCwdState = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+        window.__activeSessionCwdState = window.__activeSessionCwdState || {
+            session_id: null,
+            session_cwd: null,
+            effective_cwd: '',
+            inherited: true
+        };
+        let __cwdModalActiveTab = 'chat';
+        let __cwdModalTargetSessionId = null;
+        let __cwdModalSessionState = null;
+        let __activeSessionCwdReqSeq = 0;
+        let __lastAppliedUiCwd = '';
+
+        function _resolveCurrentActiveSessionId() {
+            if (typeof activeSessionId !== 'undefined' && activeSessionId) return activeSessionId;
+            if (window.__activeSessionId) return window.__activeSessionId;
+            if (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number') {
+                const cur = chatTabs[activeChatTabIndex];
+                if (cur && cur.sessionId) return cur.sessionId;
+            }
+            return null;
+        }
+
+        function _resolveSessionDisplayName(sid) {
+            if (!sid) return 'Aktiver Chat';
+            if (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs)) {
+                const tab = chatTabs.find(x => x && x.sessionId === sid);
+                if (tab && tab.title) return tab.title;
+            }
+            if (typeof allDbSessions !== 'undefined' && Array.isArray(allDbSessions)) {
+                const db = allDbSessions.find(x => x && x.id === sid);
+                if (db && db.title) return db.title;
+            }
+            return sid.length > 26 ? sid.slice(0, 26) + '…' : sid;
+        }
+
+        function _isEnglishUi() {
+            return typeof window.getUiLang === 'function' && window.getUiLang() === 'en';
+        }
+
+        function updateStatusbarCwdDisplay() {
+            const g = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+            const s = window.__activeSessionCwdState || { session_cwd: null, effective_cwd: '', inherited: true };
+            const isChatOverride = !!(s.session_cwd && !s.inherited);
+            const effCwd = (isChatOverride ? s.session_cwd : (s.effective_cwd || g.cwd || '')).trim();
+            const sbCwd = document.getElementById("sb-cwd");
+            if (sbCwd && effCwd) {
+                sbCwd.innerText = effCwd;
+            }
+            const scopeEl = document.getElementById("sb-cwd-scope");
+            const extraCount = Array.isArray(g.extra_dirs) ? g.extra_dirs.length : 0;
+            if (scopeEl) {
+                if (isChatOverride && extraCount > 0) {
+                    scopeEl.textContent = `📌 Chat · +${extraCount}`;
+                    scopeEl.style.display = 'inline-flex';
+                    scopeEl.style.background = 'rgba(245,158,11,0.18)';
+                    scopeEl.style.color = '#fbbf24';
+                } else if (isChatOverride) {
+                    scopeEl.textContent = '📌 Chat';
+                    scopeEl.style.display = 'inline-flex';
+                    scopeEl.style.background = 'rgba(245,158,11,0.18)';
+                    scopeEl.style.color = '#fbbf24';
+                } else if (extraCount > 0) {
+                    scopeEl.textContent = `+${extraCount}`;
+                    scopeEl.style.display = 'inline-flex';
+                    scopeEl.style.background = 'rgba(56,189,248,0.16)';
+                    scopeEl.style.color = '#38bdf8';
+                } else {
+                    scopeEl.textContent = '';
+                    scopeEl.style.display = 'none';
                 }
-            } catch (e) {
-                console.warn("Konnte CWD nicht laden:", e);
+            }
+            const wrapEl = document.getElementById("sb-cwd-wrap");
+            if (wrapEl) {
+                const en = _isEnglishUi();
+                const lines = [];
+                if (isChatOverride) {
+                    lines.push(en ? `Chat directory: ${s.session_cwd}` : `Chat-Ordner: ${s.session_cwd}`);
+                    if (g.cwd) lines.push(en ? `Global default: ${g.cwd}` : `Globaler Standard: ${g.cwd}`);
+                } else if (effCwd) {
+                    lines.push(en ? `Working directory: ${effCwd}` : `Arbeitsverzeichnis: ${effCwd}`);
+                }
+                if (extraCount > 0) {
+                    lines.push((en ? `Additional workspaces (${extraCount}): ` : `Weitere Arbeitsverzeichnisse (${extraCount}): `) + g.extra_dirs.join(', '));
+                }
+                if (lines.length > 0) wrapEl.title = lines.join('\n');
+            }
+            return effCwd;
+        }
+
+        function applyGlobalWorkspacePayload(data) {
+            if (!data || typeof data !== 'object') return;
+            const prev = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+            const cwd = typeof data.cwd === 'string' && data.cwd.trim()
+                ? data.cwd.trim()
+                : (typeof data.global_cwd === 'string' && data.global_cwd.trim() ? data.global_cwd.trim() : prev.cwd);
+            const extra_dirs = Array.isArray(data.extra_dirs) ? data.extra_dirs : prev.extra_dirs;
+            const all_dirs = Array.isArray(data.all_dirs)
+                ? data.all_dirs
+                : (cwd ? [cwd, ...extra_dirs.filter(d => d.toLowerCase() !== cwd.toLowerCase())] : [...extra_dirs]);
+            window.__globalCwdState = { cwd, extra_dirs, all_dirs };
+            if (window.__activeSessionCwdState && window.__activeSessionCwdState.inherited) {
+                window.__activeSessionCwdState.effective_cwd = cwd;
+            }
+            const effCwd = updateStatusbarCwdDisplay();
+            if (effCwd && effCwd !== __lastAppliedUiCwd) {
+                __lastAppliedUiCwd = effCwd;
+                if (typeof switchDirectory === 'function') switchDirectory(effCwd);
+                if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
             }
         }
 
-        function openDirectoryPickerModal() {
-            const currentCwd = document.getElementById("sb-cwd")?.innerText || ".";
-            const input = document.getElementById("cwd-input-field");
-            if (input) input.value = currentCwd;
-            document.getElementById("modal-cwd-picker").classList.add("open");
+        async function loadInitialCwd() {
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`);
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    const input = document.getElementById("cwd-input-field");
+                    if (input && data.cwd) input.value = data.cwd;
+                }
+            } catch (e) {
+                try {
+                    const res = await fetch(`${API_BASE}/api/system/cwd`);
+                    const data = await res.json();
+                    if (data && data.ok && data.cwd) {
+                        applyGlobalWorkspacePayload(data);
+                        const input = document.getElementById("cwd-input-field");
+                        if (input) input.value = data.cwd;
+                    }
+                } catch (e2) {
+                    console.warn("Konnte CWD nicht laden:", e2);
+                }
+            }
+            const sid = _resolveCurrentActiveSessionId();
+            if (sid) {
+                await refreshActiveSessionCwd({ sessionId: sid });
+            } else if (typeof refreshGitStatusBar === "function") {
+                refreshGitStatusBar();
+            }
         }
 
-        function openDirectoryPicker() {
-            openDirectoryPickerModal();
+        async function refreshActiveSessionCwd(opts) {
+            const sid = (opts && opts.sessionId) || _resolveCurrentActiveSessionId();
+            const seq = ++__activeSessionCwdReqSeq;
+            if (opts && opts.resetFirst) {
+                const gCwd = (window.__globalCwdState && window.__globalCwdState.cwd) || '';
+                window.__activeSessionCwdState = {
+                    session_id: sid || null,
+                    session_cwd: null,
+                    effective_cwd: gCwd,
+                    inherited: true
+                };
+                updateStatusbarCwdDisplay();
+            }
+            if (!sid) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/cwd`);
+                if (!res.ok) return;
+                const data = await res.json();
+                if (seq !== __activeSessionCwdReqSeq) return;
+                if (!data || !data.ok) return;
+                applyGlobalWorkspacePayload({
+                    cwd: data.global_cwd,
+                    extra_dirs: data.extra_dirs,
+                    all_dirs: data.all_dirs
+                });
+                window.__activeSessionCwdState = {
+                    session_id: sid,
+                    session_cwd: data.session_cwd || null,
+                    effective_cwd: data.effective_cwd || data.global_cwd || '',
+                    inherited: !!data.inherited
+                };
+                const effCwd = updateStatusbarCwdDisplay();
+                if (effCwd && effCwd !== __lastAppliedUiCwd) {
+                    __lastAppliedUiCwd = effCwd;
+                    if (typeof switchDirectory === 'function') switchDirectory(effCwd);
+                    if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
+                    const gitPane = document.getElementById('git-review-container');
+                    if (gitPane && gitPane.offsetParent !== null && typeof loadGitReviewView === 'function') {
+                        loadGitReviewView();
+                    }
+                }
+            } catch (_) {
+                /* offline / ephemeral fallback */
+            }
+        }
+
+        function switchCwdModalTab(tab) {
+            __cwdModalActiveTab = tab === 'global' ? 'global' : 'chat';
+            const chatPanel = document.getElementById('cwd-panel-chat');
+            const globalPanel = document.getElementById('cwd-panel-global');
+            const chatBtn = document.getElementById('cwd-tab-btn-chat');
+            const globalBtn = document.getElementById('cwd-tab-btn-global');
+            if (chatPanel) chatPanel.style.display = __cwdModalActiveTab === 'chat' ? 'block' : 'none';
+            if (globalPanel) globalPanel.style.display = __cwdModalActiveTab === 'global' ? 'block' : 'none';
+            const applyTabStyle = (btn, active) => {
+                if (!btn) return;
+                btn.style.background = active ? 'rgba(56,189,248,0.18)' : '';
+                btn.style.borderColor = active ? '#38bdf8' : '';
+                btn.style.color = active ? '#38bdf8' : '';
+                btn.style.fontWeight = active ? '700' : '';
+            };
+            applyTabStyle(chatBtn, __cwdModalActiveTab === 'chat');
+            applyTabStyle(globalBtn, __cwdModalActiveTab === 'global');
+        }
+
+        function renderWorkspaceModalState(opts) {
+            const g = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+            const s = __cwdModalSessionState || window.__activeSessionCwdState || {
+                session_id: __cwdModalTargetSessionId,
+                session_cwd: null,
+                effective_cwd: g.cwd,
+                inherited: true
+            };
+            const en = _isEnglishUi();
+            const preserveInputs = !!(opts && opts.preserveInputs);
+
+            // Global primary input
+            const globalInput = document.getElementById('cwd-input-field');
+            if (globalInput && (!preserveInputs || !globalInput.value.trim())) {
+                globalInput.value = g.cwd || '';
+            }
+
+            // Chat banner & input
+            const banner = document.getElementById('cwd-chat-status-banner');
+            const targetSid = __cwdModalTargetSessionId || s.session_id;
+            const chatTitle = _resolveSessionDisplayName(targetSid);
+            if (banner) {
+                if (!targetSid) {
+                    banner.innerHTML = en
+                        ? '⚠️ No active chat selected. Switch to the <strong>Global Workspaces</strong> tab.'
+                        : '⚠️ Kein aktiver Chat ausgewählt. Nutze den Tab <strong>Allgemeine Verzeichnisse</strong>.';
+                } else if (s.session_cwd && !s.inherited) {
+                    banner.innerHTML = en
+                        ? `<strong>💬 ${escapeHtml(chatTitle)}</strong><br>📌 Dedicated chat directory active: <code style="color:#fbbf24;">${escapeHtml(s.session_cwd)}</code>`
+                        : `<strong>💬 ${escapeHtml(chatTitle)}</strong><br>📌 Eigener Chat-Ordner aktiv: <code style="color:#fbbf24;">${escapeHtml(s.session_cwd)}</code>`;
+                } else {
+                    banner.innerHTML = en
+                        ? `<strong>💬 ${escapeHtml(chatTitle)}</strong><br>🌐 Inheriting global default: <code>${escapeHtml(g.cwd || '—')}</code>`
+                        : `<strong>💬 ${escapeHtml(chatTitle)}</strong><br>🌐 Erbt globalen Standard: <code>${escapeHtml(g.cwd || '—')}</code>`;
+                }
+            }
+            const chatInput = document.getElementById('chat-cwd-input-field');
+            if (chatInput && !preserveInputs) {
+                chatInput.value = s.session_cwd || '';
+            }
+            const resetBtn = document.getElementById('btn-reset-chat-cwd');
+            if (resetBtn) {
+                resetBtn.disabled = !(s.session_cwd && !s.inherited);
+                resetBtn.style.opacity = resetBtn.disabled ? '0.5' : '1';
+            }
+
+            // Chat quick-pick chips (all configured global workspaces)
+            const quickChips = document.getElementById('cwd-chat-quick-chips');
+            if (quickChips) {
+                const dirs = Array.isArray(g.all_dirs) && g.all_dirs.length > 0
+                    ? g.all_dirs
+                    : (g.cwd ? [g.cwd] : []);
+                if (dirs.length === 0) {
+                    quickChips.innerHTML = `<span style="font-size:0.74rem; color:var(--text-secondary);">${en ? 'No global workspaces configured yet.' : 'Noch keine allgemeinen Arbeitsverzeichnisse konfiguriert.'}</span>`;
+                } else {
+                    quickChips.innerHTML = dirs.map((dir, idx) => {
+                        const badge = idx === 0 ? '★ ' : '📁 ';
+                        return `<span class="field-chip" data-dir-path="${escPanelsAttr(dir)}" data-on-click="setChatDirectoryField(this.dataset.dirPath)" title="${escPanelsAttr(dir)}">${badge}${escapeHtml(dir)}</span>`;
+                    }).join('');
+                }
+            }
+
+            // Extra global workspace directories list
+            const extraList = document.getElementById('cwd-extra-dirs-list');
+            if (extraList) {
+                const extras = Array.isArray(g.extra_dirs) ? g.extra_dirs : [];
+                if (extras.length === 0) {
+                    extraList.innerHTML = `<div style="font-size:0.75rem; color:var(--text-secondary); padding:0.5rem 0.65rem; border:1px dashed var(--border); border-radius:8px;">${en ? 'No additional workspace directories added yet. Use "+ Add" or "📂 Pick & add" above.' : 'Noch keine weiteren Arbeitsverzeichnisse hinzugefügt. Nutze oben „+ Hinzufügen“ oder „📂 Wählen & hinzufügen“.'}</div>`;
+                } else {
+                    extraList.innerHTML = extras.map(dir => {
+                        const safe = escPanelsAttr(dir);
+                        return `
+                            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.42rem 0.6rem; border:1px solid var(--border); border-radius:8px; background:rgba(148,163,184,0.06);">
+                                <span style="font-family:monospace; font-size:0.78rem; color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${safe}">📁 ${escapeHtml(dir)}</span>
+                                <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0;">
+                                    <button type="button" class="btn-outline" style="font-size:0.7rem; padding:2px 7px;" data-dir-path="${safe}" data-on-click="setPrimaryWorkspaceDir(this.dataset.dirPath)" title="${en ? 'Make primary default' : 'Als primären Standard setzen'}">★ ${en ? 'Default' : 'Standard'}</button>
+                                    <button type="button" class="btn-outline" style="font-size:0.7rem; padding:2px 7px; color:#f87171; border-color:rgba(248,113,113,0.35);" data-dir-path="${safe}" data-on-click="removeExtraWorkspaceDir(this.dataset.dirPath)" title="${en ? 'Remove' : 'Entfernen'}">✕</button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('');
+                }
+            }
+        }
+
+        async function openDirectoryPickerModal(opts) {
+            const o = (opts && typeof opts === 'object') ? opts : {};
+            __cwdModalTargetSessionId = o.sessionId || _resolveCurrentActiveSessionId();
+            const preferredTab = o.tab === 'global' ? 'global' : (o.tab === 'chat' ? 'chat' : (__cwdModalTargetSessionId ? 'chat' : 'global'));
+            switchCwdModalTab(preferredTab);
+            const modal = document.getElementById("modal-cwd-picker");
+            if (modal) modal.classList.add("open");
+
+            __cwdModalSessionState = (__cwdModalTargetSessionId && window.__activeSessionCwdState && window.__activeSessionCwdState.session_id === __cwdModalTargetSessionId)
+                ? Object.assign({}, window.__activeSessionCwdState)
+                : { session_id: __cwdModalTargetSessionId, session_cwd: null, effective_cwd: window.__globalCwdState?.cwd || '', inherited: true };
+            renderWorkspaceModalState();
+
+            try {
+                const wsRes = await fetch(`${API_BASE}/api/system/workspaces`);
+                const wsData = await wsRes.json();
+                if (wsData && wsData.ok) applyGlobalWorkspacePayload(wsData);
+            } catch (_) {}
+
+            if (__cwdModalTargetSessionId) {
+                try {
+                    const sRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(__cwdModalTargetSessionId)}/cwd`);
+                    const sData = await sRes.json();
+                    if (sData && sData.ok) {
+                        __cwdModalSessionState = {
+                            session_id: __cwdModalTargetSessionId,
+                            session_cwd: sData.session_cwd || null,
+                            effective_cwd: sData.effective_cwd || sData.global_cwd || '',
+                            inherited: !!sData.inherited
+                        };
+                        if (__cwdModalTargetSessionId === _resolveCurrentActiveSessionId()) {
+                            window.__activeSessionCwdState = Object.assign({}, __cwdModalSessionState);
+                            updateStatusbarCwdDisplay();
+                        }
+                    }
+                } catch (_) {}
+            }
+            renderWorkspaceModalState();
+        }
+
+        function openDirectoryPicker(opts) {
+            openDirectoryPickerModal(opts);
         }
 
         function closeDirectoryPickerModal() {
-            document.getElementById("modal-cwd-picker").classList.remove("open");
+            const modal = document.getElementById("modal-cwd-picker");
+            if (modal) modal.classList.remove("open");
         }
 
         function setDirectoryField(p) {
@@ -4054,6 +4377,232 @@
             }
         }
 
+        function setChatDirectoryField(p) {
+            const input = document.getElementById("chat-cwd-input-field");
+            if (input) {
+                input.value = p;
+                input.focus();
+            }
+        }
+
+        async function _pickFolderViaGateway(initialDir) {
+            showButterbarNotice(_isEnglishUi() ? 'Opening folder picker dialog…' : 'Ordner-Auswahldialog wird geöffnet…');
+            try {
+                const res = await fetch(`${API_BASE}/api/system/pick-folder`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ initial_dir: (initialDir && String(initialDir).trim()) || null })
+                });
+                const data = await res.json();
+                if (data && data.ok && data.path) {
+                    return data.path;
+                }
+                if (data && data.cancelled) {
+                    return null;
+                }
+                if (data && data.error) {
+                    showButterbarNotice(`⚠ ${data.error}`);
+                }
+                return null;
+            } catch (e) {
+                showButterbarNotice(`⚠ Ordner-Dialog fehlgeschlagen: ${e && e.message ? e.message : '?'}`);
+                return null;
+            }
+        }
+
+        async function pickFolderIntoInput(inputId) {
+            const input = document.getElementById(inputId);
+            const initial = input ? input.value.trim() : (window.__globalCwdState?.cwd || '');
+            const picked = await _pickFolderViaGateway(initial);
+            if (picked && input) {
+                input.value = picked;
+                input.focus();
+                showButterbarNotice(`📁 Ausgewählt: ${picked}`);
+            }
+        }
+
+        async function pickAndAddExtraWorkspaceDir() {
+            const input = document.getElementById('cwd-extra-input-field');
+            const initial = (input && input.value.trim()) || window.__globalCwdState?.cwd || '';
+            const picked = await _pickFolderViaGateway(initial);
+            if (picked) {
+                await addExtraWorkspaceDir(picked);
+            }
+        }
+
+        async function addExtraWorkspaceDir(pathOpt) {
+            const input = document.getElementById('cwd-extra-input-field');
+            const targetPath = typeof pathOpt === 'string' && pathOpt.trim()
+                ? pathOpt.trim()
+                : (input ? input.value.trim() : '');
+            if (!targetPath) {
+                showButterbarNotice(_isEnglishUi() ? 'Please enter or select a directory path.' : 'Bitte gib einen gültigen Verzeichnispfad an.');
+                return false;
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'add', path: targetPath })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    if (input) input.value = '';
+                    renderWorkspaceModalState({ preserveInputs: true });
+                    showButterbarNotice(`✔ Arbeitsverzeichnis hinzugefügt: ${targetPath}`);
+                    return true;
+                }
+                const errMsg = (data && data.error) || 'Verzeichnis konnte nicht hinzugefügt werden.';
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(errMsg, 'error');
+                else showButterbarNotice(`✖ ${errMsg}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`✖ Netzwerkfehler: ${e && e.message ? e.message : '?'}`);
+                return false;
+            }
+        }
+
+        async function removeExtraWorkspaceDir(pathToRemove) {
+            if (!pathToRemove) return false;
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'remove', path: pathToRemove })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    renderWorkspaceModalState({ preserveInputs: true });
+                    showButterbarNotice(`✔ Arbeitsverzeichnis entfernt: ${pathToRemove}`);
+                    return true;
+                }
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Entfernen fehlgeschlagen.'}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`✖ Netzwerkfehler: ${e && e.message ? e.message : '?'}`);
+                return false;
+            }
+        }
+
+        async function setPrimaryWorkspaceDir(pathToPromote) {
+            if (!pathToPromote) return false;
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'set_primary', path: pathToPromote })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    renderWorkspaceModalState();
+                    if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
+                    if (typeof loadGitReviewView === 'function') loadGitReviewView();
+                    showButterbarNotice(`✔ Standard-Arbeitsverzeichnis gesetzt: ${data.cwd}`);
+                    return true;
+                }
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Umstellung fehlgeschlagen.'}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`✖ Netzwerkfehler: ${e && e.message ? e.message : '?'}`);
+                return false;
+            }
+        }
+
+        async function applySessionDirectory(customPathOpt, sessionIdOpt) {
+            const sid = sessionIdOpt || __cwdModalTargetSessionId || _resolveCurrentActiveSessionId();
+            if (!sid) {
+                showButterbarNotice(_isEnglishUi() ? 'No active chat selected.' : 'Kein aktiver Chat ausgewählt.');
+                return false;
+            }
+            const input = document.getElementById('chat-cwd-input-field');
+            const targetPath = typeof customPathOpt === 'string'
+                ? customPathOpt.trim()
+                : (input ? input.value.trim() : '');
+            if (!targetPath) {
+                return await resetSessionDirectory(sid);
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/cwd`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cwd: targetPath })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    __cwdModalSessionState = {
+                        session_id: sid,
+                        session_cwd: data.session_cwd || null,
+                        effective_cwd: data.effective_cwd || data.global_cwd || '',
+                        inherited: !!data.inherited
+                    };
+                    if (sid === _resolveCurrentActiveSessionId()) {
+                        window.__activeSessionCwdState = Object.assign({}, __cwdModalSessionState);
+                        const effCwd = updateStatusbarCwdDisplay();
+                        if (effCwd) {
+                            __lastAppliedUiCwd = effCwd;
+                            if (typeof switchDirectory === 'function') switchDirectory(effCwd);
+                            if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
+                            if (typeof loadGitReviewView === 'function') loadGitReviewView();
+                        }
+                    }
+                    renderWorkspaceModalState();
+                    closeDirectoryPickerModal();
+                    showButterbarNotice(`📌 Chat-Ordner gesetzt: ${data.session_cwd}`);
+                    return true;
+                }
+                const msg = (data && data.error) || 'Chat-Ordner konnte nicht gesetzt werden.';
+                if (typeof window.hermesNotice === 'function') window.hermesNotice(msg, 'error');
+                else showButterbarNotice(`✖ ${msg}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`✖ Netzwerkfehler: ${e && e.message ? e.message : '?'}`);
+                return false;
+            }
+        }
+
+        async function resetSessionDirectory(sessionIdOpt) {
+            const sid = sessionIdOpt || __cwdModalTargetSessionId || _resolveCurrentActiveSessionId();
+            if (!sid) return false;
+            try {
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/cwd`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cwd: null })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    __cwdModalSessionState = {
+                        session_id: sid,
+                        session_cwd: null,
+                        effective_cwd: data.effective_cwd || data.global_cwd || '',
+                        inherited: true
+                    };
+                    if (sid === _resolveCurrentActiveSessionId()) {
+                        window.__activeSessionCwdState = Object.assign({}, __cwdModalSessionState);
+                        const effCwd = updateStatusbarCwdDisplay();
+                        if (effCwd) {
+                            __lastAppliedUiCwd = effCwd;
+                            if (typeof switchDirectory === 'function') switchDirectory(effCwd);
+                            if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
+                            if (typeof loadGitReviewView === 'function') loadGitReviewView();
+                        }
+                    }
+                    renderWorkspaceModalState();
+                    closeDirectoryPickerModal();
+                    showButterbarNotice(`🌐 Chat nutzt wieder den globalen Standard: ${data.effective_cwd || ''}`);
+                    return true;
+                }
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Zurücksetzen fehlgeschlagen.'}`);
+                return false;
+            } catch (e) {
+                showButterbarNotice(`✖ Netzwerkfehler: ${e && e.message ? e.message : '?'}`);
+                return false;
+            }
+        }
+
         async function applyCustomDirectory() {
             const input = document.getElementById("cwd-input-field");
             if (!input || !input.value.trim()) {
@@ -4061,7 +4610,7 @@
                 return;
             }
             const targetPath = input.value.trim();
-            showButterbarNotice(`Wechsle Arbeitsverzeichnis zu '${targetPath}'...`);
+            showButterbarNotice(`Wechsle Standard-Arbeitsverzeichnis zu '${targetPath}'...`);
 
             try {
                 const res = await fetch(`${API_BASE}/api/system/cwd`, {
@@ -4071,11 +4620,9 @@
                 });
                 const data = await res.json();
                 if (data.ok) {
-                    const sbCwd = document.getElementById("sb-cwd");
-                    if (sbCwd) sbCwd.innerText = data.cwd;
-                    closeDirectoryPickerModal();
-                    showButterbarNotice(`✔ CWD erfolgreich geändert: ${data.cwd}`);
-                    switchDirectory('.');
+                    applyGlobalWorkspacePayload(data);
+                    renderWorkspaceModalState();
+                    showButterbarNotice(`✔ Standard-Arbeitsverzeichnis geändert: ${data.cwd}`);
                     if (typeof refreshGitStatusBar === "function") refreshGitStatusBar();
                     if (typeof loadGitReviewView === "function") loadGitReviewView();
                 } else {

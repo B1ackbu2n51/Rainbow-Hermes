@@ -1256,6 +1256,9 @@
             if (typeof refreshSessionLiveLeaseBar === 'function') {
                 refreshSessionLiveLeaseBar({ resetFirst: true });
             }
+            if (typeof refreshActiveSessionCwd === 'function') {
+                refreshActiveSessionCwd({ resetFirst: true });
+            }
             if (window.HermesQueue && typeof window.HermesQueue.rerender === 'function') {
                 window.HermesQueue.rerender();
             }

@@ -383,6 +383,24 @@ impl AgentLoop {
         );
         soul.push_str(&runtime_block);
 
+        let extra_ws_dirs: Vec<String> = cfg_map
+            .get("terminal.workspace_dirs")
+            .map(|raw| hermes_tools::guardrails::parse_workspace_dirs(raw))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| !d.eq_ignore_ascii_case(&cwd_dir))
+            .collect();
+        if !extra_ws_dirs.is_empty() {
+            let formatted_extras = extra_ws_dirs
+                .iter()
+                .map(|d| format!("`{d}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            soul.push_str(&format!(
+                "\n- **Weitere allgemein freigegebene Arbeitsverzeichnisse (Multi-Workspace):** {formatted_extras} (im Sandbox-Modus `{sandbox_mode}` zusätzlich direkt zugänglich)."
+            ));
+        }
+
         let enforce_fresh_deps = cfg_map
             .get("security.enforce_fresh_deps")
             .map(|v| {
@@ -809,5 +827,22 @@ mod tests {
             "System prompt must report configured terminal.cwd instead of process current_dir"
         );
         assert!(prompt.contains("Sandbox-Grenzen (`project`"));
+
+        // v0.5.7: Multi-Workspace-Ordner werden im Laufzeitblock genannt
+        let extra = std::env::temp_dir();
+        let db2 = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        db2.set_config("terminal.cwd", &ws.display().to_string()).unwrap();
+        db2.set_config(
+            "terminal.workspace_dirs",
+            &serde_json::json!([extra.display().to_string()]).to_string(),
+        )
+        .unwrap();
+        let agent2 = crate::AgentLoop::new(db2);
+        let prompt2 = agent2.get_system_prompt();
+        assert!(
+            prompt2.contains("Weitere allgemein freigegebene Arbeitsverzeichnisse")
+                && prompt2.contains(&extra.display().to_string()),
+            "System prompt must list configured multi-workspace dirs"
+        );
     }
 }

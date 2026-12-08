@@ -1593,8 +1593,8 @@ static APPROVAL_PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Pe
 static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashSet<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Phase 4: Maximale Laufzeit eines In-Memory Session-Live-Leases (120 Minuten, frei wählbar 1–120 Min.).
-pub const MAX_LIVE_LEASE_MINUTES: u64 = 120;
+/// Phase 4 / v0.5.7: Maximale Laufzeit eines In-Memory Session-Live-Leases (720 Minuten = 12 h, frei wählbar 1–720 Min.).
+pub const MAX_LIVE_LEASE_MINUTES: u64 = 720;
 
 #[derive(Debug, Clone)]
 struct SessionLiveHostState {
@@ -1618,7 +1618,7 @@ pub struct LiveLeaseStatus {
     pub lease_cwd: Option<String>,
 }
 
-/// Phase 4 (Mechanismus B): Aktiviert einen zeitlich begrenzten (1..=30 Min.) In-Memory Live-Lease
+/// Phase 4 (Mechanismus B): Aktiviert einen zeitlich begrenzten (1..=720 Min. / max. 12 h) In-Memory Live-Lease
 /// für die aktive Session (darf ausschließlich durch menschliche UI-Bestätigung aufgerufen werden).
 pub fn grant_live_lease(
     session_id: &str,
@@ -2715,11 +2715,12 @@ mod tests {
         assert!(!live_lease_status(&sid).lease_active);
         assert!(!live_lease_status(&sid).allow_live_requests);
 
-        // Requesting 999 minutes clamps strictly to MAX_LIVE_LEASE_MINUTES (30 min = 1800 s)
+        // Requesting 999 minutes clamps strictly to MAX_LIVE_LEASE_MINUTES (720 min = 12h = 43200 s)
         let st = grant_live_lease(&sid, 999, true, Some("C:\\work".to_string()));
         assert!(st.lease_active);
         assert!(st.allow_live_requests);
         assert!(st.remaining_secs <= MAX_LIVE_LEASE_MINUTES * 60);
+        assert!(st.remaining_secs >= (MAX_LIVE_LEASE_MINUTES * 60).saturating_sub(5));
         assert_eq!(st.lease_cwd.as_deref(), Some("C:\\work"));
         assert!(any_active_live_lease_count() >= 1);
 

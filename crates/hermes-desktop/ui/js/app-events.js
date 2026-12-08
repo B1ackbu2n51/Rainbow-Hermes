@@ -302,11 +302,25 @@
                     compModelEl.title = `Fallback aktiv: ${data.active_provider || "?"}/${label}` + (data.reason ? `\nGrund: ${data.reason}` : "");
                 }
                 showButterbarNotice(`🔁 Fallback-Modell aktiv: ${data.active_provider || "?"}/${data.active_model || "?"}`);
-            } else if (data.type === 'cwd_changed') {
-                const sbCwd = document.getElementById("sb-cwd");
-                if (sbCwd) sbCwd.innerText = data.cwd;
-                if (typeof switchDirectory === "function") switchDirectory('.');
-                showButterbarNotice(`✔ Arbeitsverzeichnis gewechselt: ${data.cwd}`);
+            } else if (data.type === 'cwd_changed' || data.type === 'workspaces_changed') {
+                if (typeof applyGlobalWorkspacePayload === "function") {
+                    applyGlobalWorkspacePayload(data);
+                } else if (data.cwd) {
+                    const sbCwd = document.getElementById("sb-cwd");
+                    if (sbCwd) sbCwd.innerText = data.cwd;
+                    if (typeof switchDirectory === "function") switchDirectory(data.cwd);
+                }
+                if (document.getElementById('modal-cwd-picker')?.classList.contains('open') && typeof renderWorkspaceModalState === 'function') {
+                    renderWorkspaceModalState({ preserveInputs: true });
+                }
+                if (data.type === 'cwd_changed' && data.cwd) {
+                    showButterbarNotice(`✔ Arbeitsverzeichnis gewechselt: ${data.cwd}`);
+                }
+            } else if (data.type === 'session_cwd_changed') {
+                const activeSid = (typeof activeSessionId !== 'undefined' && activeSessionId) || window.__activeSessionId;
+                if (data.session_id && data.session_id === activeSid && typeof refreshActiveSessionCwd === 'function') {
+                    refreshActiveSessionCwd({ sessionId: activeSid });
+                }
             } else if (data.type === 'remote_activity') {
                 if (typeof pollRemoteSession === "function") pollRemoteSession();
             } else if (data.type === 'clarify_pending' || data.type === 'clarify.requested' || data.type === 'approval_pending' || data.type === 'approval.requested') {
@@ -2623,6 +2637,15 @@
             selectSession(target.sid, null, { inNewTab: true });
         }
 
+        function ctxSetSessionCwd() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !target.sid) return;
+            if (typeof openDirectoryPickerModal === 'function') {
+                openDirectoryPickerModal({ tab: 'chat', sessionId: target.sid });
+            }
+        }
+
         async function ctxDuplicateSession() {
             const target = sessionCtxTarget;
             closeSessionContextMenu();
@@ -3066,6 +3089,26 @@
             if (opening) refreshSessionLiveLeaseBar();
         }
 
+        const MAX_LIVE_LEASE_MINUTES_UI = 720;
+
+        function formatLiveLeaseRemaining(secs) {
+            const total = Math.max(0, Math.floor(Number(secs) || 0));
+            const hh = Math.floor(total / 3600);
+            const mm = Math.floor((total % 3600) / 60);
+            const ss = String(total % 60).padStart(2, '0');
+            if (hh > 0) {
+                return `${hh}:${String(mm).padStart(2, '0')}:${ss}`;
+            }
+            return `${mm}:${ss}`;
+        }
+
+        function formatLiveLeaseMinutesLabel(mins) {
+            const m = Math.max(1, Math.round(Number(mins) || 15));
+            if (m >= 60 && m % 60 === 0) return `${m} Min. (${m / 60} h)`;
+            if (m > 60) return `${m} Min. (${Math.floor(m / 60)} h ${m % 60} Min.)`;
+            return `${m} Min.`;
+        }
+
         function renderLiveLeaseUi() {
             const bar = document.getElementById('hermes-live-lease-bar');
             const pill = document.getElementById('composer-live-pill');
@@ -3079,16 +3122,15 @@
                 pill.classList.remove('live-pill-sandbox', 'live-pill-oneshot', 'live-pill-active');
             }
             if (st.lease_active && st.remaining_secs > 0) {
-                const mm = Math.floor(st.remaining_secs / 60);
-                const ss = String(st.remaining_secs % 60).padStart(2, '0');
+                const remStr = formatLiveLeaseRemaining(st.remaining_secs);
                 if (pillIco) pillIco.textContent = '🔴';
-                if (pillLbl) pillLbl.textContent = `Live-PC aktiv (${mm}:${ss})`;
+                if (pillLbl) pillLbl.textContent = `Live-PC aktiv (${remStr})`;
                 if (pill) {
                     pill.classList.add('live-pill-active');
-                    pill.title = `Zeitlich begrenzter Live-PC-Lease aktiv (noch ${mm}:${ss}). Klicken zum Beenden oder Anpassen.`;
+                    pill.title = `Zeitlich begrenzter Live-PC-Lease aktiv (noch ${remStr}). Klicken zum Beenden oder Anpassen.`;
                 }
                 if (statusBadge) {
-                    statusBadge.textContent = `🔴 Live aktiv (${mm}:${ss})`;
+                    statusBadge.textContent = `🔴 Live aktiv (${remStr})`;
                     statusBadge.style.color = '#f87171';
                 }
             } else if (st.allow_live_requests) {
@@ -3116,11 +3158,10 @@
             }
             if (!bar) return;
             if (st.lease_active && st.remaining_secs > 0) {
-                const mm = Math.floor(st.remaining_secs / 60);
-                const ss = String(st.remaining_secs % 60).padStart(2, '0');
+                const remStr = formatLiveLeaseRemaining(st.remaining_secs);
                 bar.style.display = 'flex';
                 bar.innerHTML = `
-                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${mm}:${ss}</code> · Host-Dateisystem &amp; Shell offen nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv)</span>
+                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${remStr}</code> · Host-Dateisystem &amp; Shell offen nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv)</span>
                     <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
                 `;
             } else if (st.allow_live_requests) {
@@ -3219,7 +3260,7 @@
             if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
             const inp = document.getElementById('live-lease-minutes-input');
             if (inp) {
-                inp.value = String(Math.max(1, Math.min(120, Number(mins) || 15)));
+                inp.value = String(Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Number(mins) || 15)));
                 inp.focus();
             }
         }
@@ -3236,7 +3277,7 @@
         function startSessionLiveLeaseFromInput() {
             const inp = document.getElementById('live-lease-minutes-input');
             const raw = inp ? Number(inp.value) : 15;
-            const mins = Math.max(1, Math.min(120, Math.round(raw || 15)));
+            const mins = Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Math.round(raw || 15)));
             if (inp) inp.value = String(mins);
             startSessionLiveLease(mins);
         }
@@ -3244,11 +3285,12 @@
         async function startSessionLiveLease(minutes) {
             const menu = document.getElementById('composer-live-menu');
             if (menu) menu.classList.remove('open');
-            const mins = Math.max(1, Math.min(120, Number(minutes) || 15));
+            const mins = Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Number(minutes) || 15));
+            const durLabel = formatLiveLeaseMinutesLabel(mins);
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
-                    `Zeitlich begrenzten Session-Live-Lease für ${mins} Minuten starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${mins} Min. oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.`,
-                    { title: `⚡ Live-PC-Lease (${mins} Min.)`, okLabel: 'Live-Lease starten', danger: true }
+                    `Zeitlich begrenzten Session-Live-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.`,
+                    { title: `⚡ Live-PC-Lease (${durLabel})`, okLabel: 'Live-Lease starten', danger: true }
                 )
                 : false;
             if (!ok) return;
@@ -3262,7 +3304,7 @@
                 const d = await res.json().catch(() => ({}));
                 if (res.ok && d.ok) {
                     await refreshSessionLiveLeaseBar();
-                    if (typeof showToast === 'function') showToast(`⚡ Live-PC-Lease für ${mins} Min. aktiviert.`, 'warn');
+                    if (typeof showToast === 'function') showToast(`⚡ Live-PC-Lease für ${durLabel} aktiviert.`, 'warn');
                 } else {
                     if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ ' + (d.error || 'Live-Lease abgelehnt'));
                 }

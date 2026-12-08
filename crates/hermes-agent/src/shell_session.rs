@@ -16,6 +16,20 @@ fn clean_win_path(p: &std::path::Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
+/// Synchronisiert den In-Memory-Shell-CWD-Cache einer Session (z. B. nach expliziter Zuweisung
+/// oder Zurücksetzen eines Chat-Arbeitsverzeichnisses über die UI/API).
+pub fn set_session_shell_cwd(session_id: &str, cwd: Option<&str>) {
+    let mut map = clarify_lock(&SESSION_SHELL_CWDS);
+    match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => {
+            map.insert(session_id.to_string(), dir.to_string());
+        }
+        None => {
+            map.remove(session_id);
+        }
+    }
+}
+
 pub(crate) fn resolve_effective_terminal_cwd(
     explicit_dir: Option<&str>,
     db: &Arc<StateDb>,

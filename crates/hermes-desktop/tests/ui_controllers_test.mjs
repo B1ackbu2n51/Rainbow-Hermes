@@ -4437,4 +4437,39 @@ function loadController(ctx, filename) {
     );
 }
 
+// ── v0.5.7: Multi-Workspace Modal, Per-Chat CWD, 12h Live-Lease & Skills Status Filter ──
+{
+    const uiRoot = path.resolve(__dirname, '../ui');
+    const html = fs.readFileSync(path.join(uiRoot, 'index.html'), 'utf8');
+    const panelsJs = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const eventsJs = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const composerJs = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const capJs = fs.readFileSync(path.join(jsDir, 'capabilities-panel.js'), 'utf8');
+
+    // Multi-Workspace + Per-Chat CWD DOM & controllers
+    assert.ok(html.includes('id="cwd-tab-btn-chat"'), 'index.html must expose chat CWD tab button');
+    assert.ok(html.includes('id="cwd-tab-btn-global"'), 'index.html must expose global workspaces tab button');
+    assert.ok(html.includes('id="chat-cwd-input-field"'), 'index.html must expose per-chat CWD input');
+    assert.ok(html.includes('id="cwd-extra-dirs-list"'), 'index.html must expose extra workspace dirs list');
+    assert.ok(html.includes('id="sb-cwd-scope"'), 'index.html must expose statusbar CWD scope badge');
+    assert.ok(html.includes('id="sctx-cwd"'), 'index.html must expose session context menu CWD action');
+    assert.ok(panelsJs.includes('async function refreshActiveSessionCwd('), 'app-panels.js must define refreshActiveSessionCwd');
+    assert.ok(panelsJs.includes('async function addExtraWorkspaceDir('), 'app-panels.js must define addExtraWorkspaceDir');
+    assert.ok(panelsJs.includes('async function applySessionDirectory('), 'app-panels.js must define applySessionDirectory');
+    assert.ok(composerJs.includes("cmd: '/cwd'"), 'app-composer.js must register /cwd slash command');
+
+    // 12h (720 min) Live-PC-Lease UI cap + formatting
+    assert.ok(html.includes('id="live-lease-minutes-input" min="1" max="720"'), 'live lease input must allow up to 720 min (12h)');
+    assert.ok(html.includes('setLiveLeaseMinutesInput(720, event)'), 'live lease menu must include 12h quick button');
+    assert.ok(eventsJs.includes('const MAX_LIVE_LEASE_MINUTES_UI = 720;'), 'app-events.js must cap live lease at 720 minutes');
+    assert.ok(eventsJs.includes('function formatLiveLeaseRemaining('), 'app-events.js must format HH:MM:SS for multi-hour leases');
+
+    // Skills Catalog Status & Sort Filter + badge sync
+    assert.ok(capJs.includes("skillsStatusFilter: 'all'"), 'capabilities-panel.js must track skillsStatusFilter');
+    assert.ok(capJs.includes('id="cap-skills-status-bar"'), 'capabilities-panel.js must render status filter pills');
+    assert.ok(capJs.includes('id="cap-skills-sort"'), 'capabilities-panel.js must render skills sort dropdown');
+    assert.ok(capJs.includes('setSkillsStatusFilter:'), 'HermesCapabilities must export setSkillsStatusFilter');
+    assert.ok(capJs.includes("document.getElementById('skills-count-badge')"), 'capabilities-panel.js must sync #skills-count-badge');
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

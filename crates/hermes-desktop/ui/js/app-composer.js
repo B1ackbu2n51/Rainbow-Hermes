@@ -94,8 +94,9 @@
             { cmd: '/skill', label: 'Skill gezielt im Chat aktivieren (/skill <name> [aufgabe])', icon: '🧩' },
             { cmd: '/soul', label: 'SOUL.md Identität & Werte anzeigen', icon: '🧠' },
             { cmd: '/git', label: 'Git-Branch, Status & Diff prüfen', icon: '🌿' },
+            { cmd: '/cwd', label: 'Arbeitsverzeichnis dieses Chats setzen (/cwd · /cwd <pfad> · /cwd reset)', icon: '📁' },
             { cmd: '/terminal', label: 'Terminal-Deck umschalten', icon: '💻' },
-            { cmd: '/live', label: 'Live-PC-Modus steuern (/live · /live 15 · /live off)', icon: '⚡' },
+            { cmd: '/live', label: 'Live-PC-Modus steuern (/live · /live 30 · /live 4h · /live 12h · /live off)', icon: '⚡' },
             { cmd: '/help', label: 'Rainbow Hermes Befehlsübersicht & Hilfe', icon: 'ℹ️' }
         ];
 
@@ -598,9 +599,12 @@
                     } else if (subArg === '1shot' || subArg === 'requests') {
                         if (typeof toggleSessionLiveRequests === 'function') await toggleSessionLiveRequests();
                     } else {
-                        const mins = parseInt(subArg, 10);
+                        const hrMatch = subArg.match(/^(\d+(?:[.,]\d+)?)\s*h(?:ours?|r|std)?$/i);
+                        const parsedMins = hrMatch
+                            ? Math.round(parseFloat(hrMatch[1].replace(',', '.')) * 60)
+                            : parseInt(subArg, 10);
                         if (typeof startSessionLiveLease === 'function') {
-                            await startSessionLiveLease(Number.isFinite(mins) && mins > 0 ? mins : 15);
+                            await startSessionLiveLease(Number.isFinite(parsedMins) && parsedMins > 0 ? parsedMins : 15);
                         }
                     }
                     return;
@@ -731,6 +735,20 @@
                         });
                     }
                     renderActiveTabMessages();
+                    return;
+                } else if (command === '/cwd') {
+                    const arg = parts.slice(1).join(' ').trim();
+                    if (!arg) {
+                        if (typeof openDirectoryPickerModal === 'function') {
+                            openDirectoryPickerModal({ tab: 'chat', sessionId: curTab.sessionId });
+                        }
+                    } else if (/^(reset|default|clear|standard|-)$/i.test(arg)) {
+                        if (typeof resetSessionDirectory === 'function') {
+                            await resetSessionDirectory(curTab.sessionId);
+                        }
+                    } else if (typeof applySessionDirectory === 'function') {
+                        await applySessionDirectory(arg, curTab.sessionId);
+                    }
                     return;
                 } else if (command === '/help') {
                     // WP-8.2a: Hilfe dynamisch aus dem Slash-Katalog generieren.
@@ -3660,6 +3678,13 @@
                     // Feld-spezifische Schnellvorschläge (Quick Suggestion Chips)
                     if (f.key === 'model' || f.key === 'delegation.model' || f.key === 'compression.model' || f.key === 'fallback_providers' || f.key === 'moa.reference_models') {
                         chips = buildModelSuggestionChipsHtml(f.key);
+                    } else if (f.key === 'terminal.cwd') {
+                        chips = `
+                            <div class="field-quick-chips" style="margin-top:0.45rem;">
+                                <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="openDirectoryPickerModal({ tab: 'global' })">📂 ${escapeHtml(stx('ws_manage_multi_btn', 'Mehrere Arbeitsverzeichnisse verwalten…'))}</button>
+                                <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="openDirectoryPickerModal({ tab: 'chat' })">💬 ${escapeHtml(stx('ws_manage_chat_btn', 'Ordner für aktiven Chat zuweisen…'))}</button>
+                            </div>
+                        `;
                     } else if (f.key === 'sessions.default_path') {
                         chips = `
                             <div class="field-quick-chips">

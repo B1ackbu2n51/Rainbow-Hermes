@@ -3,6 +3,19 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.7] - 2026-12-08
+
+### Added & Fixed (Multi-Workspace-Verzeichnisse, Chat-spezifische Arbeitsverzeichnisse, 12h Live-Lease, Skills-Filter & Installer-Scroll-Fix)
+- **Allgemeine Arbeitsverzeichnisse (Mehrfachauswahl) & Chat-spezifischer Projektordner — Option A (`crates/hermes-tools/src/{guardrails.rs, sandbox.rs, lib.rs, process_registry.rs}`, `crates/hermes-state/src/sessions_vault.rs`, `crates/hermes-agent/src/{shell_session.rs, prompt.rs, turn_loop.rs, tool_dispatch/mod.rs}`, `crates/hermes-gateway/src/gateway_server/{files_terminal_api.rs, system_api.rs, types.rs, mod.rs}`, `crates/hermes-desktop/ui/{index.html, js/{app-panels.js, app-core.js, app-events.js, app-composer.js, artifacts-preview.js, i18n.js, i18n-settings.js}}`):**
+  - Mehrere globale Arbeitsverzeichnisse (`terminal.workspace_dirs`) lassen sich neben dem primären Standardverzeichnis (`terminal.cwd`) komfortabel im neuen Tab-Modal (inkl. nativem Ordner-Auswahldialog via `/api/system/pick-folder`) hinzufügen, zum Standard befördern oder entfernen. Alle Zusatzordner greifen durchgängig in Guardrails, `wsl_bwrap`/`bwrap`/`docker`/`podman`-Sandbox-Mounts, Linux-Landlock, Dateivorschau und System-Prompt (Breit-Roots wie `C:\`, `/` oder gesperrte Pfade/Symlinks werden weiterhin abgelehnt).
+  - Jedem einzelnen Chat lässt sich über die Statusbar, das Session-Kontextmenü (`📁 Arbeitsverzeichnis zuweisen…`) oder `/cwd <pfad|reset>` ein eigenes Arbeitsverzeichnis (`sessions.cwd`) zuweisen oder auf den Standard zurücksetzen. Nach **Option A** ersetzt der Chat-Ordner für diesen Chat den primären Projektordner und behält alle globalen Zusatzverzeichnisse bei, ohne fremde Standard-Projektordner implizit freizugeben. Statusbar (`📌 Chat` / `+N`), Dateibaum, Git-Status, Shell-CWD-Cache und Skill-Preload synchronisieren automatisch beim Tab-Wechsel.
+- **Maximale Live-PC-Lease-Dauer auf 12 Stunden (720 Min.) erhöht (`crates/hermes-agent/src/approval.rs`, `crates/hermes-installer/src/lib.rs`, `crates/hermes-desktop/ui/{index.html, js/{app-events.js, app-composer.js, i18n.js}}`):**
+  - `MAX_LIVE_LEASE_MINUTES` von `120` auf `720` (12 h) erhöht; UI ergänzt Schnellwahl-Buttons (`15m`, `30m`, `1h`, `2h`, `4h`, `8h`, `12h`), `HH:MM:SS`-Restzeitanzeige bei >= 1 h sowie Stunden-Syntax im Slash-Befehl (`/live 4h`, `/live 12h`).
+- **Skills-Katalog Status- & Sortierfilter (`crates/hermes-desktop/ui/js/capabilities-panel.js`):**
+  - Neue Schnellfilter-Pills (`Alle`, `✓ Aktiv`, `○ Inaktiv`), Sortierung (`Name A–Z`, `Aktive zuerst`, `Inaktive zuerst`, `Quelle`), „Filter zurücksetzen“-Button, Synchronisation des `#skills-count-badge` (behebt dauerhaftes `Lade…`) sowie verbesserter Light-Theme-Kontrast für `＋ Neuer Skill` und `✏️ Bearbeiten`.
+- **Win32-Installer Scroll-Rendering repariert (`crates/hermes-installer/src/gui.rs`):**
+  - `WM_CTLCOLORSTATIC` liefert nun echte System-Brushes via `GetSysColorBrush(COLOR_WINDOW / COLOR_BTNFACE)` im `OPAQUE`-Modus statt `SetBkMode(TRANSPARENT)` mit Pseudo-Handle `(COLOR_BTNFACE + 1)`, sodass gescrollter Text in der Sicherheitsprofil-Erklärung (`ID_LBL_SEC_EXPLAIN`) und im Installations-Log (`ID_EDIT_LOG`) sauber ohne Geisterbilder/Verschmieren gezeichnet wird.
+
 ## [0.5.6] - 2026-12-08
 
 ### Added & Fixed (Cross-Process Config-Live-Sync, Wizard Schritt 2/5 Fix & Sicherheitsprofile direkt im Installer)

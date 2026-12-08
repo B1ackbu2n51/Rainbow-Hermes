@@ -89,12 +89,15 @@ const PBM_SETPOS: Uint = 0x0402;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 
+const COLOR_WINDOW: i32 = 5;
+const COLOR_WINDOWTEXT: i32 = 8;
 const COLOR_BTNFACE: i32 = 15;
 const IDC_ARROW: usize = 32512;
 const IDI_APPLICATION: usize = 32512;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const TRANSPARENT: i32 = 1;
+const OPAQUE: i32 = 2;
 const DT_LEFT: Uint = 0x0000_0000;
 const DT_SINGLELINE: Uint = 0x0000_0020;
 
@@ -240,6 +243,10 @@ unsafe extern "system" {
     fn SetWindowTextW(h_wnd: Hwnd, lp_string: *const u16) -> Bool;
     fn EnableWindow(h_wnd: Hwnd, b_enable: Bool) -> Bool;
     fn GetDlgItem(h_dlg: Hwnd, n_id_dlg_item: i32) -> Hwnd;
+    fn GetDlgCtrlID(h_wnd: Hwnd) -> i32;
+    fn GetSysColor(n_index: i32) -> Dword;
+    fn GetSysColorBrush(n_index: i32) -> Hbrush;
+    fn InvalidateRect(h_wnd: Hwnd, lp_rect: *const Rect, b_erase: Bool) -> Bool;
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
     fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
     fn GetSystemMetrics(n_index: i32) -> i32;
@@ -277,6 +284,7 @@ unsafe extern "system" {
     fn DeleteObject(ho: Hgdiobj) -> Bool;
     fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
     fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    fn SetBkColor(hdc: Hdc, color: Dword) -> Dword;
     fn SetTextColor(hdc: Hdc, color: Dword) -> Dword;
 }
 
@@ -578,7 +586,10 @@ unsafe fn sync_security_controls_from_selection(hwnd: Hwnd, auto_adjust_checks: 
     let explain_hwnd = unsafe { GetDlgItem(hwnd, ID_LBL_SEC_EXPLAIN) };
     if !explain_hwnd.is_null() {
         let w = to_wide(&explain);
-        unsafe { SetWindowTextW(explain_hwnd, w.as_ptr()) };
+        unsafe {
+            SetWindowTextW(explain_hwnd, w.as_ptr());
+            InvalidateRect(explain_hwnd, null(), 1);
+        }
     }
 
     let combo_backend = unsafe { GetDlgItem(hwnd, ID_COMBO_SEC_BACKEND) };
@@ -1368,7 +1379,7 @@ unsafe extern "system" fn wnd_proc(
                     h_inst,
                     "EDIT",
                     "",
-                    ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+                    ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     22,
                     442,
@@ -1609,10 +1620,29 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CTLCOLORSTATIC => {
-            unsafe {
-                SetBkMode(w_param as Hdc, TRANSPARENT);
+            let hdc = w_param as Hdc;
+            let ctrl_hwnd = l_param as Hwnd;
+            let ctrl_id = if ctrl_hwnd.is_null() {
+                0
+            } else {
+                unsafe { GetDlgCtrlID(ctrl_hwnd) }
+            };
+            if ctrl_id == ID_LBL_SEC_EXPLAIN || ctrl_id == ID_EDIT_LOG {
+                // Multiline read-only EDIT controls send WM_CTLCOLORSTATIC. Using OPAQUE + a
+                // real system HBRUSH (`GetSysColorBrush`) prevents ghosted/smeared text on scroll.
+                unsafe {
+                    SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+                    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                    GetSysColorBrush(COLOR_WINDOW) as Lresult
+                }
+            } else {
+                unsafe {
+                    SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+                    GetSysColorBrush(COLOR_BTNFACE) as Lresult
+                }
             }
-            (COLOR_BTNFACE + 1) as Lresult
         }
         WM_COMMAND => {
             let ctrl_id = (w_param & 0xFFFF) as i32;

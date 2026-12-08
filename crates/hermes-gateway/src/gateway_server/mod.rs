@@ -131,6 +131,14 @@ impl GatewayServer {
                 "/api/system/cwd",
                 get(Self::cwd_get_handler).post(Self::cwd_set_handler),
             )
+            .route(
+                "/api/system/workspaces",
+                get(Self::workspaces_get_handler).post(Self::workspaces_update_handler),
+            )
+            .route(
+                "/api/system/pick-folder",
+                post(Self::pick_folder_handler),
+            )
             .route("/api/ws/events", get(Self::ws_events_handler))
             // Stage A: JSON-RPC 2.0 (Newline-delimited, wire-kompatibel zum Original)
             .route("/api/ws", get(Self::rpc_ws_handler))
@@ -161,6 +169,10 @@ impl GatewayServer {
             .route(
                 "/api/sessions/{id}/live-promote",
                 post(Self::session_live_promote_handler),
+            )
+            .route(
+                "/api/sessions/{id}/cwd",
+                get(Self::session_cwd_get_handler).post(Self::session_cwd_set_handler),
             )
             .route(
                 "/api/security/prompt-guard/scan",

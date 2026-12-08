@@ -687,6 +687,7 @@
                     path: state.lastFileRead.path,
                     content: ta.value,
                     expected_mtime_ms: state.lastFileRead.mtime_ms,
+                    session_id: (typeof window !== 'undefined' && window.__activeSessionId) ? window.__activeSessionId : undefined,
                 }),
             });
             const data = await res.json();
