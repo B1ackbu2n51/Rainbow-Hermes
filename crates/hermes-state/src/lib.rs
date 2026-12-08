@@ -150,7 +150,7 @@ pub(crate) fn run_migrations(conn: &Connection) -> Result<()> {
     }
 }
 
-type ConfigCache = Arc<parking_lot::RwLock<Option<Arc<std::collections::HashMap<String, String>>>>>;
+type ConfigCache = Arc<parking_lot::RwLock<Option<(i64, Arc<std::collections::HashMap<String, String>>)>>>;
 
 #[derive(Clone)]
 pub struct StateDb {

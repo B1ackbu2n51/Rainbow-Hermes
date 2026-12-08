@@ -3,6 +3,19 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] - 2026-12-08
+
+### Added & Fixed (Cross-Process Config-Live-Sync, Wizard Schritt 2/5 Fix & Sicherheitsprofile direkt im Installer)
+- **Sofortiger Cross-Process Config-Sync ohne App-Neustart (`crates/hermes-state/src/{lib.rs, configs.rs, tests.rs}`, `crates/hermes-cli/src/main.rs`):**
+  - `StateDb::get_all_configs_arc()` prüft nun SQLites `PRAGMA data_version` auf einer deterministischen Verbindung, sodass externe CLI-/Installer-Writes (`rusty_hermes config set ...`) den In-Memory-Config-Cache der laufenden Desktop-App und des Gateways **sofort im laufenden Betrieb** invalidieren.
+  - `rusty_hermes config` unterstützt nun `--profile <name>` (global vor oder nach `get`/`set`/`list`) und zeigt bei Nicht-Default-Profilen das Zielprofil direkt in der Bestätigung an.
+- **Onboarding-Assistent Schritt 2/5 & `/api/security/effective` repariert (`crates/hermes-gateway/src/gateway_server/system_api.rs`, `crates/hermes-desktop/ui/js/app-extras.js`):**
+  - `/api/security/effective` liefert nun explizit `allow_session_live_lease` und `active_profile`; Schritt 2/5 liest `security.allow_session_live_lease` direkt aus den Live-Daten statt über fehlende `WIZARD_DEFAULTS`, sodass das `✔ Aktiv`-Badge korrekt leuchtet.
+  - Schritt 2/5 ergänzt einen **„🔄 Status prüfen“**-Button, automatisches Neuladen beim Zurückwechseln ins Fenster sowie automatische `--profile <name>`-CLI-Befehle bei benannten Profilen.
+- **Sicherheitsprofile, Sandbox-Backend-Auswahl & kompakte Auswirkungs-Erklärung direkt im Installer (`crates/hermes-installer/src/{lib.rs, main.rs, gui.rs}`):**
+  - Win32-Setup-GUI und interaktiver CLI-Installer bieten nun vor dem ersten Start eine klare Auswahl des **Sicherheitsprofils** (*Standard (Alltag)*, *Strict + Live-PC-Lease*, *Strict / Zero-Trust* — bei Updates vorselektiert: *Bestehendes Sicherheitsprofil beibehalten*) sowie des **Sandbox-Backends** (*Auto*, *WSL2 bubblewrap*, *Docker*, *OS-Standard*) inkl. CLI-Flag `--allow-live-lease`.
+  - Eine dynamische, kompakte **Auswirkungs-Erklärung** (`describe_security_profile_choice`) zeigt direkt unter den Dropdowns in wenigen Zeilen, was die gewählte Kombination praktisch bedeutet; bei `wsl_bwrap` wird `bubblewrap` bei Bedarf automatisch in WSL2 eingerichtet und alle Zero-Trust-Einstellungen werden vor dem ersten Start per `rusty_hermes config set` gesetzt und im Installer-Log protokolliert.
+
 ## [0.5.5] - 2026-12-07
 
 ### Fixed & Improved (Live-PC-Lease Host-Dateisystem & Freigabemodus, Strict-Profil Live-Host, Hermes-Scratch im Projekt-Modus & Single-Pass JSON-Unescape)

@@ -6,7 +6,8 @@
 use hermes_installer::{
     APP_VERSION, HostSecurityReadiness, PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256,
     SecuritySetupPlan, backup_modified_state_file, canonicalize_install_dir,
-    cleanup_stale_old_binaries, cli_bin_name, compute_sha256_hex, desktop_bin_name,
+    cleanup_stale_old_binaries, cli_bin_name, compute_sha256_hex, describe_security_profile_choice,
+    desktop_bin_name,
     ensure_no_symlink_components, escape_ps_single_quoted, extract_exe_from_command_line,
     graphify_venv_bin, install_binaries_atomic, install_timestamp_tag, is_symlink_or_reparse_meta,
     is_valid_existing_install_dir, is_valid_sha256_hex, make_reinstall_backup_dir,
@@ -1301,6 +1302,7 @@ fn ux2_security_setup_plan_prevents_offline_or_os_bricking_and_uses_rusty_hermes
         profile: "strict".to_string(),
         sandbox_backend: "auto".to_string(),
         prompt_guard_fail_closed: true,
+        allow_session_live_lease: false,
         setup_wsl_bwrap: false,
         windows_restricted_token: true,
     };
@@ -1351,4 +1353,31 @@ fn ux2_security_setup_plan_prevents_offline_or_os_bricking_and_uses_rusty_hermes
     assert!(pairs_ready.contains(&("mcp.sandbox_backend", "wsl_bwrap".to_string())));
     assert!(pairs_ready.contains(&("security.profile", "strict".to_string())));
     assert!(pairs_ready.contains(&("security.prompt_guard.fail_closed", "true".to_string())));
+    assert!(pairs_ready.contains(&("security.allow_session_live_lease", "false".to_string())));
+
+    // v0.5.6: Strict + Live-PC-Lease Opt-In & concise profile/backend explanations
+    let strict_lease_plan = SecuritySetupPlan {
+        allow_session_live_lease: true,
+        sandbox_backend: "wsl_bwrap".to_string(),
+        ..strict_plan
+    };
+    let pairs_lease = strict_lease_plan.config_pairs(&win_ready);
+    assert!(pairs_lease.contains(&("permissions.sandbox_backend", "wsl_bwrap".to_string())));
+    assert!(pairs_lease.contains(&("security.profile", "strict".to_string())));
+    assert!(pairs_lease.contains(&("security.allow_session_live_lease", "true".to_string())));
+
+    let parsed = parse_args(&[
+        "hermes-installer".into(),
+        "--security-profile".into(),
+        "strict".into(),
+        "--sandbox-backend".into(),
+        "wsl_bwrap".into(),
+        "--allow-live-lease".into(),
+    ]);
+    assert_eq!(parsed.security_profile.as_deref(), Some("strict"));
+    assert_eq!(parsed.sandbox_backend.as_deref(), Some("wsl_bwrap"));
+    assert!(parsed.allow_session_live_lease);
+
+    let expl = describe_security_profile_choice("strict_lease", "wsl_bwrap", &win_ready);
+    assert!(expl.contains("Strict + Live-Lease") && expl.contains("WSL2 bubblewrap"));
 }

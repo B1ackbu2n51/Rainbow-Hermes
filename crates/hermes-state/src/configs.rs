@@ -154,14 +154,35 @@ impl StateDb {
         Ok(())
     }
 
+    fn config_cache_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        if let Some(first) = self.read_pool.first() {
+            first.lock()
+        } else {
+            self.conn.lock()
+        }
+    }
+
     /// Liest alle Konfigurationswerte als geteiltes `Arc<HashMap>` (mit In-Memory-Cache).
+    /// v0.5.6: Prüft SQLites `PRAGMA data_version` auf einer deterministischen Verbindung, sodass
+    /// externe Schreibzugriffe (`rusty_hermes config set ...` oder der Installer) den Cache der
+    /// laufenden Desktop-App sofort ohne Neustart invalidieren.
     pub fn get_all_configs_arc(&self) -> Result<Arc<std::collections::HashMap<String, String>>> {
-        if let Some(cached) = self.config_cache.read().as_ref() {
+        let current_dv: i64 = {
+            let conn = self.config_cache_conn();
+            conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap_or(0)
+        };
+        if let Some((cached_dv, cached)) = self.config_cache.read().as_ref()
+            && *cached_dv == current_dv
+        {
             return Ok(Arc::clone(cached));
         }
         let gen_before = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let raw_pairs: Vec<(String, String)> = {
-            let conn = self.read_conn();
+        let (loaded_dv, raw_pairs): (i64, Vec<(String, String)>) = {
+            let conn = self.config_cache_conn();
+            let dv: i64 = conn
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap_or(current_dv);
             let mut stmt = conn.prepare("SELECT key, value FROM configs")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -170,7 +191,7 @@ impl StateDb {
             for r in rows {
                 pairs.push(r?);
             }
-            pairs
+            (dv, pairs)
         };
         let mut map = std::collections::HashMap::with_capacity(raw_pairs.len());
         for (k, v) in raw_pairs {
@@ -180,7 +201,7 @@ impl StateDb {
         Self::apply_config_aliases(&mut map);
         let arc = Arc::new(map);
         if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
-            *self.config_cache.write() = Some(Arc::clone(&arc));
+            *self.config_cache.write() = Some((loaded_dv, Arc::clone(&arc)));
         }
         Ok(arc)
     }

@@ -1947,10 +1947,20 @@ function wizardRenderStepContent(stepIdx, readiness) {
         const backend = String(eff.sandbox_backend || sb.sandbox_backend || 'os');
         const mode = String(eff.sandbox_mode || 'project');
         const profile = String(eff.security_profile || 'standard');
+        const activeProfile = String(eff.active_profile || 'default').trim();
+        const cliSetPrefix = (activeProfile && activeProfile.toLowerCase() !== 'default')
+            ? `rusty_hermes config --profile ${activeProfile} set`
+            : 'rusty_hermes config set';
+        const allowLiveLease = eff.allow_session_live_lease !== undefined
+            ? Boolean(eff.allow_session_live_lease)
+            : ['true', '1', 'yes'].includes(String(cfg['security.allow_session_live_lease'] || '').trim().toLowerCase());
         const fsIso = Boolean(sb.filesystem_namespace_isolated);
         const netIso = Boolean(sb.network_namespace_isolated);
         const winFloor = Boolean(eff.windows_os_manual_floor);
         const winWarn = String(sb.windows_standard_mode_warning || '').trim();
+        const profileHint = (activeProfile && activeProfile.toLowerCase() !== 'default')
+            ? ` (aktives Profil: ${escapeHtml(activeProfile)})`
+            : '';
         return `
             <div class="wizard-card level-${readiness.sandbox.level}">
                 <div class="wizard-card-title">
@@ -1958,21 +1968,23 @@ function wizardRenderStepContent(stepIdx, readiness) {
                     <span class="wizard-badge ${profile === 'strict' ? 'green' : 'amber'}">Profil: ${escapeHtml(profile)}</span>
                     <span class="wizard-badge neutral">Backend: ${escapeHtml(backend)}</span>
                     <span class="wizard-badge neutral">Modus: ${escapeHtml(mode)}</span>
+                    <button type="button" class="btn-outline" style="margin-left:auto; font-size:0.71rem; padding:2px 8px;" data-on-click="wizardRefreshLiveData()">🔄 Status prüfen</button>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
                     <span class="wizard-badge ${fsIso ? 'green' : 'amber'}">${fsIso ? '✔ FS-Namespace isoliert' : '⚠ Keine FS-Namespace-Isolation'}</span>
                     <span class="wizard-badge ${netIso ? 'green' : 'amber'}">${netIso ? '✔ Netzwerk-Namespace isoliert' : '⚠ Keine Netzwerk-Isolation'}</span>
                     ${winFloor ? '<span class="wizard-badge green">🔒 RH-001 Windows Manual-Floor aktiv</span>' : ''}
+                    ${profile === 'strict' && allowLiveLease ? '<span class="wizard-badge green">⚡ Live-PC-Lease im Strict-Profil erlaubt</span>' : ''}
                 </div>
                 ${winWarn ? `<div class="wizard-hint" style="color:#fbbf24;">⚠ ${escapeHtml(winWarn)}</div>` : ''}
-                <div class="wizard-hint">Zero-Trust-Prinzip: Sandbox-Backend, Sandbox-Modus und Sicherheitsprofil sind bewusst nicht über HTTP/UI änderbar, damit kein kompromittierter Browser-Tab die Isolation aufweichen kann.</div>
+                <div class="wizard-hint">Zero-Trust-Prinzip: Sandbox-Backend, Sandbox-Modus und Sicherheitsprofil sind bewusst nur über Installer oder lokale CLI änderbar, damit kein kompromittierter Browser-Tab die Isolation aufweichen kann. CLI-Änderungen greifen sofort im laufenden Betrieb${profileHint}.</div>
             </div>
             <div class="wizard-card">
                 <div class="wizard-card-title">⌨️ Zero-Trust CLI-Hardening (1-Klick kopieren)</div>
-                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend wsl_bwrap', 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)', backend.toLowerCase() === 'wsl_bwrap')}
-                ${wizardRenderCliRow('rusty_hermes config set permissions.sandbox_backend docker', 'Docker-Container-Sandbox (vollständige Container-Isolation)', backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman')}
-                ${wizardRenderCliRow('rusty_hermes config set security.profile strict', 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, keine zeitlichen Live-Leases)', profile.toLowerCase() === 'strict')}
-                ${wizardRenderCliRow('rusty_hermes config set security.allow_session_live_lease true', 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen', wizardBool('security.allow_session_live_lease'))}
+                ${wizardRenderCliRow(`${cliSetPrefix} permissions.sandbox_backend wsl_bwrap`, 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)', backend.toLowerCase() === 'wsl_bwrap')}
+                ${wizardRenderCliRow(`${cliSetPrefix} permissions.sandbox_backend docker`, 'Docker-Container-Sandbox (vollständige Container-Isolation)', backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman')}
+                ${wizardRenderCliRow(`${cliSetPrefix} security.profile strict`, 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, Namespace-Sandbox Pflicht)', profile.toLowerCase() === 'strict')}
+                ${wizardRenderCliRow(`${cliSetPrefix} security.allow_session_live_lease true`, 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen', allowLiveLease)}
             </div>
             <div class="wizard-card">
                 <div class="wizard-card-title">⚙️ Ressourcen-Limits &amp; Rollback-Schutz (direkt speicherbar)</div>
@@ -2223,6 +2235,21 @@ function showOnboarding() {
     const ov = document.getElementById('onboarding-overlay');
     if (ov) ov.style.display = 'flex';
     wizardRefreshLiveData();
+}
+
+// v0.5.6: Beim Zurückwechseln aus der Konsole in den laufenden Onboarding-Wizard (Schritt 2/5)
+// automatisch den Live-Status neu laden, damit `rusty_hermes config set ...` sofort grün wird.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    let __wizardLastFocusRefresh = 0;
+    window.addEventListener('focus', () => {
+        const ov = document.getElementById('onboarding-overlay');
+        if (!ov || ov.style.display !== 'flex') return;
+        if (wizardState.step !== 1 || wizardState.loading || wizardState.saving) return;
+        const now = Date.now();
+        if (now - __wizardLastFocusRefresh < 1200) return;
+        __wizardLastFocusRefresh = now;
+        wizardRefreshLiveData();
+    });
 }
 
 function wizardGoStep(idx) {

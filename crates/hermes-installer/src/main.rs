@@ -18,9 +18,9 @@ mod gui;
 pub(crate) use hermes_installer::{
     APP_VERSION, HostSecurityReadiness, InstallerArgs, KNOWN_UNINSTALL_FILES,
     PIPER_VOICE_JSON_SHA256, PIPER_VOICE_ONNX_SHA256, SecuritySetupPlan, canonicalize_install_dir,
-    cleanup_stale_old_binaries, cli_bin_name, desktop_bin_name, detect_prompt_guard_models,
-    ensure_no_symlink_components, extract_exe_from_command_line, graphify_venv_bin,
-    install_binaries_atomic, install_timestamp_tag, is_safe_purge_state_dir,
+    cleanup_stale_old_binaries, cli_bin_name, describe_security_profile_choice, desktop_bin_name,
+    detect_prompt_guard_models, ensure_no_symlink_components, extract_exe_from_command_line,
+    graphify_venv_bin, install_binaries_atomic, install_timestamp_tag, is_safe_purge_state_dir,
     is_safe_uninstall_dir, is_valid_existing_install_dir, make_reinstall_backup_dir,
     normalize_prompt_guard_variant, normalize_sandbox_backend, normalize_security_profile,
     parse_args, parse_node_version_output, should_overwrite_on_reinstall,
@@ -94,6 +94,7 @@ pub(crate) struct InstallConfig {
     pub security_profile: Option<String>,
     pub sandbox_backend: Option<String>,
     pub prompt_guard_fail_closed: bool,
+    pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
     pub skip_security_setup: bool,
     pub with_wireshark: bool,
@@ -1105,6 +1106,7 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         security_profile: cli.security_profile.clone(),
         sandbox_backend: cli.sandbox_backend.clone(),
         prompt_guard_fail_closed: cli.prompt_guard_fail_closed,
+        allow_session_live_lease: cli.allow_session_live_lease,
         setup_wsl_bwrap: cli.setup_wsl_bwrap,
         skip_security_setup: cli.no_security_setup,
         with_wireshark: cli.with_wireshark,
@@ -2779,6 +2781,7 @@ fn setup_security_components(
     let has_explicit_security_flags = cfg.security_profile.is_some()
         || cfg.sandbox_backend.is_some()
         || cfg.prompt_guard_fail_closed
+        || cfg.allow_session_live_lease
         || cfg.setup_wsl_bwrap;
     if cfg.skip_security_setup || (cfg.no_extras && !has_explicit_security_flags) {
         return;
@@ -2788,16 +2791,69 @@ fn setup_security_components(
     let mut readiness = probe_host_security_readiness(state_root);
 
     let plan = if cfg.interactive_extras && !has_explicit_security_flags {
-        on_progress(94, "── Geführte Sicherheits- & Sandbox-Einrichtung ──");
+        on_progress(94, "── Geführte Sicherheits- & Sandbox-Einrichtung (vor erstem Start) ──");
         on_progress(94, &format!("  {}", readiness.summary_line()));
+        let existing_db = state_root.join("hermes.db").is_file();
         let rec = readiness.recommended_sandbox_backend();
-        let configure_sandbox = ask_yes_no(&format!(
-            "Sandbox härten (Modus 'project' + empfohlenes Backend '{rec}')?"
-        ));
+        println!("\nWähle dein Sicherheitsprofil:");
+        if existing_db {
+            println!("  [0] Bestehende Einstellungen beibehalten (Update-Standard)");
+        }
+        println!("  [1] Standard (Alltag)        — Projekt-Sandbox + Scratch, flexible Freigaben & Live-PC-Lease");
+        println!("  [2] Strict + Live-PC-Lease   — Zero-Trust Sandbox (Namespace + Fail-Closed), aber zeitlicher Host-Lease per Chat erlaubt");
+        println!("  [3] Strict / Zero-Trust      — Maximale Isolation (Namespace + Fail-Closed, keine zeitlichen Live-Leases, nur rote 1-Shot)");
+        let default_choice = if existing_db { "0" } else { "1" };
+        print!("Sicherheitsprofil [{default_choice}]> ");
+        let _ = io::stdout().flush();
+        let mut prof_in = String::new();
+        let _ = io::stdin().lock().read_line(&mut prof_in);
+        let prof_sel = prof_in.trim();
+        let prof_sel = if prof_sel.is_empty() { default_choice } else { prof_sel };
+        if existing_db && prof_sel == "0" {
+            on_progress(95, "ℹ Bestehendes Sicherheitsprofil in hermes.db wird beibehalten.");
+            return;
+        }
+        let (preset_id, profile, allow_session_live_lease, default_fc) = match prof_sel {
+            "2" => ("strict_lease", "strict".to_string(), true, true),
+            "3" => ("strict", "strict".to_string(), false, true),
+            _ => ("standard", "standard".to_string(), false, false),
+        };
+
+        let ns_label = if cfg!(windows) {
+            "WSL2 bubblewrap (wsl_bwrap) — schnelle FS-/Netzwerk-Isolation ohne Docker"
+        } else {
+            "bubblewrap (bwrap)          — schnelle native Linux-Namespace-Isolation"
+        };
+        let ns_val = if cfg!(windows) { "wsl_bwrap" } else { "bwrap" };
+        println!("\nWähle dein Sandbox-Backend:");
+        println!("  [1] Auto (Empfohlen: {rec})");
+        println!("  [2] {ns_label}");
+        println!("  [3] Docker (docker)          — vollständige Container-Isolation (benötigt Docker-Daemon)");
+        println!("  [4] OS-Standard (os)         — direkt ohne WSL/Docker (keine Netzwerk-Namespace-Isolation)");
+        print!("Sandbox-Backend [1]> ");
+        let _ = io::stdout().flush();
+        let mut sb_in = String::new();
+        let _ = io::stdin().lock().read_line(&mut sb_in);
+        let sandbox_backend = match sb_in.trim() {
+            "2" => ns_val.to_string(),
+            "3" => "docker".to_string(),
+            "4" => "os".to_string(),
+            _ => "auto".to_string(),
+        };
+
+        println!(
+            "\nℹ Auswirkungen deiner Auswahl:\n  {}",
+            describe_security_profile_choice(preset_id, &sandbox_backend, &readiness)
+                .replace("\r\n", "\n  ")
+        );
+
         #[cfg(windows)]
-        let setup_wsl_bwrap = if readiness.wsl2_available && !readiness.wsl_bwrap_available {
+        let setup_wsl_bwrap = if readiness.wsl2_available
+            && !readiness.wsl_bwrap_available
+            && (sandbox_backend == "wsl_bwrap" || sandbox_backend == "auto")
+        {
             ask_yes_no(
-                "Optional: bubblewrap in WSL2 einrichten (ermöglicht echte Dateisystem- & Netzwerk-Isolation unter Windows)?",
+                "bubblewrap jetzt automatisch in WSL2 einrichten (ermöglicht echte FS- & Netzwerk-Isolation)?",
             )
         } else {
             false
@@ -2806,27 +2862,21 @@ fn setup_security_components(
         let setup_wsl_bwrap = false;
 
         let has_pg = readiness.prompt_guard_86m_installed || readiness.prompt_guard_22m_installed;
-        let prompt_guard_fail_closed = if has_pg {
+        let prompt_guard_fail_closed = if default_fc {
+            true
+        } else if has_pg {
             ask_yes_no(
-                "Prompt Guard Fail-Closed aktivieren (empfohlen: blockiert externe Inhalte bei Scan-Fehlern oder Chunk-Limit)?",
+                "Prompt Guard Fail-Closed aktivieren (blockiert externe Inhalte bei Scan-Fehlern)?",
             )
         } else {
             false
         };
-        let can_strict = readiness.has_namespace_isolation() || setup_wsl_bwrap;
-        let profile = if can_strict
-            && ask_yes_no(
-                "Strict-Security-Profil aktivieren (erzwingt Namespace-Sandbox + Fail-Closed Prompt Guard)?",
-            ) {
-            "strict".to_string()
-        } else {
-            "standard".to_string()
-        };
         SecuritySetupPlan {
-            configure_sandbox,
+            configure_sandbox: true,
             profile,
-            sandbox_backend: "auto".to_string(),
+            sandbox_backend,
             prompt_guard_fail_closed,
+            allow_session_live_lease,
             setup_wsl_bwrap,
             windows_restricted_token: true,
         }
@@ -2846,6 +2896,7 @@ fn setup_security_components(
                 .unwrap_or("auto")
                 .to_string(),
             prompt_guard_fail_closed: cfg.prompt_guard_fail_closed,
+            allow_session_live_lease: cfg.allow_session_live_lease,
             setup_wsl_bwrap: cfg.setup_wsl_bwrap,
             windows_restricted_token: true,
         }
@@ -2925,6 +2976,7 @@ fn setup_security_components(
                 .is_ok_and(|o| o.status.success());
             if ok {
                 applied += 1;
+                on_progress(95, &format!("  ✔ Gesetzt: {key} = {value}"));
             } else {
                 on_progress(
                     95,

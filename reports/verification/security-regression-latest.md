@@ -1,10 +1,10 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.5` | **Git SHA:** `5be0c97074` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.5.6` | **Git SHA:** `ca1ffbad90` | **Overall Status:** ✅ ALL GATES PASSED
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5773`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5774`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -23,7 +23,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `787` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `788` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -40,12 +40,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 341 |
+| Production `unsafe {` blocks | 362 |
 | Test `unsafe {` blocks | 118 |
 | `unsafe extern` declarations | 25 |
-| `unsafe fn` definitions | 13 |
+| `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **505** |
+| **Total `unsafe` items** | **529** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -55,7 +55,7 @@
 | `hermes-desktop` | 34 |
 | `hermes-dev-tools` | 5 |
 | `hermes-gateway` | 145 |
-| `hermes-installer` | 123 |
+| `hermes-installer` | 147 |
 | `hermes-pm` | 6 |
 | `hermes-state` | 22 |
 | `hermes-testkit` | 9 |
@@ -77,7 +77,7 @@
 | `hermes-pm` | 185 |
 | `hermes-providers` | 341 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 247 |
+| `hermes-state` | 248 |
 | `hermes-testkit` | 51 |
 | `hermes-tools` | 1062 |
 | `hermes-tui` | 158 |

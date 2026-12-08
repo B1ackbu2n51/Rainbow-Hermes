@@ -1134,10 +1134,20 @@ impl GatewayServer {
             "green"
         };
 
+        let allow_session_live_lease = configs
+            .get("security.allow_session_live_lease")
+            .is_some_and(|v| {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("true") || t == "1"
+            });
+        let active_profile = state.db.current().profile_name();
+
         Json(json!({
             "ok": true,
             "overall_level": overall,
+            "active_profile": active_profile,
             "security_profile": profile,
+            "allow_session_live_lease": allow_session_live_lease,
             "approval_mode": approval_canonical,
             "approval_mode_raw": raw_approval,
             "yolo_mode": yolo_mode,

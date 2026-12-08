@@ -136,6 +136,9 @@ enum Commands {
     // ── Phase 5: CLI-Subcommands (Parität zum Original-Hermes) ───────────────
     /// Konfiguration anzeigen oder setzen (get/set/list)
     Config {
+        /// Optionales Zielprofil (z. B. `--profile work`); Standard: aktives/Default-Profil
+        #[arg(long, global = true)]
+        profile: Option<String>,
         #[command(subcommand)]
         action: ConfigAction,
     },
@@ -1325,7 +1328,18 @@ pub(crate) fn cmd_config(db: &StateDb, action: ConfigAction) -> Result<()> {
         }
         ConfigAction::Set { key, value } => {
             db.set_config(&key, &value)?;
-            println!("{} {} = {}", "✔".green(), key.bold(), value);
+            let prof = db.profile_name();
+            if prof.eq_ignore_ascii_case("default") {
+                println!("{} {} = {}", "✔".green(), key.bold(), value);
+            } else {
+                println!(
+                    "{} {} = {} {}",
+                    "✔".green(),
+                    key.bold(),
+                    value,
+                    format!("(Profil: {prof})").dimmed()
+                );
+            }
         }
         ConfigAction::List => {
             let configs = db.get_all_configs()?;
@@ -2586,7 +2600,27 @@ async fn async_main() -> Result<()> {
             GatewayServer::serve_with_listener(listener, app).await?;
         }
         // ── Phase 5: CLI-Subcommands ───────────────────────────────
-        Some(Commands::Config { action }) => cmd_config(&db, action)?,
+        Some(Commands::Config { profile, action }) => {
+            if let Some(p) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if p.eq_ignore_ascii_case("default") {
+                    let def_db = StateDb::open(StateDb::default_db_path())?;
+                    cmd_config(&def_db, action)?;
+                } else {
+                    let p_path = StateDb::profile_db_path(p);
+                    if !p_path.exists() {
+                        anyhow::bail!(
+                            "Profil '{}' nicht gefunden ({}). Verfügbare Profile anzeigen mit: rusty_hermes profile list",
+                            p,
+                            p_path.display()
+                        );
+                    }
+                    let prof_db = StateDb::open_for_profile(p, &p_path)?;
+                    cmd_config(&prof_db, action)?;
+                }
+            } else {
+                cmd_config(&db, action)?;
+            }
+        }
         Some(Commands::Sessions { action }) => cmd_sessions(&db, action)?,
         Some(Commands::Cron { action }) => cmd_cron(db.clone(), action).await?,
         Some(Commands::Mcp { action }) => cmd_mcp(db.clone(), action).await?,

@@ -150,6 +150,7 @@ pub struct SecuritySetupPlan {
     pub profile: String,
     pub sandbox_backend: String,
     pub prompt_guard_fail_closed: bool,
+    pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
     pub windows_restricted_token: bool,
 }
@@ -161,6 +162,7 @@ impl Default for SecuritySetupPlan {
             profile: "standard".to_string(),
             sandbox_backend: "auto".to_string(),
             prompt_guard_fail_closed: false,
+            allow_session_live_lease: false,
             setup_wsl_bwrap: false,
             windows_restricted_token: true,
         }
@@ -251,6 +253,17 @@ impl SecuritySetupPlan {
             "security.prompt_guard.fail_closed",
             if fail_closed { "true" } else { "false" }.to_string(),
         ));
+        if profile == "strict" || self.allow_session_live_lease {
+            pairs.push((
+                "security.allow_session_live_lease",
+                if self.allow_session_live_lease {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ));
+        }
         pairs
     }
 
@@ -264,11 +277,20 @@ impl SecuritySetupPlan {
         let backend = self.resolved_backend(readiness);
         let (profile, downgrade_warn) = self.effective_profile(readiness);
         let (fail_closed, fc_warn) = self.effective_fail_closed(readiness);
+        let lease_suffix = if profile == "strict" {
+            if self.allow_session_live_lease {
+                " · Live-PC-Lease: ERLAUBT (Opt-In)"
+            } else {
+                " · Live-PC-Lease: gesperrt (nur 1-Shot)"
+            }
+        } else {
+            ""
+        };
         let mut lines = vec![
             "── Sicherheits-Einrichtungsbericht ──".to_string(),
             format!("  • {}", readiness.summary_line()),
             format!(
-                "  • Profil: {profile} · Sandbox-Backend: {} · Prompt Guard Fail-Closed: {}",
+                "  • Profil: {profile} · Sandbox-Backend: {} · Prompt Guard Fail-Closed: {}{lease_suffix}",
                 if self.configure_sandbox || profile == "strict" {
                     format!("{backend} (Modus: project)")
                 } else {
@@ -299,6 +321,65 @@ impl SecuritySetupPlan {
         lines.push("  ℹ Status jederzeit prüfen: rusty_hermes security audit".to_string());
         lines
     }
+}
+
+/// Concise German explanation of the selected security profile + sandbox backend so users
+/// can make an informed choice during installation without reading long docs.
+pub fn describe_security_profile_choice(
+    preset_id: &str,
+    backend_choice: &str,
+    readiness: &HostSecurityReadiness,
+) -> String {
+    if preset_id == "keep" {
+        return "Behält dein bestehendes Sicherheitsprofil, Sandbox-Backend und Live-PC-Einstellungen in hermes.db unverändert bei. Wähle oben ein Profil, falls du sie jetzt neu setzen möchtest.".to_string();
+    }
+    let profile_text = match preset_id {
+        "strict_lease" => {
+            "Profil Strict + Live-Lease: Maximale Sandbox-Isolation (Namespace-Sandbox Pflicht, Prompt Guard Fail-Closed, keine stillen Allowlist-Bypässe). Bei Bedarf darfst du im Chat manuell einen zeitlichen Live-PC-Lease (1–120 Min.) für direkten Host-Zugriff öffnen."
+        }
+        "strict" => {
+            "Profil Strict / Zero-Trust: Maximale Isolation — Namespace-Sandbox Pflicht, Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals und keine zeitlichen Live-PC-Leases (Host-Befehle nur als rote 1-Shot-Einzelfreigabe)."
+        }
+        _ => {
+            "Profil Standard (Alltag): Arbeitet im Projektordner + Scratch. Freigabemodus (Auto/Smart/Manuell), Allowlist und zeitliche Live-PC-Leases sind flexibel nutzbar — guter Mittelweg aus Schutz und Tempo."
+        }
+    };
+    let rec = readiness.recommended_sandbox_backend();
+    let norm_b = normalize_sandbox_backend(backend_choice);
+    let backend_text = match norm_b {
+        "auto" => format!(
+            "Sandbox Auto: nutzt automatisch das stärkste verfügbare Backend auf diesem PC (aktuell: {rec})."
+        ),
+        "wsl_bwrap" => {
+            if readiness.wsl_bwrap_available {
+                "Sandbox WSL2 bubblewrap: schnelle Datei- & Netzwerk-Isolation unter Windows ohne Docker-Overhead (bereit ✔).".to_string()
+            } else if readiness.wsl2_available {
+                "Sandbox WSL2 bubblewrap: schnelle Datei- & Netzwerk-Isolation unter Windows — `bubblewrap` wird bei Bedarf direkt in WSL2 eingerichtet.".to_string()
+            } else {
+                "Sandbox WSL2 bubblewrap: benötigt WSL2 (aktuell nicht erkannt — erst `wsl --install` ausführen oder Docker/OS wählen).".to_string()
+            }
+        }
+        "bwrap" => {
+            "Sandbox bubblewrap: schnelle native Linux-Namespace-Isolation für Dateisystem & Netzwerk."
+                .to_string()
+        }
+        "docker" => {
+            if readiness.docker_available {
+                "Sandbox Docker: vollständige Container-Isolation (Docker erkannt ✔ — benötigt laufenden Docker-Daemon).".to_string()
+            } else {
+                "Sandbox Docker: vollständige Container-Isolation (Docker aktuell nicht im PATH erkannt).".to_string()
+            }
+        }
+        "podman" => "Sandbox Podman: rootless Container-Isolation für Shell-Befehle.".to_string(),
+        _ => {
+            if matches!(preset_id, "strict" | "strict_lease") {
+                "Sandbox OS-Standard: keine Namespace-Isolation — mit Strict nicht kompatibel (fällt automatisch sicher auf Standard zurück, bis WSL2 bwrap oder Docker aktiv ist).".to_string()
+            } else {
+                "Sandbox OS-Standard: sofort einsatzbereit ohne WSL/Docker, aber ohne Netzwerk-Namespace-Isolation (unter Windows greift RH-001 Manual-Floor in der Sandbox).".to_string()
+            }
+        }
+    };
+    format!("{profile_text}\r\n{backend_text}")
 }
 
 /// Detects whether Llama Prompt Guard 2 (`22M`, `86M`) Safetensors weights & tokenizer files
@@ -335,6 +416,7 @@ pub struct InstallerArgs {
     pub security_profile: Option<String>,
     pub sandbox_backend: Option<String>,
     pub prompt_guard_fail_closed: bool,
+    pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
     pub no_security_setup: bool,
     pub with_wireshark: bool,
@@ -366,6 +448,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut security_profile: Option<String> = None;
     let mut sandbox_backend: Option<String> = None;
     let mut prompt_guard_fail_closed = false;
+    let mut allow_session_live_lease = false;
     let mut setup_wsl_bwrap = false;
     let mut no_security_setup = false;
     let mut with_wireshark = false;
@@ -428,6 +511,8 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
             sandbox_backend = Some(normalize_sandbox_backend(val).to_string());
         } else if args[i] == "--prompt-guard-fail-closed" {
             prompt_guard_fail_closed = true;
+        } else if args[i] == "--allow-live-lease" || args[i] == "--allow-session-live-lease" {
+            allow_session_live_lease = true;
         } else if args[i] == "--setup-wsl-bwrap" {
             setup_wsl_bwrap = true;
         } else if args[i] == "--no-security-setup" {
@@ -471,6 +556,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         security_profile,
         sandbox_backend,
         prompt_guard_fail_closed,
+        allow_session_live_lease,
         setup_wsl_bwrap,
         no_security_setup,
         with_wireshark,

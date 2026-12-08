@@ -16,7 +16,7 @@ use crate::{
     detect_ghidra_dir, detect_graphify, detect_node, detect_python, detect_tshark,
     detect_voice_venv, perform_install, perform_uninstall, probe_host_security_readiness,
 };
-use hermes_installer::detect_prompt_guard_models;
+use hermes_installer::{describe_security_profile_choice, detect_prompt_guard_models};
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -49,6 +49,13 @@ const BS_PUSHBUTTON: Dword = 0x0000_0000;
 const BS_DEFPUSHBUTTON: Dword = 0x0000_0001;
 const BS_AUTOCHECKBOX: Dword = 0x0000_0003;
 
+const CBS_DROPDOWNLIST: Dword = 0x0003;
+const CBS_HASSTRINGS: Dword = 0x0200;
+const CB_ADDSTRING: Uint = 0x0143;
+const CB_GETCURSEL: Uint = 0x0147;
+const CB_SETCURSEL: Uint = 0x014E;
+const CBN_SELCHANGE: u16 = 1;
+
 const ES_AUTOHSCROLL: Dword = 0x0080;
 const ES_MULTILINE: Dword = 0x0004;
 const ES_AUTOVSCROLL: Dword = 0x0040;
@@ -58,6 +65,7 @@ const PBS_SMOOTH: Dword = 0x01;
 
 const BM_GETCHECK: Uint = 0x00F0;
 const BM_SETCHECK: Uint = 0x00F1;
+const BST_UNCHECKED: usize = 0;
 const BST_CHECKED: usize = 1;
 
 const WM_CREATE: Uint = 0x0001;
@@ -120,10 +128,11 @@ const ID_CHK_GRAPHIFY: i32 = 114;
 const ID_CHK_PROMPT_GUARD: i32 = 115;
 const ID_CHK_PURGE_DATA: i32 = 116;
 const ID_BTN_UNINSTALL: i32 = 117;
-const ID_CHK_SEC_AUTO_SANDBOX: i32 = 118;
 const ID_CHK_SEC_FAIL_CLOSED: i32 = 119;
-const ID_CHK_SEC_STRICT: i32 = 120;
 const ID_CHK_SEC_WSL_BWRAP: i32 = 121;
+const ID_COMBO_SEC_PROFILE: i32 = 122;
+const ID_COMBO_SEC_BACKEND: i32 = 123;
+const ID_LBL_SEC_EXPLAIN: i32 = 124;
 
 #[repr(C)]
 struct WndClassExW {
@@ -403,9 +412,9 @@ impl GuiState {
             ID_CHK_PROMPT_GUARD,
             ID_CHK_WIRESHARK,
             ID_CHK_GHIDRA,
-            ID_CHK_SEC_AUTO_SANDBOX,
+            ID_COMBO_SEC_PROFILE,
+            ID_COMBO_SEC_BACKEND,
             ID_CHK_SEC_FAIL_CLOSED,
-            ID_CHK_SEC_STRICT,
             ID_CHK_SEC_WSL_BWRAP,
             ID_CHK_PURGE_DATA,
             ID_BTN_INSTALL,
@@ -415,6 +424,9 @@ impl GuiState {
             if !ctrl.is_null() {
                 unsafe { EnableWindow(ctrl, flag) };
             }
+        }
+        if enabled {
+            unsafe { sync_security_controls_from_selection(hwnd, false) };
         }
     }
 }
@@ -497,8 +509,108 @@ unsafe fn browse_for_folder(owner: Hwnd, title: &str) -> Option<PathBuf> {
     None
 }
 
+unsafe fn combo_add_string(combo: Hwnd, text: &str) {
+    if combo.is_null() {
+        return;
+    }
+    let w = to_wide(text);
+    unsafe { SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as Lparam) };
+}
+
+unsafe fn combo_selected_index(hwnd: Hwnd, id: i32) -> usize {
+    let combo = unsafe { GetDlgItem(hwnd, id) };
+    if combo.is_null() {
+        return 0;
+    }
+    let res = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+    if res < 0 { 0 } else { res as usize }
+}
+
+fn profile_preset_for_index(idx: usize, is_upgrade: bool) -> &'static str {
+    if is_upgrade {
+        match idx {
+            0 => "keep",
+            1 => "standard",
+            2 => "strict_lease",
+            3 => "strict",
+            _ => "keep",
+        }
+    } else {
+        match idx {
+            0 => "standard",
+            1 => "strict_lease",
+            2 => "strict",
+            _ => "standard",
+        }
+    }
+}
+
+fn sandbox_backend_for_index(idx: usize) -> &'static str {
+    match idx {
+        1 => "wsl_bwrap",
+        2 => "docker",
+        3 => "os",
+        _ => "auto",
+    }
+}
+
+unsafe fn sync_security_controls_from_selection(hwnd: Hwnd, auto_adjust_checks: bool) {
+    let info = {
+        let ptr = unsafe { get_state_ptr(hwnd) };
+        if ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &*ptr };
+        (
+            state.is_upgrade,
+            state.security_readiness.clone(),
+            state.security_readiness.wsl2_available && !state.security_readiness.wsl_bwrap_available,
+        )
+    };
+    let (is_upgrade, readiness, can_setup_wsl) = info;
+    let prof_idx = unsafe { combo_selected_index(hwnd, ID_COMBO_SEC_PROFILE) };
+    let back_idx = unsafe { combo_selected_index(hwnd, ID_COMBO_SEC_BACKEND) };
+    let preset = profile_preset_for_index(prof_idx, is_upgrade);
+    let backend = sandbox_backend_for_index(back_idx);
+    let keep = preset == "keep";
+
+    let explain = describe_security_profile_choice(preset, backend, &readiness);
+    let explain_hwnd = unsafe { GetDlgItem(hwnd, ID_LBL_SEC_EXPLAIN) };
+    if !explain_hwnd.is_null() {
+        let w = to_wide(&explain);
+        unsafe { SetWindowTextW(explain_hwnd, w.as_ptr()) };
+    }
+
+    let combo_backend = unsafe { GetDlgItem(hwnd, ID_COMBO_SEC_BACKEND) };
+    if !combo_backend.is_null() {
+        unsafe { EnableWindow(combo_backend, if keep { 0 } else { 1 }) };
+    }
+    let chk_fc = unsafe { GetDlgItem(hwnd, ID_CHK_SEC_FAIL_CLOSED) };
+    if !chk_fc.is_null() {
+        unsafe { EnableWindow(chk_fc, if keep { 0 } else { 1 }) };
+        if auto_adjust_checks && !keep {
+            let want_fc = matches!(preset, "strict" | "strict_lease");
+            unsafe {
+                SendMessageW(
+                    chk_fc,
+                    BM_SETCHECK,
+                    if want_fc { BST_CHECKED } else { BST_UNCHECKED },
+                    0,
+                );
+            }
+        }
+    }
+    let chk_wsl = unsafe { GetDlgItem(hwnd, ID_CHK_SEC_WSL_BWRAP) };
+    if !chk_wsl.is_null() {
+        unsafe { EnableWindow(chk_wsl, if !keep && can_setup_wsl { 1 } else { 0 }) };
+        if auto_adjust_checks && !keep && can_setup_wsl && backend == "wsl_bwrap" {
+            unsafe { SendMessageW(chk_wsl, BM_SETCHECK, BST_CHECKED, 0) };
+        }
+    }
+}
+
 unsafe fn start_install_worker(hwnd: Hwnd) {
-    let (already_installing, default_dir, can_setup_wsl_bwrap, can_strict) = {
+    let (already_installing, default_dir, is_upgrade, can_setup_wsl_bwrap) = {
         let ptr = unsafe { get_state_ptr(hwnd) };
         if ptr.is_null() {
             return;
@@ -508,9 +620,8 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         (
             state.installing,
             state.default_dir.clone(),
+            state.is_upgrade,
             state.security_readiness.wsl2_available && !state.security_readiness.wsl_bwrap_available,
-            state.security_readiness.has_namespace_isolation()
-                || state.security_readiness.wsl2_available,
         )
     };
     if already_installing {
@@ -530,12 +641,17 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         !h.is_null() && unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) } as usize == BST_CHECKED
     };
 
-    let sec_auto_sandbox = is_checked(ID_CHK_SEC_AUTO_SANDBOX);
-    let sec_fail_closed = is_checked(ID_CHK_SEC_FAIL_CLOSED);
-    let sec_strict = can_strict && is_checked(ID_CHK_SEC_STRICT);
-    let sec_wsl_bwrap = can_setup_wsl_bwrap && is_checked(ID_CHK_SEC_WSL_BWRAP);
-    let skip_security_setup =
-        !sec_auto_sandbox && !sec_fail_closed && !sec_strict && !sec_wsl_bwrap;
+    let prof_idx = unsafe { combo_selected_index(hwnd, ID_COMBO_SEC_PROFILE) };
+    let back_idx = unsafe { combo_selected_index(hwnd, ID_COMBO_SEC_BACKEND) };
+    let preset = profile_preset_for_index(prof_idx, is_upgrade);
+    let backend_choice = sandbox_backend_for_index(back_idx);
+    let skip_security_setup = preset == "keep";
+    let is_strict_preset = matches!(preset, "strict" | "strict_lease");
+    let allow_session_live_lease = preset == "strict_lease";
+    let sec_fail_closed = !skip_security_setup && (is_checked(ID_CHK_SEC_FAIL_CLOSED) || is_strict_preset);
+    let sec_wsl_bwrap = !skip_security_setup
+        && can_setup_wsl_bwrap
+        && (is_checked(ID_CHK_SEC_WSL_BWRAP) || backend_choice == "wsl_bwrap");
 
     let cfg = InstallConfig {
         install_dir,
@@ -547,10 +663,19 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         with_graphify: is_checked(ID_CHK_GRAPHIFY),
         with_prompt_guard: is_checked(ID_CHK_PROMPT_GUARD),
         prompt_guard_variant: "86m".to_string(),
-        configure_sandbox: sec_auto_sandbox || sec_strict,
-        security_profile: Some(if sec_strict { "strict" } else { "standard" }.to_string()),
-        sandbox_backend: Some("auto".to_string()),
+        configure_sandbox: !skip_security_setup,
+        security_profile: if skip_security_setup {
+            None
+        } else {
+            Some(if is_strict_preset { "strict" } else { "standard" }.to_string())
+        },
+        sandbox_backend: if skip_security_setup {
+            None
+        } else {
+            Some(backend_choice.to_string())
+        },
         prompt_guard_fail_closed: sec_fail_closed,
+        allow_session_live_lease,
         setup_wsl_bwrap: sec_wsl_bwrap,
         skip_security_setup,
         with_wireshark: is_checked(ID_CHK_WIRESHARK),
@@ -754,9 +879,9 @@ unsafe extern "system" fn wnd_proc(
                 pg_label: String,
                 pg86: bool,
                 sec_status_line: String,
-                sec_auto_label: String,
-                sec_strict_label: String,
-                sec_strict_enabled: bool,
+                sec_rec_backend: String,
+                sec_wsl_status: String,
+                sec_docker_status: String,
                 sec_wsl_label: String,
                 sec_wsl_enabled: bool,
                 sec_wsl_checked: bool,
@@ -833,15 +958,18 @@ unsafe extern "system" fn wnd_proc(
                 let sr = &state.security_readiness;
                 let rec = sr.recommended_sandbox_backend();
                 let sec_status_line = sr.summary_line();
-                let sec_auto_label = format!(
-                    "Sandbox automatisch härten (Modus 'project' + stärkstes Backend: {rec})"
-                );
-                let sec_strict_enabled = sr.has_namespace_isolation() || sr.wsl2_available;
-                let sec_strict_label = if sec_strict_enabled {
-                    "Strict-Security-Profil aktivieren (Namespace-Sandbox + Fail-Closed Pflicht)"
-                        .to_string()
+                let sec_rec_backend = rec.to_string();
+                let sec_wsl_status = if sr.wsl_bwrap_available {
+                    "bereit ✔".to_string()
+                } else if sr.wsl2_available {
+                    "WSL2 erkannt, bwrap wird eingerichtet".to_string()
                 } else {
-                    "Strict-Security-Profil (benötigt WSL2+bubblewrap oder Docker)".to_string()
+                    "WSL2 fehlt".to_string()
+                };
+                let sec_docker_status = if sr.docker_available {
+                    "erkannt ✔".to_string()
+                } else {
+                    "nicht gefunden".to_string()
                 };
                 let (sec_wsl_label, sec_wsl_enabled, sec_wsl_checked) = if sr.wsl_bwrap_available {
                     (
@@ -902,9 +1030,9 @@ unsafe extern "system" fn wnd_proc(
                     pg_label,
                     pg86,
                     sec_status_line,
-                    sec_auto_label,
-                    sec_strict_label,
-                    sec_strict_enabled,
+                    sec_rec_backend,
+                    sec_wsl_status,
+                    sec_docker_status,
                     sec_wsl_label,
                     sec_wsl_enabled,
                     sec_wsl_checked,
@@ -1110,18 +1238,18 @@ unsafe extern "system" fn wnd_proc(
                 );
                 SendMessageW(chk_pg, BM_SETCHECK, BST_CHECKED, 0);
 
-                // Geführte Sicherheits- & Sandbox-Einrichtung (UX-2)
+                // Geführte Sicherheits- & Sandbox-Einrichtung (UX-2 + v0.5.6 Profil-Auswahl vor Start)
                 create_control(
                     hwnd,
                     h_inst,
                     "STATIC",
-                    "Sicherheit & Sandbox (geführte Einrichtung):",
+                    "Sicherheit & Sandbox (wird vor dem ersten Start ausgeführt):",
                     0,
                     0,
                     20,
-                    348,
-                    420,
-                    20,
+                    344,
+                    480,
+                    18,
                     0,
                     ui.font_bold,
                 );
@@ -1133,61 +1261,138 @@ unsafe extern "system" fn wnd_proc(
                     0,
                     0,
                     22,
-                    368,
+                    364,
                     558,
-                    20,
+                    18,
                     0,
                     ui.font_ui,
                 );
 
-                let chk_sec_auto = create_control(
+                create_control(
                     hwnd,
                     h_inst,
-                    "BUTTON",
-                    &ui.sec_auto_label,
-                    BS_AUTOCHECKBOX | WS_TABSTOP,
+                    "STATIC",
+                    "Sicherheitsprofil:",
+                    0,
                     0,
                     22,
-                    390,
-                    558,
-                    22,
-                    ID_CHK_SEC_AUTO_SANDBOX,
+                    388,
+                    114,
+                    20,
+                    0,
+                    ui.font_bold,
+                );
+                let combo_prof = create_control(
+                    hwnd,
+                    h_inst,
+                    "COMBOBOX",
+                    "",
+                    CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
+                    0,
+                    138,
+                    385,
+                    442,
+                    140,
+                    ID_COMBO_SEC_PROFILE,
                     ui.font_ui,
                 );
-                SendMessageW(chk_sec_auto, BM_SETCHECK, BST_CHECKED, 0);
+                if ui.is_upgrade {
+                    combo_add_string(
+                        combo_prof,
+                        "Bestehendes Sicherheitsprofil beibehalten (Update)",
+                    );
+                }
+                combo_add_string(
+                    combo_prof,
+                    "Standard — Alltag & lokale Entwicklung (Projekt-Sandbox + Live-Lease)",
+                );
+                combo_add_string(
+                    combo_prof,
+                    "Strict + Live-PC-Lease — Zero-Trust Sandbox + zeitlicher Host-Zugriff",
+                );
+                combo_add_string(
+                    combo_prof,
+                    "Strict / Zero-Trust — Maximale Isolation (ohne zeitliche Live-Leases)",
+                );
+                SendMessageW(combo_prof, CB_SETCURSEL, 0, 0);
+
+                create_control(
+                    hwnd,
+                    h_inst,
+                    "STATIC",
+                    "Sandbox-Backend:",
+                    0,
+                    0,
+                    22,
+                    416,
+                    114,
+                    20,
+                    0,
+                    ui.font_bold,
+                );
+                let combo_back = create_control(
+                    hwnd,
+                    h_inst,
+                    "COMBOBOX",
+                    "",
+                    CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
+                    0,
+                    138,
+                    413,
+                    442,
+                    140,
+                    ID_COMBO_SEC_BACKEND,
+                    ui.font_ui,
+                );
+                combo_add_string(
+                    combo_back,
+                    &format!("Auto — stärkstes verfügbares Backend (aktuell: {})", ui.sec_rec_backend),
+                );
+                combo_add_string(
+                    combo_back,
+                    &format!("WSL2 bubblewrap (wsl_bwrap) — schnell, ohne Docker [{}]", ui.sec_wsl_status),
+                );
+                combo_add_string(
+                    combo_back,
+                    &format!("Docker-Container (docker) — Container-Isolation [{}]", ui.sec_docker_status),
+                );
+                combo_add_string(
+                    combo_back,
+                    "Windows Standard (os) — direkt ohne WSL/Docker (RH-001 Manual-Floor)",
+                );
+                SendMessageW(combo_back, CB_SETCURSEL, 0, 0);
+
+                // Dynamische Auswirkungs-Erklärung (hilfreich & kompakt, aktualisiert live bei Auswahl)
+                create_control(
+                    hwnd,
+                    h_inst,
+                    "EDIT",
+                    "",
+                    ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+                    WS_EX_CLIENTEDGE,
+                    22,
+                    442,
+                    558,
+                    58,
+                    ID_LBL_SEC_EXPLAIN,
+                    ui.font_ui,
+                );
 
                 let chk_sec_fc = create_control(
                     hwnd,
                     h_inst,
                     "BUTTON",
-                    "Prompt Guard Fail-Closed aktivieren (blockiert unsichere/defekte Scans)",
+                    "Prompt Guard Fail-Closed aktivieren (blockiert unsichere/defekte Web-Scans)",
                     BS_AUTOCHECKBOX | WS_TABSTOP,
                     0,
                     22,
-                    412,
+                    505,
                     558,
-                    22,
+                    20,
                     ID_CHK_SEC_FAIL_CLOSED,
                     ui.font_ui,
                 );
                 SendMessageW(chk_sec_fc, BM_SETCHECK, BST_CHECKED, 0);
-
-                create_control(
-                    hwnd,
-                    h_inst,
-                    "BUTTON",
-                    &ui.sec_strict_label,
-                    BS_AUTOCHECKBOX
-                        | WS_TABSTOP
-                        | if ui.sec_strict_enabled { 0 } else { WS_DISABLED },
-                    0,
-                    22,
-                    434,
-                    558,
-                    22,
-                    ID_CHK_SEC_STRICT,
-                    ui.font_ui,
-                );
 
                 let chk_sec_wsl = create_control(
                     hwnd,
@@ -1199,15 +1404,17 @@ unsafe extern "system" fn wnd_proc(
                         | if ui.sec_wsl_enabled { 0 } else { WS_DISABLED },
                     0,
                     22,
-                    456,
+                    526,
                     558,
-                    22,
+                    20,
                     ID_CHK_SEC_WSL_BWRAP,
                     ui.font_ui,
                 );
                 if ui.sec_wsl_checked {
                     SendMessageW(chk_sec_wsl, BM_SETCHECK, BST_CHECKED, 0);
                 }
+
+                sync_security_controls_from_selection(hwnd, false);
 
                 let chk_purge = create_control(
                     hwnd,
@@ -1217,9 +1424,9 @@ unsafe extern "system" fn wnd_proc(
                     BS_AUTOCHECKBOX | WS_TABSTOP,
                     0,
                     22,
-                    486,
+                    551,
                     558,
-                    22,
+                    20,
                     ID_CHK_PURGE_DATA,
                     ui.font_ui,
                 );
@@ -1236,9 +1443,9 @@ unsafe extern "system" fn wnd_proc(
                     PBS_SMOOTH,
                     0,
                     20,
-                    514,
+                    576,
                     560,
-                    20,
+                    18,
                     ID_PROGRESS,
                     null_mut(),
                 );
@@ -1252,9 +1459,9 @@ unsafe extern "system" fn wnd_proc(
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
-                    540,
+                    600,
                     560,
-                    114,
+                    92,
                     ID_EDIT_LOG,
                     ui.font_mono,
                 );
@@ -1268,7 +1475,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     20,
-                    666,
+                    700,
                     164,
                     32,
                     ID_BTN_LAUNCH,
@@ -1288,7 +1495,7 @@ unsafe extern "system" fn wnd_proc(
                     },
                     0,
                     196,
-                    666,
+                    700,
                     126,
                     32,
                     ID_BTN_UNINSTALL,
@@ -1315,7 +1522,7 @@ unsafe extern "system" fn wnd_proc(
                     },
                     0,
                     330,
-                    666,
+                    700,
                     132,
                     32,
                     ID_BTN_INSTALL,
@@ -1332,7 +1539,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    666,
+                    700,
                     110,
                     32,
                     ID_BTN_CLOSE,
@@ -1410,7 +1617,12 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let ctrl_id = (w_param & 0xFFFF) as i32;
             let notify_code = ((w_param >> 16) & 0xFFFF) as u16;
-            if notify_code == 0 && !state_ptr.is_null() {
+            if notify_code == CBN_SELCHANGE
+                && !state_ptr.is_null()
+                && (ctrl_id == ID_COMBO_SEC_PROFILE || ctrl_id == ID_COMBO_SEC_BACKEND)
+            {
+                unsafe { sync_security_controls_from_selection(hwnd, true) };
+            } else if notify_code == 0 && !state_ptr.is_null() {
                 match ctrl_id {
                     ID_BTN_BROWSE => {
                         // Never hold a `GuiState` reference across modal `SHBrowseForFolderW`.
@@ -1721,7 +1933,7 @@ pub(crate) fn run_gui_installer(
     };
 
     let win_w = 616;
-    let win_h = 752;
+    let win_h = 782;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((scr_w - win_w) / 2).max(40);

@@ -1170,6 +1170,45 @@ use hermes_types::{Message, Role, ToolCall};
     }
 
     #[test]
+    fn v056_config_cache_invalidates_on_external_connection_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("hermes.db");
+
+        // Simulates running Desktop/Gateway process holding an open StateDb with populated cache
+        let desktop_db = StateDb::open(&db_path)?;
+        desktop_db.set_config("permissions.sandbox_backend", "docker")?;
+        let cached1 = desktop_db.get_all_configs_arc()?;
+        let cached2 = desktop_db.get_all_configs_arc()?;
+        assert!(Arc::ptr_eq(&cached1, &cached2), "unchanged DB must hit Arc cache");
+        assert_eq!(
+            cached1.get("permissions.sandbox_backend").map(String::as_str),
+            Some("docker")
+        );
+
+        // Simulates external `rusty_hermes config set ...` process writing to the same SQLite DB
+        let cli_db = StateDb::open(&db_path)?;
+        cli_db.set_config("permissions.sandbox_backend", "wsl_bwrap")?;
+        cli_db.set_config("security.allow_session_live_lease", "true")?;
+        drop(cli_db);
+
+        // Running Desktop/Gateway process must immediately observe external CLI writes via PRAGMA data_version!
+        let reloaded = desktop_db.get_all_configs_arc()?;
+        assert!(
+            !Arc::ptr_eq(&cached1, &reloaded),
+            "external CLI write must invalidate in-memory config_cache via PRAGMA data_version"
+        );
+        assert_eq!(
+            reloaded.get("permissions.sandbox_backend").map(String::as_str),
+            Some("wsl_bwrap")
+        );
+        assert_eq!(
+            reloaded.get("security.allow_session_live_lease").map(String::as_str),
+            Some("true")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn recover_orphaned_running_delegations_marks_interrupted() -> Result<()> {
         let db = StateDb::open_in_memory()?;
         db.create_session("parent_rec", "test", None)?;
