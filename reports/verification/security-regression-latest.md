@@ -1,7 +1,7 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.11` | **Git SHA:** `3853be671d` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `3853be671d2df5ba1b3e18b8a268b4dad3bb739f` | **Git Tree SHA:** `a5a21070d9867891759e87e65fe576ada521ccb5` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.11` | **Git SHA:** `70b579c054` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `70b579c0549524bc5cbf5d75c98f4602179a8755` | **Git Tree SHA:** `1ff7bd9824cebf61d47e0fddcf5c1ad64abf3f43` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
@@ -87,5 +87,5 @@
 
 ## 6. Workspace Hygiene
 
-- **AGENTS.md Length:** `11771` / `12000` chars (`under_ceiling=true`)
+- **AGENTS.md Length:** `11831` / `12000` chars (`under_ceiling=true`)
 - **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `66` | **Checked Files:** `285`

@@ -48,6 +48,7 @@ Depending on selected installer options or user configuration, Rainbow Hermes in
 | **Edge TTS** (`edge-tts`) | Optional cloud neural TTS inside the isolated voice Python `.venv` (`--with-voice`) | LGPL-3.0 (external Python package, not linked into Rust binaries) |
 | **Graphify** & **MCP Python SDK** | Optional knowledge-graph analysis and MCP stdio server (`--with-graphify`) | MIT |
 | **Wireshark / tshark** & **Ghidra** | Optional standalone security/reverse-engineering tools (`--with-wireshark`, `--with-ghidra`) | GPL-2.0 (`Wireshark`), Apache-2.0 (`Ghidra`) — external user-opted installs, never linked into Rainbow Hermes |
+| **Docker / Podman & Alpine Linux (`alpine:3.20`)** | Optional container sandbox runtime (`Dockerfile.sandbox` → `hermes-sandbox:dev`/`minimal`, built locally via `rusty_hermes sandbox build-image --activate` or `--build-sandbox-image`) | Apache-2.0 (`Docker`/`Podman`), MIT & respective APK package licenses (`Alpine Linux`) — never bundled into Rust binaries |
 | **Local LLM Backends** (optional, user-installed) | LM Studio (Proprietary / Freeware), Ollama (MIT), vLLM (Apache-2.0) | Respective vendor licenses |
 
 ---

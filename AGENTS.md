@@ -6,7 +6,7 @@ For AI coding assistants and developers working on `rusty-hermes`. This root fil
 
 ## What Rusty Hermes Is
 
-Fork & **Rust-core** rewrite of `NousResearch/hermes-agent`, sharing one 17-crate workspace across CLI (`rusty_hermes` / `hermes-cli`, 84 subcommands), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms`, 16 adapters), Ratatui TUI (`hermes-tui`), and WebView desktop (`hermes-desktop`: `tao`/`wry` + 26 vanilla-JS UI modules, `withGlobalTauri: false`). Supports optional installer add-ons (Python/Node/Whisper/Graphify) and an optional Python plugin bridge. Sandboxes: Linux Landlock/`bwrap`/Docker + `PR_SET_CHILD_SUBREAPER`; Windows Nested Root JobObject (no FS namespace — use `wsl_bwrap`/Docker for untrusted shell). Extended via **plugins, MCP servers, and skills**.
+Fork & **Rust-core** rewrite of `NousResearch/hermes-agent`, sharing a 17-crate workspace across CLI (`rusty_hermes` / `hermes-cli`, 86 cmds), Axum HTTP/SSE/WS & JSON-RPC gateway (`hermes-gateway` + `hermes-platforms`, 16 adapters), Ratatui TUI (`hermes-tui`), and WebView desktop (`hermes-desktop`: `tao`/`wry` + 27 JS modules, `withGlobalTauri: false`). Optional installer add-ons (Python/Node/Whisper/Graphify) + Python plugin bridge. Sandboxes: Linux Landlock/`bwrap`/Docker (`Dockerfile.sandbox` `hermes-sandbox:dev`) + `PR_SET_CHILD_SUBREAPER`; Windows Nested Root JobObject (no FS namespace — use `wsl_bwrap`/Docker for untrusted shell). Extended via **plugins, MCP servers, and skills**.
 
 Two invariants shape every design decision:
 
@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,762` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,823` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -44,18 +44,18 @@ Hermes_rust/
 │   ├── hermes-agent/          # AgentLoop, turn_loop, untrusted_shield, prompt_guard (PG2 86M/22M), tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, soak_harness, command_registry, native_plugins, eval_batch, rl_env
 │   ├── hermes-gateway/        # Axum gateway_server/* (loopback auth), desktop_bridge, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
 │   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), runtime_log, swapped, ledger
-│   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
+│   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker + Dockerfile.sandbox + /attachments:ro), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
 │   ├── hermes-providers/      # protocols (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex), catalog (40), discovery, schema_sanitizer
 │   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, gchat, irc, line, mattermost, ntfy, bb, simplex)
 │   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/  # native_plugins, skills_guard, resolver/termux
-│   ├── hermes-cli/, hermes-tui/ # 84 CLI commands (*_cli, alignment, test-controller, openclaw_migrate); Ratatui TUI + sprite renderer
-│   ├── hermes-desktop/        # tao/wry WebView, ui/ (index.html, 26 js/*.js incl. csp-events & backend-hub), ui_controllers_test.mjs
+│   ├── hermes-cli/, hermes-tui/ # 86 CLI commands (*_cli, sandbox, alignment, test-controller, openclaw_migrate); Ratatui TUI + sprite renderer
+│   ├── hermes-desktop/        # tao/wry WebView, ui/ (index.html, 27 js/*.js incl. csp-events & backend-hub), ui_controllers_test.mjs
 │   └── hermes-installer/, hermes-dev-tools/, hermes-testkit/, hermes-types/
 ├── skills/                    # Built-in & synced skills (hermes-rust-port, subagent-delegation)
 └── default-state/             # Clean repo template state (never commit runtime DB dirt)
 ```
 
-**User state:** `%LOCALAPPDATA%\rusty-hermes\` (`state.db` / `profiles/<name>/hermes.db`, `.env` Vault, `skills/`, `SOUL.md`, `MEMORY.md`, `USER.md`, `spawn-ledger.json`), resolved via `StateDb::state_root_dir()`, `StateDb::profiles_root()`, and `hermes_agent::primary_skills_dir()`.
+**User state:** `%LOCALAPPDATA%\rusty-hermes\` (`hermes.db` / `profiles/<name>/hermes.db`, `attachments/<prof>/<sess>/` RO outside `scratch/`, `.env`, `skills/`, `SOUL.md`, `MEMORY.md`, `USER.md`, `spawn-ledger.json`), via `StateDb::state_root_dir()`, `profiles_root()`, `primary_skills_dir()`.
 
 ### Crate + sibling module layout
 
@@ -87,7 +87,7 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 | `crates/hermes-platforms/` | `src/lib.rs` + 16 adapters (`telegram`, `discord`, `slack`, `matrix`, `signal`, `email`, `whatsapp*`, `teams`, `google_chat`, `irc`, `line`, `mattermost`, `ntfy`, `bluebubbles`, `simplex`) | Native messaging platform adapters, canonical anti-spoofing allowlists, webhook signature gates |
 | `crates/hermes-plugins/` | `src/lib.rs`, `manifest.rs`, `runtime.rs`, `providers.rs`, `bridge*.rs` | Plugin manifests, hook runtime, provider plugins, platform plugin selection |
 | `crates/hermes-skills/` | `src/lib.rs`, `store.rs`, `sources.rs`, `curator.rs` | Skill discovery, parsing, curator & Hub sync |
-| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/js/*.js` (26 modules: `csp-events`, `backend-hub`, …), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, strict CSP (`0` inline `on*=`), Backend Hub, `SETTINGS_SECTIONS`, JS/XSS/CSP suites |
+| `crates/hermes-desktop/` | `src/{main,shell}.rs`, `ui/index.html`, `ui/js/*.js` (27 modules: `csp-events`, `backend-hub`, …), `tests/ui_controllers_test.mjs` | Native `tao`/`wry` shell, strict CSP (`0` inline `on*=`), Backend Hub, `SETTINGS_SECTIONS`, JS/XSS/CSP suites |
 | `crates/hermes-cli/`, `crates/hermes-tui/` | `hermes-cli/src/{main,*_cli}.rs`, `hermes-tui/src/*.rs` | CLI subcommands, REPL, doctor/ops, Ratatui terminal UI |
 | `crates/hermes-installer/` | `src/{main,lib,gui}.rs`, `payload/` | Self-contained Windows (Win32 GUI + CLI) & Linux (CLI + `.deb`) installer with guided security profile & sandbox backend selection |
 | `skills/` | `skills/<name>/SKILL.md` | Built-in skills (`hermes-rust-port`, `subagent-delegation`, ...) |

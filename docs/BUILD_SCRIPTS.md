@@ -54,6 +54,7 @@ flowchart LR
 | `build-linux.ps1` | Host-Wrapper für den reproduzierbaren Docker-Linux-Build (`x86_64-unknown-linux-gnu`) + Ed25519-Signierung von `bin\linux\SHA256SUMS.txt` | `.\build-linux.ps1 -Variant Both` |
 | `scripts/build-linux-inner.sh` | Läuft **im Docker-Container**: kompiliert Linux-Binaries, Standard-/TL-Installer, `.deb`-Pakete und führt automatische Linux-Smoke-Tests aus | *(automatisch via `build-linux.ps1`)* |
 | `Dockerfile.linux-build` | Definiert das Builder-Image `rusty-hermes-linux-builder:latest` (`rust:1-bookworm` + WebKitGTK/GTK3/OpenSSL/dpkg-dev) | *(automatisch via `build-linux.ps1`)* |
+| `Dockerfile.sandbox` | Eingebettetes, gehärtetes Alpine-Sandbox-Image (`hermes-sandbox:dev` & `minimal`) für Docker/Podman-Ausführung | `rusty_hermes sandbox build-image --activate` |
 | `scripts/verify-release-v0.4.0.ps1` | Reproduzierbares 7-Gate-Qualitäts- & Security-Gate vor dem Publish | `.\scripts\verify-release-v0.4.0.ps1` |
 | `scripts/bundle-offline-mcps.mjs` | Bündelt optionale Offline-MCP-Server (`filesystem`, `memory`, …) in `default-state/optional-mcps/bundled/` | `node .\scripts\bundle-offline-mcps.mjs` |
 | `bin\hermes-dev-tools.exe` | Native Rust-Audit-, Alignment-, Soak-, Test-Controller- & Ed25519-Signatur-CLI | `.\bin\hermes-dev-tools.exe --help` |
@@ -135,7 +136,7 @@ Optionale Flags: `-IncludeOptionalCoverage` (`cargo-llvm-cov`), `-IncludeOptiona
   ```
 - **Manuell signieren:**
   ```powershell
-  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.5.1\windows\SHA256SUMS.txt
+  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.5.11\windows\SHA256SUMS.txt
   ```
 - **Release-Verzeichnisstruktur nach erfolgreichem Lauf:**
   ```text

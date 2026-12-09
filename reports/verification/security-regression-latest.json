@@ -9,13 +9,13 @@
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_commit": "3853be671d2df5ba1b3e18b8a268b4dad3bb739f",
+  "git_commit": "70b579c0549524bc5cbf5d75c98f4602179a8755",
   "git_dirty": true,
-  "git_sha": "3853be671d",
-  "git_tree_sha": "a5a21070d9867891759e87e65fe576ada521ccb5",
+  "git_sha": "70b579c054",
+  "git_tree_sha": "1ff7bd9824cebf61d47e0fddcf5c1ad64abf3f43",
   "hygiene": {
     "agents_md_ceiling": 12000,
-    "agents_md_chars": 11771,
+    "agents_md_chars": 11831,
     "agents_md_under_ceiling": true,
     "checked_files": 285,
     "hardcoded_paths_prod_src": 66,

@@ -5,12 +5,16 @@
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
 cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
-cargo test --workspace                         # 5.762+ literale #[test]-Attribute (0 Makros)
+cargo test --workspace                         # 5.823 literale #[test]-Attribute (0 Makros)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1 # Reproduzierbare 7-Gate-Gesamtprüfung
 cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
 cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit (+ --live)
 cargo run -p hermes-dev-tools -- soak --max-turns 120 --profiles 3 --concurrency 3 --restart-every 12
-node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, 176-Key-i18n-, CSP-Fuzzing & DOMPurify-Audit
+node crates/hermes-desktop/tests/ui_controllers_test.mjs  # Frontend-/UI-, 428-Key-i18n-, CSP-Fuzzing & DOMPurify-Audit
+# Gehärtetes Sandbox-Container-Image bauen & aktivieren (ohne Git-Checkout direkt aus dem Binary):
+rusty_hermes sandbox build-image --activate               # baut hermes-sandbox:dev (oder --variant minimal) + Offline-Smoke-Test
+rusty_hermes sandbox status                               # zeigt aktives Backend, Image & Container-Bereitschaft
+rusty_hermes sandbox test                                 # führt gehärteten Offline-RO-Smoke-Test gegen das konfigurierte Image aus
 # Vollständiger Release-Orchestrator (Windows Standard+TL inkl. .old-Hot-Swap, Linux Docker Standard+TL+.deb, 7-Gate-Verify, Ed25519-Signatur & cargo clean — Details: docs/BUILD_SCRIPTS.md):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all.ps1 -Version patch
 # Einzelne Plattform-Builds:
@@ -47,6 +51,7 @@ Status-Check: `GET /api/status` → `{"status":"healthy","backend":"rusty-hermes
 | `GHIDRA_INSTALL_DIR` | Optionaler Installationspfad für Ghidra |
 | `HERMES_LEGACY_LM_MONITOR_DIR` | Optionaler Pfad für externen LM-Monitor-Traffic-Import |
 | `HERMES_INSTALL_DIR` | Optionaler Override für bestehendes Installationsverzeichnis im Installer |
+| `HERMES_ATTACHMENTS_DIR` | Laufzeit-Umgebungsvariable in Sandbox-/Code-Kernel-Prozessen: zeigt schreibgeschützt auf die Chat-Anhänge der aktiven Session (`/attachments` in Docker/Podman/`bwrap`/`wsl_bwrap`, isolierter Host-Pfad unter `<state_root>/attachments/<prof>/<sess>` bei `os`/`execute_code`; wird bei leerem Ordner geleert) |
 | `HERMES_SKIP_ALIGNMENT_HOOK` | `1` überspringt im Notfall den lokalen `.githooks/pre-commit` Alignment-Hook |
 
 ## 5. Automatisches 7-Säulen-Alignment-Gate & Test Controller (Commit & CI)
