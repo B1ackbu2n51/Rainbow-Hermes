@@ -40,6 +40,8 @@
     "models.blocked": "[\"claude-3-5-haiku-latest\",\"claude-3-5-sonnet-latest\",\"claude-3-7-sonnet-20250219\",\"codestral-latest\",\"deepseek-chat\",\"deepseek-r1-distill-llama-70b\",\"deepseek-reasoner\",\"diffusiongemma-26b-a4b-it\",\"gemini-1.5-pro\",\"gemini-2.0-flash\",\"gemini-2.0-pro-exp-02-05\",\"gemma-4-e4b-it@q4_k_m\",\"google/gemma-4-31b\",\"gpt-4o\",\"hauhaucs/qwen3.8-27b-uncensored-hauhaucs-aggressive-mtp-gguf/qwen3.8-27b-uncensored-hauhaucs-aggressive-fastmtp-32k.gguf\",\"pard-qwen3-0.6b\",\"qwen-drive-1.0-4b\",\"qwen-image-2.1-pe-t2i\",\"qwen3.5-9b-evil\",\"qwen3.6-27b-dflash\",\"qwen3.6-27b-uncensored-hauhaucs-balanced@q5\",\"text-embedding-nomic-embed-text-v1.5\",\"unsloth/qwen3.8-27b-gguf/mtp-qwen3.8-27b-q4_0.gguf\"]",
     "models.favorites": "[\"unsloth/qwen3.8-27b-gguf/qwen3.8-27b-q4_0.gguf\",\"qwen3.6-35b-a3b-mtp\",\"qwen3.8-27b-gen_001\"]",
     "permissions.approval_mode": "vertrauenswürdig (nur Warnungen)",
+    "permissions.sandbox_workspace_readonly": "true",
+    "security.sandbox_approval_mode": "auto",
     "plugin.browser/browser_use.enabled": "false",
     "plugin.browser/browserbase.enabled": "false",
     "plugin.browser/firecrawl.enabled": "false",

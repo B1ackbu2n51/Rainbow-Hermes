@@ -213,25 +213,104 @@ pub struct PreviewSnapshotPatch {
 pub struct GatewayDesktopBridge {
     state: Arc<GatewayDesktopState>,
     tx: broadcast::Sender<String>,
+    db: Option<hermes_state::SwappedDb>,
 }
 
 impl GatewayDesktopBridge {
     /// Loads text/HTML/SVG/Markdown content for a local preview target so `preview.open`
     /// renders local dashboards in the sandboxed iframe and `desktop_preview(read)` has lines.
     pub fn load_local_preview_file(target: &str) -> Option<(String, String, String)> {
+        Self::load_local_preview_file_with_context(None, None, target)
+    }
+
+    /// v0.5.13: Session- & DB-bewusste Auflösung für lokale Preview-Ziele (`/sandbox/...`,
+    /// `/shared/...`, `/workspace/...`, `/workspaces/N/...`, `/attachments/...`, relative Pfade
+    /// gegen `session_cwd` / `terminal.cwd`, sowie echte DB-`blocked_paths`- & Session-Isolation).
+    pub fn load_local_preview_file_with_context(
+        db_opt: Option<&hermes_state::SwappedDb>,
+        session_id: Option<&str>,
+        target: &str,
+    ) -> Option<(String, String, String)> {
         const MAX_LOCAL_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
-        let stripped = target.split(&['?', '#'][..]).next().unwrap_or(target);
-        let path = hermes_tools::desktop_ui::local_fs_path(stripped)?;
-        let resolved = if path.is_relative() {
-            std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path)
+        let stripped = target.split(&['?', '#'][..]).next().unwrap_or(target).trim();
+        let mut guardrails = if let Some(sw_db) = db_opt {
+            let db_cur = sw_db.current();
+            let configs = db_cur.get_all_configs().unwrap_or_default();
+            let sess_cwd = session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sid| db_cur.get_session_cwd(sid).ok().flatten())
+                .filter(|p| std::path::Path::new(p).is_dir());
+            let mut g = hermes_tools::GuardrailConfig::from_configs(&configs)
+                .with_session_workspace(sess_cwd.as_deref());
+            if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let prof = db_cur.profile_name();
+                let att = hermes_tools::GuardrailConfig::session_attachment_dir(&prof, sid);
+                let sb = hermes_tools::GuardrailConfig::session_sandbox_dir(&prof, sid);
+                g = g
+                    .with_session_attachments_dir(att.to_str())
+                    .with_session_sandbox_dir(sb.to_str());
+            }
+            g
         } else {
-            path
+            hermes_tools::GuardrailConfig::default()
         };
-        let guardrails = hermes_tools::GuardrailConfig::default();
-        if guardrails.path_blocked(&resolved.to_string_lossy()) {
+        if let Some(ref pdir) = guardrails.project_dir
+            && pdir.trim().is_empty()
+        {
+            guardrails.project_dir = None;
+        }
+        let resolved = match guardrails.resolve_virtual_path(stripped, false) {
+            Ok(Some(vp)) => vp,
+            Ok(None) => {
+                let path = hermes_tools::desktop_ui::local_fs_path(stripped)?;
+                if path.is_relative() {
+                    if let Some(ref base) = guardrails.project_dir {
+                        std::path::Path::new(base).join(&path)
+                    } else {
+                        std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path)
+                    }
+                } else {
+                    path
+                }
+            }
+            Err(_) => return None,
+        };
+        let resolved_str = resolved.to_string_lossy();
+        if crate::is_unsafe_unc_or_device_path(&resolved) {
             return None;
         }
-        let meta = std::fs::metadata(&resolved).ok()?;
+        let resolved_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&resolved_str);
+        if guardrails.path_blocked(&resolved_str) || guardrails.path_blocked(&resolved_real) {
+            return None;
+        }
+        // Audit C1: `read_allowed` wird IMMER erzwungen (nicht nur für /attachments & /sandboxes!),
+        // sodass `desktop_preview(open|read)` niemals beliebige Host-Dateien außerhalb der Sandbox liest.
+        if guardrails.read_allowed(&resolved_str).is_err() {
+            return None;
+        }
+        for root in [
+            guardrails.session_sandbox_dir.as_deref(),
+            guardrails.parent_sandbox_dir.as_deref(),
+            guardrails.session_attachments_dir.as_deref(),
+            guardrails.parent_attachments_dir.as_deref(),
+            guardrails.always_mount_dir.as_deref(),
+            guardrails.project_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(guardrails.extra_workspace_dirs.iter().map(String::as_str))
+        {
+            if hermes_tools::GuardrailConfig::path_within_root(
+                &hermes_tools::GuardrailConfig::normalize_path(&resolved_str),
+                &hermes_tools::GuardrailConfig::normalize_path(root),
+            ) && hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(&resolved_str, root)
+            {
+                return None;
+            }
+        }
+        let mut file = hermes_tools::file_ops::open_file_read_no_symlink(&resolved).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_LOCAL_PREVIEW_BYTES {
             return None;
         }
@@ -248,16 +327,36 @@ impl GatewayDesktopBridge {
             | "py" | "rs" | "sh" | "ps1" | "sql" | "toml" => ("code", ext.as_str()),
             _ => return None,
         };
-        let content = std::fs::read_to_string(&resolved).ok()?;
+        let mut buf = Vec::new();
+        {
+            use std::io::Read;
+            file.by_ref()
+                .take(MAX_LOCAL_PREVIEW_BYTES + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+        }
+        if buf.len() as u64 > MAX_LOCAL_PREVIEW_BYTES {
+            return None;
+        }
+        let content = String::from_utf8(buf).ok()?;
         Some((kind.to_string(), lang.to_string(), content))
     }
 
     pub fn install(state: Arc<GatewayDesktopState>, tx: broadcast::Sender<String>) {
+        Self::install_with_db(state, tx, None);
+    }
+
+    pub fn install_with_db(
+        state: Arc<GatewayDesktopState>,
+        tx: broadcast::Sender<String>,
+        db: Option<hermes_state::SwappedDb>,
+    ) {
         *DESKTOP_EVENT_TX
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let emitter_state = Arc::clone(&state);
         let emitter_tx = tx.clone();
+        let emitter_db = db.clone();
         hermes_tools::desktop_ui::set_desktop_emitter(Some(Arc::new(
             move |sid: &str, event: &str, payload: &Value| {
                 let mut emit_payload = payload.clone();
@@ -300,7 +399,11 @@ impl GatewayDesktopBridge {
                                 snap.lines = content.lines().map(str::to_string).collect();
                             } else if !url_str.is_empty()
                                 && let Some((kind, lang, content)) =
-                                    Self::load_local_preview_file(url_str)
+                                    Self::load_local_preview_file_with_context(
+                                        emitter_db.as_ref(),
+                                        Some(sid),
+                                        url_str,
+                                    )
                             {
                                 snap.language = Some(lang.clone());
                                 snap.lines = content.lines().map(str::to_string).collect();
@@ -334,7 +437,7 @@ impl GatewayDesktopBridge {
             },
         )));
 
-        let bridge = Arc::new(Self { state, tx });
+        let bridge = Arc::new(Self { state, tx, db });
         hermes_tools::desktop_ui::set_desktop_ui_bridge(Some(bridge));
     }
 
@@ -407,34 +510,59 @@ impl hermes_tools::desktop_ui::DesktopUiBridge for GatewayDesktopBridge {
         start: i64,
         count: i64,
     ) -> Result<Option<String>, String> {
+        self.read_preview_pane_target_for_session(None, url, start, count)
+    }
+
+    fn read_preview_pane_target_for_session(
+        &self,
+        session_id: Option<&str>,
+        url: Option<&str>,
+        start: i64,
+        count: i64,
+    ) -> Result<Option<String>, String> {
+        let is_restricted_caller = session_id.is_some_and(|sid| {
+            sid.starts_with("subagent_")
+                || hermes_agent::is_external_protocol_or_platform_session(sid)
+        });
         let snap = self.state.get_snapshot();
         if let Some(target) = url.map(str::trim).filter(|s| !s.is_empty()) {
-            let matches_active = snap
-                .url
-                .as_deref()
-                .map(|u| u.eq_ignore_ascii_case(target))
-                .unwrap_or(false);
-            if !matches_active
-                && let Some((_, _, content)) = Self::load_local_preview_file(target)
-            {
-                let lines: Vec<String> = content.lines().map(str::to_string).collect();
-                let text = Self::slice_lines(&lines, start, count);
-                let title = std::path::Path::new(target)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(target);
-                return Ok(Some(
-                    json!({
-                        "ok": true,
-                        "url": target,
-                        "title": title,
-                        "total_lines": lines.len(),
-                        "start": start.max(0),
-                        "text": text,
-                    })
-                    .to_string(),
-                ));
+            let matches_active = !is_restricted_caller
+                && snap
+                    .url
+                    .as_deref()
+                    .map(|u| u.eq_ignore_ascii_case(target))
+                    .unwrap_or(false);
+            if !matches_active {
+                if let Some((_, _, content)) = Self::load_local_preview_file_with_context(
+                    self.db.as_ref(),
+                    session_id,
+                    target,
+                ) {
+                    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                    let text = Self::slice_lines(&lines, start, count);
+                    let title = std::path::Path::new(target)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(target);
+                    return Ok(Some(
+                        json!({
+                            "ok": true,
+                            "url": target,
+                            "title": title,
+                            "total_lines": lines.len(),
+                            "start": start.max(0),
+                            "text": text,
+                        })
+                        .to_string(),
+                    ));
+                }
+                // Audit Round-2 NEW-H1: Wenn eine explizite URL nicht geladen werden darf/kann,
+                // NIEMALS auf den globalen Preview-Snapshot eines anderen Chats zurückfallen!
+                return Ok(None);
             }
+        }
+        if is_restricted_caller {
+            return Ok(None);
         }
         if !snap.open && snap.lines.is_empty() && snap.url.is_none() {
             return Ok(None);
@@ -517,6 +645,7 @@ mod tests {
         let bridge = GatewayDesktopBridge {
             state: Arc::clone(&state),
             tx,
+            db: None,
         };
 
         state.update_snapshot(PreviewSnapshotPatch {
@@ -530,6 +659,31 @@ mod tests {
         });
 
         let preview = bridge.read_preview_pane(1, 2).unwrap().unwrap();
+        // Audit Round-2 NEW-H1: Explicit unknown URL or subagent caller must NEVER fall through to global snap!
+        assert!(
+            bridge
+                .read_preview_pane_target_for_session(
+                    Some("main_chat"),
+                    Some("https://other.invalid"),
+                    0,
+                    10,
+                )
+                .unwrap()
+                .is_none(),
+            "explicit unloaded URL must return None rather than leaking active preview snap"
+        );
+        assert!(
+            bridge
+                .read_preview_pane_target_for_session(
+                    Some("subagent_child_1"),
+                    Some("https://example.local"),
+                    0,
+                    10,
+                )
+                .unwrap()
+                .is_none(),
+            "subagent caller must never read parent global preview snap"
+        );
         let pv: Value = serde_json::from_str(&preview).unwrap();
         assert_eq!(pv["total_lines"], 3);
         assert_eq!(pv["text"], "line1\nline2");

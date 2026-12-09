@@ -63,6 +63,26 @@ pub struct SandboxLimits {
     /// Session. Wird in Docker/Podman/bwrap/wsl_bwrap als `/attachments:ro` eingebunden, in
     /// Linux-Landlock als RO-Regel registriert und im OS-Backend als `$HERMES_ATTACHMENTS_DIR` übergeben.
     pub session_attachments_dir: Option<PathBuf>,
+    /// v0.5.13: Isoliertes persistentes RW-Sandbox-Verzeichnis der aktiven Session (`/sandbox:rw`,
+    /// `$HERMES_SANDBOX_DIR`).
+    pub session_sandbox_dir: Option<PathBuf>,
+    /// v0.5.13: Optional geerbtes schreibgeschütztes Sandbox-Verzeichnis einer authentischen
+    /// Eltern-Session (`/parent-sandbox:ro` für Subagenten).
+    pub parent_sandbox_dir: Option<PathBuf>,
+    /// v0.5.13: Wenn `true` (Normalfall im Sandbox-Modus ohne Lease), werden `project_dir` und
+    /// `extra_workspace_dirs` standardmäßig schreibgeschützt (`:ro` / `--ro-bind` / Landlock RO)
+    /// eingebunden — Ausnahmen nur für Ordner in `writable_workspace_dirs` (oder per Lease).
+    pub workspace_readonly: bool,
+    /// v0.5.13: Explizit je Ordner auch im Sandbox-Modus ohne Lease schreibbare Arbeitsverzeichnisse
+    /// (`terminal.sandbox_writable_dirs`).
+    pub writable_workspace_dirs: Vec<PathBuf>,
+    /// v0.5.13: Optionaler dedizierter Immer-Mount-Ordner (`/shared`, `terminal.sandbox_always_mount_dir`).
+    pub always_mount_dir: Option<PathBuf>,
+    /// v0.5.13: Modus des optionalen Immer-Mounts (`"off"` | `"ro"` | `"rw"`).
+    pub always_mount_mode: String,
+    /// v0.5.13 (Audit H6): Konfigurierte `permissions.blocked_paths` (zusätzlich zu den Defaults),
+    /// damit auch Container-/Landlock-Mounts (z. B. `/shared`) kundenspezifische Sperrpfade respektieren.
+    pub blocked_paths: Vec<String>,
     /// RH-007: Steuert, ob Netzwerkzugriff in der Sandbox erlaubt ist (`permissions.sandbox_allow_network`).
     /// Standardmäßig `false` im Strict-Profil (`security.profile = strict`), sonst `true`.
     /// Bei `false` blockiert Linux Landlock ABI >= 4 sämtliche TCP-Connect-/Bind-Syscalls im Kernel.
@@ -92,6 +112,13 @@ impl Default for SandboxLimits {
             project_dir: None,
             extra_workspace_dirs: Vec::new(),
             session_attachments_dir: None,
+            session_sandbox_dir: None,
+            parent_sandbox_dir: None,
+            workspace_readonly: false,
+            writable_workspace_dirs: Vec::new(),
+            always_mount_dir: None,
+            always_mount_mode: "off".to_string(),
+            blocked_paths: Vec::new(),
             allow_network: true,
             require_network_isolation: false,
             strict_profile: false,
@@ -101,11 +128,22 @@ impl Default for SandboxLimits {
     }
 }
 
-fn is_strict_security_profile_value(raw: &str) -> bool {
+pub fn is_strict_security_profile_value(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "strict" | "high" | "paranoid" | "enterprise" | "secure"
     )
+}
+
+/// v0.5.13 (Audit H7): Einheitliche Single-Source-of-Truth-Prüfung für Strict-Profile
+/// (berücksichtigt `HERMES_SECURITY_PROFILE` + `security.profile` inkl. Aliase).
+pub fn is_strict_security_profile_active(configs: &HashMap<String, String>) -> bool {
+    std::env::var("HERMES_SECURITY_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .as_deref()
+        .or_else(|| configs.get("security.profile").map(String::as_str))
+        .is_some_and(is_strict_security_profile_value)
 }
 
 impl SandboxLimits {
@@ -140,11 +178,30 @@ impl SandboxLimits {
                     .collect()
             })
             .unwrap_or_default();
-        let strict_profile = std::env::var("HERMES_SECURITY_PROFILE")
-            .ok()
-            .as_deref()
-            .or_else(|| configs.get("security.profile").map(String::as_str))
-            .is_some_and(is_strict_security_profile_value);
+        let workspace_readonly = configs
+            .get("permissions.sandbox_workspace_readonly")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+            .unwrap_or(true);
+        let writable_workspace_dirs = configs
+            .get("terminal.sandbox_writable_dirs")
+            .map(|v| {
+                crate::guardrails::parse_workspace_dirs(v)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let always_mount_dir = configs
+            .get("terminal.sandbox_always_mount_dir")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let always_mount_mode = configs
+            .get("terminal.sandbox_always_mount_mode")
+            .map(|s| crate::guardrails::parse_always_mount_mode(s).to_string())
+            .unwrap_or_else(|| "off".to_string());
+        let blocked_paths = crate::guardrails::GuardrailConfig::from_configs(configs).blocked_paths;
+        let strict_profile = is_strict_security_profile_active(configs);
         let allow_network = configs
             .get("permissions.sandbox_allow_network")
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -169,6 +226,13 @@ impl SandboxLimits {
             project_dir,
             extra_workspace_dirs,
             session_attachments_dir: None,
+            session_sandbox_dir: None,
+            parent_sandbox_dir: None,
+            workspace_readonly,
+            writable_workspace_dirs,
+            always_mount_dir,
+            always_mount_mode,
+            blocked_paths,
             allow_network,
             require_network_isolation,
             strict_profile,
@@ -211,6 +275,52 @@ impl SandboxLimits {
                             .to_string(),
                     );
                 }
+                if crate::guardrails::GuardrailConfig::path_in_any_sandboxes_root(&target_real)
+                    && self.session_sandbox_dir.as_ref().is_none_or(|own| {
+                        let own_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(
+                            &own.to_string_lossy(),
+                        );
+                        !crate::guardrails::GuardrailConfig::path_within_root(&target_real, &own_real)
+                    })
+                {
+                    return Err(
+                        "Fail-Closed: Arbeitsverzeichnis darf nicht im Sandbox-Ordner einer anderen Session liegen."
+                            .to_string(),
+                    );
+                }
+                if matches!(self.sandbox_mode.as_deref(), Some("project" | "home"))
+                    && crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&p_str)
+                    && self.session_sandbox_dir.as_ref().is_none_or(|own| {
+                        let own_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(
+                            &own.to_string_lossy(),
+                        );
+                        !crate::guardrails::GuardrailConfig::path_within_root(&target_real, &own_real)
+                    })
+                {
+                    return Err(
+                        "Fail-Closed: Arbeitsverzeichnis darf kein Überordner fremder Session-Sandboxes (/sandboxes) sein (bitte ein konkretes Projektverzeichnis wählen)."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        // Audit M7: Auch `extra_workspace_dirs` fail-closed gegen Attachments-/Sandboxes-Root-Überlappungen prüfen.
+        for ex in &self.extra_workspace_dirs {
+            let ex_str = ex.to_string_lossy();
+            if ex_str.trim().is_empty() {
+                continue;
+            }
+            if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&ex_str) {
+                return Err(
+                    "Fail-Closed: Zusatz-Arbeitsverzeichnis darf sich nicht mit dem Chat-Anhangsverzeichnis (/attachments) überlappen."
+                        .to_string(),
+                );
+            }
+            if crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&ex_str) {
+                return Err(
+                    "Fail-Closed: Zusatz-Arbeitsverzeichnis darf sich nicht mit isolierten Session-Sandboxes (/sandboxes) überlappen."
+                        .to_string(),
+                );
             }
         }
         Ok(())
@@ -279,8 +389,15 @@ impl SandboxLimits {
         self
     }
 
+    /// v0.5.13 (Stufe-1-Lease): Öffnet alle konfigurierten Arbeitsverzeichnisse zum Schreiben (`rw`),
+    /// behält jedoch Container-/Namespace-/Pfad-Isolation für den Rest des PCs bei!
+    pub fn with_workspace_lease(mut self) -> Self {
+        self.workspace_readonly = false;
+        self
+    }
+
     /// Aktiviert explizit vom Menschen freigegebene Live-PC-Ausführung (1-Shot oder zeitlich
-    /// begrenzter Live-PC-Lease). Hebt das Sandbox-Strict-/Namespace-Gate und Restricted-Token/
+    /// begrenzter Stufe-2-Live-PC-Lease). Hebt das Sandbox-Strict-/Namespace-Gate und Restricted-Token/
     /// Landlock-Projektzaun für diesen direkten Host-Aufruf auf (`blocked_paths`,
     /// `prevent_destructive`, `is_credential_store_command` und Audit-Log bleiben im Aufrufer
     /// weiterhin vollständig aktiv; Job-Object/Process-Group-Cleanup bleibt bestehen).
@@ -290,6 +407,7 @@ impl SandboxLimits {
         self.allow_network = true;
         self.windows_restricted_token = false;
         self.windows_low_integrity = false;
+        self.workspace_readonly = false;
         self.sandbox_mode = Some("unrestricted".to_string());
         self
     }
@@ -318,6 +436,41 @@ impl SandboxLimits {
     /// für Container-/bwrap-/Landlock-/OS-Sandboxes ein.
     pub fn with_session_attachments_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.session_attachments_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// v0.5.13: Bindet das isolierte RW-Sandbox-Verzeichnis der aktiven Session (`/sandbox:rw`) ein.
+    pub fn with_session_sandbox_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.session_sandbox_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// v0.5.13: Bindet optional das schreibgeschützte Eltern-Sandbox-Verzeichnis (`/parent-sandbox:ro`) ein.
+    pub fn with_parent_sandbox_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.parent_sandbox_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// v0.5.13: Steuert, ob Projekt-/Arbeitsverzeichnisse standardmäßig `:ro` gemountet werden.
+    pub fn with_workspace_readonly(mut self, readonly: bool) -> Self {
+        self.workspace_readonly = readonly;
+        self
+    }
+
+    /// v0.5.13: Setzt die explizit auch im Sandbox-Modus schreibbaren Ordner (`terminal.sandbox_writable_dirs`).
+    pub fn with_writable_workspace_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.writable_workspace_dirs = dirs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// v0.5.13: Setzt den optionalen Immer-Mount (`/shared`, `"off"` | `"ro"` | `"rw"`).
+    pub fn with_always_mount(mut self, dir: Option<PathBuf>, mode: &str) -> Self {
+        self.always_mount_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self.always_mount_mode = crate::guardrails::parse_always_mount_mode(mode).to_string();
         self
     }
 
@@ -1145,27 +1298,7 @@ pub fn bwrap_runtime_ro_root(executable: &std::path::Path) -> Option<PathBuf> {
 }
 
 fn is_broad_forbidden_extra_mount(posix_or_win: &str) -> bool {
-    let trimmed = posix_or_win.trim().trim_end_matches(['/', '\\']);
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.is_empty()
-        || matches!(
-            lower.as_str(),
-            "/" | "/home" | "/root" | "/mnt" | "/media" | "/etc" | "/var" | "/usr" | "/bin" | "/proc" | "/sys" | "/dev"
-        )
-    {
-        return true;
-    }
-    // Reject bare drive roots (`C:`, `/mnt/c`) and Windows system roots
-    if lower.len() == 2 && lower.as_bytes()[0].is_ascii_alphabetic() && lower.as_bytes()[1] == b':' {
-        return true;
-    }
-    if lower.starts_with("/mnt/") && lower.len() == 6 {
-        return true;
-    }
-    if lower == r"c:\windows" || lower.starts_with(r"c:\windows\") || lower.starts_with("/mnt/c/windows") {
-        return true;
-    }
-    false
+    crate::guardrails::GuardrailConfig::is_broad_forbidden_workspace_root(posix_or_win)
 }
 
 /// Baut eine gehärtete Wrapper-Kommandozeile für `bwrap`, `wsl-bwrap`, `docker` oder `podman`.
@@ -1277,6 +1410,83 @@ pub(crate) fn resolve_safe_attachment_mount_dir(att_dir: Option<&Path>) -> Optio
     Some(abs)
 }
 
+/// v0.5.13 (Audit H6): Validiert den optionalen Immer-Mount (`/shared`) vor dem Mount in Docker/Podman/bwrap/Landlock.
+/// Lehnt Symlinks, breite System-/Laufwerkswurzeln, Default- UND kundenspezifische `blocked_paths`,
+/// Anhangs-/Sandbox-Überlappungen und unsichere `:`-Zeichen ab.
+pub(crate) fn resolve_safe_shared_mount_dir(
+    shared_dir: Option<&Path>,
+    mode: &str,
+    blocked_paths: &[String],
+) -> Option<(String, &'static str)> {
+    let norm_mode = crate::guardrails::parse_always_mount_mode(mode);
+    if norm_mode == "off" {
+        return None;
+    }
+    let p = shared_dir?;
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let raw = p.to_str()?;
+    let abs = resolve_absolute_sandbox_dir(Some(raw))?;
+    if is_broad_forbidden_extra_mount(&abs)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs)
+    {
+        return None;
+    }
+    let mut guard = crate::guardrails::GuardrailConfig::default();
+    for bp in blocked_paths {
+        let t = bp.trim();
+        if !t.is_empty() && !guard.blocked_paths.iter().any(|e| e == t) {
+            guard.blocked_paths.push(t.to_string());
+        }
+    }
+    if guard.path_blocked(raw) || guard.path_blocked(&abs) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if abs.get(2..).is_some_and(|rest| rest.contains(':')) {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if abs.contains(':') {
+            return None;
+        }
+    }
+    if !Path::new(&abs).is_dir() {
+        return None;
+    }
+    Some((abs, norm_mode))
+}
+
+fn is_mount_dir_writable(
+    mount_dir: &str,
+    workspace_readonly: bool,
+    writable_dirs: &[PathBuf],
+) -> bool {
+    if !workspace_readonly {
+        return true;
+    }
+    let mount_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(mount_dir);
+    writable_dirs.iter().any(|w| {
+        let Some(ws) = w.to_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if is_broad_forbidden_extra_mount(ws)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(ws)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(ws)
+        {
+            return false;
+        }
+        let w_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(ws);
+        crate::guardrails::GuardrailConfig::path_within_root(&mount_real, &w_real)
+    })
+}
+
 /// Wie [`wrap_command_for_backend`], bindet jedoch zusätzlich explizit freigegebene
 /// Mehrfach-Arbeitsverzeichnisse (`extra_dirs`) gehärtet ein (ohne breite Host-/Systemwurzeln).
 /// Läuft ein Befehl in einem Unterordner eines erlaubten Arbeitsverzeichnisses, wird die volle
@@ -1288,37 +1498,31 @@ pub fn wrap_command_for_backend_with_extras(
     project_dir: Option<&str>,
     extra_dirs: &[PathBuf],
 ) -> Option<(String, Vec<String>)> {
-    wrap_command_for_backend_inner(backend, cmd, project_dir, extra_dirs, None, None, None)
+    let limits = SandboxLimits {
+        extra_workspace_dirs: extra_dirs.to_vec(),
+        ..SandboxLimits::default()
+    };
+    wrap_command_for_backend_with_limits(backend, cmd, project_dir, &limits)
 }
 
 /// Wie [`wrap_command_for_backend_with_extras`], reicht aber zusätzlich konfigurierte
-/// Speicher-/Prozess-Limits (`max_memory_mb`, `max_processes`) und das isolierte
-/// Read-Only-Anhangsverzeichnis (`session_attachments_dir` → `/attachments:ro`) durch.
+/// Speicher-/Prozess-Limits (`max_memory_mb`, `max_processes`), das isolierte
+/// Session-Sandbox-Verzeichnis (`/sandbox:rw`), Per-Ordner-RO/RW-Rechte, optionalen Immer-Mount
+/// (`/shared`) und das Read-Only-Anhangsverzeichnis (`/attachments:ro`) durch.
 pub fn wrap_command_for_backend_with_limits(
     backend: &SandboxBackend,
     cmd: &str,
     project_dir: Option<&str>,
     limits: &SandboxLimits,
 ) -> Option<(String, Vec<String>)> {
-    wrap_command_for_backend_inner(
-        backend,
-        cmd,
-        project_dir,
-        &limits.extra_workspace_dirs,
-        limits.session_attachments_dir.as_deref(),
-        limits.max_memory_mb,
-        limits.max_processes,
-    )
+    wrap_command_for_backend_inner(backend, cmd, project_dir, limits)
 }
 
 fn wrap_command_for_backend_inner(
     backend: &SandboxBackend,
     cmd: &str,
     project_dir: Option<&str>,
-    extra_dirs: &[PathBuf],
-    session_attachments_dir: Option<&Path>,
-    max_memory_mb: Option<u64>,
-    max_processes: Option<u32>,
+    limits: &SandboxLimits,
 ) -> Option<(String, Vec<String>)> {
     if matches!(backend, SandboxBackend::Os) {
         return None;
@@ -1327,12 +1531,23 @@ fn wrap_command_for_backend_inner(
     // Audit M3 + Round 2 #1 (Fail-Closed): Chat-Anhangsverzeichnisse sowie deren Überordner
     // (z. B. `<hermes_data>`, `$HOME`) dürfen NIEMALS als RW-Workspace (`project_dir` oder
     // `extra_dirs`) in Container/bwrap gemountet werden — ausschließlich schreibgeschützt via `/attachments:ro`.
-    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_dir) {
+    // Analog dürfen fremde Session-Sandboxes oder `<hermes_data>/sandboxes` nicht als Workspace gemountet werden.
+    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_dir)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_dir)
+    {
         return None;
     }
-    let att_mount = resolve_safe_attachment_mount_dir(session_attachments_dir);
+    let att_mount = resolve_safe_attachment_mount_dir(limits.session_attachments_dir.as_deref());
+    let sandbox_mount = resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref());
+    let parent_sandbox_mount = resolve_safe_attachment_mount_dir(limits.parent_sandbox_dir.as_deref());
+    let shared_mount = resolve_safe_shared_mount_dir(
+        limits.always_mount_dir.as_deref(),
+        &limits.always_mount_mode,
+        &limits.blocked_paths,
+    );
+
     let mut candidate_extras: Vec<String> = Vec::new();
-    for ex in extra_dirs {
+    for ex in &limits.extra_workspace_dirs {
         let Some(raw) = ex.to_str() else {
             continue;
         };
@@ -1341,6 +1556,7 @@ fn wrap_command_for_backend_inner(
         };
         if is_broad_forbidden_extra_mount(&abs_ex)
             || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_ex)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_ex)
             || candidate_extras.iter().any(|e| e.eq_ignore_ascii_case(&abs_ex))
         {
             continue;
@@ -1362,7 +1578,9 @@ fn wrap_command_for_backend_inner(
             workdir_rel = Some(rel);
         }
     }
-    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&mount_root) {
+    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&mount_root)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&mount_root)
+    {
         return None;
     }
     let mut resolved_extras: Vec<String> = Vec::new();
@@ -1375,6 +1593,11 @@ fn wrap_command_for_backend_inner(
         }
         resolved_extras.push(ex);
     }
+    let primary_rw = is_mount_dir_writable(
+        &mount_root,
+        limits.workspace_readonly,
+        &limits.writable_workspace_dirs,
+    );
     match backend {
         SandboxBackend::Os => None,
         SandboxBackend::WslBwrap => {
@@ -1385,7 +1608,7 @@ fn wrap_command_for_backend_inner(
             args.extend([
                 "--dir".to_string(),
                 wsl_mount.clone(),
-                "--bind".to_string(),
+                if primary_rw { "--bind" } else { "--ro-bind" }.to_string(),
                 wsl_mount.clone(),
                 wsl_mount.clone(),
             ]);
@@ -1394,14 +1617,64 @@ fn wrap_command_for_backend_inner(
                     && wsl_ex != wsl_mount
                     && !is_broad_forbidden_extra_mount(&wsl_ex)
                 {
+                    let ex_rw = is_mount_dir_writable(
+                        ex,
+                        limits.workspace_readonly,
+                        &limits.writable_workspace_dirs,
+                    );
                     args.extend([
                         "--dir".to_string(),
                         wsl_ex.clone(),
-                        "--bind".to_string(),
+                        if ex_rw { "--bind" } else { "--ro-bind" }.to_string(),
                         wsl_ex.clone(),
                         wsl_ex,
                     ]);
                 }
+            }
+            if let Some(ref sb_host) = sandbox_mount
+                && let Some(wsl_sb) = windows_path_to_wsl(sb_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sb)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/sandbox".to_string(),
+                    "--bind".to_string(),
+                    wsl_sb,
+                    "/sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SANDBOX_DIR".to_string(),
+                    "/sandbox".to_string(),
+                ]);
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount
+                && let Some(wsl_psb) = windows_path_to_wsl(psb_host)
+                && !is_broad_forbidden_extra_mount(&wsl_psb)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/parent-sandbox".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_psb,
+                    "/parent-sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_PARENT_SANDBOX_DIR".to_string(),
+                    "/parent-sandbox".to_string(),
+                ]);
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount
+                && let Some(wsl_sh) = windows_path_to_wsl(sh_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sh)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/shared".to_string(),
+                    if sh_mode == "rw" { "--bind" } else { "--ro-bind" }.to_string(),
+                    wsl_sh,
+                    "/shared".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SHARED_DIR".to_string(),
+                    "/shared".to_string(),
+                ]);
             }
             if let Some(ref att_host) = att_mount
                 && let Some(wsl_att) = windows_path_to_wsl(att_host)
@@ -1434,20 +1707,67 @@ fn wrap_command_for_backend_inner(
             args.extend([
                 "--dir".to_string(),
                 mount_root.clone(),
-                "--bind".to_string(),
+                if primary_rw { "--bind" } else { "--ro-bind" }.to_string(),
                 mount_root.clone(),
                 mount_root.clone(),
             ]);
             for ex in &resolved_extras {
                 if !is_broad_forbidden_extra_mount(ex) {
+                    let ex_rw = is_mount_dir_writable(
+                        ex,
+                        limits.workspace_readonly,
+                        &limits.writable_workspace_dirs,
+                    );
                     args.extend([
                         "--dir".to_string(),
                         ex.clone(),
-                        "--bind".to_string(),
+                        if ex_rw { "--bind" } else { "--ro-bind" }.to_string(),
                         ex.clone(),
                         ex.clone(),
                     ]);
                 }
+            }
+            if let Some(ref sb_host) = sandbox_mount
+                && !is_broad_forbidden_extra_mount(sb_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/sandbox".to_string(),
+                    "--bind".to_string(),
+                    sb_host.clone(),
+                    "/sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SANDBOX_DIR".to_string(),
+                    "/sandbox".to_string(),
+                ]);
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount
+                && !is_broad_forbidden_extra_mount(psb_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/parent-sandbox".to_string(),
+                    "--ro-bind".to_string(),
+                    psb_host.clone(),
+                    "/parent-sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_PARENT_SANDBOX_DIR".to_string(),
+                    "/parent-sandbox".to_string(),
+                ]);
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount
+                && !is_broad_forbidden_extra_mount(sh_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/shared".to_string(),
+                    if sh_mode == "rw" { "--bind" } else { "--ro-bind" }.to_string(),
+                    sh_host.clone(),
+                    "/shared".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SHARED_DIR".to_string(),
+                    "/shared".to_string(),
+                ]);
             }
             if let Some(ref att_host) = att_mount
                 && !is_broad_forbidden_extra_mount(att_host)
@@ -1480,13 +1800,19 @@ fn wrap_command_for_backend_inner(
                 "podman"
             };
             let safe_image = sanitize_container_image(image);
-            let pids_limit = max_processes
+            let pids_limit = limits
+                .max_processes
                 .filter(|&p| p > 0)
                 .map(|p| p.clamp(4, 4096))
                 .unwrap_or(64);
-            let mem_limit = match max_memory_mb.filter(|&m| m > 0) {
+            let mem_limit = match limits.max_memory_mb.filter(|&m| m > 0) {
                 Some(mb) => format!("{}m", mb.clamp(64, 65536)),
                 None => "1g".to_string(),
+            };
+            let primary_vol = if primary_rw {
+                format!("{mount_root}:/workspace")
+            } else {
+                format!("{mount_root}:/workspace:ro")
             };
             let mut args = vec![
                 "run".to_string(),
@@ -1505,11 +1831,42 @@ fn wrap_command_for_backend_inner(
                 "-e".to_string(),
                 "PYTHONDONTWRITEBYTECODE=1".to_string(),
                 "-v".to_string(),
-                format!("{mount_root}:/workspace"),
+                primary_vol,
             ];
             for (idx, ex) in resolved_extras.iter().enumerate() {
+                let ex_rw = is_mount_dir_writable(
+                    ex,
+                    limits.workspace_readonly,
+                    &limits.writable_workspace_dirs,
+                );
                 args.push("-v".to_string());
-                args.push(format!("{ex}:/workspaces/{}", idx + 1));
+                if ex_rw {
+                    args.push(format!("{ex}:/workspaces/{}", idx + 1));
+                } else {
+                    args.push(format!("{ex}:/workspaces/{}:ro", idx + 1));
+                }
+            }
+            if let Some(ref sb_host) = sandbox_mount {
+                args.push("-v".to_string());
+                args.push(format!("{sb_host}:/sandbox"));
+                args.push("-e".to_string());
+                args.push("HERMES_SANDBOX_DIR=/sandbox".to_string());
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount {
+                args.push("-v".to_string());
+                args.push(format!("{psb_host}:/parent-sandbox:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_PARENT_SANDBOX_DIR=/parent-sandbox".to_string());
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount {
+                args.push("-v".to_string());
+                if sh_mode == "rw" {
+                    args.push(format!("{sh_host}:/shared"));
+                } else {
+                    args.push(format!("{sh_host}:/shared:ro"));
+                }
+                args.push("-e".to_string());
+                args.push("HERMES_SHARED_DIR=/shared".to_string());
             }
             if let Some(ref att_host) = att_mount {
                 args.push("-v".to_string());
@@ -3085,14 +3442,28 @@ pub fn prepare_windows_sandbox_env_vars(
         return None;
     }
     let project_dir = limits.project_dir.as_ref()?;
+    let proj_s = project_dir.to_string_lossy();
     if !project_dir.is_dir()
-        || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
-            &project_dir.to_string_lossy(),
-        )
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&proj_s)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&proj_s)
     {
         return None;
     }
-    let sandbox_root = project_dir.join(".hermes-sandbox");
+    // Audit M5: Bei schreibgeschütztem Projektverzeichnis (`workspace_readonly=true` ohne RW-Override)
+    // darf `.hermes-sandbox` NICHT im RO-Projektordner angelegt werden — nutze stattdessen
+    // `session_sandbox_dir` oder ein privates Temp-Verzeichnis.
+    let proj_writable = is_mount_dir_writable(
+        &proj_s,
+        limits.workspace_readonly,
+        &limits.writable_workspace_dirs,
+    );
+    let sandbox_root = if proj_writable {
+        project_dir.join(".hermes-sandbox")
+    } else if let Some(sb_host) = resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref()) {
+        PathBuf::from(sb_host).join(".hermes-sandbox")
+    } else {
+        std::env::temp_dir().join("rusty-hermes-win-sandbox")
+    };
     let tmp_dir = sandbox_root.join("tmp");
     let home_dir = sandbox_root.join("home");
     let appdata_dir = sandbox_root.join("appdata");
@@ -3309,13 +3680,15 @@ mod linux_landlock {
             if !canon_proj.is_dir() {
                 return Ok(None);
             }
-            // Audit M3 + Round 2 #1 + Round 3 (Fail-Closed): Chat-Anhangsverzeichnis und dessen
-            // Überordner dürfen niemals RW-Projektziel in Landlock sein (`Err`, niemals `Ok(None)`!).
-            if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
-                &canon_proj.to_string_lossy(),
-            ) {
+            // Audit M3 + Round 2 #1 + Round 3 + v0.5.13 Audit H3 (Fail-Closed):
+            // Chat-Anhangsverzeichnisse sowie Session-Sandboxes und deren Überordner dürfen niemals
+            // als Projektziel in Landlock dienen (`Err`, niemals `Ok(None)`!).
+            let canon_proj_s = canon_proj.to_string_lossy();
+            if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&canon_proj_s)
+                || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon_proj_s)
+            {
                 return Err(
-                    "Landlock fail-closed: project_dir overlaps isolated chat attachments root"
+                    "Landlock fail-closed: project_dir overlaps isolated attachments or sandboxes root"
                         .to_string(),
                 );
             }
@@ -3351,11 +3724,30 @@ mod linux_landlock {
             {
                 ro_noexec_cstrs.push(cs);
             }
-            // Projektverzeichnis + temporäre Pfade lesend+schreibend; RH-A05: nur minimale /dev-Knoten
-            // (statt vollständigem `/dev`), damit kein Zugriff auf /dev/shm, /dev/mem o. Ä. entsteht.
+            // v0.5.13: Eltern-Sandbox (für Subagenten) strikt Read-Only & Non-Exec in Landlock.
+            if let Some(psb_host) =
+                super::resolve_safe_attachment_mount_dir(limits.parent_sandbox_dir.as_deref())
+                && let Ok(canon_psb) = std::fs::canonicalize(&psb_host)
+                && canon_psb.is_dir()
+                && let Ok(cs) = CString::new(canon_psb.as_os_str().as_bytes())
+            {
+                ro_noexec_cstrs.push(cs);
+            }
+            // Projektverzeichnis + Zusatz-Arbeitsverzeichnisse: RW nur wenn `!workspace_readonly`
+            // oder explizit in `writable_workspace_dirs`, ansonsten RO in Landlock!
+            // RH-A05: nur minimale /dev-Knoten (statt vollständigem `/dev`).
             let mut rw_cstrs = Vec::new();
+            let proj_rw = super::is_mount_dir_writable(
+                &canon_proj.to_string_lossy(),
+                limits.workspace_readonly,
+                &limits.writable_workspace_dirs,
+            );
             if let Ok(cs) = CString::new(canon_proj.as_os_str().as_bytes()) {
-                rw_cstrs.push(cs);
+                if proj_rw {
+                    rw_cstrs.push(cs);
+                } else {
+                    ro_cstrs.push(cs);
+                }
             }
             for extra in &limits.extra_workspace_dirs {
                 if let Ok(canon_ex) = std::fs::canonicalize(extra)
@@ -3364,9 +3756,45 @@ mod linux_landlock {
                     && !crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
                         &canon_ex.to_string_lossy(),
                     )
+                    && !crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(
+                        &canon_ex.to_string_lossy(),
+                    )
                     && let Ok(cs) = CString::new(canon_ex.as_os_str().as_bytes())
                 {
+                    let ex_rw = super::is_mount_dir_writable(
+                        &canon_ex.to_string_lossy(),
+                        limits.workspace_readonly,
+                        &limits.writable_workspace_dirs,
+                    );
+                    if ex_rw {
+                        rw_cstrs.push(cs);
+                    } else {
+                        ro_cstrs.push(cs);
+                    }
+                }
+            }
+            // v0.5.13: Eigener Session-Sandbox-Ordner immer RW in Landlock.
+            if let Some(sb_host) =
+                super::resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref())
+                && let Ok(canon_sb) = std::fs::canonicalize(&sb_host)
+                && canon_sb.is_dir()
+                && let Ok(cs) = CString::new(canon_sb.as_os_str().as_bytes())
+            {
+                rw_cstrs.push(cs);
+            }
+            // v0.5.13: Optionaler Immer-Mount (`/shared`) je nach Modus RO oder RW in Landlock.
+            if let Some((sh_host, sh_mode)) = super::resolve_safe_shared_mount_dir(
+                limits.always_mount_dir.as_deref(),
+                &limits.always_mount_mode,
+                &limits.blocked_paths,
+            ) && let Ok(canon_sh) = std::fs::canonicalize(&sh_host)
+                && canon_sh.is_dir()
+                && let Ok(cs) = CString::new(canon_sh.as_os_str().as_bytes())
+            {
+                if sh_mode == "rw" {
                     rw_cstrs.push(cs);
+                } else {
+                    ro_cstrs.push(cs);
                 }
             }
             // v0.5.8 (Audit F5): Privates `0o700`-Per-UID-Tempdir statt globalem `/tmp` & `/var/tmp`,
@@ -5485,5 +5913,86 @@ if touch /attachments/mutated.txt 2>/dev/null; then echo "ATT_WRITABLE_ERR"; exi
             "SandboxLimits::validate must reject project_dir inside attachments root even in unrestricted mode"
         );
         let _ = crate::guardrails::GuardrailConfig::remove_session_attachment_dir("default", &sid);
+    }
+
+    #[test]
+    fn v0513_container_and_bwrap_mounts_enforce_per_folder_ro_rw_sandbox_and_shared() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes-v0513-sb-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        let ex_ro = base.join("ex_ro");
+        let ex_rw = base.join("ex_rw");
+        let shared = base.join("shared");
+        for d in [&proj, &ex_ro, &ex_rw, &shared] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sid = format!("v0513-sb-{}", uuid::Uuid::new_v4().simple());
+        let sb_dir = crate::guardrails::GuardrailConfig::ensure_session_sandbox_dir("default", &sid).unwrap();
+
+        let limits_ro = SandboxLimits::default()
+            .with_workspace_readonly(true)
+            .with_extra_workspace_dirs([ex_ro.clone(), ex_rw.clone()])
+            .with_writable_workspace_dirs([ex_rw.clone()])
+            .with_session_sandbox_dir(Some(sb_dir.clone()))
+            .with_always_mount(Some(shared.clone()), "ro");
+
+        let (bin, dargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls /sandbox",
+            Some(&proj.to_string_lossy()),
+            &limits_ro,
+        )
+        .expect("docker wrap");
+        assert_eq!(bin, "docker");
+        assert!(dargs.iter().any(|a| a.ends_with(":/workspace:ro")), "primary must be :ro: {dargs:?}");
+        assert!(dargs.iter().any(|a| a.ends_with(":/workspaces/1:ro")), "ex_ro must be :ro: {dargs:?}");
+        assert!(dargs.iter().any(|a| a.ends_with(":/workspaces/2")), "ex_rw must be :rw: {dargs:?}");
+        assert!(dargs.iter().any(|a| a.ends_with(":/sandbox")), "/sandbox must be :rw: {dargs:?}");
+        assert!(dargs.iter().any(|a| a == "HERMES_SANDBOX_DIR=/sandbox"), "env HERMES_SANDBOX_DIR: {dargs:?}");
+        assert!(dargs.iter().any(|a| a.ends_with(":/shared:ro")), "/shared must be :ro: {dargs:?}");
+        assert!(dargs.iter().any(|a| a == "HERMES_SHARED_DIR=/shared"), "env HERMES_SHARED_DIR: {dargs:?}");
+
+        // Stage 1 Workspace Lease flips /workspace & /workspaces/1 to RW while keeping --network=none!
+        let limits_stage1 = limits_ro.clone().with_workspace_lease();
+        let (_, s1args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls",
+            Some(&proj.to_string_lossy()),
+            &limits_stage1,
+        )
+        .expect("stage1 docker wrap");
+        assert!(s1args.iter().any(|a| a == "--network=none"), "Stage 1 must retain --network=none");
+        assert!(s1args.iter().any(|a| a.ends_with(":/workspace")), "Stage 1 primary must be RW: {s1args:?}");
+        assert!(s1args.iter().any(|a| a.ends_with(":/workspaces/1")), "Stage 1 ex_ro must be RW: {s1args:?}");
+
+        // Bwrap uses --ro-bind for RO dirs and --bind for /sandbox & ex_rw
+        let (_, bargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Bwrap,
+            "ls",
+            Some(&proj.to_string_lossy()),
+            &limits_ro,
+        )
+        .expect("bwrap wrap");
+        assert!(bargs.windows(3).any(|w| w[0] == "--bind" && w[2] == "/sandbox"), "{bargs:?}");
+        assert!(bargs.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/shared"), "{bargs:?}");
+        assert!(bargs.iter().any(|a| a == "--ro-bind"), "{bargs:?}");
+
+        // Fail-closed: cannot mount sandboxes root or another session's sandbox dir as /workspace
+        let sb_root = crate::guardrails::GuardrailConfig::hermes_sandboxes_root_dir();
+        assert!(
+            wrap_command_for_backend_with_limits(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                "ls",
+                Some(&sb_root.to_string_lossy()),
+                &limits_ro,
+            )
+            .is_none(),
+            "sandboxes root must never be mounted as /workspace"
+        );
+
+        let _ = crate::guardrails::GuardrailConfig::remove_session_sandbox_dir("default", &sid);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

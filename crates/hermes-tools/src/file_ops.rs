@@ -6,6 +6,85 @@
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 
+/// v0.5.13 (Audit C2/H8): Öffnet eine reguläre Datei schreibend ohne Symlinks zu folgen
+/// (`O_NOFOLLOW` auf Unix + `symlink_metadata`-Prüfung auf allen Plattformen).
+/// Bei `create_new_only = true` wird `create_new(true)` atomar erzwungen (TOCTOU-sicher).
+pub fn write_file_no_symlink(
+    path: &Path,
+    data: &[u8],
+    create_new_only: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Schreibzugriff auf Symlink/Junction blockiert",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Zielpfad ist keine reguläre Datei",
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if create_new_only {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Geöffnetes Schreibziel ist keine reguläre Datei",
+        ));
+    }
+    file.write_all(data)?;
+    file.flush()
+}
+
+/// v0.5.13 (Audit H8/H10): Öffnet eine reguläre Datei lesend ohne Symlinks zu folgen
+/// (`O_NOFOLLOW` auf Unix + `symlink_metadata`-Prüfung + Handle-Regular-File-Check).
+pub fn open_file_read_no_symlink(path: &Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Lesezugriff über Symlink/Junction blockiert",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Quellpfad ist keine reguläre Datei",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Geöffnete Quelldatei ist keine reguläre Datei",
+        ));
+    }
+    Ok(file)
+}
+
 /// Verzeichnisse, die bei der Suche übersprungen werden (Build-/Abhängigkeits-Junk).
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -965,7 +1044,12 @@ mod tests {
         let mut cfg_map = std::collections::HashMap::new();
         cfg_map.insert("permissions.sandbox_mode".into(), "project".into());
         cfg_map.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
-        let guard = crate::guardrails::GuardrailConfig::from_configs(&cfg_map);
+        let ro_guard = crate::guardrails::GuardrailConfig::from_configs(&cfg_map);
+        assert!(
+            patch_file_with_guardrails("sub/app.txt", "alpha", "ALPHA", false, &ro_guard).is_err(),
+            "default RO sandbox must block workspace patch"
+        );
+        let guard = ro_guard.with_workspace_writable(true);
 
         // Relative path inside project_dir succeeds (exact + fuzzy) and leaves no temp files
         let out1 =

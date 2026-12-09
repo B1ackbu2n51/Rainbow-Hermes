@@ -53,6 +53,12 @@ for line in sys.stdin:
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KernelLimitsFingerprint {
     attachments_dir: Option<std::path::PathBuf>,
+    sandbox_dir: Option<std::path::PathBuf>,
+    parent_sandbox_dir: Option<std::path::PathBuf>,
+    shared_dir: Option<std::path::PathBuf>,
+    always_mount_mode: String,
+    workspace_readonly: bool,
+    writable_workspace_dirs: Vec<std::path::PathBuf>,
     project_dir: Option<std::path::PathBuf>,
     extra_workspace_dirs: Vec<std::path::PathBuf>,
     sandbox_mode: Option<String>,
@@ -68,9 +74,18 @@ impl KernelLimitsFingerprint {
     fn from_limits(
         limits: &crate::sandbox::SandboxLimits,
         attachments_dir: Option<std::path::PathBuf>,
+        sandbox_dir: Option<std::path::PathBuf>,
+        parent_sandbox_dir: Option<std::path::PathBuf>,
+        shared_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             attachments_dir,
+            sandbox_dir,
+            parent_sandbox_dir,
+            shared_dir,
+            always_mount_mode: limits.always_mount_mode.clone(),
+            workspace_readonly: limits.workspace_readonly,
+            writable_workspace_dirs: limits.writable_workspace_dirs.clone(),
             project_dir: limits.project_dir.clone(),
             extra_workspace_dirs: limits.extra_workspace_dirs.clone(),
             sandbox_mode: limits.sandbox_mode.clone(),
@@ -220,11 +235,32 @@ fn start_kernel_with_limits(
         let att_host = crate::sandbox::resolve_safe_attachment_mount_dir(
             limits.session_attachments_dir.as_deref(),
         );
+        let sb_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.session_sandbox_dir.as_deref(),
+        );
+        let psb_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.parent_sandbox_dir.as_deref(),
+        );
+        let sh_host = crate::sandbox::resolve_safe_shared_mount_dir(
+            limits.always_mount_dir.as_deref(),
+            &limits.always_mount_mode,
+            &limits.blocked_paths,
+        )
+        .map(|(p, _)| p);
         if let Some((_, sandbox_vars)) = crate::sandbox::prepare_windows_sandbox_env_vars(limits) {
             env_overrides.extend(sandbox_vars);
         }
         if let Some(ref att) = att_host {
             env_overrides.push(("HERMES_ATTACHMENTS_DIR".to_string(), att.clone()));
+        }
+        if let Some(ref sb) = sb_host {
+            env_overrides.push(("HERMES_SANDBOX_DIR".to_string(), sb.clone()));
+        }
+        if let Some(ref psb) = psb_host {
+            env_overrides.push(("HERMES_PARENT_SANDBOX_DIR".to_string(), psb.clone()));
+        }
+        if let Some(ref sh) = sh_host {
+            env_overrides.push(("HERMES_SHARED_DIR".to_string(), sh.clone()));
         }
         let cwd = limits
             .project_dir
@@ -265,6 +301,9 @@ fn start_kernel_with_limits(
             fingerprint: KernelLimitsFingerprint::from_limits(
                 limits,
                 att_host.map(std::path::PathBuf::from),
+                sb_host.map(std::path::PathBuf::from),
+                psb_host.map(std::path::PathBuf::from),
+                sh_host.map(std::path::PathBuf::from),
             ),
         })
     }
@@ -275,11 +314,35 @@ fn start_kernel_with_limits(
         let att_host = crate::sandbox::resolve_safe_attachment_mount_dir(
             limits.session_attachments_dir.as_deref(),
         );
+        let sb_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.session_sandbox_dir.as_deref(),
+        );
+        let psb_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.parent_sandbox_dir.as_deref(),
+        );
+        let sh_host = crate::sandbox::resolve_safe_shared_mount_dir(
+            limits.always_mount_dir.as_deref(),
+            &limits.always_mount_mode,
+            &limits.blocked_paths,
+        )
+        .map(|(p, _)| p);
         cmd.env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
-            .env_remove("HERMES_ATTACHMENTS_DIR");
+            .env_remove("HERMES_ATTACHMENTS_DIR")
+            .env_remove("HERMES_SANDBOX_DIR")
+            .env_remove("HERMES_PARENT_SANDBOX_DIR")
+            .env_remove("HERMES_SHARED_DIR");
         if let Some(ref att) = att_host {
             cmd.env("HERMES_ATTACHMENTS_DIR", att);
+        }
+        if let Some(ref sb) = sb_host {
+            cmd.env("HERMES_SANDBOX_DIR", sb);
+        }
+        if let Some(ref psb) = psb_host {
+            cmd.env("HERMES_PARENT_SANDBOX_DIR", psb);
+        }
+        if let Some(ref sh) = sh_host {
+            cmd.env("HERMES_SHARED_DIR", sh);
         }
         crate::sanitize_child_env(&mut cmd);
         crate::sandbox::configure_unix_process_group(&mut cmd, limits);
@@ -325,6 +388,9 @@ fn start_kernel_with_limits(
             fingerprint: KernelLimitsFingerprint::from_limits(
                 limits,
                 att_host.map(std::path::PathBuf::from),
+                sb_host.map(std::path::PathBuf::from),
+                psb_host.map(std::path::PathBuf::from),
+                sh_host.map(std::path::PathBuf::from),
             ),
             _job_guard: job_guard,
         })
@@ -357,7 +423,27 @@ async fn ensure_kernel_for_session_with_limits(
         limits.session_attachments_dir.as_deref(),
     )
     .map(std::path::PathBuf::from);
-    let desired_fp = KernelLimitsFingerprint::from_limits(limits, desired_att);
+    let desired_sb = crate::sandbox::resolve_safe_attachment_mount_dir(
+        limits.session_sandbox_dir.as_deref(),
+    )
+    .map(std::path::PathBuf::from);
+    let desired_psb = crate::sandbox::resolve_safe_attachment_mount_dir(
+        limits.parent_sandbox_dir.as_deref(),
+    )
+    .map(std::path::PathBuf::from);
+    let desired_sh = crate::sandbox::resolve_safe_shared_mount_dir(
+        limits.always_mount_dir.as_deref(),
+        &limits.always_mount_mode,
+        &limits.blocked_paths,
+    )
+    .map(|(p, _)| std::path::PathBuf::from(p));
+    let desired_fp = KernelLimitsFingerprint::from_limits(
+        limits,
+        desired_att,
+        desired_sb,
+        desired_psb,
+        desired_sh,
+    );
     let needs_restart = match guard.as_mut() {
         Some(s) => !kernel_alive(s) || s.fingerprint != desired_fp,
         None => true,

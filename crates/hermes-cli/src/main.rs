@@ -1467,6 +1467,10 @@ pub(crate) fn cmd_sessions(db: &StateDb, action: SessionsAction) -> Result<()> {
                     &profile_name,
                     &id,
                 );
+                let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir(
+                    &profile_name,
+                    &id,
+                );
             }
             println!("{} Session gelöscht: {}", "✔".green(), id.bold());
         }

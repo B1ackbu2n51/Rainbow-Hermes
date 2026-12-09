@@ -1596,11 +1596,51 @@ static APPROVED_PATTERNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, H
 /// Phase 4 / v0.5.7: Maximale Laufzeit eines In-Memory Session-Live-Leases (720 Minuten = 12 h, frei wählbar 1–720 Min.).
 pub const MAX_LIVE_LEASE_MINUTES: u64 = 720;
 
+/// v0.5.13: Zweistufiger Session-Lease-Umfang (Fail-Closed: unbekannte Werte → `Workspace`).
+/// - `Workspace` (Stufe 1): Öffnet ausschließlich konfigurierte Projekt-/Arbeitsverzeichnisse zum
+///   Schreiben (`rw`), behält aber Container-/Namespace-/Pfad-Isolation für den Rest des PCs bei.
+/// - `FullHost` (Stufe 2): Voller Live-PC-Lease (direkter Host + `sandbox_mode=unrestricted`,
+///   abzgl. `blocked_paths`, `/attachments:ro`, fremde `/sandboxes`, Destruktiv-/Credential-Schutz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseScope {
+    Workspace,
+    FullHost,
+}
+
+impl LeaseScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::FullHost => "full_host",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace" | "workspaces" | "stage1" | "dirs" => Some(Self::Workspace),
+            "full_host" | "full" | "live_host" | "host" | "stage2" => Some(Self::FullHost),
+            _ => None,
+        }
+    }
+}
+
+/// v0.5.13: Parst den optionalen Sandbox-Freigabemodus (`security.sandbox_approval_mode`).
+/// `"inherit"` oder leer → `None` (übernimmt `security.approval_mode`).
+pub fn parse_sandbox_approval_mode(raw: &str) -> Option<ApprovalMode> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "inherit" || trimmed == "default" {
+        return None;
+    }
+    Some(ApprovalMode::parse(&trimmed))
+}
+
 #[derive(Debug, Clone)]
 struct SessionLiveHostState {
     allow_live_requests: bool,
     lease_expires_at: Option<std::time::Instant>,
     lease_cwd: Option<String>,
+    lease_scope: LeaseScope,
 }
 
 /// Phase 4 (Zero-Trust): Ausschließlich im Speicher gehaltene Session-Live-Host-Freigaben
@@ -1616,15 +1656,19 @@ pub struct LiveLeaseStatus {
     pub remaining_secs: u64,
     pub allow_live_requests: bool,
     pub lease_cwd: Option<String>,
+    /// `"none"` | `"workspace"` (Stufe 1) | `"full_host"` (Stufe 2).
+    pub lease_scope: String,
 }
 
-/// Phase 4 (Mechanismus B): Aktiviert einen zeitlich begrenzten (1..=720 Min. / max. 12 h) In-Memory Live-Lease
-/// für die aktive Session (darf ausschließlich durch menschliche UI-Bestätigung aufgerufen werden).
-pub fn grant_live_lease(
+/// v0.5.13 (2-Stufen-Lease): Aktiviert einen zeitlich begrenzten (1..=720 Min. / max. 12 h)
+/// In-Memory Session-Lease mit explizitem Umfang (`LeaseScope::Workspace` oder `LeaseScope::FullHost`).
+/// Darf ausschließlich durch menschliche UI-Bestätigung aufgerufen werden.
+pub fn grant_live_lease_scoped(
     session_id: &str,
     duration_minutes: u64,
     allow_live_requests: bool,
     cwd: Option<String>,
+    scope: LeaseScope,
 ) -> LiveLeaseStatus {
     let clamped_mins = duration_minutes.clamp(1, MAX_LIVE_LEASE_MINUTES);
     let expires = std::time::Instant::now() + std::time::Duration::from_secs(clamped_mins * 60);
@@ -1636,6 +1680,7 @@ pub fn grant_live_lease(
             allow_live_requests,
             lease_expires_at: Some(expires),
             lease_cwd: clean_cwd.clone(),
+            lease_scope: scope,
         },
     );
     LiveLeaseStatus {
@@ -1644,7 +1689,25 @@ pub fn grant_live_lease(
         remaining_secs: clamped_mins * 60,
         allow_live_requests,
         lease_cwd: clean_cwd,
+        lease_scope: scope.as_str().to_string(),
     }
+}
+
+/// Phase 4 (Mechanismus B): Aktiviert einen zeitlich begrenzten (1..=720 Min. / max. 12 h) In-Memory Live-Lease
+/// (Stufe 2: `LeaseScope::FullHost`) für die aktive Session (darf ausschließlich durch menschliche UI-Bestätigung aufgerufen werden).
+pub fn grant_live_lease(
+    session_id: &str,
+    duration_minutes: u64,
+    allow_live_requests: bool,
+    cwd: Option<String>,
+) -> LiveLeaseStatus {
+    grant_live_lease_scoped(
+        session_id,
+        duration_minutes,
+        allow_live_requests,
+        cwd,
+        LeaseScope::FullHost,
+    )
 }
 
 /// Phase 4 (Mechanismus A): Aktiviert/deaktiviert 1-Shot Live-PC-Anfragen des Agenten pro Session.
@@ -1655,6 +1718,7 @@ pub fn set_session_live_requests(session_id: &str, allowed: bool) -> LiveLeaseSt
         allow_live_requests: false,
         lease_expires_at: None,
         lease_cwd: None,
+        lease_scope: LeaseScope::Workspace,
     });
     entry.allow_live_requests = allowed;
     drop(guard);
@@ -1688,6 +1752,11 @@ pub fn live_lease_status(session_id: &str) -> LiveLeaseStatus {
         } else {
             None
         };
+        let scope_str = if lease_active {
+            st.lease_scope.as_str().to_string()
+        } else {
+            "none".to_string()
+        };
         if !lease_active && !allow_req {
             guard.remove(&scoped);
         }
@@ -1697,6 +1766,7 @@ pub fn live_lease_status(session_id: &str) -> LiveLeaseStatus {
             remaining_secs: remaining,
             allow_live_requests: allow_req,
             lease_cwd: cwd,
+            lease_scope: scope_str,
         }
     } else {
         LiveLeaseStatus {
@@ -1705,6 +1775,7 @@ pub fn live_lease_status(session_id: &str) -> LiveLeaseStatus {
             remaining_secs: 0,
             allow_live_requests: false,
             lease_cwd: None,
+            lease_scope: "none".to_string(),
         }
     }
 }

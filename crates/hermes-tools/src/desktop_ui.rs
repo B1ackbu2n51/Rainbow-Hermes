@@ -51,19 +51,36 @@ const SESSION_SCOPED_EVENTS: [&str; 1] = ["message.reaction"];
 /// Upstream `desktop_ui.emit` — route `event` to the window owning the current turn.
 /// `Ok(false)` when no emitter is installed; `Err` when the sink raised (upstream Exception).
 pub fn emit(event: &str, payload: &Value) -> Result<bool, String> {
+    emit_for_session(None, event, payload)
+}
+
+/// v0.5.13 (Audit H1): Wie [`emit`], überträgt jedoch optional eine explizite `session_id`
+/// direkt aus dem Tool-Dispatch (statt auf eine nicht gesetzte Prozess-Umgebungsvariable
+/// `HERMES_UI_SESSION_ID` zu vertrauen).
+pub fn emit_for_session(
+    explicit_session_id: Option<&str>,
+    event: &str,
+    payload: &Value,
+) -> Result<bool, String> {
     let Some(emitter) = EMITTER.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return Ok(false);
     };
-    let sid = if SESSION_SCOPED_EVENTS.contains(&event) {
-        let s = session_env("HERMES_SESSION_ID");
-        if s.is_empty() {
-            session_env("HERMES_UI_SESSION_ID")
-        } else {
-            s
-        }
-    } else {
-        session_env("HERMES_UI_SESSION_ID")
-    };
+    let sid = explicit_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if SESSION_SCOPED_EVENTS.contains(&event) {
+                let s = session_env("HERMES_SESSION_ID");
+                if s.is_empty() {
+                    session_env("HERMES_UI_SESSION_ID")
+                } else {
+                    s
+                }
+            } else {
+                session_env("HERMES_UI_SESSION_ID")
+            }
+        });
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         emitter(&sid, event, payload)
     }))
@@ -110,7 +127,18 @@ pub fn emit_or_error(
     desktop_only: &str,
     result: Value,
 ) -> String {
-    match emit(event, &payload) {
+    emit_or_error_for_session(None, event, payload, fail_prefix, desktop_only, result)
+}
+
+pub fn emit_or_error_for_session(
+    explicit_session_id: Option<&str>,
+    event: &str,
+    payload: Value,
+    fail_prefix: &str,
+    desktop_only: &str,
+    result: Value,
+) -> String {
+    match emit_for_session(explicit_session_id, event, &payload) {
         Err(e) => tool_error(&format!("{fail_prefix}{e}"), None),
         Ok(true) => result.to_string(),
         Ok(false) => tool_error(desktop_only, None),
@@ -189,6 +217,16 @@ pub trait DesktopUiBridge: Send + Sync {
         count: i64,
     ) -> Result<Option<String>, String> {
         self.read_preview_pane(start, count)
+    }
+    /// v0.5.13 (Audit C1/H1): Session-gebundene `preview.read`-Variante mit voller DB- & Guardrail-Prüfung.
+    fn read_preview_pane_target_for_session(
+        &self,
+        _session_id: Option<&str>,
+        url: Option<&str>,
+        start: i64,
+        count: i64,
+    ) -> Result<Option<String>, String> {
+        self.read_preview_pane_target(url, start, count)
     }
     /// `window.read` round-trip (read_window_below).
     fn read_window_below(&self) -> Result<Option<String>, String>;
@@ -331,6 +369,13 @@ fn is_existing_directory(target: &str) -> bool {
 
 /// Upstream `preview_tool.py` — the `desktop_preview` tool: open / close / read actions.
 pub fn run_desktop_preview(args: &Value) -> String {
+    run_desktop_preview_for_session(None, args)
+}
+
+/// v0.5.13 (Audit C1/H1): Session-gebundene Variante von [`run_desktop_preview`], die `session_id`
+/// explizit an Emitter (`preview.open`/`preview.close`) und Bridge (`read_preview_pane_target_for_session`)
+/// durchreicht.
+pub fn run_desktop_preview_for_session(session_id: Option<&str>, args: &Value) -> String {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -356,7 +401,8 @@ pub fn run_desktop_preview(args: &Value) -> String {
                 );
             }
             let label = label.trim();
-            emit_or_error(
+            emit_or_error_for_session(
+                session_id,
                 "preview.open",
                 json!({ "url": target, "label": label }),
                 "Failed to open the preview pane: ",
@@ -367,7 +413,8 @@ pub fn run_desktop_preview(args: &Value) -> String {
         "close" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let target = normalize_target(url);
-            emit_or_error(
+            emit_or_error_for_session(
+                session_id,
                 "preview.close",
                 json!({ "url": target }),
                 "Failed to close the preview: ",
@@ -415,7 +462,12 @@ pub fn run_desktop_preview(args: &Value) -> String {
                 .and_then(|v| v.as_str())
                 .map(normalize_target)
                 .filter(|s| !s.is_empty());
-            match bridge.read_preview_pane_target(target_url.as_deref(), start, count) {
+            match bridge.read_preview_pane_target_for_session(
+                session_id,
+                target_url.as_deref(),
+                start,
+                count,
+            ) {
                 Ok(Some(raw)) if !raw.is_empty() => passthrough_json(&raw),
                 Ok(_) => tool_error(ERRS.3, None),
                 Err(e) => tool_error(&format!("{}{e}", ERRS.2), None),

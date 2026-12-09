@@ -15,10 +15,10 @@ Two invariants shape every design decision:
 
 ## Contribution rubric
 
-**Wanted:** real bug fixes (repro on `main`, exact file/line, whole class incl. REST/JSON-RPC/SSE paths); edge integrations wired into Settings/Capabilities; modular crate/JS refactors; extending shared helpers; behaviour tests (`cargo test` + `ui_controllers_test.mjs`) against isolated temp DBs.
-**Rejected:** no-op hooks; env vars for non-secret config (`.env`/Vault = secrets only; config = SQLite `configs`); new core tools when `terminal_exec`/`fs_*` or a skill suffices; security "fixes" breaking features; telemetry; change-detector tests; dead `SETTINGS_SECTIONS` keys.
+**Wanted:** real bug fixes (repro on `main`, exact file/line, whole class incl. REST/RPC/SSE); edge integrations wired into Settings/Capabilities; modular crate/JS refactors; shared helpers; tests (`cargo test` + `ui_controllers_test.mjs`) on temp DBs.
+**Rejected:** no-op hooks; env vars for non-secret config (`.env`/Vault = secrets; config = SQLite); new core tools when `terminal_exec`/`fs_*` or a skill suffices; security "fixes" breaking features; telemetry; change-detector tests; dead `SETTINGS_SECTIONS` keys.
 **Before calling it a bug,** check intent (`git log -p -S "<symbol>"`); profile isolation under `%LOCALAPPDATA%\rusty-hermes\profiles\<name>\` is deliberate.
-**Security:** `GuardrailConfig` (`crates/hermes-tools/src/guardrails.rs`) and `approval.rs` govern command/path/URL rules and approvals (`smart`/`auto`/`manual`) across main turns and subagents.
+**Security:** `GuardrailConfig` (`crates/hermes-tools/src/guardrails.rs`) and `approval.rs` govern command/path/URL rules, RO-default workspaces + `/sandbox:rw` + optional `/shared`, 2-stage leases (`workspace` / `full_host`), and 2-zone approvals (`smart`/`auto`/`manual` + `sandbox_approval_mode`) across main turns and subagents.
 **Footprint ladder:** extend existing code → CLI + skill → toolset-gated tool → plugin → MCP server → new core tool.
 
 ## Development Environment
@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,832` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,836` tests, `0` macros), `hermes-dev-tools security-report`, agent/gateway security & soak suites, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 
@@ -44,7 +44,7 @@ Hermes_rust/
 │   ├── hermes-agent/          # AgentLoop, turn_loop, untrusted_shield, prompt_guard (PG2 86M/22M), tool_dispatch/, prompt, approval, compression, moa, goals, loop_guard, alignment, test_controller, soak_harness, command_registry, native_plugins, eval_batch, rl_env
 │   ├── hermes-gateway/        # Axum gateway_server/* (loopback auth), desktop_bridge, rpc/, acp_server, mcp_server, skills_hub, updater (+nix), i18n, dashboard_api, local_models/, bots_and_cron
 │   ├── hermes-state/          # StateDb WAL+FTS5, TASK_PROFILE_DB, configs, secrets (DPAPI/AEAD), runtime_log, swapped, ledger
-│   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker + Dockerfile.sandbox + /attachments:ro), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
+│   ├── hermes-tools/          # ToolExecutor, guardrails (+cred-store), sandbox (Landlock/Win32 Job+RestrictedToken/WslBwrap/bwrap/docker + Dockerfile.sandbox + /sandbox:rw + /attachments:ro + /shared), toolsets (59), tool_call_parser, browser*, remote_env, computer_use, audio/vision, kanban
 │   ├── hermes-providers/      # protocols (Chat/Responses/Anthropic/Gemini/Bedrock/Vertex), catalog (40), discovery, schema_sanitizer
 │   ├── hermes-platforms/      # 16 native adapters (telegram, discord, slack, matrix, signal, email, whatsapp*, teams, gchat, irc, line, mattermost, ntfy, bb, simplex)
 │   ├── hermes-plugins/, hermes-skills/, hermes-auth/, hermes-pm/  # native_plugins, skills_guard, resolver/termux
@@ -55,7 +55,7 @@ Hermes_rust/
 └── default-state/             # Clean repo template state (never commit runtime DB dirt)
 ```
 
-**User state:** `%LOCALAPPDATA%\rusty-hermes\` (`hermes.db` / `profiles/<name>/hermes.db`, `attachments/<prof>/<sess>/` RO outside `scratch/`, `.env`, `skills/`, `SOUL.md`, `MEMORY.md`, `USER.md`, `spawn-ledger.json`), via `StateDb::state_root_dir()`, `profiles_root()`, `primary_skills_dir()`.
+**User state:** `%LOCALAPPDATA%\rusty-hermes\` (`hermes.db`, `profiles/<name>/hermes.db`, `sandboxes/<prof>/<sess>/` RW & `attachments/<prof>/<sess>/` RO outside `scratch/`, `.env`, `skills/`, `SOUL.md`, `MEMORY.md`, `USER.md`, `spawn-ledger.json`), via `StateDb::state_root_dir()`, `profiles_root()`, `primary_skills_dir()`.
 
 ### Crate + sibling module layout
 
@@ -70,10 +70,10 @@ Each crate exposes public entry points in `lib.rs` and splits domain logic into 
 - **No defensive clutter:** no dead flags, no silent error swallowing, no unconsumed settings; every `SETTINGS_SECTIONS` key (`index.html`) needs a Rust/JS consumer.
 - **Never infer gateway process identity from argv alone:** verify via `spawn-ledger.json` (`crates/hermes-state/src/ledger.rs`, PID + port + identity).
 - **Never hardcode `~/.hermes` or `%LOCALAPPDATA%\rusty-hermes`:** use `StateDb::state_root_dir()`, `profiles_root()`, `profile_db_path(...)`, `primary_skills_dir()`.
-- **One process serves many profiles (`TASK_PROFILE_DB`):** any `tokio::spawn`, `TurnJob`, `DelegationJob`, or background watcher outside the synchronous request stack MUST capture `hermes_state::current_scoped_profile_db().unwrap_or_else(|| Arc::clone(&db))` and wrap its future in `hermes_state::scope_profile_db(profile_db, async move { ... })`. Unscoped spawns silently leak into the default profile DB.
-- **Per-session turn serialization (`TurnGate`):** every chat entrypoint (`/api/chat`, `/api/sessions/{id}/chat/stream`, JSON-RPC `chat.send`/`turn.start`) must acquire `state.turn_gate.acquire_session(&session_id).await` or `try_mark_running`. Concurrent follow-ups belong in `HermesQueuePanel` (`queue-panel.js`).
+- **One process serves many profiles (`TASK_PROFILE_DB`):** any `tokio::spawn`, `TurnJob`, `DelegationJob`, or background watcher outside the request stack MUST capture `current_scoped_profile_db().unwrap_or_else(|| Arc::clone(&db))` and wrap its future in `scope_profile_db(profile_db, async move { ... })`. Unscoped spawns leak into the default DB.
+- **Per-session turn serialization (`TurnGate`):** every chat entrypoint (`/api/chat`, `/api/sessions/{id}/chat/stream`, RPC `chat.send`/`turn.start`) must acquire `state.turn_gate.acquire_session(&session_id).await` or `try_mark_running`. Follow-ups belong in `HermesQueuePanel` (`queue-panel.js`).
 - **Cargo & JS discipline:** pin shared deps in root `Cargo.toml`; keep `Cargo.lock` synced; preserve dual-mode UMD + static-guard hooks tested by `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
-- **Commits & cleanliness:** ignore runtime DBs (`default-state/*.db*`), `old_dont_use/`, `_junk_*/`, and `graphify-out/cache/`; run all tests + `.\build.ps1` before staging with `git add` and inspecting `git status --short`.
+- **Commits & cleanliness:** ignore `default-state/*.db*`, `old_dont_use/`, `_junk_*/`, `graphify-out/cache/`; run all tests + `.\build.ps1` before staging and checking `git status --short`.
 
 ## Routing Table — working in X → read X
 

@@ -584,6 +584,10 @@ pub async fn session_delete_handler(
                     &profile_name,
                     &id,
                 );
+                let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir(
+                    &profile_name,
+                    &id,
+                );
             }
             (StatusCode::OK, Json(json!({ "ok": true, "deleted": id })))
         }

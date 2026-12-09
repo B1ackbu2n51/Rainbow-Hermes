@@ -6,8 +6,8 @@ use axum::{
 };
 use serde_json::json;
 use super::types::{
-    DirQuery, ExecRequest, FileQuery, FileWriteRequest, PickFolderRequest, SetCwdRequest,
-    SetSessionCwdRequest, WorkspacesUpdateRequest,
+    DirQuery, ExecRequest, FileQuery, FileWriteRequest, PickFolderRequest, SandboxPromoteRequest,
+    SetCwdRequest, SetSessionCwdRequest, WorkspacesUpdateRequest,
 };
 
 impl GatewayServer {
@@ -150,16 +150,48 @@ impl GatewayServer {
         State(state): State<AppState>,
         Query(query): Query<FileQuery>,
     ) -> Json<serde_json::Value> {
-        let raw_path = if query.path.trim().to_ascii_lowercase().starts_with("file:") {
-            hermes_tools::desktop_ui::local_fs_path(&query.path)
-                .unwrap_or_else(|| std::path::PathBuf::from(&query.path))
-        } else {
-            std::path::PathBuf::from(&query.path)
-        };
-        let resolved_path = if raw_path.is_absolute() || crate::is_unsafe_unc_or_device_path(&raw_path) {
-            raw_path
-        } else {
-            std::path::PathBuf::from(Self::effective_global_cwd_and_extras(&state).0).join(raw_path)
+        let db_cur = state.db.current();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let profile_name = db_cur.profile_name();
+        let sess_id_clean = query
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sess_cwd = sess_id_clean
+            .and_then(|sid| db_cur.get_session_cwd(sid).ok().flatten())
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let mut guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_workspace(sess_cwd.as_deref());
+        if let Some(sid) = sess_id_clean {
+            let own_att = hermes_tools::GuardrailConfig::session_attachment_dir(&profile_name, sid);
+            let own_sb = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, sid);
+            guardrails = guardrails
+                .with_session_attachments_dir(own_att.to_str())
+                .with_session_sandbox_dir(own_sb.to_str());
+        }
+        let raw_trimmed = query.path.trim();
+        let resolved_path = match guardrails.resolve_virtual_path(raw_trimmed, false) {
+            Ok(Some(virt_real)) => virt_real,
+            Ok(None) => {
+                let raw_path = if raw_trimmed.to_ascii_lowercase().starts_with("file:") {
+                    hermes_tools::desktop_ui::local_fs_path(raw_trimmed)
+                        .unwrap_or_else(|| std::path::PathBuf::from(raw_trimmed))
+                } else {
+                    std::path::PathBuf::from(raw_trimmed)
+                };
+                if raw_path.is_absolute() || crate::is_unsafe_unc_or_device_path(&raw_path) {
+                    raw_path
+                } else {
+                    let base = sess_cwd
+                        .clone()
+                        .unwrap_or_else(|| Self::effective_global_cwd_and_extras(&state).0);
+                    std::path::PathBuf::from(base).join(raw_path)
+                }
+            }
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": e }));
+            }
         };
         if crate::is_unsafe_unc_or_device_path(&resolved_path) {
             return Json(json!({
@@ -167,8 +199,6 @@ impl GatewayServer {
                 "error": format!("UNC-/Device-Pfad nicht erlaubt: {}", resolved_path.display())
             }));
         }
-        let configs = state.db.get_all_configs().unwrap_or_default();
-        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let resolved_str = resolved_path.to_string_lossy();
         let canon_blocked = std::fs::canonicalize(&resolved_path).ok().is_some_and(|cp| {
             let s = cp.to_string_lossy();
@@ -181,9 +211,37 @@ impl GatewayServer {
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", resolved_str)
             }));
         }
-        // H-01: Bounded Read (max. 1 MB + 4 Bytes für saubere UTF-8-Grenze statt unbegrenztem read_to_string)
+        // Audit H10: Konsistente Guardrail-Prüfung (`read_allowed`) + Symlink-Abwehr für ALLE Pfade
+        // inkl. roher Sandbox-/Attachment-Pfade und O_NOFOLLOW-Dateilesung.
+        if let Err(e) = guardrails.read_allowed(&resolved_str) {
+            return Json(json!({ "ok": false, "error": e }));
+        }
+        for root in [
+            guardrails.session_sandbox_dir.as_deref(),
+            guardrails.parent_sandbox_dir.as_deref(),
+            guardrails.session_attachments_dir.as_deref(),
+            guardrails.parent_attachments_dir.as_deref(),
+            guardrails.always_mount_dir.as_deref(),
+            guardrails.project_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(guardrails.extra_workspace_dirs.iter().map(String::as_str))
+        {
+            if hermes_tools::GuardrailConfig::path_within_root(
+                &hermes_tools::GuardrailConfig::normalize_path(&resolved_str),
+                &hermes_tools::GuardrailConfig::normalize_path(root),
+            ) && hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(&resolved_str, root)
+            {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Symlink-Ausbruch blockiert: {}", resolved_str)
+                }));
+            }
+        }
+        // H-01 + H10: Bounded & Symlink-geschütztes Read (max. 1 MB + 4 Bytes für saubere UTF-8-Grenze)
         const MAX_PREVIEW_BYTES: usize = 1_048_576;
-        let mut file = match std::fs::File::open(&resolved_path) {
+        let mut file = match hermes_tools::file_ops::open_file_read_no_symlink(&resolved_path) {
             Ok(f) => f,
             Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
         };
@@ -368,14 +426,29 @@ impl GatewayServer {
                 "Pfad ist gesperrt (permissions.blocked_paths): {trimmed}"
             ));
         }
+        if hermes_tools::GuardrailConfig::is_broad_forbidden_workspace_root(trimmed) {
+            return Err(format!(
+                "Breite Laufwerks- oder Systemwurzel darf nicht als Arbeitsverzeichnis oder Immer-Mount freigegeben werden: {trimmed}"
+            ));
+        }
         if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(trimmed) {
             return Err(format!(
                 "Chat-Anhangsverzeichnis (/attachments) oder ein Überordner davon darf nicht als Arbeitsverzeichnis freigegeben werden: {trimmed}"
             ));
         }
-        if !target.exists() || !target.is_dir() {
+        if hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(trimmed) {
+            return Err(format!(
+                "Session-Sandbox-Verzeichnis (/sandboxes) oder ein Überordner davon darf nicht als Arbeitsverzeichnis freigegeben werden: {trimmed}"
+            ));
+        }
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
             return Err(format!(
                 "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
+            ));
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Pfad '{trimmed}' ist ein Symlink oder kein gültiges Verzeichnis."
             ));
         }
         let canon = target
@@ -387,9 +460,19 @@ impl GatewayServer {
                 "Kanonisches Ziel ist gesperrt (permissions.blocked_paths): {trimmed}"
             ));
         }
+        if hermes_tools::GuardrailConfig::is_broad_forbidden_workspace_root(&canon) {
+            return Err(format!(
+                "Kanonisches Ziel ist eine unzulässige breite System-/Laufwerkswurzel: {trimmed}"
+            ));
+        }
         if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&canon) {
             return Err(format!(
                 "Kanonisches Ziel überlappt das isolierte Chat-Anhangsverzeichnis (/attachments): {trimmed}"
+            ));
+        }
+        if hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon) {
+            return Err(format!(
+                "Kanonisches Ziel überlappt das isolierte Session-Sandbox-Verzeichnis (/sandboxes): {trimmed}"
             ));
         }
         Ok(canon)
@@ -457,13 +540,31 @@ impl GatewayServer {
                 "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {}", e)
             }));
         }
+        // Audit Round-2 NEW-L2: Verwaiste `terminal.sandbox_writable_dirs`-Einträge bereinigen,
+        // sobald das primäre Arbeitsverzeichnis gewechselt wurde.
+        let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        let allowed_norms: Vec<String> = all_dirs
+            .iter()
+            .map(|d| {
+                hermes_tools::GuardrailConfig::canonical_or_normalized(d).to_ascii_lowercase()
+            })
+            .collect();
+        let mut pruned_writable = guardrails.sandbox_writable_dirs.clone();
+        pruned_writable.retain(|w| {
+            let wn =
+                hermes_tools::GuardrailConfig::canonical_or_normalized(w).to_ascii_lowercase();
+            allowed_norms.iter().any(|a| a == &wn)
+        });
+        if pruned_writable.len() != guardrails.sandbox_writable_dirs.len() {
+            let ser_w = serde_json::to_string(&pruned_writable).unwrap_or_else(|_| "[]".to_string());
+            let _ = state.db.set_config("terminal.sandbox_writable_dirs", &ser_w);
+        }
         Self::record_workspace_audit(
             &state,
             None,
             "cwd_set",
             &format!("Globales Arbeitsverzeichnis gesetzt: {canon}"),
         );
-        let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
         let _ = state.event_bus.send(
             json!({
                 "type": "cwd_changed",
@@ -483,28 +584,38 @@ impl GatewayServer {
         }))
     }
 
-    /// v0.5.7: `GET /api/system/workspaces` — Primäres + alle allgemein freigegebenen Arbeitsverzeichnisse.
+    /// v0.5.7 + v0.5.13: `GET /api/system/workspaces` — Primäres + alle allgemein freigegebenen
+    /// Arbeitsverzeichnisse inkl. Per-Ordner-Schreibrechten (Sandbox) & optionalem Immer-Mount.
     pub(super) async fn workspaces_get_handler(
         State(state): State<AppState>,
     ) -> Json<serde_json::Value> {
         let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        let configs = state.db.current().get_all_configs().unwrap_or_default();
+        let g = hermes_tools::GuardrailConfig::from_configs(&configs);
         Json(json!({
             "ok": true,
             "cwd": cwd,
             "extra_dirs": extra_dirs,
             "all_dirs": all_dirs,
+            "workspace_readonly_default": g.sandbox_workspace_readonly,
+            "writable_dirs": g.sandbox_writable_dirs,
+            "always_mount_dir": g.always_mount_dir,
+            "always_mount_mode": g.always_mount_mode,
         }))
     }
 
-    /// v0.5.7: `POST /api/system/workspaces` — Mehrfachauswahl allgemeiner Arbeitsverzeichnisse
-    /// (add / remove / set / set_primary), strikt gegen `blocked_paths`, UNC/Device & `is_dir()` validiert.
+    /// v0.5.7 + v0.5.13: `POST /api/system/workspaces` — Mehrfachauswahl allgemeiner Arbeitsverzeichnisse
+    /// (`add` / `remove` / `set` / `set_primary` / `set_writable` / `set_always_mount`),
+    /// strikt gegen `blocked_paths`, UNC/Device, Symlinks & `is_dir()` validiert.
     pub(super) async fn workspaces_update_handler(
         State(state): State<AppState>,
         Json(req): Json<WorkspacesUpdateRequest>,
     ) -> Json<serde_json::Value> {
-        let configs = state.db.get_all_configs().unwrap_or_default();
+        let db_cur = state.db.current();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let (_, mut extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
+        let mut writable_dirs = guardrails.sandbox_writable_dirs.clone();
         let action = req.action.trim().to_ascii_lowercase();
 
         match action.as_str() {
@@ -540,6 +651,12 @@ impl GatewayServer {
                     hermes_tools::GuardrailConfig::normalize_path(d).to_ascii_lowercase()
                         != target_norm
                 });
+                writable_dirs.retain(|d| {
+                    hermes_tools::GuardrailConfig::normalize_path(d).to_ascii_lowercase()
+                        != target_norm
+                });
+                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
+                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
             }
             "set" => {
                 let list = req.paths.unwrap_or_default();
@@ -554,6 +671,22 @@ impl GatewayServer {
                     }
                 }
                 extra_dirs = next;
+                // Audit H5: Entfernte Verzeichnisse auch aus `terminal.sandbox_writable_dirs` bereinigen.
+                let (cur_cwd, _, _) = Self::effective_global_cwd_and_extras(&state);
+                let allowed_norms: Vec<String> = std::iter::once(cur_cwd)
+                    .chain(extra_dirs.iter().cloned())
+                    .map(|d| {
+                        hermes_tools::GuardrailConfig::canonical_or_normalized(&d)
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                writable_dirs.retain(|w| {
+                    let wn = hermes_tools::GuardrailConfig::canonical_or_normalized(w)
+                        .to_ascii_lowercase();
+                    allowed_norms.iter().any(|a| a == &wn)
+                });
+                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
+                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
             }
             "set_primary" => {
                 let raw = req.path.as_deref().unwrap_or("");
@@ -562,34 +695,149 @@ impl GatewayServer {
                     Err(e) => return Json(json!({ "ok": false, "error": e })),
                 };
                 // v0.5.8 (V-01): Kein prozessglobales `set_current_dir`; atomar in StateDb persistieren.
-                if let Err(e) = state.db.set_config("terminal.cwd", &canon) {
+                if let Err(e) = db_cur.set_config("terminal.cwd", &canon) {
                     return Json(json!({
                         "ok": false,
                         "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {e}")
                     }));
                 }
+                // Audit Round-2 NEW-L2: Verwaiste `sandbox_writable_dirs` nach Primärwechsel bereinigen.
+                let allowed_norms: Vec<String> = std::iter::once(canon)
+                    .chain(extra_dirs.iter().cloned())
+                    .map(|d| {
+                        hermes_tools::GuardrailConfig::canonical_or_normalized(&d)
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                writable_dirs.retain(|w| {
+                    let wn = hermes_tools::GuardrailConfig::canonical_or_normalized(w)
+                        .to_ascii_lowercase();
+                    allowed_norms.iter().any(|a| a == &wn)
+                });
+                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
+                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
+            }
+            "set_writable" => {
+                let raw = req.path.as_deref().unwrap_or("");
+                let canon = match Self::validate_workspace_dir_candidate(&guardrails, raw) {
+                    Ok(c) => c,
+                    Err(e) => return Json(json!({ "ok": false, "error": e })),
+                };
+                let make_writable = req.writable.unwrap_or(false);
+                let canon_norm =
+                    hermes_tools::GuardrailConfig::canonical_or_normalized(&canon)
+                        .to_ascii_lowercase();
+                // Audit H5: `set_writable(true)` darf NUR bereits konfigurierte Arbeitsverzeichnisse
+                // (`terminal.cwd` oder `terminal.workspace_dirs`) schreibbar schalten — niemals beliebige Pfade!
+                if make_writable {
+                    let (_, _, all_configured) = Self::effective_global_cwd_and_extras(&state);
+                    let is_configured = all_configured.iter().any(|d| {
+                        hermes_tools::GuardrailConfig::canonical_or_normalized(d)
+                            .to_ascii_lowercase()
+                            == canon_norm
+                    });
+                    if !is_configured {
+                        return Json(json!({
+                            "ok": false,
+                            "error": "Schreibrecht in der Sandbox kann nur für bereits konfigurierte Arbeitsverzeichnisse aktiviert werden."
+                        }));
+                    }
+                }
+                writable_dirs.retain(|d| {
+                    hermes_tools::GuardrailConfig::canonical_or_normalized(d)
+                        .to_ascii_lowercase()
+                        != canon_norm
+                });
+                if make_writable {
+                    writable_dirs.push(canon);
+                }
+                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
+                if let Err(e) = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w) {
+                    return Json(json!({
+                        "ok": false,
+                        "error": format!("Konnte Sandbox-Schreibrechte nicht speichern: {e}")
+                    }));
+                }
+            }
+            "set_always_mount" => {
+                let mode = hermes_tools::guardrails::parse_always_mount_mode(
+                    req.mode.as_deref().unwrap_or("off"),
+                );
+                if mode == "off" {
+                    let _ = db_cur.set_config("terminal.sandbox_always_mount_mode", "off");
+                    if let Some(p) = req.path.as_deref().map(str::trim)
+                        && p.is_empty()
+                    {
+                        let _ = db_cur.set_config("terminal.sandbox_always_mount_dir", "");
+                    }
+                } else {
+                    let raw = req
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(guardrails.always_mount_dir.as_deref())
+                        .unwrap_or("");
+                    if raw.is_empty() {
+                        return Json(json!({
+                            "ok": false,
+                            "error": "Bitte zuerst ein Verzeichnis für den Immer-Mount wählen."
+                        }));
+                    }
+                    let canon = match Self::validate_workspace_dir_candidate(&guardrails, raw) {
+                        Ok(c) => c,
+                        Err(e) => return Json(json!({ "ok": false, "error": e })),
+                    };
+                    if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&canon)
+                        || hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon)
+                    {
+                        return Json(json!({
+                            "ok": false,
+                            "error": "Immer-Mount darf nicht mit /attachments oder /sandboxes überlappen."
+                        }));
+                    }
+                    if let Err(e) = db_cur.set_configs_atomic(&[
+                        ("terminal.sandbox_always_mount_dir", canon.as_str()),
+                        ("terminal.sandbox_always_mount_mode", mode),
+                    ]) {
+                        return Json(json!({
+                            "ok": false,
+                            "error": format!("Konnte Immer-Mount nicht speichern: {e}")
+                        }));
+                    }
+                }
             }
             other => {
                 return Json(json!({
                     "ok": false,
-                    "error": format!("Unbekannte Aktion '{other}' (erlaubt: add, remove, set, set_primary).")
+                    "error": format!("Unbekannte Aktion '{other}' (erlaubt: add, remove, set, set_primary, set_writable, set_always_mount).")
                 }));
             }
         }
 
-        let serialized = serde_json::to_string(&extra_dirs).unwrap_or_else(|_| "[]".to_string());
-        if let Err(e) = state.db.set_config("terminal.workspace_dirs", &serialized) {
-            return Json(json!({
-                "ok": false,
-                "error": format!("Konnte Arbeitsverzeichnisse nicht speichern: {e}")
-            }));
+        if matches!(action.as_str(), "add" | "remove" | "set") {
+            let serialized = serde_json::to_string(&extra_dirs).unwrap_or_else(|_| "[]".to_string());
+            if let Err(e) = db_cur.set_config("terminal.workspace_dirs", &serialized) {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Konnte Arbeitsverzeichnisse nicht speichern: {e}")
+                }));
+            }
         }
         let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+        let refreshed_cfg = db_cur.get_all_configs().unwrap_or_default();
+        let refreshed_g = hermes_tools::GuardrailConfig::from_configs(&refreshed_cfg);
         Self::record_workspace_audit(
             &state,
             None,
             &format!("workspaces_{action}"),
-            &format!("cwd={cwd}; extra_dirs={}", extra_dirs.join(", ")),
+            &format!(
+                "cwd={cwd}; extra_dirs={}; writable_dirs={}; always_mount={}({})",
+                extra_dirs.join(", "),
+                refreshed_g.sandbox_writable_dirs.join(", "),
+                refreshed_g.always_mount_dir.as_deref().unwrap_or(""),
+                refreshed_g.always_mount_mode
+            ),
         );
         let _ = state.event_bus.send(
             json!({
@@ -597,6 +845,10 @@ impl GatewayServer {
                 "cwd": cwd,
                 "extra_dirs": extra_dirs,
                 "all_dirs": all_dirs,
+                "workspace_readonly_default": refreshed_g.sandbox_workspace_readonly,
+                "writable_dirs": refreshed_g.sandbox_writable_dirs,
+                "always_mount_dir": refreshed_g.always_mount_dir,
+                "always_mount_mode": refreshed_g.always_mount_mode,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             })
             .to_string(),
@@ -606,7 +858,375 @@ impl GatewayServer {
             "cwd": cwd,
             "extra_dirs": extra_dirs,
             "all_dirs": all_dirs,
+            "workspace_readonly_default": refreshed_g.sandbox_workspace_readonly,
+            "writable_dirs": refreshed_g.sandbox_writable_dirs,
+            "always_mount_dir": refreshed_g.always_mount_dir,
+            "always_mount_mode": refreshed_g.always_mount_mode,
         }))
+    }
+
+    /// v0.5.13: `GET /api/sessions/{id}/sandbox-files` — Listet alle Dateien im isolierten
+    /// Session-Sandbox-Ordner (`/sandbox`) für direkte Iframe-Vorschau, Download & Übernahme.
+    pub(super) async fn session_sandbox_files_list_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+    ) -> Json<serde_json::Value> {
+        let db_cur = state.db.current();
+        let profile_name = db_cur.profile_name();
+        let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
+        let mut files: Vec<serde_json::Value> = Vec::new();
+        if let Ok(meta) = std::fs::symlink_metadata(&sb_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            fn walk_sandbox(
+                base: &std::path::Path,
+                cur: &std::path::Path,
+                depth: usize,
+                out: &mut Vec<serde_json::Value>,
+            ) {
+                const MAX_FILES: usize = 200;
+                if depth > 4 || out.len() >= MAX_FILES {
+                    return;
+                }
+                let Ok(rd) = std::fs::read_dir(cur) else {
+                    return;
+                };
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    if out.len() >= MAX_FILES {
+                        break;
+                    }
+                    let p = entry.path();
+                    let Ok(m) = std::fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if m.file_type().is_symlink() {
+                        continue;
+                    }
+                    if m.is_dir() {
+                        walk_sandbox(base, &p, depth + 1, out);
+                    } else if m.is_file()
+                        && let Ok(rel) = p.strip_prefix(base)
+                    {
+                        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&rel_slash)
+                            .to_string();
+                        let ext = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let previewable = matches!(
+                            ext.as_str(),
+                            "html"
+                                | "htm"
+                                | "svg"
+                                | "md"
+                                | "markdown"
+                                | "mmd"
+                                | "mermaid"
+                                | "json"
+                                | "js"
+                                | "mjs"
+                                | "ts"
+                                | "css"
+                                | "txt"
+                                | "csv"
+                                | "xml"
+                                | "yaml"
+                                | "yml"
+                                | "py"
+                                | "rs"
+                                | "sh"
+                                | "ps1"
+                                | "sql"
+                                | "toml"
+                        );
+                        let mtime_ms = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        out.push(json!({
+                            "name": name,
+                            "rel_path": rel_slash,
+                            "virtual_path": format!("/sandbox/{rel_slash}"),
+                            "size": m.len(),
+                            "ext": ext,
+                            "mtime_ms": mtime_ms,
+                            "previewable": previewable,
+                        }));
+                    }
+                }
+            }
+            walk_sandbox(&sb_dir, &sb_dir, 0, &mut files);
+            files.sort_by(|a, b| {
+                b["mtime_ms"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["mtime_ms"].as_u64().unwrap_or(0))
+            });
+        }
+        Json(json!({
+            "ok": true,
+            "session_id": session_id,
+            "sandbox_dir": sb_dir.to_string_lossy(),
+            "files": files,
+        }))
+    }
+
+    /// v0.5.13: `POST /api/sessions/{id}/sandbox-files/promote` — Kopiert eine vom Nutzer geprüfte
+    /// Datei bewusst aus `/sandbox/<rel>` in das aktive Projektverzeichnis der Session (strict
+    /// Traversal-, Symlink-, `blocked_paths`- & Overwrite-Schutz + Audit-Log).
+    pub(super) async fn session_sandbox_files_promote_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(req): Json<SandboxPromoteRequest>,
+    ) -> Json<serde_json::Value> {
+        if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+            return Json(json!({
+                "ok": false,
+                "error": "Externe Protokoll- und Plattform-Sessions dürfen keine Sandbox-Dateien ins Host-Projekt übernehmen."
+            }));
+        }
+        let db_cur = state.db.current();
+        let profile_name = db_cur.profile_name();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let sess_cwd = db_cur
+            .get_session_cwd(&session_id)
+            .ok()
+            .flatten()
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let target_project = sess_cwd
+            .clone()
+            .unwrap_or_else(|| Self::effective_global_cwd_and_extras(&state).0);
+        let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_workspace(Some(&target_project))
+            .with_session_sandbox_dir(sb_dir.to_str());
+
+        let clean_rel = req
+            .rel_path
+            .trim()
+            .trim_start_matches("/sandbox/")
+            .trim_start_matches("\\sandbox\\")
+            .trim_start_matches(['/', '\\']);
+        if clean_rel.is_empty() {
+            return Json(json!({ "ok": false, "error": "rel_path darf nicht leer sein." }));
+        }
+        let src_path = match guardrails
+            .resolve_virtual_sandbox_path(&format!("/sandbox/{clean_rel}"), false)
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Json(json!({ "ok": false, "error": "Ungültiger Sandbox-Dateipfad." }));
+            }
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        };
+        const MAX_PROMOTE_BYTES: u64 = 32 * 1024 * 1024;
+        // Audit H8: Quell-Handle symlinksicher (O_NOFOLLOW) öffnen und gebunden lesen (kein Größen-/Symlink-TOCTOU).
+        let mut src_file = match hermes_tools::file_ops::open_file_read_no_symlink(&src_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Sandbox-Datei nicht gefunden oder kein reguläres, symlink-freies File."
+                }));
+            }
+        };
+        let mut promoted_bytes: Vec<u8> = Vec::new();
+        {
+            use std::io::Read;
+            if let Err(e) = src_file
+                .by_ref()
+                .take(MAX_PROMOTE_BYTES + 1)
+                .read_to_end(&mut promoted_bytes)
+            {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Sandbox-Datei konnte nicht gelesen werden: {e}")
+                }));
+            }
+        }
+        if promoted_bytes.len() as u64 > MAX_PROMOTE_BYTES {
+            return Json(json!({
+                "ok": false,
+                "error": "Sandbox-Datei überschreitet das Übernahme-Limit von 32 MiB."
+            }));
+        }
+
+        let target_rel_raw = req
+            .target_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(clean_rel);
+        if target_rel_raw.contains(['\0', '\r', '\n', ':'])
+            || target_rel_raw.starts_with(['/', '\\'])
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "Zielpfad muss ein sicherer relativer Pfad im Projektverzeichnis sein."
+            }));
+        }
+        let mut dest_segments: Vec<&str> = Vec::new();
+        for seg in target_rel_raw.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Pfad-Traversal ('..') im Zielpfad blockiert."
+                }));
+            }
+            // Audit H8: Windows-Trailing-Dot/Space (`.env.` → `.env`) und reservierte DOS-Gerätenamen blockieren!
+            if seg.ends_with('.') || seg.ends_with(' ') {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Zielpfad-Segment mit abschließendem Punkt/Leerzeichen blockiert: '{seg}'")
+                }));
+            }
+            let stem = seg.split('.').next().unwrap_or(seg).trim().to_ascii_uppercase();
+            if matches!(
+                stem.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Reservierter Gerätename im Zielpfad blockiert: '{seg}'")
+                }));
+            }
+            dest_segments.push(seg);
+        }
+        if dest_segments.is_empty() {
+            return Json(json!({ "ok": false, "error": "Zielpfad ungültig." }));
+        }
+        let proj_root = std::path::PathBuf::from(&target_project);
+        let Ok(proj_meta) = std::fs::symlink_metadata(&proj_root) else {
+            return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis existiert nicht." }));
+        };
+        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+            return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis ist ungültig." }));
+        }
+        let mut dest_path = proj_root.clone();
+        for seg in &dest_segments {
+            dest_path.push(seg);
+            if let Ok(m) = std::fs::symlink_metadata(&dest_path)
+                && m.file_type().is_symlink()
+            {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Symlink im Zielpfad des Projektverzeichnisses blockiert."
+                }));
+            }
+        }
+        if crate::is_unsafe_unc_or_device_path(&dest_path) {
+            return Json(json!({
+                "ok": false,
+                "error": "UNC-/Device-Zielpfad blockiert."
+            }));
+        }
+        let proj_real =
+            hermes_tools::GuardrailConfig::canonical_or_normalized(&proj_root.to_string_lossy());
+        let dest_str = dest_path.to_string_lossy().into_owned();
+        let dest_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&dest_str);
+        if guardrails.path_blocked(&dest_str)
+            || guardrails.path_blocked(&dest_real)
+            || hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&dest_real)
+            || hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&dest_real)
+            || !hermes_tools::GuardrailConfig::path_within_root(&dest_real, &proj_real)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "Zielpfad ist gesperrt oder liegt außerhalb des Projektverzeichnisses."
+            }));
+        }
+        if let Some(parent) = dest_path.parent()
+            && !parent.exists()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Zielordner konnte nicht erstellt werden: {e}")
+            }));
+        }
+        if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &dest_str,
+            &proj_root.to_string_lossy(),
+        ) {
+            return Json(json!({
+                "ok": false,
+                "error": "Symlink im Zielpfad des Projektverzeichnisses blockiert."
+            }));
+        }
+        // Audit H8: Atomare, symlink-geschützte Zielschreibung (`create_new(!overwrite)` + O_NOFOLLOW).
+        match hermes_tools::file_ops::write_file_no_symlink(
+            &dest_path,
+            &promoted_bytes,
+            !req.overwrite,
+        ) {
+            Ok(()) => {
+                let bytes = promoted_bytes.len() as u64;
+                Self::record_workspace_audit(
+                    &state,
+                    Some(&session_id),
+                    "sandbox_file_promoted",
+                    &format!(
+                        "/sandbox/{} -> {} ({bytes} Bytes)",
+                        clean_rel,
+                        dest_path.display()
+                    ),
+                );
+                Json(json!({
+                    "ok": true,
+                    "bytes": bytes,
+                    "dest_path": dest_path.to_string_lossy(),
+                    "dest_rel": dest_segments.join("/"),
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !req.overwrite => {
+                Json(json!({
+                    "ok": false,
+                    "exists": true,
+                    "error": format!(
+                        "Zieldatei existiert bereits im Projekt ({}). Mit overwrite=true überschreiben.",
+                        dest_segments.join("/")
+                    )
+                }))
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "error": format!("Übernahme fehlgeschlagen: {e}")
+            })),
+        }
     }
 
     /// v0.5.7: `GET /api/sessions/{id}/cwd` — Effektives Arbeitsverzeichnis eines Chats (Session-Override oder geerbter Standard).

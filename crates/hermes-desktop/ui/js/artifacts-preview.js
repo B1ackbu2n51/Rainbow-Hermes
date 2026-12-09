@@ -308,7 +308,11 @@
 
         if (typeof fetch === 'function') {
             try {
-                const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(cleanUrl)}`);
+                const sid = (opts && opts.sessionId)
+                    || (typeof currentLiveSessionId === 'function' ? currentLiveSessionId() : '')
+                    || (typeof window !== 'undefined' && window.__activeSessionId ? window.__activeSessionId : '');
+                const sidParam = sid ? `&session_id=${encodeURIComponent(sid)}` : '';
+                const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(cleanUrl)}${sidParam}`);
                 if (res && res.ok) {
                     const data = await res.json();
                     if (data && data.ok && typeof data.content === 'string') {
@@ -368,7 +372,7 @@
         }
     }
 
-    function openRawInSidePreview({ title, kind, lang, code, content, url, sourceUrl, _localLoaded } = {}) {
+    function openRawInSidePreview({ title, kind, lang, code, content, url, sourceUrl, sessionId, _localLoaded } = {}) {
         const cleanUrl = (url || '').trim();
         const rawCode = code !== undefined ? code : content;
         const hasInlineContent = typeof rawCode === 'string' && (rawCode.length > 0 || Boolean(_localLoaded));
@@ -385,7 +389,7 @@
             state.localError = null;
             openArtifactInSidePreview(null);
             if (!_localLoaded) {
-                void loadLocalPreviewTarget(cleanUrl, { title, kind, lang });
+                void loadLocalPreviewTarget(cleanUrl, { title, kind, lang, sessionId });
             }
             return;
         }
@@ -414,17 +418,22 @@
 
         if (!entry && !remoteUrl) {
             container.innerHTML = `
-                <div style="padding:1.25rem; text-align:center; color:var(--text-secondary); background:var(--bg-sidebar); border:1px dashed var(--border); border-radius:8px;">
-                    <div style="font-size:1.5rem; margin-bottom:0.4rem;">🌐</div>
-                    <div style="font-weight:700; color:var(--text-primary); margin-bottom:0.3rem;">Live Vorschau bereit</div>
-                    <div style="font-size:0.75rem; line-height:1.45; margin-bottom:0.75rem;">
-                        Generierte HTML-, SVG-, Diagramm- oder Code-Artefakte aus dem Chat sowie Dateien aus dem Artefakte-Tab oder URLs vom Agenten erscheinen hier automatisch isoliert.
+                <div style="display:flex; flex-direction:column; gap:0.75rem;">
+                    <div style="padding:1.25rem; text-align:center; color:var(--text-secondary); background:var(--bg-sidebar); border:1px dashed var(--border); border-radius:8px;">
+                        <div style="font-size:1.5rem; margin-bottom:0.4rem;">🌐</div>
+                        <div style="font-weight:700; color:var(--text-primary); margin-bottom:0.3rem;">Live Vorschau bereit</div>
+                        <div style="font-size:0.75rem; line-height:1.45; margin-bottom:0.75rem;">
+                            Generierte HTML-, SVG-, Diagramm- oder Code-Artefakte aus dem Chat sowie Dateien aus dem isolierten <code>/sandbox</code>-Ordner erscheinen hier isoliert im Iframe.
+                        </div>
+                        <div style="display:flex; gap:0.4rem; justify-content:center; flex-wrap:wrap;">
+                            <button class="btn-outline" style="font-size:0.72rem; padding:3px 10px;" data-on-click="window.HermesArtifacts.loadSampleSandbox()">🧪 Sandbox testen</button>
+                            <button class="btn-outline" style="font-size:0.72rem; padding:3px 10px;" data-on-click="window.HermesArtifacts.refreshSandboxFiles()">↻ /sandbox laden</button>
+                        </div>
                     </div>
-                    <div style="display:flex; gap:0.4rem; justify-content:center; flex-wrap:wrap;">
-                        <button class="btn-outline" style="font-size:0.72rem; padding:3px 10px;" data-on-click="window.HermesArtifacts.loadSampleSandbox()">🧪 Sandbox testen</button>
-                    </div>
+                    <div id="preview-sandbox-files-box" style="background:var(--bg-sidebar); border:1px solid var(--border); border-radius:8px; padding:0.65rem;"></div>
                 </div>
             `;
+            void refreshSandboxFiles();
             syncPreviewSnapshot({ open: true, active_view: 'preview', title: 'Bereit', url: '', content: '' });
             return;
         }
@@ -973,6 +982,11 @@
         return `${styleTag}${src}`;
     }
 
+    function inlinePreviewCacheKey(target) {
+        const sid = activeSessionIdForSandbox();
+        return sid ? `${sid}::${target}` : String(target || '');
+    }
+
     function renderInlinePreviewElement(el, target, title, heightPx) {
         const name = basenameOfPath(target) || target;
         const displayTitle = title || name;
@@ -981,7 +995,8 @@
         const isHtml = isRemote || lowerName.endsWith('.html') || lowerName.endsWith('.htm');
         const isSvg = lowerName.endsWith('.svg');
         const icon = isHtml ? '🌐' : (isSvg ? '🎨' : '📄');
-        const cached = inlinePreviewCache.get(target);
+        const cacheKey = inlinePreviewCacheKey(target);
+        const cached = inlinePreviewCache.get(cacheKey);
         const collapsed = el.dataset.collapsed === '1';
 
         let bodyHtml = '';
@@ -1059,7 +1074,7 @@
         const reloadBtn = el.querySelector('[data-inline-reload]');
         if (reloadBtn) {
             reloadBtn.onclick = () => {
-                inlinePreviewCache.delete(target);
+                inlinePreviewCache.delete(inlinePreviewCacheKey(target));
                 delete el.dataset.hermesPreviewBound;
                 void hydrateInlinePreview(el, target, title, heightPx);
             };
@@ -1076,26 +1091,29 @@
     async function hydrateInlinePreview(el, target, title, heightPx) {
         renderInlinePreviewElement(el, target, title, heightPx);
         if (isHttpUrl(target)) return;
-        const cached = inlinePreviewCache.get(target);
+        const sid = activeSessionIdForSandbox();
+        const cacheKey = inlinePreviewCacheKey(target);
+        const cached = inlinePreviewCache.get(cacheKey);
         if (cached && (cached.status === 'ok' || cached.status === 'loading')) return;
 
-        inlinePreviewCache.set(target, { status: 'loading', content: '' });
+        inlinePreviewCache.set(cacheKey, { status: 'loading', content: '' });
         const base = typeof API_BASE === 'string' ? API_BASE : '';
         try {
             if (typeof fetch !== 'function') throw new Error('fetch nicht verfügbar');
-            const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(target)}`);
+            const sidParam = sid ? `&session_id=${encodeURIComponent(sid)}` : '';
+            const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(target)}${sidParam}`);
             const data = await res.json();
             if (res.ok && data && data.ok && typeof data.content === 'string') {
-                inlinePreviewCache.set(target, { status: 'ok', content: data.content });
+                inlinePreviewCache.set(cacheKey, { status: 'ok', content: data.content });
             } else {
-                inlinePreviewCache.set(target, {
+                inlinePreviewCache.set(cacheKey, {
                     status: 'error',
                     content: '',
                     error: (data && data.error) ? data.error : `HTTP ${res.status}`,
                 });
             }
         } catch (err) {
-            inlinePreviewCache.set(target, {
+            inlinePreviewCache.set(cacheKey, {
                 status: 'error',
                 content: '',
                 error: err && err.message ? err.message : 'Lesefehler',
@@ -1185,10 +1203,150 @@
         }
     }
 
+    const subagentSandboxArtifactsByParent = new Map();
+
+    function registerSubagentPreviewArtifact(ev) {
+        if (!ev || !ev.url) return;
+        const parentKey = String(ev.parent_session_id || activeSessionIdForSandbox() || 'default');
+        const list = subagentSandboxArtifactsByParent.get(parentKey) || [];
+        const entry = {
+            session_id: String(ev.session_id || ''),
+            url: String(ev.url || ''),
+            label: String(ev.label || basenameOfPath(ev.url) || ev.url),
+            rel_path: String(ev.url || '').replace(/^[/\\]sandbox[/\\]/i, ''),
+            timestamp: ev.timestamp || new Date().toISOString(),
+        };
+        const dedup = list.filter((it) => !(it.session_id === entry.session_id && it.url === entry.url));
+        dedup.unshift(entry);
+        subagentSandboxArtifactsByParent.set(parentKey, dedup.slice(0, 30));
+    }
+
+    function activeSessionIdForSandbox() {
+        if (typeof currentLiveSessionId === 'function') {
+            const s = currentLiveSessionId();
+            if (s) return s;
+        }
+        return (typeof window !== 'undefined' && window.__activeSessionId) ? window.__activeSessionId : '';
+    }
+
+    async function refreshSandboxFiles() {
+        const box = document.getElementById('preview-sandbox-files-box');
+        if (!box) return;
+        const sid = activeSessionIdForSandbox();
+        if (!sid) {
+            box.innerHTML = `<div style="font-size:0.72rem; color:var(--text-secondary);">🧪 <strong>/sandbox</strong>: Kein aktiver Chat ausgewählt.</div>`;
+            return;
+        }
+        const base = typeof API_BASE === 'string' ? API_BASE : '';
+        try {
+            const res = await fetch(`${base}/api/sessions/${encodeURIComponent(sid)}/sandbox-files`, { cache: 'no-store' });
+            const data = await res.json();
+            const files = (data && data.ok && Array.isArray(data.files)) ? data.files : [];
+            const subItems = subagentSandboxArtifactsByParent.get(sid) || [];
+            if (files.length === 0 && subItems.length === 0) {
+                box.innerHTML = `<div style="font-size:0.72rem; color:var(--text-secondary);">🧪 <strong>/sandbox</strong>: Noch keine Dateien in dieser Session erzeugt.</div>`;
+                return;
+            }
+            const subHtml = subItems.map((sa) => {
+                const vPath = esc(sa.url);
+                const labelAttr = esc(sa.label);
+                const relAttr = esc(sa.rel_path);
+                const subSidAttr = esc(sa.session_id);
+                const isSbRel = /^[/\\]sandbox[/\\]/i.test(sa.url);
+                return `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem; padding:0.3rem 0.45rem; border:1px dashed rgba(168,85,247,0.45); border-radius:6px; background:var(--bg-card); font-size:0.72rem;">
+                        <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${vPath}">🤖 ${labelAttr}</span>
+                        <div style="display:flex; gap:0.2rem; flex-shrink:0;">
+                            <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-sb-vpath="${vPath}" data-sb-name="${labelAttr}" data-sb-sid="${subSidAttr}" data-on-click="window.HermesArtifacts.openRawInSidePreview({ url: this.dataset.sbVpath, title: this.dataset.sbName, sessionId: this.dataset.sbSid })" title="Subagent-Vorschau isoliert öffnen">👁️</button>
+                            <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-sb-vpath="${vPath}" data-sb-name="${labelAttr}" data-sb-sid="${subSidAttr}" data-on-click="window.HermesArtifacts.downloadSandboxFile(this.dataset.sbVpath, this.dataset.sbName, this.dataset.sbSid)" title="Herunterladen">⬇️</button>
+                            ${isSbRel ? `<button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px; border-color:#38bdf8; color:#38bdf8;" data-sb-rel="${relAttr}" data-sb-sid="${subSidAttr}" data-on-click="window.HermesArtifacts.promoteSandboxFile(this.dataset.sbRel, false, this.dataset.sbSid)" title="Geprüfte Subagent-Datei ins Projekt übernehmen">📂 Projekt</button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            box.innerHTML = `
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.45rem;">
+                    <span style="font-size:0.74rem; font-weight:700; color:var(--text-primary);">🧪 Sandbox-Dateien (${files.length + subItems.length})</span>
+                    <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="window.HermesArtifacts.refreshSandboxFiles()">↻</button>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:0.3rem; max-height:220px; overflow-y:auto;">
+                    ${subHtml}
+                    ${files.map((f) => {
+                        const sz = f.size >= 1024 ? `${Math.round(f.size / 1024)} KB` : `${f.size} B`;
+                        const vPath = esc(f.virtual_path || `/sandbox/${f.rel_path}`);
+                        const relAttr = esc(f.rel_path || f.name);
+                        const nameAttr = esc(f.name || f.rel_path);
+                        return `
+                            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem; padding:0.3rem 0.45rem; border:1px solid var(--border); border-radius:6px; background:var(--bg-card); font-size:0.72rem;">
+                                <span style="font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${vPath}">📄 ${nameAttr} <span style="opacity:0.65;">(${sz})</span></span>
+                                <div style="display:flex; gap:0.2rem; flex-shrink:0;">
+                                    ${f.previewable ? `<button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-sb-vpath="${vPath}" data-sb-name="${nameAttr}" data-on-click="window.HermesArtifacts.openRawInSidePreview({ url: this.dataset.sbVpath, title: this.dataset.sbName })" title="Isoliert in Vorschau öffnen">👁️</button>` : ''}
+                                    <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-sb-vpath="${vPath}" data-sb-name="${nameAttr}" data-on-click="window.HermesArtifacts.downloadSandboxFile(this.dataset.sbVpath, this.dataset.sbName)" title="Herunterladen">⬇️</button>
+                                    <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px; border-color:#38bdf8; color:#38bdf8;" data-sb-rel="${relAttr}" data-on-click="window.HermesArtifacts.promoteSandboxFile(this.dataset.sbRel)" title="Geprüfte Datei bewusst ins aktive Projektverzeichnis übernehmen">📂 Projekt</button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            `;
+        } catch (_) {
+            box.innerHTML = `<div style="font-size:0.72rem; color:var(--text-secondary);">🧪 Sandbox-Dateien konnten nicht geladen werden.</div>`;
+        }
+    }
+
+    async function downloadSandboxFile(virtualPath, filename, explicitSessionId) {
+        const sid = explicitSessionId || activeSessionIdForSandbox();
+        const base = typeof API_BASE === 'string' ? API_BASE : '';
+        try {
+            const sidParam = sid ? `&session_id=${encodeURIComponent(sid)}` : '';
+            const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(virtualPath)}${sidParam}`);
+            const data = await res.json();
+            if (data && data.ok && typeof data.content === 'string') {
+                triggerDownload(filename || basenameOfPath(virtualPath), data.content);
+            } else if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Download fehlgeschlagen'}`);
+            }
+        } catch (e) {
+            if (typeof showButterbarNotice === 'function') showButterbarNotice(`⚠ Fehler: ${e.message}`);
+        }
+    }
+
+    async function promoteSandboxFile(relPath, overwrite, explicitSessionId) {
+        const sid = explicitSessionId || activeSessionIdForSandbox();
+        if (!sid || !relPath) return;
+        const base = typeof API_BASE === 'string' ? API_BASE : '';
+        try {
+            const res = await fetch(`${base}/api/sessions/${encodeURIComponent(sid)}/sandbox-files/promote`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rel_path: relPath, overwrite: !!overwrite }),
+            });
+            const data = await res.json();
+            if (data && data.ok) {
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(`✔ Ins Projekt übernommen: ${data.dest_rel || relPath}`);
+                }
+            } else if (data && data.exists && !overwrite) {
+                const ok = typeof window.hermesConfirm === 'function'
+                    ? await window.hermesConfirm(
+                        `Datei „${relPath}“ existiert bereits im Projektverzeichnis.\n\nSoll die bestehende Projektdatei überschrieben werden?`,
+                        { title: 'Projektdatei überschreiben?', okLabel: 'Überschreiben', danger: true }
+                    )
+                    : false;
+                if (ok) return promoteSandboxFile(relPath, true, sid);
+            } else if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Übernahme fehlgeschlagen'}`);
+            }
+        } catch (e) {
+            if (typeof showButterbarNotice === 'function') showButterbarNotice(`⚠ Fehler: ${e.message}`);
+        }
+    }
+
     window.HermesArtifacts = {
         state,
         detectKind,
         registerArtifact,
+        registerSubagentPreviewArtifact,
         decorateMessageCodeBlocks,
         preprocessMarkdownDirectives,
         decorateInlinePreviews,
@@ -1198,6 +1356,9 @@
         navigateUrl,
         reloadActive,
         loadSampleSandbox,
+        refreshSandboxFiles,
+        downloadSandboxFile,
+        promoteSandboxFile,
         stepVersion,
         setViewMode,
         clearPreview,

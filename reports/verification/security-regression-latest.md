@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.12` | **Git SHA:** `80c7dc0aea` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `80c7dc0aeafdd85999da4369d0946a5c0883d320` | **Git Tree SHA:** `26912ce9747db5321b19189983f8a487eb820dc4` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.13` | **Git SHA:** `00d1a6dd97` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `00d1a6dd97000120c7fe69c07c5f723a1cdde336` | **Git Tree SHA:** `732af0fbb06ac42533d0081266900553488cfb9c` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5832`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5836`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -25,7 +25,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `831` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `845` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -42,12 +42,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 375 |
+| Production `unsafe {` blocks | 379 |
 | Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **559** |
+| **Total `unsafe` items** | **563** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -61,18 +61,18 @@
 | `hermes-pm` | 6 |
 | `hermes-state` | 39 |
 | `hermes-testkit` | 9 |
-| `hermes-tools` | 149 |
+| `hermes-tools` | 153 |
 
 ## 5. Per-Crate Literal Test Breakdown
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1052 |
+| `hermes-agent` | 1053 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 92 |
-| `hermes-gateway` | 1067 |
+| `hermes-gateway` | 1068 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 574 |
 | `hermes-plugins` | 180 |
@@ -81,11 +81,11 @@
 | `hermes-skills` | 131 |
 | `hermes-state` | 252 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1085 |
+| `hermes-tools` | 1087 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
 ## 6. Workspace Hygiene
 
-- **AGENTS.md Length:** `11831` / `12000` chars (`under_ceiling=true`)
+- **AGENTS.md Length:** `11702` / `12000` chars (`under_ceiling=true`)
 - **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `66` | **Checked Files:** `285`

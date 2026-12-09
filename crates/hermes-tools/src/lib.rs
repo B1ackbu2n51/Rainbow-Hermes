@@ -532,6 +532,23 @@ impl ToolExecutor {
                 ) {
                     env_overrides.push(("HERMES_ATTACHMENTS_DIR".to_string(), att_host));
                 }
+                if let Some(sb_host) = sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_sandbox_dir.as_deref(),
+                ) {
+                    env_overrides.push(("HERMES_SANDBOX_DIR".to_string(), sb_host));
+                }
+                if let Some(psb_host) = sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.parent_sandbox_dir.as_deref(),
+                ) {
+                    env_overrides.push(("HERMES_PARENT_SANDBOX_DIR".to_string(), psb_host));
+                }
+                if let Some((sh_host, _)) = sandbox::resolve_safe_shared_mount_dir(
+                    effective_limits.always_mount_dir.as_deref(),
+                    &effective_limits.always_mount_mode,
+                    &effective_limits.blocked_paths,
+                ) {
+                    env_overrides.push(("HERMES_SHARED_DIR".to_string(), sh_host));
+                }
             }
             let low_integrity = effective_limits.windows_low_integrity;
             let timeout = Duration::from_secs(timeout_secs);
@@ -648,13 +665,33 @@ impl ToolExecutor {
             process
                 .env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8")
-                .env_remove("HERMES_ATTACHMENTS_DIR");
-            if matches!(backend, sandbox::SandboxBackend::Os)
-                && let Some(att_host) = sandbox::resolve_safe_attachment_mount_dir(
+                .env_remove("HERMES_ATTACHMENTS_DIR")
+                .env_remove("HERMES_SANDBOX_DIR")
+                .env_remove("HERMES_PARENT_SANDBOX_DIR")
+                .env_remove("HERMES_SHARED_DIR");
+            if matches!(backend, sandbox::SandboxBackend::Os) {
+                if let Some(att_host) = sandbox::resolve_safe_attachment_mount_dir(
                     effective_limits.session_attachments_dir.as_deref(),
-                )
-            {
-                process.env("HERMES_ATTACHMENTS_DIR", att_host);
+                ) {
+                    process.env("HERMES_ATTACHMENTS_DIR", att_host);
+                }
+                if let Some(sb_host) = sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_sandbox_dir.as_deref(),
+                ) {
+                    process.env("HERMES_SANDBOX_DIR", sb_host);
+                }
+                if let Some(psb_host) = sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.parent_sandbox_dir.as_deref(),
+                ) {
+                    process.env("HERMES_PARENT_SANDBOX_DIR", psb_host);
+                }
+                if let Some((sh_host, _)) = sandbox::resolve_safe_shared_mount_dir(
+                    effective_limits.always_mount_dir.as_deref(),
+                    &effective_limits.always_mount_mode,
+                    &effective_limits.blocked_paths,
+                ) {
+                    process.env("HERMES_SHARED_DIR", sh_host);
+                }
             }
             sanitize_child_env(&mut process);
 

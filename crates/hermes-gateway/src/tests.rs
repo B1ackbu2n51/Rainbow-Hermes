@@ -1563,3 +1563,372 @@ async fn plugins_skills_hub_and_import_enforce_guardrails_and_traversal_blocks()
 
     gw_handle.abort();
 }
+
+#[tokio::test]
+async fn v0513_workspaces_ro_rw_always_mount_two_stage_lease_and_sandbox_promote() {
+    let db = Arc::new(StateDb::open_in_memory().unwrap());
+    let agent = Arc::new(AgentLoop::new(Arc::clone(&db)));
+    let remote = Arc::new(RemoteSessionManager::new());
+
+    let base_tmp = std::env::temp_dir().join(format!(
+        "hermes-v0513-gw-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let proj_dir = base_tmp.join("proj");
+    let shared_dir = base_tmp.join("shared");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::write(proj_dir.join("README.md"), "# Project Docs").unwrap();
+    std::fs::write(shared_dir.join("notes.txt"), "Shared note").unwrap();
+    db.set_config("terminal.cwd", &proj_dir.to_string_lossy()).unwrap();
+
+    let sid = format!("sess_v0513_{}", uuid::Uuid::new_v4().simple());
+    db.create_session(&sid, "desktop", Some("qwen3.8-27b")).unwrap();
+    let sb_dir =
+        hermes_tools::GuardrailConfig::ensure_session_sandbox_dir(&db.profile_name(), &sid).unwrap();
+    std::fs::write(sb_dir.join("demo.html"), "<!doctype html><h1>Sandbox Demo</h1>").unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(agent, Arc::clone(&db), remote, port);
+    let sw_db = state.db.clone();
+    let router = GatewayServer::create_router(state);
+    let gw_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. Workspaces GET exposes RO default + writable_dirs + always_mount
+    let ws0: serde_json::Value = client
+        .get(format!("{base}/api/system/workspaces"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws0["workspace_readonly_default"], true, "{ws0}");
+    assert_eq!(ws0["always_mount_mode"], "off", "{ws0}");
+
+    // 2. Toggle per-folder writable & configure always_mount (ro)
+    let ws_rw: serde_json::Value = client
+        .post(format!("{base}/api/system/workspaces"))
+        .json(&serde_json::json!({
+            "action": "set_writable",
+            "path": proj_dir.to_string_lossy(),
+            "writable": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_rw["ok"], true, "{ws_rw}");
+    assert_eq!(ws_rw["writable_dirs"].as_array().unwrap().len(), 1);
+
+    let ws_am: serde_json::Value = client
+        .post(format!("{base}/api/system/workspaces"))
+        .json(&serde_json::json!({
+            "action": "set_always_mount",
+            "path": shared_dir.to_string_lossy(),
+            "mode": "ro"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_am["ok"], true, "{ws_am}");
+    assert_eq!(ws_am["always_mount_mode"], "ro");
+
+    // 3. 2-Stage Lease API: Stage 1 (workspace), Stage 2 (full_host), invalid scope (400), external session (403)
+    let s1: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({
+            "action": "grant",
+            "scope": "workspace",
+            "duration_minutes": 15,
+            "human_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s1["ok"], true, "{s1}");
+    assert_eq!(s1["status"]["lease_scope"], "workspace", "{s1}");
+
+    let bad_scope = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({
+            "action": "grant",
+            "scope": "god_mode",
+            "human_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status().as_u16(), 400);
+
+    let ext_blocked = client
+        .post(format!("{base}/api/sessions/telegram:12345/live-lease"))
+        .json(&serde_json::json!({
+            "action": "grant",
+            "scope": "workspace",
+            "human_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_blocked.status().as_u16(), 403);
+
+    // 4. Sandbox files list, virtual /sandbox & /shared & /workspace read, desktop_bridge preview, and promote!
+    let sb_list: serde_json::Value = client
+        .get(format!("{base}/api/sessions/{sid}/sandbox-files"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sb_list["ok"], true, "{sb_list}");
+    assert_eq!(sb_list["files"].as_array().unwrap().len(), 1);
+    assert_eq!(sb_list["files"][0]["virtual_path"], "/sandbox/demo.html");
+
+    let read_sb: serde_json::Value = client
+        .get(format!("{base}/api/files/read"))
+        .query(&[("path", "/sandbox/demo.html"), ("session_id", sid.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_sb["ok"], true, "{read_sb}");
+    assert!(read_sb["content"].as_str().unwrap().contains("Sandbox Demo"));
+
+    let read_sh: serde_json::Value = client
+        .get(format!("{base}/api/files/read"))
+        .query(&[("path", "/shared/notes.txt"), ("session_id", sid.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_sh["ok"], true, "{read_sh}");
+    assert_eq!(read_sh["content"], "Shared note");
+
+    // Desktop bridge preview resolver works on /sandbox/demo.html & /workspace/README.md and blocks foreign session!
+    let prev_sb = crate::desktop_bridge::GatewayDesktopBridge::load_local_preview_file_with_context(
+        Some(&sw_db),
+        Some(&sid),
+        "/sandbox/demo.html",
+    )
+    .expect("preview should load /sandbox/demo.html");
+    assert_eq!(prev_sb.0, "html");
+    assert!(prev_sb.2.contains("Sandbox Demo"));
+    let prev_ws = crate::desktop_bridge::GatewayDesktopBridge::load_local_preview_file_with_context(
+        Some(&sw_db),
+        Some(&sid),
+        "/workspace/README.md",
+    )
+    .expect("preview should load /workspace/README.md");
+    assert_eq!(prev_ws.0, "markdown");
+    assert!(
+        crate::desktop_bridge::GatewayDesktopBridge::load_local_preview_file_with_context(
+            Some(&sw_db),
+            Some("other_unrelated_session"),
+            &sb_dir.join("demo.html").to_string_lossy(),
+        )
+        .is_none(),
+        "preview must reject reading another session's sandbox file"
+    );
+
+    // Promote from /sandbox/demo.html into project dir (refuses traversal & refuses overwrite by default)
+    let bad_prom: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/sandbox-files/promote"))
+        .json(&serde_json::json!({ "rel_path": "demo.html", "target_rel_path": "../evil.html" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_prom["ok"], false, "{bad_prom}");
+
+    let prom1: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/sandbox-files/promote"))
+        .json(&serde_json::json!({ "rel_path": "demo.html" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom1["ok"], true, "{prom1}");
+    assert!(proj_dir.join("demo.html").is_file());
+
+    let prom_dup: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/sandbox-files/promote"))
+        .json(&serde_json::json!({ "rel_path": "demo.html", "overwrite": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prom_dup["ok"], false, "{prom_dup}");
+    assert_eq!(prom_dup["exists"], true, "{prom_dup}");
+
+    // 5. Audit C1/C3/H5/H7/H8/M3 regressions:
+    // C1: desktop_bridge refuses outside-sandbox host file under sandbox_mode=project
+    let outside_root = std::env::temp_dir()
+        .parent()
+        .map(|p| p.join(format!("hermes_v0513_out_{}.txt", uuid::Uuid::new_v4().simple())));
+    if let Some(ref out_p) = outside_root
+        && std::fs::write(out_p, "outside-secret").is_ok()
+    {
+        assert!(
+            crate::desktop_bridge::GatewayDesktopBridge::load_local_preview_file_with_context(
+                Some(&sw_db),
+                Some(&sid),
+                &out_p.to_string_lossy(),
+            )
+            .is_none(),
+            "Audit C1: preview bridge must reject out-of-workspace host file"
+        );
+        let _ = std::fs::remove_file(out_p);
+    }
+
+    // C3: All 4 new sandbox config keys are HTTP-blocked on POST /api/config
+    for blocked_key in [
+        "permissions.sandbox_workspace_readonly",
+        "terminal.sandbox_writable_dirs",
+        "terminal.sandbox_always_mount_dir",
+        "terminal.sandbox_always_mount_mode",
+    ] {
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/config"))
+            .json(&serde_json::json!({ "key": blocked_key, "value": "override" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], false, "Audit C3: {blocked_key} must be HTTP-blocked: {r}");
+    }
+
+    // H5: set_writable rejects unconfigured directory & set_always_mount rejects broad root
+    let uncfg_dir = base_tmp.join("unconfigured");
+    std::fs::create_dir_all(&uncfg_dir).unwrap();
+    let bad_wr: serde_json::Value = client
+        .post(format!("{base}/api/system/workspaces"))
+        .json(&serde_json::json!({
+            "action": "set_writable",
+            "path": uncfg_dir.to_string_lossy(),
+            "writable": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_wr["ok"], false, "Audit H5: unconfigured dir must not be writable: {bad_wr}");
+    let bad_broad: serde_json::Value = client
+        .post(format!("{base}/api/system/workspaces"))
+        .json(&serde_json::json!({
+            "action": "set_always_mount",
+            "path": if cfg!(windows) { r"C:\" } else { "/" },
+            "mode": "rw"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_broad["ok"], false, "Audit H5/H6: broad root must be rejected: {bad_broad}");
+
+    // H8: promote rejects Windows trailing-dot `.env.`, DOS device `CON.txt`, and external session
+    for bad_target in [".env.", "CON.txt", "sub/NUL"] {
+        let bp: serde_json::Value = client
+            .post(format!("{base}/api/sessions/{sid}/sandbox-files/promote"))
+            .json(&serde_json::json!({ "rel_path": "demo.html", "target_rel_path": bad_target }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bp["ok"], false, "Audit H8: promote must reject {bad_target}: {bp}");
+    }
+    let ext_prom: serde_json::Value = client
+        .post(format!("{base}/api/sessions/telegram:999/sandbox-files/promote"))
+        .json(&serde_json::json!({ "rel_path": "demo.html" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ext_prom["ok"], false, "Audit H8: external session promote blocked: {ext_prom}");
+
+    // M3: set_requests rejects external session (403) & missing human_confirmed (400);
+    // omitted scope defaults to Stage 1 (`workspace`) with allow_live_requests=false!
+    let ext_req = client
+        .post(format!("{base}/api/sessions/telegram:999/live-lease"))
+        .json(&serde_json::json!({ "action": "set_requests", "allow_requests": true, "human_confirmed": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_req.status().as_u16(), 403);
+    let unconf_req = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({ "action": "set_requests", "allow_requests": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unconf_req.status().as_u16(), 400);
+    let default_scope_grant: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({ "action": "grant", "duration_minutes": 10, "allow_requests": true, "human_confirmed": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_scope_grant["status"]["lease_scope"], "workspace", "{default_scope_grant}");
+    assert_eq!(default_scope_grant["status"]["allow_live_requests"], false, "{default_scope_grant}");
+
+    // H7: strict profile alias (`paranoid`) blocks lease grant without CLI opt-in
+    db.set_config("security.profile", "paranoid").unwrap();
+    let strict_alias_resp = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({ "action": "grant", "scope": "workspace", "human_confirmed": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strict_alias_resp.status().as_u16(), 403);
+
+    let _ = client
+        .post(format!("{base}/api/sessions/{sid}/live-lease"))
+        .json(&serde_json::json!({ "action": "revoke" }))
+        .send()
+        .await;
+    let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir(&db.profile_name(), &sid);
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    gw_handle.abort();
+}

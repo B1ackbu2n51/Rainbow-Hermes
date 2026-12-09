@@ -435,14 +435,17 @@
                                         </div>
                                         <div style="padding:0.45rem 0.6rem; border-top:1px solid rgba(255,255,255,0.08); border-bottom:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:0.38rem;">
                                             <div style="font-size:0.71rem; color:var(--text-secondary); display:flex; align-items:center; justify-content:space-between;">
-                                                <span data-i18n="chat_live_lease_title">⏱️ Zeitlicher Live-PC-Lease (1–720 Min. / 12 h)</span>
+                                                <span data-i18n="chat_live_lease_title">⏱️ 2-Stufen Session-Lease (1–720 Min. / 12 h)</span>
                                                 <span style="font-size:0.66rem; opacity:0.8;" data-i18n="chat_live_lease_badge">Freigabemodus</span>
                                             </div>
-                                            <div style="font-size:0.67rem; color:var(--text-secondary); opacity:0.85;" data-i18n="chat_live_lease_hint">Öffnet Host-Dateisystem &amp; Shell nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv).</div>
+                                            <div style="font-size:0.67rem; color:var(--text-secondary); opacity:0.85;" data-i18n="chat_live_lease_hint">Stufe 1: nur Arbeitsverzeichnisse (RW, Rest isoliert) · Stufe 2: voller Live-PC (blocked_paths &amp; Audit-Log aktiv).</div>
                                             <div style="display:flex; align-items:center; gap:0.35rem;">
-                                                <input type="number" id="live-lease-minutes-input" min="1" max="720" value="15" style="width:74px; height:26px; padding:0 0.4rem; border-radius:6px; border:1px solid var(--border); background:var(--bg-input); color:var(--text-primary); font-size:0.76rem;" title="Laufzeit in Minuten (1 bis 720 = 12 h)" data-on-keydown="handleLiveLeaseInputKeydown(event)">
+                                                <input type="number" id="live-lease-minutes-input" min="1" max="720" value="15" style="width:68px; height:26px; padding:0 0.4rem; border-radius:6px; border:1px solid var(--border); background:var(--bg-input); color:var(--text-primary); font-size:0.76rem;" title="Laufzeit in Minuten (1 bis 720 = 12 h)" data-on-keydown="handleLiveLeaseInputKeydown(event)">
                                                 <span style="font-size:0.72rem; color:var(--text-secondary);" data-i18n="chat_live_minutes_unit">Min.</span>
-                                                <button type="button" class="composer-act-btn composer-act-danger" style="margin-left:auto; height:26px;" data-on-click="startSessionLiveLeaseFromInput()" data-i18n="chat_live_start">▶ Starten</button>
+                                            </div>
+                                            <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+                                                <button type="button" class="composer-act-btn composer-act-amber" style="flex:1; height:27px; font-size:0.72rem; justify-content:center;" data-on-click="startSessionLiveLeaseFromInput('workspace')" title="Stufe 1: Öffnet nur konfigurierte Projekt-/Arbeitsverzeichnisse zum Schreiben (Container-/Pfad-Isolation für den Rest des PCs bleibt aktiv)">📂 Stufe 1: Ordner RW</button>
+                                                <button type="button" class="composer-act-btn composer-act-danger" style="flex:1; height:27px; font-size:0.72rem; justify-content:center;" data-on-click="startSessionLiveLeaseFromInput('full_host')" title="Stufe 2: Öffnet direkten Live-PC-Zugriff & alle Verzeichnisse (abzgl. blocked_paths & Destruktiv-Schutz)">⚡ Stufe 2: Live-PC</button>
                                             </div>
                                             <div style="display:flex; gap:0.25rem; flex-wrap:wrap;">
                                                 <button type="button" class="btn-outline" style="font-size:0.66rem; padding:1px 6px;" data-on-click="setLiveLeaseMinutesInput(15, event)">15m</button>
@@ -946,11 +949,12 @@
                         <button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.78rem; padding:0.45rem 0.75rem;" data-on-click="pickFolderIntoInput('cwd-input-field')" data-i18n="modal_cwd_browse">📂 Durchsuchen…</button>
                         <button type="button" class="btn-send" style="background:#38bdf8; color:#041019; font-weight:700; white-space:nowrap;" data-on-click="applyCustomDirectory()" data-i18n="modal_cwd_apply">✔ Verzeichnis übernehmen</button>
                     </div>
+                    <div id="cwd-primary-sandbox-access-row" style="margin-top:0.45rem; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; font-size:0.74rem; color:var(--text-secondary);"></div>
                 </div>
 
                 <div style="margin-bottom:1rem;">
                     <div style="font-size:0.82rem; font-weight:700; color:var(--text-primary); margin-bottom:0.2rem;" data-i18n="modal_cwd_extra_title">Weitere allgemeine Arbeitsverzeichnisse (Mehrfachauswahl)</div>
-                    <div style="font-size:0.74rem; color:var(--text-secondary); margin-bottom:0.6rem; line-height:1.4;" data-i18n="modal_cwd_extra_desc">Diese Ordner sind für alle Chats zusätzlich freigegeben (Dateitools, Guardrails & Sandbox-Mounts).</div>
+                    <div style="font-size:0.74rem; color:var(--text-secondary); margin-bottom:0.6rem; line-height:1.4;" data-i18n="modal_cwd_extra_desc">Normalfall im Sandbox-Modus: Nur Lesen (RO). Mit dem Schalter je Ordner kannst du gezielt Schreiben (RW) erlauben — oder später per Stufe-1 Arbeitsverzeichnisse-Lease.</div>
 
                     <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap; margin-bottom:0.65rem;">
                         <input type="text" id="cwd-extra-input-field" class="input-text" style="flex:1; min-width:200px; font-family:monospace; font-size:0.82rem;" placeholder="Weiteres Verzeichnis hinzufügen…" data-i18n-placeholder="modal_cwd_extra_ph" data-on-keydown="if(event.key==='Enter') addExtraWorkspaceDir();">
@@ -959,6 +963,21 @@
                     </div>
 
                     <div id="cwd-extra-dirs-list" style="display:flex; flex-direction:column; gap:0.35rem; max-height:185px; overflow-y:auto;"></div>
+                </div>
+
+                <div style="margin-bottom:1rem; padding-top:0.85rem; border-top:1px solid var(--border);">
+                    <div style="font-size:0.82rem; font-weight:700; color:var(--text-primary); margin-bottom:0.2rem;">📌 Optionaler Sandbox Immer-Mount (<code>/shared</code>)</div>
+                    <div style="font-size:0.73rem; color:var(--text-secondary); margin-bottom:0.55rem; line-height:1.4;">Ein dedizierter Ordner, der bei Bedarf immer in der Sandbox unter <code>/shared</code> bereitsteht (Standard: Aus; wahlweise Nur Lesen oder Lesen &amp; Schreiben).</div>
+                    <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+                        <input type="text" id="cwd-always-mount-input" class="input-text" style="flex:1; min-width:190px; font-family:monospace; font-size:0.8rem;" placeholder="Optionaler Ordner für /shared…">
+                        <button type="button" class="btn-outline" style="font-size:0.75rem; padding:0.38rem 0.65rem;" data-on-click="pickFolderIntoInput('cwd-always-mount-input')">📂</button>
+                        <select id="cwd-always-mount-mode" class="input-text" style="width:132px; font-size:0.78rem; padding:0.36rem 0.45rem;">
+                            <option value="off">Aus (off)</option>
+                            <option value="ro">🔒 Nur Lesen (RO)</option>
+                            <option value="rw">✏️ Schreiben (RW)</option>
+                        </select>
+                        <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.38rem 0.7rem; border-color:#38bdf8; color:#38bdf8;" data-on-click="saveAlwaysMountFromModal()">✔ Speichern</button>
+                    </div>
                 </div>
 
                 <div style="margin-bottom:1rem;">

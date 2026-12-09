@@ -595,6 +595,10 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                             &profile_name,
                             sid,
                         );
+                        let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir(
+                            &profile_name,
+                            sid,
+                        );
                     }
                     let _ = state.event_bus.send(
                         json!({ "type": "sessions_changed", "session_id": sid }).to_string(),

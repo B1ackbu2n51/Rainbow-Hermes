@@ -67,6 +67,7 @@ pub enum PermissionBlockKind {
     LiveHostDisabled,
     HostToolInLinuxSandbox,
     StrictSandboxBackend,
+    WorkspaceReadOnly,
     PathOrWorkspace,
     ManualApprovalRequired,
     ToolsetDisabled,
@@ -80,6 +81,7 @@ impl PermissionBlockKind {
             Self::LiveHostDisabled => "live_host_disabled",
             Self::HostToolInLinuxSandbox => "host_tool_in_linux_sandbox",
             Self::StrictSandboxBackend => "strict_sandbox_backend",
+            Self::WorkspaceReadOnly => "workspace_readonly",
             Self::PathOrWorkspace => "path_or_workspace",
             Self::ManualApprovalRequired => "manual_approval_required",
             Self::ToolsetDisabled => "toolset_disabled",
@@ -93,6 +95,7 @@ impl PermissionBlockKind {
             Self::LiveHostDisabled => "Live-PC-Zugriff nicht freigeschaltet",
             Self::HostToolInLinuxSandbox => "Windows-Host-Tool in Linux-Sandbox erkannt",
             Self::StrictSandboxBackend => "Sandbox-Isolation (RH-001/RH-007 Strict-Profil)",
+            Self::WorkspaceReadOnly => "Projekt-/Arbeitsverzeichnis schreibgeschützt (Sandbox-Standard)",
             Self::PathOrWorkspace => "Pfad-/Workspace-Berechtigung",
             Self::ManualApprovalRequired => "Manuelle Freigabe erforderlich",
             Self::ToolsetDisabled => "Tool im aktiven Toolset deaktiviert",
@@ -454,6 +457,12 @@ pub fn classify_permission_block(tool_name: &str, out: &str) -> Option<Permissio
     }
     if lower.contains("windows-host-tool in linux-sandbox erkannt") {
         return Some(PermissionBlockKind::HostToolInLinuxSandbox);
+    }
+    if lower.contains("auf projekt-/arbeitsverzeichnis im sandbox-modus blockiert")
+        || lower.contains("auf immer-mount-ordner (/shared) blockiert")
+        || lower.contains("auf immer-mount (/shared) blockiert")
+    {
+        return Some(PermissionBlockKind::WorkspaceReadOnly);
     }
     if lower.contains("live-pc-anfragen")
         || (lower.contains("execution_target") && lower.contains("live_host") && lower.contains("nicht aktiviert"))
@@ -952,11 +961,9 @@ pub(super) async fn request_or_reuse_approval(
         );
         return Ok(());
     }
-    let is_strict_profile = db
-        .get_config("security.profile")
-        .ok()
-        .flatten()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    let is_strict_profile = hermes_tools::sandbox::is_strict_security_profile_active(
+        &db.get_all_configs().unwrap_or_default(),
+    );
     let allowlist_candidate = if is_strict_profile {
         // Edge-Case #1 (Zero-Trust): Im strict-Profil niemals dauerhafte Whitelist-Einträge per Chat-UI anlegen
         None
@@ -2134,6 +2141,332 @@ guardrails.rs:1592: permissions.blocked_paths";
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v0513_two_stage_lease_and_two_zone_approval_and_subagent_preview_isolation() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let parent_sid = format!("s-v0513-parent-{}", uuid::Uuid::new_v4());
+        let child_sid = format!("subagent_v0513_{}", uuid::Uuid::new_v4());
+        db.create_session(&parent_sid, "desktop", Some("qwen3.8-27b")).unwrap();
+        db.create_session(&child_sid, "delegation", Some("qwen3.8-27b")).unwrap();
+        db.set_session_parent(&child_sid, Some(&parent_sid)).unwrap();
+
+        let base_tmp = std::env::temp_dir().join(format!("hermes-v0513-td-{}", uuid::Uuid::new_v4()));
+        let proj_dir = base_tmp.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_str = proj_dir.to_string_lossy().to_string();
+
+        db.set_config("terminal.cwd", &proj_str).unwrap();
+        db.set_config("permissions.sandbox_mode", "project").unwrap();
+        db.set_config("permissions.sandbox_workspace_readonly", "true").unwrap();
+        // 2-Zone Approval: main mode = manual (strict on host), sandbox_approval_mode = auto
+        db.set_config("security.approval_mode", "manual").unwrap();
+        db.set_config("security.sandbox_approval_mode", "auto").unwrap();
+
+        let configs = db.get_all_configs().unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+        let allowed: std::collections::HashSet<String> = [
+            "fs_write",
+            "fs_read",
+            "patch",
+            "desktop_preview",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // 1. Without Lease: fs_write into project_dir is blocked with WorkspaceReadOnly
+        let proj_file = proj_dir.join("blocked_in_ro.txt").to_string_lossy().to_string();
+        let (_, out_ro) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({ "path": proj_file, "content": "nope" }).to_string(),
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert_eq!(
+            classify_permission_block("fs_write", &out_ro),
+            Some(PermissionBlockKind::WorkspaceReadOnly),
+            "RO project write must classify as WorkspaceReadOnly: {out_ro}"
+        );
+
+        // 2. Without Lease + 2-Zone Approval (main=manual, sandbox=auto):
+        //    fs_write to /sandbox/demo.html SUCCEEDS without manual prompt!
+        let (_, out_sb) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            r#"{"path":"/sandbox/demo.html","content":"<h1>Safe Sandbox</h1>"}"#,
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_sb.contains("erfolgreich geschrieben"),
+            "2-zone sandbox_approval_mode=auto must allow /sandbox write even when main mode is manual: {out_sb}"
+        );
+
+        // 3. Stage 1 Lease (LeaseScope::Workspace):
+        //    - Main approval_mode (`manual`) STILL applies (NOT weakened by sandbox_approval_mode!)
+        //    - Switching main mode to `auto` allows project_dir write, while outside-workspace stays BLOCKED!
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::grant_live_lease_scoped(
+                &parent_sid,
+                15,
+                false,
+                Some(proj_str.clone()),
+                crate::approval::LeaseScope::Workspace,
+            )
+        });
+        let (_, out_s1_manual) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({ "path": proj_file, "content": "need_manual" }).to_string(),
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_s1_manual.contains("Aktion blockiert"),
+            "Stage 1 Workspace Lease must STILL honor main approval_mode=manual: {out_s1_manual}"
+        );
+
+        db.set_config("security.approval_mode", "auto").unwrap();
+        let (_, out_s1_proj) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({ "path": proj_file, "content": "stage1_ok" }).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_s1_proj.contains("erfolgreich geschrieben"),
+            "Stage 1 Workspace Lease + auto must allow configured project write: {out_s1_proj}"
+        );
+
+        let outside = if cfg!(windows) {
+            r"Z:\nonexistent_v0513_stage1\outside.txt"
+        } else {
+            "/var/tmp_v0513_stage1/outside.txt"
+        };
+        let (_, out_s1_outside) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({ "path": outside, "content": "nope" }).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_s1_outside.contains("außerhalb des Projektordners blockiert"),
+            "Stage 1 Workspace Lease must NEVER widen sandbox_mode to unrestricted: {out_s1_outside}"
+        );
+
+        // 4. Subagent inheriting Stage 1 stays strictly Stage 1 (cannot escape outside project!)
+        let mut child_ov = std::collections::HashMap::new();
+        crate::delegation_matrix::apply_subagent_policy_overrides(
+            &mut child_ov,
+            "inherit",
+            "inherit_live_lease",
+            "inherit",
+            false,
+            &parent_sid,
+        );
+        crate::delegation::register_child_session_overrides(&child_sid, child_ov);
+        let (_, out_child_outside) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            &serde_json::json!({ "path": outside, "content": "nope" }).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_child_outside.contains("außerhalb des Projektordners blockiert"),
+            "Subagent inheriting Stage 1 lease must never escalate to full_host: {out_child_outside}"
+        );
+
+        // 5. Subagent calling desktop_preview(open) does NOT hijack global preview (deferred_to_parent=true)
+        let (_, out_sub_sb) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            r#"{"path":"/sandbox/sub_demo.html","content":"<p>Sub</p>"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(out_sub_sb.contains("erfolgreich geschrieben"), "{out_sub_sb}");
+        let (_, out_sub_prev) = crate::tool_dispatch::execute_tool_guarded(
+            "desktop_preview",
+            r#"{"action":"open","url":"/sandbox/sub_demo.html","label":"Sub Demo"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        let prev_json: serde_json::Value = serde_json::from_str(&out_sub_prev).unwrap();
+        assert_eq!(prev_json["deferred_to_parent"], true, "got: {out_sub_prev}");
+
+        // 6. Audit C1: desktop_preview(action="read") MUST enforce guardrails on arbitrary host files
+        //    and subagent desktop_preview(action="read") without explicit URL must be blocked!
+        let (_, out_prev_read_escape) = crate::tool_dispatch::execute_tool_guarded(
+            "desktop_preview",
+            &serde_json::json!({ "action": "read", "url": outside, "start": 0, "count": 50 }).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_prev_read_escape.contains("Fehler:") && out_prev_read_escape.contains("blockiert"),
+            "Audit C1: desktop_preview(read) must block outside-sandbox host file: {out_prev_read_escape}"
+        );
+        let (_, out_sub_read_global) = crate::tool_dispatch::execute_tool_guarded(
+            "desktop_preview",
+            r#"{"action":"read","start":0,"count":50}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_sub_read_global.contains("Subagenten dürfen das globale Vorschau-Fenster"),
+            "Audit C1: subagent must not snoop parent global preview pane: {out_sub_read_global}"
+        );
+        // Round-2 NEW-H1: subagent desktop_preview(read, url=http...) and desktop_preview(close) blocked!
+        let (_, out_sub_read_http) = crate::tool_dispatch::execute_tool_guarded(
+            "desktop_preview",
+            r#"{"action":"read","url":"https://x.invalid","start":0,"count":50}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_sub_read_http.contains("HTTP-URLs"),
+            "Audit Round-2 NEW-H1: subagent must not bypass preview read block via http URL: {out_sub_read_http}"
+        );
+        let (_, out_sub_close) = crate::tool_dispatch::execute_tool_guarded(
+            "desktop_preview",
+            r#"{"action":"close"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_sub_close.contains("nicht schließen"),
+            "Audit Round-2 NEW-H1: subagent must not close main preview pane: {out_sub_close}"
+        );
+
+        // 7. Audit M1: `cd /sandbox` must NOT overwrite persisted session_cwd
+        crate::shell_session::persist_session_shell_updates_guarded(
+            &parent_sid,
+            &db,
+            "cd /sandbox",
+            Some(&proj_str),
+            Some(&guardrails),
+        );
+        assert!(
+            db.get_session_cwd(&parent_sid)
+                .ok()
+                .flatten()
+                .is_none_or(|c| !hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&c)),
+            "Audit M1: cd /sandbox must never persist into session_cwd"
+        );
+
+        // 8. Audit H9: Under security.profile=strict, sandbox_approval_mode=auto must NOT downgrade manual!
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::revoke_live_lease(&parent_sid)
+        });
+        db.set_config("security.profile", "strict").unwrap();
+        db.set_config("security.approval_mode", "manual").unwrap();
+        db.set_config("security.sandbox_approval_mode", "auto").unwrap();
+        let (_, out_strict_sb) = crate::tool_dispatch::execute_tool_guarded(
+            "fs_write",
+            r#"{"path":"/sandbox/strict_blocked.txt","content":"nope"}"#,
+            &allowed,
+            10_000,
+            "manual",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert_eq!(
+            classify_permission_block("fs_write", &out_strict_sb),
+            Some(PermissionBlockKind::ManualApprovalRequired),
+            "Audit H9: strict profile must ignore sandbox_approval_mode=auto: {out_strict_sb}"
+        );
+
+        crate::delegation::clear_child_session_overrides(&child_sid);
+        let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir("default", &parent_sid);
+        let _ = hermes_tools::GuardrailConfig::remove_session_sandbox_dir("default", &child_sid);
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
 

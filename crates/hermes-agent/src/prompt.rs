@@ -456,6 +456,52 @@ impl AgentLoop {
             ));
         }
 
+        // v0.5.13: Isolierter Session-Sandbox-Ordner (`/sandbox`), Per-Ordner-RO/RW-Default & optionaler Immer-Mount (`/shared`).
+        let ws_ro_default = cfg_map
+            .get("permissions.sandbox_workspace_readonly")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+            .unwrap_or(true);
+        let writable_ws_dirs: Vec<String> = cfg_map
+            .get("terminal.sandbox_writable_dirs")
+            .map(|raw| hermes_tools::guardrails::parse_workspace_dirs(raw))
+            .unwrap_or_default();
+        let always_mount_mode = cfg_map
+            .get("terminal.sandbox_always_mount_mode")
+            .map(|s| hermes_tools::guardrails::parse_always_mount_mode(s))
+            .unwrap_or("off");
+        let always_mount_dir = cfg_map
+            .get("terminal.sandbox_always_mount_dir")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let mut sb_zone_hint = String::from(
+            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer beschreibbar (RW) und über Befehle hinweg persistent für diese Session — ideal für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).",
+        );
+        if ws_ro_default {
+            if writable_ws_dirs.is_empty() {
+                sb_zone_hint.push_str(
+                    "\n- **Projekt-/Arbeitsverzeichnisse (Sandbox-Normalfall = Nur Lesen):** Ohne aktiven Lease sind `/workspace` und `/workspaces/N` schreibgeschützt (`:ro`). Schreibe Entwürfe/Tests nach `/sandbox` oder bitte für direkte Projektänderungen um Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe).",
+                );
+            } else {
+                let rw_list = writable_ws_dirs
+                    .iter()
+                    .map(|d| format!("`{d}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sb_zone_hint.push_str(&format!(
+                    "\n- **Projekt-/Arbeitsverzeichnisse:** Standardmäßig Nur Lesen (`:ro`) ohne Lease; explizit in der Sandbox schreibbar (`:rw`): {rw_list}. Für weitere Projektordner nutze `/sandbox` oder einen Stufe-1 Arbeitsverzeichnisse-Lease."
+                ));
+            }
+        }
+        if always_mount_mode != "off"
+            && let Some(sh_dir) = always_mount_dir
+        {
+            let mode_lbl = if always_mount_mode == "rw" { "RW (Lesen & Schreiben)" } else { "RO (Nur Lesen)" };
+            sb_zone_hint.push_str(&format!(
+                "\n- **Sandbox-Immer-Mount (`/shared`, Env `$HERMES_SHARED_DIR`):** `{sh_dir}` ({mode_lbl})."
+            ));
+        }
+        soul.push_str(&sb_zone_hint);
+
         let enforce_fresh_deps = cfg_map
             .get("security.enforce_fresh_deps")
             .map(|v| {

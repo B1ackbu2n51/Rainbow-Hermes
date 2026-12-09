@@ -64,6 +64,7 @@ impl AppState {
                     | "permissions.sandbox_image"
                     | "permissions.sandbox_allow_network"
                     | "permissions.sandbox_require_network_isolation"
+                    | "permissions.sandbox_workspace_readonly"
                     | "permissions.windows_restricted_token"
                     | "permissions.windows_low_integrity"
                     | "browser.chrome_path"
@@ -71,6 +72,9 @@ impl AppState {
                     | "terminal.ssh_command"
                     | "terminal.cwd"
                     | "terminal.workspace_dirs"
+                    | "terminal.sandbox_writable_dirs"
+                    | "terminal.sandbox_always_mount_dir"
+                    | "terminal.sandbox_always_mount_mode"
                     | "sessions.export_dir"
                     | "artifacts.registered_paths"
                     | "python.executable"
@@ -1257,14 +1261,11 @@ impl GatewayServer {
         axum::extract::Path(session_id): axum::extract::Path<String>,
     ) -> Json<serde_json::Value> {
         let configs = state.db.get_all_configs().unwrap_or_default();
-        let profile = configs
-            .get("security.profile")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "standard".to_string());
+        let is_strict = hermes_tools::sandbox::is_strict_security_profile_active(&configs);
         let strict_allows_lease = configs
             .get("security.allow_session_live_lease")
             .is_some_and(|v| v == "true" || v == "1");
-        let strict_blocks_lease = profile == "strict" && !strict_allows_lease;
+        let strict_blocks_lease = is_strict && !strict_allows_lease;
         let db_cur = state.db.current();
         let st = hermes_state::sync_scope_profile_db(db_cur, || {
             hermes_agent::approval::live_lease_status(&session_id)
@@ -1328,6 +1329,7 @@ impl GatewayServer {
                         "type": "live_lease_changed",
                         "session_id": session_id,
                         "lease_active": false,
+                        "lease_scope": "none",
                         "allow_live_requests": false,
                         "timestamp": chrono::Utc::now().to_rfc3339()
                     })
@@ -1337,6 +1339,30 @@ impl GatewayServer {
             }
             "set_requests" => {
                 let allowed = body["allow_requests"].as_bool().unwrap_or(false);
+                if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+                    record_live_audit(
+                        &db_cur,
+                        "requests_blocked_external",
+                        "dangerous",
+                        "1-Shot Live-PC-Anfragen für externe Protokoll-/Plattform-Session abgelehnt",
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Externe Protokoll- und Plattform-Sessions dürfen keine Live-PC-Anfragen aktivieren."
+                        })),
+                    );
+                }
+                if allowed && body["human_confirmed"].as_bool() != Some(true) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Menschliche Bestätigung (human_confirmed=true) zum Aktivieren von 1-Shot Live-PC-Anfragen erforderlich."
+                        })),
+                    );
+                }
                 let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
                     hermes_agent::approval::set_session_live_requests(&session_id, allowed)
                 });
@@ -1351,6 +1377,7 @@ impl GatewayServer {
                         "type": "live_lease_changed",
                         "session_id": session_id,
                         "lease_active": st.lease_active,
+                        "lease_scope": st.lease_scope,
                         "remaining_secs": st.remaining_secs,
                         "allow_live_requests": st.allow_live_requests,
                         "timestamp": chrono::Utc::now().to_rfc3339()
@@ -1369,15 +1396,51 @@ impl GatewayServer {
                         })),
                     );
                 }
+                if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+                    record_live_audit(
+                        &db_cur,
+                        "lease_blocked_external",
+                        "dangerous",
+                        "Session-Lease für externe Protokoll-/Plattform-Session abgelehnt",
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Externe Protokoll- und Plattform-Sessions dürfen keinen Workspace- oder Live-PC-Lease erhalten."
+                        })),
+                    );
+                }
+                // Audit M3 (Fail-Closed Least Privilege): Fehlendes `scope` fällt auf Stufe 1 (`workspace`),
+                // niemals stillschweigend auf Stufe 2 (`full_host`) zurück.
+                let lease_scope = match body["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => hermes_agent::approval::LeaseScope::Workspace,
+                    Some(raw_scope) => match hermes_agent::approval::LeaseScope::parse_strict(raw_scope) {
+                        Some(parsed) => parsed,
+                        None => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "ok": false,
+                                    "error": format!("Unbekannter Lease-Umfang '{raw_scope}' (erlaubt: workspace, full_host).")
+                                })),
+                            );
+                        }
+                    },
+                };
                 let configs = db_cur.get_all_configs().unwrap_or_default();
-                let profile = configs
-                    .get("security.profile")
+                let profile = std::env::var("HERMES_SECURITY_PROFILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| configs.get("security.profile").cloned())
                     .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "standard".to_string());
+                let is_strict = hermes_tools::sandbox::is_strict_security_profile_active(&configs);
                 let strict_allows_lease = configs
                     .get("security.allow_session_live_lease")
                     .is_some_and(|v| v == "true" || v == "1");
-                if profile == "strict" && !strict_allows_lease {
+                if is_strict && !strict_allows_lease {
                     record_live_audit(
                         &db_cur,
                         "lease_blocked_strict",
@@ -1388,7 +1451,7 @@ impl GatewayServer {
                         StatusCode::FORBIDDEN,
                         Json(json!({
                             "ok": false,
-                            "error": "Im Sicherheitsprofil 'strict' sind zeitliche Session-Live-Leases gesperrt. CLI-Opt-in: `rusty_hermes config set security.allow_session_live_lease true` (oder nutze 1-Shot Live-Anfragen)."
+                            "error": "Im Sicherheitsprofil 'strict' sind zeitliche Session-Leases gesperrt. CLI-Opt-in: `rusty_hermes config set security.allow_session_live_lease true` (oder nutze 1-Shot Live-Anfragen)."
                         })),
                     );
                 }
@@ -1406,21 +1469,43 @@ impl GatewayServer {
                     .as_u64()
                     .unwrap_or(15)
                     .clamp(1, hermes_agent::approval::MAX_LIVE_LEASE_MINUTES);
-                let allow_req = body["allow_requests"].as_bool().unwrap_or(true);
+                // Audit M3: Stufe 1 (`workspace`) aktiviert niemals heimlich 1-Shot-Full-Host-Anfragen.
+                let allow_req = if lease_scope == hermes_agent::approval::LeaseScope::Workspace {
+                    false
+                } else {
+                    body["allow_requests"].as_bool().unwrap_or(true)
+                };
                 let cwd = body["cwd"]
                     .as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| db_cur.get_session_cwd(&session_id).ok().flatten())
                     .or_else(|| configs.get("terminal.cwd").cloned());
                 let st = hermes_state::sync_scope_profile_db(std::sync::Arc::clone(&db_cur), || {
-                    hermes_agent::approval::grant_live_lease(&session_id, mins, allow_req, cwd)
+                    hermes_agent::approval::grant_live_lease_scoped(
+                        &session_id,
+                        mins,
+                        allow_req,
+                        cwd,
+                        lease_scope,
+                    )
                 });
+                let audit_risk = if lease_scope == hermes_agent::approval::LeaseScope::Workspace {
+                    "mutating"
+                } else {
+                    "dangerous"
+                };
                 record_live_audit(
                     &db_cur,
-                    "lease_granted",
-                    "dangerous",
+                    if lease_scope == hermes_agent::approval::LeaseScope::Workspace {
+                        "workspace_lease_granted"
+                    } else {
+                        "lease_granted"
+                    },
+                    audit_risk,
                     &format!(
-                        "Session-Live-Lease gestartet ({mins} Min., Profil={profile}, Freigabemodus={approval_mode}, Shell-Manual-OptIn={shell_manual_opt_in}, blocked_paths+Destruktivschutz aktiv)"
+                        "Session-Lease gestartet (Stufe={}, {mins} Min., Profil={profile}, Freigabemodus={approval_mode}, Shell-Manual-OptIn={shell_manual_opt_in}, blocked_paths+Destruktivschutz aktiv)",
+                        lease_scope.as_str()
                     ),
                 );
                 let _ = state.event_bus.send(
@@ -1428,6 +1513,7 @@ impl GatewayServer {
                         "type": "live_lease_changed",
                         "session_id": session_id,
                         "lease_active": st.lease_active,
+                        "lease_scope": st.lease_scope,
                         "remaining_secs": st.remaining_secs,
                         "allow_live_requests": st.allow_live_requests,
                         "timestamp": chrono::Utc::now().to_rfc3339()

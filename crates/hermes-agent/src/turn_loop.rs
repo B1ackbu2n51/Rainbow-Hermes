@@ -140,7 +140,7 @@ pub(crate) fn overrides_preserve_frozen_system_prompt(
 /// Returns `true` for external protocol/platform sessions (`mcp-server`, `acp*`,
 /// `telegram:`, `discord:`, `slack:`, `whatsapp:`, `email:`, `signal:`, `matrix:`, `webhook:`, etc.)
 /// that must never bypass toolset/approval boundaries via direct local shortcuts like `exec:`.
-pub(crate) fn is_external_protocol_or_platform_session(session_id: &str) -> bool {
+pub fn is_external_protocol_or_platform_session(session_id: &str) -> bool {
     let low = session_id.trim().to_ascii_lowercase();
     low == "mcp-server"
         || low.starts_with("acp")
@@ -3584,6 +3584,10 @@ impl AgentLoop {
                                             | PermissionBlockKind::StrictSandboxBackend
                                     )
                                     && matches!(blocked_tool.as_str(), "terminal_exec" | "execute_code");
+                                let can_offer_workspace_lease = !is_external_session
+                                    && !is_subagent_session
+                                    && live_lease_allowed
+                                    && block_kind == PermissionBlockKind::WorkspaceReadOnly;
                                 let can_offer_live_lease = can_unlock_live_1shot && live_lease_allowed;
                                 emit_agent_event(json!({
                                     "type": "permission_feedback_triggered",
@@ -3593,6 +3597,7 @@ impl AgentLoop {
                                     "label": block_kind.label_de(),
                                     "actionable": {
                                         "can_one_shot": can_unlock_live_1shot,
+                                        "can_start_workspace_lease": can_offer_workspace_lease,
                                         "can_start_live_lease": can_offer_live_lease,
                                         "strict_profile": is_strict_now,
                                         "suggested_lease_minutes": [15, 60]
@@ -3600,13 +3605,26 @@ impl AgentLoop {
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
                                 let unlock_live_opt = "🎯 1-Shot Live-PC freischalten & diesen Befehl direkt vorschlagen".to_string();
-                                let lease_15_opt = "⚡ Live-PC-Lease starten (15 Min., nur dieser Chat) & fortfahren".to_string();
-                                let lease_60_opt = "⚡ Live-PC-Lease starten (60 Min., nur dieser Chat) & fortfahren".to_string();
+                                let ws_lease_15_opt = "📂 Stufe 1: Arbeitsverzeichnisse-Lease starten (15 Min., nur konfigurierte Ordner RW) & fortfahren".to_string();
+                                let ws_lease_60_opt = "📂 Stufe 1: Arbeitsverzeichnisse-Lease starten (60 Min., nur konfigurierte Ordner RW) & fortfahren".to_string();
+                                let use_sandbox_opt = "🧪 Stattdessen im isolierten /sandbox-Ordner arbeiten (Projekt bleibt unverändert)".to_string();
+                                let lease_15_opt = "⚡ Stufe 2: Vollen Live-PC-Lease starten (15 Min., nur dieser Chat) & fortfahren".to_string();
+                                let lease_60_opt = "⚡ Stufe 2: Vollen Live-PC-Lease starten (60 Min., nur dieser Chat) & fortfahren".to_string();
                                 let ask_grant_opt = "🔑 Ich passe die Berechtigung selbst an — sag mir kurz wo, und pausiere".to_string();
                                 let propose_alt_opt = "💡 Erst sichere Alternativen vorschlagen (noch nichts ausführen)".to_string();
                                 let proceed_alt_opt = "✅ Mit sicherer Alternative innerhalb der aktuellen Berechtigungen fortfahren".to_string();
                                 let stop_opt = "⛔ Aufgabe hier stoppen & Zwischenstand melden".to_string();
+                                let can_offer_sandbox_fallback = block_kind
+                                    == crate::tool_dispatch::PermissionBlockKind::WorkspaceReadOnly
+                                    && !is_external_session;
                                 let mut choices: Vec<String> = Vec::new();
+                                if can_offer_workspace_lease {
+                                    choices.push(ws_lease_15_opt.clone());
+                                    choices.push(ws_lease_60_opt.clone());
+                                }
+                                if can_offer_sandbox_fallback {
+                                    choices.push(use_sandbox_opt.clone());
+                                }
                                 if can_unlock_live_1shot {
                                     choices.push(unlock_live_opt.clone());
                                 }
@@ -3641,7 +3659,66 @@ impl AgentLoop {
                                         .and_then(Value::as_str)
                                         .map(hermes_tools::clarify::strip_recommended)
                                         .unwrap_or_default();
-                                    if outcome == "submitted" && can_unlock_live_1shot && picked == unlock_live_opt {
+                                    if outcome == "submitted"
+                                        && can_offer_workspace_lease
+                                        && (picked == ws_lease_15_opt || picked == ws_lease_60_opt)
+                                    {
+                                        let lease_mins: u64 = if picked == ws_lease_60_opt { 60 } else { 15 };
+                                        let db_cur = self.db.current();
+                                        let sess_cwd = db_cur
+                                            .get_session_cwd(session_id)
+                                            .ok()
+                                            .flatten()
+                                            .or_else(|| live_cfg_cur.get("terminal.cwd").cloned());
+                                        let st = hermes_state::sync_scope_profile_db(
+                                            std::sync::Arc::clone(&db_cur),
+                                            || {
+                                                approval::grant_live_lease_scoped(
+                                                    session_id,
+                                                    lease_mins,
+                                                    false,
+                                                    sess_cwd,
+                                                    approval::LeaseScope::Workspace,
+                                                )
+                                            },
+                                        );
+                                        let _ = db_cur.record_audit_event(
+                                            Some(session_id),
+                                            "workspace_lease",
+                                            "workspace_lease_granted_via_permission_feedback",
+                                            Some(&blocked_tool),
+                                            Some("mutating"),
+                                            &format!(
+                                                "Stufe-1 Arbeitsverzeichnisse-Lease ({lease_mins} Min.) direkt über Block-Karte gestartet ({})",
+                                                block_kind.key()
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "live_lease_changed",
+                                            "session_id": session_id,
+                                            "lease_active": st.lease_active,
+                                            "lease_scope": st.lease_scope,
+                                            "remaining_secs": st.remaining_secs,
+                                            "allow_live_requests": st.allow_live_requests,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        blocked_terminal_permission = None;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat Stufe 1 (Arbeitsverzeichnisse-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Deine konfigurierten Projekt-/Arbeitsverzeichnisse sind jetzt RW; der Rest des PCs bleibt isoliert. Wiederhole den benötigten Schreibschritt jetzt sauber.]"
+                                            )
+                                        }));
+                                    } else if outcome == "submitted"
+                                        && can_offer_sandbox_fallback
+                                        && picked == use_sandbox_opt
+                                    {
+                                        blocked_terminal_permission = None;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer möchte die Projektordner unverändert lassen. Schreibe die neuen/geänderten Dateien stattdessen sauber in den isolierten Session-Sandbox-Ordner `/sandbox` (`$HERMES_SANDBOX_DIR`) und nenne den Pfad für Vorschau & Download.]"
+                                        }));
+                                    } else if outcome == "submitted" && can_unlock_live_1shot && picked == unlock_live_opt {
                                         let db_cur = self.db.current();
                                         let st = hermes_state::sync_scope_profile_db(
                                             std::sync::Arc::clone(&db_cur),
@@ -3659,6 +3736,7 @@ impl AgentLoop {
                                             "type": "live_lease_changed",
                                             "session_id": session_id,
                                             "lease_active": st.lease_active,
+                                            "lease_scope": st.lease_scope,
                                             "remaining_secs": st.remaining_secs,
                                             "allow_live_requests": st.allow_live_requests,
                                             "timestamp": chrono::Utc::now().to_rfc3339()
@@ -3681,7 +3759,15 @@ impl AgentLoop {
                                             .or_else(|| live_cfg_cur.get("terminal.cwd").cloned());
                                         let st = hermes_state::sync_scope_profile_db(
                                             std::sync::Arc::clone(&db_cur),
-                                            || approval::grant_live_lease(session_id, lease_mins, true, sess_cwd),
+                                            || {
+                                                approval::grant_live_lease_scoped(
+                                                    session_id,
+                                                    lease_mins,
+                                                    true,
+                                                    sess_cwd,
+                                                    approval::LeaseScope::FullHost,
+                                                )
+                                            },
                                         );
                                         let _ = db_cur.record_audit_event(
                                             Some(session_id),
@@ -3690,7 +3776,7 @@ impl AgentLoop {
                                             Some(&blocked_tool),
                                             Some("dangerous"),
                                             &format!(
-                                                "Live-PC-Lease ({lease_mins} Min.) direkt über Block-Karte gestartet ({})",
+                                                "Stufe-2 Live-PC-Lease ({lease_mins} Min.) direkt über Block-Karte gestartet ({})",
                                                 block_kind.key()
                                             ),
                                         );
@@ -3698,6 +3784,7 @@ impl AgentLoop {
                                             "type": "live_lease_changed",
                                             "session_id": session_id,
                                             "lease_active": st.lease_active,
+                                            "lease_scope": st.lease_scope,
                                             "remaining_secs": st.remaining_secs,
                                             "allow_live_requests": st.allow_live_requests,
                                             "timestamp": chrono::Utc::now().to_rfc3339()
@@ -3706,7 +3793,7 @@ impl AgentLoop {
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": format!(
-                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt einen zeitbegrenzten Live-PC-Lease ({lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `terminal_exec` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt Stufe 2 (Vollen Live-PC-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `terminal_exec` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
                                             )
                                         }));
                                     } else if outcome == "submitted" && picked == ask_grant_opt {

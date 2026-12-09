@@ -260,6 +260,14 @@ impl GatewayServer {
                 get(Self::session_cwd_get_handler).post(Self::session_cwd_set_handler),
             )
             .route(
+                "/api/sessions/{id}/sandbox-files",
+                get(Self::session_sandbox_files_list_handler),
+            )
+            .route(
+                "/api/sessions/{id}/sandbox-files/promote",
+                post(Self::session_sandbox_files_promote_handler),
+            )
+            .route(
                 "/api/security/prompt-guard/scan",
                 post(Self::prompt_guard_scan_handler),
             )

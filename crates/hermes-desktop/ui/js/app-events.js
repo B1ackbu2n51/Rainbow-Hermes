@@ -491,6 +491,18 @@
                 }
             } else if (data.type === 'desktop_ui' && window.HermesArtifacts) {
                 window.HermesArtifacts.handleDesktopUiEvent(data);
+            } else if (data.type === 'subagent_preview_artifact') {
+                if (typeof showToast === 'function') {
+                    showToast(`🧪 Subagent-Vorschau bereit: ${data.label || data.url || '/sandbox'}`);
+                }
+                if (window.HermesArtifacts) {
+                    if (typeof window.HermesArtifacts.registerSubagentPreviewArtifact === 'function') {
+                        window.HermesArtifacts.registerSubagentPreviewArtifact(data);
+                    }
+                    if (typeof window.HermesArtifacts.refreshSandboxFiles === 'function') {
+                        window.HermesArtifacts.refreshSandboxFiles();
+                    }
+                }
             } else if (data.type === 'memory_extracted') {
                 const cnt = Number(data.count || 0);
                 if (cnt > 0) {
@@ -3480,15 +3492,29 @@
             }
             if (st.lease_active && st.remaining_secs > 0) {
                 const remStr = formatLiveLeaseRemaining(st.remaining_secs);
-                if (pillIco) pillIco.textContent = '🔴';
-                if (pillLbl) pillLbl.textContent = `Live-PC aktiv (${remStr})`;
-                if (pill) {
-                    pill.classList.add('live-pill-active');
-                    pill.title = `Zeitlich begrenzter Live-PC-Lease aktiv (noch ${remStr}). Klicken zum Beenden oder Anpassen.`;
-                }
-                if (statusBadge) {
-                    statusBadge.textContent = `🔴 Live aktiv (${remStr})`;
-                    statusBadge.style.color = '#f87171';
+                const isWorkspaceScope = st.lease_scope === 'workspace';
+                if (isWorkspaceScope) {
+                    if (pillIco) pillIco.textContent = '📂';
+                    if (pillLbl) pillLbl.textContent = `Ordner-Lease (${remStr})`;
+                    if (pill) {
+                        pill.classList.add('live-pill-oneshot');
+                        pill.title = `Stufe 1: Arbeitsverzeichnisse-Lease aktiv (noch ${remStr}) — nur konfigurierte Ordner RW, Rest des PCs isoliert.`;
+                    }
+                    if (statusBadge) {
+                        statusBadge.textContent = `📂 Stufe 1: Ordner RW (${remStr})`;
+                        statusBadge.style.color = '#fbbf24';
+                    }
+                } else {
+                    if (pillIco) pillIco.textContent = '🔴';
+                    if (pillLbl) pillLbl.textContent = `Live-PC aktiv (${remStr})`;
+                    if (pill) {
+                        pill.classList.add('live-pill-active');
+                        pill.title = `Stufe 2: Voller Live-PC-Lease aktiv (noch ${remStr}). Klicken zum Beenden oder Anpassen.`;
+                    }
+                    if (statusBadge) {
+                        statusBadge.textContent = `🔴 Stufe 2: Live-PC (${remStr})`;
+                        statusBadge.style.color = '#f87171';
+                    }
                 }
             } else if (st.allow_live_requests) {
                 if (pillIco) pillIco.textContent = '⚡';
@@ -3506,7 +3532,7 @@
                 if (pillLbl) pillLbl.textContent = 'Sandbox-Modus';
                 if (pill) {
                     pill.classList.add('live-pill-sandbox');
-                    pill.title = 'Ausführungsort: Isolierte Sandbox (Standard). Klicken für Live-PC-Freigabe oder zeitlichen Lease (/live).';
+                    pill.title = 'Ausführungsort: Isolierte Sandbox (/sandbox RW, Projektordner standardmäßig RO). Klicken für Stufe 1/2 Lease (/live).';
                 }
                 if (statusBadge) {
                     statusBadge.textContent = '🛡️ Sandbox';
@@ -3516,13 +3542,30 @@
             if (!bar) return;
             if (st.lease_active && st.remaining_secs > 0) {
                 const remStr = formatLiveLeaseRemaining(st.remaining_secs);
+                const isWorkspaceScope = st.lease_scope === 'workspace';
                 bar.style.display = 'flex';
-                bar.innerHTML = `
-                    <span>⚡ <strong>Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${remStr}</code> · Host-Dateisystem &amp; Shell offen nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv)</span>
-                    <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
-                `;
+                if (isWorkspaceScope) {
+                    bar.style.borderColor = '#f59e0b';
+                    bar.style.background = 'rgba(245,158,11,0.12)';
+                    bar.style.color = '#fde68a';
+                    bar.innerHTML = `
+                        <span>📂 <strong>Stufe 1: Arbeitsverzeichnisse-Lease aktiv (nur dieser Chat)</strong> · noch <code>${remStr}</code> · Konfigurierte Projektordner RW, Rest des PCs bleibt isoliert</span>
+                        <button type="button" class="btn-outline" style="padding:2px 9px; font-size:0.74rem; border-color:#f59e0b; color:#fde68a;" data-on-click="revokeSessionLiveLease()">⛔ Lease beenden</button>
+                    `;
+                } else {
+                    bar.style.borderColor = '#ef4444';
+                    bar.style.background = 'rgba(239,68,68,0.12)';
+                    bar.style.color = '#fecaca';
+                    bar.innerHTML = `
+                        <span>⚡ <strong>Stufe 2: Voller Live-PC-Lease aktiv (nur dieser Chat)</strong> · noch <code>${remStr}</code> · Host-Dateisystem &amp; Shell offen nach Freigabemodus (blocked_paths, Destruktiv-Schutz &amp; Audit-Log aktiv)</span>
+                        <button type="button" class="btn-danger" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">⛔ Live beenden</button>
+                    `;
+                }
             } else if (st.allow_live_requests) {
                 bar.style.display = 'flex';
+                bar.style.borderColor = '#f59e0b';
+                bar.style.background = 'rgba(245,158,11,0.10)';
+                bar.style.color = '#fde68a';
                 bar.innerHTML = `
                     <span>🎯 <strong>1-Shot Live-PC-Anfragen aktiv (nur dieser Chat)</strong> · Der Agent darf getestete Befehle für den echten PC vorschlagen (rote Einmal-Freigabe erforderlich)</span>
                     <button type="button" class="btn-outline" style="padding:2px 9px; font-size:0.74rem;" data-on-click="revokeSessionLiveLease()">Deaktivieren</button>
@@ -3600,7 +3643,7 @@
                 const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'set_requests', allow_requests: nextVal })
+                    body: JSON.stringify({ action: 'set_requests', allow_requests: nextVal, human_confirmed: true })
                 });
                 const d = await res.json().catch(() => ({}));
                 if (res.ok && d.status) {
@@ -3627,30 +3670,39 @@
             if (e.key === 'Enter') {
                 e.preventDefault();
                 e.stopPropagation();
-                startSessionLiveLeaseFromInput();
+                startSessionLiveLeaseFromInput('workspace');
             }
         }
 
-        function startSessionLiveLeaseFromInput() {
+        function startSessionLiveLeaseFromInput(scope) {
             const inp = document.getElementById('live-lease-minutes-input');
             const raw = inp ? Number(inp.value) : 15;
             const mins = Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Math.round(raw || 15)));
             if (inp) inp.value = String(mins);
-            startSessionLiveLease(mins);
+            startSessionLiveLease(mins, scope || 'workspace');
         }
 
-        async function startSessionLiveLease(minutes) {
+        async function startSessionLiveLease(minutes, scope) {
             const menu = document.getElementById('composer-live-menu');
             if (menu) menu.classList.remove('open');
+            const normScope = scope === 'full_host' ? 'full_host' : 'workspace';
             const mins = Math.max(1, Math.min(MAX_LIVE_LEASE_MINUTES_UI, Number(minutes) || 15));
             const durLabel = formatLiveLeaseMinutesLabel(mins);
+            const isWs = normScope === 'workspace';
             const longWarning = mins > 60
-                ? `\n\n⚠️ Langzeit-Lease (> 60 Min.): Dein Host-Dateisystem & deine Shell bleiben bis zu ${durLabel} geöffnet (jederzeit oben über „⛔ Live beenden“ stoppbar).`
+                ? `\n\n⚠️ Langzeit-Lease (> 60 Min.): Die Freigabe bleibt bis zu ${durLabel} aktiv (jederzeit oben über „⛔ Beenden“ stoppbar).`
                 : '';
+            const confirmMsg = isWs
+                ? `Stufe 1 — Arbeitsverzeichnisse-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt nach ${durLabel} oder Neustart)\n• Öffnet ausschließlich deine konfigurierten Projekt-/Arbeitsverzeichnisse zum Schreiben (RW)\n• Container-/Pfad-Isolation für den Rest deines PCs bleibt aktiv; es gilt dein Freigabemodus, blocked_paths & Audit-Log.${longWarning}`
+                : `Stufe 2 — Vollen Live-PC-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.${longWarning}`;
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
-                    `Zeitlich begrenzten Session-Live-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.${longWarning}`,
-                    { title: `⚡ Live-PC-Lease (${durLabel})`, okLabel: mins > 60 ? `Ja, ${durLabel} starten` : 'Live-Lease starten', danger: true }
+                    confirmMsg,
+                    {
+                        title: isWs ? `📂 Stufe 1: Arbeitsverzeichnisse-Lease (${durLabel})` : `⚡ Stufe 2: Voller Live-PC-Lease (${durLabel})`,
+                        okLabel: isWs ? `Ordner-Lease (${durLabel}) starten` : (mins > 60 ? `Ja, ${durLabel} starten` : 'Live-Lease starten'),
+                        danger: !isWs
+                    }
                 )
                 : false;
             if (!ok) return;
@@ -3659,17 +3711,28 @@
                 const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/live-lease`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'grant', duration_minutes: mins, allow_requests: true, human_confirmed: true })
+                    body: JSON.stringify({
+                        action: 'grant',
+                        scope: normScope,
+                        duration_minutes: mins,
+                        allow_requests: !isWs,
+                        human_confirmed: true
+                    })
                 });
                 const d = await res.json().catch(() => ({}));
                 if (res.ok && d.ok) {
                     await refreshSessionLiveLeaseBar();
-                    if (typeof showToast === 'function') showToast(`⚡ Live-PC-Lease für ${durLabel} aktiviert.`, 'warn');
+                    if (typeof showToast === 'function') {
+                        showToast(
+                            isWs ? `📂 Stufe-1 Ordner-Lease für ${durLabel} aktiviert.` : `⚡ Stufe-2 Live-PC-Lease für ${durLabel} aktiviert.`,
+                            'warn'
+                        );
+                    }
                 } else {
-                    if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ ' + (d.error || 'Live-Lease abgelehnt'));
+                    if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ ' + (d.error || 'Lease abgelehnt'));
                 }
             } catch (e) {
-                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ Live-Lease Fehler: ' + e.message);
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠️ Lease Fehler: ' + e.message);
             }
         }
 

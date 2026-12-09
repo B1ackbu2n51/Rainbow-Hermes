@@ -1038,9 +1038,10 @@ impl AppState {
         let pty_registry = Arc::new(crate::pty_api::PtyRegistry::new());
         // Desktop-UI-Bridge + Emitter für desktop_preview / drive_preview / read_terminal / set_theme.
         let desktop_state = crate::desktop_bridge::GatewayDesktopState::new();
-        crate::desktop_bridge::GatewayDesktopBridge::install(
+        crate::desktop_bridge::GatewayDesktopBridge::install_with_db(
             Arc::clone(&desktop_state),
             tx.clone(),
+            Some(sw_db.clone()),
         );
         let profile_pool = Arc::new(crate::profile_pool::ProfileRuntimePool::new());
         let seed_name = db.profile_name();

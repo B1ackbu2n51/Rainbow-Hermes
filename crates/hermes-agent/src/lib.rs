@@ -65,6 +65,7 @@ mod turn_runtime;
 mod tests;
 
 pub use attachments::{clean_generated_session_title, extract_think_blocks, record_tool_outcome};
+pub use turn_loop::is_external_protocol_or_platform_session;
 pub use delegation_matrix::{
     DelegationMatrixRule, load_profile_delegation_overrides, parse_delegation_matrix,
     resolve_delegation_matrix_rule,

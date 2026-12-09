@@ -355,6 +355,7 @@ impl GatewayServer {
             Ok((deleted_sessions, deleted_messages)) => {
                 let profile_name = state.db.current().profile_name();
                 let _ = hermes_tools::GuardrailConfig::remove_profile_attachment_dir(&profile_name);
+                let _ = hermes_tools::GuardrailConfig::remove_profile_sandbox_dir(&profile_name);
                 let _ = state.db.set_config("artifacts.dismissed", "[]");
                 let _ = state.event_bus.send(
                     json!({

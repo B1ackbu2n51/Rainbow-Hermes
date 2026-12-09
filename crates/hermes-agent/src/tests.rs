@@ -4618,6 +4618,8 @@ async fn mcp_and_acp_approval_floor_yb_media_guards_relative_paths_and_sandbox_i
     std::fs::write(proj.join("sub").join("note.txt"), "hello_rel_world\n")?;
     db.set_config("terminal.cwd", proj.to_string_lossy().as_ref())?;
     db.set_config("permissions.sandbox_mode", "project")?;
+    // v0.5.13: Opt test project dir into RW so fs_write reaches & verifies the MCP/ACP manual approval floor.
+    db.set_config("permissions.sandbox_workspace_readonly", "false")?;
     // Even if DB has auto + yolo=true, mcp-server and acp* sessions must NOT downgrade caller manual mode!
     db.set_config("security.approval_mode", "auto")?;
     db.set_config("security.yolo_mode", "true")?;
@@ -4971,6 +4973,10 @@ async fn long_horizon_30_step_agent_loop_recovers_from_errors_and_oscillation_an
     db.set_config("model", "long-horizon-mock")?;
     db.set_config("terminal.cwd", tmp.to_string_lossy().as_ref())?;
     db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config(
+        "terminal.sandbox_writable_dirs",
+        &serde_json::to_string(&vec![tmp.to_string_lossy().to_string()])?,
+    )?;
     db.set_config("security.approval_mode", "auto")?;
     db.set_config("permissions.max_tool_loops", "40")?;
     db.set_config("memory.auto_extract", "false")?;

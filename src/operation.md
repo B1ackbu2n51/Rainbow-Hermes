@@ -5,7 +5,7 @@
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
 cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
-cargo test --workspace                         # 5.832 literale #[test]-Attribute (0 Makros)
+cargo test --workspace                         # 5.836 literale #[test]-Attribute (0 Makros)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1 # Reproduzierbare 7-Gate-Gesamtprüfung
 cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
 cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit (+ --live)
@@ -52,6 +52,10 @@ Status-Check: `GET /api/status` → `{"status":"healthy","backend":"rusty-hermes
 | `HERMES_LEGACY_LM_MONITOR_DIR` | Optionaler Pfad für externen LM-Monitor-Traffic-Import |
 | `HERMES_INSTALL_DIR` | Optionaler Override für bestehendes Installationsverzeichnis im Installer |
 | `HERMES_ATTACHMENTS_DIR` | Laufzeit-Umgebungsvariable in Sandbox-/Code-Kernel-Prozessen: zeigt schreibgeschützt auf die Chat-Anhänge der aktiven Session (`/attachments` in Docker/Podman/`bwrap`/`wsl_bwrap`, isolierter Host-Pfad unter `<state_root>/attachments/<prof>/<sess>` bei `os`/`execute_code`; wird bei leerem Ordner geleert) |
+| `HERMES_SANDBOX_DIR` | Laufzeit-Umgebungsvariable in Sandbox-/Code-Kernel-Prozessen: zeigt schreibbar auf das persistente, isolierte Session-Sandbox-Verzeichnis (`/sandbox` in Docker/Podman/`bwrap`/`wsl_bwrap`, `<state_root>/sandboxes/<prof>/<sess>` bei `os`/`execute_code`) |
+| `HERMES_PARENT_SANDBOX_DIR` | Laufzeit-Umgebungsvariable für Subagenten: zeigt schreibgeschützt auf das Sandbox-Verzeichnis der authentischen Eltern-Session (`/parent-sandbox:ro`) |
+| `HERMES_SHARED_DIR` | Optionale Laufzeit-Umgebungsvariable bei aktiviertem Sandbox-Immer-Mount (`terminal.sandbox_always_mount_mode = ro\|rw`): zeigt auf `/shared` bzw. den validierten Host-Ordner |
+| `HERMES_SECURITY_PROFILE` | Prozessweiter Sicherheitsprofil-Override (`strict` \| `high` \| `paranoid` \| `enterprise` \| `secure`; leerer Wert fällt auf SQLite `security.profile` zurück) |
 | `HERMES_SKIP_ALIGNMENT_HOOK` | `1` überspringt im Notfall den lokalen `.githooks/pre-commit` Alignment-Hook |
 
 ## 5. Automatisches 7-Säulen-Alignment-Gate & Test Controller (Commit & CI)

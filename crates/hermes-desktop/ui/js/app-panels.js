@@ -910,6 +910,33 @@
                     }
                     return;
                 }
+                if (key === 'terminal.sandbox_always_mount_mode' || key === 'terminal.sandbox_always_mount_dir') {
+                    const amDir = key === 'terminal.sandbox_always_mount_dir'
+                        ? String(val || '').trim()
+                        : String((window.__configCache && window.__configCache['terminal.sandbox_always_mount_dir']) || '').trim();
+                    const amMode = key === 'terminal.sandbox_always_mount_mode'
+                        ? String(val || 'off').trim().toLowerCase()
+                        : String((window.__configCache && window.__configCache['terminal.sandbox_always_mount_mode']) || 'off').trim().toLowerCase();
+                    if (amMode !== 'off' && !amDir) {
+                        if (!(opts && opts.silent)) showButterbarNotice('ℹ️ Bitte zusätzlich ein Immer-Mount-Verzeichnis (/shared) angeben.');
+                        return;
+                    }
+                    const wsRes = await fetch(`${API_BASE}/api/system/workspaces`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: 'set_always_mount', path: amDir, mode: amMode })
+                    });
+                    const wsData = await wsRes.json().catch(() => null);
+                    if (wsData && wsData.ok) {
+                        if (typeof applyGlobalWorkspacePayload === 'function') applyGlobalWorkspacePayload(wsData);
+                        window.__configCache['terminal.sandbox_always_mount_dir'] = wsData.always_mount_dir || '';
+                        window.__configCache['terminal.sandbox_always_mount_mode'] = wsData.always_mount_mode || 'off';
+                        if (!(opts && opts.silent)) showButterbarNotice(`✔ Immer-Mount (/shared) aktualisiert: ${wsData.always_mount_mode || 'off'}`);
+                    } else if (!(opts && opts.silent)) {
+                        showButterbarNotice(`⚠ ${(wsData && wsData.error) || 'Immer-Mount konnte nicht gespeichert werden.'}`);
+                    }
+                    return;
+                }
                 const res = await fetch(`${API_BASE}/api/config`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -4281,7 +4308,15 @@
 
         function applyGlobalWorkspacePayload(data) {
             if (!data || typeof data !== 'object') return;
-            const prev = window.__globalCwdState || { cwd: '', extra_dirs: [], all_dirs: [] };
+            const prev = window.__globalCwdState || {
+                cwd: '',
+                extra_dirs: [],
+                all_dirs: [],
+                writable_dirs: [],
+                workspace_readonly_default: true,
+                always_mount_dir: '',
+                always_mount_mode: 'off'
+            };
             const cwd = typeof data.cwd === 'string' && data.cwd.trim()
                 ? data.cwd.trim()
                 : (typeof data.global_cwd === 'string' && data.global_cwd.trim() ? data.global_cwd.trim() : prev.cwd);
@@ -4289,7 +4324,25 @@
             const all_dirs = Array.isArray(data.all_dirs)
                 ? data.all_dirs
                 : (cwd ? [cwd, ...extra_dirs.filter(d => d.toLowerCase() !== cwd.toLowerCase())] : [...extra_dirs]);
-            window.__globalCwdState = { cwd, extra_dirs, all_dirs };
+            const writable_dirs = Array.isArray(data.writable_dirs) ? data.writable_dirs : (prev.writable_dirs || []);
+            const workspace_readonly_default = typeof data.workspace_readonly_default === 'boolean'
+                ? data.workspace_readonly_default
+                : (prev.workspace_readonly_default !== false);
+            const always_mount_dir = typeof data.always_mount_dir === 'string'
+                ? data.always_mount_dir
+                : (data.always_mount_dir === null ? '' : (prev.always_mount_dir || ''));
+            const always_mount_mode = typeof data.always_mount_mode === 'string' && data.always_mount_mode.trim()
+                ? data.always_mount_mode.trim().toLowerCase()
+                : (prev.always_mount_mode || 'off');
+            window.__globalCwdState = {
+                cwd,
+                extra_dirs,
+                all_dirs,
+                writable_dirs,
+                workspace_readonly_default,
+                always_mount_dir,
+                always_mount_mode
+            };
             if (window.__activeSessionCwdState && window.__activeSessionCwdState.inherited) {
                 window.__activeSessionCwdState.effective_cwd = cwd;
             }
@@ -4407,10 +4460,35 @@
             const en = _isEnglishUi();
             const preserveInputs = !!(opts && opts.preserveInputs);
 
-            // Global primary input
+            // Global primary input + per-folder RO/RW Sandbox toggle
             const globalInput = document.getElementById('cwd-input-field');
             if (globalInput && (!preserveInputs || !globalInput.value.trim())) {
                 globalInput.value = g.cwd || '';
+            }
+            const normPathKey = (p) => String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+            const writableSet = new Set((Array.isArray(g.writable_dirs) ? g.writable_dirs : []).map(normPathKey));
+            const isDirWritableInSandbox = (p) => g.workspace_readonly_default === false || writableSet.has(normPathKey(p));
+
+            const primaryRow = document.getElementById('cwd-primary-sandbox-access-row');
+            if (primaryRow) {
+                if (g.cwd) {
+                    const pRw = isDirWritableInSandbox(g.cwd);
+                    const safeP = escPanelsAttr(g.cwd);
+                    primaryRow.innerHTML = `
+                        <span>${en ? 'Sandbox access (without lease):' : 'Sandbox-Zugriff (ohne Lease):'}</span>
+                        <button type="button" class="btn-outline" style="font-size:0.71rem; padding:2px 9px; ${pRw ? 'border-color:#22c55e; color:#4ade80;' : 'border-color:#94a3b8; color:var(--text-secondary);'}" data-dir-path="${safeP}" data-next-writable="${pRw ? 'false' : 'true'}" data-on-click="toggleWorkspaceDirWritable(this.dataset.dirPath, this.dataset.nextWritable === 'true')" title="${en ? 'Toggle write permission in Sandbox mode for this folder' : 'Schreibrecht im Sandbox-Modus für diesen Ordner umschalten'}">${pRw ? (en ? '✏️ Writable (RW)' : '✏️ Schreibbar (RW)') : (en ? '🔒 Read-Only (RO)' : '🔒 Nur Lesen (RO)')}</button>
+                    `;
+                } else {
+                    primaryRow.innerHTML = '';
+                }
+            }
+            const amInput = document.getElementById('cwd-always-mount-input');
+            if (amInput && !preserveInputs) {
+                amInput.value = g.always_mount_dir || '';
+            }
+            const amMode = document.getElementById('cwd-always-mount-mode');
+            if (amMode && !preserveInputs) {
+                amMode.value = ['off', 'ro', 'rw'].includes(g.always_mount_mode) ? g.always_mount_mode : 'off';
             }
 
             // Chat banner & input
@@ -4467,10 +4545,12 @@
                 } else {
                     extraList.innerHTML = extras.map(dir => {
                         const safe = escPanelsAttr(dir);
+                        const dRw = isDirWritableInSandbox(dir);
                         return `
                             <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.42rem 0.6rem; border:1px solid var(--border); border-radius:8px; background:rgba(148,163,184,0.06);">
                                 <span style="font-family:monospace; font-size:0.78rem; color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${safe}">📁 ${escapeHtml(dir)}</span>
                                 <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0;">
+                                    <button type="button" class="btn-outline" style="font-size:0.69rem; padding:2px 7px; ${dRw ? 'border-color:#22c55e; color:#4ade80;' : ''}" data-dir-path="${safe}" data-next-writable="${dRw ? 'false' : 'true'}" data-on-click="toggleWorkspaceDirWritable(this.dataset.dirPath, this.dataset.nextWritable === 'true')" title="${en ? 'Toggle Sandbox write access (default: RO)' : 'Schreibrecht im Sandbox-Modus umschalten (Standard: Nur Lesen)'}">${dRw ? '✏️ RW' : '🔒 RO'}</button>
                                     <button type="button" class="btn-outline" style="font-size:0.7rem; padding:2px 7px;" data-dir-path="${safe}" data-on-click="setPrimaryWorkspaceDir(this.dataset.dirPath)" title="${en ? 'Make primary default' : 'Als primären Standard setzen'}">★ ${en ? 'Default' : 'Standard'}</button>
                                     <button type="button" class="btn-outline" style="font-size:0.7rem; padding:2px 7px; color:#f87171; border-color:rgba(248,113,113,0.35);" data-dir-path="${safe}" data-on-click="removeExtraWorkspaceDir(this.dataset.dirPath)" title="${en ? 'Remove' : 'Entfernen'}">✕</button>
                                 </div>
@@ -4589,6 +4669,57 @@
             if (picked) {
                 await addExtraWorkspaceDir(picked);
             }
+        }
+
+        async function toggleWorkspaceDirWritable(targetPath, makeWritable) {
+            if (!targetPath) return false;
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'set_writable', path: targetPath, writable: !!makeWritable })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    renderWorkspaceModalState({ preserveInputs: true });
+                    showButterbarNotice(makeWritable
+                        ? `✏️ Im Sandbox-Modus schreibbar: ${targetPath}`
+                        : `🔒 Im Sandbox-Modus schreibgeschützt (Nur Lesen): ${targetPath}`);
+                    return true;
+                }
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Umschalten fehlgeschlagen.'}`);
+            } catch (e) {
+                showButterbarNotice(`⚠ Fehler: ${e && e.message ? e.message : '?'}`);
+            }
+            return false;
+        }
+
+        async function saveAlwaysMountFromModal() {
+            const inp = document.getElementById('cwd-always-mount-input');
+            const sel = document.getElementById('cwd-always-mount-mode');
+            const pathVal = inp ? inp.value.trim() : '';
+            const modeVal = sel ? sel.value : 'off';
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'set_always_mount', path: pathVal, mode: modeVal })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
+                    renderWorkspaceModalState();
+                    showButterbarNotice(modeVal === 'off'
+                        ? '📌 Immer-Mount (/shared) deaktiviert.'
+                        : `📌 Immer-Mount (/shared) aktiv (${modeVal.toUpperCase()}): ${data.always_mount_dir || pathVal}`);
+                    return true;
+                }
+                showButterbarNotice(`⚠ ${(data && data.error) || 'Speichern fehlgeschlagen.'}`);
+            } catch (e) {
+                showButterbarNotice(`⚠ Fehler: ${e && e.message ? e.message : '?'}`);
+            }
+            return false;
         }
 
         async function addExtraWorkspaceDir(pathOpt) {

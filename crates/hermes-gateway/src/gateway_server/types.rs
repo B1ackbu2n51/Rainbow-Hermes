@@ -73,13 +73,26 @@ pub struct SetCwdRequest {
 
 #[derive(Deserialize)]
 pub struct WorkspacesUpdateRequest {
-    /// "add" | "remove" | "set" | "set_primary"
+    /// "add" | "remove" | "set" | "set_primary" | "set_writable" | "set_always_mount"
     #[serde(default)]
     pub action: String,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub writable: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SandboxPromoteRequest {
+    pub rel_path: String,
+    #[serde(default)]
+    pub target_rel_path: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +180,8 @@ pub struct DirQuery {
 #[derive(Deserialize)]
 pub struct FileQuery {
     pub path: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Deserialize)]

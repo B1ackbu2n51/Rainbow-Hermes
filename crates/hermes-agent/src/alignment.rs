@@ -507,6 +507,12 @@ impl IsolatedEnv {
         let db = Arc::new(StateDb::open(profile_dir.join("hermes.db"))?);
         db.set_config("terminal.cwd", workspace.to_string_lossy().as_ref())?;
         db.set_config("permissions.sandbox_mode", "project")?;
+        // v0.5.13: Synthetic isolated test workspace is explicitly opted into per-folder RW
+        // while keeping global RO default intact for all other paths.
+        db.set_config(
+            "terminal.sandbox_writable_dirs",
+            &serde_json::to_string(&vec![workspace.to_string_lossy().to_string()])?,
+        )?;
         db.set_config("security.approval_mode", "auto")?;
         db.set_config("memory.auto_extract", "false")?;
         db.set_config("memory.memory_enabled", "true")?;

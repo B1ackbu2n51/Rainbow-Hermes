@@ -601,12 +601,19 @@
                     } else if (subArg === '1shot' || subArg === 'requests') {
                         if (typeof toggleSessionLiveRequests === 'function') await toggleSessionLiveRequests();
                     } else {
-                        const hrMatch = subArg.match(/^(\d+(?:[.,]\d+)?)\s*h(?:ours?|r|std)?$/i);
+                        const isFull = /^full(?:_host)?(?:\s|$)/.test(subArg);
+                        const durPart = isFull
+                            ? subArg.replace(/^full(?:_host)?\s*/, '')
+                            : subArg.replace(/^workspace\s*/, '');
+                        const hrMatch = durPart.match(/^(\d+(?:[.,]\d+)?)\s*h(?:ours?|r|std)?$/i);
                         const parsedMins = hrMatch
                             ? Math.round(parseFloat(hrMatch[1].replace(',', '.')) * 60)
-                            : parseInt(subArg, 10);
+                            : parseInt(durPart, 10);
                         if (typeof startSessionLiveLease === 'function') {
-                            await startSessionLiveLease(Number.isFinite(parsedMins) && parsedMins > 0 ? parsedMins : 15);
+                            await startSessionLiveLease(
+                                Number.isFinite(parsedMins) && parsedMins > 0 ? parsedMins : 15,
+                                isFull ? 'full_host' : 'workspace'
+                            );
                         }
                     }
                     return;

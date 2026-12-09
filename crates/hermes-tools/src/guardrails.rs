@@ -545,6 +545,16 @@ fn clear_readonly_recursive_no_symlink(dir: &std::path::Path, depth: usize) {
     }
 }
 
+/// v0.5.13: Normalisiert den Modus des optionalen Sandbox-Immer-Mounts (`off` | `ro` | `rw`).
+/// Unbekannte Werte fallen fail-closed auf `"off"` zurück.
+pub fn parse_always_mount_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ro" | "readonly" | "read-only" | "read_only" => "ro",
+        "rw" | "readwrite" | "read-write" | "read_write" | "write" => "rw",
+        _ => "off",
+    }
+}
+
 /// Config-gesteuerte Guardrails für einen Agent-Lauf (WP-0.1).
 #[derive(Debug, Clone)]
 pub struct GuardrailConfig {
@@ -558,6 +568,26 @@ pub struct GuardrailConfig {
     pub project_dir: Option<String>,
     /// Zusätzliche allgemein freigegebene Arbeitsverzeichnisse — `terminal.workspace_dirs` (v0.5.7).
     pub extra_workspace_dirs: Vec<String>,
+    /// v0.5.13: Standardmäßig schreibgeschützte Projekt-/Arbeitsverzeichnisse im Sandbox-Modus
+    /// ohne aktiven Workspace-/Live-PC-Lease (`permissions.sandbox_workspace_readonly`, Default: `true`).
+    /// Schreiben ist dann nur in `/sandbox`, explizit in `sandbox_writable_dirs` freigegebenen
+    /// Ordnern sowie einem optionalen RW-Immer-Mount (`/shared`) erlaubt.
+    pub sandbox_workspace_readonly: bool,
+    /// v0.5.13: Explizit je Ordner auch im Sandbox-Modus (ohne Lease) schreibbare Verzeichnisse —
+    /// `terminal.sandbox_writable_dirs`.
+    pub sandbox_writable_dirs: Vec<String>,
+    /// v0.5.13: Optionales dediziertes Verzeichnis für den Immer-Mount (`/shared`) —
+    /// `terminal.sandbox_always_mount_dir`.
+    pub always_mount_dir: Option<String>,
+    /// v0.5.13: Modus des optionalen Immer-Mounts (`off` | `ro` | `rw`) —
+    /// `terminal.sandbox_always_mount_mode` (Default: `off`).
+    pub always_mount_mode: String,
+    /// v0.5.13: Isoliertes persistentes RW-Sandbox-Arbeitsverzeichnis der aktiven Session
+    /// (`<hermes_data>/sandboxes/<profile_key>/<session_key>`), im Container als `/sandbox:rw` gemountet.
+    pub session_sandbox_dir: Option<String>,
+    /// v0.5.13: Optional geerbtes Read-Only-Sandbox-Verzeichnis einer authentischen Eltern-Session
+    /// (für Subagenten — lesend unter `/parent-sandbox:ro`).
+    pub parent_sandbox_dir: Option<String>,
     /// v0.5.11: Isoliertes Read-Only-Ablageverzeichnis für Chat-Anhänge der aktiven Session
     /// (`<scratch>/attachments/<profile>/<session_id>`), in Container-/bwrap-Sandboxes unter `/attachments:ro` gemountet.
     pub session_attachments_dir: Option<String>,
@@ -664,6 +694,22 @@ impl GuardrailConfig {
             .get("terminal.workspace_dirs")
             .map(|v| parse_workspace_dirs(v))
             .unwrap_or_default();
+        let sandbox_workspace_readonly = configs
+            .get("permissions.sandbox_workspace_readonly")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+            .unwrap_or(true);
+        let sandbox_writable_dirs = configs
+            .get("terminal.sandbox_writable_dirs")
+            .map(|v| parse_workspace_dirs(v))
+            .unwrap_or_default();
+        let always_mount_dir = configs
+            .get("terminal.sandbox_always_mount_dir")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let always_mount_mode = configs
+            .get("terminal.sandbox_always_mount_mode")
+            .map(|s| parse_always_mount_mode(s).to_string())
+            .unwrap_or_else(|| "off".to_string());
 
         let explicit_allow_private = bool_cfg("security.allow_private_urls", false)
             || bool_cfg("browser.allow_private_urls", false);
@@ -673,6 +719,12 @@ impl GuardrailConfig {
             sandbox_mode,
             project_dir,
             extra_workspace_dirs,
+            sandbox_workspace_readonly,
+            sandbox_writable_dirs,
+            always_mount_dir,
+            always_mount_mode,
+            session_sandbox_dir: None,
+            parent_sandbox_dir: None,
             session_attachments_dir: None,
             parent_attachments_dir: None,
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
@@ -723,6 +775,189 @@ impl GuardrailConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         self
+    }
+
+    /// v0.5.13: Bindet diese Guardrail-Instanz an das isolierte RW-Sandbox-Arbeitsverzeichnis der aktiven Session.
+    pub fn with_session_sandbox_dir(mut self, dir: Option<&str>) -> Self {
+        self.session_sandbox_dir = dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// v0.5.13: Bindet optional das schreibgeschützte Sandbox-Verzeichnis einer authentischen Eltern-Session (für Subagenten).
+    pub fn with_parent_sandbox_dir(mut self, dir: Option<&str>) -> Self {
+        self.parent_sandbox_dir = dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// v0.5.13: Schaltet den Projekt-/Arbeitsverzeichnis-Schreibschutz um (`writable = true` z. B. bei aktivem Stage-1-Workspace- oder Stage-2-Live-PC-Lease).
+    pub fn with_workspace_writable(mut self, writable: bool) -> Self {
+        self.sandbox_workspace_readonly = !writable;
+        self
+    }
+
+    /// v0.5.13: Prüft, ob ein kanonisierter Zielpfad in einem explizit für den Sandbox-Modus
+    /// freigegebenen Schreibverzeichnis (`terminal.sandbox_writable_dirs`) liegt.
+    pub fn is_path_in_sandbox_writable_dir(&self, target_real: &str) -> bool {
+        self.sandbox_writable_dirs.iter().any(|dir| {
+            let trimmed = dir.trim();
+            if trimmed.is_empty()
+                || self.path_blocked(trimmed)
+                || Self::path_overlaps_any_attachments_root(trimmed)
+                || Self::path_overlaps_any_sandboxes_root(trimmed)
+            {
+                return false;
+            }
+            let dir_real = Self::canonical_or_normalized(trimmed);
+            !self.path_blocked(&dir_real) && Self::path_within_root(target_real, &dir_real)
+        })
+    }
+
+    /// v0.5.13: Prüft, ob ein konfigurierter Arbeitsordner im aktuellen Modus (ohne/mit Lease)
+    /// schreibbar (`rw`) gemountet bzw. beschrieben werden darf.
+    pub fn is_dir_sandbox_writable(&self, dir_raw: &str) -> bool {
+        let trimmed = dir_raw.trim();
+        if trimmed.is_empty() || self.path_blocked(trimmed) {
+            return false;
+        }
+        if !self.sandbox_workspace_readonly || self.sandbox_mode == "unrestricted" {
+            return true;
+        }
+        let dir_real = Self::canonical_or_normalized(trimmed);
+        !self.path_blocked(&dir_real) && self.is_path_in_sandbox_writable_dir(&dir_real)
+    }
+
+    /// v0.5.13 (Audit H5/H6): Gemeinsame Sperre für breite Host-/System-/Laufwerkswurzeln,
+    /// die weder als Workspace noch als Always-Mount (`/shared`) noch als Container-Mount zulässig sind.
+    pub fn is_broad_forbidden_workspace_root(posix_or_win: &str) -> bool {
+        let trimmed = posix_or_win
+            .trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(posix_or_win.trim())
+            .trim_end_matches(['/', '\\']);
+        let lower_posix = trimmed.replace('\\', "/").to_ascii_lowercase();
+        if lower_posix.is_empty()
+            || matches!(
+                lower_posix.as_str(),
+                "/" | "/home"
+                    | "/users"
+                    | "/root"
+                    | "/mnt"
+                    | "/media"
+                    | "/etc"
+                    | "/var"
+                    | "/usr"
+                    | "/bin"
+                    | "/sbin"
+                    | "/lib"
+                    | "/lib64"
+                    | "/proc"
+                    | "/sys"
+                    | "/dev"
+            )
+        {
+            return true;
+        }
+        // Bare Windows drive roots (`C:`, `D:`) and WSL drive roots (`/mnt/c`)
+        if lower_posix.len() == 2
+            && lower_posix.as_bytes()[0].is_ascii_alphabetic()
+            && lower_posix.as_bytes()[1] == b':'
+        {
+            return true;
+        }
+        if lower_posix.starts_with("/mnt/")
+            && lower_posix.len() == 6
+            && lower_posix.as_bytes()[5].is_ascii_alphabetic()
+        {
+            return true;
+        }
+        if lower_posix == "c:/windows"
+            || lower_posix.starts_with("c:/windows/")
+            || lower_posix.starts_with("/mnt/c/windows")
+            || lower_posix == "c:/program files"
+            || lower_posix == "c:/program files (x86)"
+            || lower_posix == "c:/users"
+            || lower_posix == "/mnt/c/users"
+        {
+            return true;
+        }
+        // Reject bare user home root (`$HOME` / `USERPROFILE`) itself (subdirs like `$HOME/proj` are allowed)
+        for env_key in ["USERPROFILE", "HOME"] {
+            if let Ok(home) = std::env::var(env_key) {
+                let h = home
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if !h.is_empty() && lower_posix == h {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// v0.5.13 (Audit C2): Prüft ab `candidate` aufwärts bis einschließlich `root`, ob eine
+    /// existierende Komponente ein Symlink (inkl. dangling Symlink / Junction) ist.
+    pub fn has_symlink_component_at_or_below(candidate: &str, root: &str) -> bool {
+        let root_norm = Self::normalize_path(root);
+        for raw in [candidate.to_string(), Self::normalize_path(candidate)] {
+            let mut cur = std::path::Path::new(&raw);
+            loop {
+                if let Ok(meta) = std::fs::symlink_metadata(cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return true;
+                }
+                let cur_norm = Self::normalize_path(&cur.to_string_lossy());
+                if Self::path_within_root(&root_norm, &cur_norm) {
+                    break;
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                if parent == cur || parent.as_os_str().is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        false
+    }
+
+    /// v0.5.13: Prüft, ob `target_real` im optionalen Immer-Mount liegt und gibt dessen Modus (`"ro"` | `"rw"`) zurück.
+    pub fn path_in_always_mount(&self, target_real: &str) -> Option<&str> {
+        let mode = parse_always_mount_mode(&self.always_mount_mode);
+        if mode == "off" {
+            return None;
+        }
+        let raw_dir = self.always_mount_dir.as_deref()?.trim();
+        if raw_dir.is_empty()
+            || self.path_blocked(raw_dir)
+            || Self::is_broad_forbidden_workspace_root(raw_dir)
+            || Self::path_overlaps_any_attachments_root(raw_dir)
+            || Self::path_overlaps_any_sandboxes_root(raw_dir)
+        {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(raw_dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let dir_real = Self::canonical_or_normalized(raw_dir);
+        if self.path_blocked(&dir_real) || Self::is_broad_forbidden_workspace_root(&dir_real) {
+            return None;
+        }
+        if Self::path_within_root(target_real, &dir_real) {
+            Some(mode)
+        } else {
+            None
+        }
     }
 
     /// Liefert alle aktiven Arbeitsverzeichnisse (primäres `project_dir` zuerst, danach deduplizierte `extra_workspace_dirs`).
@@ -1283,13 +1518,41 @@ impl GuardrailConfig {
     }
 
     fn canonicalize_best_effort(path: &str) -> Option<String> {
-        let p = std::path::Path::new(path);
+        Self::canonicalize_best_effort_depth(std::path::Path::new(path), 0)
+    }
+
+    /// v0.5.13 (Audit C2): Löst auch dangling Symlinks über `read_link` (begrenzt auf 16 Hops) auf,
+    /// damit ein toter Symlink in `/sandbox` niemals fälschlich als Ziel innerhalb `/sandbox` durchgeht.
+    fn canonicalize_best_effort_depth(p: &std::path::Path, depth: u8) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
         if let Ok(canon) = std::fs::canonicalize(p) {
             return Some(Self::strip_windows_verbatim(&canon));
         }
         let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
         let mut cur = p;
-        while let Some(name) = cur.file_name() {
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(cur)
+                && meta.file_type().is_symlink()
+                && let Ok(link_target) = std::fs::read_link(cur)
+            {
+                let mut resolved = if link_target.is_absolute() {
+                    link_target
+                } else if let Some(parent) = cur.parent() {
+                    parent.join(link_target)
+                } else {
+                    link_target
+                };
+                for part in suffix_parts.iter().rev() {
+                    resolved.push(part);
+                }
+                return Self::canonicalize_best_effort_depth(&resolved, depth + 1)
+                    .or_else(|| Some(Self::normalize_path(&resolved.to_string_lossy())));
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
             suffix_parts.push(name.to_os_string());
             let Some(parent) = cur.parent() else {
                 break;
@@ -1701,7 +1964,155 @@ impl GuardrailConfig {
         None
     }
 
-    fn path_within_root(candidate: &str, root: &str) -> bool {
+    /// v0.5.13: Löst virtuelle Container-Workspace-Pfade (`/workspace`, `/workspace/<rel>`,
+    /// `/workspaces/<N>`, `/workspaces/<N>/<rel>`) sicher auf das zugehörige Host-Verzeichnis
+    /// (`project_dir` bzw. `extra_workspace_dirs[N-1]`) auf. Lehnt Traversal (`..`), Symlinks,
+    /// `:` und `blocked_paths` ab.
+    pub fn resolve_virtual_workspace_path(
+        &self,
+        raw: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let trimmed = raw.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 10 || (bytes[0] != b'/' && bytes[0] != b'\\') {
+            return Ok(None);
+        }
+        let (base_opt, remainder) = if bytes[1..10].eq_ignore_ascii_case(b"workspace")
+            && (bytes.len() == 10 || bytes[10] == b'/' || bytes[10] == b'\\')
+        {
+            (
+                self.project_dir.clone(),
+                trimmed.get(10..).unwrap_or("").trim_start_matches(['/', '\\']),
+            )
+        } else if bytes.len() >= 11
+            && bytes[1..11].eq_ignore_ascii_case(b"workspaces")
+            && (bytes.len() == 11 || bytes[11] == b'/' || bytes[11] == b'\\')
+        {
+            let rest = trimmed.get(11..).unwrap_or("").trim_start_matches(['/', '\\']);
+            let mut parts = rest.splitn(2, ['/', '\\']);
+            let idx_str = parts.next().unwrap_or("");
+            let Ok(idx1) = idx_str.parse::<usize>() else {
+                return Ok(None);
+            };
+            if idx1 == 0 {
+                return Err(format!("Ungültiger /workspaces-Index in Pfad: {trimmed}"));
+            }
+            let proj_real = self
+                .project_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Self::canonical_or_normalized);
+            let mut filtered_extras: Vec<String> = Vec::new();
+            for s in self.extra_workspace_dirs.iter().map(|d| d.trim()) {
+                if s.is_empty()
+                    || self.path_blocked(s)
+                    || Self::is_broad_forbidden_workspace_root(s)
+                    || Self::path_overlaps_any_attachments_root(s)
+                    || Self::path_overlaps_any_sandboxes_root(s)
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(s) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let ex_real = Self::canonical_or_normalized(s);
+                if self.path_blocked(&ex_real)
+                    || Self::is_broad_forbidden_workspace_root(&ex_real)
+                    || proj_real
+                        .as_deref()
+                        .is_some_and(|pr| Self::path_within_root(&ex_real, pr))
+                    || filtered_extras.iter().any(|existing| {
+                        Self::canonical_or_normalized(existing).eq_ignore_ascii_case(&ex_real)
+                    })
+                {
+                    continue;
+                }
+                filtered_extras.push(s.to_string());
+            }
+            let chosen = filtered_extras.get(idx1 - 1).cloned();
+            (chosen, parts.next().unwrap_or(""))
+        } else {
+            return Ok(None);
+        };
+        let Some(raw_base) = base_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("Kein zugeordnetes Arbeitsverzeichnis für Pfad: {trimmed}"));
+        };
+        if trimmed.contains(['\0', '\r', '\n']) {
+            return Err("Ungültiger /workspace-Pfad (Steuerzeichen blockiert).".to_string());
+        }
+        if remainder.contains(':') {
+            return Err(format!(
+                "Ungültiger /workspace-Pfad (Laufwerks-/ADS-Zeichen ':' blockiert): {trimmed}"
+            ));
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in remainder.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!("Pfad-Traversal ('..') in /workspace blockiert: {trimmed}"));
+            }
+            segments.push(seg);
+        }
+        let base = std::path::PathBuf::from(raw_base);
+        let mut joined = base.clone();
+        for seg in &segments {
+            joined.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&joined)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!("Symlink in /workspace blockiert: {trimmed}"));
+            }
+        }
+        let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+        let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+        if self.path_blocked(&base_real)
+            || self.path_blocked(&cand_real)
+            || Self::is_broad_forbidden_workspace_root(&base_real)
+            || !Self::path_within_root(&cand_real, &base_real)
+        {
+            return Err(format!("Pfad-Ausbruch aus /workspace blockiert: {trimmed}"));
+        }
+        Ok(Some(joined))
+    }
+
+    /// v0.5.13: Einheitlicher Resolver für alle virtuellen Sandbox-Präfixe:
+    /// `/attachments`, `/sandbox`, `/shared`, `/workspace`, `/workspaces/<N>`.
+    pub fn resolve_virtual_path(
+        &self,
+        raw: &str,
+        is_write: bool,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        if Self::is_virtual_attachment_path(raw) {
+            if is_write {
+                return Err(
+                    "Schreibzugriff auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe nach /sandbox)."
+                        .to_string(),
+                );
+            }
+            return self.resolve_virtual_attachment_path(raw);
+        }
+        if Self::is_virtual_sandbox_path(raw) || Self::is_virtual_parent_sandbox_path(raw) {
+            return self.resolve_virtual_sandbox_path(raw, is_write);
+        }
+        if Self::is_virtual_shared_path(raw) {
+            let mode = parse_always_mount_mode(&self.always_mount_mode);
+            if is_write && mode != "rw" {
+                return Err(format!(
+                    "Schreibzugriff auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle auf 'rw' oder schreibe nach /sandbox)."
+                ));
+            }
+            return self.resolve_virtual_shared_path(raw);
+        }
+        self.resolve_virtual_workspace_path(raw)
+    }
+
+    pub fn path_within_root(candidate: &str, root: &str) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         let (root_norm, cand_norm) = (
             Self::normalize_path(root).to_lowercase(),
@@ -1718,7 +2129,7 @@ impl GuardrailConfig {
         cand_norm.starts_with(&(root_norm + "\\"))
     }
 
-    pub(crate) fn canonical_or_normalized(path: &str) -> String {
+    pub fn canonical_or_normalized(path: &str) -> String {
         Self::canonicalize_best_effort(path).unwrap_or_else(|| Self::normalize_path(path))
     }
 
@@ -1802,6 +2213,528 @@ impl GuardrailConfig {
             }
         }
         dirs
+    }
+
+    /// v0.5.13: Primäres Basisverzeichnis für isolierte Session-Sandbox-Arbeitsräume als eigenes
+    /// Geschwisterverzeichnis AUSSERHALB von `scratch/` (`<hermes_data>/sandboxes` bzw.
+    /// `$XDG_RUNTIME_DIR/rusty-hermes-sandboxes` / `<temp>/rusty-hermes-sandboxes-<uid>`).
+    /// Dadurch kann ein legitimes `terminal_exec(dir="<scratch>")` niemals Sandbox-Ordner anderer
+    /// Sessions oder Profile freilegen.
+    pub fn hermes_sandboxes_root_dir() -> std::path::PathBuf {
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t).join("sandboxes");
+            }
+        } else if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
+            let t = v.trim();
+            if !t.is_empty()
+                && let Some(parent) = std::path::Path::new(t).parent()
+                && parent.parent().is_some()
+            {
+                return parent.join("sandboxes");
+            }
+        } else if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t)
+                    .join("rusty-hermes")
+                    .join("sandboxes");
+            }
+        } else if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t)
+                    .join(".hermes")
+                    .join("sandboxes");
+            }
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if let Ok(v) = std::env::var("XDG_RUNTIME_DIR")
+                && !v.trim().is_empty()
+            {
+                return std::path::PathBuf::from(v.trim()).join("rusty-hermes-sandboxes");
+            }
+            std::env::temp_dir().join(format!("rusty-hermes-sandboxes-{uid}"))
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("rusty-hermes-sandboxes")
+        }
+    }
+
+    /// v0.5.13: Deterministisches, kollisionsfrei profil- & session-isoliertes Sandbox-Verzeichnis:
+    /// `<sandboxes_root>/<profile_key>/<session_key>`.
+    pub fn session_sandbox_dir(profile_name: &str, session_id: &str) -> std::path::PathBuf {
+        let profile_key = attachment_scope_key(profile_name, "default");
+        let session_key = attachment_scope_key(session_id, "default");
+        Self::hermes_sandboxes_root_dir()
+            .join(profile_key)
+            .join(session_key)
+    }
+
+    /// v0.5.13: Erzeugt/verifiziert das isolierte RW-Sandbox-Verzeichnis einer Session (Symlink- &
+    /// UID-geprüft, Eltern `0o700`, kein Escape).
+    pub fn ensure_session_sandbox_dir(
+        profile_name: &str,
+        session_id: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        let root = Self::hermes_sandboxes_root_dir();
+        if let Some(root_parent) = root.parent() {
+            let is_shared_tmp = root_parent == std::env::temp_dir().as_path();
+            if !is_shared_tmp {
+                match std::fs::symlink_metadata(root_parent) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(
+                                "Fail-Closed: Überordner des Sandbox-Verzeichnisses ist ungültig oder ein Symlink."
+                                    .to_string(),
+                            );
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+                            if meta.uid() != unsafe { libc::geteuid() } {
+                                return Err(
+                                    "Fail-Closed: Überordner des Sandbox-Verzeichnisses gehört einer fremden UID."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(grandparent) = root_parent.parent()
+                            && !grandparent.exists()
+                            && std::fs::create_dir_all(grandparent).is_err()
+                        {
+                            return Err(
+                                "Fail-Closed: Konnte Basisverzeichnis für Session-Sandbox nicht anlegen."
+                                    .to_string(),
+                            );
+                        }
+                        if !ensure_attachment_dir_no_symlink(root_parent, 0o700, true) {
+                            return Err(
+                                "Fail-Closed: Privater Basisordner für Session-Sandbox konnte nicht sicher erstellt werden."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        return Err(
+                            "Fail-Closed: Konnte Metadaten des Sandbox-Basisordners nicht prüfen."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        let profile_key = attachment_scope_key(profile_name, "default");
+        let session_key = attachment_scope_key(session_id, "default");
+        let profile_dir = root.join(&profile_key);
+        let dir = profile_dir.join(&session_key);
+        // Audit H2: Elternordner (`<sandboxes_root>` & `<profile_key>`) bleiben unter Unix strikt
+        // `0o700` (kein anderer lokaler Host-Nutzer kann hinein-traversieren), während das direkt
+        // in Docker/Podman (`--user=65534:65534`) gebundene Session-Blatt `0o777` erhält, damit
+        // Container-UID 65534 `/sandbox:rw` beschreiben und `/parent-sandbox:ro` lesen darf.
+        if !ensure_attachment_dir_no_symlink(&root, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&profile_dir, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&dir, 0o777, false)
+        {
+            return Err(
+                "Fail-Closed: Isoliertes Session-Sandbox-Verzeichnis konnte nicht sicher (Symlink-/UID-geprüft) vorbereitet werden."
+                    .to_string(),
+            );
+        }
+        Ok(dir)
+    }
+
+    /// v0.5.13: Entfernt das isolierte Sandbox-Verzeichnis einer gelöschten Session (Symlink-, UID- & Root-Escape-sicher).
+    pub fn remove_session_sandbox_dir(profile_name: &str, session_id: &str) -> bool {
+        let root = Self::hermes_sandboxes_root_dir();
+        let dir = Self::session_sandbox_dir(profile_name, session_id);
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        let Some(parent) = dir.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if root_meta.uid() != uid || parent_meta.uid() != uid || meta.uid() != uid {
+                return false;
+            }
+        }
+        let root_real = Self::canonical_or_normalized(&root.to_string_lossy());
+        let parent_real = Self::canonical_or_normalized(&parent.to_string_lossy());
+        let dir_real = Self::canonical_or_normalized(&dir.to_string_lossy());
+        if dir_real.eq_ignore_ascii_case(&root_real)
+            || dir_real.eq_ignore_ascii_case(&parent_real)
+            || !Self::path_within_root(&dir_real, &root_real)
+            || !Self::path_within_root(&dir_real, &parent_real)
+        {
+            return false;
+        }
+        clear_readonly_recursive_no_symlink(&dir, 0);
+        std::fs::remove_dir_all(&dir).is_ok()
+    }
+
+    /// v0.5.13: Entfernt alle isolierten Sandbox-Verzeichnisse eines Profils (z. B. `sessions/clear-all`).
+    pub fn remove_profile_sandbox_dir(profile_name: &str) -> bool {
+        let root = Self::hermes_sandboxes_root_dir();
+        let profile_dir = root.join(attachment_scope_key(profile_name, "default"));
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&profile_dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if root_meta.uid() != uid || meta.uid() != uid {
+                return false;
+            }
+        }
+        let root_real = Self::canonical_or_normalized(&root.to_string_lossy());
+        let prof_real = Self::canonical_or_normalized(&profile_dir.to_string_lossy());
+        if prof_real.eq_ignore_ascii_case(&root_real)
+            || !Self::path_within_root(&prof_real, &root_real)
+        {
+            return false;
+        }
+        clear_readonly_recursive_no_symlink(&profile_dir, 0);
+        std::fs::remove_dir_all(&profile_dir).is_ok()
+    }
+
+    /// v0.5.13: Prüft UTF-8-sicher auf Byte-Ebene, ob `raw` `/sandbox` oder `/sandbox/...` adressiert.
+    pub fn is_virtual_sandbox_path(raw: &str) -> bool {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() < 8 {
+            return false;
+        }
+        if bytes[0] != b'/' && bytes[0] != b'\\' {
+            return false;
+        }
+        if !bytes[1..8].eq_ignore_ascii_case(b"sandbox") {
+            return false;
+        }
+        bytes.len() == 8 || bytes[8] == b'/' || bytes[8] == b'\\'
+    }
+
+    /// v0.5.13 (Audit M2): Prüft UTF-8-sicher auf Byte-Ebene, ob `raw` `/parent-sandbox` oder `/parent-sandbox/...` adressiert.
+    pub fn is_virtual_parent_sandbox_path(raw: &str) -> bool {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() < 15 {
+            return false;
+        }
+        if bytes[0] != b'/' && bytes[0] != b'\\' {
+            return false;
+        }
+        if !bytes[1..15].eq_ignore_ascii_case(b"parent-sandbox") {
+            return false;
+        }
+        bytes.len() == 15 || bytes[15] == b'/' || bytes[15] == b'\\'
+    }
+
+    /// v0.5.13: Prüft UTF-8-sicher auf Byte-Ebene, ob `raw` `/shared` oder `/shared/...` (optionaler Immer-Mount) adressiert.
+    pub fn is_virtual_shared_path(raw: &str) -> bool {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() < 7 {
+            return false;
+        }
+        if bytes[0] != b'/' && bytes[0] != b'\\' {
+            return false;
+        }
+        if !bytes[1..7].eq_ignore_ascii_case(b"shared") {
+            return false;
+        }
+        bytes.len() == 7 || bytes[7] == b'/' || bytes[7] == b'\\'
+    }
+
+    /// v0.5.13: Prüft bidirektional nach Best-Effort-Kanonisierung, ob `raw` innerhalb eines
+    /// Sandbox-Roots liegt ODER ein Überordner davon ist.
+    pub fn path_overlaps_any_sandboxes_root(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if Self::is_virtual_sandbox_path(trimmed) || Self::is_virtual_parent_sandbox_path(trimmed) {
+            return true;
+        }
+        let cand_real = Self::canonical_or_normalized(trimmed);
+        let primary_root = Self::hermes_sandboxes_root_dir();
+        let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
+        Self::path_within_root(&cand_real, &primary_real)
+            || Self::path_within_root(&primary_real, &cand_real)
+    }
+
+    pub(crate) fn path_in_any_sandboxes_root(target_real: &str) -> bool {
+        let primary_root = Self::hermes_sandboxes_root_dir();
+        let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
+        Self::path_within_root(target_real, &primary_real)
+    }
+
+    fn path_in_own_sandbox(&self, target_real: &str) -> bool {
+        let Some(raw) = self.session_sandbox_dir.as_deref() else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let dir_real = Self::canonical_or_normalized(trimmed);
+        Self::path_within_root(target_real, &dir_real)
+    }
+
+    fn path_in_parent_sandbox(&self, target_real: &str) -> bool {
+        let Some(raw) = self.parent_sandbox_dir.as_deref() else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let dir_real = Self::canonical_or_normalized(trimmed);
+        Self::path_within_root(target_real, &dir_real)
+    }
+
+    /// v0.5.13: Löst einen virtuellen Sandbox-Pfad (`/sandbox`, `/sandbox/<rel>`, `/parent-sandbox`,
+    /// `/parent-sandbox/<rel>`) sicher auf das isolierte Session-Sandbox-Verzeichnis auf (bei `!is_write`
+    /// optional Eltern-Sandbox für Subagenten; `/parent-sandbox` ist strikt schreibgeschützt).
+    /// Lehnt `..`, `:`, Steuerzeichen und Symlink-Ausbrüche hart ab.
+    pub fn resolve_virtual_sandbox_path(
+        &self,
+        raw: &str,
+        is_write: bool,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let is_parent_explicit = Self::is_virtual_parent_sandbox_path(raw);
+        let is_own_prefix = Self::is_virtual_sandbox_path(raw);
+        if !is_own_prefix && !is_parent_explicit {
+            return Ok(None);
+        }
+        let trimmed = raw.trim();
+        if is_parent_explicit && is_write {
+            return Err(format!(
+                "Schreibzugriff auf Eltern-Sandbox (/parent-sandbox) ist blockiert (schreibgeschützt — schreibe in deinen eigenen /sandbox-Ordner): {trimmed}"
+            ));
+        }
+        if trimmed.contains(['\0', '\r', '\n']) {
+            return Err("Ungültiger /sandbox-Pfad (Steuerzeichen blockiert).".to_string());
+        }
+        let prefix_len = if is_parent_explicit { 15 } else { 8 };
+        let remainder = trimmed
+            .get(prefix_len..)
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
+        if remainder.contains(':') {
+            return Err(format!(
+                "Ungültiger /sandbox-Pfad (Laufwerks-/ADS-Zeichen ':' blockiert): {}",
+                trimmed
+            ));
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in remainder.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!(
+                    "Pfad-Traversal ('..') in /sandbox blockiert: {}",
+                    trimmed
+                ));
+            }
+            segments.push(seg);
+        }
+        let own_base = if is_parent_explicit {
+            None
+        } else {
+            self.session_sandbox_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        let parent_base = if is_write {
+            None
+        } else {
+            self.parent_sandbox_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        let mut bases: Vec<std::path::PathBuf> = Vec::new();
+        for b in [own_base, parent_base].into_iter().flatten() {
+            if let Ok(meta) = std::fs::symlink_metadata(&b)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                bases.push(b);
+            }
+        }
+        if bases.is_empty() {
+            return Err(
+                "Session-Sandbox-Verzeichnis (/sandbox) ist für diese Session nicht initialisiert."
+                    .to_string(),
+            );
+        }
+        if segments.is_empty() {
+            return Ok(Some(bases[0].clone()));
+        }
+        let mut first_candidate: Option<std::path::PathBuf> = None;
+        for base in &bases {
+            let mut joined = base.clone();
+            for seg in &segments {
+                joined.push(seg);
+            }
+            // Prüfe bestehende Zwischen- und Zielsegmente auf Symlinks (keine Symlink-Escapes!)
+            let mut cursor = base.clone();
+            for seg in &segments {
+                cursor.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cursor)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!("Symlink in /sandbox blockiert: {}", trimmed));
+                }
+            }
+            let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+            let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+            if !Self::path_within_root(&cand_real, &base_real) {
+                return Err(format!("Pfad-Ausbruch aus /sandbox blockiert: {}", trimmed));
+            }
+            if joined.exists() || is_write {
+                return Ok(Some(joined));
+            }
+            if first_candidate.is_none() {
+                first_candidate = Some(joined);
+            }
+        }
+        Ok(first_candidate)
+    }
+
+    /// v0.5.13: Löst einen virtuellen Pfad `/shared` oder `/shared/<rel>` sicher auf den optionalen
+    /// Sandbox-Immer-Mount auf (lehnt Modus `off`, Traversal, Symlinks und `blocked_paths` hart ab).
+    pub fn resolve_virtual_shared_path(
+        &self,
+        raw: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        if !Self::is_virtual_shared_path(raw) {
+            return Ok(None);
+        }
+        let mode = parse_always_mount_mode(&self.always_mount_mode);
+        if mode == "off" {
+            return Err(
+                "Immer-Mount (/shared) ist deaktiviert (terminal.sandbox_always_mount_mode=off)."
+                    .to_string(),
+            );
+        }
+        let Some(raw_base) = self
+            .always_mount_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("Immer-Mount (/shared) hat kein konfiguriertes Verzeichnis.".to_string());
+        };
+        if self.path_blocked(raw_base)
+            || Self::is_broad_forbidden_workspace_root(raw_base)
+            || Self::path_overlaps_any_attachments_root(raw_base)
+            || Self::path_overlaps_any_sandboxes_root(raw_base)
+        {
+            return Err(format!(
+                "Immer-Mount-Verzeichnis (/shared) ist gesperrt oder unzulässig: {}",
+                raw_base
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.contains(['\0', '\r', '\n']) {
+            return Err("Ungültiger /shared-Pfad (Steuerzeichen blockiert).".to_string());
+        }
+        let remainder = trimmed
+            .get(7..)
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
+        if remainder.contains(':') {
+            return Err(format!(
+                "Ungültiger /shared-Pfad (Laufwerks-/ADS-Zeichen ':' blockiert): {}",
+                trimmed
+            ));
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in remainder.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!(
+                    "Pfad-Traversal ('..') in /shared blockiert: {}",
+                    trimmed
+                ));
+            }
+            segments.push(seg);
+        }
+        let base = std::path::PathBuf::from(raw_base);
+        let Ok(base_meta) = std::fs::symlink_metadata(&base) else {
+            return Err(format!(
+                "Immer-Mount-Verzeichnis (/shared) existiert nicht: {}",
+                raw_base
+            ));
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+            return Err(format!(
+                "Immer-Mount-Verzeichnis (/shared) ist kein gültiger Ordner (Symlink blockiert): {}",
+                raw_base
+            ));
+        }
+        let mut joined = base.clone();
+        for seg in &segments {
+            joined.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&joined)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!("Symlink in /shared blockiert: {}", trimmed));
+            }
+        }
+        let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+        let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+        if self.path_blocked(&base_real)
+            || self.path_blocked(&cand_real)
+            || Self::is_broad_forbidden_workspace_root(&base_real)
+            || !Self::path_within_root(&cand_real, &base_real)
+        {
+            return Err(format!("Pfad-Ausbruch aus /shared blockiert: {}", trimmed));
+        }
+        Ok(Some(joined))
     }
 
     /// v0.5.11 (Audit Round 2 #1): Primäres Basisverzeichnis für Chat-Anhänge als eigenes
@@ -2436,7 +3369,7 @@ impl GuardrailConfig {
         if Self::is_virtual_attachment_path(trimmed) {
             if is_write {
                 return Err(format!(
-                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen ins Arbeitsverzeichnis /workspace oder /tmp)."
+                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen nach /sandbox)."
                 ));
             }
             let resolved = self
@@ -2444,6 +3377,30 @@ impl GuardrailConfig {
                 .ok_or_else(|| format!("Ungültiger /attachments-Pfad: {trimmed}"))?;
             let resolved_s = resolved.to_string_lossy().into_owned();
             return self.check_sandbox_containment(&resolved_s, verb, false);
+        }
+        if Self::is_virtual_sandbox_path(trimmed) || Self::is_virtual_parent_sandbox_path(trimmed) {
+            let resolved = self
+                .resolve_virtual_sandbox_path(trimmed, is_write)?
+                .ok_or_else(|| format!("Ungültiger /sandbox-Pfad: {trimmed}"))?;
+            let resolved_s = resolved.to_string_lossy().into_owned();
+            return self.check_sandbox_containment(&resolved_s, verb, is_write);
+        }
+        if Self::is_virtual_shared_path(trimmed) {
+            let mode = parse_always_mount_mode(&self.always_mount_mode);
+            if is_write && mode != "rw" {
+                return Err(format!(
+                    "{verb} auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle den Immer-Mount auf 'rw' oder schreibe nach /sandbox): {trimmed}"
+                ));
+            }
+            let resolved = self
+                .resolve_virtual_shared_path(trimmed)?
+                .ok_or_else(|| format!("Ungültiger /shared-Pfad: {trimmed}"))?;
+            let resolved_s = resolved.to_string_lossy().into_owned();
+            return self.check_sandbox_containment(&resolved_s, verb, is_write);
+        }
+        if let Some(resolved) = self.resolve_virtual_workspace_path(trimmed)? {
+            let resolved_s = resolved.to_string_lossy().into_owned();
+            return self.check_sandbox_containment(&resolved_s, verb, is_write);
         }
         if trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
@@ -2484,6 +3441,17 @@ impl GuardrailConfig {
             trimmed.to_string()
         };
         let target_real = Self::canonical_or_normalized(&effective_path);
+        // Audit C2: Schreibzugriffe auf Symlinks (inkl. dangling Symlinks / Junctions) immer ablehnen,
+        // sowie Symlink-Komponenten innerhalb von /sandboxes, /attachments oder /shared ablehnen.
+        if is_write
+            && std::fs::symlink_metadata(&effective_path)
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{verb} auf Symlink/Junction blockiert (Symlink-Schutz): {}",
+                trimmed
+            ));
+        }
         // Defense-in-depth (v0.5.5): Kanonisiertes Ziel (z. B. Symlink-Ziel) in ALLEN Modi —
         // einschließlich `unrestricted`, Live-PC-Lease und Scratch — gegen `blocked_paths` prüfen.
         if self.path_blocked(&target_real) {
@@ -2492,7 +3460,7 @@ impl GuardrailConfig {
                 trimmed
             ));
         }
-        // v0.5.11: Chat-Anhänge (`<scratch>/attachments/<profile>/<session_id>`) sind in ALLEN
+        // v0.5.11: Chat-Anhänge (`<hermes_data>/attachments/<profile>/<session_id>`) sind in ALLEN
         // Sandbox-Modi (inkl. `project`, `home` und `unrestricted`) strikt schreibgeschützt sowie
         // pro Profil & Session (plus optional authentischer Eltern-Session) isoliert.
         let in_allowed_att_dir = self.path_in_allowed_attachments(&target_real);
@@ -2500,16 +3468,97 @@ impl GuardrailConfig {
         if in_any_att_root || in_allowed_att_dir {
             if is_write {
                 return Err(format!(
-                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen ins Arbeitsverzeichnis /workspace oder /tmp)."
+                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen nach /sandbox)."
                 ));
             }
             if in_allowed_att_dir {
+                for root in [
+                    self.session_attachments_dir.as_deref(),
+                    self.parent_attachments_dir.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if Self::path_within_root(&Self::normalize_path(&effective_path), &Self::normalize_path(root))
+                        && Self::has_symlink_component_at_or_below(&effective_path, root)
+                    {
+                        return Err(format!(
+                            "{verb} über Symlink im Anhangsverzeichnis (/attachments) blockiert: {}",
+                            trimmed
+                        ));
+                    }
+                }
                 return Ok(());
             }
             return Err(format!(
                 "{verb} auf Chat-Anhänge einer anderen Session oder eines anderen Profils blockiert: {}",
                 trimmed
             ));
+        }
+        // v0.5.13: Session-Sandbox-Ordner (`<hermes_data>/sandboxes/<profile>/<session_id>`) sind
+        // in ALLEN Modi strikt pro Profil & Session isoliert (eigene Session = RW, authentische
+        // Eltern-Session = RO für Subagenten, fremde Sessions = blockiert).
+        let in_own_sb = self.path_in_own_sandbox(&target_real);
+        let in_parent_sb = self.path_in_parent_sandbox(&target_real);
+        let in_any_sb_root = Self::path_in_any_sandboxes_root(&target_real);
+        if in_any_sb_root || in_own_sb || in_parent_sb {
+            if in_own_sb {
+                if let Some(own_root) = self.session_sandbox_dir.as_deref()
+                    && Self::has_symlink_component_at_or_below(&effective_path, own_root)
+                {
+                    return Err(format!(
+                        "{verb} über Symlink im Sandbox-Ordner (/sandbox) blockiert: {}",
+                        trimmed
+                    ));
+                }
+                return Ok(());
+            }
+            if in_parent_sb {
+                if is_write {
+                    return Err(format!(
+                        "{verb} auf Eltern-Sandbox-Ordner blockiert (nutze deinen eigenen /sandbox-Ordner): {}",
+                        trimmed
+                    ));
+                }
+                if let Some(parent_root) = self.parent_sandbox_dir.as_deref()
+                    && Self::has_symlink_component_at_or_below(&effective_path, parent_root)
+                {
+                    return Err(format!(
+                        "{verb} über Symlink im Eltern-Sandbox-Ordner (/parent-sandbox) blockiert: {}",
+                        trimmed
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(format!(
+                "{verb} auf Sandbox-Ordner einer anderen Session oder eines anderen Profils blockiert: {}",
+                trimmed
+            ));
+        }
+        // v0.5.13: Optionaler Immer-Mount (`/shared`, `ro` oder `rw`)
+        let always_mount_hit = self.path_in_always_mount(&target_real);
+        if let Some(am_mode) = always_mount_hit {
+            if let Some(am_root) = self.always_mount_dir.as_deref()
+                && Self::has_symlink_component_at_or_below(&effective_path, am_root)
+            {
+                return Err(format!(
+                    "{verb} über Symlink im Immer-Mount (/shared) blockiert: {}",
+                    trimmed
+                ));
+            }
+            if !is_write || am_mode == "rw" {
+                return Ok(());
+            }
+            // Modus `ro`: Schreiben nur erlaubt, falls gleichzeitig `unrestricted` (Stufe-2-Lease)
+            // oder in einem explizit schreibbaren Workspace-Ordner!
+            if self.sandbox_mode != "unrestricted"
+                && !(!self.sandbox_workspace_readonly || self.is_path_in_sandbox_writable_dir(&target_real))
+            {
+                return Err(format!(
+                    "{verb} auf Immer-Mount-Ordner (/shared) blockiert (steht auf Nur Lesen — Modus auf 'rw' stellen oder nach /sandbox schreiben): {}",
+                    trimmed
+                ));
+            }
         }
         let tmp_real = Self::canonical_or_normalized(&std::env::temp_dir().to_string_lossy());
         let in_scratch_real = Self::path_in_hermes_scratch(&target_real);
@@ -2521,6 +3570,7 @@ impl GuardrailConfig {
             let extra_real = Self::canonical_or_normalized(ex_trimmed);
             !self.path_blocked(&extra_real) && Self::path_within_root(&target_real, &extra_real)
         });
+        let in_writable_override = self.is_path_in_sandbox_writable_dir(&target_real);
         match self.sandbox_mode.as_str() {
             "project" => {
                 let Some(base) = &self.project_dir else {
@@ -2529,9 +3579,20 @@ impl GuardrailConfig {
                 let base_real = Self::canonical_or_normalized(base);
                 let target_real_in_base = Self::path_within_root(&target_real, &base_real);
                 let in_tmp_real = Self::path_within_root(&target_real, &tmp_real);
+                // Explizit konfigurierte Projekt-/Arbeitsverzeichnisse prüfen wir VOR `tmp_real`,
+                // damit auch Projekte unter `/tmp` oder `%TEMP%` strikt dem RO-Default unterliegen.
+                if target_real_in_base || in_extra_workspace_real {
+                    if !is_write || !self.sandbox_workspace_readonly || in_writable_override {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "{verb} auf Projekt-/Arbeitsverzeichnis im Sandbox-Modus blockiert (Normalfall: Nur Lesen — schreibe nach /sandbox, aktiviere 'In Sandbox schreibbar' für diesen Ordner oder starte einen Arbeitsverzeichnis-Lease): {}",
+                        trimmed
+                    ));
+                }
                 // Symlink-Escape: Kanonisches Ziel muss im Projektordner, einem freigegebenen
                 // Zusatz-Arbeitsverzeichnis, Hermes-Scratch oder Temp-Dir liegen.
-                if in_tmp_real || in_scratch_real || target_real_in_base || in_extra_workspace_real {
+                if in_tmp_real || in_scratch_real {
                     return Ok(());
                 }
                 let extra_note = if self.extra_workspace_dirs.is_empty() {
@@ -2556,13 +3617,26 @@ impl GuardrailConfig {
                     .project_dir
                     .as_deref()
                     .is_some_and(|b| Self::path_within_root(&target_real, &Self::canonical_or_normalized(b)));
-                if Self::path_within_root(&target_real, &home_real)
-                    || Self::path_within_root(&target_real, &tmp_real)
-                    || in_scratch_real
-                    || in_base_real
-                    || in_extra_workspace_real
-                {
+                if in_base_real || in_extra_workspace_real {
+                    if !is_write || !self.sandbox_workspace_readonly || in_writable_override {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "{verb} auf Projekt-/Arbeitsverzeichnis im Sandbox-Modus blockiert (Normalfall: Nur Lesen — schreibe nach /sandbox, aktiviere 'In Sandbox schreibbar' für diesen Ordner oder starte einen Arbeitsverzeichnis-Lease): {}",
+                        trimmed
+                    ));
+                }
+                if Self::path_within_root(&target_real, &tmp_real) || in_scratch_real {
                     return Ok(());
+                }
+                if Self::path_within_root(&target_real, &home_real) {
+                    if !is_write || !self.sandbox_workspace_readonly || in_writable_override {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "{verb} auf Projekt-/Arbeitsverzeichnis im Sandbox-Modus blockiert (Normalfall: Nur Lesen — schreibe nach /sandbox, aktiviere 'In Sandbox schreibbar' für diesen Ordner oder starte einen Arbeitsverzeichnis-Lease): {}",
+                        trimmed
+                    ));
                 }
                 Err(format!(
                     "{verb} außerhalb des Benutzerprofils blockiert (permissions.sandbox_mode=home)"
@@ -3200,6 +4274,28 @@ impl GuardrailConfig {
             } else {
                 self.extra_workspace_dirs.clone()
             },
+            sandbox_workspace_readonly: if live.contains_key("permissions.sandbox_workspace_readonly") {
+                parsed.sandbox_workspace_readonly
+            } else {
+                self.sandbox_workspace_readonly
+            },
+            sandbox_writable_dirs: if live.contains_key("terminal.sandbox_writable_dirs") {
+                parsed.sandbox_writable_dirs
+            } else {
+                self.sandbox_writable_dirs.clone()
+            },
+            always_mount_dir: if live.contains_key("terminal.sandbox_always_mount_dir") {
+                parsed.always_mount_dir
+            } else {
+                self.always_mount_dir.clone()
+            },
+            always_mount_mode: if live.contains_key("terminal.sandbox_always_mount_mode") {
+                parsed.always_mount_mode
+            } else {
+                self.always_mount_mode.clone()
+            },
+            session_sandbox_dir: self.session_sandbox_dir.clone(),
+            parent_sandbox_dir: self.parent_sandbox_dir.clone(),
             session_attachments_dir: self.session_attachments_dir.clone(),
             parent_attachments_dir: self.parent_attachments_dir.clone(),
             prevent_destructive: if live.contains_key("permissions.prevent_destructive") {
@@ -3284,9 +4380,20 @@ mod tests {
         assert!(g.auto_approve_readonly);
         assert!(g.redact_secrets && g.redact_passwords);
         assert_eq!(g.sandbox_mode, "project", "fehlend = UI-Default project");
+        assert!(g.sandbox_workspace_readonly, "v0.5.13 Default: Projektordner im Sandbox-Modus Nur Lesen");
         assert!(g.project_dir.is_some(), "project_dir fällt auf current_dir zurück");
         let in_cwd = std::env::current_dir().unwrap().join("foo.txt");
-        assert!(g.write_allowed(&in_cwd.to_string_lossy()).is_ok());
+        assert!(g.read_allowed(&in_cwd.to_string_lossy()).is_ok());
+        assert!(
+            g.write_allowed(&in_cwd.to_string_lossy()).is_err(),
+            "ohne Lease oder Per-Ordner-RW muss Schreiben im Projektordner standardmäßig blockiert sein"
+        );
+        assert!(
+            g.clone()
+                .with_workspace_writable(true)
+                .write_allowed(&in_cwd.to_string_lossy())
+                .is_ok()
+        );
         let in_tmp = std::env::temp_dir().join("hermes_guardrail_tmp_ok.txt");
         assert!(g.write_allowed(&in_tmp.to_string_lossy()).is_ok());
         assert!(g.write_allowed(r"C:\Windows\evil.txt").is_err());
@@ -3410,8 +4517,11 @@ mod tests {
         c.insert("permissions.sandbox_mode".into(), "project".into());
         c.insert("terminal.cwd".into(), r"C:\workspace\project".into());
         let g = GuardrailConfig::from_configs(&c);
-        assert!(g.write_allowed(r"C:\workspace\project\src\x.rs").is_ok());
-        assert!(g.write_allowed(r"C:\Windows\temp.txt").is_err());
+        assert!(g.read_allowed(r"C:\workspace\project\src\x.rs").is_ok());
+        assert!(g.write_allowed(r"C:\workspace\project\src\x.rs").is_err());
+        let g_rw = g.with_workspace_writable(true);
+        assert!(g_rw.write_allowed(r"C:\workspace\project\src\x.rs").is_ok());
+        assert!(g_rw.write_allowed(r"C:\Windows\temp.txt").is_err());
     }
 
     #[test]
@@ -3506,6 +4616,12 @@ mod tests {
             sandbox_mode: sandbox.to_string(),
             project_dir: project_dir.map(|s| s.to_string()),
             extra_workspace_dirs: vec![],
+            sandbox_workspace_readonly: false,
+            sandbox_writable_dirs: vec![],
+            always_mount_dir: None,
+            always_mount_mode: "off".to_string(),
+            session_sandbox_dir: None,
+            parent_sandbox_dir: None,
             session_attachments_dir: None,
             parent_attachments_dir: None,
             prevent_destructive: true,
@@ -3975,9 +5091,11 @@ mod tests {
 
         assert!(g.read_allowed("sub/ok.txt").is_ok());
         assert!(g.read_allowed(".").is_ok());
-        assert!(g.write_allowed("new_file.txt").is_ok());
+        assert!(g.write_allowed("new_file.txt").is_err());
+        let g_rw = g.clone().with_workspace_writable(true);
+        assert!(g_rw.write_allowed("new_file.txt").is_ok());
         assert!(g.read_allowed("../../../../../../../../etc/passwd").is_err());
-        assert!(g.write_allowed("C:escape.txt").is_err());
+        assert!(g_rw.write_allowed("C:escape.txt").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4309,19 +5427,30 @@ mod tests {
         let global_g = GuardrailConfig::from_configs(&cfg);
         assert_eq!(global_g.extra_workspace_dirs.len(), 2);
         assert!(global_g.read_allowed(r"D:\ProjectA\src\lib.rs").is_ok());
-        assert!(global_g.write_allowed(r"D:\SharedDocs\spec.md").is_ok());
+        assert!(
+            global_g.write_allowed(r"D:\SharedDocs\spec.md").is_err(),
+            "v0.5.13: ohne Per-Ordner-RW oder Lease bleibt SharedDocs standardmäßig RO"
+        );
+        assert!(global_g.read_allowed(r"D:\SharedDocs\spec.md").is_ok());
         assert!(global_g.read_allowed(r"E:\CommonLibs\util.cs").is_ok());
         assert!(global_g.read_allowed(r"D:\ProjectC\secret.txt").is_err());
 
-        // Option A: Chat with its own workspace `D:\ProjectB` accesses ProjectB (inkl. beliebiger
-        // Unterordner) + SharedDocs/CommonLibs (inkl. beliebiger Unterordner),
-        // but NOT the unrelated global default `D:\ProjectA`!
-        let chat_g = global_g.clone().with_session_workspace(Some(r"D:\ProjectB"));
+        // Option A + Per-Ordner-RW / Stage-1 Lease:
+        let mut cfg_rw = cfg.clone();
+        cfg_rw.insert(
+            "terminal.sandbox_writable_dirs".into(),
+            r#"["D:\\SharedDocs", "D:\\ProjectB"]"#.into(),
+        );
+        let chat_g = GuardrailConfig::from_configs(&cfg_rw).with_session_workspace(Some(r"D:\ProjectB"));
         assert!(chat_g.write_allowed(r"D:\ProjectB\app.rs").is_ok());
         assert!(chat_g.write_allowed(r"D:\ProjectB\sub1\sub2\deep\new_file.rs").is_ok());
-        assert!(chat_g.read_allowed(r"D:\SharedDocs\spec.md").is_ok());
+        assert!(chat_g.write_allowed(r"D:\SharedDocs\spec.md").is_ok());
         assert!(chat_g.read_allowed(r"D:\SharedDocs\nested\a\b\spec.md").is_ok());
         assert!(chat_g.read_allowed(r"E:\CommonLibs\v2\core\util.cs").is_ok());
+        assert!(
+            chat_g.write_allowed(r"E:\CommonLibs\v2\core\util.cs").is_err(),
+            "nicht explizit auf RW gesetzter Ordner E:\\CommonLibs bleibt RO"
+        );
         assert!(
             chat_g.read_allowed(r"D:\ProjectA\src\lib.rs").is_err(),
             "Option A: Chat with own workspace must not implicitly inherit foreign global terminal.cwd"
@@ -4709,5 +5838,118 @@ mod tests {
         let _ = GuardrailConfig::virtual_sandbox_path_for_staged_file(&format!(
             "{unicode_probe}/p/s/f.txt"
         ));
+    }
+
+    #[test]
+    fn v0513_sandbox_dir_per_folder_ro_rw_and_always_mount_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes-v0513-gr-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        let extra_ro = base.join("extra_ro");
+        let extra_rw = base.join("extra_rw");
+        let shared = base.join("shared");
+        for d in [&proj, &extra_ro, &extra_rw, &shared] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sid_a = format!("v0513-a-{}", uuid::Uuid::new_v4().simple());
+        let sid_b = format!("v0513-b-{}", uuid::Uuid::new_v4().simple());
+        let sb_a = GuardrailConfig::ensure_session_sandbox_dir("default", &sid_a).unwrap();
+        let sb_b = GuardrailConfig::ensure_session_sandbox_dir("default", &sid_b).unwrap();
+
+        let mut cfg = HashMap::new();
+        cfg.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
+        cfg.insert(
+            "terminal.workspace_dirs".into(),
+            serde_json::to_string(&[
+                extra_ro.to_string_lossy().to_string(),
+                extra_rw.to_string_lossy().to_string(),
+            ])
+            .unwrap(),
+        );
+        cfg.insert(
+            "terminal.sandbox_writable_dirs".into(),
+            serde_json::to_string(&[extra_rw.to_string_lossy().to_string()]).unwrap(),
+        );
+        cfg.insert(
+            "terminal.sandbox_always_mount_dir".into(),
+            shared.to_string_lossy().into_owned(),
+        );
+        cfg.insert("terminal.sandbox_always_mount_mode".into(), "ro".into());
+
+        let g = GuardrailConfig::from_configs(&cfg)
+            .with_session_sandbox_dir(sb_a.to_str())
+            .with_parent_sandbox_dir(sb_b.to_str());
+
+        // 1. /sandbox is RW for own session; cross-session sandbox is blocked; parent sandbox is RO only
+        assert!(g.write_allowed("/sandbox/demo.html").is_ok());
+        assert!(g.read_allowed("/sandbox/demo.html").is_ok());
+        assert!(g.write_allowed("/sandbox/../escape.txt").is_err());
+        assert!(g.read_allowed(&sb_b.join("from_parent.html").to_string_lossy()).is_ok());
+        assert!(g.write_allowed(&sb_b.join("mutate_parent.html").to_string_lossy()).is_err());
+        let foreign_sb = GuardrailConfig::session_sandbox_dir("other_prof", "foreign_sess");
+        assert!(g.read_allowed(&foreign_sb.join("secret.txt").to_string_lossy()).is_err());
+        assert!(g.write_allowed(&foreign_sb.join("secret.txt").to_string_lossy()).is_err());
+
+        // 2. /workspace & /workspaces/1 are RO by default; /workspaces/2 (extra_rw) is RW
+        assert!(g.read_allowed("/workspace/Cargo.toml").is_ok());
+        assert!(g.write_allowed("/workspace/Cargo.toml").is_err());
+        assert!(g.read_allowed("/workspaces/1/doc.md").is_ok());
+        assert!(g.write_allowed("/workspaces/1/doc.md").is_err());
+        assert!(g.write_allowed("/workspaces/2/out.txt").is_ok());
+        assert!(g.read_allowed("/workspace/../escape.txt").is_err());
+
+        // 3. Always-mount /shared in `ro` mode allows read, blocks write; `rw` allows both; `off` blocks both
+        assert!(g.read_allowed("/shared/note.txt").is_ok());
+        assert!(g.write_allowed("/shared/note.txt").is_err());
+        let mut g_rw_shared = g.clone();
+        g_rw_shared.always_mount_mode = "rw".to_string();
+        assert!(g_rw_shared.write_allowed("/shared/note.txt").is_ok());
+        let mut g_off_shared = g.clone();
+        g_off_shared.always_mount_mode = "off".to_string();
+        assert!(g_off_shared.read_allowed("/shared/note.txt").is_err());
+
+        // 4. Stage 1 Workspace-Lease (`with_workspace_writable(true)`) opens project + extra_ro to RW
+        let g_stage1 = g.clone().with_workspace_writable(true);
+        assert!(g_stage1.write_allowed("/workspace/Cargo.toml").is_ok());
+        assert!(g_stage1.write_allowed("/workspaces/1/doc.md").is_ok());
+        // Outside configured workspaces STILL blocked under Stage 1!
+        assert!(g_stage1.write_allowed(r"Z:\not_configured_v0513\x.txt").is_err());
+
+        // 5. Audit M2: /parent-sandbox is readable for subagents and strictly read-only
+        std::fs::write(sb_b.join("parent_note.txt"), "hi").unwrap();
+        assert!(g.read_allowed("/parent-sandbox/parent_note.txt").is_ok());
+        assert!(g.write_allowed("/parent-sandbox/parent_note.txt").is_err());
+
+        // 6. Audit H6: broad root rejected for always_mount_dir
+        let mut g_broad = g.clone();
+        g_broad.always_mount_dir = Some(if cfg!(windows) { r"C:\" } else { "/" }.to_string());
+        g_broad.always_mount_mode = "rw".to_string();
+        assert!(g_broad.resolve_virtual_shared_path("/shared/x.txt").is_err());
+        assert!(g_broad.path_in_always_mount(if cfg!(windows) { r"C:\foo" } else { "/foo" }).is_none());
+
+        // 7. Audit C2: dangling symlink inside /sandbox pointing into RO project_dir MUST be blocked
+        let dangling_link = sb_a.join("dangling_escape.txt");
+        let ro_target = proj.join("never_create_via_symlink.txt");
+        #[cfg(unix)]
+        let symlink_created = std::os::unix::fs::symlink(&ro_target, &dangling_link).is_ok();
+        #[cfg(windows)]
+        let symlink_created = std::os::windows::fs::symlink_file(&ro_target, &dangling_link).is_ok();
+        if symlink_created {
+            assert!(
+                g.write_allowed("/sandbox/dangling_escape.txt").is_err(),
+                "virtual /sandbox dangling symlink must be blocked"
+            );
+            assert!(
+                g.write_allowed(&dangling_link.to_string_lossy()).is_err(),
+                "raw host dangling symlink inside /sandbox must be blocked (Audit C2)"
+            );
+        }
+
+        let _ = GuardrailConfig::remove_session_sandbox_dir("default", &sid_a);
+        let _ = GuardrailConfig::remove_session_sandbox_dir("default", &sid_b);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

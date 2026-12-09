@@ -335,7 +335,9 @@ fn file_inside_project_dir_is_allowed_in_project_sandbox() {
         ("terminal.cwd", project.to_str().unwrap()),
     ]));
     assert!(g.read_allowed("src/main.rs").is_ok());
-    assert!(g.write_allowed("src/new_mod.rs").is_ok());
+    assert!(g.write_allowed("src/new_mod.rs").is_err());
+    let g_rw = g.with_workspace_writable(true);
+    assert!(g_rw.write_allowed("src/new_mod.rs").is_ok());
 }
 
 #[test]

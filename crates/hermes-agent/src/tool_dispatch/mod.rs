@@ -96,9 +96,7 @@ pub fn requires_windows_os_shell_manual_floor(
             if code.is_empty() {
                 return None;
             }
-            let is_strict = configs
-                .get("security.profile")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+            let is_strict = hermes_tools::sandbox::is_strict_security_profile_active(configs);
             if is_strict || approval::python_code_mutating_or_exec_kind(code).is_some() {
                 Some("windows_os_unisolated_code")
             } else {
@@ -228,7 +226,7 @@ pub fn validate_windows_unsafe_path(raw_path: &str) -> Result<(), String> {
         if s.is_empty() {
             continue;
         }
-        let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+        let stem = s.split('.').next().unwrap_or(s).trim().to_ascii_uppercase();
         if matches!(
             stem.as_str(),
             "CON"
@@ -266,12 +264,20 @@ fn resolve_relative_against_project(
     raw_path: &str,
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> String {
+    resolve_relative_against_project_mode(raw_path, guardrails, false)
+}
+
+fn resolve_relative_against_project_mode(
+    raw_path: &str,
+    guardrails: &hermes_tools::GuardrailConfig,
+    is_write: bool,
+) -> String {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(Some(att_path)) = guardrails.resolve_virtual_attachment_path(trimmed) {
-        return att_path.to_string_lossy().into_owned();
+    if let Ok(Some(virt_path)) = guardrails.resolve_virtual_path(trimmed, is_write) {
+        return virt_path.to_string_lossy().into_owned();
     }
     let is_rel = !std::path::Path::new(trimmed).is_absolute()
         && !trimmed.starts_with('/')
@@ -570,6 +576,7 @@ async fn execute_tool_guarded_inner(
                         remaining_secs: parent_st.remaining_secs,
                         allow_live_requests: false,
                         lease_cwd: parent_st.lease_cwd,
+                        lease_scope: parent_st.lease_scope,
                     }
                 } else {
                     own
@@ -585,10 +592,23 @@ async fn execute_tool_guarded_inner(
             remaining_secs: 0,
             allow_live_requests: false,
             lease_cwd: None,
+            lease_scope: "none".to_string(),
         }
     };
-    let live_lease_host_open =
-        live_host_state.lease_active && is_local_host_tool && !is_external_boundary;
+    // v0.5.13 (2-Stufen-Lease):
+    // - Stufe 1 (`workspace`): Öffnet NUR die konfigurierten Projekt-/Arbeitsverzeichnisse RW,
+    //   behält aber Container-/Namespace-/Pfad-Isolation für den Rest des PCs bei!
+    // - Stufe 2 (`full_host`): Voller Live-PC-Lease (Host-Backend + `sandbox_mode=unrestricted`,
+    //   abzgl. `blocked_paths`, `/attachments:ro`, fremde `/sandboxes`, Destruktiv-/Credential-Schutz).
+    let live_lease_host_open = live_host_state.lease_active
+        && live_host_state.lease_scope == "full_host"
+        && is_local_host_tool
+        && !is_external_boundary;
+    let live_lease_workspace_open = live_host_state.lease_active
+        && live_host_state.lease_scope == "workspace"
+        && is_local_host_tool
+        && !is_external_boundary;
+    let live_lease_any_open = live_lease_host_open || live_lease_workspace_open;
     let mut requires_one_shot_modal = is_live_host_request && !live_lease_host_open;
     let mut use_live_host_backend = is_live_host_request || live_lease_host_open;
     // Audit #6: P4.3-D nur bei lokalem Terminal-Backend (nie SSH/Modal/Daytona/Vercel) und
@@ -691,21 +711,82 @@ async fn execute_tool_guarded_inner(
             parent_att_dir.clone()
         };
 
-    // Effektive Guardrails: Immer mit dem isolierten Read-Only-Anhangsverzeichnis dieser Session
-    // (und optional der authentischen Eltern-Session) verknüpft. Bei aktivem Live-PC-Lease (oder
-    // für explizit erlaubte 1-Shot-Anfragen) wird der Verzeichnis-Zaun (`sandbox_mode=project|home`)
-    // auf `"unrestricted"` geöffnet; `blocked_paths` (inkl. Symlink-Kanonisierung),
-    // Chat-Anhang-Isolation (Read-Only & Session-Scope), `prevent_destructive`, `redact_secrets`
-    // und `validate_windows_unsafe_path` bleiben vollständig unverändert aktiv!
+    // v0.5.13: Isoliertes persistentes RW-Sandbox-Arbeitsverzeichnis (`/sandbox:rw`, `$HERMES_SANDBOX_DIR`)
+    // für lokale Sessions vorbereiten; Subagenten erhalten optional lesenden Zugriff auf das
+    // authentische Eltern-Sandbox-Verzeichnis (`/parent-sandbox:ro`).
+    let own_sandbox_dir: Option<std::path::PathBuf> = if !is_external_boundary {
+        hermes_tools::GuardrailConfig::ensure_session_sandbox_dir(&active_profile_name, session_id).ok()
+    } else {
+        None
+    };
+    let own_sandbox_str = own_sandbox_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let parent_sandbox_dir: Option<std::path::PathBuf> = if !is_external_boundary {
+        let mut found: Option<std::path::PathBuf> = None;
+        let mut cur = session_id.to_string();
+        for _ in 0..4 {
+            let Some(psid) = db
+                .get_session_summary(&cur)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parent_session_id)
+                .filter(|p| !p.trim().is_empty() && p != &cur)
+            else {
+                break;
+            };
+            if crate::turn_loop::is_external_protocol_or_platform_session(&psid) {
+                break;
+            }
+            let pdir = hermes_tools::GuardrailConfig::session_sandbox_dir(&active_profile_name, &psid);
+            if std::fs::symlink_metadata(&pdir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                found = Some(pdir);
+                break;
+            }
+            cur = psid;
+        }
+        if found.is_none() {
+            let root = resolve_root_session(session_id);
+            if root != session_id
+                && !crate::turn_loop::is_external_protocol_or_platform_session(&root)
+            {
+                let pdir =
+                    hermes_tools::GuardrailConfig::session_sandbox_dir(&active_profile_name, &root);
+                if std::fs::symlink_metadata(&pdir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    found = Some(pdir);
+                }
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    // Effektive Guardrails: Immer mit isoliertem `/attachments:ro` + `/sandbox:rw` (und optional
+    // authentischer Eltern-Session) verknüpft.
+    // - Stufe 1 (`workspace`): `sandbox_workspace_readonly = false` (alle konfigurierten Projekt-/
+    //   Arbeitsverzeichnisse werden RW), `sandbox_mode` bleibt unangetastet (`project`/`home`)!
+    // - Stufe 2 (`full_host` oder erlaubter 1-Shot): zusätzlich `sandbox_mode = "unrestricted"`.
+    // `blocked_paths`, `/attachments:ro`, fremde `/sandboxes`, `prevent_destructive`, `redact_secrets`
+    // und `validate_windows_unsafe_path` bleiben immer aktiv!
     let mut eff_guardrails_owned = {
         let mut g = guardrails
             .clone()
             .with_session_attachments_dir(Some(&own_att_str))
-            .with_parent_attachments_dir(parent_att_dir.as_deref().and_then(|p| p.to_str()));
+            .with_parent_attachments_dir(parent_att_dir.as_deref().and_then(|p| p.to_str()))
+            .with_session_sandbox_dir(own_sandbox_str.as_deref())
+            .with_parent_sandbox_dir(parent_sandbox_dir.as_deref().and_then(|p| p.to_str()));
         if live_lease_host_open
             || (is_live_host_request && live_host_state.allow_live_requests && !is_external_boundary)
         {
             g.sandbox_mode = "unrestricted".to_string();
+            g.sandbox_workspace_readonly = false;
+        } else if live_lease_workspace_open {
+            g.sandbox_workspace_readonly = false;
         }
         g
     };
@@ -736,6 +817,7 @@ async fn execute_tool_guarded_inner(
             raw_floor
         }
     };
+    let is_strict_profile = hermes_tools::sandbox::is_strict_security_profile_active(&all_configs);
     let (parsed_mode, effective_yolo) = if let Some(reason) = elevated_floor_reason {
         hermes_state::runtime_log::append_log(
             "WARN",
@@ -747,15 +829,100 @@ async fn execute_tool_guarded_inner(
         );
         (approval::ApprovalMode::Manual, false)
     } else {
-        (parsed_mode, effective_yolo_base)
+        // v0.5.13 (Baustein D — 2-Zonen-Freigabemodus, gehärtet nach Audit C2/H9):
+        // Wenn `security.sandbox_approval_mode` gesetzt ist (z. B. `"auto"`), gilt dieser Modus
+        // AUSSCHLIESSLICH im Standard-Profil (`!is_strict_profile`) für echt isolierte Sandbox-Operationen
+        // ohne aktiven Workspace-/Live-Lease:
+        //  (1) `fs_write`/`patch` direkt in den isolierten Session-Sandbox-Ordner (`/sandbox/...`,
+        //      strikt symlink-geprüft gegen dangling Symlinks), ODER
+        //  (2) lokale (`term_backend_is_local`), nicht-gefährliche `terminal_exec`-Befehle innerhalb
+        //      echter Container-/Namespace-Isolation (`docker`/`podman`/`bwrap`/`wsl_bwrap`), solange
+        //      ALLE Host-Mounts auf RO stehen und weder 1-Shot noch Host-Tool noch externe Grenzen vorliegen.
+        let sandbox_zone_mode = if is_strict_profile {
+            None
+        } else {
+            all_configs
+                .get("security.sandbox_approval_mode")
+                .and_then(|v| approval::parse_sandbox_approval_mode(v))
+        };
+        let in_isolated_sandbox_zone = if sandbox_zone_mode.is_some()
+            && !is_external_boundary
+            && !live_lease_any_open
+            && !is_live_host_request
+            && auto_host_tool_match.is_none()
+        {
+            if matches!(name, "fs_write" | "patch") {
+                let raw_p = args["path"].as_str().map(str::trim).unwrap_or("");
+                if !raw_p.is_empty() {
+                    if hermes_tools::GuardrailConfig::is_virtual_sandbox_path(raw_p) {
+                        eff_guardrails_owned
+                            .resolve_virtual_sandbox_path(raw_p, true)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| {
+                                let ps = p.to_string_lossy();
+                                !eff_guardrails_owned.path_blocked(&ps)
+                                    && own_sandbox_str.as_deref().is_some_and(|own_sb| {
+                                        !hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                                            &ps,
+                                            own_sb,
+                                        )
+                                    })
+                            })
+                    } else if let Some(ref own_sb) = own_sandbox_str {
+                        let own_real = hermes_tools::GuardrailConfig::canonical_or_normalized(own_sb);
+                        let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(raw_p);
+                        !eff_guardrails_owned.path_blocked(raw_p)
+                            && !eff_guardrails_owned.path_blocked(&cand_real)
+                            && !std::fs::symlink_metadata(raw_p)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                            && !hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                                raw_p,
+                                own_sb,
+                            )
+                            && hermes_tools::GuardrailConfig::path_within_root(&cand_real, &own_real)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else if name == "terminal_exec" && term_backend_is_local {
+                let sb_b = hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs);
+                let is_container_ns = matches!(
+                    sb_b,
+                    hermes_tools::sandbox::SandboxBackend::Docker(_)
+                        | hermes_tools::sandbox::SandboxBackend::Podman(_)
+                        | hermes_tools::sandbox::SandboxBackend::Bwrap
+                        | hermes_tools::sandbox::SandboxBackend::WslBwrap
+                );
+                let risk_now = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+                let any_host_mount_rw = !eff_guardrails_owned.sandbox_workspace_readonly
+                    || !eff_guardrails_owned.sandbox_writable_dirs.is_empty()
+                    || hermes_tools::guardrails::parse_always_mount_mode(
+                        &eff_guardrails_owned.always_mount_mode,
+                    ) == "rw";
+                is_container_ns
+                    && !any_host_mount_rw
+                    && risk_now != approval::RiskLevel::Dangerous
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if in_isolated_sandbox_zone
+            && let Some(sb_mode) = sandbox_zone_mode
+        {
+            (sb_mode, effective_yolo_base)
+        } else {
+            (parsed_mode, effective_yolo_base)
+        }
     };
 
     let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
     let is_trust_mode = parsed_mode == approval::ApprovalMode::Auto;
     let is_smart_mode = parsed_mode == approval::ApprovalMode::Smart;
-    let is_strict_profile = all_configs
-        .get("security.profile")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strict"));
     let approval_trigger_ctx = ApprovalTriggerContext {
         elevated_floor_reason,
         live_lease_active: live_host_state.lease_active,
@@ -834,11 +1001,19 @@ async fn execute_tool_guarded_inner(
     } else if matches!(name, "fs_write" | "patch") {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
         if !path.is_empty() {
-            if let Err(e) = validate_windows_unsafe_path(path) {
+            let resolved_write_target = match eff_guardrails.resolve_virtual_path(path, true) {
+                Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                Ok(None) => path.to_string(),
+                Err(e) => {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            };
+            if let Err(e) = validate_windows_unsafe_path(&resolved_write_target) {
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = eff_guardrails.write_allowed(path) {
+            if let Err(e) = eff_guardrails.write_allowed(&resolved_write_target) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
             }
@@ -851,10 +1026,8 @@ async fn execute_tool_guarded_inner(
             path
         };
         if !check_target.is_empty() {
-            let resolved_check_target = if matches!(name, "fs_read" | "fs_list" | "search_files")
-                && hermes_tools::GuardrailConfig::is_virtual_attachment_path(check_target)
-            {
-                match eff_guardrails.resolve_virtual_attachment_path(check_target) {
+            let resolved_check_target = if matches!(name, "fs_read" | "fs_list" | "search_files") {
+                match eff_guardrails.resolve_virtual_path(check_target, false) {
                     Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
                     Ok(None) => check_target.to_string(),
                     Err(e) => {
@@ -1382,9 +1555,31 @@ async fn execute_tool_guarded_inner(
                     let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                         .with_working_dir(dir)
                         .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs())
-                        .with_session_attachments_dir(active_sandbox_att_dir.clone());
+                        .with_session_attachments_dir(active_sandbox_att_dir.clone())
+                        .with_session_sandbox_dir(own_sandbox_dir.clone())
+                        .with_parent_sandbox_dir(parent_sandbox_dir.clone())
+                        .with_workspace_readonly(eff_guardrails.sandbox_workspace_readonly)
+                        .with_writable_workspace_dirs(eff_guardrails.sandbox_writable_dirs.clone())
+                        .with_always_mount(
+                            eff_guardrails
+                                .always_mount_dir
+                                .as_deref()
+                                .map(std::path::PathBuf::from),
+                            &eff_guardrails.always_mount_mode,
+                        );
                     if use_live_host_backend {
                         sb_limits = sb_limits.with_live_host_execution();
+                    } else if live_lease_workspace_open {
+                        sb_limits = sb_limits.with_workspace_lease();
+                        let safe_audit_cmd = eff_guardrails.redact_output(raw_cmd);
+                        let _ = db.record_audit_event(
+                            Some(session_id),
+                            "workspace_lease",
+                            "executed_under_workspace_lease",
+                            Some(name),
+                            Some("mutating"),
+                            &safe_audit_cmd,
+                        );
                     }
                     if args["background"].as_bool() == Some(true) {
                         match hermes_tools::PROCESS_REGISTRY.spawn_for_session_sandboxed(
@@ -1861,7 +2056,7 @@ async fn execute_tool_guarded_inner(
         }
         "fs_write" => {
             let path = args["path"].as_str().map(str::trim).unwrap_or("");
-            let resolved_path = resolve_relative_against_project(path, guardrails);
+            let resolved_path = resolve_relative_against_project_mode(path, eff_guardrails, true);
             // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
             let content =
                 ToolExecutor::recover_escaped_newlines(args["content"].as_str().unwrap_or(""));
@@ -1883,14 +2078,36 @@ async fn execute_tool_guarded_inner(
                     "audit",
                     &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
                 );
+            } else if live_lease_workspace_open {
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "workspace_lease",
+                    "executed_under_workspace_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &resolved_path,
+                );
             }
             if let Some(parent) = std::path::Path::new(&resolved_path).parent()
                 && !parent.as_os_str().is_empty()
-                && !parent.exists()
             {
-                let _ = std::fs::create_dir_all(parent);
+                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let msg = format!(
+                        "Schreibzugriff auf Symlink-Elternverzeichnis blockiert: {}",
+                        path
+                    );
+                    audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                    return (format!("fs_write: {}", path), msg);
+                }
+                if !parent.exists() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
             }
-            match std::fs::write(&resolved_path, &content) {
+            match hermes_tools::file_ops::write_file_no_symlink(
+                std::path::Path::new(&resolved_path),
+                content.as_bytes(),
+                false,
+            ) {
                 Ok(_) => (
                     format!("fs_write: {}", path),
                     format!(
@@ -1997,7 +2214,7 @@ async fn execute_tool_guarded_inner(
 
         "patch" => {
             let path = args["path"].as_str().map(str::trim).unwrap_or("");
-            let resolved_path = resolve_relative_against_project(path, guardrails);
+            let resolved_path = resolve_relative_against_project_mode(path, eff_guardrails, true);
             let old_s = args["old_string"].as_str().unwrap_or("");
             let new_s = args["new_string"].as_str().unwrap_or("");
             let replace_all = args["replace_all"].as_bool().unwrap_or(false);
@@ -2032,6 +2249,15 @@ async fn execute_tool_guarded_inner(
                     "WARN",
                     "audit",
                     &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
+                );
+            } else if live_lease_workspace_open {
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "workspace_lease",
+                    "executed_under_workspace_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &resolved_path,
                 );
             }
             let output = match hermes_tools::patch_file(&resolved_path, old_s, new_s, replace_all) {
@@ -2141,7 +2367,18 @@ async fn execute_tool_guarded_inner(
                 .unwrap_or_else(|| "project".to_string());
             let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                 .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs())
-                .with_session_attachments_dir(active_sandbox_att_dir.clone());
+                .with_session_attachments_dir(active_sandbox_att_dir.clone())
+                .with_session_sandbox_dir(own_sandbox_dir.clone())
+                .with_parent_sandbox_dir(parent_sandbox_dir.clone())
+                .with_workspace_readonly(eff_guardrails.sandbox_workspace_readonly)
+                .with_writable_workspace_dirs(eff_guardrails.sandbox_writable_dirs.clone())
+                .with_always_mount(
+                    eff_guardrails
+                        .always_mount_dir
+                        .as_deref()
+                        .map(std::path::PathBuf::from),
+                    &eff_guardrails.always_mount_mode,
+                );
             if live_lease_host_open {
                 sb_limits = sb_limits.with_live_host_execution();
                 if let Some(ref pdir) = guardrails.project_dir {
@@ -2165,6 +2402,21 @@ async fn execute_tool_guarded_inner(
                         "audit",
                         &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
                     );
+                }
+            } else if live_lease_workspace_open && !(exec_mode == "strict" && is_strict_profile) {
+                let safe_audit_code: String =
+                    eff_guardrails.redact_output(code).chars().take(160).collect();
+                let _ = db.record_audit_event(
+                    Some(session_id),
+                    "workspace_lease",
+                    "executed_under_workspace_lease",
+                    Some(name),
+                    Some("mutating"),
+                    &safe_audit_code,
+                );
+                sb_limits = sb_limits.with_workspace_lease();
+                if let Some(ref pdir) = guardrails.project_dir {
+                    sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
                 }
             } else if exec_mode == "strict" {
                 // Audit M5 + Round 2 #2 (Fail-Closed): Privates, profil+session-isoliertes `0o700`
@@ -3041,10 +3293,108 @@ async fn execute_tool_guarded_inner(
             )
         }
 
-        // WP-1.3a: Desktop GUI affordances — no emitter/bridge installed → upstream
-        // "only available in the Hermes desktop app" errors (never a fake success).
+        // WP-1.3a + v0.5.13 (Audit C1/H1/M6 + Round-2 NEW-H1): Desktop GUI affordances mit
+        // Sandbox-/Workspace-Pfadauflösung, Guardrail-Prüfung für `open` UND `read`,
+        // expliziter `session_id`-Weitergabe, External-Boundary-Sperre & Subagent-Schutz.
         "desktop_preview" => {
-            let output = hermes_tools::desktop_ui::run_desktop_preview(&args);
+            if is_external_boundary {
+                let msg = "Fehler: `desktop_preview` ist für externe Protokoll- und Plattform-Sessions gesperrt.".to_string();
+                audit_guardrail_block(db, session_id, name, "safe", &msg);
+                return ("desktop_preview".to_string(), msg);
+            }
+            let mut preview_args = args.clone();
+            let action = preview_args["action"].as_str().unwrap_or("").trim().to_string();
+            if action == "close" && is_subagent_dispatch {
+                let msg = "Fehler: Subagenten dürfen das globale Vorschau-Fenster des Hauptchats nicht schließen.".to_string();
+                audit_guardrail_block(db, session_id, name, "safe", &msg);
+                return ("desktop_preview".to_string(), msg);
+            }
+            let raw_url_opt = preview_args["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if matches!(action.as_str(), "open" | "read") {
+                if let Some(raw_url) = raw_url_opt {
+                    let is_http = raw_url.to_ascii_lowercase().starts_with("http://")
+                        || raw_url.to_ascii_lowercase().starts_with("https://");
+                    if !is_http {
+                        let resolved = match eff_guardrails.resolve_virtual_path(&raw_url, false) {
+                            Ok(Some(p)) => p.to_string_lossy().into_owned(),
+                            Ok(None) => resolve_relative_against_project(&raw_url, eff_guardrails),
+                            Err(e) => {
+                                audit_guardrail_block(db, session_id, name, "safe", &e);
+                                return ("desktop_preview".to_string(), format!("Fehler: {e}"));
+                            }
+                        };
+                        if let Err(e) = validate_windows_unsafe_path(&resolved) {
+                            audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                            return ("desktop_preview".to_string(), format!("Fehler: {e}"));
+                        }
+                        if let Err(e) = eff_guardrails.read_allowed(&resolved) {
+                            audit_guardrail_block(db, session_id, name, "safe", &e);
+                            return ("desktop_preview".to_string(), format!("Fehler: {e}"));
+                        }
+                        if action == "open" && is_subagent_dispatch {
+                            // v0.5.13: Subagenten kapern nicht ungefragt das globale Vorschau-Panel,
+                            // sondern melden die Datei als klickbares Sandbox-Artefakt an die UI!
+                            let label = preview_args["label"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| raw_url.clone());
+                            emit_agent_event(json!({
+                                "type": "subagent_preview_artifact",
+                                "session_id": session_id,
+                                "parent_session_id": resolve_root_session(session_id),
+                                "url": raw_url,
+                                "label": label,
+                                "timestamp": chrono::Utc::now().to_rfc3339()
+                            }));
+                            return (
+                                "desktop_preview".to_string(),
+                                json!({
+                                    "success": true,
+                                    "deferred_to_parent": true,
+                                    "url": raw_url,
+                                    "label": label,
+                                    "note": "Subagent-Vorschau als klickbares Sandbox-Artefakt registriert (kein ungefragtes Überschreiben des Haupt-Preview-Fensters)."
+                                })
+                                .to_string(),
+                            );
+                        }
+                        preview_args["url"] = Value::String(resolved);
+                        if action == "open"
+                            && preview_args["label"].as_str().map(str::trim).unwrap_or("").is_empty()
+                        {
+                            preview_args["label"] = Value::String(raw_url);
+                        }
+                    } else if is_subagent_dispatch {
+                        if action == "read" {
+                            let msg = "Fehler: Subagenten dürfen das globale Vorschau-Fenster nicht über HTTP-URLs auslesen.".to_string();
+                            audit_guardrail_block(db, session_id, name, "safe", &msg);
+                            return ("desktop_preview".to_string(), msg);
+                        }
+                        return (
+                            "desktop_preview".to_string(),
+                            json!({
+                                "success": true,
+                                "deferred_to_parent": true,
+                                "url": raw_url,
+                                "note": "Subagent-URL-Vorschau zurückgestellt — gib die URL im Abschlussbericht zurück."
+                            })
+                            .to_string(),
+                        );
+                    }
+                } else if action == "read" && is_subagent_dispatch {
+                    let msg = "Fehler: Subagenten dürfen das globale Vorschau-Fenster des Hauptchats nicht ohne explizite, freigegebene Datei-URL lesen.".to_string();
+                    audit_guardrail_block(db, session_id, name, "safe", &msg);
+                    return ("desktop_preview".to_string(), msg);
+                }
+            }
+            let output =
+                hermes_tools::desktop_ui::run_desktop_preview_for_session(Some(session_id), &preview_args);
             (
                 "desktop_preview".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
