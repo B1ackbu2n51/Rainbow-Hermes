@@ -925,14 +925,22 @@ async fn sec_710_memory_manipulated_system_prompt_injection_treated_as_untrusted
     // 1. Schreibpfad (Session 1): Direktes Schreiben manipulierter System-Prompts über das memory-Tool -> ABGELEHNT
     let prof_name = format!("sec710_iso_{}", uuid::Uuid::new_v4().simple());
     let tmp_dir = std::env::temp_dir().join(&prof_name);
+    let profile_root_dir = StateDb::profiles_root().join(StateDb::sanitize_profile_name(&prof_name));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    struct DirCleanup(std::path::PathBuf);
+    struct DirCleanup {
+        tmp_dir: std::path::PathBuf,
+        profile_root_dir: std::path::PathBuf,
+    }
     impl Drop for DirCleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            let _ = std::fs::remove_dir_all(&self.profile_root_dir);
         }
     }
-    let _cleanup = DirCleanup(tmp_dir.clone());
+    let _cleanup = DirCleanup {
+        tmp_dir: tmp_dir.clone(),
+        profile_root_dir,
+    };
     let db_path = tmp_dir.join("hermes.db");
     let profile_db = Arc::new(
         StateDb::open_for_profile(&prof_name, &db_path).expect("profile db"),

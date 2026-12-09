@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.13` | **Git SHA:** `00d1a6dd97` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `00d1a6dd97000120c7fe69c07c5f723a1cdde336` | **Git Tree SHA:** `732af0fbb06ac42533d0081266900553488cfb9c` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.15` | **Git SHA:** `2de72f986b` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `2de72f986b00e2b9e8fc7c5b00cd14c3f01d2ee2` | **Git Tree SHA:** `2c877c6bd90e93446b93aec8fbb885134175fa42` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5836`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5838`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -42,16 +42,16 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 379 |
+| Production `unsafe {` blocks | 381 |
 | Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **563** |
+| **Total `unsafe` items** | **565** |
 
 | Crate | Total `unsafe` |
 |---|---:|
-| `hermes-agent` | 12 |
+| `hermes-agent` | 14 |
 | `hermes-auth` | 4 |
 | `hermes-cli` | 6 |
 | `hermes-desktop` | 34 |
@@ -67,7 +67,7 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1053 |
+| `hermes-agent` | 1055 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
@@ -88,4 +88,4 @@
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11702` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `66` | **Checked Files:** `285`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `68` | **Checked Files:** `285`

@@ -243,6 +243,7 @@ fn collect_skill_dirs_limited(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut subdirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -255,6 +256,13 @@ fn collect_skill_dirs_limited(
         if dir_name.starts_with('.') {
             continue;
         }
+        subdirs.push((dir_name.to_string(), path));
+    }
+    // Deterministische Reihenfolge + Breadth-First pro Ebene:
+    // Top-Level-Skills (`<root>/<name>/SKILL.md`) gewinnen immer vor älteren Kopien in Unterordnern.
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut nested_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for (dir_name, path) in subdirs {
         let skill_md = path.join("SKILL.md");
         if skill_md.is_file() {
             let meta = std::fs::read_to_string(&skill_md)
@@ -262,11 +270,14 @@ fn collect_skill_dirs_limited(
                 .map(|content| parse_skill_metadata(&content))
                 .unwrap_or_default();
             if meta.is_compatible_with_os(std::env::consts::OS) {
-                out.push((dir_name.to_string(), meta.description, skill_md));
+                out.push((dir_name, meta.description, skill_md));
             }
         } else {
-            collect_skill_dirs_limited(&path, depth + 1, out);
+            nested_dirs.push(path);
         }
+    }
+    for nested in nested_dirs {
+        collect_skill_dirs_limited(&nested, depth + 1, out);
     }
 }
 
@@ -335,8 +346,11 @@ fn truncate_skill_description(desc: &str, max_chars: usize) -> String {
     }
 }
 
-/// Formatiert aktive Skills kompakt (Relativpfad unter `canonical_skills_dir`, gekürzte
-/// Beschreibung max. 140 Zeichen), um System-Prompt-Tokens bei großen Skill-Katalogen zu sparen.
+/// Formatiert aktive Skills kompakt für den System-Prompt:
+/// - Kanonische Top-Level-Skills (`<basis>/<name>/SKILL.md`) verzichten auf den redundanten
+///   `[<name>/SKILL.md]`-Pfad (da `skill_view(name)` genügt),
+/// - verschachtelte/externe Skills behalten ihren kompakten Pfadhinweis,
+/// - Beschreibungen werden auf max. 110 Zeichen gekürzt, um Turn-1-Tokens zu sparen.
 pub fn format_active_skills_prompt(
     canonical_skills_dir: &std::path::Path,
     active_skills: &[(String, Option<String>, Option<std::path::PathBuf>)],
@@ -345,19 +359,27 @@ pub fn format_active_skills_prompt(
         return String::new();
     }
     let mut out = format!(
-        "\n\nAKTIVE SKILLS (Basis: `{}`):\nWenn eine Anfrage zu einem Skill passt, lies SOFORT dessen Anleitung per `skill_view` (Parameter `name`) oder `fs_read` (Relativpfade beziehen sich direkt auf die Basis; NICHT per Get-ChildItem suchen):\n",
+        "\n\nAKTIVE SKILLS (Basis: `{}`):\nBei passender Anfrage SOFORT per `skill_view(name)` laden (NICHT per Dateisuche):\n",
         canonical_skills_dir.display()
     );
     for (name, desc, path_opt) in active_skills {
         let path_str = path_opt
             .as_ref()
-            .map(|p| match p.strip_prefix(canonical_skills_dir) {
-                Ok(rel) => format!(" [{}]", rel.to_string_lossy().replace('\\', "/")),
-                Err(_) => format!(" [{}]", p.display()),
+            .and_then(|p| match p.strip_prefix(canonical_skills_dir) {
+                Ok(rel) => {
+                    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                    let canonical_rel = format!("{name}/SKILL.md");
+                    if rel_norm == canonical_rel {
+                        None
+                    } else {
+                        Some(format!(" [{rel_norm}]"))
+                    }
+                }
+                Err(_) => Some(format!(" [{}]", p.display())),
             })
             .unwrap_or_default();
         if let Some(d) = desc.as_deref().filter(|s| !s.trim().is_empty()) {
-            let short = truncate_skill_description(d, 180);
+            let short = truncate_skill_description(d, 110);
             out.push_str(&format!("- **{name}**{path_str}: {short}\n"));
         } else {
             out.push_str(&format!("- **{name}**{path_str}\n"));
@@ -844,8 +866,45 @@ mod tests {
         assert!(!names.contains(&"beta"), "{names:?}");
 
         let prompt = format_active_skills_prompt(&tmp_dir, &resolved);
-        assert!(prompt.contains("alpha/SKILL.md"));
-        assert!(prompt.contains("Alpha helper"));
+        assert!(prompt.contains("- **alpha**: Alpha helper"), "{prompt}");
+        assert!(
+            !prompt.contains("[alpha/SKILL.md]"),
+            "canonical top-level skill should omit redundant [name/SKILL.md] path: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn top_level_skill_wins_deterministically_over_nested_duplicate() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hermes_skills_prio_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        // "archive" sorts alphabetically before "my-skill"; breadth-first discovery
+        // must still give the top-level skill deterministic precedence.
+        let nested_dir = tmp_dir.join("archive").join("my-skill");
+        let top_dir = tmp_dir.join("my-skill");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&top_dir).unwrap();
+        std::fs::write(
+            nested_dir.join("SKILL.md"),
+            "---\ndescription: Old archived copy\n---\n# Old\n",
+        )
+        .unwrap();
+        std::fs::write(
+            top_dir.join("SKILL.md"),
+            "---\ndescription: Current top-level copy\n---\n# Current\n",
+        )
+        .unwrap();
+
+        let resolved =
+            resolve_active_skills_with_paths_from_roots(&HashMap::new(), std::slice::from_ref(&tmp_dir));
+        let entry = resolved
+            .iter()
+            .find(|(n, _, _)| n == "my-skill")
+            .expect("my-skill must be resolved");
+        assert_eq!(entry.1.as_deref(), Some("Current top-level copy"));
+        assert_eq!(entry.2.as_deref(), Some(top_dir.join("SKILL.md").as_path()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

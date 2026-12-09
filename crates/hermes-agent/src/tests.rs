@@ -2399,6 +2399,11 @@ fn format_active_skills_prompt_uses_relative_paths_and_caps_descriptions() {
             Some(base.join("weather-visualizer").join("SKILL.md")),
         ),
         (
+            "nested-skill".to_string(),
+            Some("Verschachtelt".to_string()),
+            Some(base.join("suite").join("nested-skill").join("SKILL.md")),
+        ),
+        (
             "external-skill".to_string(),
             Some("Kurz".to_string()),
             Some(std::path::PathBuf::from(r"C:\repo\.agents\skills\ext\SKILL.md")),
@@ -2406,7 +2411,12 @@ fn format_active_skills_prompt_uses_relative_paths_and_caps_descriptions() {
     ];
     let rendered = format_active_skills_prompt(&base, &skills);
     assert!(rendered.contains("Basis: `C:\\Users\\test\\AppData\\Local\\rusty-hermes\\skills`"));
-    assert!(rendered.contains("[weather-visualizer/SKILL.md]"));
+    assert!(
+        rendered.contains("- **weather-visualizer**: ")
+            && !rendered.contains("[weather-visualizer/SKILL.md]"),
+        "canonical top-level skill should omit redundant path suffix: {rendered}"
+    );
+    assert!(rendered.contains("[suite/nested-skill/SKILL.md]"));
     assert!(rendered.contains("…"));
     assert!(rendered.contains(r"[C:\repo\.agents\skills\ext\SKILL.md]"));
 }
@@ -3887,29 +3897,36 @@ async fn memory_extractor_persists_facts_and_emits_event_respecting_toggle() -> 
     let port = start_mock_provider(vec![(0, 200, body)]).await;
     let base_url = format!("http://127.0.0.1:{port}/v1");
 
+    let old_home = std::env::var_os("RUSTY_HERMES_HOME");
     let prof = format!("mem_ext_{}", uuid::Uuid::new_v4().simple());
     let prof_dir = std::env::temp_dir().join(&prof);
     std::fs::create_dir_all(&prof_dir)?;
     struct Cleanup {
+        old_home: Option<std::ffi::OsString>,
         prof_dir: std::path::PathBuf,
-        mem_dir: Option<std::path::PathBuf>,
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
             set_agent_event_hook(None);
-            let _ = std::fs::remove_dir_all(&self.prof_dir);
-            if let Some(ref md) = self.mem_dir {
-                let _ = std::fs::remove_dir_all(md);
+            unsafe {
+                match &self.old_home {
+                    Some(v) => std::env::set_var("RUSTY_HERMES_HOME", v),
+                    None => std::env::remove_var("RUSTY_HERMES_HOME"),
+                }
             }
+            let _ = std::fs::remove_dir_all(&self.prof_dir);
         }
+    }
+    let _cleanup = Cleanup {
+        old_home,
+        prof_dir: prof_dir.clone(),
+    };
+    unsafe {
+        std::env::set_var("RUSTY_HERMES_HOME", &prof_dir);
     }
     let db = Arc::new(StateDb::open_for_profile(&prof, prof_dir.join("hermes.db"))?);
     let mem_path = db.profile_file("MEMORY.md").expect("profile MEMORY.md");
     let user_path = db.profile_file("USER.md").expect("profile USER.md");
-    let _cleanup = Cleanup {
-        prof_dir: prof_dir.clone(),
-        mem_dir: mem_path.parent().map(|p| p.to_path_buf()),
-    };
     let sw = SwappedDb::new(db.clone());
     let events: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ev_clone = Arc::clone(&events);

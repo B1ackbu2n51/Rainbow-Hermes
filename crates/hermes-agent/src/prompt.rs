@@ -283,7 +283,7 @@ impl AgentLoop {
             }
         }
         if memory_enabled {
-            soul.push_str("\n\nLANGZEITGEDÄCHTNIS (`memory`-Tool):\nDu besitzt das eingebaute `memory`-Werkzeug (`action: add | replace | remove | list`, `target: memory | user`). Wichtige dauerhafte Fakten, Projekt-Konventionen oder Benutzerpräferenzen kannst du damit sessionübergreifend in `MEMORY.md` bzw. `USER.md` speichern.");
+            soul.push_str("\n\nLANGZEITGEDÄCHTNIS (`memory`-Tool):\nDu besitzt das eingebaute `memory`-Werkzeug (`action: add | replace | remove | list`, `target: memory | user`). Speichere in `MEMORY.md` nur dauerhafte Fakten, Projekt-Konventionen oder knappe Zeiger („Projekt X liegt unter Y, Details im README“) (`kind='fact'`/`'preference'`); nutze für zeitgebundene Arbeitsstände `kind='state'` mit `ttl_days` (automatisches `[expires:YYYY-MM-DD]`).");
         }
 
         let workspace_dir = cfg_map
@@ -474,12 +474,12 @@ impl AgentLoop {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
         let mut sb_zone_hint = String::from(
-            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer beschreibbar (RW) und über Befehle hinweg persistent für diese Session — ideal für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).",
+            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).",
         );
         if ws_ro_default {
             if writable_ws_dirs.is_empty() {
                 sb_zone_hint.push_str(
-                    "\n- **Projekt-/Arbeitsverzeichnisse (Sandbox-Normalfall = Nur Lesen):** Ohne aktiven Lease sind `/workspace` und `/workspaces/N` schreibgeschützt (`:ro`). Schreibe Entwürfe/Tests nach `/sandbox` oder bitte für direkte Projektänderungen um Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe).",
+                    "\n- **Projekt-/Arbeitsverzeichnisse (RO-Normalfall):** Ohne aktiven Lease sind `/workspace` und `/workspaces/N` schreibgeschützt (`:ro`). Entwürfe/Tests nach `/sandbox` schreiben; für direkte Projektänderungen Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe) anfragen.",
                 );
             } else {
                 let rw_list = writable_ws_dirs
@@ -488,7 +488,7 @@ impl AgentLoop {
                     .collect::<Vec<_>>()
                     .join(", ");
                 sb_zone_hint.push_str(&format!(
-                    "\n- **Projekt-/Arbeitsverzeichnisse:** Standardmäßig Nur Lesen (`:ro`) ohne Lease; explizit in der Sandbox schreibbar (`:rw`): {rw_list}. Für weitere Projektordner nutze `/sandbox` oder einen Stufe-1 Arbeitsverzeichnisse-Lease."
+                    "\n- **Projekt-/Arbeitsverzeichnisse:** Standardmäßig `:ro` ohne Lease; explizit in der Sandbox `:rw`: {rw_list}. Weitere Projektordner über `/sandbox` oder Stufe-1 Arbeitsverzeichnisse-Lease."
                 ));
             }
         }
@@ -509,7 +509,7 @@ impl AgentLoop {
                 !matches!(s.as_str(), "false" | "0" | "off" | "no")
             })
             .unwrap_or(true);
-        if enforce_fresh_deps {
+        if enforce_fresh_deps && !soul.contains("## Dependency-Aktualität & CVE-Hygiene") {
             soul.push_str(
                 "\n\n# Dependency-Aktualität & CVE-Hygiene (Pflichtregel)\n\
                 - **Kein blindes Versions-Raten:** Verlasse dich bei Versionsnummern (Python, Node.js, Rust Crates, npm, PyPI, NuGet, Docker-Images, vendored JS) niemals nur auf Trainingswissen. Prüfe vor neuen Projekten, Installern oder Paket-Pins live die aktuell stabile bzw. Active-LTS-Version.\n\
@@ -1120,7 +1120,7 @@ pub fn format_runtime_os_block_with_sandbox(
             "- **Sandbox-Modus (`unrestricted`, Backend: `{backend_display}`):** Erweiterter lokaler Pfadzugriff aktiv; sensible System-/Credential-Pfade und destruktive Befehle bleiben geschützt, und isolierte Backends (`wsl_bwrap`/`docker`) trennen weiterhin die Shell-Umgebung vom Host."
         ),
         _ => format!(
-            "- **Sandbox-Grenzen (`project`, Backend: `{backend_display}`):** Du arbeitest standardmäßig in einer isolierten Sandbox. Dateizugriffe (`fs_list`, `fs_read`, `fs_write`, `patch`) und `terminal_exec` sind auf das Arbeitsverzeichnis (`{cwd}`) und Scratch (`{scratch}`) begrenzt — Zugriffe außerhalb sowie System-/Credential-Befehle werden blockiert."
+            "- **Sandbox-Grenzen (`project`, Backend: `{backend_display}`):** Isolierte Standard-Sandbox. Zugriff ist auf `/sandbox` (RW), das Arbeitsverzeichnis (`{cwd}`, standardmäßig RO ohne Lease) und Scratch (`{scratch}`) begrenzt — Pfade außerhalb sowie System-/Credential-Befehle werden blockiert."
         ),
     };
     let live_host_rule = "- **Berechtigungs-Feedback-Schleife & Live-PC-Zugriff statt blinder Workarounds:** Wenn eine Aufgabe echten Host-Zugriff benötigt (z. B. Host-Apps, Systemdienste, Hardware-/GPU-Tools, Netzwerk-Diagnose oder Pfade außerhalb der Sandbox) oder **irgendein Tool durch Berechtigungen, Sandbox, `Fail-Closed`, gesperrte Pfade oder deaktivierte Toolsets blockiert wird**: **probiere KEINE stillen Workarounds, Umgehungen über andere Tools (insbesondere kein Ausweichen auf `execute_code`/`subprocess`) oder wiederholte Fehlversuche**! Halte stattdessen sofort an, erkläre knapp den Grund und **frage zuerst den Nutzer nach der passenden Berechtigung** (z. B. **`⚡ Live-PC` in der Chat-Leiste freischalten**, `execution_target: \"live_host\"` nutzen oder Arbeitsverzeichnis/Einstellung anpassen) bzw. schlage ihm zuerst sichere Alternativen zur Auswahl vor.";
@@ -1130,7 +1130,7 @@ pub fn format_runtime_os_block_with_sandbox(
         - Betriebssystem: {os_label} | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
         {shell_line}\n\
         {sandbox_scope_line}\n\
-        - **Chat-Anhänge in der Sandbox:** In den Chat gezogene Dateien, Skripte und Bilder stehen pro Session isoliert & schreibgeschützt bereit — in Container-/bwrap-Sandboxes unter `/attachments/<dateiname>` (Env `$HERMES_ATTACHMENTS_DIR`) sowie per `fs_read(\"/attachments/<dateiname>\")`, `fs_list(\"/attachments\")` und `execute_code` (`HERMES_ATTACHMENTS_DIR`). Geänderte Dateien/Test-Outputs immer in `/workspace` oder `/tmp` schreiben.\n\
+        - **Chat-Anhänge in der Sandbox:** In den Chat gezogene Dateien, Skripte und Bilder stehen pro Session isoliert & schreibgeschützt bereit — in Container-/bwrap-Sandboxes unter `/attachments/<dateiname>` (Env `$HERMES_ATTACHMENTS_DIR`) sowie per `fs_read(\"/attachments/<dateiname>\")`, `fs_list(\"/attachments\")` und `execute_code` (`HERMES_ATTACHMENTS_DIR`). Geänderte Dateien/Test-Outputs immer in `/sandbox` (Env `$HERMES_SANDBOX_DIR`, persistent & direkt vorschau-/übernahmefähig) oder `/tmp` schreiben — nicht in schreibgeschützte Workspaces.\n\
         {live_host_rule}\n\
         - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
         - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
@@ -1472,5 +1472,57 @@ mod tests {
 
         cfg.insert("permissions.prompt_gatekeeper_mode".into(), "chat_first".into());
         assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "chat_first");
+    }
+
+    #[test]
+    fn v0515_runtime_prompt_uses_sandbox_for_attachments_documents_memory_ttl_and_dedups_deps() {
+        let block = format_runtime_os_block_with_sandbox(
+            "windows",
+            "x86_64",
+            "Mittwoch, 09.12.2026",
+            r"C:\Users\test",
+            r"C:\AI\Proj",
+            r"C:\scratch",
+            "docker",
+            "project",
+        );
+        assert!(
+            block.contains("immer in `/sandbox` (Env `$HERMES_SANDBOX_DIR`"),
+            "Attachment guidance must direct outputs to /sandbox instead of RO /workspace: {block}"
+        );
+        assert!(
+            !block.contains("immer in `/workspace` oder `/tmp`"),
+            "Stale /workspace attachment write hint must be removed: {block}"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_prompt_dedup_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "## Dependency-Aktualität & CVE-Hygiene\n- Kein automatisches Patchen — niemals ungefragt ändern, Konsequenzen abwägen, Skill `dependency-security-hygiene`.\n",
+        )
+        .unwrap();
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        db.set_config("terminal.cwd", &ws.display().to_string()).unwrap();
+        let agent = AgentLoop::new(db);
+        let prompt = agent.get_system_prompt();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(
+            prompt.contains("kind='state'") && prompt.contains("ttl_days"),
+            "Memory tool directive must document kind='state' + ttl_days"
+        );
+        assert!(
+            prompt.contains("## Dependency-Aktualität & CVE-Hygiene"),
+            "AGENTS.md dependency section must be present"
+        );
+        assert!(
+            !prompt.contains("# Dependency-Aktualität & CVE-Hygiene (Pflichtregel)"),
+            "Hardcoded dependency block must not duplicate AGENTS.md section"
+        );
     }
 }

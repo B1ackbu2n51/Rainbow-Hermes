@@ -461,17 +461,11 @@ async fn memory_api_supports_agents_and_user_docs_with_profile_scoping() {
         uuid::Uuid::new_v4().simple()
     ));
     let prof = format!("mem_test_prof_{}", uuid::Uuid::new_v4().simple());
-    let prof_dir = StateDb::profile_db_path(&prof)
-        .parent()
-        .expect("profile dir")
-        .to_path_buf();
     std::fs::create_dir_all(&temp_home).unwrap();
-    std::fs::create_dir_all(&prof_dir).unwrap();
 
     struct EnvRestore {
         old_home: Option<std::ffi::OsString>,
         temp_home: std::path::PathBuf,
-        prof_dir: std::path::PathBuf,
     }
     impl Drop for EnvRestore {
         fn drop(&mut self) {
@@ -482,17 +476,20 @@ async fn memory_api_supports_agents_and_user_docs_with_profile_scoping() {
                 }
             }
             let _ = std::fs::remove_dir_all(&self.temp_home);
-            let _ = std::fs::remove_dir_all(&self.prof_dir);
         }
     }
     let _restore = EnvRestore {
         old_home,
         temp_home: temp_home.clone(),
-        prof_dir: prof_dir.clone(),
     };
     unsafe {
         std::env::set_var("RUSTY_HERMES_HOME", &temp_home);
     }
+    let prof_dir = StateDb::profile_db_path(&prof)
+        .parent()
+        .expect("profile dir")
+        .to_path_buf();
+    std::fs::create_dir_all(&prof_dir).unwrap();
 
     let db = Arc::new(
         StateDb::open_for_profile(&prof, prof_dir.join("hermes.db")).unwrap(),
@@ -577,7 +574,9 @@ async fn memory_api_supports_agents_and_user_docs_with_profile_scoping() {
         assert_eq!(get_res["content"], content, "{get_res}");
     }
 
+    drop(client);
     gw_handle.abort();
+    let _ = gw_handle.await;
 }
 
 #[test]

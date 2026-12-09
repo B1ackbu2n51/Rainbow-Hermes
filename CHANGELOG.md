@@ -3,6 +3,22 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.15] - 2026-12-10
+
+### Changed & Fixed (Prompt-Stack-Kohärenz, Kompakter Skill-Index & Test-Profil-Isolation)
+- **Konsistenter Sandbox- & Memory-Prompt (`crates/hermes-agent/src/prompt.rs`):**
+  - Widerspruch im Laufzeitblock behoben: Chat-Anhänge verweisen für geänderte Dateien/Outputs nun konsequent auf `/sandbox` (`$HERMES_SANDBOX_DIR`) bzw. `/tmp` statt auf schreibgeschützte `/workspace`-Ordner; `project`-Sandbox-Scope und Zonen-Hinweise konsistent zu RO-Workspaces + `/sandbox` (RW) gestrafft.
+  - `LANGZEITGEDÄCHTNIS`-Direktive um Zeiger-Prinzip sowie `kind='state'` + `ttl_days` (`[expires:YYYY-MM-DD]`) ergänzt.
+  - Automatische Deduplizierung: `# Dependency-Aktualität & CVE-Hygiene (Pflichtregel)` wird nicht doppelt injiziert, wenn `AGENTS.md` bereits `## Dependency-Aktualität & CVE-Hygiene` liefert.
+- **Bereinigte Standard-Templates (`default-state/SOUL.md`, `default-state/AGENTS.md`):**
+  - Klare Prioritätsregel zwischen *Scope Pacing* und *Autonomem Durchhaltevermögen* + UI-Gatekeeper-Hinweis in `default-state/SOUL.md` (behebt Reibung mit `delegate_to_ui` und autonomer Sandbox-Ausführung).
+  - Statischen `Host Environment`-Block (widersprach Docker/WSL-Sandboxes) und doppelte Code-Regeln aus `default-state/AGENTS.md` entfernt sowie `Dependency-Aktualität & CVE-Hygiene` auf 2 prägnante Punkte verdichtet.
+- **Kompakter & deterministischer Skill-Katalog (`crates/hermes-agent/src/skills_runtime.rs`):**
+  - Breadth-First-Discovery pro Ebene mit alphabetischer Sortierung: Top-Level-Skills (`<root>/<name>/SKILL.md`) gewinnen deterministisch vor verschachtelten Kopien.
+  - Kanonische Top-Level-Skills lassen im System-Prompt das redundante `[<name>/SKILL.md]` weg (`skill_view(name)` genügt; verschachtelte/externe Pfade bleiben sichtbar), Beschreibungen auf max. `110` Zeichen gekappt (spart spürbar Turn-1-Tokens).
+- **Test-Hygiene gegen Profil-Leaks (`hermes-agent`, `hermes-gateway`):**
+  - Profil-Tests (`memory_extractor_persists_facts_and_emits_event_respecting_toggle`, `sec_710_memory_manipulated_system_prompt_injection_treated_as_untrusted_across_sessions`, `memory_api_supports_agents_and_user_docs_with_profile_scoping`) isolieren `RUSTY_HERMES_HOME` vor Pfadauflösung bzw. räumen `profiles_root()` per `Drop`-Guard sauber auf (`0` verwaiste Test-Ordner im Produktiv-Profilverzeichnis).
+
 ## [0.5.13] - 2026-12-09
 
 ### Added & Hardened (Isolierte Session-Sandbox `/sandbox`, RO-Standard für Workspaces + Per-Ordner-RW & Immer-Mount `/shared`, 2-Stufen-Lease, Sandbox→Preview/Promote-Brücke & 2-Zonen-Freigabemodus — 3-Runden-Audit PASS)
