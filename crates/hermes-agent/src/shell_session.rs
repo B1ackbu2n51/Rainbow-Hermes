@@ -242,8 +242,15 @@ pub(crate) fn persist_session_shell_updates_guarded(
     let (new_dir, new_envs) = extract_shell_state_updates(cmd, base_dir);
     if let Some(dir) = new_dir {
         let allowed = match guardrails {
-            Some(g) => !g.path_blocked(&dir) && g.read_allowed(&dir).is_ok(),
-            None => true,
+            Some(g) => {
+                !g.path_blocked(&dir)
+                    && !g.is_path_in_attachments_area(&dir)
+                    && g.write_allowed(&dir).is_ok()
+            }
+            None => {
+                !hermes_tools::GuardrailConfig::is_virtual_attachment_path(&dir)
+                    && !hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&dir)
+            }
         };
         if allowed {
             clarify_lock(&SESSION_SHELL_CWDS).insert(session_id.to_string(), dir.clone());

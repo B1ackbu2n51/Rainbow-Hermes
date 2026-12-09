@@ -636,6 +636,10 @@ impl GatewayServer {
                 post(crate::api_parity::session_fork_handler),
             )
             .route(
+                "/api/sessions/{id}/attachments",
+                get(crate::api_parity::session_attachments_handler),
+            )
+            .route(
                 "/api/sessions/{id}/chat",
                 post(crate::api_parity::session_chat_handler),
             )

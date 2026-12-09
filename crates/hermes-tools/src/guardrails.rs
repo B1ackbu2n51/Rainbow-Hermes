@@ -339,6 +339,212 @@ pub fn parse_workspace_dirs(raw: &str) -> Vec<String> {
     out
 }
 
+/// v0.5.11: Bereinigt ein einzelnes Pfadsegment (Profilname, Session-ID oder Dateiname)
+/// für das isolierte Chat-Anhangsverzeichnis: nur ASCII-Alphanumerik plus `.`/`-`/`_`,
+/// kein `..`, keine reservierten Windows-Gerätenamen und max. 80 Zeichen (mit erhaltener Dateiendung).
+pub fn sanitize_attachment_segment(raw: &str, fallback: &str) -> String {
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while sanitized.contains("..") {
+        sanitized = sanitized.replace("..", "_");
+    }
+    let trimmed = sanitized.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut clean = trimmed.to_string();
+    let stem_upper = clean
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        clean = format!("att_{clean}");
+    }
+    const MAX_LEN: usize = 80;
+    if clean.len() <= MAX_LEN {
+        return clean;
+    }
+    if let Some(dot_idx) = clean.rfind('.') {
+        let ext = &clean[dot_idx..];
+        if ext.len() >= 2 && ext.len() <= 16 && dot_idx > 0 {
+            let max_stem = MAX_LEN - ext.len();
+            let stem = clean[..dot_idx.min(max_stem)].trim_end_matches(['.', '_']);
+            if !stem.is_empty() {
+                return format!("{stem}{ext}");
+            }
+        }
+    }
+    let truncated = clean[..MAX_LEN].trim_end_matches(['.', '_']);
+    if truncated.is_empty() {
+        fallback.to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// v0.5.11 (Audit M4): Kollisionsfreier, stabiler Verzeichnis-Schlüssel für Profil- und Session-IDs
+/// (`<safe_prefix_max_40>_<16hex_sha256>`). Verhindert Many-to-One-Kollisionen wie
+/// `telegram:12345` vs. `telegram_12345`, `default` vs. `___` oder `SessA` vs. `sessa` auf
+/// case-insensitiven Dateisystemen.
+pub fn attachment_scope_key(raw: &str, fallback: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hash_hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash_hex, "{b:02x}");
+    }
+    let safe_prefix: String = sanitize_attachment_segment(raw, fallback)
+        .chars()
+        .take(40)
+        .collect();
+    format!("{safe_prefix}_{hash_hex}")
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn ensure_attachment_dir_no_symlink(
+    path: &std::path::Path,
+    unix_mode: u32,
+    strict_private: bool,
+) -> bool {
+    let verify_existing = |meta: &std::fs::Metadata| -> bool {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return false;
+            }
+            if std::fs::set_permissions(path, std::fs::Permissions::from_mode(unix_mode)).is_err() {
+                return false;
+            }
+            if let Ok(after) = std::fs::symlink_metadata(path) {
+                if after.file_type().is_symlink() || !after.is_dir() || after.uid() != meta.uid() {
+                    return false;
+                }
+                if strict_private && (after.permissions().mode() & 0o077) != 0 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    };
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => verify_existing(&meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(unix_mode);
+            }
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+            std::fs::symlink_metadata(path)
+                .map(|m| verify_existing(&m))
+                .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+fn insert_attachment_collision_suffix(safe_name: &str, short_id: &str) -> String {
+    if let Some(dot_idx) = safe_name.rfind('.')
+        && dot_idx > 0
+        && safe_name.len() - dot_idx <= 16
+    {
+        let stem = &safe_name[..dot_idx];
+        let ext = &safe_name[dot_idx..];
+        let max_stem = 80usize.saturating_sub(ext.len() + short_id.len() + 1);
+        let trimmed_stem = &stem[..stem.len().min(max_stem)];
+        return format!("{trimmed_stem}_{short_id}{ext}");
+    }
+    let max_stem = 80usize.saturating_sub(short_id.len() + 1);
+    let trimmed = &safe_name[..safe_name.len().min(max_stem)];
+    format!("{trimmed}_{short_id}")
+}
+
+fn clear_readonly_recursive_no_symlink(dir: &std::path::Path, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            clear_readonly_recursive_no_symlink(&p, depth + 1);
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                // Auf Windows löscht `set_readonly(false)` ausschließlich das lokale
+                // `FILE_ATTRIBUTE_READONLY`-Bit unmittelbar vor `remove_dir_all` (kein Unix-0o777).
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&p, perms);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
 /// Config-gesteuerte Guardrails für einen Agent-Lauf (WP-0.1).
 #[derive(Debug, Clone)]
 pub struct GuardrailConfig {
@@ -352,6 +558,11 @@ pub struct GuardrailConfig {
     pub project_dir: Option<String>,
     /// Zusätzliche allgemein freigegebene Arbeitsverzeichnisse — `terminal.workspace_dirs` (v0.5.7).
     pub extra_workspace_dirs: Vec<String>,
+    /// v0.5.11: Isoliertes Read-Only-Ablageverzeichnis für Chat-Anhänge der aktiven Session
+    /// (`<scratch>/attachments/<profile>/<session_id>`), in Container-/bwrap-Sandboxes unter `/attachments:ro` gemountet.
+    pub session_attachments_dir: Option<String>,
+    /// v0.5.11: Optional geerbtes Read-Only-Anhangsverzeichnis einer authentischen Eltern-Session (für Subagenten).
+    pub parent_attachments_dir: Option<String>,
     /// Destruktive Patterns hart blockieren — `permissions.prevent_destructive` (Default true).
     pub prevent_destructive: bool,
     /// Read-only-Operationen ohne Freigabe — `permissions.auto_approve_readonly` (Default true).
@@ -462,6 +673,8 @@ impl GuardrailConfig {
             sandbox_mode,
             project_dir,
             extra_workspace_dirs,
+            session_attachments_dir: None,
+            parent_attachments_dir: None,
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
             auto_approve_readonly: bool_cfg("permissions.auto_approve_readonly", true),
             redact_secrets,
@@ -491,6 +704,24 @@ impl GuardrailConfig {
         if let Some(dir) = session_cwd.map(str::trim).filter(|s| !s.is_empty()) {
             self.project_dir = Some(dir.to_string());
         }
+        self
+    }
+
+    /// v0.5.11: Bindet diese Guardrail-Instanz an das isolierte Read-Only-Anhangsverzeichnis der aktiven Session.
+    pub fn with_session_attachments_dir(mut self, dir: Option<&str>) -> Self {
+        self.session_attachments_dir = dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// v0.5.11: Bindet optional das Read-Only-Anhangsverzeichnis einer authentischen Eltern-Session (für Subagenten).
+    pub fn with_parent_attachments_dir(mut self, dir: Option<&str>) -> Self {
+        self.parent_attachments_dir = dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self
     }
 
@@ -1471,18 +1702,23 @@ impl GuardrailConfig {
     }
 
     fn path_within_root(candidate: &str, root: &str) -> bool {
-        let root_l = Self::normalize_path(root).to_lowercase();
-        let cand_l = Self::normalize_path(candidate).to_lowercase();
-        if cand_l == root_l {
+        #[cfg(any(windows, target_os = "macos"))]
+        let (root_norm, cand_norm) = (
+            Self::normalize_path(root).to_lowercase(),
+            Self::normalize_path(candidate).to_lowercase(),
+        );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let (root_norm, cand_norm) = (Self::normalize_path(root), Self::normalize_path(candidate));
+        if cand_norm == root_norm {
             return true;
         }
-        if root_l == "\\" {
-            return cand_l.starts_with('\\');
+        if root_norm == "\\" {
+            return cand_norm.starts_with('\\');
         }
-        cand_l.starts_with(&(root_l + "\\"))
+        cand_norm.starts_with(&(root_norm + "\\"))
     }
 
-    fn canonical_or_normalized(path: &str) -> String {
+    pub(crate) fn canonical_or_normalized(path: &str) -> String {
         Self::canonicalize_best_effort(path).unwrap_or_else(|| Self::normalize_path(path))
     }
 
@@ -1568,6 +1804,626 @@ impl GuardrailConfig {
         dirs
     }
 
+    /// v0.5.11 (Audit Round 2 #1): Primäres Basisverzeichnis für Chat-Anhänge als eigenes
+    /// Geschwisterverzeichnis AUSSERHALB von `scratch/` (`<hermes_data>/attachments` bzw.
+    /// `$XDG_RUNTIME_DIR/rusty-hermes-attachments` / `<temp>/rusty-hermes-attachments-<uid>`).
+    /// Dadurch kann ein legitimes `terminal_exec(dir="<scratch>")` niemals Chat-Anhänge
+    /// anderer Sessions oder Profile freilegen.
+    pub fn hermes_attachments_root_dir() -> std::path::PathBuf {
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t).join("attachments");
+            }
+        } else if let Ok(v) = std::env::var("HERMES_SKILLS_DIR") {
+            let t = v.trim();
+            if !t.is_empty()
+                && let Some(parent) = std::path::Path::new(t).parent()
+                && parent.parent().is_some()
+            {
+                return parent.join("attachments");
+            }
+        } else if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t)
+                    .join("rusty-hermes")
+                    .join("attachments");
+            }
+        } else if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return std::path::PathBuf::from(t)
+                    .join(".hermes")
+                    .join("attachments");
+            }
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if let Ok(v) = std::env::var("XDG_RUNTIME_DIR")
+                && !v.trim().is_empty()
+            {
+                return std::path::PathBuf::from(v.trim()).join("rusty-hermes-attachments");
+            }
+            std::env::temp_dir().join(format!("rusty-hermes-attachments-{uid}"))
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("rusty-hermes-attachments")
+        }
+    }
+
+    /// v0.5.11 (Audit Round 2 #2): Erzeugt bzw. verifiziert ein isoliertes, UID-privates (`0o700`),
+    /// profil- & session-kollisionsfreies Arbeitsverzeichnis für `execute_code` im `strict`-Modus.
+    /// Verhindert Cross-Profile-Kollisionen sowie Symlink-/Python-Import-Hijacking in `/tmp`.
+    pub fn prepare_strict_code_sandbox_dir(
+        profile_name: &str,
+        session_id: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        let base = {
+            #[cfg(unix)]
+            {
+                // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+                let uid = unsafe { libc::geteuid() };
+                std::env::var("XDG_RUNTIME_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| std::path::PathBuf::from(v).join("rusty-hermes-code-strict"))
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!("rusty-hermes-code-strict-{uid}"))
+                    })
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join("rusty-hermes-code-strict")
+            }
+        };
+        let profile_key = attachment_scope_key(profile_name, "default");
+        let session_key = attachment_scope_key(session_id, "default");
+        let profile_dir = base.join(profile_key);
+        let session_dir = profile_dir.join(session_key);
+        if !ensure_attachment_dir_no_symlink(&base, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&profile_dir, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&session_dir, 0o700, true)
+        {
+            return Err(
+                "Fail-Closed: Privates Strict-Code-Sandbox-Verzeichnis konnte nicht sicher (Symlink-/UID-geprüft) vorbereitet werden."
+                    .to_string(),
+            );
+        }
+        Ok(session_dir)
+    }
+
+    /// v0.5.11 (Audit M4): Liefert das deterministische, kollisionsfrei profil- & session-isolierte
+    /// Verzeichnis für Chat-Anhänge: `<attachments_root>/<profile_key>/<session_key>`.
+    pub fn session_attachment_dir(profile_name: &str, session_id: &str) -> std::path::PathBuf {
+        let profile_key = attachment_scope_key(profile_name, "default");
+        let session_key = attachment_scope_key(session_id, "default");
+        Self::hermes_attachments_root_dir()
+            .join(profile_key)
+            .join(session_key)
+    }
+
+    /// v0.5.11 (Audit M1/M4/M5/M6): Legt einen Chat-Anhang atomar (`create_new`), Symlink-sicher
+    /// und schreibgeschützt (`0o444` via `fchmod` auf Unix, handle-basiertes `readonly=true` auf Windows)
+    /// im kollisionsfrei isolierten Session-Anhangsverzeichnis ab.
+    /// Elternordner (`<root>` und `<profile>`) bleiben auf Unix `0o700`, das direkt gemountete
+    /// Session-Blatt erhält `0o755` (damit Docker `--user=65534:65534` `/attachments:ro` lesen kann).
+    pub fn stage_session_attachment_bytes(
+        profile_name: &str,
+        session_id: &str,
+        name: Option<&str>,
+        bytes: &[u8],
+    ) -> Option<std::path::PathBuf> {
+        use std::io::Write as _;
+
+        const MAX_ATTACHMENT_BYTES: usize = 36 * 1024 * 1024;
+        const MAX_STAGED_FILES_PER_SESSION: usize = 128;
+
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return None;
+        }
+        let root = Self::hermes_attachments_root_dir();
+        if let Some(root_parent) = root.parent() {
+            let is_shared_tmp = root_parent == std::env::temp_dir().as_path();
+            if !is_shared_tmp {
+                match std::fs::symlink_metadata(root_parent) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return None;
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+                            if meta.uid() != unsafe { libc::geteuid() } {
+                                return None;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(grandparent) = root_parent.parent()
+                            && !grandparent.exists()
+                            && std::fs::create_dir_all(grandparent).is_err()
+                        {
+                            return None;
+                        }
+                        if !ensure_attachment_dir_no_symlink(root_parent, 0o700, true) {
+                            return None;
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        let profile_key = attachment_scope_key(profile_name, "default");
+        let session_key = attachment_scope_key(session_id, "default");
+        let profile_dir = root.join(&profile_key);
+        let dir = profile_dir.join(&session_key);
+
+        if !ensure_attachment_dir_no_symlink(&root, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&profile_dir, 0o700, true)
+            || !ensure_attachment_dir_no_symlink(&dir, 0o755, false)
+        {
+            return None;
+        }
+
+        let existing_count = std::fs::read_dir(&dir)
+            .ok()
+            .map(|it| it.count())
+            .unwrap_or(0);
+        if existing_count >= MAX_STAGED_FILES_PER_SESSION {
+            return None;
+        }
+
+        let safe_name = sanitize_attachment_segment(
+            name.unwrap_or("attachment.bin"),
+            "attachment.bin",
+        );
+
+        for attempt in 0..8usize {
+            let candidate_name = if attempt == 0 {
+                safe_name.clone()
+            } else {
+                let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                insert_attachment_collision_suffix(&safe_name, short_id)
+            };
+            let candidate_path = dir.join(&candidate_name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Initial mit 0o600 öffnen, schreiben, dann per FD-basiertem fchmod auf 0o444 (RO) sperren.
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate_path) {
+                Ok(mut file) => {
+                    if file.write_all(bytes).is_err() || file.flush().is_err() {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate_path);
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        // Audit M5/M6: FD-basiertes fchmod (kein Pfad-TOCTOU), 0o444 (lesbar für Container-UID 65534,
+                        // nicht schreibbar, nicht ausführbar).
+                        if file
+                            .set_permissions(std::fs::Permissions::from_mode(0o444))
+                            .is_err()
+                        {
+                            drop(file);
+                            let _ = std::fs::remove_file(&candidate_path);
+                            return None;
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        // Audit Round 2 Minor #4: Handle-basiertes `file.set_permissions` vor dem Schließen
+                        // statt unkontrolliertem Pfad-`set_permissions` (kein Pfad-TOCTOU, Fehlerprüfung).
+                        let ro_ok = file
+                            .metadata()
+                            .and_then(|meta| {
+                                let mut perms = meta.permissions();
+                                perms.set_readonly(true);
+                                file.set_permissions(perms)
+                            })
+                            .is_ok();
+                        drop(file);
+                        if !ro_ok {
+                            let _ = std::fs::remove_file(&candidate_path);
+                            return None;
+                        }
+                    }
+                    return Some(candidate_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// v0.5.11: Entfernt das isolierte Anhangsverzeichnis einer gelöschten Session (Symlink-, UID-,
+    /// ReadOnly-Flag- & Root-Escape-sicher).
+    pub fn remove_session_attachment_dir(profile_name: &str, session_id: &str) -> bool {
+        let root = Self::hermes_attachments_root_dir();
+        let dir = Self::session_attachment_dir(profile_name, session_id);
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        let Some(parent) = dir.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if root_meta.uid() != uid || parent_meta.uid() != uid || meta.uid() != uid {
+                return false;
+            }
+        }
+        let root_real = Self::canonical_or_normalized(&root.to_string_lossy());
+        let parent_real = Self::canonical_or_normalized(&parent.to_string_lossy());
+        let dir_real = Self::canonical_or_normalized(&dir.to_string_lossy());
+        if dir_real.eq_ignore_ascii_case(&root_real)
+            || dir_real.eq_ignore_ascii_case(&parent_real)
+            || !Self::path_within_root(&dir_real, &root_real)
+            || !Self::path_within_root(&dir_real, &parent_real)
+        {
+            return false;
+        }
+        clear_readonly_recursive_no_symlink(&dir, 0);
+        std::fs::remove_dir_all(&dir).is_ok()
+    }
+
+    /// v0.5.11 (Audit Minor #4): Entfernt alle isolierten Chat-Anhangsverzeichnisse eines Profils
+    /// (z. B. beim vollständigen Leeren des Chat-Verlaufs via `sessions/clear-all`).
+    pub fn remove_profile_attachment_dir(profile_name: &str) -> bool {
+        let root = Self::hermes_attachments_root_dir();
+        let profile_dir = root.join(attachment_scope_key(profile_name, "default"));
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&profile_dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+            let uid = unsafe { libc::geteuid() };
+            if root_meta.uid() != uid || meta.uid() != uid {
+                return false;
+            }
+        }
+        let root_real = Self::canonical_or_normalized(&root.to_string_lossy());
+        let prof_real = Self::canonical_or_normalized(&profile_dir.to_string_lossy());
+        if prof_real.eq_ignore_ascii_case(&root_real)
+            || !Self::path_within_root(&prof_real, &root_real)
+        {
+            return false;
+        }
+        clear_readonly_recursive_no_symlink(&profile_dir, 0);
+        std::fs::remove_dir_all(&profile_dir).is_ok()
+    }
+
+    /// v0.5.11 (Audit M2): Prüft panic-frei auf Byte-Ebene (UTF-8-sicher), ob ein Pfad den
+    /// virtuellen Sandbox-Anhangspfad `/attachments` oder `/attachments/<...>` adressiert.
+    pub fn is_virtual_attachment_path(raw: &str) -> bool {
+        let bytes = raw.trim().as_bytes();
+        // "/attachments" oder "\attachments" (12 ASCII-Bytes), gefolgt von Ende oder '/' / '\'
+        if bytes.len() < 12 {
+            return false;
+        }
+        if bytes[0] != b'/' && bytes[0] != b'\\' {
+            return false;
+        }
+        if !bytes[1..12].eq_ignore_ascii_case(b"attachments") {
+            return false;
+        }
+        bytes.len() == 12 || bytes[12] == b'/' || bytes[12] == b'\\'
+    }
+
+    /// v0.5.11 (Audit M3 + Round 2 #1): Prüft bidirektional, ob ein Pfad den virtuellen
+    /// `/attachments`-Bereich oder ein Chat-Anhangsverzeichnis (inkl. Überordner wie `<hermes_data>`
+    /// oder `$HOME`, die `attachments/` rekursiv exponieren würden!) überlappt.
+    pub fn is_path_in_attachments_area(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if Self::is_virtual_attachment_path(trimmed) {
+            return true;
+        }
+        let effective = if !std::path::Path::new(trimmed).is_absolute()
+            && !trimmed.starts_with('/')
+            && !trimmed.starts_with('\\')
+            && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        {
+            if let Some(base) = &self.project_dir {
+                std::path::Path::new(base)
+                    .join(trimmed)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        if Self::path_overlaps_any_attachments_root(&effective) {
+            return true;
+        }
+        let target_real = Self::canonical_or_normalized(&effective);
+        for candidate in [
+            self.session_attachments_dir.as_deref(),
+            self.parent_attachments_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let c_trim = candidate.trim();
+            if c_trim.is_empty() {
+                continue;
+            }
+            let dir_real = Self::canonical_or_normalized(c_trim);
+            if Self::path_within_root(&target_real, &dir_real)
+                || Self::path_within_root(&dir_real, &target_real)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// v0.5.11 (Audit Round 2 #1): Prüft bidirektional nach Best-Effort-Kanonisierung, ob `raw`
+    /// innerhalb eines Chat-Anhangs-Roots liegt ODER ein Überordner eines Chat-Anhangs-Roots ist
+    /// (verhindert, dass ein RW-Mount von `<hermes_data>` oder `<scratch>` fremde Anhänge freilegt).
+    pub fn path_overlaps_any_attachments_root(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if Self::is_virtual_attachment_path(trimmed) {
+            return true;
+        }
+        let cand_real = Self::canonical_or_normalized(trimmed);
+        let primary_root = Self::hermes_attachments_root_dir();
+        let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
+        if Self::path_within_root(&cand_real, &primary_real)
+            || Self::path_within_root(&primary_real, &cand_real)
+        {
+            return true;
+        }
+        // Legacy `<scratch>/attachments`: nur blockieren, falls auf Disk vorhanden (oder direkt darunter).
+        Self::hermes_scratch_dirs().into_iter().any(|dir| {
+            let legacy_root = dir.join("attachments");
+            let legacy_real = Self::canonical_or_normalized(&legacy_root.to_string_lossy());
+            Self::path_within_root(&cand_real, &legacy_real)
+                || (legacy_root.exists() && Self::path_within_root(&legacy_real, &cand_real))
+        })
+    }
+
+    /// v0.5.11 (Audit Minor #3 + Round 2 #3): Liefert für eine im isolierten Session-Anhangsverzeichnis
+    /// abgelegte Datei (`<attachments_root>/<profile_key>/<session_key>/<dateiname>`) ihren
+    /// virtuellen Sandbox-Pfad (`/attachments/<dateiname>`). Nutzt Unicode-sichere Segment-Zählung
+    /// (kein Byte-Slicing über UTF-8-Grenzen nach Case-Folding).
+    pub fn virtual_sandbox_path_for_staged_file(local_path: &str) -> Option<String> {
+        let trimmed = local_path.trim();
+        if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+            return None;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(trimmed)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return None;
+        }
+        let target_real = Self::canonical_or_normalized(trimmed);
+        let mut matched_root_depth3 = false;
+        let mut roots = vec![Self::hermes_attachments_root_dir()];
+        for dir in Self::hermes_scratch_dirs() {
+            roots.push(dir.join("attachments"));
+        }
+        for root in roots {
+            let root_real = Self::canonical_or_normalized(&root.to_string_lossy());
+            if !Self::path_within_root(&target_real, &root_real) {
+                continue;
+            }
+            let r_norm = Self::normalize_path(&root_real);
+            let t_norm = Self::normalize_path(&target_real);
+            let r_parts = r_norm.split('\\').filter(|s| !s.is_empty()).count();
+            let t_parts = t_norm.split('\\').filter(|s| !s.is_empty()).count();
+            // Exakt <attachments_root>\<profile_key>\<session_key>\<file_name>
+            if t_parts == r_parts + 3 {
+                matched_root_depth3 = true;
+                break;
+            }
+        }
+        if !matched_root_depth3 {
+            return None;
+        }
+        let fname = std::path::Path::new(trimmed)
+            .file_name()?
+            .to_str()?
+            .trim();
+        if fname.is_empty()
+            || fname == "."
+            || fname == ".."
+            || fname.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        {
+            return None;
+        }
+        Some(format!("/attachments/{fname}"))
+    }
+
+    /// v0.5.11: Löst einen virtuellen Sandbox-Anhangspfad (`/attachments` oder `/attachments/<rel>`)
+    /// sicher auf das aktive (oder geerbte Eltern-) Session-Anhangsverzeichnis auf.
+    /// Gibt `Ok(None)` zurück, wenn `raw` kein `/attachments`-Pfad ist.
+    /// Lehnt `..`, Laufwerksbuchstaben/ADS (`:`), Steuerzeichen und Symlink-Ausbrüche hart ab.
+    pub fn resolve_virtual_attachment_path(
+        &self,
+        raw: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        if !Self::is_virtual_attachment_path(raw) {
+            return Ok(None);
+        }
+        let trimmed = raw.trim();
+        if trimmed.contains(['\0', '\r', '\n']) {
+            return Err("Ungültiger /attachments-Pfad (Steuerzeichen blockiert).".to_string());
+        }
+        let remainder = trimmed
+            .get(12..)
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
+        if remainder.contains(':') {
+            return Err(format!(
+                "Ungültiger /attachments-Pfad (Laufwerks-/ADS-Zeichen ':' blockiert): {}",
+                trimmed
+            ));
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in remainder.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!(
+                    "Pfad-Traversal ('..') in /attachments blockiert: {}",
+                    trimmed
+                ));
+            }
+            segments.push(seg);
+        }
+
+        let mut bases: Vec<std::path::PathBuf> = Vec::new();
+        for candidate in [
+            self.session_attachments_dir.as_deref(),
+            self.parent_attachments_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let c_trim = candidate.trim();
+            if c_trim.is_empty() {
+                continue;
+            }
+            let p = std::path::PathBuf::from(c_trim);
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                bases.push(p);
+            }
+        }
+        if bases.is_empty() {
+            return Err(
+                "Keine Chat-Anhänge in dieser Session vorhanden (/attachments ist leer — ziehe zuerst eine Datei in den Chat)."
+                    .to_string(),
+            );
+        }
+        if segments.is_empty() {
+            return Ok(Some(bases[0].clone()));
+        }
+
+        let mut first_candidate: Option<std::path::PathBuf> = None;
+        for base in &bases {
+            let mut joined = base.clone();
+            for seg in &segments {
+                joined.push(seg);
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Symlink in /attachments blockiert: {}",
+                        trimmed
+                    ));
+                }
+                let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+                let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+                if !Self::path_within_root(&cand_real, &base_real) {
+                    return Err(format!(
+                        "Pfad-Ausbruch aus /attachments blockiert: {}",
+                        trimmed
+                    ));
+                }
+                return Ok(Some(joined));
+            }
+            let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+            let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+            if !Self::path_within_root(&cand_real, &base_real) {
+                return Err(format!(
+                    "Pfad-Ausbruch aus /attachments blockiert: {}",
+                    trimmed
+                ));
+            }
+            if first_candidate.is_none() {
+                first_candidate = Some(joined);
+            }
+        }
+        Ok(first_candidate)
+    }
+
+    pub(crate) fn path_in_any_attachments_root(target_real: &str) -> bool {
+        let primary_root = Self::hermes_attachments_root_dir();
+        let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
+        if Self::path_within_root(target_real, &primary_real) {
+            return true;
+        }
+        Self::hermes_scratch_dirs().into_iter().any(|dir| {
+            let att_root = dir.join("attachments");
+            let att_real = Self::canonical_or_normalized(&att_root.to_string_lossy());
+            Self::path_within_root(target_real, &att_real)
+        })
+    }
+
+    fn path_in_allowed_attachments(&self, target_real: &str) -> bool {
+        for candidate in [
+            self.session_attachments_dir.as_deref(),
+            self.parent_attachments_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let dir_real = Self::canonical_or_normalized(trimmed);
+            if Self::path_within_root(target_real, &dir_real) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn path_in_hermes_scratch(target_real: &str) -> bool {
         Self::hermes_scratch_dirs().into_iter().any(|dir| {
             let scratch_real = Self::canonical_or_normalized(&dir.to_string_lossy());
@@ -1575,8 +2431,20 @@ impl GuardrailConfig {
         })
     }
 
-    fn check_sandbox_containment(&self, path: &str, verb: &str) -> Result<(), String> {
+    fn check_sandbox_containment(&self, path: &str, verb: &str, is_write: bool) -> Result<(), String> {
         let trimmed = path.trim();
+        if Self::is_virtual_attachment_path(trimmed) {
+            if is_write {
+                return Err(format!(
+                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen ins Arbeitsverzeichnis /workspace oder /tmp)."
+                ));
+            }
+            let resolved = self
+                .resolve_virtual_attachment_path(trimmed)?
+                .ok_or_else(|| format!("Ungültiger /attachments-Pfad: {trimmed}"))?;
+            let resolved_s = resolved.to_string_lossy().into_owned();
+            return self.check_sandbox_containment(&resolved_s, verb, false);
+        }
         if trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':'
@@ -1621,6 +2489,25 @@ impl GuardrailConfig {
         if self.path_blocked(&target_real) {
             return Err(format!(
                 "Pfad ist gesperrt (permissions.blocked_paths): {}",
+                trimmed
+            ));
+        }
+        // v0.5.11: Chat-Anhänge (`<scratch>/attachments/<profile>/<session_id>`) sind in ALLEN
+        // Sandbox-Modi (inkl. `project`, `home` und `unrestricted`) strikt schreibgeschützt sowie
+        // pro Profil & Session (plus optional authentischer Eltern-Session) isoliert.
+        let in_allowed_att_dir = self.path_in_allowed_attachments(&target_real);
+        let in_any_att_root = Self::path_in_any_attachments_root(&target_real);
+        if in_any_att_root || in_allowed_att_dir {
+            if is_write {
+                return Err(format!(
+                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen ins Arbeitsverzeichnis /workspace oder /tmp)."
+                ));
+            }
+            if in_allowed_att_dir {
+                return Ok(());
+            }
+            return Err(format!(
+                "{verb} auf Chat-Anhänge einer anderen Session oder eines anderen Profils blockiert: {}",
                 trimmed
             ));
         }
@@ -1706,12 +2593,12 @@ impl GuardrailConfig {
     /// Sandbox-Check für Lese-/Kontextoperationen (z. B. `@file:` & Terminal-CWD): verhindert
     /// Symlink-Escapes aus `project`/`home` sowie Zugriffe auf `blocked_paths`.
     pub fn read_allowed(&self, path: &str) -> Result<(), String> {
-        self.check_sandbox_containment(path, "Lesezugriff")
+        self.check_sandbox_containment(path, "Lesezugriff", false)
     }
 
     /// Sandbox-Check für Schreiboperationen: "project" → unter project_dir (oder Temp-Dir); "home" → unter $HOME.
     pub fn write_allowed(&self, path: &str) -> Result<(), String> {
-        self.check_sandbox_containment(path, "Schreibzugriff")
+        self.check_sandbox_containment(path, "Schreibzugriff", true)
     }
 
     /// Maskiert Secrets in Tool-Outputs (API-Keys, Tokens, Bearer, Passwort-Parameter).
@@ -2313,6 +3200,8 @@ impl GuardrailConfig {
             } else {
                 self.extra_workspace_dirs.clone()
             },
+            session_attachments_dir: self.session_attachments_dir.clone(),
+            parent_attachments_dir: self.parent_attachments_dir.clone(),
             prevent_destructive: if live.contains_key("permissions.prevent_destructive") {
                 parsed.prevent_destructive
             } else {
@@ -2617,6 +3506,8 @@ mod tests {
             sandbox_mode: sandbox.to_string(),
             project_dir: project_dir.map(|s| s.to_string()),
             extra_workspace_dirs: vec![],
+            session_attachments_dir: None,
+            parent_attachments_dir: None,
             prevent_destructive: true,
             auto_approve_readonly: true,
             redact_secrets: false,
@@ -3594,5 +4485,229 @@ mod tests {
                 "metadata must ALWAYS be blocked even with allow_private_urls=true: {meta}"
             );
         }
+    }
+
+    #[test]
+    fn v0511_sanitize_attachment_segment_blocks_traversal_and_reserved_names() {
+        assert_eq!(
+            sanitize_attachment_segment("tllicense.lic", "attachment.bin"),
+            "tllicense.lic"
+        );
+        assert_eq!(
+            sanitize_attachment_segment("../../etc/passwd", "attachment.bin"),
+            "etc_passwd"
+        );
+        assert_eq!(
+            sanitize_attachment_segment("..\\\\..\\\\secret.txt", "attachment.bin"),
+            "secret.txt"
+        );
+        assert_eq!(
+            sanitize_attachment_segment("CON.txt", "attachment.bin"),
+            "att_CON.txt"
+        );
+        assert_eq!(
+            sanitize_attachment_segment("nul", "attachment.bin"),
+            "att_nul"
+        );
+        assert_eq!(
+            sanitize_attachment_segment("...", "fallback.bin"),
+            "fallback.bin"
+        );
+        let long_name = format!("{}.py", "a".repeat(120));
+        let clean_long = sanitize_attachment_segment(&long_name, "fallback.bin");
+        assert!(clean_long.len() <= 80);
+        assert!(clean_long.ends_with(".py"), "extension preserved: {clean_long}");
+    }
+
+    #[test]
+    fn v0511_attachments_guardrail_enforces_readonly_and_session_profile_isolation() {
+        let uniq = format!(
+            "v0511_guard_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let proj_path = std::env::temp_dir().join(format!("hermes_{uniq}_proj"));
+        std::fs::create_dir_all(&proj_path).unwrap();
+        let dir_a = GuardrailConfig::session_attachment_dir("default", &format!("{uniq}_sess_a"));
+        let dir_b = GuardrailConfig::session_attachment_dir("default", &format!("{uniq}_sess_b"));
+        let dir_other_prof =
+            GuardrailConfig::session_attachment_dir("work_prof", &format!("{uniq}_sess_a"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_other_prof).unwrap();
+
+        let file_a = dir_a.join("tllicense.lic");
+        let file_b = dir_b.join("other_secret.txt");
+        let file_p = dir_other_prof.join("work_secret.txt");
+        std::fs::write(&file_a, "LIC-OK").unwrap();
+        std::fs::write(&file_b, "OTHER-SESS").unwrap();
+        std::fs::write(&file_p, "OTHER-PROF").unwrap();
+
+        let g = GuardrailConfig {
+            sandbox_mode: "project".to_string(),
+            project_dir: Some(proj_path.to_string_lossy().into_owned()),
+            ..GuardrailConfig::default()
+        }
+        .with_session_attachments_dir(Some(&dir_a.to_string_lossy()));
+
+        // Own session read via real path AND via virtual /attachments path succeeds
+        assert!(g.read_allowed(&file_a.to_string_lossy()).is_ok());
+        assert!(g.read_allowed("/attachments").is_ok());
+        assert!(g.read_allowed("/attachments/tllicense.lic").is_ok());
+        assert_eq!(
+            g.resolve_virtual_attachment_path("/attachments/tllicense.lic")
+                .unwrap()
+                .unwrap(),
+            file_a
+        );
+
+        // Writes into own attachments (both real & virtual) are ALWAYS blocked
+        assert!(g.write_allowed(&file_a.to_string_lossy()).is_err());
+        assert!(g.write_allowed("/attachments/tllicense.lic").is_err());
+        assert!(g.write_allowed("/attachments/new.txt").is_err());
+
+        // Cross-session, cross-profile & attachments-root reads are ALWAYS blocked (even unrestricted!)
+        assert!(g.read_allowed(&file_b.to_string_lossy()).is_err());
+        assert!(g.read_allowed(&file_p.to_string_lossy()).is_err());
+        assert!(
+            g.read_allowed(&GuardrailConfig::hermes_attachments_root_dir().to_string_lossy())
+                .is_err()
+        );
+        let mut g_unrestricted = g.clone();
+        g_unrestricted.sandbox_mode = "unrestricted".to_string();
+        assert!(g_unrestricted.read_allowed(&file_b.to_string_lossy()).is_err());
+        assert!(g_unrestricted.read_allowed(&file_p.to_string_lossy()).is_err());
+        assert!(g_unrestricted.write_allowed(&file_a.to_string_lossy()).is_err());
+
+        // Virtual path traversal & drive/ADS injection blocked
+        assert!(g.resolve_virtual_attachment_path("/attachments/../other").is_err());
+        assert!(g.resolve_virtual_attachment_path("/attachments/C:/Windows").is_err());
+        assert!(g.resolve_virtual_attachment_path("/attachments/foo:bar").is_err());
+
+        // Subagent with parent_attachments_dir can read parent's attachments, still read-only
+        let g_sub = GuardrailConfig {
+            sandbox_mode: "project".to_string(),
+            project_dir: Some(proj_path.to_string_lossy().into_owned()),
+            ..GuardrailConfig::default()
+        }
+        .with_parent_attachments_dir(Some(&dir_a.to_string_lossy()));
+        assert!(g_sub.read_allowed("/attachments/tllicense.lic").is_ok());
+        assert!(g_sub.write_allowed("/attachments/tllicense.lic").is_err());
+        assert!(g_sub.read_allowed(&file_b.to_string_lossy()).is_err());
+
+        // Cleanup helper removes only the target session directory
+        assert!(GuardrailConfig::remove_session_attachment_dir(
+            "default",
+            &format!("{uniq}_sess_a")
+        ));
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
+        let _ = GuardrailConfig::remove_session_attachment_dir("default", &format!("{uniq}_sess_b"));
+        let _ = GuardrailConfig::remove_session_attachment_dir(
+            "work_prof",
+            &format!("{uniq}_sess_a"),
+        );
+        let _ = std::fs::remove_dir_all(&proj_path);
+    }
+
+    #[test]
+    fn v0511_audit_fixes_non_ascii_utf8_no_panic_and_collision_free_scopes_and_readonly_stage() {
+        // M2: Non-ASCII UTF-8 paths spanning byte 12 MUST NEVER panic
+        for path in [
+            "/äöüäöü",
+            "/home/büro/ä",
+            "/🚀/test/datei.txt",
+            "\\äöüäöü\\foo",
+            "/attachments",
+            "/attachments/äöü.txt",
+        ] {
+            let expected = path.starts_with("/attachments");
+            assert_eq!(
+                GuardrailConfig::is_virtual_attachment_path(path),
+                expected,
+                "path={path}"
+            );
+        }
+
+        // M4: Raw profile/session IDs that sanitize identically MUST NOT collide
+        assert_ne!(
+            GuardrailConfig::session_attachment_dir("default", "telegram:12345"),
+            GuardrailConfig::session_attachment_dir("default", "telegram_12345")
+        );
+        assert_ne!(
+            GuardrailConfig::session_attachment_dir("default", "default"),
+            GuardrailConfig::session_attachment_dir("default", "___")
+        );
+        assert_ne!(
+            GuardrailConfig::session_attachment_dir("default", "SessA"),
+            GuardrailConfig::session_attachment_dir("default", "sessa")
+        );
+        assert_ne!(
+            GuardrailConfig::session_attachment_dir("prof:a", "s1"),
+            GuardrailConfig::session_attachment_dir("prof_a", "s1")
+        );
+
+        // M5/M6 + Minor #3: Staged files are read-only, depth-checked, and cleanly removable
+        let prof = format!("v0511_stage_prof_{}", uuid::Uuid::new_v4().simple());
+        let sid = format!("v0511_stage_sid_{}", uuid::Uuid::new_v4().simple());
+        let staged = GuardrailConfig::stage_session_attachment_bytes(
+            &prof,
+            &sid,
+            Some("check.py"),
+            b"print('ok')\n",
+        )
+        .expect("stage file");
+        assert!(staged.is_file());
+        assert_eq!(
+            GuardrailConfig::virtual_sandbox_path_for_staged_file(&staged.to_string_lossy())
+                .as_deref(),
+            Some("/attachments/check.py")
+        );
+        // Parent profile/session dirs must NOT produce /attachments/<dir>
+        assert_eq!(
+            GuardrailConfig::virtual_sandbox_path_for_staged_file(
+                &staged.parent().unwrap().to_string_lossy()
+            ),
+            None
+        );
+        // File must be read-only on disk
+        let perms = std::fs::metadata(&staged).unwrap().permissions();
+        assert!(perms.readonly(), "staged attachment must be marked read-only");
+        // remove_profile_attachment_dir removes even read-only files cleanly
+        assert!(GuardrailConfig::remove_profile_attachment_dir(&prof));
+        assert!(!staged.exists());
+
+        // Round-2 Audit #1: attachments root lives OUTSIDE scratch/, and ancestor dirs overlap
+        let att_root = GuardrailConfig::hermes_attachments_root_dir();
+        if let Some(primary_scratch) = GuardrailConfig::hermes_scratch_dirs().into_iter().next() {
+            assert!(
+                !att_root.starts_with(&primary_scratch),
+                "attachments root must be sibling of scratch, not inside scratch: att={att_root:?}, scratch={primary_scratch:?}"
+            );
+        }
+        if let Some(att_parent) = att_root.parent() {
+            assert!(
+                GuardrailConfig::path_overlaps_any_attachments_root(&att_parent.to_string_lossy()),
+                "ancestor of attachments root must be rejected by overlap guard"
+            );
+        }
+
+        // Round-2 Audit #2: strict code sandbox dir is profile+session isolated
+        let sd1 = GuardrailConfig::prepare_strict_code_sandbox_dir("prof_a", "default").unwrap();
+        let sd2 = GuardrailConfig::prepare_strict_code_sandbox_dir("prof_b", "default").unwrap();
+        assert_ne!(sd1, sd2, "strict code dirs must isolate profiles");
+        let _ = std::fs::remove_dir_all(&sd1);
+        let _ = std::fs::remove_dir_all(&sd2);
+
+        // Round-2 Audit #3: Unicode case-folding length shrinkage ('ſ' -> 's', 'K' -> 'k') MUST NOT panic
+        let unicode_probe = att_root
+            .to_string_lossy()
+            .replace('s', "ſ")
+            .replace('k', "K");
+        let _ = GuardrailConfig::virtual_sandbox_path_for_staged_file(&format!(
+            "{unicode_probe}/p/s/f.txt"
+        ));
     }
 }

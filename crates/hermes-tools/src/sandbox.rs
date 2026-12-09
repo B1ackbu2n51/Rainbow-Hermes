@@ -59,6 +59,10 @@ pub struct SandboxLimits {
     pub project_dir: Option<PathBuf>,
     /// Zusätzliche allgemein freigegebene Arbeitsverzeichnisse (`terminal.workspace_dirs`, v0.5.7).
     pub extra_workspace_dirs: Vec<PathBuf>,
+    /// v0.5.11: Isoliertes Read-Only-Ablageverzeichnis für Chat-Anhänge der aktiven (oder Eltern-)
+    /// Session. Wird in Docker/Podman/bwrap/wsl_bwrap als `/attachments:ro` eingebunden, in
+    /// Linux-Landlock als RO-Regel registriert und im OS-Backend als `$HERMES_ATTACHMENTS_DIR` übergeben.
+    pub session_attachments_dir: Option<PathBuf>,
     /// RH-007: Steuert, ob Netzwerkzugriff in der Sandbox erlaubt ist (`permissions.sandbox_allow_network`).
     /// Standardmäßig `false` im Strict-Profil (`security.profile = strict`), sonst `true`.
     /// Bei `false` blockiert Linux Landlock ABI >= 4 sämtliche TCP-Connect-/Bind-Syscalls im Kernel.
@@ -87,6 +91,7 @@ impl Default for SandboxLimits {
             sandbox_mode: None,
             project_dir: None,
             extra_workspace_dirs: Vec::new(),
+            session_attachments_dir: None,
             allow_network: true,
             require_network_isolation: false,
             strict_profile: false,
@@ -163,6 +168,7 @@ impl SandboxLimits {
             sandbox_mode,
             project_dir,
             extra_workspace_dirs,
+            session_attachments_dir: None,
             allow_network,
             require_network_isolation,
             strict_profile,
@@ -171,7 +177,9 @@ impl SandboxLimits {
         }
     }
 
-    /// Prüft fail-closed, ob der konfigurierte `sandbox_mode` gültig ist.
+    /// Prüft fail-closed, ob der konfigurierte `sandbox_mode` gültig ist und `project_dir`
+    /// nicht im isolierten Chat-Anhangsverzeichnis (`/attachments`) bzw. im `project`-Modus auf
+    /// einem Überordner davon liegt (Audit Round 3 Fail-Closed).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref mode) = self.sandbox_mode {
             let raw = mode.strip_prefix("invalid:").unwrap_or(mode.as_str());
@@ -182,6 +190,28 @@ impl SandboxLimits {
                 ));
             }
             parse_sandbox_mode(mode)?;
+        }
+        if let Some(ref pdir) = self.project_dir {
+            let p_str = pdir.to_string_lossy();
+            if !p_str.trim().is_empty() {
+                let target_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(&p_str);
+                if crate::guardrails::GuardrailConfig::is_virtual_attachment_path(&p_str)
+                    || crate::guardrails::GuardrailConfig::path_in_any_attachments_root(&target_real)
+                {
+                    return Err(
+                        "Fail-Closed: Arbeitsverzeichnis darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) liegen."
+                            .to_string(),
+                    );
+                }
+                if self.sandbox_mode.as_deref() == Some("project")
+                    && crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&p_str)
+                {
+                    return Err(
+                        "Fail-Closed: Arbeitsverzeichnis im Modus 'project' darf kein Überordner des isolierten Chat-Anhangsverzeichnisses (/attachments) sein (bitte ein konkretes Projektverzeichnis wählen)."
+                            .to_string(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -281,6 +311,13 @@ impl SandboxLimits {
         P: Into<PathBuf>,
     {
         self.extra_workspace_dirs = dirs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// v0.5.11: Bindet das isolierte Session-Anhangsverzeichnis schreibgeschützt (`/attachments:ro`)
+    /// für Container-/bwrap-/Landlock-/OS-Sandboxes ein.
+    pub fn with_session_attachments_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.session_attachments_dir = dir.filter(|p| !p.as_os_str().is_empty());
         self
     }
 
@@ -745,7 +782,8 @@ pub fn build_embedded_sandbox_image(
     })
 }
 
-/// Ergänzt bei Docker/Podman-Fehlern wegen lokal fehlendem Sandbox-Image einen klaren CLI-Hinweis.
+/// Ergänzt bei Docker/Podman-Fehlern wegen lokal fehlendem Sandbox-Image oder nicht gestarteter
+/// Container-Engine einen klaren, handlungsorientierten Hinweis.
 pub fn append_missing_container_image_hint(
     backend: &SandboxBackend,
     exit_code: i32,
@@ -754,11 +792,32 @@ pub fn append_missing_container_image_hint(
     if exit_code == 0 {
         return output;
     }
-    let image = match backend {
-        SandboxBackend::Docker(img) | SandboxBackend::Podman(img) => img.as_str(),
+    let (engine, engine_label, image) = match backend {
+        SandboxBackend::Docker(img) => ("docker", "Docker Desktop / den Docker-Daemon", img.as_str()),
+        SandboxBackend::Podman(img) => ("podman", "Podman / die Podman-Machine", img.as_str()),
         _ => return output,
     };
     let lower = output.to_ascii_lowercase();
+    let daemon_down = lower.contains("dockerdesktoplinuxengine")
+        || lower.contains("cannot connect to the docker daemon")
+        || lower.contains("is the docker daemon running")
+        || lower.contains("failed to connect to the docker api")
+        || lower.contains("error during connect")
+        || lower.contains("cannot connect to podman")
+        || lower.contains("podman machine")
+        || (lower.contains("pipe/") && lower.contains("cannot find the file"));
+    if daemon_down {
+        let hint = format!(
+            "\n[Hinweis] Die Container-Engine '{engine}' ist aktuell nicht erreichbar bzw. nicht gestartet \
+             (kein dauerhafter Policy-Block). Bitte starte {engine_label} oder prüfe den Status per CLI: \
+             rusty_hermes sandbox status"
+        );
+        return if output.is_empty() {
+            hint.trim_start().to_string()
+        } else {
+            format!("{output}{hint}")
+        };
+    }
     let missing = lower.contains("unable to find image")
         || lower.contains("no such image")
         || lower.contains("pull access denied")
@@ -1150,6 +1209,74 @@ fn relative_subpath_if_strict_ancestor(ancestor: &str, child: &str) -> Option<St
     None
 }
 
+/// v0.5.11 (Audit Minor #3): Validiert das isolierte Session-Anhangsverzeichnis vor dem Read-Only-Mount in
+/// Docker/Podman/bwrap/wsl_bwrap/Landlock oder Env-Übergabe im OS-Backend.
+/// Lehnt Symlinks (auch auf Elternordnern im Anhangsbaum), fremde Unix-UIDs, breite Host-Wurzeln
+/// und unsichere `:`-Zeichen ab.
+pub(crate) fn resolve_safe_attachment_mount_dir(att_dir: Option<&Path>) -> Option<String> {
+    let p = att_dir?;
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid()` ist ein nebenwirkungsfreier POSIX-Syscall ohne Pointer-Argumente.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return None;
+        }
+        // Prüfe Elternordner (<profile> und <attachments_root>), falls im Anhangsbaum
+        let mut cur = p.parent();
+        for _ in 0..2 {
+            let Some(anc) = cur else { break };
+            let Ok(ameta) = std::fs::symlink_metadata(anc) else {
+                return None;
+            };
+            if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                return None;
+            }
+            cur = anc.parent();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cur = p.parent();
+        for _ in 0..2 {
+            let Some(anc) = cur else { break };
+            let Ok(ameta) = std::fs::symlink_metadata(anc) else {
+                return None;
+            };
+            if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                return None;
+            }
+            cur = anc.parent();
+        }
+    }
+    let raw = p.to_str()?;
+    let abs = resolve_absolute_sandbox_dir(Some(raw))?;
+    if is_broad_forbidden_extra_mount(&abs) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if abs.get(2..).is_some_and(|rest| rest.contains(':')) {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if abs.contains(':') {
+            return None;
+        }
+    }
+    if !Path::new(&abs).is_dir() {
+        return None;
+    }
+    Some(abs)
+}
+
 /// Wie [`wrap_command_for_backend`], bindet jedoch zusätzlich explizit freigegebene
 /// Mehrfach-Arbeitsverzeichnisse (`extra_dirs`) gehärtet ein (ohne breite Host-/Systemwurzeln).
 /// Läuft ein Befehl in einem Unterordner eines erlaubten Arbeitsverzeichnisses, wird die volle
@@ -1161,11 +1288,12 @@ pub fn wrap_command_for_backend_with_extras(
     project_dir: Option<&str>,
     extra_dirs: &[PathBuf],
 ) -> Option<(String, Vec<String>)> {
-    wrap_command_for_backend_inner(backend, cmd, project_dir, extra_dirs, None, None)
+    wrap_command_for_backend_inner(backend, cmd, project_dir, extra_dirs, None, None, None)
 }
 
 /// Wie [`wrap_command_for_backend_with_extras`], reicht aber zusätzlich konfigurierte
-/// Speicher- und Prozess-Limits (`max_memory_mb`, `max_processes`) an Docker/Podman durch.
+/// Speicher-/Prozess-Limits (`max_memory_mb`, `max_processes`) und das isolierte
+/// Read-Only-Anhangsverzeichnis (`session_attachments_dir` → `/attachments:ro`) durch.
 pub fn wrap_command_for_backend_with_limits(
     backend: &SandboxBackend,
     cmd: &str,
@@ -1177,6 +1305,7 @@ pub fn wrap_command_for_backend_with_limits(
         cmd,
         project_dir,
         &limits.extra_workspace_dirs,
+        limits.session_attachments_dir.as_deref(),
         limits.max_memory_mb,
         limits.max_processes,
     )
@@ -1187,6 +1316,7 @@ fn wrap_command_for_backend_inner(
     cmd: &str,
     project_dir: Option<&str>,
     extra_dirs: &[PathBuf],
+    session_attachments_dir: Option<&Path>,
     max_memory_mb: Option<u64>,
     max_processes: Option<u32>,
 ) -> Option<(String, Vec<String>)> {
@@ -1194,6 +1324,13 @@ fn wrap_command_for_backend_inner(
         return None;
     }
     let abs_dir = resolve_absolute_sandbox_dir(project_dir)?;
+    // Audit M3 + Round 2 #1 (Fail-Closed): Chat-Anhangsverzeichnisse sowie deren Überordner
+    // (z. B. `<hermes_data>`, `$HOME`) dürfen NIEMALS als RW-Workspace (`project_dir` oder
+    // `extra_dirs`) in Container/bwrap gemountet werden — ausschließlich schreibgeschützt via `/attachments:ro`.
+    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_dir) {
+        return None;
+    }
+    let att_mount = resolve_safe_attachment_mount_dir(session_attachments_dir);
     let mut candidate_extras: Vec<String> = Vec::new();
     for ex in extra_dirs {
         let Some(raw) = ex.to_str() else {
@@ -1203,6 +1340,7 @@ fn wrap_command_for_backend_inner(
             continue;
         };
         if is_broad_forbidden_extra_mount(&abs_ex)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_ex)
             || candidate_extras.iter().any(|e| e.eq_ignore_ascii_case(&abs_ex))
         {
             continue;
@@ -1223,6 +1361,9 @@ fn wrap_command_for_backend_inner(
             mount_root = ex.clone();
             workdir_rel = Some(rel);
         }
+    }
+    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&mount_root) {
+        return None;
     }
     let mut resolved_extras: Vec<String> = Vec::new();
     for ex in candidate_extras {
@@ -1262,6 +1403,21 @@ fn wrap_command_for_backend_inner(
                     ]);
                 }
             }
+            if let Some(ref att_host) = att_mount
+                && let Some(wsl_att) = windows_path_to_wsl(att_host)
+                && !is_broad_forbidden_extra_mount(&wsl_att)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/attachments".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_att,
+                    "/attachments".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_ATTACHMENTS_DIR".to_string(),
+                    "/attachments".to_string(),
+                ]);
+            }
             args.extend([
                 "--chdir".to_string(),
                 wsl_chdir,
@@ -1292,6 +1448,20 @@ fn wrap_command_for_backend_inner(
                         ex.clone(),
                     ]);
                 }
+            }
+            if let Some(ref att_host) = att_mount
+                && !is_broad_forbidden_extra_mount(att_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/attachments".to_string(),
+                    "--ro-bind".to_string(),
+                    att_host.clone(),
+                    "/attachments".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_ATTACHMENTS_DIR".to_string(),
+                    "/attachments".to_string(),
+                ]);
             }
             args.extend([
                 "--chdir".to_string(),
@@ -1340,6 +1510,12 @@ fn wrap_command_for_backend_inner(
             for (idx, ex) in resolved_extras.iter().enumerate() {
                 args.push("-v".to_string());
                 args.push(format!("{ex}:/workspaces/{}", idx + 1));
+            }
+            if let Some(ref att_host) = att_mount {
+                args.push("-v".to_string());
+                args.push(format!("{att_host}:/attachments:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_ATTACHMENTS_DIR=/attachments".to_string());
             }
             let container_wd = match workdir_rel {
                 Some(rel) => format!("/workspace/{rel}"),
@@ -2073,7 +2249,11 @@ pub mod win_restricted_token {
         let mut merged: std::collections::BTreeMap<String, (String, String)> =
             std::collections::BTreeMap::new();
         for (k, v) in std::env::vars() {
-            if !crate::is_sensitive_child_env_key(&k) && !k.contains('\0') && !v.contains('\0') {
+            if !crate::is_sensitive_child_env_key(&k)
+                && !k.eq_ignore_ascii_case("HERMES_ATTACHMENTS_DIR")
+                && !k.contains('\0')
+                && !v.contains('\0')
+            {
                 merged.insert(k.to_ascii_uppercase(), (k, v));
             }
         }
@@ -2905,7 +3085,11 @@ pub fn prepare_windows_sandbox_env_vars(
         return None;
     }
     let project_dir = limits.project_dir.as_ref()?;
-    if !project_dir.is_dir() {
+    if !project_dir.is_dir()
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
+            &project_dir.to_string_lossy(),
+        )
+    {
         return None;
     }
     let sandbox_root = project_dir.join(".hermes-sandbox");
@@ -2980,6 +3164,10 @@ mod linux_landlock {
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     // EXECUTE (1<<0) | READ_FILE (1<<2) | READ_DIR (1<<3) — benötigt, um /bin/bash & Shared-Libs auszuführen.
     const ACCESS_FS_RX: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+    // v0.5.11 (Audit Minor #3): Reine Read-Only-Non-Exec-Verzeichnisrechte (READ_FILE | READ_DIR, kein EXECUTE)
+    // für Chat-Anhänge (`0o444`). Interpreter wie `python3 /attachments/x.py` oder `bash /attachments/x.sh`
+    // benötigen nur READ_FILE, während direktes `execve()` auf hochgeladene Binärdateien gesperrt bleibt.
+    const ACCESS_FS_RO_NOEXEC: u64 = (1 << 2) | (1 << 3);
     // RH43-01: Reine Datei-RO/RX-Rechte (EXECUTE 1<<0 | READ_FILE 1<<2 — ohne Directory-Bit READ_DIR).
     const ACCESS_FS_FILE_RX: u64 = (1 << 0) | (1 << 2);
     // RH-A05: Reine Datei-/Device-RW-Rechte (WRITE_FILE 1<<1 | READ_FILE 1<<2 — keine Directory-Bits,
@@ -3012,6 +3200,7 @@ mod linux_landlock {
     /// Vor dem `fork()`/`pre_exec()` allokierte Pfadliste — `apply_in_child()` ist strikt async-signal-safe.
     pub struct PreparedLandlock {
         ro_cstrs: Vec<CString>,
+        ro_noexec_cstrs: Vec<CString>,
         ro_file_cstrs: Vec<CString>,
         rw_cstrs: Vec<CString>,
         rw_file_cstrs: Vec<CString>,
@@ -3092,6 +3281,7 @@ mod linux_landlock {
             }
             Self {
                 ro_cstrs,
+                ro_noexec_cstrs: Vec::new(),
                 ro_file_cstrs,
                 rw_cstrs,
                 rw_file_cstrs,
@@ -3100,20 +3290,38 @@ mod linux_landlock {
             }
         }
 
-        pub fn from_limits(limits: &SandboxLimits) -> Option<Self> {
+        /// Audit Round 3 (Fail-Closed): Unterscheidet explizit `Ok(None)` (Landlock nicht aktiv/
+        /// nicht verfügbar) von `Err(reason)` (Sicherheitsverletzung, z. B. `project_dir` überlappt
+        /// das isolierte Chat-Anhangsverzeichnis — Kindprozess darf dann NIEMALS unbeschränkt starten!).
+        pub fn from_limits(limits: &SandboxLimits) -> Result<Option<Self>, String> {
             if limits.sandbox_mode.as_deref() != Some("project") {
-                return None;
+                return Ok(None);
             }
             if abi_version().is_none() {
-                return None;
+                return Ok(None);
             }
-            let proj = limits.project_dir.as_ref()?;
-            let canon_proj = std::fs::canonicalize(proj).ok()?;
+            let Some(proj) = limits.project_dir.as_ref() else {
+                return Ok(None);
+            };
+            let Ok(canon_proj) = std::fs::canonicalize(proj) else {
+                return Ok(None);
+            };
             if !canon_proj.is_dir() {
-                return None;
+                return Ok(None);
+            }
+            // Audit M3 + Round 2 #1 + Round 3 (Fail-Closed): Chat-Anhangsverzeichnis und dessen
+            // Überordner dürfen niemals RW-Projektziel in Landlock sein (`Err`, niemals `Ok(None)`!).
+            if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
+                &canon_proj.to_string_lossy(),
+            ) {
+                return Err(
+                    "Landlock fail-closed: project_dir overlaps isolated chat attachments root"
+                        .to_string(),
+                );
             }
             // RH43-01: Nur minimale System-Laufzeitpfade RO/RX (kein /home, /root, /run, /opt, /mnt, /media, /etc/shadow).
             let mut ro_cstrs = Vec::new();
+            let mut ro_noexec_cstrs = Vec::new();
             let mut ro_file_cstrs = Vec::new();
             for sys_path in MINIMAL_LINUX_LANDLOCK_RO_PATHS {
                 let p = Path::new(sys_path);
@@ -3134,6 +3342,15 @@ mod linux_landlock {
                     ro_file_cstrs.push(cs);
                 }
             }
+            // v0.5.11 (Audit Minor #3): Isoliertes Session-Anhangsverzeichnis strikt Read-Only & Non-Exec in Landlock freigeben.
+            if let Some(att_host) =
+                super::resolve_safe_attachment_mount_dir(limits.session_attachments_dir.as_deref())
+                && let Ok(canon_att) = std::fs::canonicalize(&att_host)
+                && canon_att.is_dir()
+                && let Ok(cs) = CString::new(canon_att.as_os_str().as_bytes())
+            {
+                ro_noexec_cstrs.push(cs);
+            }
             // Projektverzeichnis + temporäre Pfade lesend+schreibend; RH-A05: nur minimale /dev-Knoten
             // (statt vollständigem `/dev`), damit kein Zugriff auf /dev/shm, /dev/mem o. Ä. entsteht.
             let mut rw_cstrs = Vec::new();
@@ -3144,6 +3361,9 @@ mod linux_landlock {
                 if let Ok(canon_ex) = std::fs::canonicalize(extra)
                     && canon_ex.is_dir()
                     && canon_ex != canon_proj
+                    && !crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(
+                        &canon_ex.to_string_lossy(),
+                    )
                     && let Ok(cs) = CString::new(canon_ex.as_os_str().as_bytes())
                 {
                     rw_cstrs.push(cs);
@@ -3166,14 +3386,15 @@ mod linux_landlock {
                     rw_file_cstrs.push(cs);
                 }
             }
-            Some(Self {
+            Ok(Some(Self {
                 ro_cstrs,
+                ro_noexec_cstrs,
                 ro_file_cstrs,
                 rw_cstrs,
                 rw_file_cstrs,
                 block_tcp_network: !limits.allow_network,
                 private_tmp_dir,
-            })
+            }))
         }
 
         /// Aktiviert Landlock mit reinen Syscalls (keine Heap-Allokation — sicher in `pre_exec`).
@@ -3252,6 +3473,7 @@ mod linux_landlock {
             };
 
             if !add_list(&self.ro_cstrs, ACCESS_FS_RX)
+                || !add_list(&self.ro_noexec_cstrs, ACCESS_FS_RO_NOEXEC)
                 || !add_list(&self.ro_file_cstrs, ACCESS_FS_FILE_RX)
                 || !add_list(&self.rw_cstrs, ACCESS_FS_RW_V1)
                 || !add_list(&self.rw_file_cstrs, ACCESS_FS_FILE_RW)
@@ -3511,7 +3733,9 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
     #[cfg(target_os = "linux")]
     let prepared_landlock = linux_landlock::PreparedLandlock::from_limits(limits);
     #[cfg(target_os = "linux")]
-    if let Some(ref ptmp) = prepared_landlock.as_ref().and_then(|ll| ll.private_tmp_dir.as_ref()) {
+    if let Ok(Some(ref ll)) = prepared_landlock
+        && let Some(ref ptmp) = ll.private_tmp_dir
+    {
         cmd.env("TMPDIR", ptmp).env("TEMP", ptmp).env("TMP", ptmp);
     }
     #[cfg(target_os = "linux")]
@@ -3520,13 +3744,20 @@ pub fn configure_unix_process_group(cmd: &mut tokio::process::Command, limits: &
         cmd.pre_exec(move || {
             apply_unix_rlimits_in_child(mem_bytes, max_processes)?;
             #[cfg(target_os = "linux")]
-            if let Some(ref ll) = prepared_landlock
-                && !ll.apply_in_child()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Landlock LSM restriction failed in child pre_exec (fail-closed)",
-                ));
+            match &prepared_landlock {
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Landlock LSM setup rejected unsafe project_dir overlapping attachments root (fail-closed)",
+                    ));
+                }
+                Ok(Some(ll)) if !ll.apply_in_child() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Landlock LSM restriction failed in child pre_exec (fail-closed)",
+                    ));
+                }
+                Ok(_) => {}
             }
             #[cfg(target_os = "linux")]
             if block_inet_seccomp && !linux_seccomp::apply_network_block_in_child() {
@@ -5025,5 +5256,234 @@ if touch /ro_root_should_fail 2>/dev/null; then echo "ROOT_WRITABLE_ERR"; exit 1
                 res.output
             );
         }
+    }
+
+    #[test]
+    fn v0511_wrap_mounts_session_attachments_readonly_for_all_backends() {
+        let proj = std::env::temp_dir().join(format!(
+            "hermes-v0511-wrap-proj-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let att = std::env::temp_dir().join(format!(
+            "hermes-v0511-wrap-att-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&att).unwrap();
+        let limits = SandboxLimits::default()
+            .with_session_attachments_dir(Some(att.clone()));
+
+        // Docker
+        let (bin, args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls /attachments",
+            Some(&proj.to_string_lossy()),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(bin, "docker");
+        assert!(
+            args.iter().any(|a| a.ends_with(":/attachments:ro")),
+            "docker must mount /attachments:ro, got {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "HERMES_ATTACHMENTS_DIR=/attachments"),
+            "docker must export HERMES_ATTACHMENTS_DIR=/attachments, got {args:?}"
+        );
+
+        // Podman
+        let (pbin, pargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Podman(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls /attachments",
+            Some(&proj.to_string_lossy()),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(pbin, "podman");
+        assert!(pargs.iter().any(|a| a.ends_with(":/attachments:ro")));
+
+        // Bwrap
+        let (bbin, bargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Bwrap,
+            "ls /attachments",
+            Some(&proj.to_string_lossy()),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(bbin, "bwrap");
+        assert!(bargs.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/attachments"));
+        assert!(
+            bargs
+                .windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "HERMES_ATTACHMENTS_DIR" && w[2] == "/attachments")
+        );
+
+        // WslBwrap (only when paths convert to /mnt/<drive>/... or POSIX)
+        if let Some((wbin, wargs)) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::WslBwrap,
+            "ls /attachments",
+            Some(&proj.to_string_lossy()),
+            &limits,
+        ) {
+            assert_eq!(wbin, "wsl.exe");
+            assert!(wargs.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/attachments"));
+            assert!(
+                wargs
+                    .windows(3)
+                    .any(|w| w[0] == "--setenv" && w[1] == "HERMES_ATTACHMENTS_DIR" && w[2] == "/attachments")
+            );
+        }
+
+        // Non-existent attachment dir is NOT mounted
+        let missing_limits = SandboxLimits::default()
+            .with_session_attachments_dir(Some(att.join("does-not-exist")));
+        let (_, margs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls",
+            Some(&proj.to_string_lossy()),
+            &missing_limits,
+        )
+        .unwrap();
+        assert!(!margs.iter().any(|a| a.contains("/attachments")));
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&att);
+    }
+
+    #[test]
+    fn v0511_daemon_down_hint_guides_user_cleanly() {
+        let out = append_missing_container_image_hint(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            1,
+            "docker: error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.".to_string(),
+        );
+        assert!(out.contains("nicht erreichbar"), "{out}");
+        assert!(out.contains("kein dauerhafter Policy-Block"), "{out}");
+        assert!(out.contains("rusty_hermes sandbox status"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn v0511_live_docker_mounts_session_attachments_readonly_and_executes_script() {
+        if probe_container_image_present("docker", DEFAULT_BUILT_SANDBOX_IMAGE) != Some(true) {
+            return;
+        }
+        let proj = std::env::temp_dir().join(format!(
+            "hermes-v0511-proj-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let att = std::env::temp_dir().join(format!(
+            "hermes-v0511-att-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&att).unwrap();
+        let script_file = att.join("check_license.py");
+        let data_file = att.join("sample.lic");
+        std::fs::write(&data_file, "SEATS=42\n").unwrap();
+        std::fs::write(
+            &script_file,
+            "import os\np = os.path.join(os.environ['HERMES_ATTACHMENTS_DIR'], 'sample.lic')\nprint('LIC_CONTENT=' + open(p).read().strip())\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&att, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&script_file, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::set_permissions(&data_file, std::fs::Permissions::from_mode(0o644));
+        }
+
+        let proj_str = proj.to_string_lossy().to_string();
+        let limits = SandboxLimits {
+            max_memory_mb: Some(512),
+            max_processes: Some(64),
+            sandbox_mode: Some("project".to_string()),
+            project_dir: Some(proj.clone()),
+            allow_network: false,
+            require_network_isolation: true,
+            strict_profile: true,
+            ..Default::default()
+        }
+        .with_session_attachments_dir(Some(att.clone()));
+
+        let backend = SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string());
+        let cmd = r#"set -euo pipefail
+test "$HERMES_ATTACHMENTS_DIR" = "/attachments" && echo "ENV_OK"
+python3 /attachments/check_license.py
+if touch /attachments/mutated.txt 2>/dev/null; then echo "ATT_WRITABLE_ERR"; exit 1; else echo "ATT_RO_OK"; fi"#;
+        let res = crate::ToolExecutor::execute_sandboxed_command(
+            cmd,
+            Some(&proj_str),
+            &backend,
+            &limits,
+            60,
+        )
+        .await
+        .expect("live docker attachments test");
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&att);
+        assert_eq!(res.exit_code, 0, "docker attachments test failed: {}", res.output);
+        assert!(res.output.contains("ENV_OK"), "{}", res.output);
+        assert!(res.output.contains("LIC_CONTENT=SEATS=42"), "{}", res.output);
+        assert!(res.output.contains("ATT_RO_OK"), "{}", res.output);
+    }
+
+    #[test]
+    fn v0511_audit_m3_sandbox_refuses_mounting_attachments_dir_as_rw_workspace() {
+        let sid = format!("v0511_m3_{}", uuid::Uuid::new_v4().simple());
+        let att_dir = crate::guardrails::GuardrailConfig::session_attachment_dir("default", &sid);
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let limits = SandboxLimits::default();
+        assert!(
+            wrap_command_for_backend_with_limits(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                "touch evil",
+                Some(&att_dir.to_string_lossy()),
+                &limits,
+            )
+            .is_none(),
+            "docker wrapper must fail closed if project_dir lies inside attachments root"
+        );
+        assert!(
+            wrap_command_for_backend_with_limits(
+                &SandboxBackend::Bwrap,
+                "touch evil",
+                Some(&att_dir.to_string_lossy()),
+                &limits,
+            )
+            .is_none(),
+            "bwrap wrapper must fail closed if project_dir lies inside attachments root"
+        );
+        // Round-2 Audit #1 + Round-3 Fail-Closed: ancestor dir & SandboxLimits::validate must fail closed!
+        if let Some(att_parent) = crate::guardrails::GuardrailConfig::hermes_attachments_root_dir().parent() {
+            assert!(
+                wrap_command_for_backend_with_limits(
+                    &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                    "ls attachments",
+                    Some(&att_parent.to_string_lossy()),
+                    &limits,
+                )
+                .is_none(),
+                "docker wrapper must fail closed if project_dir is an ancestor of attachments root"
+            );
+            let ancestor_limits = SandboxLimits::default()
+                .with_project_sandbox("project", att_parent.to_path_buf());
+            assert!(
+                ancestor_limits.validate().is_err(),
+                "SandboxLimits::validate must fail closed when project_dir is ancestor of attachments root"
+            );
+            #[cfg(target_os = "linux")]
+            if linux_landlock::abi_version().is_some() && att_parent.is_dir() {
+                assert!(
+                    linux_landlock::PreparedLandlock::from_limits(&ancestor_limits).is_err(),
+                    "PreparedLandlock::from_limits must return Err (fail-closed), NEVER Ok(None) on ancestor overlap"
+                );
+            }
+        }
+        let att_limits = SandboxLimits::default().with_project_sandbox("unrestricted", att_dir.clone());
+        assert!(
+            att_limits.validate().is_err(),
+            "SandboxLimits::validate must reject project_dir inside attachments root even in unrestricted mode"
+        );
+        let _ = crate::guardrails::GuardrailConfig::remove_session_attachment_dir("default", &sid);
     }
 }

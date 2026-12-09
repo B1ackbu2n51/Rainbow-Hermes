@@ -570,13 +570,90 @@ pub async fn session_delete_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
+    let existed = state
+        .db
+        .get_session_summary(&id)
+        .ok()
+        .flatten()
+        .is_some();
     match state.db.delete_session(&id) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": id }))),
+        Ok(()) => {
+            if existed {
+                let profile_name = state.db.current().profile_name();
+                let _ = hermes_tools::GuardrailConfig::remove_session_attachment_dir(
+                    &profile_name,
+                    &id,
+                );
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "deleted": id })))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         ),
     }
+}
+
+/// GET /api/sessions/{id}/attachments — listet die für diese Session im isolierten
+/// Sandbox-Anhangsverzeichnis (`/attachments`, schreibgeschützt) bereitgestellten Dateien auf.
+pub async fn session_attachments_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty()
+        || trimmed_id.contains(['/', '\\', '\0', '\r', '\n'])
+        || trimmed_id.contains("..")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Ungültige session_id" })),
+        );
+    }
+    let profile_name = state.db.current().profile_name();
+    let dir = hermes_tools::GuardrailConfig::session_attachment_dir(&profile_name, trimmed_id);
+    let mut files: Vec<Value> = Vec::new();
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        let mut names_and_sizes: Vec<(String, u64)> = Vec::new();
+        for entry in entries.flatten().take(128) {
+            let path = entry.path();
+            let Ok(fmeta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+                continue;
+            }
+            let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if fname.is_empty() || fname.contains(['/', '\\', '\0']) {
+                continue;
+            }
+            names_and_sizes.push((fname, fmeta.len()));
+        }
+        names_and_sizes.sort_by(|a, b| a.0.cmp(&b.0));
+        for (fname, size_bytes) in names_and_sizes {
+            files.push(json!({
+                "name": fname,
+                "sandbox_path": format!("/attachments/{fname}"),
+                "size_bytes": size_bytes
+            }));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "session_id": trimmed_id,
+            "sandbox_dir": "/attachments",
+            "readonly": true,
+            "files": files
+        })),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -1357,5 +1434,42 @@ mod tests {
         }))
         .expect("ChatPromptRequest mit model");
         assert_eq!(prompt_with_model.model.as_deref(), Some("llama-3.3-70b"));
+    }
+
+    #[tokio::test]
+    async fn v0511_session_attachments_handler_lists_staged_files_and_rejects_traversal() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(db.clone()));
+        let remote_manager = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());
+        let state = AppState::new(agent, db, remote_manager, 0);
+        let sid = format!("v0511_gw_{}", uuid::Uuid::new_v4().simple());
+        let dir = hermes_tools::GuardrailConfig::session_attachment_dir("default", &sid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("check.py"), "print(1)\n").unwrap();
+        std::fs::write(dir.join("tllicense.lic"), "LIC").unwrap();
+
+        let (status, Json(body)) =
+            session_attachments_handler(State(state.clone()), Path(sid.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["sandbox_dir"], "/attachments");
+        assert_eq!(body["readonly"], true);
+        let files = body["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "check.py");
+        assert_eq!(files[0]["sandbox_path"], "/attachments/check.py");
+        assert_eq!(files[1]["name"], "tllicense.lic");
+        assert_eq!(files[1]["sandbox_path"], "/attachments/tllicense.lic");
+
+        // Traversal session_id rejected with 400
+        let (bad_status, _) =
+            session_attachments_handler(State(state.clone()), Path("../other".to_string())).await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        // Session delete removes the staged attachment directory cleanly
+        let _ = state.db.create_session(&sid, "chat", None);
+        let (del_status, _) = session_delete_handler(State(state), Path(sid.clone())).await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert!(!dir.exists(), "session delete must clean up attachment dir");
     }
 }

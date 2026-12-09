@@ -190,6 +190,9 @@ impl ProcessRegistry {
         limits: &crate::sandbox::SandboxLimits,
     ) -> anyhow::Result<JobInfo> {
         let mut effective_limits = limits.clone().with_working_dir(working_dir);
+        effective_limits
+            .validate_for_backend(backend)
+            .map_err(|e| anyhow::anyhow!(e))?;
         if !matches!(backend, crate::sandbox::SandboxBackend::Os) {
             // Landlock würde Container-Launcher (bwrap/docker/podman) selbst einschränken.
             effective_limits.sandbox_mode = None;
@@ -244,11 +247,17 @@ impl ProcessRegistry {
                 ("PYTHONUTF8".to_string(), "1".to_string()),
                 ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
             ];
-            if matches!(backend, crate::sandbox::SandboxBackend::Os)
-                && let Some((_, sandbox_vars)) =
+            if matches!(backend, crate::sandbox::SandboxBackend::Os) {
+                if let Some((_, sandbox_vars)) =
                     crate::sandbox::prepare_windows_sandbox_env_vars(&effective_limits)
-            {
-                env_overrides.extend(sandbox_vars);
+                {
+                    env_overrides.extend(sandbox_vars);
+                }
+                if let Some(att_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_attachments_dir.as_deref(),
+                ) {
+                    env_overrides.push(("HERMES_ATTACHMENTS_DIR".to_string(), att_host));
+                }
             }
             let cwd = if matches!(backend, crate::sandbox::SandboxBackend::Os) {
                 working_dir.map(std::path::Path::new)
@@ -329,7 +338,16 @@ impl ProcessRegistry {
             {
                 c.current_dir(dir);
             }
-            c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+            c.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .env_remove("HERMES_ATTACHMENTS_DIR");
+            if matches!(backend, crate::sandbox::SandboxBackend::Os)
+                && let Some(att_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_attachments_dir.as_deref(),
+                )
+            {
+                c.env("HERMES_ATTACHMENTS_DIR", att_host);
+            }
             crate::sanitize_child_env(&mut c);
             c.stdout(Stdio::piped()).stderr(Stdio::piped());
             c.kill_on_drop(true);

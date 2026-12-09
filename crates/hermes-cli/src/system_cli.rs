@@ -2186,6 +2186,7 @@ pub fn cmd_profile(db: &StateDb, action: ProfileAction) -> Result<i32> {
                 }
             }
             std::fs::remove_dir_all(&dir)?;
+            let _ = hermes_tools::GuardrailConfig::remove_profile_attachment_dir(&name);
             // Sticky-Eintrag aufräumen, falls er auf dieses Profil zeigte.
             if read_sticky_profile().eq_ignore_ascii_case(&name) {
                 let _ = std::fs::remove_file(sticky_profile_path());

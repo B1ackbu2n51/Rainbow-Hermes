@@ -643,6 +643,7 @@ pub fn format_runtime_os_block_with_sandbox(
         - Betriebssystem: {os_label} | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
         {shell_line}\n\
         {sandbox_scope_line}\n\
+        - **Chat-Anhänge in der Sandbox:** In den Chat gezogene Dateien, Skripte und Bilder stehen pro Session isoliert & schreibgeschützt bereit — in Container-/bwrap-Sandboxes unter `/attachments/<dateiname>` (Env `$HERMES_ATTACHMENTS_DIR`) sowie per `fs_read(\"/attachments/<dateiname>\")`, `fs_list(\"/attachments\")` und `execute_code` (`HERMES_ATTACHMENTS_DIR`). Geänderte Dateien/Test-Outputs immer in `/workspace` oder `/tmp` schreiben.\n\
         {live_host_rule}\n\
         - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
         - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\

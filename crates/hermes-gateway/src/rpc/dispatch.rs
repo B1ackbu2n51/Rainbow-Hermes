@@ -581,8 +581,21 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
             if sid.is_empty() {
                 return rpc_error(id, -32602, "session.delete: session_id erforderlich");
             }
+            let existed = state
+                .db
+                .get_session_summary(sid)
+                .ok()
+                .flatten()
+                .is_some();
             match state.db.delete_session(sid) {
                 Ok(()) => {
+                    if existed {
+                        let profile_name = state.db.current().profile_name();
+                        let _ = hermes_tools::GuardrailConfig::remove_session_attachment_dir(
+                            &profile_name,
+                            sid,
+                        );
+                    }
                     let _ = state.event_bus.send(
                         json!({ "type": "sessions_changed", "session_id": sid }).to_string(),
                     );

@@ -3142,7 +3142,6 @@ fn prepare_attachments_decodes_text_and_writes_binary_to_disk() {
 
     let pdf_path = prepared[1].local_path.as_deref().expect("binary pdf saved to disk");
     assert!(std::path::Path::new(pdf_path).exists());
-    let _ = std::fs::remove_file(pdf_path);
 
     let user_msg = Message {
         id: "u1".into(),
@@ -3162,6 +3161,8 @@ fn prepare_attachments_decodes_text_and_writes_binary_to_disk() {
     assert!(rendered.contains("Hallo Welt\nZeile 2"));
     assert!(rendered.contains("report.pdf"));
     assert!(rendered.contains("Lokal gespeichert unter:"));
+    assert!(rendered.contains("/attachments/report.pdf"));
+    let _ = hermes_tools::GuardrailConfig::remove_session_attachment_dir("default", "test_att_sess");
 }
 
 #[tokio::test]
@@ -5203,5 +5204,241 @@ async fn desktop_model_override_freezes_system_prompt_and_overflow_recovers_via_
         active_after < 14,
         "expected persisted overflow compaction to shrink active messages below 14, got {active_after}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn v0511_tool_dispatch_exposes_staged_attachments_readonly_and_isolates_sessions() -> Result<()> {
+    use base64::Engine as _;
+
+    let proj_dir = std::env::temp_dir().join(format!(
+        "hermes_v0511_proj_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&proj_dir)?;
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("terminal.cwd", &proj_dir.to_string_lossy())?;
+    let swapped = SwappedDb::new(Arc::clone(&db));
+
+    let sid_a = format!("v0511_td_a_{}", uuid::Uuid::new_v4().simple());
+    let sid_b = format!("v0511_td_b_{}", uuid::Uuid::new_v4().simple());
+    let sid_child = format!("v0511_td_child_{}", uuid::Uuid::new_v4().simple());
+    let sid_grandchild = format!("v0511_td_grandchild_{}", uuid::Uuid::new_v4().simple());
+    db.create_session(&sid_a, "chat", None)?;
+    db.create_session(&sid_b, "chat", None)?;
+    db.create_session(&sid_child, "subagent", None)?;
+    db.set_session_parent(&sid_child, Some(&sid_a))?;
+    db.create_session(&sid_grandchild, "subagent", None)?;
+    db.set_session_parent(&sid_grandchild, Some(&sid_child))?;
+
+    let lic_b64 = base64::engine::general_purpose::STANDARD.encode("LICENSE_SEATS=10\n");
+    let prepared = prepare_attachments_for_turn(
+        &swapped,
+        &sid_a,
+        &[hermes_types::Attachment {
+            name: Some("tllicense.lic".into()),
+            mime: Some("application/octet-stream".into()),
+            data_url: format!("data:application/octet-stream;base64,{lic_b64}"),
+            ..Default::default()
+        }],
+    );
+    let host_path = prepared[0]
+        .local_path
+        .clone()
+        .expect("staged local_path must be set");
+
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&db.get_all_configs()?);
+    let allowed: std::collections::HashSet<String> = [
+        "fs_list",
+        "fs_read",
+        "fs_write",
+        "patch",
+        "search_files",
+        "execute_code",
+        "terminal_exec",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // 1. Same session can list & read /attachments in sandbox_mode=project
+    let (_, list_out) = execute_tool_guarded(
+        "fs_list",
+        &serde_json::json!({ "path": "/attachments" }).to_string(),
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        &sid_a,
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        list_out.contains("tllicense.lic"),
+        "fs_list(/attachments) must list staged file: {list_out}"
+    );
+
+    let (_, read_out) = execute_tool_guarded(
+        "fs_read",
+        &serde_json::json!({ "path": "/attachments/tllicense.lic" }).to_string(),
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        &sid_a,
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        read_out.contains("LICENSE_SEATS=10"),
+        "fs_read(/attachments/tllicense.lic) must read staged file: {read_out}"
+    );
+
+    // 2. Writing or patching /attachments or its host path is strictly blocked (read-only)
+    let (_, write_virt) = execute_tool_guarded(
+        "fs_write",
+        &serde_json::json!({ "path": "/attachments/tllicense.lic", "content": "HACKED" }).to_string(),
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        &sid_a,
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        write_virt.contains("schreibgeschützt") || write_virt.contains("blockiert"),
+        "fs_write(/attachments/...) must be blocked: {write_virt}"
+    );
+
+    let (_, patch_host) = execute_tool_guarded(
+        "patch",
+        &serde_json::json!({
+            "path": host_path,
+            "old_string": "10",
+            "new_string": "999"
+        })
+        .to_string(),
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        &sid_a,
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        patch_host.contains("schreibgeschützt") || patch_host.contains("blockiert"),
+        "patch(<host_attachment_path>) must be blocked: {patch_host}"
+    );
+
+    // 3. Unrelated session B CANNOT read session A's attachments (neither virtual nor raw host path)
+    let (_, cross_host) = execute_tool_guarded(
+        "fs_read",
+        &serde_json::json!({ "path": host_path }).to_string(),
+        &allowed,
+        64_000,
+        "smart",
+        &db,
+        &sid_b,
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        cross_host.contains("blockiert") && !cross_host.contains("LICENSE_SEATS=10"),
+        "other session must not read session A attachments: {cross_host}"
+    );
+
+    // 4. Authentic child & depth-2 grandchild subagents CAN read parent session A's attachments read-only
+    for sub_sid in [&sid_child, &sid_grandchild] {
+        let (_, child_read) = execute_tool_guarded(
+            "fs_read",
+            &serde_json::json!({ "path": "/attachments/tllicense.lic" }).to_string(),
+            &allowed,
+            64_000,
+            "smart",
+            &db,
+            sub_sid,
+            true,
+            30,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            child_read.contains("LICENSE_SEATS=10"),
+            "subagent {sub_sid} must read parent /attachments: {child_read}"
+        );
+    }
+
+    // 4b. Audit M3: terminal_exec MUST block dir=/attachments and dir=<host_att_dir> even for read-only `cd .`
+    let host_att_dir = std::path::Path::new(&host_path)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for bad_dir in ["/attachments", host_att_dir.as_str()] {
+        let (_, term_blocked) = execute_tool_guarded(
+            "terminal_exec",
+            &serde_json::json!({ "cmd": "cd .", "dir": bad_dir }).to_string(),
+            &allowed,
+            64_000,
+            "smart",
+            &db,
+            &sid_a,
+            true,
+            30,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            term_blocked.contains("schreibgeschützten Chat-Anhangsverzeichnis"),
+            "terminal_exec dir={bad_dir} must be blocked: {term_blocked}"
+        );
+    }
+
+    // 5. execute_code (including code_execution.mode=strict) receives HERMES_ATTACHMENTS_DIR
+    if hermes_tools::find_python().is_some() {
+        db.set_config("code_execution.mode", "strict")?;
+        let (_, py_out) = execute_tool_guarded(
+            "execute_code",
+            &serde_json::json!({
+                "code": "import os\nd = os.environ.get('HERMES_ATTACHMENTS_DIR', '')\nprint('PY_ATT=' + open(os.path.join(d, 'tllicense.lic')).read().strip())"
+            })
+            .to_string(),
+            &allowed,
+            64_000,
+            "auto",
+            &db,
+            &sid_a,
+            true,
+            30,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            py_out.contains("PY_ATT=LICENSE_SEATS=10"),
+            "execute_code (strict) must see HERMES_ATTACHMENTS_DIR: {py_out}"
+        );
+        let kernel_key = format!(
+            "{}::{}::sandbox",
+            hermes_tools::guardrails::attachment_scope_key("default", "default"),
+            hermes_tools::guardrails::attachment_scope_key(&sid_a, "default")
+        );
+        hermes_tools::reset_kernel_for_session(&kernel_key).await;
+    }
+
+    let _ = hermes_tools::GuardrailConfig::remove_session_attachment_dir("default", &sid_a);
+    let _ = std::fs::remove_dir_all(&proj_dir);
     Ok(())
 }

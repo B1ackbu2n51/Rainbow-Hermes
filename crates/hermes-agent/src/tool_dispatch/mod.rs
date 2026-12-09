@@ -53,7 +53,11 @@ pub fn requires_windows_os_shell_manual_floor(
         return None;
     }
     let sandbox_backend = hermes_tools::sandbox::SandboxBackend::from_configs(configs);
-    if !matches!(sandbox_backend, hermes_tools::sandbox::SandboxBackend::Os) {
+    // Audit M5: `execute_code` läuft stets im lokalen Host-Python-Kernel (code_kernel.rs),
+    // nicht im Docker-/wsl_bwrap-Container — daher gilt der Windows-Manual-Floor für
+    // `execute_code` unabhängig von `permissions.sandbox_backend`!
+    let is_code_tool = matches!(tool_name, "execute_code" | "code_exec");
+    if !is_code_tool && !matches!(sandbox_backend, hermes_tools::sandbox::SandboxBackend::Os) {
         return None;
     }
     match tool_name {
@@ -265,6 +269,9 @@ fn resolve_relative_against_project(
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    if let Ok(Some(att_path)) = guardrails.resolve_virtual_attachment_path(trimmed) {
+        return att_path.to_string_lossy().into_owned();
     }
     let is_rel = !std::path::Path::new(trimmed).is_absolute()
         && !trimmed.starts_with('/')
@@ -585,21 +592,89 @@ async fn execute_tool_guarded_inner(
     let requires_one_shot_modal = is_live_host_request && !live_lease_host_open;
     let use_live_host_backend = is_live_host_request || live_lease_host_open;
 
-    // Effektive Guardrails: Bei aktivem Live-PC-Lease (oder für explizit erlaubte 1-Shot-Anfragen)
-    // wird der Verzeichnis-Zaun (`sandbox_mode=project|home`) auf `"unrestricted"` geöffnet;
-    // `blocked_paths` (inkl. Symlink-Kanonisierung), `prevent_destructive`, `redact_secrets`
-    // und `validate_windows_unsafe_path` bleiben vollständig unverändert aktiv!
-    let eff_guardrails_owned;
-    let eff_guardrails: &hermes_tools::GuardrailConfig = if live_lease_host_open
-        || (is_live_host_request && live_host_state.allow_live_requests && !is_external_boundary)
-    {
-        let mut g = guardrails.clone();
-        g.sandbox_mode = "unrestricted".to_string();
-        eff_guardrails_owned = g;
-        &eff_guardrails_owned
+    // v0.5.11: Profil- & Session-isoliertes Read-Only-Anhangsverzeichnis auflösen (für Subagenten
+    // optional auch authentisches Eltern-Anhangsverzeichnis innerhalb desselben Profils, niemals
+    // über externe Protokollgrenzen).
+    let active_profile_name = db.profile_name();
+    let own_att_dir =
+        hermes_tools::GuardrailConfig::session_attachment_dir(&active_profile_name, session_id);
+    let own_att_str = own_att_dir.to_string_lossy().into_owned();
+    let parent_att_dir: Option<std::path::PathBuf> = if !is_external_boundary {
+        // Audit Minor #1: Bis zu 4 Hops entlang `sessions.parent_session_id` (plus Root-Session)
+        // prüfen, dabei externe Protokoll-/Plattform-Sessions strikt überspringen.
+        let mut found: Option<std::path::PathBuf> = None;
+        let mut cur = session_id.to_string();
+        for _ in 0..4 {
+            let Some(psid) = db
+                .get_session_summary(&cur)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parent_session_id)
+                .filter(|p| !p.trim().is_empty() && p != &cur)
+            else {
+                break;
+            };
+            if crate::turn_loop::is_external_protocol_or_platform_session(&psid) {
+                break;
+            }
+            let pdir =
+                hermes_tools::GuardrailConfig::session_attachment_dir(&active_profile_name, &psid);
+            if std::fs::symlink_metadata(&pdir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                found = Some(pdir);
+                break;
+            }
+            cur = psid;
+        }
+        if found.is_none() {
+            let root = resolve_root_session(session_id);
+            if root != session_id
+                && !crate::turn_loop::is_external_protocol_or_platform_session(&root)
+            {
+                let pdir = hermes_tools::GuardrailConfig::session_attachment_dir(
+                    &active_profile_name,
+                    &root,
+                );
+                if std::fs::symlink_metadata(&pdir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    found = Some(pdir);
+                }
+            }
+        }
+        found
     } else {
-        guardrails
+        None
     };
+    let active_sandbox_att_dir: Option<std::path::PathBuf> =
+        if std::fs::symlink_metadata(&own_att_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
+            Some(own_att_dir.clone())
+        } else {
+            parent_att_dir.clone()
+        };
+
+    // Effektive Guardrails: Immer mit dem isolierten Read-Only-Anhangsverzeichnis dieser Session
+    // (und optional der authentischen Eltern-Session) verknüpft. Bei aktivem Live-PC-Lease (oder
+    // für explizit erlaubte 1-Shot-Anfragen) wird der Verzeichnis-Zaun (`sandbox_mode=project|home`)
+    // auf `"unrestricted"` geöffnet; `blocked_paths` (inkl. Symlink-Kanonisierung),
+    // Chat-Anhang-Isolation (Read-Only & Session-Scope), `prevent_destructive`, `redact_secrets`
+    // und `validate_windows_unsafe_path` bleiben vollständig unverändert aktiv!
+    let eff_guardrails_owned = {
+        let mut g = guardrails
+            .clone()
+            .with_session_attachments_dir(Some(&own_att_str))
+            .with_parent_attachments_dir(parent_att_dir.as_deref().and_then(|p| p.to_str()));
+        if live_lease_host_open
+            || (is_live_host_request && live_host_state.allow_live_requests && !is_external_boundary)
+        {
+            g.sandbox_mode = "unrestricted".to_string();
+        }
+        g
+    };
+    let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
 
     // Wave 2A + Phase 4 + v0.5.5: Elevated Manual Approval Floor für mutierendes computer_use,
     // Remote-Backends (ssh/modal/daytona/vercel), Cloud-Browser und Windows-OS-Shell im Sandbox-Modus.
@@ -685,6 +760,11 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), reason);
         }
         if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if eff_guardrails.is_path_in_attachments_area(dir) {
+                let msg = "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) liegen — arbeite im Workspace und referenziere Dateien über /attachments/<dateiname>.".to_string();
+                audit_guardrail_block(db, session_id, name, "mutating", &msg);
+                return (name.to_string(), msg);
+            }
             if eff_guardrails.path_blocked(dir) {
                 let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
@@ -703,16 +783,14 @@ async fn execute_tool_guarded_inner(
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
+        // Audit M5: `execute_code` läuft immer lokal im Host-Python-Kernel — Subprocess-Block
+        // im Strict-Profil unter Windows gilt daher unabhängig von `permissions.sandbox_backend`.
         if is_strict_profile
             && cfg!(windows)
             && !live_lease_host_open
-            && matches!(
-                hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs),
-                hermes_tools::sandbox::SandboxBackend::Os
-            )
             && approval::python_code_mutating_or_exec_kind(code) == Some("subprocess")
         {
-            let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows-`os` ohne isoliertes Sandbox-Backend keine externen Systemprozesse (`subprocess`/`os.system`) starten. Bitte frage zuerst den Nutzer, ob `permissions.sandbox_backend` auf `wsl_bwrap`/`docker` gestellt oder ein Live-PC-Lease aktiviert werden soll.".to_string();
+            let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows ohne Live-PC-Lease keine externen Systemprozesse (`subprocess`/`os.system`) starten (nutze `terminal_exec` in der Container-/bwrap-Sandbox oder frage zuerst den Nutzer nach einem Live-PC-Lease).".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
             return (name.to_string(), msg);
         }
@@ -736,11 +814,25 @@ async fn execute_tool_guarded_inner(
             path
         };
         if !check_target.is_empty() {
-            if let Err(e) = validate_windows_unsafe_path(check_target) {
+            let resolved_check_target = if matches!(name, "fs_read" | "fs_list" | "search_files")
+                && hermes_tools::GuardrailConfig::is_virtual_attachment_path(check_target)
+            {
+                match eff_guardrails.resolve_virtual_attachment_path(check_target) {
+                    Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                    Ok(None) => check_target.to_string(),
+                    Err(e) => {
+                        audit_guardrail_block(db, session_id, name, "safe", &e);
+                        return (name.to_string(), e);
+                    }
+                }
+            } else {
+                check_target.to_string()
+            };
+            if let Err(e) = validate_windows_unsafe_path(&resolved_check_target) {
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = eff_guardrails.read_allowed(check_target) {
+            if let Err(e) = eff_guardrails.read_allowed(&resolved_check_target) {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
@@ -755,14 +847,14 @@ async fn execute_tool_guarded_inner(
     } else if name == "kanban_attach" {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
         if !path.is_empty()
-            && let Err(e) = guardrails.read_allowed(path)
+            && let Err(e) = eff_guardrails.read_allowed(path)
         {
             audit_guardrail_block(db, session_id, name, "mutating", &e);
             return (name.to_string(), e);
         }
     } else if name == "kanban_attach_url" {
         if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            && let Err(e) = guardrails.check_url(url)
+            && let Err(e) = eff_guardrails.check_url(url)
         {
             audit_guardrail_block(db, session_id, name, "mutating", &e);
             return (name.to_string(), e);
@@ -773,10 +865,10 @@ async fn execute_tool_guarded_inner(
             if trimmed.is_empty() {
                 return Ok(());
             }
-            guardrails.read_allowed(trimmed)?;
+            eff_guardrails.read_allowed(trimmed)?;
             let expanded = hermes_tools::yuanbao::expand_user(trimmed);
             if expanded != trimmed {
-                guardrails.read_allowed(&expanded)?;
+                eff_guardrails.read_allowed(&expanded)?;
             }
             Ok(())
         };
@@ -854,9 +946,9 @@ async fn execute_tool_guarded_inner(
             // Edge-Case #5: Eigene `computer_use`-/`screenshots/`-Bilder darf `vision_analyze`
             // auch im `sandbox_mode=project` schreibgeschützt analysieren (kanonisiert, nur Bilddateien,
             // niemals gesperrte Pfade).
-            let is_hermes_internal_shot = is_hermes_internal_screenshot_path(img_ref, guardrails);
+            let is_hermes_internal_shot = is_hermes_internal_screenshot_path(img_ref, eff_guardrails);
             if !is_hermes_internal_shot
-                && let Err(e) = guardrails.read_allowed(img_ref)
+                && let Err(e) = eff_guardrails.read_allowed(img_ref)
             {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
@@ -1095,6 +1187,14 @@ async fn execute_tool_guarded_inner(
             };
             let dir = resolved_cwd.as_deref();
             if let Some(d) = dir {
+                // Audit M3 + Round 3: Arbeitsverzeichnis darf niemals im schreibgeschützten Anhangsbaum
+                // oder auf einem Überordner davon liegen.
+                if eff_guardrails.is_path_in_attachments_area(d) {
+                    return (
+                        format!("Befehl blockiert: {}", raw_cmd),
+                        "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) oder einem Überordner davon liegen — arbeite in einem konkreten Workspace und referenziere Dateien über /attachments/<dateiname>.".to_string(),
+                    );
+                }
                 if eff_guardrails.path_blocked(d) {
                     return (
                         format!("Befehl blockiert: {}", raw_cmd),
@@ -1104,6 +1204,14 @@ async fn execute_tool_guarded_inner(
                 if let Err(e) = eff_guardrails.read_allowed(d) {
                     return (format!("Befehl blockiert: {}", raw_cmd), e);
                 }
+            } else if let Ok(fallback_cwd) = std::env::current_dir()
+                && eff_guardrails.is_path_in_attachments_area(&fallback_cwd.to_string_lossy())
+            {
+                return (
+                    format!("Befehl blockiert: {}", raw_cmd),
+                    "Aktuelles Standard-Arbeitsverzeichnis überlappt das isolierte Chat-Anhangsverzeichnis (/attachments) — bitte konfiguriere ein konkretes Projektverzeichnis (`terminal.cwd` oder Chat-Workspace)."
+                        .to_string(),
+                );
             }
             let base_cmd = if !env_passthrough.trim().eq_ignore_ascii_case("none")
                 && !env_passthrough.trim().eq_ignore_ascii_case("false")
@@ -1178,7 +1286,8 @@ async fn execute_tool_guarded_inner(
                     };
                     let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
                         .with_working_dir(dir)
-                        .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs());
+                        .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs())
+                        .with_session_attachments_dir(active_sandbox_att_dir.clone());
                     if use_live_host_backend {
                         sb_limits = sb_limits.with_live_host_execution();
                     }
@@ -1509,7 +1618,7 @@ async fn execute_tool_guarded_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".");
-            let resolved_path = resolve_relative_against_project(path, guardrails);
+            let resolved_path = resolve_relative_against_project(path, eff_guardrails);
             match std::fs::read_dir(&resolved_path) {
                 Ok(entries) => {
                     let mut files = Vec::new();
@@ -1545,7 +1654,7 @@ async fn execute_tool_guarded_inner(
         }
         "fs_read" => {
             let path = args["path"].as_str().map(str::trim).unwrap_or("");
-            let resolved_path = resolve_relative_against_project(path, guardrails);
+            let resolved_path = resolve_relative_against_project(path, eff_guardrails);
             let file_read_max_chars: usize = db
                 .get_config("file_read_max_chars")
                 .ok()
@@ -1773,7 +1882,7 @@ async fn execute_tool_guarded_inner(
             let opts = hermes_tools::SearchOptions {
                 pattern: pattern.to_string(),
                 target,
-                path: resolve_relative_against_project(raw_search_path, guardrails),
+                path: resolve_relative_against_project(raw_search_path, eff_guardrails),
                 file_glob: args["file_glob"].as_str().map(String::from),
                 limit: args["limit"]
                     .as_u64()
@@ -1936,7 +2045,8 @@ async fn execute_tool_guarded_inner(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "project".to_string());
             let mut sb_limits = hermes_tools::sandbox::SandboxLimits::from_configs(&configs)
-                .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs());
+                .with_extra_workspace_dirs(eff_guardrails.all_workspace_dirs())
+                .with_session_attachments_dir(active_sandbox_att_dir.clone());
             if live_lease_host_open {
                 sb_limits = sb_limits.with_live_host_execution();
                 if let Some(ref pdir) = guardrails.project_dir {
@@ -1962,19 +2072,44 @@ async fn execute_tool_guarded_inner(
                     );
                 }
             } else if exec_mode == "strict" {
-                let tmp = std::env::temp_dir();
-                sb_limits = sb_limits.with_project_sandbox("strict", tmp);
+                // Audit M5 + Round 2 #2 (Fail-Closed): Privates, profil+session-isoliertes `0o700`
+                // Verzeichnis (Symlink-/UID-geprüft) statt vorhersagbarem `/tmp`-Ordner.
+                let strict_dir = match hermes_tools::GuardrailConfig::prepare_strict_code_sandbox_dir(
+                    &active_profile_name,
+                    session_id,
+                ) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                        return ("execute_code".to_string(), format!("Fehler: {e}"));
+                    }
+                };
+                sb_limits.extra_workspace_dirs.clear();
+                sb_limits = sb_limits.with_project_sandbox("project", strict_dir);
             } else if let Some(ref pdir) = guardrails.project_dir {
+                if eff_guardrails.is_path_in_attachments_area(pdir) {
+                    let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Chat-Anhangsverzeichnis (/attachments) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
+                    audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                    return ("execute_code".to_string(), msg);
+                }
                 sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
+            } else if sb_limits.project_dir.as_deref().is_some_and(|p| {
+                eff_guardrails.is_path_in_attachments_area(&p.to_string_lossy())
+            }) {
+                let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Chat-Anhangsverzeichnis (/attachments) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return ("execute_code".to_string(), msg);
             }
             let prepared_code = code.to_string();
             let reset = args["reset"].as_bool().unwrap_or(false)
                 || (!live_lease_host_open && exec_mode == "strict");
-            let kernel_session = if live_lease_host_open {
-                format!("{session_id}::live_host")
-            } else {
-                session_id.to_string()
-            };
+            // Audit M5: Profil- & Session-kollisionsfreier Kernel-Key verhindert Cross-Profile-Sharing in CODE_KERNELS.
+            let kernel_session = format!(
+                "{}::{}::{}",
+                hermes_tools::guardrails::attachment_scope_key(&active_profile_name, "default"),
+                hermes_tools::guardrails::attachment_scope_key(session_id, "default"),
+                if live_lease_host_open { "live_host" } else { "sandbox" }
+            );
             match hermes_tools::execute_code_with_limits(
                 &kernel_session,
                 &prepared_code,
@@ -2459,9 +2594,26 @@ async fn execute_tool_guarded_inner(
 
         // ── WP-1.3a: Tools Batch B → hermes-tools modules (upstream canonical names) ──────────
         "vision_analyze" => {
-            let mut output =
-                hermes_tools::run_vision_analyze_with_guardrails(&args, Some(session_id), guardrails)
-                    .await;
+            let mut vision_args = args.clone();
+            if let Some(obj) = vision_args.as_object_mut() {
+                for key in ["image_path", "image_url"] {
+                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
+                        && let Ok(Some(real_p)) =
+                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                    {
+                        obj.insert(
+                            key.to_string(),
+                            Value::String(real_p.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            let mut output = hermes_tools::run_vision_analyze_with_guardrails(
+                &vision_args,
+                Some(session_id),
+                eff_guardrails,
+            )
+            .await;
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&output)
                 && parsed.get("success").and_then(|v| v.as_bool()) == Some(true)
                 && let Some(payload_msgs) =
@@ -2743,7 +2895,21 @@ async fn execute_tool_guarded_inner(
         }
 
         "yb_send_dm" => {
-            let output = hermes_tools::run_yb_send_dm(&args);
+            let mut yb_args = args.clone();
+            if let Some(obj) = yb_args.as_object_mut() {
+                for key in ["path", "image_path"] {
+                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
+                        && let Ok(Some(real_p)) =
+                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                    {
+                        obj.insert(
+                            key.to_string(),
+                            Value::String(real_p.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            let output = hermes_tools::run_yb_send_dm(&yb_args);
             (
                 "yb_send_dm".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -2759,7 +2925,21 @@ async fn execute_tool_guarded_inner(
         }
 
         "yb_send_sticker" => {
-            let output = hermes_tools::run_yb_send_sticker(&args);
+            let mut yb_args = args.clone();
+            if let Some(obj) = yb_args.as_object_mut() {
+                for key in ["path", "image_path"] {
+                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
+                        && let Ok(Some(real_p)) =
+                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                    {
+                        obj.insert(
+                            key.to_string(),
+                            Value::String(real_p.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            let output = hermes_tools::run_yb_send_sticker(&yb_args);
             (
                 "yb_send_sticker".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -4079,7 +4259,18 @@ async fn execute_tool_guarded_inner(
         | "kanban_attach_url"
         | "kanban_attachments"
         | "kanban_schedule" => {
-            let output = hermes_tools::run_kanban_tool(name, &args);
+            let mut kb_args = args.clone();
+            if name == "kanban_attach"
+                && let Some(obj) = kb_args.as_object_mut()
+                && let Some(raw_val) = obj.get("path").and_then(|v| v.as_str()).map(str::to_string)
+                && let Ok(Some(real_p)) = eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+            {
+                obj.insert(
+                    "path".to_string(),
+                    Value::String(real_p.to_string_lossy().into_owned()),
+                );
+            }
+            let output = hermes_tools::run_kanban_tool(name, &kb_args);
             (
                 name.to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),

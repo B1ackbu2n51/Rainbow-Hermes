@@ -46,11 +46,13 @@
                 const sizeHint = typeof att.size === 'number'
                     ? `<small style="color:var(--text-secondary); font-size:0.68rem;">(${formatAttachmentBytes(att.size)})</small>`
                     : '';
+                const sandboxBadge = `<span class="att-sandbox-badge" title="Wird pro Session isoliert &amp; schreibgeschützt in der Sandbox unter /attachments bereitgestellt" style="font-size:0.65rem; padding:1px 5px; border-radius:4px; background:var(--accent-dim); color:var(--accent); border:1px solid var(--accent); opacity:0.9;">📦 /attachments</span>`;
                 html += `
                     <div class="attachment-pill">
                         ${thumbHtml}
                         <span>${escapeHtml(att.name || 'Anhang')}</span>
                         ${sizeHint}
+                        ${sandboxBadge}
                         <span style="cursor:pointer; color:var(--text-secondary);" data-att-idx="${Number(idx)}" data-on-click="removeAttachment(Number(this.dataset.attIdx))">✕</span>
                     </div>
                 `;

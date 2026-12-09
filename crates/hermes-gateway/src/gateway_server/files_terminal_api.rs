@@ -368,6 +368,11 @@ impl GatewayServer {
                 "Pfad ist gesperrt (permissions.blocked_paths): {trimmed}"
             ));
         }
+        if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(trimmed) {
+            return Err(format!(
+                "Chat-Anhangsverzeichnis (/attachments) oder ein Überordner davon darf nicht als Arbeitsverzeichnis freigegeben werden: {trimmed}"
+            ));
+        }
         if !target.exists() || !target.is_dir() {
             return Err(format!(
                 "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
@@ -380,6 +385,11 @@ impl GatewayServer {
         if guardrails.path_blocked(&canon) {
             return Err(format!(
                 "Kanonisches Ziel ist gesperrt (permissions.blocked_paths): {trimmed}"
+            ));
+        }
+        if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&canon) {
+            return Err(format!(
+                "Kanonisches Ziel überlappt das isolierte Chat-Anhangsverzeichnis (/attachments): {trimmed}"
             ));
         }
         Ok(canon)

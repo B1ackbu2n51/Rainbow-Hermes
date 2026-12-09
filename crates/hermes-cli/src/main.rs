@@ -1429,7 +1429,15 @@ pub(crate) fn cmd_sessions(db: &StateDb, action: SessionsAction) -> Result<()> {
             println!("{} Session angelegt: {}", "✔".green(), id.bold());
         }
         SessionsAction::Delete { id } => {
+            let existed = db.get_session_summary(&id).ok().flatten().is_some();
             db.delete_session(&id)?;
+            if existed {
+                let profile_name = db.profile_name();
+                let _ = hermes_tools::GuardrailConfig::remove_session_attachment_dir(
+                    &profile_name,
+                    &id,
+                );
+            }
             println!("{} Session gelöscht: {}", "✔".green(), id.bold());
         }
         SessionsAction::Search { query, limit } => {

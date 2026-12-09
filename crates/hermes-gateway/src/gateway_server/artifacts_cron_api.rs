@@ -353,6 +353,8 @@ impl GatewayServer {
     ) -> Json<serde_json::Value> {
         match state.db.clear_all_chat_history() {
             Ok((deleted_sessions, deleted_messages)) => {
+                let profile_name = state.db.current().profile_name();
+                let _ = hermes_tools::GuardrailConfig::remove_profile_attachment_dir(&profile_name);
                 let _ = state.db.set_config("artifacts.dismissed", "[]");
                 let _ = state.event_bus.send(
                     json!({

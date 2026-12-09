@@ -48,6 +48,42 @@ for line in sys.stdin:
     print(json.dumps({"stdout": out.getvalue(), "stderr": err.getvalue(), "error": error}, ensure_ascii=False), flush=True)
 "#;
 
+/// v0.5.11 (Audit Round 2 Minor #1): Vollständiger Sicherheits-Fingerprint der aktiven
+/// Sandbox-Grenzen eines Python-Kernels — jede nachträgliche Verschärfung erzwingt einen Neustart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelLimitsFingerprint {
+    attachments_dir: Option<std::path::PathBuf>,
+    project_dir: Option<std::path::PathBuf>,
+    extra_workspace_dirs: Vec<std::path::PathBuf>,
+    sandbox_mode: Option<String>,
+    allow_network: bool,
+    strict_profile: bool,
+    windows_restricted_token: bool,
+    windows_low_integrity: bool,
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+}
+
+impl KernelLimitsFingerprint {
+    fn from_limits(
+        limits: &crate::sandbox::SandboxLimits,
+        attachments_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            attachments_dir,
+            project_dir: limits.project_dir.clone(),
+            extra_workspace_dirs: limits.extra_workspace_dirs.clone(),
+            sandbox_mode: limits.sandbox_mode.clone(),
+            allow_network: limits.allow_network,
+            strict_profile: limits.strict_profile,
+            windows_restricted_token: limits.windows_restricted_token,
+            windows_low_integrity: limits.windows_low_integrity,
+            max_memory_mb: limits.max_memory_mb,
+            max_processes: limits.max_processes,
+        }
+    }
+}
+
 struct KernelState {
     #[cfg(windows)]
     child: crate::sandbox::win_restricted_token::SuspendedJobChild,
@@ -63,6 +99,8 @@ struct KernelState {
     stdout: tokio::process::ChildStdout,
     /// Rest-Bytes zwischen JSON-Zeilen (Antwort kann in mehreren Chunks ankommen).
     stdout_buf: Vec<u8>,
+    /// v0.5.11 (Audit M5 + Round 2 Minor #1): Vollständiger Sandbox-Fingerprint des laufenden Kernels.
+    fingerprint: KernelLimitsFingerprint,
     #[cfg(not(windows))]
     _job_guard: Option<crate::sandbox::ChildJobGuard>,
 }
@@ -179,8 +217,14 @@ fn start_kernel_with_limits(
             ("PYTHONUTF8".to_string(), "1".to_string()),
             ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
         ];
+        let att_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.session_attachments_dir.as_deref(),
+        );
         if let Some((_, sandbox_vars)) = crate::sandbox::prepare_windows_sandbox_env_vars(limits) {
             env_overrides.extend(sandbox_vars);
+        }
+        if let Some(ref att) = att_host {
+            env_overrides.push(("HERMES_ATTACHMENTS_DIR".to_string(), att.clone()));
         }
         let cwd = limits
             .project_dir
@@ -218,14 +262,25 @@ fn start_kernel_with_limits(
             stdin: tokio::fs::File::from_std(stdin_std),
             stdout: tokio::fs::File::from_std(stdout_std),
             stdout_buf: Vec::new(),
+            fingerprint: KernelLimitsFingerprint::from_limits(
+                limits,
+                att_host.map(std::path::PathBuf::from),
+            ),
         })
     }
 
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new(python);
+        let att_host = crate::sandbox::resolve_safe_attachment_mount_dir(
+            limits.session_attachments_dir.as_deref(),
+        );
         cmd.env("PYTHONUTF8", "1")
-            .env("PYTHONIOENCODING", "utf-8");
+            .env("PYTHONIOENCODING", "utf-8")
+            .env_remove("HERMES_ATTACHMENTS_DIR");
+        if let Some(ref att) = att_host {
+            cmd.env("HERMES_ATTACHMENTS_DIR", att);
+        }
         crate::sanitize_child_env(&mut cmd);
         crate::sandbox::configure_unix_process_group(&mut cmd, limits);
         let mut job_guard = Some(
@@ -267,6 +322,10 @@ fn start_kernel_with_limits(
             stdin,
             stdout,
             stdout_buf: Vec::new(),
+            fingerprint: KernelLimitsFingerprint::from_limits(
+                limits,
+                att_host.map(std::path::PathBuf::from),
+            ),
             _job_guard: job_guard,
         })
     }
@@ -294,12 +353,19 @@ async fn ensure_kernel_for_session_with_limits(
     limits.validate().map_err(|e| anyhow::anyhow!(e))?;
     let k_lock = session_kernel_mutex(session_id).await;
     let mut guard = k_lock.lock().await;
-    let alive = if let Some(s) = guard.as_mut() {
-        kernel_alive(s)
-    } else {
-        false
+    let desired_att = crate::sandbox::resolve_safe_attachment_mount_dir(
+        limits.session_attachments_dir.as_deref(),
+    )
+    .map(std::path::PathBuf::from);
+    let desired_fp = KernelLimitsFingerprint::from_limits(limits, desired_att);
+    let needs_restart = match guard.as_mut() {
+        Some(s) => !kernel_alive(s) || s.fingerprint != desired_fp,
+        None => true,
     };
-    if !alive {
+    if needs_restart {
+        if let Some(s) = guard.as_mut() {
+            s.kill().await;
+        }
         *guard = Some(start_kernel_with_limits(python, limits)?);
     }
     Ok(())

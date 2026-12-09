@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.10` | **Git SHA:** `34a758d82c` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `34a758d82c4ce91c9baab7cf27697ae894c65c8a` | **Git Tree SHA:** `dd349e36303505da3d5b718ad90245666b82e304` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.11` | **Git SHA:** `3853be671d` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `3853be671d2df5ba1b3e18b8a268b4dad3bb739f` | **Git Tree SHA:** `a5a21070d9867891759e87e65fe576ada521ccb5` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5813`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5823`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -42,12 +42,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 368 |
+| Production `unsafe {` blocks | 375 |
 | Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **552** |
+| **Total `unsafe` items** | **559** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -61,18 +61,18 @@
 | `hermes-pm` | 6 |
 | `hermes-state` | 39 |
 | `hermes-testkit` | 9 |
-| `hermes-tools` | 142 |
+| `hermes-tools` | 149 |
 
 ## 5. Per-Crate Literal Test Breakdown
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1046 |
+| `hermes-agent` | 1048 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 92 |
-| `hermes-gateway` | 1065 |
+| `hermes-gateway` | 1066 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 574 |
 | `hermes-plugins` | 180 |
@@ -81,7 +81,7 @@
 | `hermes-skills` | 131 |
 | `hermes-state` | 252 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1074 |
+| `hermes-tools` | 1081 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 

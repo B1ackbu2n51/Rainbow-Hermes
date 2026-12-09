@@ -1890,15 +1890,22 @@
                         /\.(png|jpe?g|gif|webp|bmp)(\?|#|$)/i.test(nameLower || rawUrl)
                     );
                     const label = escapeHtml((att && att.name) || (isImg ? 'Bildanhang' : 'Dateianhang'));
+                    const rawLocalPath = String((att && (att.localPath || att.local_path)) || '').trim();
+                    const stagedBase = rawLocalPath ? rawLocalPath.split(/[\\/]/).pop() : '';
+                    const sandboxPathLabel = stagedBase ? `/attachments/${stagedBase}` : '/attachments';
                     if (isImg) {
-                        attachHtml += `<img src="${escapeHtml(rawUrl)}" alt="${label}" title="${label}" style="max-width:220px; max-height:160px; object-fit:contain; border-radius:6px; border:1px solid var(--border);">`;
+                        const imgTitle = stagedBase
+                            ? `${label} — Sandbox (RO): ${escapeHtml(sandboxPathLabel)}`
+                            : label;
+                        attachHtml += `<img src="${escapeHtml(rawUrl)}" alt="${label}" title="${imgTitle}" style="max-width:220px; max-height:160px; object-fit:contain; border-radius:6px; border:1px solid var(--border);">`;
                     } else {
                         const icon = (typeof attachmentFileIcon === 'function') ? attachmentFileIcon(att) : '📄';
                         const sizeStr = (att && typeof att.size === 'number' && typeof formatAttachmentBytes === 'function')
                             ? ` <span style="opacity:0.75; font-size:0.72rem;">(${formatAttachmentBytes(att.size)})</span>`
                             : '';
-                        const titleHint = (att && att.localPath) ? `${label} — ${escapeHtml(att.localPath)}` : label;
-                        attachHtml += `<div class="attachment-pill" title="${titleHint}" style="background:rgba(15,23,42,0.55);">${icon} <span>${label}</span>${sizeStr}</div>`;
+                        const titleHint = `${label} — Sandbox (schreibgeschützt): ${escapeHtml(sandboxPathLabel)}`;
+                        const sandboxChip = `<span class="att-sandbox-badge" style="font-size:0.65rem; padding:1px 5px; border-radius:4px; background:var(--accent-dim); color:var(--accent); border:1px solid var(--accent); opacity:0.9;">📦 ${escapeHtml(sandboxPathLabel)}</span>`;
+                        attachHtml += `<div class="attachment-pill" title="${titleHint}" style="background:rgba(15,23,42,0.55);">${icon} <span>${label}</span>${sizeStr} ${sandboxChip}</div>`;
                     }
                 });
                 attachHtml += '</div>';

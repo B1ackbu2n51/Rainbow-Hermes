@@ -332,6 +332,7 @@ pub async fn profiles_delete_handler(
             json!({ "ok": false, "error": format!("Profil-Verzeichnis konnte nicht gelöscht werden: {}", e) }),
         );
     }
+    let _ = hermes_tools::GuardrailConfig::remove_profile_attachment_dir(&name);
     let mut reg2 = load_registry();
     reg2.profiles.retain(|p| p.name != name);
     match save_registry(&reg2) {

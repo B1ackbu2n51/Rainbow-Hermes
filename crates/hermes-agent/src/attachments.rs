@@ -25,6 +25,7 @@ pub(crate) fn append_system_block(api_messages: &mut Vec<Value>, note: &str) {
 
 const MAX_INLINE_TEXT_ATTACHMENT_CHARS: usize = 80_000;
 pub(crate) const MAX_ATTACHMENT_B64_CHARS: usize = 48 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = 36 * 1024 * 1024;
 
 fn is_text_like_attachment(name: Option<&str>, mime: Option<&str>) -> bool {
     if let Some(m) = mime {
@@ -63,48 +64,93 @@ fn is_text_like_attachment(name: Option<&str>, mime: Option<&str>) -> bool {
     false
 }
 
-fn sanitize_attachment_segment(raw: &str, fallback: &str) -> String {
-    let sanitized: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = sanitized.trim_matches(|c| c == '.' || c == '_');
-    if trimmed.is_empty() {
-        fallback.to_string()
+fn is_trusted_session_attachment_path(db: &SwappedDb, session_id: &str, candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let profile_name = db.current().profile_name();
+    let expected_dir =
+        hermes_tools::GuardrailConfig::session_attachment_dir(&profile_name, session_id);
+    let cand_path = std::path::Path::new(trimmed);
+    let Ok(meta) = std::fs::symlink_metadata(cand_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(base_real) = std::fs::canonicalize(&expected_dir) else {
+        return false;
+    };
+    let Ok(cand_real) = std::fs::canonicalize(cand_path) else {
+        return false;
+    };
+    cand_real.starts_with(&base_real) && cand_real != base_real
+}
+
+fn decode_data_url_base64(raw_url: &str) -> Option<(Option<String>, Vec<u8>)> {
+    use base64::Engine as _;
+    let du_trimmed = raw_url.trim();
+    let data_rest = if du_trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        &du_trimmed[5..]
     } else {
-        trimmed.chars().take(80).collect()
+        return None;
+    };
+    let pos = find_ascii_case_insensitive(data_rest, ";base64,")?;
+    let meta = &data_rest[..pos];
+    let b64 = data_rest[pos + ";base64,".len()..].trim();
+    if b64.is_empty() || b64.len() > MAX_ATTACHMENT_B64_CHARS {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return None;
+    }
+    let meta_mime = meta
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((meta_mime, bytes))
+}
+
+fn fallback_image_filename(mime: Option<&str>) -> &'static str {
+    match mime
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => "image.png",
+        "image/jpeg" | "image/jpg" => "image.jpg",
+        "image/webp" => "image.webp",
+        "image/gif" => "image.gif",
+        "image/bmp" => "image.bmp",
+        "image/svg+xml" => "image.svg",
+        _ => "image.png",
     }
 }
 
+/// v0.5.11 (Audit M1/M4/M5/M6): Delegiert das atomare, Symlink- & kollisionssichere Staging
+/// (inkl. Read-Only-Berechtigungen) an `hermes_tools::GuardrailConfig::stage_session_attachment_bytes`.
 fn write_attachment_bytes_to_disk(
     db: &SwappedDb,
     session_id: &str,
     name: Option<&str>,
     bytes: &[u8],
 ) -> Option<String> {
-    let root = db
-        .current()
-        .profile_file("attachments")
-        .unwrap_or_else(|| std::env::temp_dir().join("hermes-attachments"));
-    let safe_sid = sanitize_attachment_segment(session_id, "default");
-    let dir = root.join(safe_sid);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    let safe_name = sanitize_attachment_segment(name.unwrap_or("attachment.bin"), "attachment.bin");
-    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let dest = dir.join(format!("{short_id}_{safe_name}"));
-    if std::fs::write(&dest, bytes).is_ok() {
-        Some(dest.to_string_lossy().into_owned())
-    } else {
-        None
-    }
+    let profile_name = db.current().profile_name();
+    hermes_tools::GuardrailConfig::stage_session_attachment_bytes(
+        &profile_name,
+        session_id,
+        name,
+        bytes,
+    )
+    .map(|p| p.to_string_lossy().into_owned())
 }
 
 pub(crate) fn prepare_attachments_for_turn(
@@ -112,21 +158,20 @@ pub(crate) fn prepare_attachments_for_turn(
     session_id: &str,
     raw: &[hermes_types::Attachment],
 ) -> Vec<hermes_types::Attachment> {
-    use base64::Engine as _;
-
     let mut out = Vec::new();
     for src in raw {
+        let trusted_existing_path = src
+            .local_path
+            .as_deref()
+            .filter(|p| is_trusted_session_attachment_path(db, session_id, p))
+            .map(str::to_string);
         let has_data = !src.data_url.trim().is_empty();
         let has_text = src
             .text_content
             .as_deref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        let has_path = src
-            .local_path
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        let has_path = trusted_existing_path.is_some();
         if !has_data && !has_text && !has_path {
             continue;
         }
@@ -145,16 +190,16 @@ pub(crate) fn prepare_attachments_for_turn(
             );
             out.push(hermes_types::Attachment {
                 name: src.name.clone(),
-                mime: if src.local_path.is_some() || src.text_content.is_some() {
+                mime: if trusted_existing_path.is_some() || src.text_content.is_some() {
                     src.mime.clone()
                 } else {
                     Some("text/plain".to_string())
                 },
                 size: src.size.or(Some((trimmed_du.len() * 3 / 4) as u64)),
                 data_url: String::new(),
-                local_path: src.local_path.clone(),
+                local_path: trusted_existing_path.clone(),
                 text_content: src.text_content.clone().or_else(|| {
-                    if src.local_path.is_none() {
+                    if trusted_existing_path.is_none() {
                         Some(placeholder)
                     } else {
                         None
@@ -165,50 +210,59 @@ pub(crate) fn prepare_attachments_for_turn(
         }
 
         let mut att = src.clone();
+        att.local_path = trusted_existing_path;
+
         if att.is_image() {
+            // v0.5.11: Bilder für Vision unverändert als `data_url` belassen UND zusätzlich
+            // schreibgeschützt im isolierten Session-Anhangsverzeichnis (`/attachments/<name>`)
+            // ablegen, damit Skripte/Tools (Python, PIL, OCR, vision_analyze) darauf zugreifen können.
+            if att.local_path.is_none()
+                && let Some((meta_mime, bytes)) = decode_data_url_base64(&att.data_url)
+            {
+                if att.mime.is_none() {
+                    att.mime = meta_mime;
+                }
+                att.size = att.size.or(Some(bytes.len() as u64));
+                let img_name = att
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| fallback_image_filename(att.mime.as_deref()));
+                att.local_path =
+                    write_attachment_bytes_to_disk(db, session_id, Some(img_name), &bytes);
+            }
             out.push(att);
             continue;
         }
 
         if let Some(txt) = &att.text_content {
             att.size = att.size.or(Some(txt.len() as u64));
-            if txt.chars().count() > MAX_INLINE_TEXT_ATTACHMENT_CHARS && att.local_path.is_none() {
-                att.local_path =
-                    write_attachment_bytes_to_disk(db, session_id, att.name.as_deref(), txt.as_bytes());
+            // v0.5.11: ALLE Text-/Skript-Anhänge (unabhängig von der Größe) in `/attachments` ablegen,
+            // damit der Agent sie direkt in der Sandbox ausführen, parsen oder testen kann.
+            if att.local_path.is_none() {
+                att.local_path = write_attachment_bytes_to_disk(
+                    db,
+                    session_id,
+                    att.name.as_deref(),
+                    txt.as_bytes(),
+                );
             }
             att.data_url.clear();
             out.push(att);
             continue;
         }
 
-        let du_trimmed = att.data_url.trim();
-        let data_rest = if du_trimmed
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-        {
-            Some(&du_trimmed[5..])
-        } else {
-            None
-        };
-        if let Some((meta, b64)) = data_rest.and_then(|s| {
-            let pos = find_ascii_case_insensitive(s, ";base64,")?;
-            Some((&s[..pos], &s[pos + ";base64,".len()..]))
-        })
-            && b64.trim().len() <= MAX_ATTACHMENT_B64_CHARS
-            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-        {
-            let meta_mime = meta.split(';').next().map(str::trim).filter(|s| !s.is_empty());
+        if let Some((meta_mime, bytes)) = decode_data_url_base64(&att.data_url) {
             if att.mime.is_none() {
-                att.mime = meta_mime.map(str::to_string);
+                att.mime = meta_mime;
             }
             att.size = att.size.or(Some(bytes.len() as u64));
 
             if is_text_like_attachment(att.name.as_deref(), att.mime.as_deref())
                 && let Ok(decoded_text) = std::str::from_utf8(&bytes)
             {
-                if decoded_text.chars().count() > MAX_INLINE_TEXT_ATTACHMENT_CHARS
-                    && att.local_path.is_none()
-                {
+                if att.local_path.is_none() {
                     att.local_path = write_attachment_bytes_to_disk(
                         db,
                         session_id,
@@ -248,7 +302,12 @@ fn format_attachment_size(bytes: u64) -> String {
 }
 
 fn escape_xml_attr(raw: &str) -> String {
-    raw.replace('&', "&amp;")
+    let single_line: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    single_line
+        .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
         .replace('<', "&lt;")
@@ -269,6 +328,14 @@ pub(crate) fn escape_closing_attachment_tag(input: &str) -> String {
     out
 }
 
+fn sanitize_prompt_path_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    escape_xml_attr(cleaned.trim())
+}
+
 fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> String {
     let raw_name = att
         .name
@@ -285,22 +352,37 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
         .unwrap_or("application/octet-stream");
     let name = escape_xml_attr(&raw_name);
     let mime = escape_xml_attr(raw_mime);
+    let sandbox_path = att
+        .local_path
+        .as_deref()
+        .and_then(hermes_tools::GuardrailConfig::virtual_sandbox_path_for_staged_file);
 
     if let Some(txt) = &att.text_content {
         let char_count = txt.chars().count();
         let body_raw = if char_count > MAX_INLINE_TEXT_ATTACHMENT_CHARS {
             let prefix: String = txt.chars().take(MAX_INLINE_TEXT_ATTACHMENT_CHARS).collect();
-            let path_hint = att
-                .local_path
-                .as_deref()
-                .map(|p| format!(" — vollständige Datei unter: {p}"))
-                .unwrap_or_default();
-            format!("{prefix}\n... [gekürzt nach {MAX_INLINE_TEXT_ATTACHMENT_CHARS} von {char_count} Zeichen{path_hint}]")
+            let path_hint = match sandbox_path.as_deref() {
+                Some(sb) => format!(
+                    " — vollständige Datei in der Sandbox unter {} (Env $HERMES_ATTACHMENTS_DIR)",
+                    sanitize_prompt_path_label(sb)
+                ),
+                None => String::new(),
+            };
+            format!(
+                "{prefix}\n... [gekürzt nach {MAX_INLINE_TEXT_ATTACHMENT_CHARS} von {char_count} Zeichen{path_hint}]"
+            )
         } else {
             txt.clone()
         };
         let body = escape_closing_attachment_tag(&body_raw);
-        return format!("<attachment name=\"{name}\" mime=\"{mime}\">\n{body}\n</attachment>");
+        let xml_block = format!("<attachment name=\"{name}\" mime=\"{mime}\">\n{body}\n</attachment>");
+        if let Some(sb) = sandbox_path.as_deref() {
+            let safe_sb = sanitize_prompt_path_label(sb);
+            return format!(
+                "[Sandbox-Anhang (schreibgeschützt): {safe_sb} — in Docker/Podman/bwrap direkt unter {safe_sb} (Env $HERMES_ATTACHMENTS_DIR), per fs_read(\"{safe_sb}\") oder execute_code lesbar/testbar]\n{xml_block}"
+            );
+        }
+        return xml_block;
     }
 
     let size_part = att
@@ -308,9 +390,14 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
         .map(|s| format!(", {}", format_attachment_size(s)))
         .unwrap_or_default();
     let trimmed_du = att.data_url.trim();
-    if let Some(path) = &att.local_path {
+    if let Some(sb) = sandbox_path.as_deref() {
+        let safe_sb = sanitize_prompt_path_label(sb);
         format!(
-            "[Angehängte Datei: {name} ({mime}{size_part}) | Lokal gespeichert unter: {path} — nutze Tools wie read_file oder terminal_exec (z. B. Python/pdftotext), um den Inhalt auszulesen.]"
+            "[Angehängte Datei: {name} ({mime}{size_part}) | Sandbox-Pfad (schreibgeschützt): {safe_sb} | Lokal gespeichert unter: {safe_sb} (Env $HERMES_ATTACHMENTS_DIR) — nutze fs_read(\"{safe_sb}\"), terminal_exec (in Docker/Podman/bwrap unter {safe_sb}, auf Host-OS via $HERMES_ATTACHMENTS_DIR) oder execute_code, um den Inhalt zu lesen oder zu testen.]"
+        )
+    } else if att.local_path.is_some() {
+        format!(
+            "[Angehängte Datei: {name} ({mime}{size_part}) | Lokal gespeichert unter: /attachments (Env $HERMES_ATTACHMENTS_DIR) — nutze Tools wie fs_list(\"/attachments\"), fs_read oder terminal_exec, um den Inhalt auszulesen.]"
         )
     } else if trimmed_du.len() > MAX_ATTACHMENT_B64_CHARS {
         format!(
@@ -325,7 +412,8 @@ fn format_non_image_attachment(att: &hermes_types::Attachment, idx: usize) -> St
             "[Angehängte Datei: {name} ({mime}{size_part}) — Inline-Daten konnten nicht dekodiert werden]"
         )
     } else if !trimmed_du.is_empty() {
-        format!("[Angehängte Datei: {name} ({mime}{size_part}) | Quelle: {trimmed_du}]")
+        let safe_src = sanitize_prompt_path_label(trimmed_du);
+        format!("[Angehängte Datei: {name} ({mime}{size_part}) | Quelle: {safe_src}]")
     } else {
         format!("[Angehängte Datei: {name} ({mime}{size_part})]")
     }
@@ -419,11 +507,22 @@ pub(crate) fn push_history_message_with_mode(
                 Value::String(combined_text)
             } else if use_native_images {
                 let mut parts: Vec<Value> = Vec::with_capacity(image_atts.len() + 1);
-                let prompt_text = if combined_text.trim().is_empty() {
-                    "Bitte beschreibe und analysiere das angehängte Bild."
+                let mut prompt_text = if combined_text.trim().is_empty() {
+                    "Bitte beschreibe und analysiere das angehängte Bild.".to_string()
                 } else {
-                    combined_text.as_str()
+                    combined_text
                 };
+                for att in &image_atts {
+                    if let Some(hp) = att.local_path.as_deref()
+                        && let Some(sb) =
+                            hermes_tools::GuardrailConfig::virtual_sandbox_path_for_staged_file(hp)
+                    {
+                        let safe_sb = sanitize_prompt_path_label(&sb);
+                        prompt_text.push_str(&format!(
+                            "\n[Sandbox-Bildanhang (schreibgeschützt): {safe_sb} (Env $HERMES_ATTACHMENTS_DIR)]"
+                        ));
+                    }
+                }
                 parts.push(json!({ "type": "text", "text": prompt_text }));
                 for att in image_atts {
                     parts.push(json!({
@@ -439,12 +538,28 @@ pub(crate) fn push_history_message_with_mode(
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string)
+                        .map(escape_xml_attr)
                         .unwrap_or_else(|| format!("Bild {}", idx + 1));
+                    let staged_suffix = att
+                        .local_path
+                        .as_deref()
+                        .and_then(|hp| {
+                            hermes_tools::GuardrailConfig::virtual_sandbox_path_for_staged_file(hp)
+                                .map(|sb| {
+                                    format!(
+                                        " | Sandbox-Pfad (schreibgeschützt): {} (Env $HERMES_ATTACHMENTS_DIR)",
+                                        sanitize_prompt_path_label(&sb)
+                                    )
+                                })
+                        })
+                        .unwrap_or_default();
                     let note = if att.data_url.starts_with("http://") || att.data_url.starts_with("https://") {
-                        format!("[Angehängtes Bild: {name} | URL: {}]", att.data_url.trim())
+                        format!(
+                            "[Angehängtes Bild: {name} | URL: {}{staged_suffix}]",
+                            sanitize_prompt_path_label(att.data_url.trim())
+                        )
                     } else {
-                        format!("[Angehängtes Bild: {name} (Textmodus aktiv — in Einstellungen > Dateianhänge auf 'auto'/'native' stellen für direkte Bildanalyse)]")
+                        format!("[Angehängtes Bild: {name}{staged_suffix} (Textmodus aktiv — in Einstellungen > Dateianhänge auf 'auto'/'native' stellen für direkte Bildanalyse)]")
                     };
                     if combined_text.trim().is_empty() {
                         combined_text = note;
@@ -1048,5 +1163,104 @@ mod think_tests {
         let blank_echo =
             super::build_in_turn_assistant_tool_payload("", &tcs, "   \n  ", true);
         assert!(blank_echo.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn v0511_prepare_attachments_stages_scripts_binaries_and_images_safely_without_spoofing() {
+        use base64::Engine as _;
+        let db = hermes_state::SwappedDb::new(std::sync::Arc::new(
+            hermes_state::StateDb::open_in_memory().unwrap(),
+        ));
+        let sid = format!("v0511_att_{}", uuid::Uuid::new_v4().simple());
+        let py_b64 = base64::engine::general_purpose::STANDARD.encode("print('sandbox ok')\n");
+        let lic_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x00LIC-DATA\x01");
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nMOCK");
+
+        let prepared = super::prepare_attachments_for_turn(
+            &db,
+            &sid,
+            &[
+                // Small script -> MUST be staged to disk AND kept inline
+                hermes_types::Attachment {
+                    name: Some("test_script.py".into()),
+                    mime: Some("text/x-python".into()),
+                    data_url: format!("data:text/x-python;base64,{py_b64}"),
+                    local_path: Some("/etc/passwd".into()), // Spoofed path MUST be ignored
+                    ..Default::default()
+                },
+                // Duplicate filename -> collision-safe second file
+                hermes_types::Attachment {
+                    name: Some("test_script.py".into()),
+                    mime: Some("text/x-python".into()),
+                    text_content: Some("print('second')\n".into()),
+                    ..Default::default()
+                },
+                // Binary license file -> staged to disk, clean name
+                hermes_types::Attachment {
+                    name: Some("tllicense.lic".into()),
+                    mime: Some("application/octet-stream".into()),
+                    data_url: format!("data:application/octet-stream;base64,{lic_b64}"),
+                    ..Default::default()
+                },
+                // Image -> staged to disk AND data_url preserved for vision
+                hermes_types::Attachment {
+                    name: Some("ui.png".into()),
+                    mime: Some("image/png".into()),
+                    data_url: format!("data:image/png;base64,{png_b64}"),
+                    ..Default::default()
+                },
+                // Pure spoofed local_path without content -> MUST be dropped
+                hermes_types::Attachment {
+                    name: Some("spoof.txt".into()),
+                    local_path: Some("/etc/shadow".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        assert_eq!(prepared.len(), 4, "spoofed path-only attachment must be dropped");
+        let p0 = prepared[0].local_path.as_deref().expect("small script staged");
+        let p1 = prepared[1].local_path.as_deref().expect("duplicate script staged");
+        let p2 = prepared[2].local_path.as_deref().expect("binary staged");
+        let p3 = prepared[3].local_path.as_deref().expect("image staged");
+        assert!(p0.ends_with("test_script.py"), "clean filename preserved: {p0}");
+        assert_ne!(p0, p1, "duplicate filename must not overwrite first file");
+        assert!(p1.ends_with(".py"), "duplicate keeps .py extension: {p1}");
+        assert!(p2.ends_with("tllicense.lic"), "clean binary name: {p2}");
+        assert!(p3.ends_with("ui.png"), "clean image name: {p3}");
+        assert!(!prepared[3].data_url.is_empty(), "vision data_url must remain intact");
+        assert_eq!(std::fs::read_to_string(p0).unwrap(), "print('sandbox ok')\n");
+        assert_eq!(std::fs::read_to_string(p1).unwrap(), "print('second')\n");
+        assert_eq!(std::fs::read(p2).unwrap(), b"\x00LIC-DATA\x01");
+        assert_eq!(std::fs::read(p3).unwrap(), b"\x89PNG\r\n\x1a\nMOCK");
+
+        // Rendered prompt includes sandbox paths /attachments/<name>
+        let rendered_script = super::format_non_image_attachment(&prepared[0], 0);
+        assert!(rendered_script.contains("/attachments/test_script.py"), "{rendered_script}");
+        assert!(rendered_script.contains("<attachment name=\"test_script.py\" mime=\"text/x-python\">"));
+        let rendered_lic = super::format_non_image_attachment(&prepared[2], 2);
+        assert!(rendered_lic.contains("/attachments/tllicense.lic"), "{rendered_lic}");
+
+        let msg = hermes_types::Message {
+            id: "m_img".into(),
+            role: hermes_types::Role::User,
+            content: Some("Prüfe Bild".into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: Some(vec![prepared[3].clone()]),
+            timestamp: chrono::Utc::now(),
+        };
+        let mut api_msgs = Vec::new();
+        super::push_history_message_with_mode(&mut api_msgs, &msg, true, false);
+        assert!(
+            api_msgs[0]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/attachments/ui.png")
+        );
+
+        assert!(hermes_tools::GuardrailConfig::remove_session_attachment_dir("default", &sid));
     }
 }

@@ -3,6 +3,27 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.11] - 2026-12-09
+
+### Added & Hardened (Chat-Anhänge schreibgeschützt in der Sandbox `/attachments` & 3-Runden-Audit)
+- **Automatische, isolierte Sandbox-Bereitstellung für alle Chat-Anhänge (`crates/hermes-tools/src/{guardrails.rs, sandbox.rs, lib.rs, process_registry.rs, code_kernel.rs}`, `crates/hermes-agent/src/{attachments.rs, tool_dispatch/mod.rs, shell_session.rs, prompt.rs}`):**
+  - **Alle Dateitypen gestaged:** In den Chat gezogene Skripte (`.py`, `.sh`, `.js`, … unabhängig von der Größe), Text-/Konfigurationsdateien, Binär-/Lizenzdateien (`.lic`, `.pdf`, `.zip`, …) sowie Bilder (bei gleichzeitigem Erhalt der Vision-`data_url`) werden atomar (`create_new`), kollisionsfrei und schreibgeschützt abgelegt.
+  - **Saubere Profil- & Session-Isolation außerhalb von `scratch/`:** Ablage im eigenen Geschwisterverzeichnis `<hermes_data>/attachments/<profile_sha256>/<session_sha256>/<dateiname>` (kollisionsfreie SHA-256-Schlüssel gegen `telegram:12345` vs. `telegram_12345` / `default` vs. `___` / Case-Kollisionen). Elternordner auf Unix strikt `0o700`, gemountetes Session-Blatt `0o755`, Dateien `0o444` via FD-basiertem `fchmod` (auf Windows handle-basiertes `readonly=true`) — lesbar für Container-UID `65534:65534`, nicht schreibbar, nicht direkt ausführbar.
+  - **Universeller Read-Only-Mount in allen Sandbox-Backends:**
+    - **Docker & Podman:** `-v <session_att_dir>:/attachments:ro` + `-e HERMES_ATTACHMENTS_DIR=/attachments`.
+    - **`bwrap` & `wsl_bwrap`:** `--dir /attachments --ro-bind <dir> /attachments --setenv HERMES_ATTACHMENTS_DIR /attachments`.
+    - **Linux Landlock:** dedizierte Non-Exec-Read-Only-Regel (`ACCESS_FS_RO_NOEXEC = READ_FILE | READ_DIR`).
+    - **OS-Backend & `execute_code`:** übergibt `$HERMES_ATTACHMENTS_DIR` (und entfernt veraltete Host-Variablen, sobald keine Anhänge vorliegen); `KernelState` prüft den vollständigen `KernelLimitsFingerprint` und isoliert Kernel-Slots pro Profil + Session.
+  - **Virtueller `/attachments`-Zugriff für Dateisystem- & Medien-Tools:** `fs_list("/attachments")`, `fs_read("/attachments/<datei>")`, `search_files`, `vision_analyze`, `kanban_attach` und `yb_send_*` lösen `/attachments/<datei>` direkt auf (inkl. authentischer 4-Hop-Subagenten-Vererbung innerhalb desselben Profils, niemals über externe Protokollgrenzen). Keine Offenlegung lokaler Host-Pfade mehr in LLM-Prompts oder Tooltips.
+  - **Dreistufiges unabhängiges Security-Audit (alle 10 MUST-FIX- & 10 MINOR-Findings vor Release behoben):**
+    - Bidirektionaler Overlap-Schutz (`path_overlaps_any_attachments_root`) verhindert RW-Mounts von Anhangs- oder Überordnern in Docker/Podman/`bwrap`/`wsl_bwrap`/Landlock (`Result<Option<PreparedLandlock>, String>` strikt fail-closed im `pre_exec`), `SandboxLimits::validate()`, `terminal_exec`, `execute_code`, persistentem `cd` und `validate_workspace_dir_candidate`.
+    - Gehärtetes, profil- & session-isoliertes `0o700`-Verzeichnis für `code_execution.mode="strict"` (`prepare_strict_code_sandbox_dir`), Windows-Manual-Floor & Strict-Subprocess-Sperre für Host-`execute_code` unabhängig vom Terminal-Backend, Unicode-sichere UTF-8-Prüfungen (kein Panic bei Non-ASCII / Case-Folding `'ſ'`/`'K'`), sowie case-sensitive `path_within_root` unter Linux.
+    - Klarer Laufzeithinweis, wenn Docker Desktop bzw. der Podman-Daemon gestoppt ist (kein Missverständnis mehr als dauerhafter Policy-Block).
+- **Gateway-API, Lifecycle-Cleanup & Desktop-UI (`crates/hermes-gateway`, `crates/hermes-cli`, `crates/hermes-desktop`):**
+  - Neuer authentifizierter Endpunkt `GET /api/sessions/{id}/attachments` (listet schreibgeschützte `/attachments`-Dateien der Session).
+  - Automatisches Aufräumen gestagter Anhänge beim Löschen von Sessions (REST `DELETE /api/sessions/{id}`, WS-RPC `session.delete`, CLI `sessions delete`), beim vollständigen Verlauf-Leeren (`clear-all`) sowie beim Löschen von Profilen (REST & CLI `profile delete`).
+  - Sichtbares `📦 /attachments`-Badge auf Composer- und Chat-Anhangs-Pills (strikte CSP, `0` Inline-Handler, XSS-escaped).
+
 ## [0.5.10] - 2026-12-09
 
 ### Added & Improved (Vorkonfiguriertes Dev-Sandbox-Container-Image, `rusty_hermes sandbox` CLI & Installer-/UI-Integration)
